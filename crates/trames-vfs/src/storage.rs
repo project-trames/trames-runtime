@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Private inode objects and an atomic, versioned namespace manifest.
 use super::*;
+pub(super) use crate::resource_io::host_errno;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::{fs, fs::File, fs::OpenOptions, path::Path, path::PathBuf};
@@ -76,28 +77,6 @@ pub struct DiskOptions {
     pub volume_space: Option<VolumeSpace>,
 }
 
-pub(super) fn host_errno(e: io::Error) -> Errno {
-    if let Some(error) = crate::resource_io::host_error(&e) {
-        return error;
-    }
-    // These Unix descriptor exhaustion codes are shared by Linux and Darwin.
-    // ErrorKind does not classify them, so otherwise they become a misleading EIO.
-    #[cfg(unix)]
-    if let Some(code @ (23 | 24)) = e.raw_os_error() {
-        return Errno(code as u32);
-    }
-    Errno(match e.kind() {
-        io::ErrorKind::NotFound => 2,
-        io::ErrorKind::Interrupted => 4,
-        io::ErrorKind::PermissionDenied => 13,
-        io::ErrorKind::AlreadyExists => 17,
-        io::ErrorKind::InvalidInput => 22,
-        io::ErrorKind::StorageFull => 28,
-        io::ErrorKind::FileTooLarge => 27,
-        io::ErrorKind::OutOfMemory => 12,
-        _ => 5,
-    })
-}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Timestamp {
     pub seconds: i64,

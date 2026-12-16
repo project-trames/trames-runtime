@@ -137,6 +137,8 @@ impl SharedFile {
     }
     pub fn set_accounting(&self, accounting: Arc<dyn SharedFileAccounting>) -> io::Result<()> {
         let context = accounting.context();
+        let _allocation = self.0.allocation.charged.lock().map_err(lock_error)?;
+        let _resize = self.0.resize.lock().map_err(lock_error)?;
         self.0
             .accounting
             .set(accounting)
@@ -148,6 +150,16 @@ impl SharedFile {
     }
     pub fn accounting<T: SharedFileAccounting>(&self) -> Option<&T> {
         self.0.accounting.get()?.as_any().downcast_ref()
+    }
+    /// Register per-offset metadata under the allocation admission that
+    /// already serializes reserve, rollback and truncate. The callback must
+    /// not initiate file IO or enter this file's allocation admission again.
+    pub fn with_accounting<T: SharedFileAccounting, R>(
+        &self,
+        apply: impl FnOnce(&T) -> R,
+    ) -> io::Result<Option<R>> {
+        let _allocation = self.0.allocation.charged.lock().map_err(lock_error)?;
+        Ok(self.accounting::<T>().map(apply))
     }
     fn context_scope(&self) -> Option<Box<dyn core::any::Any>> {
         self.1
@@ -236,14 +248,21 @@ impl SharedFile {
         }
         // Preserve the existing charged -> resize lock order for allocation
         // changes. Never hold an accounting callback lock across host IO.
-        let _allocation = (cfg!(not(feature = "hosted"))
-            || self.0.accounting.get().is_some()
-            || self.0.transaction.get().is_some())
-        .then(|| self.0.allocation.charged.lock().map_err(lock_error))
-        .transpose()?;
-        self.check_transaction()?;
-        let _resize = self.0.resize.lock().map_err(lock_error)?;
-        self.resize_locked(length)
+        loop {
+            let allocation = (cfg!(not(feature = "hosted"))
+                || self.0.accounting.get().is_some()
+                || self.0.transaction.get().is_some())
+            .then(|| self.0.allocation.charged.lock().map_err(lock_error))
+            .transpose()?;
+            self.check_transaction()?;
+            let _resize = self.0.resize.lock().map_err(lock_error)?;
+            // First installation may have completed between the lock-free
+            // check and resize admission. Restart once in canonical order.
+            if allocation.is_none() && self.0.accounting.get().is_some() {
+                continue;
+            }
+            return self.resize_locked(length);
+        }
     }
     fn resize_locked(&self, length: usize) -> io::Result<()> {
         let old = self.len();

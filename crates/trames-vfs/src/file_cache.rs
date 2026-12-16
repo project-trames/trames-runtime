@@ -1,19 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Private-disk read cache. Mmap and ordinary IO retain the same bytes and
 //! physical owner. Reclaim drops only clean pages with no external byte pin.
+use crate::operation::Exclusive;
 #[cfg(test)]
 use crate::Errno;
 use crate::Result;
-use alloc::{collections::BTreeMap, sync::Arc};
-use core::{
-    cell::Cell, sync::atomic::AtomicBool, sync::atomic::AtomicU64, sync::atomic::Ordering::Relaxed,
-};
-use std::{sync::Mutex, sync::RwLock};
+use alloc::sync::{Arc, Weak};
+use core::{sync::atomic::AtomicBool, sync::atomic::AtomicU64, sync::atomic::Ordering::Relaxed};
 use trames_memory::{
     CgroupMemoryKind, CgroupReclaim, MappedResidents, MemoryCgroup, SharedPage, PAGE_SIZE,
 };
 use trames_shared::prelude::*;
+use trames_shared::{
+    collections::CatalogMap,
+    state::{Catalog, Slot},
+};
 
+// Eviction target, never a ceiling on mappings or pinned physical pages.
 const MAX_PAGES: usize = 256;
 const MISS_SCAN: usize = 32;
 
@@ -25,7 +28,8 @@ pub(super) struct Contents {
 pub(super) struct Page {
     pub owners: Arc<MappedResidents>,
     pub dirty: Arc<AtomicBool>,
-    contents: Mutex<Option<Contents>>,
+    contents: Slot<Option<Contents>>,
+    fill: Exclusive,
 }
 impl Page {
     fn recycled(mut page: Arc<Self>) -> Option<Arc<Self>> {
@@ -35,7 +39,7 @@ impl Page {
         }
         // These bytes retire, rather than become a new allocation's identity.
         // A weak byte observer must see them die even when metadata is reused.
-        drop(state.contents.get_mut().unwrap().take());
+        drop(state.contents.replace(None));
         state.dirty.store(false, Relaxed);
         Some(page)
     }
@@ -43,14 +47,15 @@ impl Page {
         Arc::new(Self {
             owners: Arc::new(MappedResidents::with_kind(kind)),
             dirty: Arc::default(),
-            contents: Mutex::new(None),
+            contents: Slot::default(),
+            fill: Exclusive::default(),
         })
     }
     pub fn contents(&self) -> Option<Contents> {
-        self.contents.lock().unwrap().clone()
+        self.contents.with(|contents| contents.clone())
     }
     pub fn adopt(&self, charge: &trames_memory::CgroupPageCharge) {
-        if self.contents.lock().unwrap().is_none() {
+        if self.contents.with(|contents| contents.is_none()) {
             self.owners.adopt_cache(charge);
         }
     }
@@ -59,9 +64,14 @@ impl Page {
         resource: Option<Arc<dyn CgroupReclaim>>,
         read: impl FnOnce() -> Result<Vec<u8>>,
     ) -> Result<Contents> {
-        let mut contents = self.contents.lock().unwrap();
-        if let Some(contents) = &*contents {
-            return Ok(contents.clone());
+        if let Some(contents) = self.contents() {
+            return Ok(contents);
+        }
+        // PlainFile serializes changes of layout. Only concurrent fills of
+        // the very same page need to wait. A failed fill owns no byte loan.
+        let _fill = self.fill.for_caller()?;
+        if let Some(contents) = self.contents() {
+            return Ok(contents);
         }
         let charge = self
             .owners
@@ -95,44 +105,102 @@ impl Page {
         self.owners
             .publish_cache(&loaded.bytes)
             .map_err(crate::resource_io::memory_error)?;
-        *contents = Some(loaded.clone());
+        drop(self.contents.replace(Some(loaded.clone())));
         Ok(loaded)
     }
+    /// Only the enclosing inode byte writer changes valid lengths. Pin
+    /// bytes across the copy, without holding the publication slot during IO.
+    fn update(&self, write: impl FnOnce(&SharedPage, usize) -> usize) {
+        let Some(snapshot) = self.contents() else {
+            return;
+        };
+        let valid = write(&snapshot.bytes, snapshot.valid);
+        self.contents.with(|current| {
+            if let Some(current) = current
+                .as_mut()
+                .filter(|c| Arc::ptr_eq(&snapshot.bytes, &c.bytes))
+            {
+                current.valid = valid;
+            }
+        });
+    }
     pub fn zero_tail(&self, from: usize) {
-        if let Some(contents) = &mut *self.contents.lock().unwrap() {
-            contents
-                .bytes
-                .with_write(from, PAGE_SIZE as usize - from, |bytes| bytes.fill(0));
-            contents.valid = contents.valid.min(from);
-        }
+        self.update(|page, valid| {
+            page.with_write(from, PAGE_SIZE as usize - from, |bytes| bytes.fill(0));
+            valid.min(from)
+        });
     }
     pub fn invalidate(&self) {
-        let mut contents = self.contents.lock().unwrap();
-        let retired = contents.take();
+        let retired = self.contents.replace(None);
         self.owners.invalidate_cache();
         self.dirty.store(false, Relaxed);
-        drop(retired); // remaining CPU/provider byte pins retain their old lease
+        drop(retired);
     }
     pub fn retained(&self) -> bool {
         Arc::strong_count(&self.owners) != 1
     }
 }
+// Persistent directory snapshots can still name an evicted entry. Serialize
+// handing out its page with detaching the last cache-owned reference. An old
+// snapshot can never hand out recycled metadata for a different offset.
+struct Entry(Slot<Option<Arc<Page>>>);
+impl Entry {
+    fn pin(&self) -> Option<Arc<Page>> {
+        self.0.load()
+    }
+    fn detachable(page: &Page, clean_only: bool) -> bool {
+        if page.retained() {
+            return false;
+        }
+        !clean_only
+            || (!page.dirty.load(Relaxed)
+                && page.contents.with(|contents| {
+                    contents
+                        .as_ref()
+                        .is_none_or(|data| Arc::strong_count(&data.bytes) == 1)
+                }))
+    }
+    fn detach(&self, clean_only: bool) -> Option<Arc<Page>> {
+        self.detach_if(|page| Self::detachable(page, clean_only))
+    }
+    fn detach_if(&self, check: impl FnOnce(&Page) -> bool) -> Option<Arc<Page>> {
+        self.0.with(|current| {
+            let page = Arc::get_mut(current.as_mut()?)?;
+            check(page).then(|| current.take().unwrap())
+        })
+    }
+    fn reclaim(&self, physical: &Weak<SharedPage>) -> Option<Arc<Page>> {
+        // A truncate and subsequent refill can keep the entry while
+        // transferring ownership of its new physical page to another group.
+        self.detach_if(|page| {
+            !page.retained()
+                && !page.dirty.load(Relaxed)
+                && page.contents.with(|current| {
+                    current.as_ref().is_some_and(|data| {
+                        physical.as_ptr() == Arc::as_ptr(&data.bytes)
+                            && Arc::strong_count(&data.bytes) == 1
+                    })
+                })
+        })
+    }
+}
+type Pages = CatalogMap<u64, Arc<Entry>>;
+
 #[derive(Default)]
 pub(super) struct Cache {
-    pages: RwLock<BTreeMap<u64, Arc<Page>>>,
-    // Only advanced under pages.write(). A retained mapped prefix must not
-    // restart the same reclaim search on every later mmap page admission.
+    pages: Catalog<Pages>,
+    // A retained prefix must not restart the search at each mapping miss.
     reclaim_cursor: AtomicU64,
     #[cfg(test)]
     miss_probes: core::sync::atomic::AtomicUsize,
 }
 impl Cache {
+    fn lookup(&self, offset: u64) -> Option<Arc<Page>> {
+        self.pages.inspect(|pages| pages.get(&offset)?.pin())
+    }
     pub fn resident(&self, offset: u64) -> bool {
-        self.pages
-            .read()
-            .unwrap()
-            .get(&(offset & !(PAGE_SIZE - 1)))
-            .is_some_and(|page| page.contents.lock().unwrap().is_some())
+        self.lookup(offset & !(PAGE_SIZE - 1))
+            .is_some_and(|page| page.contents.with(|contents| contents.is_some()))
     }
     /// Called under this inode's original layout exclusion after writeback.
     /// Old executor/native byte pins keep their physical leases independently.
@@ -142,28 +210,26 @@ impl Cache {
         owners: &Arc<MappedResidents>,
         bytes: &Arc<SharedPage>,
     ) -> bool {
-        let Ok(pages) = self.pages.try_read() else {
-            return false;
-        };
-        let Some(page) = pages.get(&offset) else {
+        let Some(page) = self.lookup(offset) else {
             return false;
         };
         if !Arc::ptr_eq(&page.owners, owners) || page.dirty.load(Relaxed) {
             return false;
         }
-        let Ok(mut contents) = page.contents.try_lock() else {
+        let Some(_fill) = page.fill.try_enter() else {
             return false;
         };
-        if contents
-            .as_ref()
-            .is_none_or(|old| !Arc::ptr_eq(&old.bytes, bytes))
-        {
+        if !page.contents.with(|contents| {
+            contents
+                .as_ref()
+                .is_some_and(|old| Arc::ptr_eq(&old.bytes, bytes))
+        }) {
             return false;
         }
         if !page.owners.mark_reclaimed() {
             return false;
         }
-        let retired = contents.take();
+        let retired = page.contents.replace(None);
         page.owners.invalidate_cache();
         drop(retired);
         true
@@ -184,7 +250,7 @@ impl Cache {
         while out.len() - before < count {
             let at = offset + (out.len() - before) as u64;
             let base = at & !(PAGE_SIZE - 1);
-            let Some(page) = self.pages.read().unwrap().get(&base).cloned() else {
+            let Some(page) = self.lookup(base) else {
                 out.truncate(before);
                 return None;
             };
@@ -203,43 +269,66 @@ impl Cache {
         }
         Some(Ok(()))
     }
+    fn remove_entry(&self, offset: u64, entry: &Arc<Entry>) {
+        self.pages.edit(|pages| {
+            if pages
+                .get(&offset)
+                .is_some_and(|current| Arc::ptr_eq(current, entry))
+            {
+                pages.remove(&offset);
+            }
+        });
+    }
+    fn recycle(&self) -> Option<Arc<Page>> {
+        let cursor = self.reclaim_cursor.load(Relaxed);
+        let (next, probes, victim) = self.pages.inspect(|pages| {
+            let mut next = cursor;
+            let mut probes = 0;
+            let victim = if pages.len() >= MAX_PAGES {
+                pages
+                    .range(cursor..)
+                    .chain(pages.range(..cursor))
+                    .take(MISS_SCAN)
+                    .find_map(|(&offset, entry)| {
+                        next = offset.checked_add(PAGE_SIZE).unwrap_or(0);
+                        probes += 1;
+                        let page = entry.pin()?;
+                        (Arc::strong_count(&page) == 2 && Entry::detachable(&page, true))
+                            .then(|| (offset, entry.clone()))
+                    })
+            } else {
+                None
+            };
+            (next, probes, victim)
+        });
+        if probes != 0 {
+            // Just a hint. Two simultaneous misses may examine the same
+            // range, but only one can detach a particular entry.
+            self.reclaim_cursor.store(next, Relaxed);
+            #[cfg(test)]
+            self.miss_probes.fetch_add(probes, Relaxed);
+        }
+        let (offset, entry) = victim?;
+        let page = entry.detach(true)?;
+        self.remove_entry(offset, &entry);
+        Page::recycled(page)
+    }
     pub fn page(&self, offset: u64) -> Arc<Page> {
         debug_assert!(offset.is_multiple_of(PAGE_SIZE));
-        if let Some(page) = self.pages.read().unwrap().get(&offset) {
-            return page.clone();
+        if let Some(page) = self.lookup(offset) {
+            return page;
         }
-        let mut pages = self.pages.write().unwrap();
-        if let Some(page) = pages.get(&offset) {
-            return page.clone();
-        }
-        let recycled = if pages.len() >= MAX_PAGES {
-            // The cache target already permits externally retained pages to
-            // exceed MAX_PAGES. Bound ordinary miss work too: scan forward,
-            // wrap once, and preserve the original clean/unpinned predicate.
-            // Actual cgroup pressure still uses the complete reclaim search.
-            let cursor = self.reclaim_cursor.load(Relaxed);
-            let mut next = cursor;
-            let victim = pages
-                .range(cursor..)
-                .chain(pages.range(..cursor))
-                .take(MISS_SCAN)
-                .find_map(|(&offset, page)| {
-                    next = offset.checked_add(PAGE_SIZE).unwrap_or(0);
-                    #[cfg(test)]
-                    self.miss_probes.fetch_add(1, Relaxed);
-                    Self::evictable(page).then_some(offset)
-                });
-            self.reclaim_cursor.store(next, Relaxed);
-            victim
-                .and_then(|offset| pages.remove(&offset))
-                .and_then(Page::recycled)
-        } else {
-            None
-        };
-        pages
-            .entry(offset)
-            .or_insert_with(|| recycled.unwrap_or_else(|| Page::new(CgroupMemoryKind::File)))
-            .clone()
+        let page = self
+            .recycle()
+            .unwrap_or_else(|| Page::new(CgroupMemoryKind::File));
+        let entry = Arc::new(Entry(Slot::new(Some(page.clone()))));
+        self.pages.edit(|pages| {
+            if let Some(previous) = pages.get(&offset).and_then(|entry| entry.pin()) {
+                return previous;
+            }
+            pages.insert(offset, entry.clone());
+            page.clone()
+        })
     }
     pub fn load(
         self: &Arc<Self>,
@@ -254,108 +343,114 @@ impl Cache {
     /// write-through, so all retained cache pages remain reconstructible.
     pub fn written(&self, offset: u64, input: &[u8]) {
         let end = offset + input.len() as u64;
-        let pages = self.pages.read().unwrap();
-        for (&base, page) in pages.range((offset & !(PAGE_SIZE - 1))..end) {
-            let mut contents = page.contents.lock().unwrap();
-            if let Some(contents) = &mut *contents {
+        self.visit(offset & !(PAGE_SIZE - 1), end, |base, page| {
+            page.update(|bytes, valid| {
                 let from = offset.max(base);
                 let to = end.min(base + PAGE_SIZE);
-                contents.bytes.copy_write(
+                bytes.copy_write(
                     (from - base) as usize,
                     &input[(from - offset) as usize..(to - offset) as usize],
                 );
-                contents.valid = contents.valid.max((to - base) as usize);
-            }
+                valid.max((to - base) as usize)
+            });
+        });
+    }
+    // Pin one page at a time. Never replay a byte operation on catalog retry.
+    fn visit(&self, mut start: u64, end: u64, mut visit: impl FnMut(u64, &Page)) {
+        while start < end {
+            let Some((offset, page)) = self.pages.inspect(|pages| {
+                pages
+                    .range(start..end)
+                    .find_map(|(&offset, entry)| Some((offset, entry.pin()?)))
+            }) else {
+                break;
+            };
+            visit(offset, &page);
+            start = offset.saturating_add(PAGE_SIZE);
         }
     }
     pub fn truncated(&self, length: u64) {
-        let mut pages = self.pages.write().unwrap();
-        // A mapped page keeps its original identity for truncate invalidation;
-        // its byte pin is zeroed below rather than replaced by a second page.
-        for (&base, page) in pages.range((length & !(PAGE_SIZE - 1))..) {
-            if base >= length {
-                page.invalidate();
-                continue;
+        let mut start = length & !(PAGE_SIZE - 1);
+        if start < length {
+            if let Some(page) = self.lookup(start) {
+                page.update(|bytes, _| {
+                    let keep = (length - start) as usize;
+                    bytes.with_write(keep, PAGE_SIZE as usize - keep, |tail| tail.fill(0));
+                    keep
+                });
             }
-            if let Some(contents) = &mut *page.contents.lock().unwrap() {
-                let valid = length.saturating_sub(base).min(PAGE_SIZE) as usize;
-                contents
-                    .bytes
-                    .with_write(valid, PAGE_SIZE as usize - valid, |bytes| bytes.fill(0));
-                contents.valid = valid;
-            }
+            start = start.saturating_add(PAGE_SIZE);
         }
-        pages
-            .retain(|&base, page| base < length || page.retained() || Arc::strong_count(page) != 1);
+        // Preserve original metadata for retained mappings, even beyond EOF.
+        while let Some((base, entry)) = self.next(start) {
+            if let Some(page) = entry.pin() {
+                page.invalidate();
+            }
+            if entry.detach(false).is_some() {
+                self.remove_entry(base, &entry);
+            }
+            let Some(next) = base.checked_add(PAGE_SIZE) else {
+                break;
+            };
+            start = next;
+        }
     }
     pub fn extended(&self, before: u64, length: u64) {
-        for (&base, page) in self
-            .pages
-            .read()
-            .unwrap()
-            .range((before & !(PAGE_SIZE - 1))..length)
-        {
-            if let Some(contents) = &mut *page.contents.lock().unwrap() {
-                contents.valid = length.saturating_sub(base).min(PAGE_SIZE) as usize;
-            }
-        }
-    }
-    fn evictable(page: &Arc<Page>) -> bool {
-        Arc::strong_count(page) == 1
-            && Arc::strong_count(&page.owners) == 1
-            && !page.dirty.load(Relaxed)
-            && page.contents.try_lock().is_ok_and(|contents| {
-                contents
-                    .as_ref()
-                    .is_none_or(|contents| Arc::strong_count(&contents.bytes) == 1)
-            })
-    }
-    fn evict(
-        pages: &mut BTreeMap<u64, Arc<Page>>,
-        group: Option<&MemoryCgroup>,
-        wanted: usize,
-    ) -> usize {
-        if wanted == 0 {
-            return 0;
-        }
-        let freed = Cell::new(0usize);
-        // retain() visits the entire working set after the first victim has
-        // satisfied a one-page cache miss. Lazy extraction stops at that victim;
-        // unvisited entries and all original ownership/pin checks remain intact.
-        for (_, page) in pages.extract_if(.., |_, page| {
-            if !Self::evictable(page)
-                || group.is_some_and(|group| !page.owners.charged_within(group))
-            {
-                return false;
-            }
-            // Removing the last page and byte references releases both the
-            // allocation and its original hierarchical physical lease.
-            if page
-                .contents
-                .try_lock()
-                .is_ok_and(|contents| contents.is_some())
-            {
-                if group.is_some() && !page.owners.mark_reclaimed() {
-                    return false;
+        self.visit(before & !(PAGE_SIZE - 1), length, |base, page| {
+            page.contents.with(|contents| {
+                if let Some(contents) = contents {
+                    contents.valid = length.saturating_sub(base).min(PAGE_SIZE) as usize;
                 }
-                freed.set(freed.get().saturating_add(PAGE_SIZE as usize));
-            }
-            true
-        }) {
-            drop(page);
-            if freed.get() >= wanted {
-                break;
-            }
-        }
-        freed.get()
+            });
+        });
+    }
+    fn next(&self, start: u64) -> Option<(u64, Arc<Entry>)> {
+        self.pages.inspect(|pages| {
+            pages
+                .range(start..)
+                .next()
+                .map(|(&base, entry)| (base, entry.clone()))
+        })
     }
 }
 impl CgroupReclaim for Cache {
     fn reclaim(&self, group: &MemoryCgroup, bytes: usize) -> usize {
-        let Ok(mut pages) = self.pages.try_write() else {
-            return 0;
-        };
-        Self::evict(&mut pages, Some(group), bytes)
+        let mut freed = 0usize;
+        let mut start = 0;
+        while freed < bytes {
+            // Walk each skipped prefix once. The observer only selects a
+            // candidate. Detachment and accounting take place after validation.
+            let candidate = self.pages.inspect(|pages| {
+                pages.range(start..).find_map(|(&base, entry)| {
+                    let page = entry.pin()?;
+                    if Arc::strong_count(&page) != 2 || page.retained() || page.dirty.load(Relaxed)
+                    {
+                        return None;
+                    }
+                    let physical = page.contents.with(|data| {
+                        let bytes = &data.as_ref()?.bytes;
+                        (Arc::strong_count(bytes) == 1).then(|| Arc::downgrade(bytes))
+                    })?;
+                    page.owners
+                        .charged_within(group)
+                        .then(|| (base, entry.clone(), physical))
+                })
+            });
+            let Some((base, entry, physical)) = candidate else {
+                break;
+            };
+            if let Some(page) = entry.reclaim(&physical) {
+                self.remove_entry(base, &entry);
+                if page.owners.mark_reclaimed() {
+                    freed = freed.saturating_add(PAGE_SIZE as usize);
+                }
+            }
+            let Some(next) = base.checked_add(PAGE_SIZE) else {
+                break;
+            };
+            start = next;
+        }
+        freed
     }
 }
 
@@ -372,6 +467,85 @@ mod tests {
         let scope = target.scope();
         (target, scope)
     }
+    #[test]
+    fn pressure_selection_does_not_follow_a_reloaded_page_to_another_group() {
+        let first = MemoryCgroup::new(None);
+        let second = MemoryCgroup::new(None);
+        let (target, _scope) = enter(&first);
+        let cache = Arc::new(Cache::default());
+        let original = cache.load(0, || Ok(vec![1])).unwrap();
+        let selected = Arc::downgrade(&original.bytes);
+        let entry = cache.pages.inspect(|pages| pages.get(&0).unwrap().clone());
+        let keep = entry.pin().unwrap();
+        drop(original);
+        cache.truncated(0);
+        target.set(Some(second.clone()));
+        drop(cache.load(0, || Ok(vec![2])).unwrap());
+        drop(keep);
+        assert!(entry.reclaim(&selected).is_none());
+        assert_eq!(first.current(), 0);
+        assert_eq!(second.current(), PAGE_SIZE as usize);
+        assert_eq!(first.reclaim(PAGE_SIZE as usize), 0);
+        assert_eq!(second.reclaim(PAGE_SIZE as usize), PAGE_SIZE as usize);
+    }
+
+    #[test]
+    fn stale_directory_cannot_pin_a_page_recycled_for_another_offset() {
+        let cache = Cache::default();
+        let first = cache.page(0);
+        let original = Arc::as_ptr(&first);
+        let retired = cache.pages.inspect(|pages| pages.get(&0).unwrap().clone());
+        assert!(retired.detach(true).is_none());
+        let owner = first.owners.clone();
+        drop(first);
+        assert!(retired.detach(true).is_none());
+        drop(owner);
+        for i in 1..MAX_PAGES {
+            drop(cache.page(i as u64 * PAGE_SIZE));
+        }
+        let fresh = cache.page(MAX_PAGES as u64 * PAGE_SIZE);
+        assert_eq!(Arc::as_ptr(&fresh), original);
+        assert!(retired.pin().is_none());
+        let replacement = cache.page(0);
+        assert!(!Arc::ptr_eq(&fresh, &replacement));
+        cache.remove_entry(0, &retired);
+        assert!(Arc::ptr_eq(&replacement, &cache.page(0)));
+    }
+
+    #[test]
+    fn concurrent_fill_issues_a_single_read_without_holding_the_directory() {
+        let cache = Arc::new(Cache::default());
+        let start = std::sync::Barrier::new(8);
+        let count = core::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let tasks: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        cache
+                            .load(0, || {
+                                count.fetch_add(1, Relaxed);
+                                // Re-enter lookup and a different fill from the provider.
+                                assert!(!cache.resident(0));
+                                cache.load(PAGE_SIZE, || Ok(vec![7]))?;
+                                Ok(vec![11])
+                            })
+                            .unwrap()
+                            .bytes
+                    })
+                })
+                .collect();
+            for task in tasks {
+                let bytes = task.join().unwrap();
+                assert!(Arc::ptr_eq(
+                    &bytes,
+                    &cache.page(0).contents().unwrap().bytes
+                ));
+            }
+        });
+        assert_eq!(count.load(Relaxed), 1);
+    }
+
     #[test]
     fn ancestor_pressure_releases_original_cache_bytes_before_oom() {
         let parent = MemoryCgroup::new(None);
@@ -533,7 +707,7 @@ mod tests {
         let mut pins: Vec<_> = (0..MAPPED)
             .map(|i| Some(cache.page(i as u64 * PAGE_SIZE).owners.clone()))
             .collect();
-        assert_eq!(cache.pages.read().unwrap().len(), MAPPED);
+        assert_eq!(cache.pages.inspect(|pages| pages.len()), MAPPED);
         assert!(cache.miss_probes.load(Relaxed) <= MAPPED * MISS_SCAN);
 
         let victim = MAPPED / 2;
@@ -557,10 +731,8 @@ mod tests {
         assert_eq!(group.current(), PAGE_SIZE as usize);
         assert!(!cache
             .pages
-            .read()
-            .unwrap()
-            .contains_key(&(victim as u64 * PAGE_SIZE)));
-        assert!(cache.pages.read().unwrap().contains_key(&0));
+            .inspect(|pages| pages.contains_key(&(victim as u64 * PAGE_SIZE))));
+        assert!(cache.pages.inspect(|pages| pages.contains_key(&0)));
         assert!(pins[0].is_some(), "mapped metadata cannot be recycled");
         let mut byte = [0];
         current.bytes.copy_read(0, &mut byte);
@@ -580,14 +752,14 @@ mod tests {
         drop(cache.page(last));
         cache.reclaim_cursor.store(last, Relaxed);
         let fresh = cache.page(MAX_PAGES as u64 * PAGE_SIZE);
-        assert!(!cache.pages.read().unwrap().contains_key(&last));
+        assert!(!cache.pages.inspect(|pages| pages.contains_key(&last)));
         assert_eq!(cache.reclaim_cursor.load(Relaxed), 0);
-        assert!(cache.pages.read().unwrap().contains_key(&0));
+        assert!(cache.pages.inspect(|pages| pages.contains_key(&0)));
         drop(fresh);
         drop(pins);
         for i in 1..=MAX_PAGES {
             drop(cache.page((MAX_PAGES + i) as u64 * PAGE_SIZE));
         }
-        assert!(!cache.pages.read().unwrap().contains_key(&0));
+        assert!(!cache.pages.inspect(|pages| pages.contains_key(&0)));
     }
 }

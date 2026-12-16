@@ -2,16 +2,24 @@
 //! Link and execute a bounded kernel transaction with no libc, host runtime,
 //! event driver or external allocator. The test launcher supplies the stack.
 //! Only the final test verdict goes through the Linux process exit ABI.
+#![recursion_limit = "512"]
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
 mod arena;
+mod cache;
+use cache::mapped;
+use epoll::operation;
+use trames_kernel::files::Errno;
+type Result<T, E = Errno> = core::result::Result<T, E>;
 mod bytes;
 #[path = "../../../../crates/trames-memory/src/parallel/mapping/domain.rs"]
 mod domain;
 mod epoll;
+#[path = "../../../../crates/trames-vfs/src/file_cache.rs"]
+mod file_cache;
 mod identity;
 mod locals;
 mod memory;
@@ -20,6 +28,10 @@ mod packet;
 mod pending;
 #[path = "../../../../crates/trames-memory/src/region_layout.rs"]
 mod region_layout;
+#[path = "../../../../crates/trames-vfs/src/resource_io.rs"]
+mod resource_io;
+#[path = "../../../../crates/trames-vfs/src/shared_account.rs"]
+mod shared_account;
 mod stream;
 #[path = "../../../../crates/trames-memory/src/hardware_writes/writers.rs"]
 mod writers;
@@ -108,6 +120,8 @@ pub extern "C" fn kernel_probe() -> u32 {
     arena::isolated(memory::fork);
     arena::isolated(memory::alias);
     arena::isolated(memory::shared_file);
+    arena::isolated(cache::file);
+    arena::isolated(cache::shmem);
     arena::isolated(epoll::admission);
     arena::isolated(identity::publication);
     arena::isolated(memory::task_copies);

@@ -750,7 +750,7 @@ impl MappedData {
             }
         } else if let Some(file) = self.shared_file() {
             shared_account::install(&file, true)?;
-            let cell = shared_account::cell(&file, offset).expect("original shared accounting");
+            let cell = shared_account::cell(&file, offset)?;
             PageStorage::DeferredShared {
                 file,
                 cell,

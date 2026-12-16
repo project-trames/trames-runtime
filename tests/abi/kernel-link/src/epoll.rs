@@ -5,7 +5,7 @@ use trames_kernel::files::{self as trames_kernel_files, Errno};
 use trames_shared::{IoSignal, IoSubscription, IoWake, Readiness};
 type Result<T> = core::result::Result<T, Errno>;
 #[path = "../../../../crates/trames-vfs/src/operation.rs"]
-mod operation;
+pub(crate) mod operation;
 #[path = "../../../../crates/trames-vfs/src/epoll/quota.rs"]
 mod quota;
 

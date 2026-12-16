@@ -4,6 +4,7 @@ use crate::Errno;
 use alloc::{rc::Rc, sync::Arc};
 use core::{cell::RefCell, marker::PhantomData};
 use trames_memory::{MemoryError, PageWait};
+use trames_shared::io;
 use trames_shared::prelude::*;
 
 /// The accepted caller's wait owns cold resource progress. The resource keeps
@@ -117,6 +118,28 @@ fn remember(pending: Pending) -> Errno {
     drop(pending);
     Errno(11)
 }
+pub(super) fn host_errno(e: io::Error) -> Errno {
+    if let Some(error) = host_error(&e) {
+        return error;
+    }
+    // These Unix descriptor exhaustion codes are shared by Linux and Darwin.
+    // ErrorKind does not classify them, so otherwise they become a misleading EIO.
+    #[cfg(unix)]
+    if let Some(code @ (23 | 24)) = e.raw_os_error() {
+        return Errno(code as u32);
+    }
+    Errno(match e.kind() {
+        io::ErrorKind::NotFound => 2,
+        io::ErrorKind::Interrupted => 4,
+        io::ErrorKind::PermissionDenied => 13,
+        io::ErrorKind::AlreadyExists => 17,
+        io::ErrorKind::InvalidInput => 22,
+        io::ErrorKind::StorageFull => 28,
+        io::ErrorKind::FileTooLarge => 27,
+        io::ErrorKind::OutOfMemory => 12,
+        _ => 5,
+    })
+}
 pub(super) fn host_error(error: &trames_shared::io::Error) -> Option<Errno> {
     let pending = trames_shared::ResourcePending::detail(error)?;
     Some(remember(Pending {
@@ -142,7 +165,7 @@ pub(super) fn write_result(result: trames_shared::io::Result<usize>) -> crate::R
         |error| {
             let progress = trames_shared::ResourcePending::detail(&error)
                 .map_or(0, |pending| pending.progress);
-            let error = crate::storage::host_errno(error);
+            let error = host_errno(error);
             if progress != 0 {
                 Ok(progress)
             } else {
@@ -199,7 +222,7 @@ mod tests {
         let original = trames_shared::ResourcePending::io_error(wait.clone());
         let original = trames_shared::ResourcePending::add_progress(original, 19);
         let scope = Scope::enter();
-        assert_eq!(crate::storage::host_errno(original), Errno(11));
+        assert_eq!(host_errno(original), Errno(11));
         let pending = scope.finish().unwrap();
         assert_eq!(pending.progress, 19);
         assert!(!pending.wait.ready());
@@ -214,7 +237,7 @@ mod tests {
         assert_eq!(scope.finish().unwrap().progress, 7);
         let scope = Scope::enter();
         assert_eq!(
-            crate::storage::host_errno(trames_shared::io::Error::from_raw_os_error(11)),
+            host_errno(trames_shared::io::Error::from_raw_os_error(11)),
             Errno(5)
         );
         assert!(
