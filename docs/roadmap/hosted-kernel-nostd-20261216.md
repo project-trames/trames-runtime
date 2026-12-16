@@ -193,6 +193,8 @@
 
 [第 371 批](../validation/common-kernel-hosted-listen-queue-20261216.md)VFS 与启动树共用监听队列，删除 Unix 和本地 TCP 的重复容量判断。接收预检失败恢复原顺序，内部竞争按原对象等待。
 
+[第 372 批](../validation/common-kernel-hosted-ipc-catalog-20261216.md)System V 消息队列、共享内存和信号量共用 IPC 目录。连同 POSIX 消息队列迁移原 VFS 同步，两个裸目标各剩 61 条 VFS 诊断。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
