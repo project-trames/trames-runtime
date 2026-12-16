@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Shared event queue and watch admission. No inode/path/owner Rc lives here.
+use super::index::Index;
 use super::*;
 use crate::readiness::Readiness;
 #[cfg(all(feature = "hostfs", unix))]
 use alloc::collections::BTreeSet;
-use std::sync::Mutex;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct State {
-    events: trames_kernel_files::inotify::Queue,
+    index: Index<Registration>,
     #[cfg(all(feature = "hostfs", unix))]
     native_wds: BTreeSet<i32>,
     // Native vnode events coalesce. Remember guest events until the next drain
@@ -18,7 +18,7 @@ struct State {
 }
 #[derive(Default)]
 pub(crate) struct Queue {
-    state: Mutex<State>,
+    state: Catalog<State>,
     pub(crate) readiness: Arc<Readiness>,
     #[cfg(all(feature = "hostfs", unix))]
     native: trames_shared::Published<Arc<hostfs::notify::Native>>,
@@ -26,40 +26,101 @@ pub(crate) struct Queue {
     native_revision: AtomicU64,
 }
 impl Queue {
-    fn change<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
-        let mut state = self.state.lock().unwrap();
-        let before = state.events.epoch();
-        let result = f(&mut state);
-        let changed = state.events.epoch() != before;
-        drop(state);
+    pub(super) fn new(limit: usize) -> Self {
+        Self {
+            state: Catalog::new(State {
+                index: Index::new(limit),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+    pub(super) fn register(
+        self: &Arc<Self>,
+        source: &Arc<Source>,
+        mask: u32,
+        creator: &NamespaceCharge,
+    ) -> Result<(i32, Arc<Registration>)> {
+        let key = Arc::as_ptr(source) as usize;
+        if let Some(existing) = self.state.edit(|state| state.index.update(key, mask))? {
+            return Ok(existing);
+        }
+        let prepared = creator
+            .related(NamespaceKind::InotifyWatches)
+            .map_err(Errno)
+            .map(|charge| {
+                Arc::new(Registration {
+                    queue: Arc::downgrade(self),
+                    source: Arc::downgrade(source),
+                    charge: Slot::new(Some(charge)),
+                })
+            });
+        self.state
+            .edit(|state| state.index.add(key, mask, &prepared))
+    }
+    pub(super) fn matches(&self, wd: i32, mark: &Arc<Registration>) -> bool {
+        self.state.inspect(|state| state.index.matches(wd, mark))
+    }
+    #[cfg(test)]
+    pub(super) fn registered(&self) -> usize {
+        self.state.inspect(|state| state.index.len())
+    }
+    #[cfg(test)]
+    pub(super) fn contains(&self, wd: i32) -> bool {
+        self.state
+            .inspect(|state| state.index.events.mask(wd).is_some())
+    }
+    #[cfg(test)]
+    pub(super) fn update_watch(&self, wd: i32, mask: u32) -> Result<bool> {
+        self.state.edit(|state| state.index.events.update(wd, mask))
+    }
+    #[cfg(test)]
+    pub(super) fn set_watch(&self, wd: i32, mask: u32) -> Result<()> {
+        self.state.edit(|state| state.index.events.set(wd, mask))
+    }
+    pub(crate) fn remove(&self, wd: i32) -> bool {
+        self.remove_mark(wd, None)
+    }
+    pub(super) fn remove_mark(&self, wd: i32, mark: Option<&Arc<Registration>>) -> bool {
+        self.change(wd, mark, |state| state.index.events.remove(wd))
+    }
+    fn change(
+        &self,
+        wd: i32,
+        expected: Option<&Arc<Registration>>,
+        f: impl Fn(&mut State) -> bool,
+    ) -> bool {
+        let Some((result, retired, changed)) = self.state.edit(|state| {
+            if expected.is_some_and(|mark| !state.index.matches(wd, mark)) {
+                return None;
+            }
+            let before = state.index.events.epoch();
+            let result = f(state);
+            let retired = if state.index.events.mask(wd).is_none() {
+                state.index.detach(wd)
+            } else {
+                None
+            };
+            Some((result, retired, state.index.events.epoch() != before))
+        }) else {
+            return false;
+        };
+        if let Some(mark) = retired {
+            mark.retire();
+            #[cfg(all(feature = "hostfs", unix))]
+            self.retire_native(wd);
+        }
         if changed {
             self.readiness.notify_locked();
         }
         result
     }
-    pub(super) fn contains(&self, wd: i32) -> bool {
-        self.state.lock().unwrap().events.mask(wd).is_some()
-    }
-    pub(super) fn update_watch(&self, wd: i32, mask: u32) -> Result<bool> {
-        self.state.lock().unwrap().events.update(wd, mask)
-    }
-    pub(super) fn set_watch(&self, wd: i32, mask: u32) -> Result<()> {
-        self.state.lock().unwrap().events.set(wd, mask)
-    }
-    pub(crate) fn remove(&self, wd: i32) -> bool {
-        let removed = self.change(|state| state.events.remove(wd));
-        #[cfg(all(feature = "hostfs", unix))]
-        if removed {
-            self.retire_native(wd);
-        }
-        removed
-    }
     #[cfg(all(feature = "hostfs", unix))]
     fn retire_native(&self, wd: i32) {
-        let mut state = self.state.lock().unwrap();
-        let registered = state.native_wds.remove(&wd);
-        state.echoes.retain(|event| event.0 != wd);
-        drop(state);
+        let registered = self.state.edit(|state| {
+            state.echoes.retain(|event| event.0 != wd);
+            state.native_wds.remove(&wd)
+        });
         // Closing a native backend can drop the last Source, which re-enters
         // watch retirement. The already-retired descriptor must not lock that
         // backend again while its source is being destroyed.
@@ -76,20 +137,24 @@ impl Queue {
     pub(super) fn close(&self) {
         // Final OFD release retires registrations. Weak prepared caches and
         // queue-only capabilities cannot keep the instance active.
-        let mut state = self.state.lock().unwrap();
-        state.events.clear_watches();
-        #[cfg(all(feature = "hostfs", unix))]
-        {
-            state.native_wds.clear();
-            state.echoes.clear();
+        let retired = self.state.edit(|state| {
+            #[cfg(all(feature = "hostfs", unix))]
+            {
+                state.native_wds.clear();
+                state.echoes.clear();
+            }
+            state.index.close()
+        });
+        for (_, (_, mark)) in retired.iter() {
+            mark.retire();
         }
-        drop(state);
         #[cfg(all(feature = "hostfs", unix))]
         if let Some(native) = self.native.get() {
             native.close();
             self.native_changed();
         }
     }
+    #[cfg(test)]
     pub(super) fn send(
         &self,
         wd: i32,
@@ -98,22 +163,28 @@ impl Queue {
         name: &[u8],
         unlinked: bool,
     ) -> bool {
-        let alive = self.change(|state| {
+        self.deliver(wd, None, mask, cookie, name, unlinked)
+    }
+    pub(super) fn deliver(
+        &self,
+        wd: i32,
+        mark: Option<&Arc<Registration>>,
+        mask: u32,
+        cookie: u32,
+        name: &[u8],
+        unlinked: bool,
+    ) -> bool {
+        self.change(wd, mark, |state| {
             #[cfg(all(feature = "hostfs", unix))]
-            if state.events.interested(wd, mask, unlinked)
+            if state.index.events.interested(wd, mask, unlinked)
                 && state.native_wds.contains(&wd)
                 && mask & hostfs::notify::NATIVE_MASK != 0
                 && state.echoes.len() < MAX_EVENTS
             {
                 state.echoes.insert((wd, mask & ALL, name.to_vec()));
             }
-            state.events.send(wd, mask, cookie, name, unlinked)
-        });
-        #[cfg(all(feature = "hostfs", unix))]
-        if !alive {
-            self.retire_native(wd);
-        }
-        alive
+            state.index.events.send(wd, mask, cookie, name, unlinked)
+        })
     }
     pub(crate) fn subscribe(self: &Arc<Self>, signal: &Arc<IoSignal>) -> IoSubscription {
         let subscription = self.readiness.subscribe(signal);
@@ -148,10 +219,7 @@ impl Queue {
     ) -> Result<()> {
         let mask = self
             .state
-            .lock()
-            .unwrap()
-            .events
-            .mask(wd)
+            .inspect(|s| s.index.events.mask(wd))
             .ok_or(Errno(22))?;
         if mask & hostfs::notify::NATIVE_MASK == 0 {
             self.retire_native(wd);
@@ -165,18 +233,20 @@ impl Queue {
             .get()
             .unwrap()
             .add(wd, host, source, directory, mask)?;
-        let mut state = self.state.lock().unwrap();
-        if state.events.mask(wd).is_some() {
+        let live = self.state.edit(|state| {
+            if state.index.events.mask(wd).is_none() {
+                return false;
+            }
             state.native_wds.insert(wd);
-        } else {
-            drop(state);
+            true
+        });
+        if !live {
             self.native.get().unwrap().remove(wd);
             if !was_native && self.has_native() {
                 self.native_changed();
             }
             return Ok(());
         }
-        drop(state);
         if !was_native && self.has_native() {
             self.native_changed();
         }
@@ -200,17 +270,18 @@ impl Queue {
                     name: Vec::new(),
                 }]
             });
-            let retired = self.change(|state| {
-                for event in events {
+            let (retired, changed) = self.state.edit(|state| {
+                let before = state.index.events.epoch();
+                for event in &events {
                     if event.wd == -1 {
-                        state.events.overflow();
+                        state.index.events.overflow();
                         continue;
                     }
                     if event.mask & IGNORED != 0 {
-                        state.events.remove(event.wd);
+                        state.index.events.remove(event.wd);
                         continue;
                     }
-                    if !state.events.interested(event.wd, event.mask, false) {
+                    if !state.index.events.interested(event.wd, event.mask, false) {
                         continue;
                     }
                     if state
@@ -220,6 +291,7 @@ impl Queue {
                         continue;
                     }
                     state
+                        .index
                         .events
                         .send(event.wd, event.mask, event.cookie, &event.name, false);
                 }
@@ -227,38 +299,49 @@ impl Queue {
                 let retired: Vec<_> = state
                     .native_wds
                     .iter()
-                    .filter(|wd| state.events.mask(**wd).is_none())
+                    .filter(|wd| state.index.events.mask(**wd).is_none())
                     .copied()
                     .collect();
-                for wd in &retired {
-                    state.native_wds.remove(wd);
-                }
-                retired
+                let marks: Vec<_> = retired
+                    .into_iter()
+                    .map(|wd| {
+                        state.native_wds.remove(&wd);
+                        (wd, state.index.detach(wd))
+                    })
+                    .collect();
+                (marks, before != state.index.events.epoch())
             });
-            for wd in retired {
+            for (wd, mark) in retired {
+                if let Some(mark) = mark {
+                    mark.retire();
+                }
                 native.remove(wd);
+            }
+            if changed {
+                self.readiness.notify_locked();
             }
         }
     }
     pub(crate) fn available(&self) -> usize {
         self.pump_native();
-        self.state.lock().unwrap().events.available()
+        self.state.inspect(|s| s.index.events.available())
     }
     pub(crate) fn poll(&self, events: u16) -> (u16, [u64; 2]) {
         self.pump_native();
-        let state = self.state.lock().unwrap();
-        (
-            if state.events.available() != 0 {
-                events & 1
-            } else {
-                0
-            },
-            [state.events.epoch(), 0],
-        )
+        self.state.inspect(|state| {
+            (
+                if state.index.events.available() != 0 {
+                    events & 1
+                } else {
+                    0
+                },
+                [state.index.events.epoch(), 0],
+            )
+        })
     }
     pub(crate) fn read(&self, count: usize) -> Result<Vec<u8>> {
         self.pump_native();
-        self.state.lock().unwrap().events.read(count)
+        self.state.edit(|s| s.index.events.read(count))
     }
 }
 #[cfg(all(feature = "hostfs", unix))]

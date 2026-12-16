@@ -225,37 +225,37 @@ impl MapFile {
     }
 }
 
+impl UserNamespace {
+    pub(super) fn charge_owned(
+        &self,
+        initial: &Arc<UserNamespaceLimits>,
+        kind: NamespaceKind,
+        uid: u32,
+    ) -> Result<NamespaceCharge> {
+        let child = self.child();
+        child
+            .map_or(initial, |ns| &ns.limits)
+            .charge_for(kind, uid, child.map(|ns| &ns.charges))
+            .map_err(Errno)
+    }
+}
 impl Vfs {
     pub(super) fn user_namespace_limits(&self) -> Arc<UserNamespaceLimits> {
         if let Some(ns) = self.credentials.user_namespace.child() {
             return ns.limits.clone();
         }
-        let pseudo = self.pseudo.borrow();
-        let root;
-        let owner = match &pseudo.publication {
-            Some(publication) => {
-                root = publication.borrow();
-                &*root
-            }
-            None => &*pseudo,
-        };
-        owner
-            .user_namespace_limits
-            .get_or_publish(|| Arc::new(UserNamespaceLimits::new((MAX_TASKS / 2) as u32)))
-            .clone()
+        self.next_open.user_limits.clone()
     }
 
     pub(super) fn charge_namespace(
         &self,
         kind: user_namespace::NamespaceKind,
     ) -> Result<NamespaceCharge> {
-        self.user_namespace_limits()
-            .charge_for(
-                kind,
-                self.credentials.euid,
-                self.credentials.user_namespace.child().map(|n| &n.charges),
-            )
-            .map_err(Errno)
+        self.credentials.user_namespace.charge_owned(
+            &self.next_open.user_limits,
+            kind,
+            self.credentials.euid,
+        )
     }
 
     pub fn unshare_user(&mut self) -> Result<()> {

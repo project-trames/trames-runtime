@@ -1,7 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Guest inode watches: owner path registration, shared queues and event admission.
 use super::*;
+mod index;
 mod queue;
+use alloc::sync::Weak;
+use trames_kernel_files::inotify as fs;
+use trames_shared::state::{Catalog, Slot};
+use user_namespace::{NamespaceCharge, NamespaceKind};
+
+pub(super) fn root_kind(path: &[u8]) -> Option<NamespaceKind> {
+    match path {
+        b"/proc/sys/fs/inotify/max_user_instances" => Some(NamespaceKind::InotifyInstances),
+        b"/proc/sys/fs/inotify/max_user_watches" => Some(NamespaceKind::InotifyWatches),
+        _ => None,
+    }
+}
+
 pub(crate) use queue::Queue;
 
 pub(super) use trames_kernel_files::inotify::{
@@ -20,7 +34,7 @@ pub(super) struct Marks {
 }
 #[derive(Default)]
 pub(super) struct Source {
-    watchers: std::sync::Mutex<Vec<(alloc::sync::Weak<Queue>, i32)>>,
+    watchers: Catalog<Vec<(Weak<Registration>, i32)>>,
     deleted: core::sync::atomic::AtomicBool,
     interest: trames_shared::Published<Arc<core::sync::atomic::AtomicBool>>,
 }
@@ -33,67 +47,73 @@ impl Source {
             .get()
             .is_some_and(|i| i.load(Ordering::Relaxed))
     }
-    fn snapshot(&self) -> Vec<(alloc::sync::Weak<Queue>, i32)> {
-        self.watchers.lock().unwrap().clone()
+    fn snapshot(&self) -> Vec<(Weak<Registration>, i32)> {
+        self.watchers.inspect(Clone::clone)
     }
     fn send(&self, mask: u32, cookie: u32, name: &[u8], unlinked: bool) {
-        if !self.interested() {
-            return;
-        }
-        // Queue callbacks may re-enter this inode's notification state. Never
-        // notify while holding its registration lock (or a link-state lock).
-        for (weak, wd) in self.snapshot() {
-            if let Some(queue) = weak.upgrade() {
-                queue.send(wd, mask, cookie, name, unlinked);
-            }
+        if self.interested() {
+            self.watchers.with_snapshot(|marks| {
+                for (weak, wd) in marks {
+                    if let Some(mark) = weak.upgrade() {
+                        mark.send(*wd, mask, cookie, name, unlinked);
+                    }
+                }
+            });
         }
     }
     fn destroy(&self, deleted: bool) {
-        let watchers = {
-            let mut marks = self.watchers.lock().unwrap();
+        let watchers = self.watchers.edit_and_publish(core::mem::take, |_| {
             if let Some(i) = self.interest.get() {
                 i.store(false, Ordering::Relaxed);
             }
-            core::mem::take(&mut *marks)
-        };
-        Self::destroy_watches(watchers, deleted);
-    }
-    fn destroy_watches(watchers: Vec<(alloc::sync::Weak<Queue>, i32)>, deleted: bool) {
+        });
         for (weak, wd) in watchers {
-            if let Some(queue) = weak.upgrade() {
+            if let Some(mark) = weak.upgrade() {
                 if deleted {
-                    queue.send(wd, DELETE_SELF, 0, b"", false);
+                    mark.send(wd, DELETE_SELF, 0, b"", false);
                 }
-                queue.remove(wd);
+                if let Some(queue) = mark.queue.upgrade() {
+                    queue.remove_mark(wd, Some(&mark));
+                }
             }
         }
     }
-    fn add(&self, queue: &Arc<Queue>, wd: i32) {
-        let mut watchers = self.watchers.lock().unwrap();
-        watchers.retain(|(weak, wd)| weak.upgrade().is_some_and(|q| q.contains(*wd)));
-        watchers.push((Arc::downgrade(queue), wd));
-        self.interest().store(true, Ordering::Relaxed);
-    }
-    fn remove(&self, queue: &Arc<Queue>, wd: i32) {
-        let mut marks = self.watchers.lock().unwrap();
-        marks.retain(|(weak, w)| {
-            *w != wd || !alloc::sync::Weak::ptr_eq(weak, &Arc::downgrade(queue))
-        });
-        if marks.is_empty() {
-            self.interest().store(false, Ordering::Relaxed);
+    fn add(&self, mark: &Arc<Registration>, wd: i32) {
+        let weak = Arc::downgrade(mark);
+        let interest = self.interest();
+        self.watchers.edit_and_publish(
+            |marks| {
+                if !marks.iter().any(|(w, _)| w.ptr_eq(&weak)) {
+                    marks.push((weak.clone(), wd));
+                }
+            },
+            |_| interest.store(true, Ordering::Relaxed),
+        );
+        // Removal can win between queue publication and this route. Its
+        // identity, not the reusable numeric wd, selects the route to undo.
+        if !mark
+            .queue
+            .upgrade()
+            .is_some_and(|queue| queue.matches(wd, mark))
+        {
+            self.remove(mark);
         }
+    }
+    fn remove(&self, mark: &Arc<Registration>) {
+        let interest = self.interest();
+        self.watchers.edit_and_publish(
+            |marks| marks.retain(|(weak, _)| weak.as_ptr() != Arc::as_ptr(mark)),
+            |marks| interest.store(!marks.is_empty(), Ordering::Relaxed),
+        );
     }
 }
 impl Drop for Source {
     fn drop(&mut self) {
-        Self::destroy_watches(
-            core::mem::take(self.watchers.get_mut().unwrap()),
-            self.deleted.load(Ordering::Relaxed),
-        );
+        self.destroy(self.deleted.load(Ordering::Relaxed));
     }
 }
 pub(super) struct Link {
-    state: std::sync::Mutex<LinkState>,
+    state: Slot<LinkState>,
     // The initial parent's interest bit can outlive its inode. Once reparented,
     // resolve the current parent under the link lock.
     initial_interest: Arc<core::sync::atomic::AtomicBool>,
@@ -107,12 +127,12 @@ struct LinkState {
 }
 impl Link {
     fn matches(&self, parent: &Arc<Source>, name: &[u8]) -> bool {
-        let state = self.state.lock().unwrap();
+        let state = self.snapshot();
         state.name.as_ref() == name
             && alloc::sync::Weak::ptr_eq(&state.parent, &Arc::downgrade(parent))
     }
     fn snapshot(&self) -> LinkState {
-        self.state.lock().unwrap().clone()
+        self.state.with(|state| state.clone())
     }
     fn interested(&self) -> bool {
         self.reparented.load(Ordering::Relaxed) || self.initial_interest.load(Ordering::Relaxed)
@@ -163,7 +183,7 @@ impl LiveNotifications {
 }
 #[derive(Clone)]
 struct Notification {
-    queue: alloc::sync::Weak<Queue>,
+    mark: Weak<Registration>,
     wd: i32,
     name: Vec<u8>,
     unlinked: bool,
@@ -171,8 +191,8 @@ struct Notification {
 impl Notifications {
     pub(crate) fn send(&self, mask: u32) {
         for n in &self.0 {
-            if let Some(queue) = n.queue.upgrade() {
-                queue.send(n.wd, mask, 0, &n.name, n.unlinked);
+            if let Some(mark) = n.mark.upgrade() {
+                mark.send(n.wd, mask, 0, &n.name, n.unlinked);
             }
         }
     }
@@ -181,9 +201,9 @@ pub(super) fn capture_node(n: &Node) -> Notifications {
     let mut out = Notifications::default();
     let mut add = |source: &Source, name: &[u8], unlinked| {
         for (weak, wd) in source.snapshot() {
-            if weak.upgrade().is_some_and(|queue| queue.contains(wd)) {
+            if weak.strong_count() != 0 {
                 out.0.push(Notification {
-                    queue: weak,
+                    mark: weak,
                     wd,
                     name: name.to_vec(),
                     unlinked,
@@ -292,69 +312,56 @@ impl Marks {
         }
     }
 }
-#[derive(Default)]
-struct Registrations {
-    watches: BTreeMap<i32, alloc::sync::Weak<Source>>,
-    next: i32,
+struct Registration {
+    queue: Weak<Queue>,
+    source: Weak<Source>,
+    // Retained snapshots cannot postpone quota release after retirement.
+    charge: Slot<Option<NamespaceCharge>>,
 }
-/// Actual notification instance lifetime. Its index contains only weak shared
-/// inode identities, so accepted operations may retain/release it on workers.
-/// Byte/poll snapshots deliberately retain only the queue, never this lease.
+impl Registration {
+    fn send(self: &Arc<Self>, wd: i32, mask: u32, cookie: u32, name: &[u8], unlinked: bool) {
+        if let Some(queue) = self.queue.upgrade() {
+            queue.deliver(wd, Some(self), mask, cookie, name, unlinked);
+        }
+    }
+    fn retire(self: &Arc<Self>) {
+        drop(self.charge.replace(None));
+        if let Some(source) = self.source.upgrade() {
+            source.remove(self);
+        }
+    }
+}
+/// Only the live OFD retains the creator account. Byte/poll caches keep a
+/// queue but must not keep registrations or quota after the final close.
 pub struct InotifyInstance {
-    registrations: std::sync::Mutex<Registrations>,
+    creator: NamespaceCharge,
     pub(crate) queue: Arc<Queue>,
 }
 impl Default for InotifyInstance {
     fn default() -> Self {
-        Self {
-            registrations: std::sync::Mutex::new(Registrations {
-                watches: BTreeMap::new(),
-                next: 1,
-            }),
-            queue: Arc::default(),
-        }
+        let limits = Arc::new(user_namespace::UserNamespaceLimits::initial(
+            (MAX_TASKS / 2) as u32,
+        ));
+        let creator = limits
+            .charge_for(NamespaceKind::InotifyInstances, 0, None)
+            .unwrap();
+        Self::new(creator, fs::MAX_EVENTS)
     }
 }
 impl InotifyInstance {
+    pub(super) fn new(creator: NamespaceCharge, events: usize) -> Self {
+        Self {
+            creator,
+            queue: Arc::new(Queue::new(events)),
+        }
+    }
     fn add(&self, source: &Arc<Source>, mask: u32) -> Result<i32> {
-        let mut i = self.registrations.lock().unwrap();
-        for (&wd, weak) in &i.watches {
-            if alloc::sync::Weak::ptr_eq(weak, &Arc::downgrade(source))
-                && self.queue.update_watch(wd, mask)?
-            {
-                return Ok(wd);
-            }
-        }
-        if i.watches.len() >= 8192 {
-            i.watches.retain(|wd, _| self.queue.contains(*wd));
-            if i.watches.len() >= 8192 {
-                return Err(Errno(28));
-            }
-        }
-        let wd = i.next;
-        i.next = i.next.checked_add(1).ok_or(Errno(28))?;
-        i.watches.insert(wd, Arc::downgrade(source));
-        self.queue.set_watch(wd, mask)?;
-        source.add(&self.queue, wd);
+        let (wd, mark) = self.queue.register(source, mask, &self.creator)?;
+        source.add(&mark, wd);
         Ok(wd)
     }
     fn remove(&self, wd: i32) -> Result<()> {
-        // remove publishes IGNORED and wakes outside both queue and index
-        // locks. A callback can therefore register a replacement immediately.
-        if !self.queue.remove(wd) {
-            return Err(Errno(22));
-        }
-        let source = self
-            .registrations
-            .lock()
-            .unwrap()
-            .watches
-            .remove(&wd)
-            .and_then(|w| w.upgrade());
-        if let Some(source) = source {
-            source.remove(&self.queue, wd);
-        }
-        Ok(())
+        self.queue.remove(wd).then_some(()).ok_or(Errno(22))
     }
 }
 /// Frozen byte authority plus a weak route to the actual registration owner.
@@ -386,11 +393,6 @@ impl InotifyInstance {
 impl Drop for InotifyInstance {
     fn drop(&mut self) {
         self.queue.close();
-        for (wd, weak) in core::mem::take(&mut self.registrations.get_mut().unwrap().watches) {
-            if let Some(source) = weak.upgrade() {
-                source.remove(&self.queue, wd);
-            }
-        }
     }
 }
 
@@ -399,7 +401,7 @@ pub(super) fn link(node: &NodeRef, parent: &NodeRef, name: &[u8]) {
     let mut n = node.borrow_mut();
     n.notifications
         .links
-        .retain(|l| l.state.lock().unwrap().parent.strong_count() != 0);
+        .retain(|l| l.state.with(|s| s.parent.strong_count()) != 0);
     if n.notifications
         .links
         .iter()
@@ -410,7 +412,7 @@ pub(super) fn link(node: &NodeRef, parent: &NodeRef, name: &[u8]) {
     n.notifications.links.push(Arc::new(Link {
         initial_interest: parent.interest().clone(),
         reparented: Default::default(),
-        state: std::sync::Mutex::new(LinkState {
+        state: Slot::new(LinkState {
             parent: Arc::downgrade(&parent),
             name: name.into(),
             linked: true,
@@ -420,13 +422,11 @@ pub(super) fn link(node: &NodeRef, parent: &NodeRef, name: &[u8]) {
 pub(super) fn unlink(node: &NodeRef, parent: &NodeRef, name: &[u8]) {
     let parent = parent.borrow().notifications.source().clone();
     node.borrow_mut().notifications.links.retain(|l| {
-        let mut state = l.state.lock().unwrap();
-        let remove = state.name.as_ref() == name
-            && alloc::sync::Weak::ptr_eq(&state.parent, &Arc::downgrade(&parent));
-        if remove {
-            state.linked = false;
+        if !l.matches(&parent, name) {
+            return true;
         }
-        !remove
+        l.state.with(|s| s.linked = false);
+        false
     });
 }
 pub(super) fn move_link(
@@ -438,16 +438,19 @@ pub(super) fn move_link(
 ) {
     let old = old.borrow().notifications.source().clone();
     let new = new.borrow().notifications.source().clone();
-    for l in &node.borrow().notifications.links {
-        let mut state = l.state.lock().unwrap();
-        if state.name.as_ref() == old_name
-            && alloc::sync::Weak::ptr_eq(&state.parent, &Arc::downgrade(&old))
-        {
+    // The inode writer serializes link edits. Readers retain a complete
+    // parent/name pair. Allocation and release occur outside the short slot.
+    let inode = node.borrow_mut();
+    for l in &inode.notifications.links {
+        if l.matches(&old, old_name) {
             if !Arc::ptr_eq(&old, &new) {
                 l.reparented.store(true, Ordering::Relaxed);
             }
-            state.parent = Arc::downgrade(&new);
-            state.name = name.into();
+            drop(l.state.replace(LinkState {
+                parent: Arc::downgrade(&new),
+                name: name.into(),
+                linked: true,
+            }));
             return;
         }
     }
@@ -605,6 +608,125 @@ mod tests {
         out
     }
     #[test]
+    fn creator_limits_follow_the_original_uid_through_aliases_oneshot_and_last_close() {
+        let mut v = Vfs::default();
+        let limits = v.user_namespace_limits();
+        limits.set_for(NamespaceKind::InotifyInstances, 2);
+        limits.set_for(NamespaceKind::InotifyWatches, 1);
+        let a = v.inotify_init(0).unwrap();
+        let alias = v.dup(a, 0, false).unwrap();
+        let b = v.inotify_init(0).unwrap();
+        assert_eq!(v.inotify_init(0), Err(Errno(24)));
+        assert_eq!(v.inotify_init(1), Err(Errno(22)));
+        let c = {
+            let mut other = v.clone();
+            other.credentials.euid = 42;
+            let c = other.inotify_init(0).unwrap();
+            let lease = other.inotify_instance(c).unwrap();
+            assert_eq!(other.inotify_add(a, b"/", CREATE | fs::ONESHOT), Ok(1));
+            assert_eq!(other.inotify_add(b, b"/", CREATE), Err(Errno(28)));
+            assert_eq!(other.inotify_add(c, b"/", CREATE), Ok(1));
+            lease
+        };
+        assert_eq!(
+            v.inotify_add(alias, b"/", CREATE | fs::MASK_CREATE),
+            Err(Errno(17))
+        );
+        assert_eq!(v.inotify_add(alias, b"/", MODIFY | fs::MASK_ADD), Ok(1));
+        v.mkdir_at(AT_FDCWD, b"/test", 0o755).unwrap();
+        assert_eq!(
+            masks(&v.read(a, 128).unwrap()),
+            vec![CREATE | ISDIR, IGNORED]
+        );
+        assert_eq!(masks(&c.queue.read(128).unwrap()), vec![CREATE | ISDIR]);
+        assert_eq!(v.inotify_add(b, b"/", MODIFY), Ok(1));
+        assert_eq!(v.inotify_add(a, b"/", MODIFY), Err(Errno(28)));
+        v.close(b).unwrap();
+        assert_eq!(v.inotify_add(a, b"/", MODIFY), Ok(2));
+        limits.set_for(NamespaceKind::InotifyInstances, 1);
+        v.close(a).unwrap();
+        assert_eq!(v.inotify_init(0), Err(Errno(24)));
+        v.close(alias).unwrap();
+        let d = v.inotify_init(0).unwrap();
+        assert!(v.inotify_add(d, b"/", MODIFY).is_ok());
+    }
+
+    #[test]
+    fn root_sysctl_aliases_share_counts_and_queue_limit_is_sampled_at_init() {
+        let mut v = Vfs::default();
+        v.set_runtime_info(
+            1,
+            RuntimeInfo {
+                memory_limit: 4usize << 30,
+                ..Default::default()
+            },
+        );
+        let fd = v
+            .open_at(AT_FDCWD, b"/proc/sys/fs/inotify/max_user_watches", 2, 0)
+            .unwrap();
+        assert_eq!(
+            v.read(fd, 64).unwrap(),
+            format!("{}\n", fs::default_watches(4usize << 30, 4096)).as_bytes()
+        );
+        v.seek(fd, 0, 0).unwrap();
+        v.write(fd, b"1\n").unwrap();
+        let user = v
+            .open_at(AT_FDCWD, b"/proc/sys/user/max_inotify_watches", 2, 0)
+            .unwrap();
+        assert_eq!(v.read(user, 32).unwrap(), b"1\n");
+        v.seek(user, 0, 0).unwrap();
+        v.write(user, b"2\n").unwrap();
+        v.set_runtime_info(
+            1,
+            RuntimeInfo {
+                memory_limit: 2usize << 30,
+                ..Default::default()
+            },
+        );
+        v.seek(fd, 0, 0).unwrap();
+        assert_eq!(v.read(fd, 32).unwrap(), b"2\n");
+        let ctl = v
+            .open_at(AT_FDCWD, b"/proc/sys/fs/inotify/max_queued_events", 2, 0)
+            .unwrap();
+        let a = v.inotify_init(0).unwrap();
+        assert_eq!(v.write(ctl, b"-1"), Err(Errno(22)));
+        v.write(ctl, b"0\n").unwrap();
+        let b = v.inotify_init(0).unwrap();
+        v.inotify_add(a, b"/", CREATE).unwrap();
+        v.inotify_add(b, b"/", CREATE).unwrap();
+        v.mkdir_at(AT_FDCWD, b"/first", 0o755).unwrap();
+        v.mkdir_at(AT_FDCWD, b"/second", 0o755).unwrap();
+        assert_eq!(
+            masks(&v.read(a, 256).unwrap()),
+            vec![CREATE | ISDIR, CREATE | ISDIR]
+        );
+        assert_eq!(masks(&v.read(b, 256).unwrap()), vec![fs::OVERFLOW]);
+    }
+
+    #[test]
+    fn active_marks_grow_past_8192_and_source_deletion_returns_capacity() {
+        let mut v = Vfs::default();
+        let limits = v.user_namespace_limits();
+        limits.set_for(NamespaceKind::InotifyWatches, 8200);
+        let fd = v.inotify_init(0).unwrap();
+        let instance = v.inotify_instance(fd).unwrap();
+        let mut sources = Vec::new();
+        for wd in 1..=8200 {
+            let source = Arc::new(Source::default());
+            assert_eq!(instance.add(&source, MODIFY), Ok(wd));
+            sources.push(source);
+        }
+        assert_eq!(instance.queue.registered(), 8200);
+        let new = Arc::new(Source::default());
+        assert_eq!(instance.add(&new, MODIFY), Err(Errno(28)));
+        sources.pop();
+        assert_eq!(instance.add(&new, MODIFY), Ok(8201));
+        assert_eq!(masks(&instance.queue.read(16).unwrap()), vec![IGNORED]);
+        drop(instance);
+        v.close(fd).unwrap();
+        assert!(sources.iter().all(|s| !s.interested()));
+    }
+    #[test]
     fn shared_instance_last_worker_lease_clears_watches_without_retaining_inodes() {
         fn send_sync<T: Send + Sync>() {}
         send_sync::<InotifyInstance>();
@@ -654,7 +776,7 @@ mod tests {
                 });
             }
         });
-        assert_eq!(instance.registrations.lock().unwrap().watches.len(), 1);
+        assert_eq!(instance.queue.registered(), 1);
         source.send(ACCESS, 0, b"", false);
         source.send(MODIFY, 0, b"", false);
         assert_eq!(
@@ -707,10 +829,8 @@ mod tests {
             .join()
             .unwrap();
         assert_eq!(wake.replacement.load(Ordering::Relaxed), 2);
-        let index = instance.registrations.lock().unwrap();
-        assert_eq!(index.watches.len(), 1);
-        assert!(index.watches.contains_key(&2));
-        drop(index);
+        assert_eq!(instance.queue.registered(), 1);
+        assert!(instance.queue.contains(2));
         source.send(MODIFY, 0, b"", false);
         assert_eq!(masks(&instance.queue.read(4096).unwrap()), vec![MODIFY]);
     }
@@ -1056,13 +1176,13 @@ mod tests {
             assert_eq!(masks(&cap.read(16).unwrap()), vec![IGNORED]);
         }
         let instance = v.inotify_instance(fd).unwrap();
-        assert_eq!(instance.registrations.lock().unwrap().watches.len(), 0);
+        assert_eq!(instance.queue.registered(), 0);
         let source = v.fs.borrow().paths[b"/".as_slice()]
             .borrow()
             .notifications
             .source()
             .clone();
-        assert_eq!(source.watchers.lock().unwrap().len(), 0);
+        assert_eq!(source.snapshot().len(), 0);
         let wd = v.inotify_add(fd, b"/", CREATE).unwrap();
         assert_eq!(wd, 8194);
         v.mkdir_at(AT_FDCWD, b"/active", 0o700).unwrap();

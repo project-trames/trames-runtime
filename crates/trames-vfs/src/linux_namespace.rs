@@ -1326,12 +1326,17 @@ mod tests {
         for kind in NamespaceKind::ALL {
             let mut v = Vfs::default();
             snapshot(&mut v);
+            let initial = |kind| match kind {
+                NamespaceKind::InotifyInstances => 128,
+                NamespaceKind::InotifyWatches => 1 << 20,
+                _ => (MAX_TASKS / 2) as u32,
+            };
             let mut path = b"/proc/sys/user/".to_vec();
             path.extend_from_slice(kind.name());
             let fd = v.open_at(AT_FDCWD, &path, 2, 0).unwrap();
             assert_eq!(
                 v.read(fd, 32).unwrap(),
-                format!("{}\n", MAX_TASKS / 2).as_bytes()
+                format!("{}\n", initial(kind)).as_bytes()
             );
             v.seek(fd, 0, 0).unwrap();
             assert_eq!(v.write(fd, b"2147483648\n"), Err(Errno(22)));
@@ -1339,11 +1344,7 @@ mod tests {
             for other in NamespaceKind::ALL {
                 assert_eq!(
                     v.user_namespace_limits().max_for(other),
-                    if other == kind {
-                        0
-                    } else {
-                        (MAX_TASKS / 2) as u32
-                    }
+                    if other == kind { 0 } else { initial(other) }
                 );
             }
             let create = match kind {
@@ -1354,6 +1355,13 @@ mod tests {
                 NamespaceKind::Uts => Vfs::unshare_uts,
                 NamespaceKind::Pid => Vfs::unshare_pid,
                 NamespaceKind::User => Vfs::unshare_user,
+                NamespaceKind::InotifyWatches | NamespaceKind::InotifyInstances => {
+                    assert_eq!(v.charge_namespace(kind).err(), Some(Errno(28)));
+                    v.seek(fd, 0, 0).unwrap();
+                    v.write(fd, b"1\n").unwrap();
+                    assert!(v.charge_namespace(kind).is_ok());
+                    continue;
+                }
             };
             assert_eq!(create(&mut v), Err(Errno(28)), "{kind:?}");
             v.seek(fd, 0, 0).unwrap();

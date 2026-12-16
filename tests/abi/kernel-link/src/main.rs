@@ -26,6 +26,7 @@ mod fs_registry;
 mod overlay_copies;
 use trames_kernel::files::terminal::devpts;
 mod identity;
+mod inotify;
 mod locals;
 mod memory;
 #[path = "../../../../crates/trames-vfs/src/mounts/groups.rs"]
@@ -137,6 +138,7 @@ pub extern "C" fn kernel_probe() -> u32 {
     arena::isolated(memory::alias);
     arena::isolated(memory::shared_file);
     arena::isolated(status::probe);
+    arena::isolated(inotify::probe);
     arena::isolated(file_position);
     arena::isolated(file_bytes);
     arena::isolated(store_transactions);

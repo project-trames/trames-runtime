@@ -27,7 +27,6 @@ pub(super) struct Instance {
 struct State {
     queue: fs::Queue,
     by_wd: BTreeMap<i32, u64>,
-    next: i32,
 }
 
 impl Instance {
@@ -77,9 +76,7 @@ impl Instance {
         if crate::arena::metadata_room() < 8192 {
             return Err(28);
         }
-        let wd = s.next.checked_add(1).ok_or(28u32)?;
-        s.queue.set(wd, mask).map_err(|e| e.0)?;
-        s.next = wd;
+        let wd = s.queue.register(mask).map_err(|e| e.0)?;
         s.by_wd.insert(wd, inode);
         index
             .marks

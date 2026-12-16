@@ -153,3 +153,25 @@ fn resource_kinds_account_each_creator_up_the_user_namespace_chain() {
         assert!(root.charge_for(kind, 41, None).is_ok());
     }
 }
+
+#[test]
+fn inotify_creator_chain_rolls_back_and_remains_bound_to_the_original_accounts() {
+    use trames_kernel_files::credentials::namespace::quota::Kind::*;
+    let root = Arc::new(Limits::<Directory>::initial(8));
+    let child = Arc::new(Limits::<Directory>::new(1));
+    root.set_for(InotifyWatches, 1);
+    let creator = root.charge(100, None).unwrap();
+    let instance = child
+        .charge_for(InotifyInstances, 1000, Some(&creator))
+        .unwrap();
+    drop(creator);
+    let full = root.charge_for(InotifyWatches, 100, None).unwrap();
+    assert_eq!(instance.related(InotifyWatches).err(), Some(28));
+    drop(full);
+    let mark = instance.related(InotifyWatches).unwrap();
+    assert_eq!(root.charge_for(InotifyWatches, 100, None).err(), Some(28));
+    assert!(root.charge_for(InotifyWatches, 1000, None).is_ok());
+    assert_eq!(child.charge_for(InotifyWatches, 1000, None).err(), Some(28));
+    drop(mark);
+    assert!(instance.related(InotifyWatches).is_ok());
+}

@@ -5,7 +5,7 @@ use super::Result;
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::{
     cell::RefCell,
-    sync::atomic::{AtomicU32, Ordering::Relaxed},
+    sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
 };
 
 #[derive(Clone, Default)]
@@ -28,8 +28,8 @@ impl Registry for RefCell<Accounts> {
     }
 }
 
-/// Separate Linux ucounts resources. Only namespaces with a creation path
-/// are listed. UIDs are kernel identities, never remapped on release.
+/// Separate Linux ucounts resources. UIDs are kernel identities, never
+/// remapped on release or for a watch added through a transferred FD.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     User,
@@ -39,9 +39,11 @@ pub enum Kind {
     Ipc,
     Network,
     Cgroup,
+    InotifyInstances,
+    InotifyWatches,
 }
 impl Kind {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::User,
         Self::Mount,
         Self::Pid,
@@ -49,6 +51,8 @@ impl Kind {
         Self::Ipc,
         Self::Network,
         Self::Cgroup,
+        Self::InotifyInstances,
+        Self::InotifyWatches,
     ];
     pub const fn name(self) -> &'static [u8] {
         match self {
@@ -59,6 +63,8 @@ impl Kind {
             Self::Ipc => b"max_ipc_namespaces",
             Self::Network => b"max_net_namespaces",
             Self::Cgroup => b"max_cgroup_namespaces",
+            Self::InotifyInstances => b"max_inotify_instances",
+            Self::InotifyWatches => b"max_inotify_watches",
         }
     }
     pub fn at(path: &[u8]) -> Option<Self> {
@@ -71,7 +77,7 @@ pub struct Limits<R> {
     buckets: [Bucket<R>; Kind::ALL.len()],
 }
 struct Bucket<R> {
-    maximum: AtomicU32,
+    maximum: AtomicU64,
     // The first valid UID owns an inline counter for this namespace's life.
     // Never recycle it: a returning UID must not acquire two counters.
     first: AtomicU32,
@@ -83,21 +89,44 @@ impl<R: Registry> Limits<R> {
     pub fn new(max: u32) -> Self {
         Self {
             buckets: Kind::ALL.map(|_| Bucket {
-                maximum: AtomicU32::new(max),
+                maximum: AtomicU64::new(max as u64),
                 first: AtomicU32::new(u32::MAX),
                 used: AtomicU32::new(0),
                 others: R::default(),
             }),
         }
     }
+    // One extra bit distinguishes a pending memory policy from an explicit
+    // write of the very same ceiling. Late runtime snapshots never reset it.
+    const AUTO_WATCHES: u64 = (1 << 32) | (1 << 20);
+    pub fn initial(max: u32) -> Self {
+        let limits = Self::new(max);
+        limits.set_for(Kind::InotifyInstances, crate::inotify::DEFAULT_INSTANCES);
+        limits
+            .bucket(Kind::InotifyWatches)
+            .maximum
+            .store(Self::AUTO_WATCHES, Relaxed);
+        limits
+    }
+    pub fn initialize_watches(&self, memory: usize, page: usize) {
+        if memory != 0 {
+            let value = crate::inotify::default_watches(memory, page);
+            let _ = self.bucket(Kind::InotifyWatches).maximum.compare_exchange(
+                Self::AUTO_WATCHES,
+                value as u64,
+                Relaxed,
+                Relaxed,
+            );
+        }
+    }
     fn bucket(&self, kind: Kind) -> &Bucket<R> {
         &self.buckets[kind as usize]
     }
     pub fn max_for(&self, kind: Kind) -> u32 {
-        self.bucket(kind).maximum.load(Relaxed)
+        self.bucket(kind).limit()
     }
     pub fn set_for(&self, kind: Kind, max: u32) {
-        self.bucket(kind).maximum.store(max, Relaxed);
+        self.bucket(kind).maximum.store(max as u64, Relaxed);
     }
     pub fn max(&self) -> u32 {
         self.max_for(Kind::User)
@@ -177,7 +206,7 @@ impl<R: Registry> Bucket<R> {
                 // Zero retires this exact counter. If the last release won
                 // the race, the UID needs a new entry, never a resurrection.
                 match count.try_update(Relaxed, Relaxed, |n| {
-                    (n != 0 && n < self.maximum.load(Relaxed)).then(|| n + 1)
+                    (n != 0 && n < self.limit()).then(|| n + 1)
                 }) {
                     Ok(_) => return Ok(count),
                     Err(0) => {}
@@ -191,7 +220,7 @@ impl<R: Registry> Bucket<R> {
                 if let Some(live) = users.0.get(&uid).filter(|n| n.load(Relaxed) != 0) {
                     return Ok(Some(live.clone()));
                 }
-                if self.maximum.load(Relaxed) == 0 {
+                if self.limit() == 0 {
                     return Err(28u32);
                 }
                 users.0.insert(uid, candidate.clone());
@@ -205,17 +234,31 @@ impl<R: Registry> Bucket<R> {
 }
 
 impl<R> Bucket<R> {
+    fn limit(&self) -> u32 {
+        self.maximum.load(Relaxed) as u32
+    }
     fn increment(&self, used: &AtomicU32) -> Result<()> {
-        used.try_update(Relaxed, Relaxed, |n| {
-            (n < self.maximum.load(Relaxed)).then(|| n + 1)
-        })
-        .map(|_| ())
-        .map_err(|_| 28)
+        used.try_update(Relaxed, Relaxed, |n| (n < self.limit()).then(|| n + 1))
+            .map(|_| ())
+            .map_err(|_| 28)
     }
 }
 
 #[must_use]
 pub struct Charges<R: Registry>(Vec<Charge<R>>);
+
+impl<R: Registry> Charges<R> {
+    /// A new resource owned by this exact creator and its original ancestors.
+    /// Partial acquisition rolls back on failure, including the leaf charge.
+    pub fn related(&self, kind: Kind) -> Result<Self> {
+        let mut charges = Vec::new();
+        charges.try_reserve_exact(self.0.len()).map_err(|_| 12u32)?;
+        for creator in &self.0 {
+            charges.push(creator.limits.acquire(kind, creator.uid)?);
+        }
+        Ok(Self(charges))
+    }
+}
 
 struct Charge<R: Registry> {
     limits: Arc<Limits<R>>,

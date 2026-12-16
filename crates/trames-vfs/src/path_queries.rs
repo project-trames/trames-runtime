@@ -333,7 +333,6 @@ impl Vfs {
                 special_supers: root.special_supers.clone(),
                 fuse_control: root.fuse_control.clone(),
                 boot_id: root.boot_id.clone(),
-                user_namespace_limits: Default::default(), // Resolved through publication.
                 keys: root.keys.clone(),
                 mount_policy: root.mount_policy.clone(),
                 nr_open: root.nr_open.clone(),

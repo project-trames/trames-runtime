@@ -48,6 +48,8 @@ pub(super) enum Control {
     Network(network::Control),
     NrOpen(DescriptorCeiling),
     Epoll(Arc<epoll::quota::Limits>),
+    InotifyEvents(Arc<core::sync::atomic::AtomicU32>),
+    InotifyUser(Arc<user_namespace::UserNamespaceLimits>, NamespaceKind),
     MapCount(trames_memory::MapCount),
     ThreadsMax(TaskLimit),
     Perf(perf::Setting, Arc<perf::Settings>),
@@ -103,6 +105,8 @@ impl Control {
             | Self::OverflowId(..)
             | Self::MountMax(_)
             | Self::Namei(..)
+            | Self::InotifyEvents(..)
+            | Self::InotifyUser(..)
             | Self::Epoll(_)
             | Self::MapCount(_)
             | Self::ThreadsMax(_)
@@ -202,7 +206,10 @@ impl Control {
                 }
                 limit.get() as u32
             }
-            Self::UserNamespaces(_, limit, kind) => limit.max_for(*kind),
+            Self::InotifyEvents(limit) => limit.load(Ordering::Relaxed),
+            Self::InotifyUser(limit, kind) | Self::UserNamespaces(_, limit, kind) => {
+                limit.max_for(*kind)
+            }
         };
         let bytes = format!("{value}\n").into_bytes();
         Ok(slice(&bytes, offset, count))
@@ -320,6 +327,8 @@ impl Control {
             | Self::Namei(..)
             | Self::MountMax(_)
             | Self::NrOpen(_)
+            | Self::InotifyEvents(..)
+            | Self::InotifyUser(..)
             | Self::UserNamespaces(..) => {
                 if !self.authorized(credentials, tgid) {
                     return Err(Errno(13));
@@ -349,7 +358,12 @@ impl Control {
                     {
                         limit.set(value)
                     }
-                    Self::UserNamespaces(_, limit, kind) if value <= i32::MAX as u32 => {
+                    Self::InotifyEvents(limit) if value <= i32::MAX as u32 => {
+                        limit.store(value, Ordering::Relaxed)
+                    }
+                    Self::InotifyUser(limit, kind) | Self::UserNamespaces(_, limit, kind)
+                        if value <= i32::MAX as u32 =>
+                    {
                         limit.set_for(*kind, value)
                     }
                     _ => return Err(Errno(22)),
@@ -480,6 +494,17 @@ impl Vfs {
             Some(Control::PtraceScope(self.pid_namespace().clone()))
         } else if path.as_ref() == THREADS_MAX && self.uses_pseudo(path) {
             Some(Control::ThreadsMax(self.task_limit.clone()))
+        } else if path.as_ref() == b"/proc/sys/fs/inotify/max_queued_events"
+            && self.uses_pseudo(path)
+        {
+            Some(Control::InotifyEvents(
+                self.next_open.inotify_events.clone(),
+            ))
+        } else if let Some(kind) = inotify::root_kind(path).filter(|_| self.uses_pseudo(path)) {
+            Some(Control::InotifyUser(
+                self.next_open.user_limits.clone(),
+                kind,
+            ))
         } else if let Some(kind) = NamespaceKind::at(path).filter(|_| self.uses_pseudo(path)) {
             Some(Control::UserNamespaces(
                 self.credentials.user_namespace.clone(),

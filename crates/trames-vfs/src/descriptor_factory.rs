@@ -50,6 +50,8 @@ pub(super) struct OpenIds {
     pub(super) uring_users:
         trames_shared::state::Catalog<trames_kernel_files::uring::resources::Users>,
     next: AtomicU64,
+    pub(super) user_limits: Arc<user_namespace::UserNamespaceLimits>,
+    pub(super) inotify_events: Arc<core::sync::atomic::AtomicU32>,
     pub(super) epoll_limits: Arc<epoll::quota::Limits>,
     pub(super) epolls: Arc<epoll_graph::Graph>,
 }
@@ -79,6 +81,12 @@ impl Default for OpenIds {
             next: AtomicU64::new(1),
             uring_users: Default::default(),
             pipe_users: trames_shared::state::Catalog::new(Default::default()),
+            user_limits: Arc::new(user_namespace::UserNamespaceLimits::initial(
+                (MAX_TASKS / 2) as u32,
+            )),
+            inotify_events: Arc::new(core::sync::atomic::AtomicU32::new(
+                trames_kernel_files::inotify::MAX_EVENTS as u32,
+            )),
             epoll_limits: Arc::default(),
             epolls: Arc::default(),
         }
@@ -506,7 +514,20 @@ impl DescriptorFactory {
         if flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {
             return Err(Errno(22));
         }
-        self.anonymous(flags, events::Anonymous::Inotify(Arc::default()))
+        let creator = self
+            .credentials
+            .user_namespace
+            .charge_owned(
+                &self.ids.user_limits,
+                user_namespace::NamespaceKind::InotifyInstances,
+                self.credentials.euid,
+            )
+            .map_err(|e| if e == Errno(28) { Errno(24) } else { e })?;
+        let instance = inotify::InotifyInstance::new(
+            creator,
+            self.ids.inotify_events.load(Ordering::Relaxed) as usize,
+        );
+        self.anonymous(flags, events::Anonymous::Inotify(Arc::new(instance)))
     }
     pub fn pipe(&self, flags: u32) -> Result<[u32; 2]> {
         self.pipe_with_output(flags, |_| Ok(()))
