@@ -3,11 +3,10 @@
 //! to the mount, membership and inode identities are independent of views.
 use super::{mounts::index, Node, Root, Vec, DIR, FILE};
 use alloc::{format, rc::Rc, vec};
-use trames_kernel::files::cgroup::{pids_limit, MAX_DEPTH, MAX_GROUPS, PIDS_FILES};
+use trames_kernel::files::cgroup::{pids_limit, PIDS_FILES};
 
 pub(super) const MAGIC: u64 = 0x63677270;
 const WIDTH: usize = 16;
-const _: () = assert!(MAX_GROUPS * WIDTH <= 4096);
 const BASE: &[(&str, u32)] = &[
     ("", 0o755),
     ("cgroup.procs", 0o644),
@@ -277,9 +276,6 @@ impl Domains {
         if self.groups[g].name.is_empty() {
             return Err(2);
         }
-        if self.ancestors(g).count() > MAX_DEPTH {
-            return Err(11);
-        }
         if PIDS_FILES.iter().any(|(file, _)| name == file.as_bytes())
             || self.child(dir, name).is_ok()
         {
@@ -290,8 +286,12 @@ impl Domains {
             .iter()
             .position(|v| v.name.is_empty() && Rc::strong_count(&v.pin) == 1)
             .unwrap_or(self.groups.len());
-        if i >= MAX_GROUPS {
-            return Err(11);
+        // Do not encode a local node in the adjacent mount's ID range.
+        if i >= super::mounts::WIDTH / WIDTH {
+            return Err(28);
+        }
+        if i == self.groups.len() {
+            self.groups.try_reserve(1).map_err(|_| 12u32)?;
         }
         self.serial += 1;
         let entry = Group {

@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Original-device hierarchical admission. Waiting requests consume no credit
 //! and park on the existing executor's deadline/configuration readiness.
+use crate::operation::{Exclusive, Gate};
 use crate::{Errno, Result};
 use alloc::sync::Arc;
 use core::time::Duration;
 use core::{sync::atomic::AtomicBool, sync::atomic::AtomicU64, sync::atomic::Ordering::Relaxed};
-use std::sync::Mutex;
 use trames_shared::prelude::*;
+use trames_shared::state::Slot;
 use trames_shared::time::Instant;
 use trames_shared::{IoSignal, IoSubscription, Readiness};
+#[path = "io/context.rs"]
 mod context;
 #[cfg(test)]
 mod interface_tests;
@@ -138,7 +140,8 @@ struct Stats {
     wios: AtomicU64,
 }
 struct Device {
-    policy: Mutex<Policy>,
+    admission: Exclusive,
+    policy: Slot<Policy>,
     limited: AtomicBool,
     stats: Stats,
     changed: Arc<Readiness>,
@@ -147,7 +150,8 @@ struct Device {
 impl Default for Device {
     fn default() -> Self {
         Self {
-            policy: Mutex::default(),
+            admission: Exclusive::default(),
+            policy: Slot::default(),
             limited: AtomicBool::new(false),
             stats: Stats::default(),
             changed: Arc::default(),
@@ -168,6 +172,18 @@ pub(super) struct Reference(alloc::sync::Weak<Device>);
 impl Reference {
     pub fn live(&self) -> bool {
         self.0.strong_count() != 0
+    }
+}
+pub(super) enum Blocked {
+    Admission(Arc<Gate>),
+    Credit(Wait),
+}
+impl Blocked {
+    fn into_wait(self) -> Arc<dyn trames_shared::ResourceWait> {
+        match self {
+            Self::Admission(gate) => gate,
+            Self::Credit(wait) => Arc::new(wait),
+        }
     }
 }
 pub(crate) struct Wait {
@@ -250,10 +266,7 @@ impl Group {
             .filter_map(|device| {
                 device
                     .policy
-                    .lock()
-                    .unwrap()
-                    .direction(write)
-                    .delay(bytes, now)
+                    .with(|policy| policy.direction(write).delay(bytes, now))
             })
             .max()
     }
@@ -265,47 +278,65 @@ impl Group {
         now: Instant,
     ) -> core::result::Result<Permit, Wait> {
         self.admit_with_clock(bytes, write, || now)
+            .map_err(|blocked| match blocked {
+                Blocked::Credit(wait) => wait,
+                Blocked::Admission(_) => panic!("unexpected competing admission"),
+            })
     }
     pub(super) fn admit_with_clock(
         self: &Arc<Self>,
         bytes: u64,
         write: bool,
         clock: impl FnOnce() -> Instant,
-    ) -> core::result::Result<Permit, Wait> {
-        let nodes: Vec<_> = self
+    ) -> core::result::Result<Permit, Blocked> {
+        let debited: Vec<_> = self
             .chain
             .iter()
             .enumerate()
-            .filter(|(_, device)| device.limited.load(Relaxed))
+            .filter_map(|(i, device)| device.limited.load(Relaxed).then_some(i))
             .collect();
-        // One stable lock order across hierarchical preflight and debit. No
-        // ancestor loses credit if a child cannot admit this actual backend IO.
-        let mut locks: Vec<_> = nodes
-            .iter()
-            .map(|(_, device)| device.policy.lock().unwrap())
-            .collect();
-        // Unlimited IO still records its exact original hierarchical stats,
-        // but has no token deadline for which a host clock is needed.
-        let now = (!nodes.is_empty()).then(clock);
-        if let Some(_delay) = locks
-            .iter_mut()
-            .filter_map(|policy| policy.direction(write).delay(bytes, now.unwrap()))
-            .max()
-        {
-            return Err(Wait {
-                group: self.clone(),
-                bytes,
-                write,
-                #[cfg(test)]
-                deadline: deadline(now.unwrap(), _delay),
-            });
-        }
-        for policy in &mut locks {
-            policy.direction(write).debit(bytes);
+        // Only another debit or reconfiguration can reduce credit. Reserve
+        // those operations in root-to-leaf order. A failed claim releases the
+        // entire prefix without a debit. No policy slot spans another node,
+        // clock access, allocation or a wake. Refunds and refills only add
+        // credit; permanent retirement disables the debit altogether.
+        if !debited.is_empty() {
+            let mut owners = Vec::with_capacity(debited.len());
+            for &i in &debited {
+                owners.push(
+                    self.chain[i]
+                        .admission
+                        .for_request()
+                        .map_err(Blocked::Admission)?,
+                );
+            }
+            let now = clock();
+            if let Some(_delay) = debited
+                .iter()
+                .filter_map(|&i| {
+                    self.chain[i]
+                        .policy
+                        .with(|policy| policy.direction(write).delay(bytes, now))
+                })
+                .max()
+            {
+                return Err(Blocked::Credit(Wait {
+                    group: self.clone(),
+                    bytes,
+                    write,
+                    #[cfg(test)]
+                    deadline: deadline(now, _delay),
+                }));
+            }
+            for &i in &debited {
+                self.chain[i]
+                    .policy
+                    .with(|policy| policy.direction(write).debit(bytes));
+            }
         }
         Ok(Permit {
             chain: self.chain.clone(),
-            debited: nodes.iter().map(|(index, _)| *index).collect(),
+            debited,
             bytes,
             write,
             completed: false,
@@ -350,39 +381,51 @@ impl Group {
             updates[index] = Some((value < unlimited).then_some(value));
         }
         let device = self.chain.last().expect("original IO group");
-        let mut policy = device.policy.lock().unwrap();
-        if !device.online.load(Relaxed) {
-            return Err(Errno(19));
-        }
+        let owner = device
+            .admission
+            .for_request()
+            .map_err(|gate| gate.pending())?;
         let now = Instant::now();
-        for (index, update) in updates.into_iter().enumerate() {
-            if let Some(rate) = update {
-                let direction = if index % 2 == 0 {
-                    &mut policy.read
-                } else {
-                    &mut policy.write
-                };
-                if index < 2 {
-                    direction.bytes.configure(rate, true, now);
-                } else {
-                    direction.operations.configure(rate, false, now);
+        device.policy.with(|policy| {
+            if !device.online.load(Relaxed) {
+                return Err(Errno(19));
+            }
+            for (index, update) in updates.into_iter().enumerate() {
+                if let Some(rate) = update {
+                    let direction = if index % 2 == 0 {
+                        &mut policy.read
+                    } else {
+                        &mut policy.write
+                    };
+                    if index < 2 {
+                        direction.bytes.configure(rate, true, now);
+                    } else {
+                        direction.operations.configure(rate, false, now);
+                    }
                 }
             }
-        }
-        device.limited.store(policy.limited(), Relaxed);
-        drop(policy);
+            device.limited.store(policy.limited(), Relaxed);
+            Ok(())
+        })?;
+        drop(owner);
         device.changed.notify_atomic();
         Ok(())
     }
     pub fn format_max(&self) -> String {
-        let policy = self
+        let rates = self
             .chain
             .last()
             .expect("original IO group")
             .policy
-            .lock()
-            .unwrap();
-        if !policy.limited() {
+            .with(|p| {
+                [
+                    p.read.bytes.rate,
+                    p.write.bytes.rate,
+                    p.read.operations.rate,
+                    p.write.operations.rate,
+                ]
+            });
+        if rates.iter().all(Option::is_none) {
             return String::new();
         }
         let text =
@@ -391,10 +434,10 @@ impl Group {
             "{}:{} rbps={} wbps={} riops={} wiops={}\n",
             DEVICE.0,
             DEVICE.1,
-            text(policy.read.bytes.rate),
-            text(policy.write.bytes.rate),
-            text(policy.read.operations.rate),
-            text(policy.write.operations.rate)
+            text(rates[0]),
+            text(rates[1]),
+            text(rates[2]),
+            text(rates[3])
         )
     }
     pub fn format_stat(&self) -> String {
@@ -415,10 +458,11 @@ impl Group {
     }
     pub fn retire_state(&self) {
         let device = self.chain.last().expect("original IO group");
-        let mut policy = device.policy.lock().unwrap();
-        device.online.store(false, Relaxed);
-        *policy = Policy::default();
-        device.limited.store(false, Relaxed);
+        device.policy.with(|policy| {
+            device.online.store(false, Relaxed);
+            *policy = Policy::default();
+            device.limited.store(false, Relaxed);
+        });
     }
     pub fn notify(&self) {
         let device = self.chain.last().expect("original IO group");
@@ -473,33 +517,25 @@ impl Permit {
             operations.fetch_add(1, Relaxed);
         }
         if bytes != self.bytes && !self.debited.is_empty() {
-            let now = clock();
-            for &index in &self.debited {
-                self.chain[index]
-                    .policy
-                    .lock()
-                    .unwrap()
-                    .direction(self.write)
-                    .refund(self.bytes - bytes, false, now);
-                self.chain[index].changed.notify_atomic();
-            }
+            self.refund(self.bytes - bytes, false, clock());
         }
         self.completed = true;
+    }
+    fn refund(&self, bytes: u64, operation: bool, now: Instant) {
+        for &index in &self.debited {
+            let device = &self.chain[index];
+            device
+                .policy
+                .with(|policy| policy.direction(self.write).refund(bytes, operation, now));
+            device.changed.notify_atomic();
+        }
     }
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        if !self.completed {
-            for &index in &self.debited {
-                self.chain[index]
-                    .policy
-                    .lock()
-                    .unwrap()
-                    .direction(self.write)
-                    .refund(self.bytes, true, Instant::now());
-                self.chain[index].changed.notify_atomic();
-            }
+        if !self.completed && !self.debited.is_empty() {
+            self.refund(self.bytes, true, Instant::now());
         }
     }
 }
@@ -508,11 +544,46 @@ impl Drop for Permit {
 mod tests {
     use super::*;
     #[test]
+    fn executor_releases_ancestors_and_retries_without_a_timer_or_a_partial_update() {
+        let parent = Group::new(None);
+        let child = Group::new(Some(&parent));
+        let sibling = Group::new(Some(&parent));
+        parent.set_max("253:1 riops=1").unwrap();
+        child.set_max("253:1 wiops=1").unwrap();
+        let target = Arc::new(Target::default());
+        assert!(target.set(child.clone()));
+        assert!(!target.set(child.clone()));
+        let _binding = target.scope();
+        let scope = crate::resource_io::Scope::enter();
+        let owner = child.chain.last().unwrap().admission.try_enter().unwrap();
+        let err = admit(1, false).err().unwrap();
+        let wait = trames_shared::ResourcePending::from_io(&err).unwrap();
+        assert!(!wait.ready() && wait.deadline().is_none());
+        let original = child.format_max();
+        assert_eq!(child.set_max("253:1 wiops=2 rbps=100"), Err(Errno(11)));
+        let config = scope.finish().unwrap();
+        assert!(!config.wait.ready());
+        assert_eq!(child.format_max(), original);
+        let now = Instant::now();
+        let mut other = admitted(&sibling, 1, false, now);
+        other.complete_at(1, now);
+        drop(owner);
+        assert!(wait.ready() && config.wait.ready());
+        child.set_max("253:1 wiops=2 rbps=100").unwrap();
+        assert!(child.format_max().contains("wiops=2"));
+        assert!(waiting(&child, 1, false, now).deadline > now);
+        admit(1, true).unwrap().unwrap().complete(1);
+        assert!(parent
+            .format_stat()
+            .contains("rbytes=1 wbytes=1 rios=1 wios=1"));
+    }
+
+    #[test]
     fn fully_completed_io_does_not_wait_for_an_unrelated_policy_update() {
         let group = Group::new(None);
         group.set_max("253:1 wiops=1").unwrap();
         let permit = admitted(&group, 4096, true, Instant::now());
-        let policy = group.chain.last().unwrap().policy.lock().unwrap();
+        let policy = group.chain.last().unwrap().admission.try_enter().unwrap();
         let (send, receive) = std::sync::mpsc::sync_channel(1);
         let worker = std::thread::spawn(move || {
             permit.complete(4096);

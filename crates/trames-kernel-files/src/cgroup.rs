@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Domain limits and control file ABI shared by Hosted and Guest cgroup v2.
 use crate::Errno;
-pub const MAX_GROUPS: usize = 128;
-pub const MAX_DEPTH: usize = 32;
 pub const PIDS_FILES: &[(&str, u32)] = &[
     ("pids.current", 0o444),
     ("pids.max", 0o644),

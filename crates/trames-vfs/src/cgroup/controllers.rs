@@ -306,11 +306,10 @@ impl Cgroups {
             .find(|&&id| self.available_controllers(id) & CPU != 0)
             .expect("root provides the CPU controller");
         let share = &self.groups[cpu].cpu.share;
-        {
-            let mut previous = task.share.borrow_mut();
-            if !Arc::ptr_eq(&previous, share) {
-                *previous = share.clone();
-            }
+        // Writers are serialized by the hierarchy. Readers only pin the
+        // original owner, then charge or schedule without holding its slot.
+        if !Arc::ptr_eq(&task.share.load(), share) {
+            task.share.replace(share.clone());
         }
         let bandwidth: Vec<_> = self.groups[&task.group()]
             .location
@@ -319,7 +318,7 @@ impl Cgroups {
             .filter_map(|id| self.groups[id].cpu.bandwidth.clone())
             .collect();
         let limited = !bandwidth.is_empty();
-        let mut previous = task.bandwidth.borrow_mut();
+        let previous = task.bandwidth.load();
         if previous.len() == bandwidth.len()
             && previous
                 .iter()
@@ -328,7 +327,7 @@ impl Cgroups {
         {
             return false;
         }
-        *previous = bandwidth.into();
+        task.bandwidth.replace(bandwidth.into());
         task.cpu_limited.store(limited, Ordering::Relaxed);
         true
     }

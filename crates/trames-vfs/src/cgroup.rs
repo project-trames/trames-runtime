@@ -4,7 +4,7 @@
 use super::*;
 use alloc::{collections::BTreeSet, sync::Weak};
 use core::{sync::atomic::AtomicBool, sync::atomic::AtomicU32};
-use trames_shared::state::WeakTarget;
+use trames_shared::state::{Slot, WeakTarget};
 
 mod controllers;
 mod io;
@@ -23,7 +23,7 @@ pub(crate) use io::{
 
 const ROOT: u64 = 5 << 32;
 const UNLIMITED: u32 = i32::MAX as u32;
-use trames_kernel_files::cgroup::{pids_limit, MAX_DEPTH, MAX_GROUPS, PIDS_FILES};
+use trames_kernel_files::cgroup::{pids_limit, PIDS_FILES};
 const FILES: &[(&str, u32)] = &[
     ("cgroup.procs", 0o644),
     ("cgroup.threads", 0o444),
@@ -60,7 +60,7 @@ impl Default for DeviceRules {
 /// A single snapshot serves device opens, mknod and effective queries.
 /// Hierarchy edits rebuild affected snapshots under the cgroup topology lock.
 pub(super) struct DeviceAccess {
-    effective: SharedCell<Arc<[Arc<bpf::Program>]>>,
+    effective: Slot<Arc<[Arc<bpf::Program>]>>,
 }
 impl DeviceAccess {
     pub(super) fn check(&self, mode: u32, rdev: u64, access: u32) -> Result<()> {
@@ -72,7 +72,7 @@ impl DeviceAccess {
         let major = ((rdev >> 8) & 0xfff) | ((rdev >> 32) & 0xfffff000);
         let minor = (rdev & 0xff) | ((rdev >> 12) & 0xffffff00);
         let context = [kind | (access << 16), major as u32, minor as u32];
-        if self.effective.borrow().iter().any(|p| !p.allows(context)) {
+        if self.effective.load().iter().any(|p| !p.allows(context)) {
             return Err(Errno(1));
         }
         Ok(())
@@ -162,10 +162,10 @@ struct Member {
     cpu_base: AtomicU64,
     cpus: AtomicU64,
     cpu_limited: AtomicBool,
-    bandwidth: SharedCell<Arc<[Arc<controllers::CpuBandwidth>]>>,
+    bandwidth: Slot<Arc<[Arc<controllers::CpuBandwidth>]>>,
     memory: Arc<trames_memory::CgroupMemoryTarget>,
     io: Arc<io::Target>,
-    share: SharedCell<Arc<CpuShare>>,
+    share: Slot<Arc<CpuShare>>,
     weighted: Arc<AtomicBool>,
     frozen: AtomicBool,
     acknowledged: AtomicBool,
@@ -315,7 +315,7 @@ impl CgroupTask {
         self.member
             .weighted
             .load(Ordering::Relaxed)
-            .then(|| self.member.share.borrow().clone())
+            .then(|| self.member.share.load())
     }
     pub fn resource_limited(&self) -> bool {
         self.member.cpu_limited.load(Ordering::Relaxed) || self.member.memory.above_high()
@@ -335,7 +335,7 @@ impl CgroupTask {
         }
         self.member
             .bandwidth
-            .borrow()
+            .load()
             .iter()
             .filter_map(|bandwidth| bandwidth.charge(now, elapsed))
             .chain(deadline)
@@ -837,9 +837,9 @@ impl Cgroups {
             Group {
                 device_rules: DeviceRules::default(),
                 devices: Arc::new(DeviceAccess {
-                    effective: SharedCell::new(
+                    effective: Slot::new(
                         parent
-                            .map(|id| self.groups[&id].devices.effective.borrow().clone())
+                            .map(|id| self.groups[&id].devices.effective.load())
                             .unwrap_or_default(),
                     ),
                 }),
@@ -1037,7 +1037,7 @@ impl Cgroups {
                     effective.extend(rules.programs.iter().cloned());
                 }
             }
-            *group.devices.effective.borrow_mut() = effective.into();
+            group.devices.effective.replace(effective.into());
         }
     }
     fn retained_dying(&self) -> BTreeSet<u64> {
@@ -1225,7 +1225,7 @@ impl DescriptorFactory {
                 group
                     .devices
                     .effective
-                    .borrow()
+                    .load()
                     .iter()
                     .map(|p| p.id)
                     .collect(),
@@ -1366,9 +1366,6 @@ impl Vfs {
             depth >= group.max_depth as usize || group.descendants >= group.max_descendants
         }) {
             return Err(Errno(11));
-        }
-        if cg.groups.len() + cg.dying.len() >= MAX_GROUPS || ancestors.len() > MAX_DEPTH {
-            return Err(Errno(28));
         }
         cg.add_group(
             path.key.clone(),
@@ -2559,9 +2556,9 @@ mod tests {
         create(&mut v, "sibling/c").unwrap();
     }
     #[test]
-    fn quotas_count_live_deleted_objects_and_release_them() {
+    fn open_removed_groups_do_not_cap_new_descendants() {
         let mut v = setup();
-        for i in 1..MAX_GROUPS {
+        for i in 1..=160 {
             v.mkdir_at(AT_FDCWD, format!("/sys/fs/cgroup/g{i}").as_bytes(), 0o755)
                 .unwrap();
         }
@@ -2569,14 +2566,13 @@ mod tests {
             .open_at(AT_FDCWD, b"/sys/fs/cgroup/g1/cgroup.procs", 2, 0)
             .unwrap();
         v.unlink_at(AT_FDCWD, b"/sys/fs/cgroup/g1", true).unwrap();
-        assert_eq!(
-            v.mkdir_at(AT_FDCWD, b"/sys/fs/cgroup/new", 0o755),
-            Err(Errno(28))
-        );
+        v.mkdir_at(AT_FDCWD, b"/sys/fs/cgroup/new", 0o755).unwrap();
+        assert_eq!(v.cgroups.borrow().groups.len(), 161);
+        assert_eq!(v.cgroups.borrow().dying.len(), 1);
         assert_eq!(v.write(fd, b"0"), Err(Errno(19)));
         v.close(fd).unwrap();
-        v.mkdir_at(AT_FDCWD, b"/sys/fs/cgroup/new", 0o755).unwrap();
-        assert_eq!(v.cgroups.borrow().groups.len(), MAX_GROUPS);
+        v.mkdir_at(AT_FDCWD, b"/sys/fs/cgroup/g1", 0o755).unwrap();
+        assert_eq!(v.cgroups.borrow().groups.len(), 162);
         assert!(v.cgroups.borrow().dying.is_empty());
     }
     #[test]
@@ -2652,13 +2648,19 @@ mod tests {
         let mut v = setup();
         let before = v.capacity();
         let mut path = b"/sys/fs/cgroup".to_vec();
-        for _ in 0..MAX_DEPTH {
+        for _ in 0..64 {
             path.extend_from_slice(b"/x");
             v.mkdir_at(AT_FDCWD, &path, 0o755).unwrap();
         }
+        let limit = v
+            .open_at(AT_FDCWD, b"/sys/fs/cgroup/cgroup.max.depth", 2, 0)
+            .unwrap();
+        v.write(limit, b"64").unwrap();
         path.extend_from_slice(b"/x");
-        assert_eq!(v.mkdir_at(AT_FDCWD, &path, 0o755), Err(Errno(28)));
+        assert_eq!(v.mkdir_at(AT_FDCWD, &path, 0o755), Err(Errno(11)));
         assert_eq!(v.stat_at(AT_FDCWD, &path), Err(Errno(2)));
+        v.write(limit, b"max").unwrap();
+        v.mkdir_at(AT_FDCWD, &path, 0o755).unwrap();
         assert_eq!(v.capacity().used_bytes, before.used_bytes);
         assert_eq!(v.capacity().nodes_used, before.nodes_used);
     }

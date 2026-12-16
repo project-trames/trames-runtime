@@ -56,6 +56,33 @@ static int newapi(void){
     check(!um("a"));
     return 0;
 }
+static int hierarchy(void){
+    char group[]="a/g000";
+    for(int i=0;i<300;i++){
+        group[3]='0'+i/100;
+        group[4]='0'+i/10%10;
+        group[5]='0'+i%10;
+        check(!mk(group));
+    }
+    char path[160]="a/g299";
+    for(int depth=0;depth<64;depth++){
+        path[6+2*depth]='/';
+        path[7+2*depth]='x';
+        check(!mk(path));
+    }
+    long fd=open(path,0x10000);
+    check(fd>=0);
+    long procs=openat(fd,"cgroup.procs",0);
+    check(procs>=0 && call(63,procs,buf,sizeof(buf))==0);
+    closefd(procs);
+    closefd(fd);
+    for(int depth=64;depth>0;depth--){
+        check(!rm(path));
+        path[6+2*(depth-1)]=0;
+    }
+    check(!rm(path) && !mk(path));
+    return 0;
+}
 static int lifecycle(void){
     check(get("/proc/self/cgroup","0::/\n"));
     check(get("a/cgroup.procs","1\n")&&get("a/cgroup.threads","1\n"));
@@ -144,7 +171,10 @@ static int launch_policy(void){
     word limits[2]={8192,16384},prev[2],next[2]={4096,4096};
     check(!four(134,10,a,0,8)&&!four(134,12,ignore,0,8));
     for(int i=4;i<=8;i+=4){
-        check(!four(261,0,i,limits,prev)&&prev[0]==0&&prev[1]==0);
+        word initial[2];
+        check(!call(163,i,initial,0));
+        if(i==4)check(initial[0]==0&&initial[1]==~0UL);
+        check(!four(261,0,i,limits,prev)&&prev[0]==initial[0]&&prev[1]==initial[1]);
         check(!call(163,i,prev,0)&&prev[0]==8192&&prev[1]==16384);
     }
     word args[11]={[0]=(1UL<<33)|(1UL<<32),[4]=17};
@@ -223,6 +253,7 @@ int main(int argc,char **argv){
         return 251;
     }
     switch(test){
+        case 'h':return hierarchy();
         case 'l':return lifecycle();
         case 'i':return inherited();
         case 'p':return limits();

@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Original task IO ownership, captured before an asynchronous request moves.
 use super::{Group, Permit};
-use crate::SharedCell;
 use alloc::{rc::Rc, sync::Arc};
 use core::{cell::RefCell, marker::PhantomData};
 use trames_shared::io;
+use trames_shared::state::Slot;
 use trames_shared::time::Instant;
 
 #[derive(Default)]
-pub(crate) struct Target(SharedCell<Option<Arc<Group>>>);
+pub(crate) struct Target(Slot<Option<Arc<Group>>>);
 #[derive(Clone)]
 enum Binding {
     Live(Arc<Target>),
@@ -17,7 +17,7 @@ enum Binding {
 impl Binding {
     fn group(&self) -> Option<Arc<Group>> {
         match self {
-            Self::Live(target) => target.0.borrow().as_ref().and_then(Group::online),
+            Self::Live(target) => target.0.load().as_ref().and_then(Group::online),
             Self::Frozen(group) => group.as_ref().and_then(Group::online),
         }
     }
@@ -25,7 +25,7 @@ impl Binding {
         match self {
             Self::Live(target) => target
                 .0
-                .borrow()
+                .load()
                 .as_ref()
                 .is_some_and(|group| group.limited()),
             Self::Frozen(group) => group.as_ref().is_some_and(|group| group.limited()),
@@ -55,15 +55,18 @@ impl Drop for Scope {
 }
 impl Target {
     pub fn set(&self, group: Arc<Group>) -> bool {
-        let mut current = self.0.borrow_mut();
-        if current
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, &group))
-        {
-            return false;
-        }
-        *current = Some(group);
-        true
+        let mut next = Some(group);
+        self.0.with(|current| {
+            if current
+                .as_ref()
+                .zip(next.as_ref())
+                .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+            {
+                return false;
+            }
+            core::mem::swap(current, &mut next);
+            true
+        })
     }
     pub fn scope(self: &Arc<Self>) -> Scope {
         Scope::enter(Binding::Live(self.clone()))
@@ -91,7 +94,7 @@ pub(crate) fn admit(bytes: u64, write: bool) -> io::Result<Option<Permit>> {
         .map(|group| {
             group
                 .admit_with_clock(bytes, write, Instant::now)
-                .map_err(|wait| trames_shared::ResourcePending::io_error(Arc::new(wait)))
+                .map_err(|wait| trames_shared::ResourcePending::io_error(wait.into_wait()))
         })
         .transpose()
 }

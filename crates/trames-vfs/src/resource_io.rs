@@ -50,12 +50,26 @@ impl crate::operation::Gate {
             self.try_enter().ok_or_else(|| self.pending())
         }
     }
-    #[cfg(target_os = "none")]
     pub(crate) fn pending(self: &Arc<Self>) -> Errno {
         memory_error(trames_memory::PageWait::resource(self.clone()).fault(0))
     }
 }
 impl crate::operation::Exclusive {
+    /// IO can suspend before its first effect. Direct Hosted embedders
+    /// without a request frame still need synchronous ownership.
+    pub(crate) fn for_request(
+        &self,
+    ) -> core::result::Result<crate::operation::Claim<'_>, Arc<crate::operation::Gate>> {
+        if let Some(owner) = self.try_enter() {
+            return Ok(owner);
+        }
+        #[cfg(not(target_os = "none"))]
+        if CURRENT.with(|current| current.borrow().is_none()) {
+            return Ok(self.enter_blocking());
+        }
+        self.enter()
+    }
+
     pub(crate) fn for_caller(&self) -> crate::Result<crate::operation::Claim<'_>> {
         #[cfg(not(target_os = "none"))]
         {

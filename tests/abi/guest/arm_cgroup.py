@@ -9,7 +9,7 @@ import tempfile
 from arm_debian import LD, LIB, bundle, run, userspace
 
 CASES = {
-    'v': 'readonly', 'n': 'descriptor', 'l': 'membership', 'i': 'inheritance',
+    'h': 'hierarchy', 'v': 'readonly', 'n': 'descriptor', 'l': 'membership', 'i': 'inheritance',
     'p': 'limits', 'g': 'stale', 'a': 'aliases', 'c': 'clone-into', 'w': 'io', 'e': 'exec-fd', 's': 'launch-policy', 't': 'threads',
 }
 # Only mount read-only views. Never migrate native tasks or change host limits.

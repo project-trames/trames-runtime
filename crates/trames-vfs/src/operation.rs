@@ -61,7 +61,6 @@ impl Drop for Permit {
         self.0.changed.notify_atomic();
     }
 }
-#[cfg(target_os = "none")]
 impl trames_shared::ResourceWait for Gate {
     fn ready(&self) -> bool {
         Gate::ready(self)

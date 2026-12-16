@@ -25,6 +25,9 @@ mod fs_registry;
 #[path = "../../../../crates/trames-vfs/src/overlay/copies.rs"]
 mod overlay_copies;
 use trames_kernel::files::terminal::devpts;
+mod cgroup;
+#[path = "../../../../crates/trames-vfs/src/cgroup/io.rs"]
+mod cgroup_io;
 mod fuse_inode;
 mod identity;
 mod inotify;
@@ -360,6 +363,7 @@ fn driver_handover() {
 
 fn transaction() -> Result<(), u32> {
     private_store::check();
+    cgroup::check();
     retry_handover();
     driver_handover();
     page_index();
