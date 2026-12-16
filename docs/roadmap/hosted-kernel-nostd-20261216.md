@@ -149,6 +149,8 @@
 
 [第 349 批](../validation/common-kernel-hosted-epoll-admission-20261216.md)epoll 和 Unix bind 共享可恢复的操作许可，嵌套修改按实际争用对象唤醒。监视项按创建者 UID 计费并在最后关闭时回收，移除每实例 1,024 项限制。
 
+[第 350 批](../validation/common-kernel-hosted-task-publication-20261216.md)生产凭据、进程映像、任务命名空间、UTS 名称和 Landlock 规则迁入共享状态设施。pidfd 捕获后再次核对进程版本，命名空间配额在目录重试之外计费。两个裸目标的完整 VFS 各剩 227 条编译错误。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
