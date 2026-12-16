@@ -131,6 +131,8 @@
 
 [第 340 批](../validation/common-kernel-hosted-network-locks-20261216.md)Guest 在变更网络对象前登记等待，拓扑、规则、连接跟踪和抓包接收复用原有内核实现。两种裸目标的网络诊断各剩 7 条。
 
+[第 341 批](../validation/common-kernel-hosted-network-egress-20261216.md)原有 trames-net 已在 x86_64 和 AArch64 裸目标生成库，外部端点通过宿主回环验证，跨虚拟机联网仍待接入。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
