@@ -2,7 +2,7 @@
 //! FASYNC state belongs to an OFD, not its numeric descriptor or a coordinator.
 use super::*;
 use alloc::sync::Weak;
-use std::sync::Mutex;
+use trames_shared::state::Slot;
 
 pub trait AsyncOwner: Send + Sync {
     fn identity(&self) -> (u32, u32);
@@ -48,92 +48,94 @@ pub trait TaskSignal: Send + Sync {
 }
 #[derive(Default)]
 pub(super) struct AsyncState {
-    settings: Mutex<Settings>,
-    observer: Mutex<Option<Observer>>,
+    settings: Slot<Settings>,
 }
 #[derive(Default)]
 struct Settings {
     owner: Option<Arc<dyn AsyncOwner>>,
     kind: u32,
     signal: u32,
-    fd: u32,
 }
-struct Observer {
-    _wake: Arc<dyn IoWake>,
-    _signal: Arc<IoSignal>,
+pub(super) struct Observer {
+    status: Weak<fd_status::MutableStatus>,
+    number: u32,
+    target: direct_io::WatchResource,
+    previous: Slot<(u16, [u64; 2])>,
+    signal: Arc<IoSignal>,
     _subscriptions: Vec<IoSubscription>,
 }
-struct Wake {
-    state: Weak<AsyncState>,
-    target: direct_io::WatchResource,
-    previous: Mutex<(u16, [u64; 2])>,
-}
-impl IoWake for Wake {
+impl IoWake for Observer {
     fn wake_io(&self, signal: &Arc<IoSignal>) {
         signal.reset();
-        let (Some(state), Some(fd)) = (self.state.upgrade(), self.target.resolve()) else {
-            return;
-        };
-        let (ready, epoch) = fd.peek_poll(5);
-        let mut previous = self.previous.lock().unwrap();
-        let mut changed = ready & !previous.0;
-        if epoch[0] != previous.1[0] {
-            changed |= ready & 3;
-        }
-        if epoch[1] != previous.1[1] {
-            changed |= ready & 4;
-        }
-        *previous = (ready, epoch);
-        drop(previous);
-        if changed == 0 {
-            return;
-        }
-        let settings = state.settings.lock().unwrap();
-        let owner = settings.owner.clone();
-        let number = settings.signal;
-        let fd = settings.fd;
-        drop(settings);
-        if let Some(owner) = owner {
-            // POLL_IN/POLL_OUT/POLL_HUP are positive si_codes, and si_band is
-            // the Linux poll event mask. A zero F_SETSIG uses ordinary SIGIO.
-            owner.signal(number, fd, changed as u32);
-        }
+        self.sample();
     }
 }
-impl AsyncState {
-    pub(super) fn enable(
-        self: &Arc<Self>,
-        fd: &DirectFd,
+impl Observer {
+    pub(super) fn new(
+        status: Weak<fd_status::MutableStatus>,
         number: u32,
-        enabled: bool,
-    ) -> Result<()> {
-        let mut observer = self.observer.lock().unwrap();
-        if !enabled {
-            let old = observer.take();
-            drop(observer);
-            drop(old);
-            return Ok(());
-        }
+        fd: &DirectFd,
+    ) -> Result<Arc<Self>> {
         if !fd.supports_async() {
             return Err(Errno(95));
         }
-        if observer.is_some() {
-            return Ok(());
+        let previous = Slot::new(fd.peek_poll(5));
+        Ok(Arc::new_cyclic(|observer: &Weak<Self>| {
+            let signal = IoSignal::new(0, observer.clone());
+            let subscriptions = fd.subscribe(&signal);
+            Self {
+                status,
+                number,
+                target: direct_io::WatchResource::notification(fd),
+                previous,
+                signal,
+                _subscriptions: subscriptions,
+            }
+        }))
+    }
+    pub(super) fn activate(&self) {
+        // A wake before publication could not observe a live registration.
+        self.wake_io(&self.signal);
+    }
+    fn sample(&self) {
+        let Some(status) = self.status.upgrade() else {
+            return;
+        };
+        let active = || {
+            status
+                .current()
+                .is_some_and(|observer| core::ptr::eq(observer.as_ref(), self))
+        };
+        if !active() {
+            return;
         }
-        self.settings.lock().unwrap().fd = number;
-        let wake: Arc<dyn IoWake> = Arc::new(Wake {
-            state: Arc::downgrade(self),
-            target: direct_io::WatchResource::notification(fd),
-            previous: Mutex::new(fd.peek_poll(5)),
+        let Some(fd) = self.target.resolve() else {
+            return;
+        };
+        let (ready, epoch) = fd.peek_poll(5);
+        let changed = self.previous.with(|previous| {
+            let mut changed = ready & !previous.0;
+            if epoch[0] != previous.1[0] {
+                changed |= ready & 3;
+            }
+            if epoch[1] != previous.1[1] {
+                changed |= ready & 4;
+            }
+            *previous = (ready, epoch);
+            changed
         });
-        let signal = IoSignal::new(0, Arc::downgrade(&wake));
-        let subscriptions = fd.subscribe(&signal);
-        *observer = Some(Observer {
-            _wake: wake,
-            _signal: signal,
-            _subscriptions: subscriptions,
-        });
-        Ok(())
+        if changed == 0 || !active() {
+            return;
+        }
+        let Some(state) = status.asynchronous.get() else {
+            return;
+        };
+        let (owner, number) = state.settings.with(|s| (s.owner.clone(), s.signal));
+        if let Some(owner) = owner {
+            // A zero F_SETSIG uses ordinary SIGIO. Owner code may re-enter
+            // this OFD, change its owner or remove the registration.
+            owner.signal(number, self.number, changed as u32);
+        }
     }
 }
 impl FdFlags {
@@ -160,11 +162,10 @@ impl fd_status::StatusFlags {
             Some(owners.resolve(kind, pid)?)
         };
         let state = self.async_state();
-        let old = {
-            let mut settings = state.settings.lock().unwrap();
+        let old = state.settings.with(|settings| {
             settings.kind = kind;
             core::mem::replace(&mut settings.owner, owner)
-        };
+        });
         drop(old);
         Ok(())
     }
@@ -173,49 +174,22 @@ impl fd_status::StatusFlags {
             return Err(Errno(9));
         }
         let state = self.async_state();
-        let (kind, owner) = {
-            let settings = state.settings.lock().unwrap();
-            (settings.kind, settings.owner.clone())
-        };
+        let (kind, owner) = state.settings.with(|s| (s.kind, s.owner.clone()));
         let (kind, pid) = owner.map_or((kind, 0), |owner| owner.identity());
         Ok((kind, owners.visible(pid)))
     }
     pub(super) fn set_owner_signal(&self, number: u32) {
-        self.async_state().settings.lock().unwrap().signal = number;
+        self.async_state().settings.with(|s| s.signal = number);
     }
     pub(super) fn owner_signal(&self) -> u32 {
-        self.async_state().settings.lock().unwrap().signal
-    }
-}
-impl FdFlags {
-    pub fn set_async(&self, fds: &DirectFds, fd: u32, enabled: bool) -> Result<u64> {
-        let target = fds
-            .get(fd)
-            .ok_or_else(|| self.get(fd).err().unwrap_or(Errno(95)))?;
-        target.set_async(fd, enabled)
-    }
-    pub fn set_status(&self, fds: &DirectFds, fd: u32, flags: u32) -> Result<u64> {
-        let status = self.with_flags(fd, |status, _| Ok(status.clone()))?;
-        {
-            // Only this OFD's status/list invariant needs a lock. GETFL and
-            // ordinary byte I/O keep their original atomic flags reads.
-            let _update = status.lock_update();
-            if status.get() & O_PATH != 0 {
-                return Err(Errno(9));
-            }
-            if (status.get() | flags) & 0x2000 == 0 {
-                status.store_locked(flags);
-                return Ok(0);
-            }
-        }
-        let target = fds.get(fd).ok_or(Errno(95))?;
-        target.set_status(fd, flags)
+        self.async_state().settings.with(|s| s.signal)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     struct Owner(Mutex<Vec<(u32, u32, u32)>>);
     impl AsyncOwner for Owner {
         fn identity(&self) -> (u32, u32) {
@@ -305,6 +279,45 @@ mod tests {
         );
         assert_eq!(accepted.short(fd, 4, 0x2000, &vfs.credentials), Ok(0));
         assert_eq!(vfs.flags(alias).unwrap() & 0x2000, 0);
+    }
+    #[test]
+    fn racing_aliases_publish_one_observer_and_stale_wakes_cannot_signal_the_new_fd() {
+        let mut v = Vfs::default();
+        let [reader, writer] = v.pipe(0).unwrap();
+        let alias = v.dup(reader, 0, false).unwrap();
+        let owner = Arc::new(Owner(Mutex::default()));
+        let flags = v.fd_flags_snapshot();
+        let status = flags.with_flags(reader, |s, _| Ok(s.clone())).unwrap();
+        status.set_owner(1, 42, &Routes(owner.clone())).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for fd in [reader, alias] {
+                let (flags, barrier) = (&flags, &barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    flags.fcntl(fd, 4, 0x2000).unwrap();
+                });
+            }
+        });
+        let old = status.observer().unwrap();
+        let other = if old.number == reader { alias } else { reader };
+        flags.fcntl(other, 4, 0x2000).unwrap();
+        assert!(Arc::ptr_eq(&old, &status.observer().unwrap()));
+        v.write(writer, b"a").unwrap();
+        assert_eq!(*owner.0.lock().unwrap(), vec![(0, old.number, 1)]);
+        assert_eq!(v.read(reader, 1).unwrap(), b"a");
+        // Retain the old subscribed observer, as an in-flight wake would.
+        flags.fcntl(reader, 4, 0).unwrap();
+        assert!(status.observer().is_none());
+        flags.fcntl(other, 4, 0x2000).unwrap();
+        v.write(writer, b"b").unwrap();
+        old.signal.notify();
+        assert_eq!(
+            *owner.0.lock().unwrap(),
+            vec![(0, old.number, 1), (0, other, 1)]
+        );
+        flags.fcntl(other, 4, 0).unwrap();
+        assert_eq!(status.get() & 0x2000, 0);
     }
     #[test]
     fn async_pipe_observes_repeated_events_shares_ofd_state_and_stops_on_disable() {

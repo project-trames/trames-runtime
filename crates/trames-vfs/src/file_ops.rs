@@ -298,7 +298,7 @@ impl Vfs {
                     .ok_or(Errno(5));
             }
         }
-        let mut o = descriptor.open.borrow_mut();
+        let o = descriptor.open.borrow();
         if let Some(kind) = o.node.as_ref().and_then(|n| n.simple_device) {
             return o.simple_read(kind, count);
         }
@@ -379,7 +379,7 @@ impl Vfs {
         if o.namespace.is_some() {
             return Err(Errno(22));
         }
-        if let Some(anonymous) = &mut o.anonymous {
+        if let Some(anonymous) = &o.anonymous {
             return anonymous.read(count);
         }
         if let Some(bridge) = &o.bridge {
@@ -440,7 +440,7 @@ impl Vfs {
         descriptor: &Descriptor,
         bytes: &[u8],
     ) -> Result<usize> {
-        let mut o = descriptor.open.borrow_mut();
+        let o = descriptor.open.borrow();
         if let Some(kind) = o.node.as_ref().and_then(|n| n.simple_device) {
             return o.simple_write(kind, bytes);
         }
@@ -475,7 +475,7 @@ impl Vfs {
         if o.namespace.is_some() {
             return Err(Errno(22));
         }
-        if let Some(anonymous) = &mut o.anonymous {
+        if let Some(anonymous) = &o.anonymous {
             return anonymous.write(bytes);
         }
         if let Some(bridge) = &o.bridge {

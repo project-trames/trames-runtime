@@ -47,6 +47,7 @@ mod region_layout;
 mod resource_io;
 #[path = "../../../../crates/trames-vfs/src/shared_account.rs"]
 mod shared_account;
+mod status;
 mod stream;
 #[path = "../../../../crates/trames-memory/src/hardware_writes/writers.rs"]
 mod writers;
@@ -135,6 +136,7 @@ pub extern "C" fn kernel_probe() -> u32 {
     arena::isolated(memory::fork);
     arena::isolated(memory::alias);
     arena::isolated(memory::shared_file);
+    arena::isolated(status::probe);
     arena::isolated(file_position);
     arena::isolated(file_bytes);
     arena::isolated(store_transactions);

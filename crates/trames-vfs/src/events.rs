@@ -204,7 +204,7 @@ impl Anonymous {
             }
         }
     }
-    pub(super) fn read(&mut self, count: usize) -> Result<Vec<u8>> {
+    pub(super) fn read(&self, count: usize) -> Result<Vec<u8>> {
         if let Self::Userfault(file) = self {
             return file.read(count).map_err(Errno);
         }
@@ -237,7 +237,7 @@ impl Anonymous {
             | Self::Uring(_) => Err(Errno(22)),
         }
     }
-    pub(super) fn write(&mut self, bytes: &[u8]) -> Result<usize> {
+    pub(super) fn write(&self, bytes: &[u8]) -> Result<usize> {
         let Self::Event(counter) = self else {
             return Err(Errno(22));
         };

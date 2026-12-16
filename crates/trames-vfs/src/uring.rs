@@ -1006,8 +1006,8 @@ mod original_tests {
             // Exercise an intentionally opaque original rather than granting
             // body authority by reconstructing it from shared metadata.
             let descriptor = v.descriptor(fd).unwrap();
-            let open = OpenHandle::Owner(Arc::new(SharedCell::new(
-                OpenDescription::shared_projection(descriptor.open.borrow().shared.clone()),
+            let open = OpenHandle::Owner(Arc::new(OpenDescription::shared_projection(
+                descriptor.open.borrow().shared.clone(),
             )));
             let weak = open.downgrade();
             v.fds.insert(

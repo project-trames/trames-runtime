@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Shared OFD status and per-descriptor bits resolved through live membership.
 use super::*;
+mod update;
 pub(super) use trames_kernel_files::status::write_sync;
 #[cfg(test)]
 use trames_kernel_files::status::CHANGEABLE;
 use trames_kernel_files::status::{Status, O_ASYNC};
 pub(super) use trames_kernel_files::CloseOnExec;
+use update::Request;
 
 pub(super) fn mark_cloexec_range<'a>(
     first: u32,
@@ -27,10 +29,14 @@ pub(super) fn mark_cloexec_range<'a>(
 pub(super) struct StatusFlags {
     mutable: Arc<MutableStatus>,
 }
-struct MutableStatus {
-    bits: Status,
-    update: std::sync::Mutex<()>,
-    asynchronous: trames_shared::Published<Arc<async_io::AsyncState>>,
+pub(super) struct MutableStatus {
+    publication: update::Publication<async_io::Observer>,
+    pub(super) asynchronous: trames_shared::Published<Arc<async_io::AsyncState>>,
+}
+impl MutableStatus {
+    pub(super) fn current(&self) -> Option<Arc<async_io::Observer>> {
+        self.publication.current()
+    }
 }
 /// One accepted original descriptor for controls needing inode/credential data.
 /// This has no Files root and never resolves a numeric FD after acceptance.
@@ -95,7 +101,7 @@ impl DescriptorControl {
             .ioctl(fd, request, argument, memory, owners)
     }
 
-    fn change_async(open: &Arc<SharedOpenDescription>, fd: u32, enabled: bool) -> Result<bool> {
+    fn async_target(open: &Arc<SharedOpenDescription>) -> Result<Option<DirectFd>> {
         // Linux F_SETFL ignores FASYNC for files lacking an fasync operation.
         // Resolve readiness only when a supported endpoint changes registration.
         if let Some(events::SharedControl::Fuse(file)) = &open.control {
@@ -118,13 +124,14 @@ impl DescriptorControl {
                     )
                 )
             {
-                return Ok(false);
+                return Ok(None);
             }
             return Err(Errno(95));
         }
-        let target = SharedFd::new(open.clone()).direct_poll().ok_or(Errno(95))?;
-        open.flags.async_state().enable(&target, fd, enabled)?;
-        Ok(true)
+        SharedFd::new(open.clone())
+            .direct_poll()
+            .map(Some)
+            .ok_or(Errno(95))
     }
 
     pub fn flags(&self) -> u32 {
@@ -163,15 +170,12 @@ impl DescriptorControl {
                 Ok(0)
             }
             4 => {
-                let _update = flags.lock_update();
-                check_status(&open, credentials, argument as u32)?;
-                let mut requested = argument as u32;
-                if (flags.get() ^ requested) & O_ASYNC != 0
-                    && !Self::change_async(&open.shared, fd, requested & O_ASYNC != 0)?
-                {
-                    requested &= !O_ASYNC;
-                }
-                flags.store_locked(requested);
+                flags.update(
+                    fd,
+                    Request::Flags(argument as u32),
+                    || authorize_noatime(&open, credentials),
+                    || Self::async_target(&open.shared),
+                )?;
                 Ok(0)
             }
             _ => Err(Errno(22)),
@@ -252,15 +256,12 @@ impl<O: AsyncOwners> Resource for Bound<'_, O> {
                 match change {
                     Change::Cloexec(on) => status.cloexec.set(on),
                     Change::Nonblocking(on) => open.flags.nonblocking(on)?,
-                    Change::Async(enabled) => {
-                        let _update = open.flags.lock_update();
-                        if (open.flags.get() & O_ASYNC != 0) != enabled {
-                            if !DescriptorControl::change_async(open, fd, enabled)? {
-                                return Err(Errno(25));
-                            }
-                            open.flags.set_async(enabled);
-                        }
-                    }
+                    Change::Async(enabled) => open.flags.update(
+                        fd,
+                        Request::Async(enabled),
+                        || unreachable!(),
+                        || DescriptorControl::async_target(open),
+                    )?,
                     _ => unreachable!(),
                 }
                 Ok(())
@@ -336,15 +337,19 @@ pub(super) fn check_status(
     flags: u32,
 ) -> Result<()> {
     if flags & O_NOATIME != 0 && open.flags.get() & O_NOATIME == 0 {
-        let (uid, gid) = open.metadata_node().map_or(open.owner, |node| {
-            let n = node.borrow();
-            open.mount.as_ref().map_or((n.uid, n.gid), |m| {
-                mounts::idmap::Ids::from_mount(&m.identity).owner(n.uid, n.gid)
-            })
-        });
-        if credentials.fsuid != uid && !credentials.inode_cap(capabilities::FOWNER, uid, gid) {
-            return Err(Errno(1));
-        }
+        authorize_noatime(open, credentials)?;
+    }
+    Ok(())
+}
+fn authorize_noatime(open: &OpenDescription, credentials: &Credentials) -> Result<()> {
+    let (uid, gid) = open.metadata_node().map_or(open.owner, |node| {
+        let n = node.borrow();
+        open.mount.as_ref().map_or((n.uid, n.gid), |m| {
+            mounts::idmap::Ids::from_mount(&m.identity).owner(n.uid, n.gid)
+        })
+    });
+    if credentials.fsuid != uid && !credentials.inode_cap(capabilities::FOWNER, uid, gid) {
+        return Err(Errno(1));
     }
     Ok(())
 }
@@ -362,8 +367,7 @@ impl From<u32> for StatusFlags {
     fn from(flags: u32) -> Self {
         Self {
             mutable: Arc::new(MutableStatus {
-                bits: Status::new(flags),
-                update: Default::default(),
+                publication: update::Publication::new(flags),
                 asynchronous: Default::default(),
             }),
         }
@@ -371,7 +375,7 @@ impl From<u32> for StatusFlags {
 }
 impl StatusFlags {
     pub(super) fn get(&self) -> u32 {
-        self.mutable.bits.get()
+        self.mutable.publication.bits.get()
     }
     pub(super) fn async_state(&self) -> Arc<async_io::AsyncState> {
         self.mutable
@@ -379,28 +383,40 @@ impl StatusFlags {
             .get_or_publish(Arc::default)
             .clone()
     }
-    pub(super) fn set_async(&self, enabled: bool) {
-        self.mutable.bits.set_async(enabled);
-    }
-    pub(super) fn set(&self, flags: u32) -> Result<()> {
-        if self.mutable.bits.path_only() {
-            return Err(Errno(9));
+    fn update(
+        &self,
+        fd: u32,
+        request: Request,
+        authorize: impl FnOnce() -> Result<()>,
+        target: impl FnOnce() -> Result<Option<DirectFd>>,
+    ) -> Result<()> {
+        let installed = self.mutable.publication.apply(request, authorize, || {
+            target()?
+                .map(|target| async_io::Observer::new(Arc::downgrade(&self.mutable), fd, &target))
+                .transpose()
+        })?;
+        if let Some(observer) = installed {
+            observer.activate();
         }
-        let _update = self.lock_update();
-        self.store_locked(flags);
         Ok(())
     }
-    pub(super) fn lock_update(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.mutable.update.lock().unwrap()
+    #[cfg(test)]
+    pub(super) fn observer(&self) -> Option<Arc<async_io::Observer>> {
+        self.mutable.current()
     }
-    pub(super) fn store_locked(&self, flags: u32) {
-        self.mutable.bits.replace(flags);
+    #[cfg(test)]
+    fn set(&self, flags: u32) -> Result<()> {
+        self.update(0, Request::Flags(flags), || Err(Errno(1)), || Ok(None))
     }
     pub(super) fn nonblocking(&self, enabled: bool) -> Result<()> {
         self.swap_nonblocking(enabled).map(drop)
     }
     pub(super) fn swap_nonblocking(&self, enabled: bool) -> Result<u32> {
-        self.mutable.bits.swap_nonblocking(enabled).ok_or(Errno(9))
+        self.mutable
+            .publication
+            .bits
+            .swap_nonblocking(enabled)
+            .ok_or(Errno(9))
     }
 }
 
@@ -410,6 +426,35 @@ pub(super) struct DescriptorFlags {
     pub(super) cloexec: CloseOnExec,
 }
 impl FdFlags {
+    // These entry points have no credentials. Only DescriptorControl::short
+    // may add O_NOATIME. Accept the file before preparing any subscription.
+    fn update_status(&self, fd: u32, request: Request, fds: Option<&DirectFds>) -> Result<()> {
+        let accepted = self.status_control(fd)?;
+        accepted.flags.update(
+            fd,
+            request,
+            || Err(Errno(1)),
+            || {
+                if let Some(file) = &accepted.file {
+                    return DescriptorControl::async_target(&file.open);
+                }
+                let Some(fds) = fds else { return Ok(None) };
+                let target = fds.get(fd).ok_or(Errno(95))?;
+                if !Arc::ptr_eq(&accepted.flags.mutable, &target.status().mutable) {
+                    return Err(Errno(9));
+                }
+                Ok(Some(target))
+            },
+        )
+    }
+    pub fn set_async(&self, fds: &DirectFds, fd: u32, enabled: bool) -> Result<u64> {
+        self.update_status(fd, Request::Async(enabled), Some(fds))
+            .map(|()| 0)
+    }
+    pub fn set_status(&self, fds: &DirectFds, fd: u32, flags: u32) -> Result<u64> {
+        self.update_status(fd, Request::Flags(flags), Some(fds))
+            .map(|()| 0)
+    }
     pub fn status_control(&self, fd: u32) -> Result<StatusControl> {
         if self.1.is_some() {
             return self
@@ -457,9 +502,7 @@ impl FdFlags {
     }
     pub fn fcntl(&self, fd: u32, command: u64, argument: u64) -> Result<u64> {
         if command == 4 {
-            // Never wait on the OFD while holding the descriptor table.
-            let status = self.with_flags(fd, |status, _| Ok(status.clone()))?;
-            status.set(argument as u32)?;
+            self.update_status(fd, Request::Flags(argument as u32), None)?;
             return Ok(0);
         }
         self.with_flags(fd, |status, cloexec| {

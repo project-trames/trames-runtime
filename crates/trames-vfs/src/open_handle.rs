@@ -54,12 +54,12 @@ impl OpenMount {
 #[derive(Clone)]
 pub(super) enum OpenHandle {
     Shared(Arc<SharedOpenDescription>),
-    Owner(Arc<SharedCell<OpenDescription>>),
+    Owner(Arc<OpenDescription>),
 }
 #[derive(Clone)]
 pub(super) enum OpenWeak {
     Shared(alloc::sync::Weak<SharedOpenDescription>),
-    Owner(alloc::sync::Weak<SharedCell<OpenDescription>>),
+    Owner(alloc::sync::Weak<OpenDescription>),
 }
 pub(super) enum OpenView<'a> {
     Shared(&'a Arc<SharedOpenDescription>),
@@ -83,11 +83,7 @@ impl OpenView<'_> {
 }
 pub(super) enum OpenRead<'a> {
     Shared(OpenDescription),
-    Owner(std::sync::RwLockReadGuard<'a, OpenDescription>),
-}
-pub(super) enum OpenWrite<'a> {
-    Shared(OpenDescription),
-    Owner(std::sync::RwLockWriteGuard<'a, OpenDescription>),
+    Owner(&'a OpenDescription),
 }
 impl OpenDescription {
     pub(super) fn shared_projection(shared: Arc<SharedOpenDescription>) -> Self {
@@ -181,22 +177,16 @@ impl OpenHandle {
                 return Self::Shared(open.shared.clone());
             }
         }
-        Self::Owner(Arc::new(SharedCell::new(open)))
+        // The control projection has immutable identity. Mutable fields live
+        // on the original resource, including flags shared with direct I/O.
+        Self::Owner(Arc::new(open))
     }
     pub(super) fn borrow(&self) -> OpenRead<'_> {
         match self {
             Self::Shared(open) => {
                 OpenRead::Shared(OpenDescription::shared_projection(open.clone()))
             }
-            Self::Owner(open) => OpenRead::Owner(open.borrow()),
-        }
-    }
-    pub(super) fn borrow_mut(&self) -> OpenWrite<'_> {
-        match self {
-            Self::Shared(open) => {
-                OpenWrite::Shared(OpenDescription::shared_projection(open.clone()))
-            }
-            Self::Owner(open) => OpenWrite::Owner(open.borrow_mut()),
+            Self::Owner(open) => OpenRead::Owner(open),
         }
     }
     pub(super) fn downgrade(&self) -> OpenWeak {
@@ -249,24 +239,6 @@ impl core::ops::Deref for OpenRead<'_> {
         }
     }
 }
-impl core::ops::Deref for OpenWrite<'_> {
-    type Target = OpenDescription;
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Shared(open) => open,
-            Self::Owner(open) => open,
-        }
-    }
-}
-impl core::ops::DerefMut for OpenWrite<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        match self {
-            Self::Shared(open) => open,
-            Self::Owner(open) => open,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

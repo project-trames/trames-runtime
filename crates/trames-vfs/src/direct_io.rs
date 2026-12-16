@@ -437,22 +437,8 @@ impl DirectFd {
             _file: Some(file),
         }
     }
-    pub(super) fn set_async(&self, number: u32, enabled: bool) -> Result<u64> {
-        let _update = self.status.lock_update();
-        if self.status.get() & O_PATH != 0 {
-            return Err(Errno(9));
-        }
-        self.status.async_state().enable(self, number, enabled)?;
-        self.status.set_async(enabled);
-        Ok(0)
-    }
-    pub(super) fn set_status(&self, number: u32, flags: u32) -> Result<u64> {
-        let _update = self.status.lock_update();
-        self.status
-            .async_state()
-            .enable(self, number, flags & 0x2000 != 0)?;
-        self.status.store_locked(flags);
-        Ok(0)
+    pub(super) fn status(&self) -> &StatusFlags {
+        &self.status
     }
     pub(super) fn supports_async(&self) -> bool {
         matches!(

@@ -719,9 +719,7 @@ fn concurrent_ring_registration_and_fd_transfer_cannot_publish_a_reciprocal_cycl
 fn opaque(v: &mut Vfs, fd: u32) -> OpenWeak {
     let descriptor = v.descriptor(fd).unwrap();
     let metadata = descriptor.open.borrow().shared.clone();
-    let open = OpenHandle::Owner(Arc::new(SharedCell::new(
-        OpenDescription::shared_projection(metadata),
-    )));
+    let open = OpenHandle::Owner(Arc::new(OpenDescription::shared_projection(metadata)));
     let weak = open.downgrade();
     v.fds.insert(
         fd,
