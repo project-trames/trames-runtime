@@ -209,6 +209,8 @@
 
 [第 379 批](../validation/common-kernel-hosted-session-20261216.md)原 Session 通过两个裸目标的独立编译、链接和单槽测试执行，保留 Hosted 执行器，特权路径和多核尚待接入。
 
+[第 380 批](../validation/common-kernel-resident-executor-20261216.md)原 Session 的静态程序改用常驻执行器。按在线 CPU 配置队列，集中验证定向唤醒、设备完成、取消和排空。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
