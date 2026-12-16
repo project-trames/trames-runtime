@@ -11,7 +11,6 @@ pub use wait::{Wait, WaitGraph};
 mod tests;
 
 pub const OFD_LOCK_OWNER: u64 = 1 << 63;
-const MAX_RANGES: usize = 1024;
 const READ: u16 = 0;
 const WRITE: u16 = 1;
 const UNLOCK: u16 = 2;
@@ -23,6 +22,19 @@ pub enum Error {
     Conflict,
     NoLocks,
     Deadlock,
+    BadDescriptor,
+}
+impl Error {
+    pub const fn errno(self) -> u32 {
+        match self {
+            Self::Invalid => 22,
+            Self::Overflow => 75,
+            Self::Conflict => 11,
+            Self::NoLocks => 37,
+            Self::Deadlock => 35,
+            Self::BadDescriptor => 9,
+        }
+    }
 }
 
 /// Nonempty half-open range. The Linux inclusive end OFFSET_MAX is
@@ -95,11 +107,20 @@ impl RecordLock {
 
 /// Sorted by owner then start. A single owner's intervals never overlap,
 /// and adjacent intervals with the same mode are always coalesced.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Ranges(Vec<RecordLock>);
 impl Ranges {
     pub fn as_slice(&self) -> &[RecordLock] {
         &self.0
+    }
+    pub fn held_by(&self, owner: u64) -> bool {
+        self.0
+            .get(self.0.partition_point(|r| r.owner < owner))
+            .is_some_and(|r| r.owner == owner)
+    }
+    fn single_owner(&self, owner: u64) -> bool {
+        self.0.first().is_none_or(|r| r.owner == owner)
+            && self.0.last().is_none_or(|r| r.owner == owner)
     }
     pub fn release(&mut self, owner: u64) -> bool {
         let first = self.0.partition_point(|r| r.owner < owner);
@@ -111,6 +132,9 @@ impl Ranges {
         true
     }
     pub fn conflict(&self, request: RecordLock) -> Option<RecordLock> {
+        if self.single_owner(request.owner) {
+            return None;
+        }
         self.0
             .iter()
             .filter(|r| r.conflicts(request))
@@ -120,12 +144,27 @@ impl Ranges {
 
     /// Conflict check and update are one inode transaction. Return true if
     /// releasing or downgrading a range may have made a waiter runnable.
-    pub fn set(&mut self, mut request: RecordLock) -> Result<bool, Error> {
+    pub fn set(&mut self, request: RecordLock) -> Result<bool, Error> {
+        self.set_bound(request, || true)
+    }
+    /// A POSIX grant is conditional on the original descriptor still naming
+    /// the original OFD. Check only after a conflict clears. An OFD lock is
+    /// owned by the pinned file itself, even across close and numeric reuse.
+    pub fn set_bound(
+        &mut self,
+        mut request: RecordLock,
+        current: impl FnOnce() -> bool,
+    ) -> Result<bool, Error> {
         if request.kind > UNLOCK || request.start >= request.end {
             return Err(Error::Invalid);
         }
-        if request.kind != UNLOCK && self.0.iter().any(|r| r.conflicts(request)) {
-            return Err(Error::Conflict);
+        if request.kind != UNLOCK {
+            if !self.single_owner(request.owner) && self.0.iter().any(|r| r.conflicts(request)) {
+                return Err(Error::Conflict);
+            }
+            if request.owner & OFD_LOCK_OWNER == 0 && !current() {
+                return Err(Error::BadDescriptor);
+            }
         }
         // Include touching neighbours only for same-mode coalescing.
         let first = self.0.partition_point(|r| {
@@ -176,9 +215,11 @@ impl Ranges {
             };
             n += 1;
         }
-        if self.0.len() - old.len() + n > MAX_RANGES {
-            return Err(Error::NoLocks);
-        }
+        // Reserve only net growth, before touching a live interval. Shrink
+        // and coalescing must work without any spare capacity.
+        self.0
+            .try_reserve(n.saturating_sub(old.len()))
+            .map_err(|_| Error::NoLocks)?;
         self.0.splice(first..last, replacement[..n].iter().copied());
         Ok(wake)
     }
@@ -201,7 +242,7 @@ impl Flock {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct WholeFile {
     readers: BTreeSet<u64>,
     writer: Option<u64>,

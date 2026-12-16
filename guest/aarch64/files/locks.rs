@@ -14,16 +14,6 @@ use trames_kernel::files::locks::{
     abi, Error, Flock, Ranges, RecordLock, Wait, WaitGraph, WholeFile, OFD_LOCK_OWNER,
 };
 
-fn errno(e: Error) -> u32 {
-    match e {
-        Error::Conflict => 11,
-        Error::Invalid => 22,
-        Error::Deadlock => 35,
-        Error::NoLocks => 37,
-        Error::Overflow => 75,
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Key {
     Node(u64, u64),
@@ -170,7 +160,7 @@ impl Request {
             return Err(9);
         }
         let operation = if number == 32 {
-            Operation::Whole(Flock::parse(command).map_err(errno)?)
+            Operation::Whole(Flock::parse(command).map_err(Error::errno)?)
         } else {
             Operation::Import(a[2])
         };
@@ -187,7 +177,7 @@ impl Request {
     fn import(&self, files: &Files, address: u64, bytes: &mut [u8; 32]) -> Result<RecordLock, u32> {
         memory::read(address, bytes)?;
         let ofd = self.command >= 36;
-        let input = abi::decode(bytes, ofd).map_err(errno)?;
+        let input = abi::decode(bytes, ofd).map_err(Error::errno)?;
         let base = match input.whence {
             0 => 0,
             1 => self.open.pos.borrow().value,
@@ -204,7 +194,7 @@ impl Request {
             base,
             files.table.owner_id(),
         )
-        .map_err(errno)?;
+        .map_err(Error::errno)?;
         if ofd {
             request.owner = self.open.lock_owner();
         }
@@ -273,9 +263,6 @@ impl Request {
             };
             inode
         } else {
-            if crate::arena::metadata_room() < 65536 {
-                return Err(37);
-            }
             registry.inode(key)
         };
 
@@ -294,7 +281,7 @@ impl Request {
                         return Ok(true);
                     }
                     Err(Error::Conflict) if self.command & 4 == 0 => (),
-                    Err(e) => return Err(errno(e)),
+                    Err(e) => return Err(e.errno()),
                 }
                 if process::interruptible() {
                     return Err(4);
@@ -303,17 +290,12 @@ impl Request {
             }
             Operation::Record(lock) => {
                 let posix = lock.owner & OFD_LOCK_OWNER == 0;
-                // A sibling may have closed or replaced the descriptor
-                // while we waited. Never install an orphaned POSIX range.
-                if posix
-                    && !files
+                let result = inode.ranges.borrow_mut().set_bound(lock, || {
+                    files
                         .table
                         .get(&self.fd)
                         .is_some_and(|slot| Rc::ptr_eq(&slot.open, &self.open))
-                {
-                    return Err(9);
-                }
-                let result = inode.ranges.borrow_mut().set(lock);
+                });
                 match result {
                     Ok(wake) => {
                         if posix {
@@ -322,13 +304,7 @@ impl Request {
                                 registry.held[id as usize]
                                     .entry(key)
                                     .or_insert_with(|| (schedule::current().tgid, inode.clone()));
-                            } else if !inode
-                                .ranges
-                                .borrow()
-                                .as_slice()
-                                .iter()
-                                .any(|r| r.owner == lock.owner)
-                            {
+                            } else if !inode.ranges.borrow().held_by(lock.owner) {
                                 registry.held[id as usize].remove(&key);
                             }
                         } else if lock.kind != 2 {
@@ -340,7 +316,7 @@ impl Request {
                         return Ok(true);
                     }
                     Err(Error::Conflict) if matches!(self.command, 7 | 38) => (),
-                    Err(e) => return Err(errno(e)),
+                    Err(e) => return Err(e.errno()),
                 }
                 if process::interruptible() {
                     return Err(4);
@@ -355,7 +331,7 @@ impl Request {
                                 edge.holders(&node.ranges.borrow(), out);
                             }
                         })
-                        .map_err(errno)?;
+                        .map_err(Error::errno)?;
                     self.edge = Some(edge);
                 }
                 inode.records.add(waiter);

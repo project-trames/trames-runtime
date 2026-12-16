@@ -14,6 +14,7 @@ const PENDING: u8 = 0;
 const GRANTED: u8 = 1;
 const NO_LOCKS: u8 = 2;
 const INVALID: u8 = 3;
+const BAD_DESCRIPTOR: u8 = 4;
 
 /// Retained copies refer to one operation. The inode's existing exclusive
 /// access serializes retries. This scalar publishes no resource or user data.
@@ -37,23 +38,32 @@ impl<R> Wait<R> {
     pub fn pending(&self) -> bool {
         self.outcome.load(Relaxed) == PENDING
     }
-    /// Each caller passes the ranges of this wait's original inode.
-    pub fn try_lock(&self, ranges: &mut Ranges) -> Result<bool, Error> {
+    /// Stage a retry against one inode version. A lost publication race
+    /// must not consume the request or publish a grant to a retained clone.
+    pub fn prepare(
+        &self,
+        ranges: &mut Ranges,
+        current: impl FnOnce() -> bool,
+    ) -> Result<bool, Error> {
         match self.outcome.load(Relaxed) {
-            GRANTED => return Ok(false),
-            NO_LOCKS => return Err(Error::NoLocks),
-            INVALID => return Err(Error::Invalid),
-            _ => {}
+            GRANTED => Ok(false),
+            NO_LOCKS => Err(Error::NoLocks),
+            INVALID => Err(Error::Invalid),
+            BAD_DESCRIPTOR => Err(Error::BadDescriptor),
+            _ => ranges.set_bound(self.request, current),
         }
-        let result = ranges.set(self.request);
-        match result {
-            Err(Error::Conflict) => {}
-            Err(Error::NoLocks) => self.outcome.store(NO_LOCKS, Relaxed),
-            Err(Error::Invalid) => self.outcome.store(INVALID, Relaxed),
-            Ok(_) => self.outcome.store(GRANTED, Relaxed),
+    }
+    /// Called only by the winner, together with its inode version.
+    pub fn commit(&self, result: Result<bool, Error>) {
+        let outcome = match result {
+            Err(Error::Conflict) => return,
+            Err(Error::NoLocks) => NO_LOCKS,
+            Err(Error::Invalid) => INVALID,
+            Err(Error::BadDescriptor) => BAD_DESCRIPTOR,
+            Ok(_) => GRANTED,
             Err(_) => unreachable!("unexpected range update error"),
-        }
-        result
+        };
+        self.outcome.store(outcome, Relaxed);
     }
     pub fn holder(&self, ranges: &Ranges) -> Option<u32> {
         if !self.pending() {
@@ -79,6 +89,11 @@ impl<R> Wait<R> {
 }
 
 pub struct WaitGraph<R>(BTreeMap<u32, Vec<Weak<Wait<R>>>>);
+impl<R> Clone for WaitGraph<R> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
 impl<R> Default for WaitGraph<R> {
     fn default() -> Self {
         Self(BTreeMap::new())

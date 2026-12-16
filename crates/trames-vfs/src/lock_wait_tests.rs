@@ -44,7 +44,7 @@ fn posix_wait_graph_detects_cycles_and_cancellation_removes_only_its_original_ed
     drop(xz);
     let zy = wait(&c, y).wait().unwrap();
     drop((yx, zy));
-    assert!(a.record_locks.1.lock().unwrap().is_empty());
+    assert!(a.record_locks.1.inspect(WaitGraph::is_empty));
 }
 #[test]
 fn concurrent_posix_wait_registration_cannot_publish_both_sides_of_a_cycle() {
@@ -77,10 +77,10 @@ fn concurrent_posix_wait_registration_cannot_publish_both_sides_of_a_cycle() {
         1
     );
     drop(results);
-    assert!(v.record_locks.1.lock().unwrap().is_empty());
+    assert!(v.record_locks.1.inspect(WaitGraph::is_empty));
 }
 #[test]
-fn original_record_wait_wakes_on_downgrade_close_and_release_without_fd_relookup() {
+fn posix_wait_wakes_on_original_object_then_rejects_replaced_fd() {
     for release in 0..3 {
         let mut v = Vfs::default();
         v.set_lock_owner(1);
@@ -110,12 +110,77 @@ fn original_record_wait_wakes_on_downgrade_close_and_release_without_fd_relookup
         }
         assert!(signal.ready());
         assert_eq!(wake.0.load(Ordering::Relaxed), 1);
-        assert_eq!(original.try_lock(), Ok(()));
+        assert_eq!(original.try_lock(), Err(Errno(9)));
+        assert_eq!(original.clone().try_lock(), Err(Errno(9)));
+        assert!(!original
+            .0
+            .edge
+            .resource
+            .0
+            .inspect(|ranges| ranges.held_by(2)));
         let replacement = peer.normalize_lock(fd, 1, 0, 0, 8).unwrap();
         assert_eq!(peer.record_lock_conflict(fd, replacement), Ok(None));
         drop((original, subscription));
-        assert!(v.record_locks.1.lock().unwrap().is_empty());
+        assert!(v.record_locks.1.inspect(WaitGraph::is_empty));
     }
+}
+#[test]
+fn posix_grant_compares_open_description_not_inode_or_slot_generation() {
+    for restore in [false, true] {
+        let mut holder = Vfs::default();
+        holder.set_lock_owner(1);
+        let fd = file(&mut holder, b"/locks");
+        let mut waiter = holder.clone_with_files(false);
+        waiter.set_lock_owner(2);
+        let saved = waiter.dup(fd, 0, false).unwrap();
+        let another = file(&mut waiter, b"/locks");
+        let original = locked(&holder, fd, 1);
+        let blocked = wait(&waiter, fd).wait().unwrap();
+        waiter.dup3(another, fd, 0).unwrap();
+        assert_eq!(blocked.try_lock(), Err(Errno(11)));
+        if restore {
+            waiter.dup3(saved, fd, O_CLOEXEC).unwrap();
+        }
+        holder
+            .record_lock_set(
+                fd,
+                RecordLock {
+                    kind: 2,
+                    ..original
+                },
+            )
+            .unwrap();
+        let expected = if restore { Ok(()) } else { Err(Errno(9)) };
+        assert_eq!(blocked.try_lock(), expected);
+        assert_eq!(blocked.clone().try_lock(), expected);
+        assert_eq!(
+            holder.record_lock_conflict(fd, original).unwrap().is_some(),
+            restore
+        );
+    }
+}
+#[test]
+fn wait_registration_does_not_keep_the_file_table_alive() {
+    let mut holder = Vfs::default();
+    holder.set_lock_owner(1);
+    let fd = file(&mut holder, b"/locks");
+    let original = locked(&holder, fd, 1);
+    let blocked = {
+        let mut peer = holder.clone_with_files(false);
+        peer.set_lock_owner(2);
+        wait(&peer, fd).wait().unwrap()
+    };
+    holder
+        .record_lock_set(
+            fd,
+            RecordLock {
+                kind: 2,
+                ..original
+            },
+        )
+        .unwrap();
+    assert_eq!(blocked.try_lock(), Err(Errno(9)));
+    assert_eq!(holder.record_lock_conflict(fd, original), Ok(None));
 }
 #[test]
 fn ofd_waits_keep_the_original_description_and_do_not_enter_posix_deadlock_detection() {
@@ -126,7 +191,7 @@ fn ofd_waits_keep_the_original_description_and_do_not_enter_posix_deadlock_detec
     v.record_lock_set(a, lock).unwrap();
     let requested = v.normalize_ofd_lock(b, 1, 0, 0, 8).unwrap();
     let wait = v.retain_record_lock(b, requested).unwrap().wait().unwrap();
-    assert!(v.record_locks.1.lock().unwrap().is_empty());
+    assert!(v.record_locks.1.inspect(WaitGraph::is_empty));
     let wake: Arc<dyn IoWake> = Arc::new(Wake::default());
     let signal = IoSignal::new(2, Arc::downgrade(&wake));
     let subscription = wait.subscribe(&signal);
@@ -161,7 +226,7 @@ fn completed_record_wait_snapshot_cannot_create_a_phantom_cycle() {
     let reverse = wait(&b, x).wait().expect("no cycle with a retired request");
     assert_eq!(reverse.try_lock(), Err(Errno(11)));
     drop((snapshot, reverse));
-    assert!(a.record_locks.1.lock().unwrap().is_empty());
+    assert!(a.record_locks.1.inspect(WaitGraph::is_empty));
 }
 
 #[test]

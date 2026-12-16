@@ -35,6 +35,17 @@ pub(super) struct ProcDescriptor {
     pub mount: Option<Arc<mounts::MountData>>,
 }
 impl Slot {
+    // Slot metadata is enough even for an owner-only descriptor. Comparing
+    // identities must never call into a descriptor or acquire its inode.
+    fn refers_to(&self, expected: &Arc<SharedOpenDescription>) -> bool {
+        match &self.open {
+            SlotOpen::Shared(open) => Arc::ptr_eq(open, expected),
+            SlotOpen::Owner(..) => self
+                .proc
+                .as_ref()
+                .is_some_and(|p| p.open.as_ptr() == Arc::as_ptr(expected)),
+        }
+    }
     fn flush_implicit(&self, owner: u32) {
         if let SlotOpen::Shared(open) = &self.open {
             if let Some(events::SharedControl::FuseFile(file)) = &open.control {
@@ -102,6 +113,14 @@ pub(super) struct Membership {
     pub(super) local_ownership: Arc<ipc::ownership::Ownership>,
     revision: AtomicU64,
     owners: AtomicUsize,
+}
+impl Membership {
+    pub(super) fn refers_to(&self, fd: u32, expected: &Arc<SharedOpenDescription>) -> bool {
+        let entries = self.entries.lock().unwrap();
+        entries
+            .get(&fd)
+            .is_some_and(|slot| slot.refers_to(expected))
+    }
 }
 impl Default for Membership {
     fn default() -> Self {

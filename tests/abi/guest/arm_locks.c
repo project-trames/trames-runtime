@@ -53,6 +53,20 @@ static int ranges(void) {
     return 0;
 }
 
+static int growth(void) {
+    long a=file(),b=file();
+    check(a>=0 && b>=0);
+    for(int i=0;i<4096;i++) check(!set(a,1,4*i,3));
+    check(!set(a,2,1,1) && !ofd(b,1,1,1));
+    check(set(a,1,1,3)==-11 && !drop(b));
+    check(!set(a,1,1,3));
+    struct lock q={.kind=1};
+    check(!call(25,b,36,&q) && q.start==0 && q.len==7 && q.owner==pid());
+    closefd(a);
+    check(!trywrite(b));
+    return 0;
+}
+
 static int aliases(void) {
     long f=file();
     check(f>=0 && !six(37,-100,path,-100,"tmp/alias",0,0));
@@ -184,9 +198,15 @@ static int mapped(void) {
 static char stack[16384] __attribute__((aligned(16)));
 static int joined=1;
 static long fd;
+static long blocker=-1,replacement;
 extern long spawn(word flags,void *top,word ptid,word tls,int *ctid);
 asm(".global spawn\nspawn:\n mov x8,#220\n svc 0\n cbz x0,peer\n ret\n");
 __attribute__((used,noreturn)) static void peer(void) {
+    if(blocker>=0) {
+        if(later() || call(24,replacement,fd,0)!=fd || drop(blocker)) call(94,231,0,0);
+        call(93,0,0,0);
+        __builtin_unreachable();
+    }
     // The shared files_struct can change the original lock. An unshared
     // copy with the same TGID cannot. Its teardown must release only its own.
     if (set(fd,1,0,1) || call(436,1000,1001,2) || set(fd,1,0,1)!=-11 ||
@@ -194,6 +214,22 @@ __attribute__((used,noreturn)) static void peer(void) {
     call(93,0,0,0);
     __builtin_unreachable();
 }
+static int reuse(int by_ofd) {
+    blocker=file();
+    fd=file();
+    long pin=call(23,fd,0,0);
+    replacement=open("tmp/other",66);
+    check(blocker>=0 && fd>=0 && pin>=0 && replacement>=0 && !trywrite(blocker));
+    check(spawn(0x210f00,stack+sizeof stack,0,0,&joined)>0);
+    long result=by_ofd?ofdwait(fd,1,0,1):lockwait(fd,1,0,1);
+    for(int i=0;i<200 && __atomic_load_n(&joined,__ATOMIC_ACQUIRE);i++) later();
+    check(!joined && result==(by_ofd?0:-9));
+    check(trywrite(blocker)==(by_ofd?-11:0));
+    closefd(pin);
+    check(!trywrite(blocker));
+    return 0;
+}
+
 static int threads(void) {
     fd=file();
     long b=file();
@@ -237,6 +273,9 @@ static int exit_release(void) {
 int main(int argc,char **argv) {
     check(argc==2);
     switch(argv[1][0]) {
+    case 'g':return growth();
+    case 'u':return reuse(0);
+    case 'v':return reuse(1);
     case 'e':return errors();
     case 'r':return ranges();
     case 'a':return aliases();

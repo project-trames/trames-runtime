@@ -19,7 +19,7 @@ fn direct(v: &trames_vfs::Vfs) -> DirectSyscalls {
 }
 #[cfg(feature = "guest-amd64")]
 #[test]
-fn native_fcntl_wait_retains_range_and_ofd_after_descriptor_reuse() {
+fn native_fcntl_wait_rechecks_only_posix_grants_after_descriptor_reuse() {
     use crate::SessionSyscallAbi;
     use trames_execution::{SyscallEntry, X86_64Abi};
     use trames_memory::X86_64UserMemory;
@@ -78,16 +78,16 @@ fn native_fcntl_wait_retains_range_and_ofd_after_descriptor_reuse() {
         assert!(pending.signal.ready());
         assert!(matches!(
             direct(&peer).resume(pending, &mut X86_64UserMemory::new(&mut memory)),
-            IoAttempt::Complete(Ok(0))
+            IoAttempt::Complete(result) if result == if ofd {Ok(0)} else {Err(Errno(9))}
         ));
         let requested = v.normalize_lock(a, 1, 0, 3, 8).unwrap();
-        assert!(v.record_lock_conflict(a, requested).unwrap().is_some());
+        assert_eq!(v.record_lock_conflict(a, requested).unwrap().is_some(), ofd);
         let replacement = peer.normalize_lock(b, 1, 0, 3, 8).unwrap();
         assert_eq!(peer.record_lock_conflict(b, replacement), Ok(None));
     }
 }
 #[test]
-fn accepted_record_wait_keeps_its_original_range_file_and_owner_across_handoff() {
+fn handoff_preserves_original_range_and_rechecks_posix_membership() {
     for ofd in [false, true] {
         let mut v = trames_vfs::Vfs::default();
         v.set_lock_owner(1);
@@ -131,10 +131,10 @@ fn accepted_record_wait_keeps_its_original_range_file_and_owner_across_handoff()
                 2,
                 &Arc::downgrade(&target)
             ),
-            IoAttempt::Complete(Ok(0))
+            IoAttempt::Complete(result) if result == if ofd {Ok(0)} else {Err(Errno(9))}
         ));
         let requested = v.normalize_lock(a, 1, 0, 3, 8).unwrap();
-        assert!(v.record_lock_conflict(a, requested).unwrap().is_some());
+        assert_eq!(v.record_lock_conflict(a, requested).unwrap().is_some(), ofd);
         let replacement = peer.normalize_lock(b, 1, 0, 3, 8).unwrap();
         assert_eq!(peer.record_lock_conflict(b, replacement), Ok(None));
     }

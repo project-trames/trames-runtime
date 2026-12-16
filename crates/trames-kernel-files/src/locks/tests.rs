@@ -86,17 +86,44 @@ fn arbitrary_splits_downgrades_and_merges_match_per_byte_ownership() {
 }
 
 #[test]
-fn full_table_rejects_split_without_side_effects_but_accepts_merge() {
+fn ranges_grow_split_and_merge_past_the_old_quota() {
     let mut ranges = Ranges::default();
-    for i in 0..MAX_RANGES as u64 {
+    for i in 0..4096 {
         ranges.set(lock(1, WRITE, i * 4, i * 4 + 3)).unwrap();
     }
-    let old = ranges.as_slice().to_vec();
-    assert_eq!(ranges.set(lock(1, UNLOCK, 1, 2)), Err(Error::NoLocks));
-    assert_eq!(ranges.as_slice(), old);
-    assert_eq!(ranges.set(lock(1, WRITE, 3, 4)), Ok(false));
-    assert_eq!(ranges.as_slice().len(), MAX_RANGES - 1);
     assert_eq!(ranges.set(lock(1, UNLOCK, 1, 2)), Ok(true));
+    assert_eq!(ranges.as_slice().len(), 4097);
+    assert_eq!(ranges.set(lock(1, WRITE, 1, 4)), Ok(false));
+    assert_eq!(ranges.as_slice().len(), 4095);
+    assert!(ranges.held_by(1) && !ranges.held_by(2));
+    assert!(ranges.release(1) && !ranges.held_by(1));
+}
+
+#[test]
+fn dropped_grant_does_not_finish_a_wait_and_only_posix_rechecks_the_fd() {
+    let wait = Wait::new((), lock(2, WRITE, 0, 1));
+    let mut original = Ranges::default();
+    let mut discarded = original.clone();
+    assert_eq!(wait.prepare(&mut discarded, || true), Ok(false));
+    assert!(wait.pending());
+    original.set(lock(1, WRITE, 0, 1)).unwrap();
+    let busy = wait.prepare(&mut original, || panic!("still blocked"));
+    assert_eq!(busy, Err(Error::Conflict));
+    wait.commit(busy);
+    assert!(wait.pending());
+    original.release(1);
+    let stale = wait.prepare(&mut original, || false);
+    assert_eq!(stale, Err(Error::BadDescriptor));
+    wait.commit(stale);
+    assert!(!wait.pending());
+    assert_eq!(wait.prepare(&mut original, || true), stale);
+    assert!(original.as_slice().is_empty());
+    let ofd = Wait::new((), lock(OFD_LOCK_OWNER | 2, WRITE, 0, 1));
+    let grant = ofd.prepare(&mut original, || panic!("OFD is retained"));
+    ofd.commit(grant);
+    assert!(original.release(OFD_LOCK_OWNER | 2));
+    assert_eq!(ofd.prepare(&mut original, || panic!()), Ok(false));
+    assert!(original.as_slice().is_empty());
 }
 
 #[test]

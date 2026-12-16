@@ -1,81 +1,84 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! POSIX byte-range advisory locks. Inode-owned state, process-owned ranges.
 use super::*;
-use std::sync::Mutex;
+use alloc::sync::Weak;
+use trames_shared::{
+    registry::{Registration, Registry as WeakIndex},
+    state::Catalog,
+};
 
 use trames_kernel_files::locks::{Error, Ranges, Wait, WaitGraph};
 pub use trames_kernel_files::locks::{RecordLock, OFD_LOCK_OWNER};
 
 pub(super) fn errno(error: Error) -> Errno {
-    Errno(match error {
-        Error::Invalid => 22,
-        Error::Overflow => 75,
-        Error::Conflict => 11,
-        Error::NoLocks => 37,
-        Error::Deadlock => 35,
-    })
+    Errno(error.errno())
 }
 
 /// Only registration and process exit visit the registry. Ordinary lock
 /// queries, changes and close serialize on the individual inode.
 #[derive(Default)]
-pub(super) struct Registry(Mutex<RegistryEntries>, Mutex<WaitGraph<Arc<Records>>>);
+pub(super) struct Registry(
+    WeakIndex<usize, Weak<Records>>,
+    Catalog<WaitGraph<Arc<Records>>>,
+);
+
+/// A POSIX request pins its OFD, but must not pin the caller's entire
+/// files_struct. Recheck the slot at grant time. Never retarget the operation.
+#[derive(Clone)]
+pub(super) struct Binding {
+    files: Weak<fd_table::Membership>,
+    fd: u32,
+}
+impl Binding {
+    // Pin outside the inode transaction. A concurrent last table owner
+    // may retire the same OFD when this temporary reference goes away.
+    fn pin<'a>(&self, file: &'a SharedFd) -> impl Fn() -> bool + 'a {
+        let files = self.files.upgrade();
+        let fd = self.fd;
+        let open = &file.open;
+        move || files.as_ref().is_some_and(|m| m.refers_to(fd, open))
+    }
+}
 struct WaitRegistration {
     registry: Arc<Registry>,
     edge: Arc<Wait<Arc<Records>>>,
-    _file: SharedFd,
+    file: SharedFd,
+    binding: Binding,
 }
 impl Drop for WaitRegistration {
     fn drop(&mut self) {
         if self.edge.posix() {
-            self.registry.1.lock().unwrap().remove(&self.edge);
-        }
-    }
-}
-struct RegistryEntries {
-    live: Vec<alloc::sync::Weak<Records>>,
-    next_gc: usize,
-}
-impl Default for RegistryEntries {
-    fn default() -> Self {
-        Self {
-            live: Vec::new(),
-            next_gc: 64,
+            self.registry.1.edit(|graph| graph.remove(&self.edge));
         }
     }
 }
 impl Registry {
     fn create(&self) -> Arc<Records> {
-        let records = Arc::new(Records::default());
-        let mut all = self.0.lock().unwrap();
-        if all.live.len() >= all.next_gc {
-            all.live.retain(|entry| entry.strong_count() != 0);
-            all.next_gc = all.live.len().saturating_mul(2).max(64);
-        }
-        all.live.push(Arc::downgrade(&records));
-        records
+        Arc::new_cyclic(|owner: &Weak<Records>| {
+            let key = owner.as_ptr() as usize;
+            Records(
+                Default::default(),
+                Default::default(),
+                Some(
+                    self.0
+                        .claim(key, owner.clone())
+                        .expect("unique inode lock allocation"),
+                ),
+            )
+        })
     }
     fn release(&self, owner: u32) {
-        let live: Vec<_> = {
-            let mut all = self.0.lock().unwrap();
-            let live = all
-                .live
-                .iter()
-                .filter_map(alloc::sync::Weak::upgrade)
-                .collect();
-            all.live.retain(|entry| entry.strong_count() != 0);
-            all.next_gc = all.live.len().saturating_mul(2).max(64);
-            live
-        };
-        for records in live {
+        for records in self.0.snapshot() {
             records.release(owner as u64);
         }
     }
 }
 #[derive(Default)]
 pub(super) struct Records(
-    Mutex<Ranges>,
+    Catalog<Ranges>,
     trames_shared::Published<Arc<readiness::Readiness>>,
+    #[allow(dead_code)] // Retires exactly this registration on last close.
+    Option<Registration<usize, Weak<Records>>>,
 );
 impl Records {
     fn notify(&self) {
@@ -84,26 +87,34 @@ impl Records {
         }
     }
     fn release(&self, owner: u64) {
-        let changed = self.0.lock().unwrap().release(owner);
+        let changed = self.0.edit(|ranges| ranges.release(owner));
         if changed {
             self.notify();
         }
     }
     pub(super) fn conflict(&self, requested: RecordLock) -> Option<RecordLock> {
-        self.0.lock().unwrap().conflict(requested)
+        self.0.inspect(|ranges| ranges.conflict(requested))
     }
-    fn update(
-        &self,
-        change: impl FnOnce(&mut Ranges) -> core::result::Result<bool, Error>,
-    ) -> Result<()> {
-        let wake = change(&mut self.0.lock().unwrap()).map_err(errno)?;
-        if wake {
+    fn complete(&self, result: core::result::Result<bool, Error>) -> Result<()> {
+        if result.map_err(errno)? {
             self.notify();
         }
         Ok(())
     }
     pub(super) fn set(&self, requested: RecordLock) -> Result<()> {
-        self.update(|ranges| ranges.set(requested))
+        self.complete(self.0.edit(|ranges| ranges.set(requested)))
+    }
+    pub(super) fn set_bound(
+        &self,
+        requested: RecordLock,
+        binding: &Binding,
+        file: &SharedFd,
+    ) -> Result<()> {
+        if requested.owner & OFD_LOCK_OWNER != 0 || requested.kind == 2 {
+            return self.set(requested);
+        }
+        let current = binding.pin(file);
+        self.complete(self.0.edit(|ranges| ranges.set_bound(requested, &current)))
     }
 }
 
@@ -180,12 +191,14 @@ impl SharedOpenDescription {
 pub struct RecordLockRequest {
     records: Arc<Records>,
     requested: RecordLock,
-    _file: SharedFd,
+    file: SharedFd,
+    binding: Binding,
     registry: Arc<Registry>,
 }
 impl RecordLockRequest {
     pub fn try_lock(&self) -> Result<()> {
-        self.records.set(self.requested)
+        self.records
+            .set_bound(self.requested, &self.binding, &self.file)
     }
     pub fn holder(&self) -> Option<u32> {
         self.records
@@ -197,32 +210,45 @@ impl RecordLockRequest {
         if edge.posix() {
             self.registry
                 .1
-                .lock()
-                .unwrap()
-                .register(&edge, |wait, holders| {
-                    wait.holders(&wait.resource.0.lock().unwrap(), holders);
+                .edit(|graph| {
+                    graph.register(&edge, |wait, holders| {
+                        // Inspection may retry. Only contribute holders of the
+                        // validated inode version to this graph traversal.
+                        let current = wait.resource.0.inspect(|ranges| {
+                            let mut found = Vec::new();
+                            wait.holders(ranges, &mut found);
+                            found
+                        });
+                        holders.extend(current);
+                    })
                 })
                 .map_err(errno)?;
         }
         Ok(RecordWait(Arc::new(WaitRegistration {
             registry: self.registry,
             edge,
-            _file: self._file,
+            file: self.file,
+            binding: self.binding,
         })))
     }
 }
-/// Clones retain the same normalized request and completion state. Neither
-/// retry nor cancellation needs the numeric FD or the user's flock buffer.
+/// Clones retain the normalized request and completion state. POSIX grants
+/// check the original slot, but no retry imports the user's flock buffer again.
 #[derive(Clone)]
 pub struct RecordWait(Arc<WaitRegistration>);
 impl RecordWait {
     pub fn try_lock(&self) -> Result<()> {
         let edge = &self.0.edge;
-        edge.resource.update(|ranges| edge.try_lock(ranges))
+        let current = self.0.binding.pin(&self.0.file);
+        let result = edge.resource.0.edit_with_commit(
+            |ranges| edge.prepare(ranges, &current),
+            |_, result| edge.commit(*result),
+        );
+        edge.resource.complete(result)
     }
     pub fn holder(&self) -> Option<u32> {
         let edge = &self.0.edge;
-        edge.holder(&edge.resource.0.lock().unwrap())
+        edge.resource.0.inspect(|ranges| edge.holder(ranges))
     }
     pub fn subscribe(&self, signal: &Arc<IoSignal>) -> IoSubscription {
         self.0
@@ -238,6 +264,7 @@ impl RecordWait {
 #[derive(Clone)]
 pub struct RecordFile {
     file: SharedFd,
+    fd: u32,
     context: RecordLockContext,
 }
 impl RecordFile {
@@ -299,14 +326,16 @@ impl RecordFile {
     }
     pub fn set(&self, requested: RecordLock) -> Result<()> {
         self.writable(requested)?;
-        self.records()?.set(requested)
+        self.records()?
+            .set_bound(requested, &self.context.binding(self.fd), &self.file)
     }
     pub fn request(&self, requested: RecordLock) -> Result<RecordLockRequest> {
         self.writable(requested)?;
         Ok(RecordLockRequest {
             records: self.records()?,
             requested,
-            _file: self.file.clone(),
+            file: self.file.clone(),
+            binding: self.context.binding(self.fd),
             registry: self
                 .context
                 .registry
@@ -349,6 +378,7 @@ impl Vfs {
 pub struct RecordLockContext {
     pub owner: u32,
     visible: Option<PidNamespace>,
+    files: Weak<fd_table::Membership>,
     registry: Option<Arc<Registry>>,
 }
 /// Original process-owned lock domain; does not retain any file or task.
@@ -366,9 +396,16 @@ impl RecordLockContext {
     pub fn supports_waits(&self) -> bool {
         self.registry.is_some()
     }
-    pub fn file(&self, file: SharedFd) -> Option<RecordFile> {
+    pub(super) fn binding(&self, fd: u32) -> Binding {
+        Binding {
+            files: self.files.clone(),
+            fd,
+        }
+    }
+    pub fn file(&self, fd: u32, file: SharedFd) -> Option<RecordFile> {
         self.registry.as_ref()?;
         Some(RecordFile {
+            fd,
             file,
             context: self.clone(),
         })
@@ -390,7 +427,7 @@ impl Vfs {
         let file = SharedFd::new(descriptor.open.borrow().shared.clone());
         Ok(self
             .record_lock_context(self.lock_owner)
-            .file(file)
+            .file(fd, file)
             .expect("original VFS lock registry"))
     }
     pub fn process_record_locks(&self, owner: u32) -> ProcessRecordLocks {
@@ -402,6 +439,13 @@ impl Vfs {
     pub fn record_lock_context(&self, owner: u32) -> RecordLockContext {
         RecordLockContext {
             owner,
+            files: Arc::downgrade(
+                &self
+                    .query
+                    .as_ref()
+                    .map_or_else(|| self.fds.membership(), |q| &q.files)
+                    .0,
+            ),
             visible: self.pid_ns.is_nested().then(|| self.pid_ns.clone()),
             registry: Some(self.record_locks.clone()),
         }
@@ -637,10 +681,7 @@ mod tests {
                 .get()
                 .unwrap()
                 .0
-                .lock()
-                .unwrap()
-                .as_slice()
-                .len(),
+                .inspect(|ranges| ranges.as_slice().len()),
             1
         );
         v.close(fd).unwrap();
@@ -652,10 +693,7 @@ mod tests {
                 .get()
                 .unwrap()
                 .0
-                .lock()
-                .unwrap()
-                .as_slice()
-                .len(),
+                .inspect(|ranges| ranges.as_slice().len()),
             0
         );
     }
@@ -711,7 +749,7 @@ mod tests {
                 })
                 .unwrap();
         }
-        assert_eq!(records.0.lock().unwrap().as_slice().len(), 2);
+        assert_eq!(records.0.inspect(|ranges| ranges.as_slice().len()), 2);
     }
     #[test]
     fn ranges_split_merge_and_overflow_leave_existing_locks_intact() {
@@ -725,11 +763,14 @@ mod tests {
         records.set(lock(1, 0, 20)).unwrap();
         records.set(lock(2, 5, 10)).unwrap();
         assert_eq!(
-            records.0.lock().unwrap().as_slice(),
+            records.0.inspect(|ranges| ranges.as_slice().to_vec()),
             vec![lock(1, 0, 5), lock(1, 10, 20)]
         );
         records.set(lock(1, 5, 10)).unwrap();
-        assert_eq!(records.0.lock().unwrap().as_slice(), vec![lock(1, 0, 20)]);
+        assert_eq!(
+            records.0.inspect(|ranges| ranges.as_slice().to_vec()),
+            vec![lock(1, 0, 20)]
+        );
         assert_eq!(normalize(1, i64::MIN, 0, 0, 1), Err(Errno(22)));
         assert_eq!(normalize(1, 0, 2, i64::MAX as u64, 1), Err(Errno(75)));
         assert_eq!(normalize(1, 4, -4, 0, 1).unwrap(), lock(1, 0, 4));
@@ -737,7 +778,10 @@ mod tests {
             normalize(1, i64::MAX, 0, 0, 1).unwrap(),
             lock(1, i64::MAX as u64, u64::MAX)
         );
-        assert_eq!(records.0.lock().unwrap().as_slice(), vec![lock(1, 0, 20)]);
+        assert_eq!(
+            records.0.inspect(|ranges| ranges.as_slice().to_vec()),
+            vec![lock(1, 0, 20)]
+        );
     }
     #[test]
     fn shared_file_locks_release_on_any_process_alias_close_and_exit() {
@@ -754,9 +798,10 @@ mod tests {
             owner: 2,
             ..request
         };
+        let context = parent.record_lock_context(1);
         std::thread::scope(|scope| {
             scope
-                .spawn(|| file.record_lock_set(request))
+                .spawn(|| file.record_lock_set_at(&context, fd, request))
                 .join()
                 .unwrap()
         })
@@ -836,24 +881,29 @@ mod tests {
         let registry = Registry::default();
         let a = registry.create();
         let b = registry.create();
-        let held = a.0.lock().unwrap();
-        let _registry = registry.0.lock().unwrap();
-        let _wait_graph = registry.1.lock().unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                tx.send(b.set(RecordLock {
-                    kind: 1,
-                    start: 0,
-                    end: 1,
-                    owner: 1,
-                }))
-                .unwrap()
-            });
-            let result = rx.recv_timeout(core::time::Duration::from_secs(2));
-            drop(held);
-            assert_eq!(result.unwrap(), Ok(()));
+        assert_eq!(registry.0.snapshot().len(), 2);
+        a.0.inspect(|_| {
+            registry.1.inspect(|_| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        tx.send(b.set(RecordLock {
+                            kind: 1,
+                            start: 0,
+                            end: 1,
+                            owner: 1,
+                        }))
+                        .unwrap()
+                    });
+                    let result = rx.recv_timeout(core::time::Duration::from_secs(2));
+                    assert_eq!(result.unwrap(), Ok(()));
+                });
+            })
         });
+        drop(a);
+        let live = registry.0.snapshot();
+        assert_eq!(live.len(), 1);
+        assert!(Arc::ptr_eq(&live[0], &b));
     }
     #[test]
     fn lock_context_uses_tgid_and_frozen_namespace_visibility() {

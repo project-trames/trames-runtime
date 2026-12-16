@@ -166,6 +166,7 @@ pub extern "C" fn kernel_probe() -> u32 {
     arena::isolated(memory::query_resume);
     arena::isolated(unix_registry);
     arena::isolated(listen_queue);
+    arena::isolated(advisory_locks);
     arena::isolated(ipc_queues);
     arena::isolated(packet::dns);
     arena::isolated(packet::udp);
@@ -366,6 +367,67 @@ fn driver_handover() {
     drop(sub);
     drop(trigger);
     assert!(!domain.monitored() && !PREEMPT.disabled());
+}
+
+fn advisory_locks() {
+    use trames_kernel::files::locks::{
+        Error, Flock, Ranges, RecordLock, Wait, WaitGraph, WholeFile,
+    };
+    use trames_shared::state::Catalog;
+    let table = Catalog::<Ranges>::default();
+    let request = RecordLock::normalize(1, 0, 1, 0, 7).unwrap();
+    let held = RecordLock {
+        owner: 5,
+        ..request
+    };
+    assert_eq!(table.edit(|r| r.set(held)), Ok(false));
+    let edge = Arc::new(Wait::new((), request));
+    let graph = Catalog::<WaitGraph<()>>::default();
+    graph
+        .edit(|g| g.register(&edge, |w, out| table.with_snapshot(|r| w.holders(r, out))))
+        .unwrap();
+    let grant = || table.edit_with_commit(|r| edge.prepare(r, || true), |_, out| edge.commit(*out));
+    assert_eq!(grant(), Err(Error::Conflict));
+    let mut stale = true;
+    let first = core::cell::Cell::new(true);
+    assert!(table.edit(|r| r.release(5)));
+    // Lose one speculative grant. The retry must still see the blocker.
+    let outcome = table.edit_with_commit(
+        |r| {
+            assert!(!PREEMPT.disabled());
+            let staged = edge.prepare(r, || true);
+            if first.replace(false) {
+                assert!(staged.is_ok());
+                table.edit(|next| next.set(held)).unwrap();
+            }
+            staged
+        },
+        |_, out| {
+            stale = false;
+            edge.commit(*out)
+        },
+    );
+    assert!(!stale && edge.pending() && outcome == Err(Error::Conflict));
+    assert!(table.edit(|r| r.release(5)));
+    assert_eq!(grant(), Ok(false));
+    assert!(table.edit(|r| r.release(7)));
+    assert_eq!(grant(), Ok(false));
+    assert!(table.inspect(|r| r.as_slice().is_empty()));
+    graph.edit(|g| g.remove(&edge));
+    assert!(graph.inspect(WaitGraph::is_empty));
+    let file = Catalog::<WholeFile>::default();
+    for reader in [1, 2] {
+        assert_eq!(
+            file.edit(|f| f.apply(reader, Flock::Shared)),
+            (Ok(()), false)
+        );
+    }
+    assert_eq!(
+        file.edit(|f| f.apply(1, Flock::Exclusive)),
+        (Err(Error::Conflict), true)
+    );
+    assert_eq!(file.edit(|f| f.apply(2, Flock::Exclusive)), (Ok(()), true));
+    assert!(!PREEMPT.disabled());
 }
 
 fn ipc_queues() {

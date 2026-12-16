@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Inode-local flock arbitration; the actual OFD lease owns its lock lifetime.
 use super::*;
-use std::sync::Mutex;
 use trames_kernel_files::locks::{Flock, WholeFile};
+use trames_shared::state::Catalog;
 
 #[derive(Default)]
 pub(super) struct Whole {
-    owners: Mutex<WholeFile>,
+    owners: Catalog<WholeFile>,
     readiness: Arc<readiness::Readiness>,
 }
 pub(super) struct Owner {
@@ -92,7 +92,10 @@ impl Owner {
             }
             return result;
         }
-        let (result, removed) = self.whole.owners.lock().unwrap().apply(self.key(), kind);
+        let (result, removed) = self
+            .whole
+            .owners
+            .edit(|owners| owners.apply(self.key(), kind));
         if removed {
             self.whole.readiness.notify_locked();
         }
@@ -107,7 +110,7 @@ impl Drop for Owner {
             self.whole.readiness.notify_locked();
             return;
         }
-        let removed = self.whole.owners.lock().unwrap().release(self.key());
+        let removed = self.whole.owners.edit(|owners| owners.release(self.key()));
         // Last-close can run on any worker. Wake after releasing the inode lock;
         // no owner map scan or acknowledgement is needed to unlock the file.
         if removed {

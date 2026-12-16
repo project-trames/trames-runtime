@@ -17,7 +17,7 @@ def main():
     parser.add_argument('images', nargs='+', type=Path)
     args = parser.parse_args()
     archive = volume(args.root, args.probe)
-    cases = ('errors', 'ranges', 'aliases', 'descriptions', 'inherit', '0-posix',
+    cases = ('errors', 'ranges', 'growth', 'u-posix-reuse', 'v-ofd-reuse', 'aliases', 'descriptions', 'inherit', '0-posix',
              '1-ofd', '2-flock', '3-interrupt', '4-restart', 'cycle', 'sqlite',
              'mapped', 'threads', 'final-exit')
     if args.native:

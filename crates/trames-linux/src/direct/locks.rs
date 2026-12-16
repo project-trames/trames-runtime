@@ -12,7 +12,7 @@ impl DirectSyscalls {
         } else {
             self.files.get(fd)?.shared_file()?
         };
-        context.file(file).map(Ok)
+        context.file(fd, file).map(Ok)
     }
     pub(super) fn invoke_record_lock(
         &self,
@@ -37,7 +37,7 @@ impl DirectSyscalls {
                         }
                     },
                     |requested| Ok(file.record_lock_conflict(requested)),
-                    |requested| file.record_lock_set(requested),
+                    |requested| file.record_lock_set_at(context, args[0] as u32, requested),
                     |owner| context.visible_pid(owner),
                 )
             };

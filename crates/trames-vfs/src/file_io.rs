@@ -457,11 +457,20 @@ impl DirectFile {
     pub fn record_lock_conflict(&self, requested: RecordLock) -> Option<RecordLock> {
         self.locks.conflict(requested)
     }
-    pub fn record_lock_set(&self, requested: RecordLock) -> Result<()> {
+    pub fn record_lock_set_at(
+        &self,
+        context: &RecordLockContext,
+        fd: u32,
+        requested: RecordLock,
+    ) -> Result<()> {
         if !requested.permitted(self.prepared.0.flags) {
             return Err(Errno(9));
         }
-        self.locks.set(requested)
+        self.locks.set_bound(
+            requested,
+            &context.binding(fd),
+            self.file.as_ref().ok_or(Errno(9))?,
+        )
     }
     fn notify_io(&self, mask: u32) {
         if let Some(file) = &self.file {
