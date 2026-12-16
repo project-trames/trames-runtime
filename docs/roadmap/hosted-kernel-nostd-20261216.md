@@ -211,6 +211,8 @@
 
 [第 380 批](../validation/common-kernel-resident-executor-20261216.md)原 Session 的静态程序改用常驻执行器。按在线 CPU 配置队列，集中验证定向唤醒、设备完成、取消和排空。
 
+[第 381 批](../validation/common-kernel-session-el1-20261216.md)原 Session 首次在 ARM64 HVF 与嵌套 KVM 内执行真实 EL0 程序。解决高地址帧指针冲突，单 CPU 正常路径与七组权限测试通过。动态程序、多核与 amd64 特权入口待接入。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
