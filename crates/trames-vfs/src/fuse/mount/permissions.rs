@@ -17,16 +17,22 @@ impl Validity {
     fn fresh(&self) -> bool {
         now() < self.0.load(Ordering::Relaxed)
     }
-    pub(super) fn set(&self, seconds: u64, nanos: u32) {
+    pub(super) fn deadline(seconds: u64, nanos: u32) -> u64 {
         let span = seconds
             .saturating_mul(1_000_000_000)
             .saturating_add(nanos as u64);
-        self.0.store(now().saturating_add(span), Ordering::Relaxed);
+        now().saturating_add(span)
+    }
+    pub(super) fn publish(&self, deadline: u64) {
+        self.0.store(deadline, Ordering::Relaxed);
+    }
+    pub(super) fn invalidate(&self) {
+        self.publish(0);
     }
 }
 impl Mounted {
     pub(super) fn invalidate_permission_attr(&self, node: &NodeRef) {
-        self.validity(node).0.store(0, Ordering::Relaxed);
+        self.validity(node).invalidate();
     }
     fn validity<'a>(&self, node: &'a NodeRef) -> &'a Validity {
         node.fuse_leaf
@@ -257,7 +263,7 @@ impl Metadata {
                             .map(|f| f.attr.clone())
                     })
                     .unwrap();
-                let bytes = **attr.lock().unwrap();
+                let bytes = *attr.snapshot();
                 self.begin_open_checked(v, &flags_ref, flags, &bytes, true)
             }
         }

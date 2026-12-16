@@ -92,7 +92,8 @@ fn mapped(v: &Vfs, c: &Connection) -> (Arc<File>, Vec<Arc<dyn PageBacking>>) {
         panic!("original FUSE OFD")
     };
     let file = file.clone();
-    file.attr.lock().unwrap()[8..16].copy_from_slice(&(2 * PAGE_SIZE).to_le_bytes());
+    file.attr
+        .edit_fixture(|a| a[8..16].copy_from_slice(&(2 * PAGE_SIZE).to_le_bytes()));
     let pages = file
         .mapping_pages(original, 0, 2 * PAGE_SIZE, true, true)
         .unwrap();
@@ -296,7 +297,8 @@ fn truncate_keeps_physical_identity_zeroes_tail_and_makes_removed_pages_bus_faul
     load(c, &executor, &pages[0], b'x');
     let original = pages[0].shared_page().unwrap();
     pages[0].write(0, b"keep").unwrap();
-    file.attr.lock().unwrap()[8..16].copy_from_slice(&4u64.to_le_bytes());
+    file.attr
+        .edit_fixture(|a| a[8..16].copy_from_slice(&4u64.to_le_bytes()));
     file.attr.cache.resize(2 * PAGE_SIZE, 4);
     assert!(Arc::ptr_eq(&original, &pages[0].shared_page().unwrap()));
     let mut bytes = [1; 8];

@@ -945,8 +945,7 @@ impl Metadata {
                     .or(retained.directory.as_ref())
                     .unwrap(),
             )
-            .lock()
-            .unwrap()[..],
+            .snapshot()[..],
         );
         // Exclusive creation rejects any existing final inode before link,
         // access or readonly checks, matching do_open's EEXIST ordering.
@@ -1201,7 +1200,7 @@ impl Metadata {
         fs.check_inode(node)?;
         Ok((
             attribute_stat(
-                &inode::attr(node).lock().unwrap()[..],
+                &inode::attr(node).snapshot()[..],
                 m.device(),
                 &fs.namespace,
                 &v.credentials.user_namespace,
@@ -1658,7 +1657,7 @@ impl Metadata {
                     }
                     let kind = u32::from_le_bytes(bytes[76..80].try_into().unwrap()) & 0o170000;
                     let original =
-                        u32::from_le_bytes(file.attr.lock().unwrap()[60..64].try_into().unwrap())
+                        u32::from_le_bytes(file.attr.snapshot()[60..64].try_into().unwrap())
                             & 0o170000;
                     if kind != original {
                         file.attr.make_bad();
@@ -1674,7 +1673,7 @@ impl Metadata {
                         )?;
                     }
                     let flags = self.open.as_ref().unwrap().flags;
-                    self.begin_open(v, &file.mount.flags, flags, &file.attr.lock().unwrap()[..])
+                    self.begin_open(v, &file.mount.flags, flags, &file.attr.snapshot()[..])
                 })
                 .transpose();
         }
@@ -1892,7 +1891,9 @@ mod mapping;
 mod notify;
 mod writeback;
 pub(crate) use notify::prepare as prepare_notification;
+mod acl_cache;
 mod inode;
+mod inode_access;
 mod permissions;
 #[path = "mount/acl.rs"]
 mod posix;

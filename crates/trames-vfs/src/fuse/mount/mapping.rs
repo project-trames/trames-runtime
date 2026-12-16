@@ -141,7 +141,7 @@ impl PageBacking for Mapping {
             .attr
             .check()
             .map_err(|e| MemoryError::BackingIo(e.0))?;
-        let size = u64::from_le_bytes(self.file.attr.lock().unwrap()[8..16].try_into().unwrap());
+        let size = self.file.attr.size();
         if self.index >= size.div_ceil(PAGE_SIZE) {
             return Err(MemoryError::Bus(address));
         }

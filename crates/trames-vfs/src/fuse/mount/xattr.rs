@@ -218,9 +218,7 @@ impl Xattr {
                 .map(|n| &n.attr)
                 .or_else(|| self.node.fuse_directory.get().map(|n| &n.attr));
             if let Some(attr) = attr {
-                let mut a = attr.lock().unwrap();
-                a[40..48].copy_from_slice(&now.seconds.to_le_bytes());
-                a[56..60].copy_from_slice(&now.nanos.to_le_bytes());
+                attr.changed_xattr(&self.fs, now);
             }
             drop(value);
             self.fs.invalidate_permission_attr(&self.node);

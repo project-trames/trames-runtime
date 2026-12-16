@@ -424,3 +424,34 @@ fn a_followed_link_retires_the_old_type_before_readlink_completes() {
     answer(c, &request, b"/target");
     assert!(matches!(finish(work), Ok(FileValue::FuseStat(_, _))));
 }
+
+#[test]
+fn late_getattr_does_not_rollback_ctime_after_a_successful_xattr_change() {
+    let (v, dev) = mounted();
+    let c = dev.connection().unwrap();
+    let fd = original_fd(&v, c, 0);
+    let paths = v.path_queries();
+    assert!(paths.statx_fd(fd).is_none());
+    let old = paths.take_fuse_stat().unwrap();
+    let request = receive(c, 3, 70);
+    let set = waiting(paths.namespace_work(NamespaceCall::Xattr {
+        fd: fd as i32,
+        path: None,
+        follow: true,
+        name: b"user.test".to_vec(),
+        value: Some(vec![1]),
+        flags: 0,
+    }));
+    answer(c, &receive(c, 21, 70), &[]);
+    assert!(matches!(finish(set), Ok(FileValue::Count(0))));
+    let updated = paths.statx_fd_cached(fd).unwrap().unwrap().0;
+    let mut reply = attr(0o100755);
+    let old_seconds = i64::from_le_bytes(updated[104..112].try_into().unwrap()).wrapping_sub(5);
+    reply[56..64].copy_from_slice(&old_seconds.to_le_bytes());
+    answer(c, &request, &reply);
+    assert!(
+        matches!(finish(old),Ok(FileValue::FuseStat(bytes,_)) if bytes[104..112]==old_seconds.to_le_bytes())
+    );
+    let after = paths.statx_fd_cached(fd).unwrap().unwrap().0;
+    assert_eq!(after[104..116], updated[104..116]);
+}

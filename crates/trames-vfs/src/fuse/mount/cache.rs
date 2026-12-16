@@ -982,9 +982,7 @@ impl ReadWave {
                 if self.page.mappings.load(Ordering::Relaxed) != 0
                     || self.file.reference.fs.connection.option(1 << 16)
                 {
-                    let size = u64::from_le_bytes(
-                        self.file.attr.lock().unwrap()[8..16].try_into().unwrap(),
-                    );
+                    let size = self.file.attr.size();
                     let count = size.saturating_sub(self.offset).min(PAGE_SIZE) as usize;
                     compatible = bytes.len() <= count;
                     content[count..].fill(0);

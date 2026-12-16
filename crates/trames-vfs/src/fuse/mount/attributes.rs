@@ -251,7 +251,7 @@ impl Attributes {
             && self.fs.connection.option(1 << 16)
             && inode::attr(&self.node).kind_is_regular()
         {
-            let attr = inode::attr(&self.node).lock().unwrap();
+            let attr = inode::attr(&self.node).snapshot();
             if !matches!(self.change, AttributeChange::Size { .. }) {
                 bytes[24..32].copy_from_slice(&attr[8..16]);
             }
@@ -292,11 +292,7 @@ impl Metadata {
         if kind != 0o100000 || length > i64::MAX as u64 {
             return Err(Errno(22));
         }
-        let current = u64::from_le_bytes(
-            inode::attr(&node).lock().unwrap()[8..16]
-                .try_into()
-                .unwrap(),
-        );
+        let current = u64::from_le_bytes(inode::attr(&node).snapshot()[8..16].try_into().unwrap());
         if length > current && length > v.file_size_limit.get() {
             v.file_size_signal.set(true);
             return Err(Errno(27));
@@ -329,7 +325,7 @@ impl Metadata {
         if length > i64::MAX as u64 {
             return Err(Errno(22));
         }
-        let current = u64::from_le_bytes(file.attr.lock().unwrap()[8..16].try_into().unwrap());
+        let current = file.attr.size();
         if length > current && length > v.file_size_limit.get() {
             v.file_size_signal.set(true);
             return Err(Errno(27));

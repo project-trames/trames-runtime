@@ -201,10 +201,10 @@ impl MutationParent {
                 .fs
                 .permission_attr_fresh(&self.path.start_directory)
         {
-            let attr = inode::attr(&self.path.start_directory).lock().unwrap();
+            let attr = inode::attr(&self.path.start_directory).snapshot();
             self.current = Some(Frame {
                 node: self.path.start,
-                attr: **attr,
+                attr: *attr,
                 version: attr.version,
                 generation: 0,
                 validity: (0, 0),
@@ -256,7 +256,7 @@ impl MutationParent {
             frame.validity,
             inode::Update::Read,
         )?;
-        frame.attr = **inode::attr(&self.path.start_directory).lock().unwrap();
+        frame.attr = *inode::attr(&self.path.start_directory).snapshot();
         self.current = Some(frame);
         self.refreshed = true;
         Ok(())
@@ -971,12 +971,11 @@ impl Mutation {
                 } else {
                     &mut self.source
                 };
-                let attributes = inode::attr(&parent.path.start_directory).lock().unwrap();
+                let attributes = inode::attr(&parent.path.start_directory).snapshot();
                 let frame = parent.current.as_mut().unwrap();
-                frame.attr = **attributes;
+                frame.attr = *attributes;
                 frame.version = attributes.version;
                 parent.refreshed |= refreshed;
-                drop(attributes);
                 self.pending_check = None;
                 let bit = (if dest { 4 } else { 1 }) * if mask == 3 { 2 } else { 1 };
                 self.parent_grants |= bit;
@@ -1008,14 +1007,7 @@ impl Mutation {
                 if let Some(request) = check.next(&self.source.path.fs, self.source.caller)? {
                     return Ok(Step::Waiting(request));
                 }
-                let attr = **check
-                    .node
-                    .fuse_directory
-                    .get()
-                    .unwrap()
-                    .attr
-                    .lock()
-                    .unwrap();
+                let attr = *check.node.fuse_directory.get().unwrap().attr.snapshot();
                 let frame = if target {
                     self.dest_entry.as_mut().unwrap()
                 } else {

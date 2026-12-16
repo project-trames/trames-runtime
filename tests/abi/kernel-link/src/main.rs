@@ -25,6 +25,7 @@ mod fs_registry;
 #[path = "../../../../crates/trames-vfs/src/overlay/copies.rs"]
 mod overlay_copies;
 use trames_kernel::files::terminal::devpts;
+mod fuse_inode;
 mod identity;
 mod inotify;
 mod locals;
@@ -141,6 +142,7 @@ pub extern "C" fn kernel_probe() -> u32 {
     arena::isolated(status::probe);
     arena::isolated(inotify::probe);
     arena::isolated(perf::probe);
+    arena::isolated(fuse_inode::probe);
     arena::isolated(file_position);
     arena::isolated(file_bytes);
     arena::isolated(store_transactions);

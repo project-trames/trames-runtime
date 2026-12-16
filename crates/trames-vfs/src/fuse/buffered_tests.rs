@@ -17,7 +17,8 @@ fn setup_limit(
         panic!()
     };
     let file = file.clone();
-    file.attr.lock().unwrap()[8..16].copy_from_slice(&size.to_le_bytes());
+    file.attr
+        .edit_fixture(|a| a[8..16].copy_from_slice(&size.to_le_bytes()));
     file.reference
         .fs
         .xattr_unsupported
@@ -143,10 +144,7 @@ fn full_pages_skip_read_and_sparse_cached_reads_zero_holes_without_shrinking_ino
     assert_eq!(bytes.len(), 2 * PAGE_SIZE as usize + 4);
     assert!(bytes[..2 * PAGE_SIZE as usize].iter().all(|b| *b == 0));
     assert_eq!(&bytes[2 * PAGE_SIZE as usize..], b"tail");
-    assert_eq!(
-        u64::from_le_bytes(file.attr.lock().unwrap()[8..16].try_into().unwrap()),
-        2 * PAGE_SIZE + 4
-    );
+    assert_eq!(file.attr.size(), 2 * PAGE_SIZE + 4);
     executor.close();
 }
 
@@ -189,7 +187,7 @@ fn later_getattr_and_mode_change_keep_local_size_and_mtime_authority() {
     let mut operation = write(&v, &file, &original, Some(0), b"cached");
     count(&mut operation, &mut v, 6);
     drop(operation);
-    let before = file.attr.lock().unwrap().to_vec();
+    let before = file.attr.snapshot().to_vec();
     let mut stale: [u8; 88] = entry(10, 210, 0o100600)[40..].try_into().unwrap();
     file.attr
         .refresh(
@@ -393,7 +391,8 @@ fn cold_read_retains_accepted_caller_and_length_across_worker_change_and_file_gr
         &request[32..36],
         &file.reference.fs.caller(&v).pid.to_le_bytes()
     );
-    file.attr.lock().unwrap()[8..16].copy_from_slice(&8u64.to_le_bytes());
+    file.attr
+        .edit_fixture(|a| a[8..16].copy_from_slice(&8u64.to_le_bytes()));
     answer(c, &request, b"original");
     assert!(matches!(read.take(&mut v), Some(Ok(FileValue::Bytes(bytes))) if bytes == b"orig"));
 }
@@ -437,10 +436,7 @@ fn cold_read_batches_obey_wire_limit_and_publish_short_read_zeroes_per_original_
     assert!(bytes[7..].iter().all(|byte| *byte == 0));
     reads[39].copy_to(0, &mut bytes).unwrap();
     assert!(bytes.iter().all(|byte| *byte == 0));
-    assert_eq!(
-        u64::from_le_bytes(file.attr.lock().unwrap()[8..16].try_into().unwrap()),
-        40 * PAGE_SIZE
-    );
+    assert_eq!(file.attr.size(), 40 * PAGE_SIZE);
 }
 
 #[test]
@@ -808,4 +804,22 @@ fn resident_read_fast_path_retains_position_until_only_the_copied_prefix_commits
     assert_eq!(original.open.file_position.snapshot(), 3);
     assert!(!file.busy());
     assert!(executor.jobs.lock().unwrap().is_empty());
+}
+
+#[test]
+fn delayed_timestamp_acknowledgment_never_clears_a_later_write() {
+    let (_v, _dev, _fd, file, _executor) = setup(2, 0);
+    let attr = &file.attr;
+    attr.modified(&file.reference.fs);
+    let (_, old) = attr.writeback_times();
+    assert_ne!(old, 0);
+    attr.acknowledge_times(old);
+    assert_eq!(attr.writeback_times().1, 0);
+    attr.modified(&file.reference.fs);
+    let (_, next) = attr.writeback_times();
+    assert_ne!(old, next);
+    attr.acknowledge_times(old);
+    assert_eq!(attr.writeback_times().1, next);
+    attr.acknowledge_times(next);
+    assert_eq!(attr.writeback_times().1, 0);
 }

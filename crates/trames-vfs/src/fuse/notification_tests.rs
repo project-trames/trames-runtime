@@ -13,8 +13,10 @@ fn file(v: &Vfs, c: &Arc<Connection>) -> (SharedFd, Arc<File>) {
         panic!("FUSE OFD");
     };
     let file = file.clone();
-    file.attr.lock().unwrap()[8..16].copy_from_slice(&(64 * PAGE_SIZE).to_le_bytes());
-    file.attr.lock().unwrap()[64..68].copy_from_slice(&1u32.to_le_bytes());
+    file.attr
+        .edit_fixture(|a| a[8..16].copy_from_slice(&(64 * PAGE_SIZE).to_le_bytes()));
+    file.attr
+        .edit_fixture(|a| a[64..68].copy_from_slice(&1u32.to_le_bytes()));
     file.inode().unwrap().borrow_mut().links = 1;
     (original, file)
 }
@@ -162,7 +164,7 @@ fn entry_notifications_require_the_original_name_and_expiration_preserves_its_ha
         "the original open handle survives unhashing"
     );
     assert_ne!(
-        u32::from_le_bytes(file.attr.lock().unwrap()[64..68].try_into().unwrap()),
+        u32::from_le_bytes(file.attr.snapshot()[64..68].try_into().unwrap()),
         0
     );
 }
@@ -172,11 +174,11 @@ fn delete_checks_the_named_child_before_zeroing_links_and_does_not_retarget_an_o
     let (mut v, dev) = mounted();
     let c = &dev.daemon.get().unwrap().connection;
     let (original, old_file) = file(&v, c);
-    let links = u32::from_le_bytes(old_file.attr.lock().unwrap()[64..68].try_into().unwrap());
+    let links = u32::from_le_bytes(old_file.attr.snapshot()[64..68].try_into().unwrap());
     let wrong = named(1, Some(11), b"data", 0);
     assert_eq!(apply(&mut v, c, 6, &wrong), Err(Errno(2)));
     assert_eq!(
-        u32::from_le_bytes(old_file.attr.lock().unwrap()[64..68].try_into().unwrap()),
+        u32::from_le_bytes(old_file.attr.snapshot()[64..68].try_into().unwrap()),
         links
     );
     assert_eq!(
@@ -189,7 +191,7 @@ fn delete_checks_the_named_child_before_zeroing_links_and_does_not_retarget_an_o
     let body = named(1, Some(10), b"data", 0);
     assert_eq!(apply(&mut v, c, 6, &body), Ok((16 + body.len()) as u64));
     assert_eq!(
-        u32::from_le_bytes(old_file.attr.lock().unwrap()[64..68].try_into().unwrap()),
+        u32::from_le_bytes(old_file.attr.snapshot()[64..68].try_into().unwrap()),
         0
     );
     assert_eq!(
@@ -509,7 +511,7 @@ fn delete_preserves_a_directory_with_a_held_child_and_can_delete_after_that_chil
     };
     let node = file.inode().unwrap();
     node.borrow_mut().links = 2;
-    inode::attr(&node).lock().unwrap()[64..68].copy_from_slice(&2u32.to_le_bytes());
+    inode::attr(&node).edit_fixture(|a| a[64..68].copy_from_slice(&2u32.to_le_bytes()));
     let paths = v.path_queries();
     let files = FileEpoch::default().capture(&v, true);
     assert!(paths
@@ -553,11 +555,7 @@ fn delete_preserves_a_directory_with_a_held_child_and_can_delete_after_that_chil
     assert_eq!(apply(&mut v, c, 6, &body), Err(Errno(39)));
     assert!(node.fuse_directory.get().unwrap().linked());
     assert_ne!(
-        u32::from_le_bytes(
-            inode::attr(&node).lock().unwrap()[64..68]
-                .try_into()
-                .unwrap()
-        ),
+        u32::from_le_bytes(inode::attr(&node).snapshot()[64..68].try_into().unwrap()),
         0
     );
     drop(paths);
@@ -586,11 +584,7 @@ fn delete_preserves_a_directory_with_a_held_child_and_can_delete_after_that_chil
     assert_eq!(apply(&mut v, c, 6, &body), Ok((16 + body.len()) as u64));
     assert!(!node.fuse_directory.get().unwrap().linked());
     assert_eq!(
-        u32::from_le_bytes(
-            inode::attr(&node).lock().unwrap()[64..68]
-                .try_into()
-                .unwrap()
-        ),
+        u32::from_le_bytes(inode::attr(&node).snapshot()[64..68].try_into().unwrap()),
         0
     );
 }
@@ -770,7 +764,8 @@ fn delete_waits_for_the_original_child_write_and_keeps_accepted_unhash() {
         panic!("original file")
     };
     let file = file.clone();
-    file.attr.lock().unwrap()[64..68].copy_from_slice(&1u32.to_le_bytes());
+    file.attr
+        .edit_fixture(|a| a[64..68].copy_from_slice(&1u32.to_le_bytes()));
     file.inode().unwrap().borrow_mut().links = 1;
     let work = waiting(FileWork::new(
         &paths,
@@ -853,7 +848,7 @@ fn delete_waits_until_the_original_readdir_reply_finishes_user_copy() {
     };
     assert!(!file.inode().unwrap().fuse_directory.get().unwrap().linked());
     assert_eq!(
-        u32::from_le_bytes(file.attr.lock().unwrap()[64..68].try_into().unwrap()),
+        u32::from_le_bytes(file.attr.snapshot()[64..68].try_into().unwrap()),
         0
     );
 }

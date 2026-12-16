@@ -79,8 +79,7 @@ impl Metadata {
     }
     pub(crate) fn access_file(v: &Vfs, file: &Arc<File>, mask: u32) -> Result<Option<Self>> {
         file.attr.check()?;
-        let kind =
-            u32::from_le_bytes(file.attr.lock().unwrap()[60..64].try_into().unwrap()) & 0o170000;
+        let kind = u32::from_le_bytes(file.attr.snapshot()[60..64].try_into().unwrap()) & 0o170000;
         Self::access_reference(v, &file.mount, file.reference.clone(), mask, kind)
     }
     fn access_reference(

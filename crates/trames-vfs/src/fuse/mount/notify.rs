@@ -332,11 +332,7 @@ impl Notification {
         }
         node.borrow_mut().links = 0;
         let attr = inode::attr(&node);
-        let mut data = attr.lock().unwrap();
-        data[64..68].copy_from_slice(&0u32.to_le_bytes());
-        data.version = self.fs.connection.next_attr_version();
-        drop(data);
-        attr.validity.set(0, 0);
+        attr.set_links(&self.fs, 0);
         Some(Ok(()))
     }
     fn apply(&self) -> Result<()> {
@@ -349,18 +345,12 @@ impl Notification {
             }
             Change::Entry { .. } => unreachable!("retained entry notification"),
             Change::Store(offset, bytes) => {
-                let mut data = attr.lock().unwrap();
-                let size = u64::from_le_bytes(data[8..16].try_into().unwrap())
-                    .max(*offset + bytes.len() as u64);
-                data[8..16].copy_from_slice(&size.to_le_bytes());
-                data.version = self.fs.connection.next_attr_version();
-                drop(data);
-                attr.validity.set(0, 0);
+                let size = attr.extend(&self.fs, *offset + bytes.len() as u64);
                 attr.cache.store(*offset, bytes, size);
                 Ok(())
             }
             Change::Retrieve(cookie, offset, count) => {
-                let size = u64::from_le_bytes(attr.lock().unwrap()[8..16].try_into().unwrap());
+                let size = attr.size();
                 let page_limit = 32 * trames_memory::PAGE_SIZE as usize
                     - (*offset % trames_memory::PAGE_SIZE) as usize;
                 let count = (*count)

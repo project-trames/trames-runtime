@@ -187,9 +187,11 @@ fn eof_clamped_at_publication_survives_growth_before_copyout() {
         )
         .unwrap();
     let request = receive(c, 15, 10);
-    file.attr.lock().unwrap()[8..16].copy_from_slice(&3u64.to_le_bytes());
+    file.attr
+        .edit_fixture(|a| a[8..16].copy_from_slice(&3u64.to_le_bytes()));
     answer(c, &request, &vec![b'o'; 2 * PAGE_SIZE as usize]);
-    file.attr.lock().unwrap()[8..16].copy_from_slice(&(2 * PAGE_SIZE).to_le_bytes());
+    file.attr
+        .edit_fixture(|a| a[8..16].copy_from_slice(&(2 * PAGE_SIZE).to_le_bytes()));
     assert!(cache::Read::take_reply(&reads, 0, 2 * PAGE_SIZE as usize).is_none());
     let mut page = [1; PAGE_SIZE as usize];
     reads[0].copy_to(0, &mut page).unwrap();

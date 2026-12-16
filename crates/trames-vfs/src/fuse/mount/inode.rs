@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Canonical FUSE attributes, request epochs and persistent bad-inode state.
 use super::*;
+use trames_shared::state::Slot;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Update {
     Lookup,
@@ -10,15 +11,12 @@ pub(super) enum Update {
 pub(super) struct Attr {
     bad: core::sync::atomic::AtomicBool,
     kind: u32,
-    data: std::sync::Mutex<Snapshot>,
+    data: Slot<Snapshot>,
     pub(super) validity: permissions::Validity,
     pub(super) cache: cache::Cache,
     pub(super) layout: Arc<trames_memory::layout::Layout>,
     pub(super) dirty_times: AtomicU64,
-    // Writer/waiter bits and four units per shared directory lookup. This is the
-    // original inode transaction, separate from its short metadata mutex.
-    access: core::sync::atomic::AtomicUsize,
-    writers: std::sync::Mutex<usize>,
+    access: inode_access::Admission,
     changed: Arc<Readiness>,
 }
 impl trames_memory::CgroupReclaim for Attr {
@@ -37,18 +35,10 @@ impl trames_memory::CgroupReclaim for Attr {
 /// Failure to enter parks the guest on readiness, never the host execution slot.
 pub(super) struct Write(Arc<Attr>);
 pub(super) struct Read(Arc<Attr>);
-const WRITER: usize = 1;
-const WAITING: usize = 2;
-const READER: usize = 4;
 pub(super) struct WriteWait(Arc<Attr>);
 impl Drop for WriteWait {
     fn drop(&mut self) {
-        let notify = {
-            let mut writers = self.0.writers.lock().unwrap();
-            *writers -= 1;
-            *writers == 0 && self.0.access.fetch_and(!WAITING, Ordering::Relaxed) & WRITER == 0
-        };
-        if notify {
+        if self.0.access.unregister() {
             self.0.changed.notify_atomic();
         }
     }
@@ -69,17 +59,18 @@ impl Write {
 }
 impl Drop for Write {
     fn drop(&mut self) {
-        self.0.access.fetch_and(!WRITER, Ordering::Release);
+        self.0.access.release_write();
         self.0.changed.notify_atomic();
     }
 }
 impl Drop for Read {
     fn drop(&mut self) {
-        if self.0.access.fetch_sub(READER, Ordering::Release) & !WAITING == READER {
+        if self.0.access.release_read() {
             self.0.changed.notify_atomic();
         }
     }
 }
+#[derive(Clone, Copy)]
 pub(super) struct Snapshot {
     bytes: [u8; 88],
     pub(super) version: u64,
@@ -101,36 +92,30 @@ impl Attr {
     }
     pub(super) fn new(bytes: [u8; 88], version: u64, valid: (u64, u32)) -> Self {
         let validity = permissions::Validity::default();
-        validity.set(valid.0, valid.1);
+        validity.publish(permissions::Validity::deadline(valid.0, valid.1));
         Self {
             bad: Default::default(),
             kind: word(&bytes, 60) & 0o170000,
-            data: std::sync::Mutex::new(Snapshot { bytes, version }),
+            data: Slot::new(Snapshot { bytes, version }),
             validity,
             cache: Default::default(),
             layout: Default::default(),
             dirty_times: Default::default(),
             access: Default::default(),
-            writers: Default::default(),
             changed: Default::default(),
         }
     }
     pub(super) fn try_write(self: &Arc<Self>) -> Option<Write> {
-        self.access
-            .try_update(Ordering::Acquire, Ordering::Relaxed, |state| {
-                (state & !WAITING == 0).then_some(state | WRITER)
-            })
-            .ok()
-            .map(|_| Write(self.clone()))
+        self.access.try_write().then(|| Write(self.clone()))
     }
     pub(super) fn writing(&self) -> bool {
-        self.access.load(Ordering::Acquire) & WRITER != 0
+        self.access.writing()
     }
     pub(super) fn write_ready(&self) -> bool {
-        self.access.load(Ordering::Acquire) & !WAITING == 0
+        self.access.write_ready()
     }
     pub(super) fn read_ready(&self) -> bool {
-        self.access.load(Ordering::Acquire) & (WRITER | WAITING) == 0
+        self.access.read_ready()
     }
     pub(super) fn enter_write(self: &Arc<Self>, waiting: &mut Option<WriteWait>) -> Option<Write> {
         if let Some(lease) = self.try_write() {
@@ -138,11 +123,7 @@ impl Attr {
             return Some(lease);
         }
         if waiting.as_ref().is_none_or(|wait| !wait.is_for(self)) {
-            {
-                let mut writers = self.writers.lock().unwrap();
-                *writers += 1;
-                self.access.fetch_or(WAITING, Ordering::Relaxed);
-            }
+            self.access.register();
             *waiting = Some(WriteWait(self.clone()));
         }
         // Registration precedes the retry; an unlock between the first try
@@ -152,22 +133,60 @@ impl Attr {
         Some(lease)
     }
     pub(super) fn try_read(self: &Arc<Self>) -> Option<Read> {
-        self.access
-            .try_update(Ordering::Acquire, Ordering::Relaxed, |state| {
-                if state & (WRITER | WAITING) == 0 {
-                    state.checked_add(READER)
-                } else {
-                    None
-                }
-            })
-            .ok()
-            .map(|_| Read(self.clone()))
+        self.access.try_read().then(|| Read(self.clone()))
     }
     pub(super) fn subscribe_write(&self, signal: &Arc<IoSignal>) -> IoSubscription {
         self.changed.subscribe(signal)
     }
-    pub(super) fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, Snapshot>> {
-        self.data.lock()
+    pub(super) fn snapshot(&self) -> Snapshot {
+        self.data.get()
+    }
+    pub(super) fn size(&self) -> u64 {
+        self.data
+            .with(|cached| u64::from_le_bytes(cached[8..16].try_into().unwrap()))
+    }
+    // Never pair older times with a later generation. Failure and success
+    // both acknowledge only the generation actually submitted.
+    pub(super) fn writeback_times(&self) -> (Snapshot, u64) {
+        self.data
+            .with(|cached| (*cached, self.dirty_times.load(Ordering::Relaxed)))
+    }
+    pub(super) fn acknowledge_times(&self, stamp: u64) {
+        let _ = self
+            .dirty_times
+            .compare_exchange(stamp, 0, Ordering::Relaxed, Ordering::Relaxed);
+    }
+    #[cfg(test)]
+    pub(super) fn edit_fixture(&self, apply: impl FnOnce(&mut Snapshot)) {
+        self.data.with(apply)
+    }
+    // Only fixed-size byte edits and atomic version changes belong here.
+    // The caller prepares timestamps and runs all cache operations separately.
+    fn change<R>(&self, fs: &Mounted, edit: impl FnOnce(&mut Snapshot) -> R) -> R {
+        self.data.with(|cached| {
+            cached.version = fs.connection.next_attr_version();
+            let result = edit(cached);
+            self.validity.invalidate();
+            result
+        })
+    }
+    pub(super) fn extend(&self, fs: &Mounted, end: u64) -> u64 {
+        self.change(fs, |cached| {
+            let size = u64::from_le_bytes(cached[8..16].try_into().unwrap()).max(end);
+            cached[8..16].copy_from_slice(&size.to_le_bytes());
+            size
+        })
+    }
+    pub(super) fn set_links(&self, fs: &Mounted, links: u32) {
+        self.change(fs, |cached| {
+            cached[64..68].copy_from_slice(&links.to_le_bytes())
+        });
+    }
+    pub(super) fn changed_xattr(&self, fs: &Mounted, now: storage::Timestamp) {
+        self.change(fs, |cached| {
+            cached[40..48].copy_from_slice(&now.seconds.to_le_bytes());
+            cached[56..60].copy_from_slice(&now.nanos.to_le_bytes());
+        });
     }
     pub(super) fn check(&self) -> Result<()> {
         if self.bad.load(Ordering::Relaxed) {
@@ -180,16 +199,19 @@ impl Attr {
         self.bad.store(true, Ordering::Relaxed);
     }
     pub(super) fn read_size(&self, fs: &Mounted, size: u64, version: u64) {
-        let mut cached = self.lock().unwrap();
-        let current = u64::from_le_bytes(cached[8..16].try_into().unwrap());
-        if version >= cached.version
-            && size < current
-            && !self.writing()
-            && !fs.connection.option(1 << 16)
-        {
+        if fs.connection.option(1 << 16) {
+            return;
+        }
+        let previous = self.data.with(|cached| {
+            let current = u64::from_le_bytes(cached[8..16].try_into().unwrap());
+            if version < cached.version || size >= current || self.writing() {
+                return None;
+            }
             cached[8..16].copy_from_slice(&size.to_le_bytes());
             cached.version = fs.connection.next_attr_version();
-            drop(cached);
+            Some(current)
+        });
+        if let Some(current) = previous {
             self.cache.resize(current, size);
         }
     }
@@ -206,35 +228,37 @@ impl Attr {
         if update != Update::Lookup {
             self.check()?;
         }
-        let mut cached = self.lock().unwrap();
         if validate(raw).is_err() || word(raw, 60) & 0o170000 != self.kind {
             self.make_bad();
             return Err(Errno(5));
         }
-        let old_size = u64::from_le_bytes(cached[8..16].try_into().unwrap());
-        // Negotiated writeback gives the original regular inode authority over
-        // size and modification times, including replies newer than a write.
         let writeback = self.kind_is_regular() && fs.connection.option(1 << 16);
-        if writeback && update != Update::Set {
-            raw[8..16].copy_from_slice(&cached[8..16]);
-            raw[32..48].copy_from_slice(&cached[32..48]);
-            raw[52..60].copy_from_slice(&cached[52..60]);
-        }
-        let newer = version != 0 && cached.version > version;
-        if newer && update != Update::Set {
+        let deadline = permissions::Validity::deadline(valid.0, valid.1);
+        let accepted = self.data.with(|cached| {
+            let old_size = u64::from_le_bytes(cached[8..16].try_into().unwrap());
+            // Negotiated writeback gives the original regular inode authority over
+            // size and modification times, including replies newer than a write.
+            if writeback && update != Update::Set {
+                raw[8..16].copy_from_slice(&cached[8..16]);
+                raw[32..48].copy_from_slice(&cached[32..48]);
+                raw[52..60].copy_from_slice(&cached[52..60]);
+            }
+            let newer = version != 0 && cached.version > version;
+            if newer && update != Update::Set {
+                return None;
+            }
+            let size = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+            let data_changed =
+                old_size != size || cached[32..40] != raw[32..40] || cached[52..56] != raw[52..56];
+            normalize(raw);
+            cached.copy_from_slice(raw);
+            cached.version = fs.connection.next_attr_version();
+            self.validity.publish(if newer { 0 } else { deadline });
+            Some((old_size, size, data_changed))
+        });
+        let Some((old_size, size, data_changed)) = accepted else {
             return Ok(false);
-        }
-        let size = u64::from_le_bytes(raw[8..16].try_into().unwrap());
-        let data_changed =
-            old_size != size || cached[32..40] != raw[32..40] || cached[52..56] != raw[52..56];
-        normalize(raw);
-        cached.copy_from_slice(raw);
-        cached.version = fs.connection.next_attr_version();
-        self.validity.set(
-            if newer { 0 } else { valid.0 },
-            if newer { 0 } else { valid.1 },
-        );
-        drop(cached);
+        };
         // Explicit setattr still resizes the cache in writeback mode.
         if self.kind == 0o100000 && data_changed {
             if old_size != size {
@@ -248,16 +272,19 @@ impl Attr {
     }
     pub(super) fn modified(&self, fs: &Mounted) {
         let now = storage::Timestamp::now();
-        let mut data = self.lock().unwrap();
-        data.version = fs.connection.next_attr_version();
-        data[32..40].copy_from_slice(&now.seconds.to_le_bytes());
-        data[40..48].copy_from_slice(&now.seconds.to_le_bytes());
-        data[52..56].copy_from_slice(&now.nanos.to_le_bytes());
-        data[56..60].copy_from_slice(&now.nanos.to_le_bytes());
-        self.validity.set(0, 0);
-        if self.kind_is_regular() && fs.connection.option(1 << 16) {
-            self.dirty_times.fetch_add(1, Ordering::Relaxed);
-        }
+        let writeback = self.kind_is_regular() && fs.connection.option(1 << 16);
+        self.change(fs, |data| {
+            data[32..40].copy_from_slice(&now.seconds.to_le_bytes());
+            data[40..48].copy_from_slice(&now.seconds.to_le_bytes());
+            data[52..56].copy_from_slice(&now.nanos.to_le_bytes());
+            data[56..60].copy_from_slice(&now.nanos.to_le_bytes());
+            if writeback {
+                // Reusing 1 after clearing a stamp lets a delayed acknowledgment
+                // discard a subsequent write. Match the inode update instead.
+                self.dirty_times
+                    .store(data.version.max(1), Ordering::Relaxed);
+            }
+        });
     }
 }
 fn word(raw: &[u8], at: usize) -> u32 {
@@ -285,8 +312,7 @@ pub(super) fn attr(node: &NodeRef) -> &Arc<Attr> {
 impl Mounted {
     pub(super) fn inode_changed(&self, node: &NodeRef) {
         let attr = attr(node);
-        attr.lock().unwrap().version = self.connection.next_attr_version();
-        attr.validity.set(0, 0);
+        attr.change(self, |_| ());
         self.invalidate_acl(node);
     }
     pub(super) fn entry_unlinked(&self, node: &NodeRef) {
@@ -300,11 +326,7 @@ impl Mounted {
             data.links
         };
         let attr = attr(node);
-        let mut snapshot = attr.lock().unwrap();
-        snapshot[64..68].copy_from_slice(&links.to_le_bytes());
-        snapshot.version = self.connection.next_attr_version();
-        drop(snapshot);
-        attr.validity.set(0, 0);
+        attr.set_links(self, links);
     }
 }
 impl Mounted {
@@ -319,8 +341,7 @@ impl Mounted {
         length: i64,
     ) -> Result<()> {
         let attr = attr(node);
-        attr.lock().unwrap().version = self.connection.next_attr_version();
-        attr.validity.set(0, 0);
+        attr.change(self, |_| ());
         self.invalidate_acl(node);
         if offset >= 0 {
             if length <= 0 {
@@ -351,7 +372,7 @@ impl Mounted {
         let attr = attr(node);
         if attr.cache.mapped() {
             if let Some(executor) = attr.cache.executor() {
-                attr.validity.set(0, 0);
+                attr.validity.invalidate();
                 let resource = Abandoned {
                     fs: self.connection.mounted(),
                     node: node.clone(),
@@ -398,7 +419,7 @@ impl Mounted {
             let attr = attr(&node);
             if attr.cache.mapped() {
                 if let Some(executor) = attr.cache.executor() {
-                    attr.validity.set(0, 0);
+                    attr.validity.invalidate();
                     let resource = Abandoned {
                         fs: self.connection.mounted(),
                         node,

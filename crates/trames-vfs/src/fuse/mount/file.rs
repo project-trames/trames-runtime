@@ -329,8 +329,7 @@ impl FileResult {
             } if bytes.len() <= *max => {
                 let mut bytes = bytes;
                 if buffered.is_none() && file.open_flags & 1 == 0 {
-                    let size =
-                        u64::from_le_bytes(file.attr.lock().unwrap()[8..16].try_into().unwrap());
+                    let size = file.attr.size();
                     let count = (*max as u64).min(size.saturating_sub(*start)) as usize;
                     file.attr.cache.overlay(*start, count, &mut bytes);
                 }
@@ -522,13 +521,7 @@ impl File {
         subscriptions
     }
     fn extend_size(&self, end: u64) {
-        let mut a = self.attr.lock().unwrap();
-        a.version = self.reference.fs.connection.next_attr_version();
-        let size = u64::from_le_bytes(a[8..16].try_into().unwrap());
-        if end > size {
-            a[8..16].copy_from_slice(&end.to_le_bytes());
-        }
-        self.attr.validity.set(0, 0);
+        self.attr.extend(&self.reference.fs, end);
     }
     pub(crate) fn busy(&self) -> bool {
         self.position_busy.load(Ordering::Acquire)
@@ -657,7 +650,7 @@ impl File {
         self.attr.check()?;
         Ok((
             attribute_stat(
-                &self.attr.lock().unwrap()[..],
+                &self.attr.snapshot()[..],
                 self.mount.device(),
                 &self.reference.fs.namespace,
                 &v.credentials.user_namespace,
@@ -989,8 +982,7 @@ impl File {
                 Vfs::check_io_range(start, requested as u64)?;
                 let mut len = requested.min(self.reference.fs.connection.data_limit());
                 if write && flags & 0x400 != 0 {
-                    start =
-                        u64::from_le_bytes(self.attr.lock().unwrap()[8..16].try_into().unwrap());
+                    start = self.attr.size();
                 }
                 if write && len != 0 {
                     len = Vfs::write_length(start, len, v.file_size_limit.get(), || {
@@ -1047,8 +1039,7 @@ impl File {
                         },
                     )
                 } else {
-                    let size =
-                        u64::from_le_bytes(self.attr.lock().unwrap()[8..16].try_into().unwrap());
+                    let size = self.attr.size();
                     let count = (len as u64).min(size.saturating_sub(start)) as usize;
                     let cached = (self.open_flags & 1 == 0 && len != 0)
                         .then(|| self.attr.cache.cached(start, count))
@@ -1145,11 +1136,7 @@ impl File {
         }
         let result = (|| {
             let mut pos = position.acquire()?;
-            let length = if whence == 2 {
-                u64::from_le_bytes(self.attr.lock().unwrap()[8..16].try_into().unwrap())
-            } else {
-                0
-            };
+            let length = if whence == 2 { self.attr.size() } else { 0 };
             Ok(Some(pos.seek(
                 file_data::Seek::Basic,
                 length,

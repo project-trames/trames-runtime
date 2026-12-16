@@ -10,7 +10,8 @@ fn opened(v: &Vfs, c: &Connection) -> (SharedFd, Arc<File>) {
         panic!("FUSE OFD")
     };
     let file = file.clone();
-    file.attr.lock().unwrap()[8..16].copy_from_slice(&8192u64.to_le_bytes());
+    file.attr
+        .edit_fixture(|a| a[8..16].copy_from_slice(&8192u64.to_le_bytes()));
     (original, file)
 }
 fn wave(read: &Read) -> &Arc<ReadWave> {
@@ -309,10 +310,7 @@ fn page_reads_share_the_original_request_and_publish_short_read_zeroes() {
     let bytes = contents(&page);
     assert_eq!(&bytes[..3], b"abc");
     assert!(bytes[3..].iter().all(|byte| *byte == 0));
-    assert_eq!(
-        u64::from_le_bytes(file.attr.lock().unwrap()[8..16].try_into().unwrap()),
-        3
-    );
+    assert_eq!(file.attr.size(), 3);
     assert_eq!(
         original.open.file_position.snapshot(),
         0,
@@ -448,17 +446,15 @@ fn a_later_attribute_or_active_writer_prevents_short_read_size_rollback() {
         let read = file.read_page(&original, 0).unwrap();
         let request = receive(c, 15, 10);
         let writer = if newer {
-            file.attr.lock().unwrap().version = file.reference.fs.connection.next_attr_version();
+            file.attr
+                .edit_fixture(|a| a.version = file.reference.fs.connection.next_attr_version());
             None
         } else {
             Some(file.attr.try_write().unwrap())
         };
         answer(c, &request, b"x");
         assert_eq!(contents(&completed(&read))[0], b'x');
-        assert_eq!(
-            u64::from_le_bytes(file.attr.lock().unwrap()[8..16].try_into().unwrap()),
-            8192
-        );
+        assert_eq!(file.attr.size(), 8192);
         drop(writer);
     }
 }
@@ -486,7 +482,7 @@ fn inode_notification_invalidates_data_and_guards_against_older_short_reads() {
     answer(c, &request, b"old");
     assert_eq!(&contents(&completed(&old))[..3], b"old");
     assert_eq!(
-        u64::from_le_bytes(file.attr.lock().unwrap()[8..16].try_into().unwrap()),
+        file.attr.size(),
         8192,
         "notification's version prevents delayed EOF from shrinking the current inode"
     );

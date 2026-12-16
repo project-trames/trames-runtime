@@ -75,7 +75,7 @@ impl Io {
             } => (file, original, *start, *max, false),
             _ => unreachable!("negotiated buffered IO"),
         };
-        let size = u64::from_le_bytes(file.attr.lock().unwrap()[8..16].try_into().unwrap());
+        let size = file.attr.size();
         let count = if write {
             count
         } else {
@@ -125,7 +125,7 @@ impl Io {
             FileResult::Read {
                 file, start, max, ..
             } => {
-                let size = u64::from_le_bytes(file.attr.lock().unwrap()[8..16].try_into().unwrap());
+                let size = file.attr.size();
                 let count = (*max)
                     .min(self.count)
                     .min(size.saturating_sub(*start) as usize);

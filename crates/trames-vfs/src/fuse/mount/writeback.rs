@@ -652,8 +652,7 @@ impl Wave {
                 continue;
             }
             let offset = index * PAGE_SIZE;
-            let size =
-                u64::from_le_bytes(self.file.attr.lock().unwrap()[8..16].try_into().unwrap());
+            let size = self.file.attr.size();
             let count = size.saturating_sub(offset).min(PAGE_SIZE) as usize;
             if count == 0 {
                 page.wrote_back(generation);
@@ -714,8 +713,7 @@ impl Wave {
                 .is_some_and(|a| a.times.load(Ordering::Relaxed))
             && self.file.attr.dirty_times.load(Ordering::Relaxed) != 0
         {
-            let attr = self.file.attr.lock().unwrap();
-            let stamp = self.file.attr.dirty_times.load(Ordering::Relaxed);
+            let (attr, stamp) = self.file.attr.writeback_times();
             let mut body = vec![0; 88];
             body[..4].copy_from_slice(&(32u32 | 64 | 1024).to_le_bytes()); // MTIME | FH | CTIME
             body[8..16].copy_from_slice(&self.file.fh.unwrap_or(0).to_le_bytes());
@@ -913,12 +911,7 @@ impl Wave {
                 (Kind::Sync, Ok(bytes)) if bytes.is_empty() => Ok(()),
                 (Kind::Times(stamp), Ok(bytes)) if bytes.len() == 104 => {
                     inode::validate(&bytes[16..]).map(|()| {
-                        let _ = self.file.attr.dirty_times.compare_exchange(
-                            stamp,
-                            0,
-                            Ordering::Relaxed,
-                            Ordering::Relaxed,
-                        );
+                        self.file.attr.acknowledge_times(stamp);
                     })
                 }
                 (Kind::Sync, Err(Errno(38))) => {
@@ -940,12 +933,7 @@ impl Wave {
                         current.failed(count, state.pages.as_mut().unwrap());
                     }
                     if let Kind::Times(stamp) = kind {
-                        let _ = self.file.attr.dirty_times.compare_exchange(
-                            stamp,
-                            0,
-                            Ordering::Relaxed,
-                            Ordering::Relaxed,
-                        );
+                        self.file.attr.acknowledge_times(stamp);
                     }
                     self.file.attr.cache.record_error(error);
                     state.error.get_or_insert(error);
@@ -1012,7 +1000,7 @@ impl Wave {
         drop(subscriptions);
         drop(transaction);
         drop(retired);
-        self.file.attr.validity.set(0, 0);
+        self.file.attr.validity.invalidate();
         self.file.attr.cache.changed(true);
         let result = if self.fsync {
             let recorded = self.file.attr.cache.check_error(&self.file.writeback_seen);

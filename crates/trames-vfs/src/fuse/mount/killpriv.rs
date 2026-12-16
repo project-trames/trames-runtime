@@ -170,7 +170,7 @@ impl Metadata {
             Phase::Mode => {
                 let mut bytes = result?;
                 if bytes.len() == 104 && fs.connection.option(1 << 16) {
-                    let attr = preparation.file.attr.lock().unwrap();
+                    let attr = preparation.file.attr.snapshot();
                     bytes[24..32].copy_from_slice(&attr[8..16]);
                     bytes[48..56].copy_from_slice(&attr[32..40]);
                     bytes[68..72].copy_from_slice(&attr[52..56]);
