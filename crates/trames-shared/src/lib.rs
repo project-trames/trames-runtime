@@ -53,9 +53,7 @@ pub use allocation::{
     read_buffer, SharedBudget, SharedFileAccess, SharedFileAccounting, SharedFileCharge,
     SharedFileContext, MAX_SHARED_BYTES, MAX_SHARED_LENGTH,
 };
-#[cfg(feature = "hosted")]
 mod storage;
-#[cfg(feature = "hosted")]
 pub use storage::*;
 mod custody;
 mod logical_size;

@@ -567,6 +567,7 @@ mod tests {
     #[test]
     fn anonymous_exec_reference_survives_last_fd_close_and_retains_ram_accounting() {
         let mut v = Vfs::default();
+        let before = v.memfd_available();
         let fd = v.memfd_create(b"penguin", 1).unwrap(); // MFD_CLOEXEC
         v.write(fd, b"payload").unwrap();
         let file = v.executable_file_at(fd as i32, b"", 0x1000).unwrap();
@@ -581,10 +582,10 @@ mod tests {
         assert_eq!(v.executable_display(&file), b"/memfd:penguin (deleted)");
         assert_eq!(
             v.memfd_available(),
-            crate::memfd::MEMFD_BYTES - trames_shared::SharedFile::required_capacity(7).unwrap()
+            before - trames_shared::SharedFile::required_capacity(7).unwrap()
         );
         drop(file);
-        assert_eq!(v.memfd_available(), crate::memfd::MEMFD_BYTES);
+        assert_eq!(v.memfd_available(), before);
     }
     #[test]
     fn symlink_to_proc_magic_link_uses_the_deleted_inode_and_preserves_permissions() {

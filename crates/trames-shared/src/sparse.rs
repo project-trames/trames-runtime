@@ -49,9 +49,9 @@ impl SharedFile {
             let local = at - base;
             let n = (length - done).min(WINDOW - local);
             if base == 0 {
-                visit(Some(&self.0.file), local, done, n)?;
+                visit(Some(&self.0.physical.file), local, done, n)?;
             } else {
-                let file = self.0.windows.get(base, create)?;
+                let file = self.0.physical.windows.get(base, create)?;
                 visit(file.as_deref(), local, done, n)?;
             }
             done += n;
@@ -75,14 +75,14 @@ impl SharedFile {
         let backing = if across {
             None
         } else if self.0.owned && start >= WINDOW {
-            self.0.windows.get(start & !(WINDOW - 1), true)?
+            self.0.physical.windows.get(start & !(WINDOW - 1), true)?
         } else {
             None
         };
         let (prot, flags, fd, at) = if across {
             (libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0)
         } else {
-            let file = backing.as_deref().unwrap_or(&self.0.file);
+            let file = backing.as_deref().unwrap_or(&self.0.physical.file);
             (
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_SHARED,
@@ -142,7 +142,7 @@ impl SharedFile {
     pub(super) fn map_region(&self, start: usize, len: usize) -> io::Result<Region> {
         let across = self.0.owned && start / WINDOW != (start + len - 1) / WINDOW;
         let backing = if self.0.owned && !across && start >= WINDOW {
-            self.0.windows.get(start & !(WINDOW - 1), true)?
+            self.0.physical.windows.get(start & !(WINDOW - 1), true)?
         } else {
             None
         };
@@ -158,7 +158,7 @@ impl SharedFile {
             })?;
         } else {
             native.map_file(
-                backing.as_deref().unwrap_or(&self.0.file),
+                backing.as_deref().unwrap_or(&self.0.physical.file),
                 at as u64,
                 0,
                 len,

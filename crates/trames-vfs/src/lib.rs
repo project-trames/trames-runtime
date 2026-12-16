@@ -1202,7 +1202,7 @@ impl Vfs {
 impl Default for Vfs {
     fn default() -> Self {
         let mut v = Self::empty(FsHandle::new(Filesystem {
-            shared_budget: trames_shared::SharedBudget::new(memfd::MEMFD_BYTES as usize),
+            shared_budget: trames_shared::SharedBudget::default(),
             paths: BTreeMap::new().into(),
             inodes: Vec::new(),
             next_inode: 1,

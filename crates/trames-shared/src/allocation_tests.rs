@@ -78,3 +78,27 @@ fn bridging_two_ranges_only_charges_the_gap() {
         io::ErrorKind::OutOfMemory
     );
 }
+
+#[test]
+fn short_writes_refund_unwritten_pages_without_bridging_a_hole() {
+    let budget = SharedBudget::new(4 * 4096);
+    let inode = Inode::new(budget.clone());
+    charge(&inode, 3 * 4096, 1, || Ok(())).unwrap();
+    for n in [0, 1, 2] {
+        inode
+            .with_charge(
+                4095,
+                3 * 4096,
+                || 4096,
+                |gate| Ok((gate.borrow_mut(), None)),
+                |n| *n,
+                || Ok(n),
+            )
+            .unwrap();
+        assert_eq!(inode.allocated(), (1 + n) * 4096);
+        assert_eq!(budget.available(), (3 - n) * 4096);
+    }
+    assert_eq!(inode.charged.borrow().0.len(), 2);
+    charge(&inode, 2 * 4096, 1, || Ok(())).unwrap();
+    assert_eq!(budget.available(), 0);
+}

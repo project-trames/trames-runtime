@@ -3,7 +3,6 @@
 //! lifetime of mappings that may still acquire write permission.
 use crate::Errno;
 
-pub const CAPACITY: u64 = 128 * 1024 * 1024;
 pub const NAME_MAX: usize = 249;
 pub const CLOEXEC: u32 = 1;
 const ALLOW_SEALING: u32 = 2;

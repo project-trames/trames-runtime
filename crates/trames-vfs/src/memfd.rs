@@ -24,7 +24,6 @@ impl MemfdParameters {
         vfs.memfd_publish(&self.name, self.flags)
     }
 }
-pub const MEMFD_BYTES: u64 = policy::CAPACITY;
 #[derive(Clone, Copy)]
 pub(super) enum FileResize {
     Truncate(u64),
@@ -357,7 +356,7 @@ impl Vfs {
         self.memfd_publish(name, flags)
     }
     fn memfd_publish(&mut self, name: &[u8], flags: u32) -> Result<u32> {
-        self.memfd_publish_with(name, flags, trames_shared::SharedFile::anonymous_in)
+        self.memfd_publish_with(name, flags, trames_memory::anonymous_file)
     }
     fn memfd_publish_with(
         &mut self,
@@ -379,7 +378,7 @@ impl Vfs {
     }
     /// Caller validates the fixed creation parameters and reserves its FD first.
     pub(super) fn memfd_open(&mut self, name: &[u8], flags: u32) -> Result<OpenDescription> {
-        self.memfd_open_with(name, flags, trames_shared::SharedFile::anonymous_in)
+        self.memfd_open_with(name, flags, trames_memory::anonymous_file)
     }
     fn memfd_open_with(
         &mut self,
@@ -576,6 +575,8 @@ mod allocation_tests {
     #[test]
     fn allocation_preserves_bytes_position_and_shared_quota() {
         let mut v = Vfs::default();
+        let quota = 128 * 1024 * 1024;
+        v.fs.borrow_mut().shared_budget = trames_shared::SharedBudget::new(quota);
         let fd = v.memfd_create(b"buffer", 2).unwrap();
         v.write(fd, b"existing").unwrap();
         v.allocate_fd(fd, 0, 4096, 4096).unwrap();
@@ -585,8 +586,22 @@ mod allocation_tests {
         assert_eq!(v.allocate_fd(fd, 0, 0, 0), Err(Errno(22)));
         assert_eq!(v.allocate_fd(fd, 1, 0, 1), Ok(()));
         assert_eq!(v.seek(fd, 0, 2).unwrap(), 8192);
-        assert_eq!(v.allocate_fd(fd, 0, 0, MEMFD_BYTES + 1), Err(Errno(28)));
+        assert_eq!(v.allocate_fd(fd, 0, 0, quota as u64 + 1), Err(Errno(28)));
         assert_eq!(v.pread(fd, 8, 0).unwrap(), b"existing");
+    }
+    #[test]
+    fn default_shmem_has_no_implicit_128_mib_quota() {
+        let mut v = Vfs::default();
+        let before = v.memfd_available();
+        let size = 256 * 1024 * 1024;
+        let fd = v.memfd_create(b"large", 0).unwrap();
+        v.allocate_fd(fd, 0, 0, size).unwrap();
+        assert_eq!(v.seek(fd, 0, 2).unwrap(), size);
+        assert_eq!(v.memfd_available(), before - size);
+        v.pwrite(fd, b"end", size - 3).unwrap();
+        assert_eq!(v.pread(fd, 5, size - 5).unwrap(), b"\0\0end");
+        v.close(fd).unwrap();
+        assert_eq!(v.memfd_available(), before);
     }
     #[test]
     fn foot_sparse_pool_probe_falls_back_without_charging_512_mib() {

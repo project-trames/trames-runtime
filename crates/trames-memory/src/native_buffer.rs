@@ -51,6 +51,9 @@ impl Memory {
         self.mmu.retire();
         let mut mappings = Vec::with_capacity(pages.len());
         let mut cursor = 0;
+        // Bound one native promotion run, independently of the file budget.
+        // Larger ranges retain as many runs as required.
+        const RUN_BYTES: usize = 128 * 1024 * 1024;
         while cursor < pages.len() {
             if let Some(mapping) = pages[cursor].file_mapping() {
                 mappings.push(mapping);
@@ -60,7 +63,7 @@ impl Memory {
             let begin = cursor;
             while cursor < pages.len()
                 && pages[cursor].file_mapping().is_none()
-                && (cursor - begin) < trames_shared::MAX_SHARED_BYTES / PAGE_SIZE as usize
+                && (cursor - begin) < RUN_BYTES / PAGE_SIZE as usize
             {
                 cursor += 1;
             }

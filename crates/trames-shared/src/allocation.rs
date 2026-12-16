@@ -8,7 +8,9 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-pub const MAX_SHARED_BYTES: usize = 128 * 1024 * 1024;
+/// Default byte accounting has no extra per-file or per-session ceiling.
+/// Callers with an explicit quota pass it to SharedBudget::new.
+pub const MAX_SHARED_BYTES: usize = usize::MAX;
 /// Sparse logical address space is distinct from the retained working-set quota.
 pub const MAX_SHARED_LENGTH: usize = isize::MAX as usize;
 /// Staging for a read whose length has already been shortened to EOF.
@@ -195,9 +197,27 @@ impl<L: From<Charges>> SharedAllocation<L> {
         self.budget.reserve(extra)?;
         match operation() {
             Ok(value) => {
-                charges.insert(extent);
-                self.allocated.fetch_add(extra, Ordering::Release);
                 let count = used(&value);
+                // The provider may complete only a prefix. Never account a
+                // hole or splice two extents across an unwritten suffix.
+                let committed = if count == length {
+                    Some((extent, extra))
+                } else if count == 0 {
+                    None
+                } else {
+                    assert!(count < length);
+                    charges.extension((offset & !mask)..((offset + count + mask) & !mask))
+                };
+                let bytes = if let Some((extent, bytes)) = committed {
+                    charges.insert(extent);
+                    self.allocated.fetch_add(bytes, Ordering::Release);
+                    bytes
+                } else {
+                    0
+                };
+                if bytes != extra {
+                    self.budget.release(extra - bytes);
+                }
                 Ok((value, accounting.map(|charge| charge.commit(count))))
             }
             Err(error) => {

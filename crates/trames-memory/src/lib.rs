@@ -41,7 +41,9 @@ pub use hardware_writes::HardwareWrites;
 mod hardware_shared;
 mod imported;
 pub mod layout;
-pub use hardware_shared::{HardwareRange, HardwareStorage, HardwareWait, SharedMapping};
+pub use hardware_shared::{
+    anonymous_file, HardwareRange, HardwareStorage, HardwareWait, SharedMapping,
+};
 pub fn host_mapping_granule() -> usize {
     mmu::host_mapping_granule()
 }

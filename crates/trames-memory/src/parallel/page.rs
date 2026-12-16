@@ -1615,7 +1615,7 @@ impl<'a> Guard<'a> {
     }
     /// Checked ordinary transfer without constructing a reference into RAM.
     #[inline]
-    pub(super) fn copy_read_into(&self, offset: usize, out: &mut [u8]) {
+    pub(crate) fn copy_read_into(&self, offset: usize, out: &mut [u8]) {
         self.covers(offset, out.len());
         // SAFETY: original complete region/hardware ownership and exact bounds;
         // output retains its caller's existing exclusive ownership.
@@ -1628,7 +1628,7 @@ impl<'a> Guard<'a> {
         };
     }
     #[inline]
-    pub(super) fn copy_write_from(&mut self, offset: usize, input: &[u8]) {
+    pub(crate) fn copy_write_from(&mut self, offset: usize, input: &[u8]) {
         debug_assert!(!self.is_readonly(), "read-only guard cannot grant mutation");
         self.covers(offset, input.len());
         // SAFETY: original writable ownership and nonoverlapping caller input; first-zero

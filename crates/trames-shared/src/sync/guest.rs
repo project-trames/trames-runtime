@@ -246,6 +246,24 @@ impl<T> Mutex<T> {
         self.0.into_inner()
     }
 }
+// A failed exclusive admission can be retained by a resource operation.
+// Readiness never takes a loan and therefore cannot wake its own subscriber.
+impl<T: Send> crate::ResourceWait for Mutex<T> {
+    fn ready(&self) -> bool {
+        self.0
+            .access
+            .state
+            .with(|state| !state.writing && state.readers == 0 && state.depth == 0)
+    }
+    fn subscribe(&self, signal: &Arc<IoSignal>) -> alloc::vec::Vec<IoSubscription> {
+        alloc::vec![self
+            .0
+            .access
+            .changed
+            .get_or_publish(Arc::default)
+            .subscribe_mutex(signal)]
+    }
+}
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;

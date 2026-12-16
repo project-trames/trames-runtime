@@ -6,6 +6,84 @@ use core::{sync::atomic::AtomicBool, sync::atomic::Ordering};
 use trames_shared::prelude::*;
 use trames_shared::{memory::WeakIndex, state::Slot};
 
+/// Construct a shared inode whose page faults and byte I/O use the same
+/// region guards. Native file descriptors remain in the Hosted adapter.
+pub fn anonymous_file(
+    budget: trames_shared::SharedBudget,
+) -> trames_shared::io::Result<trames_shared::SharedFile> {
+    #[cfg(not(target_os = "none"))]
+    {
+        trames_shared::SharedFile::anonymous_in(budget)
+    }
+    #[cfg(target_os = "none")]
+    {
+        const _: () = assert!(trames_shared::ResidentStorage::SIZE == crate::PAGE_SIZE as usize);
+        trames_shared::SharedFile::resident_in(budget, |storage| {
+            // SAFETY: one zeroed, page-aligned allocation per canonical page.
+            // The owner and every alias retain this exact byte domain.
+            Arc::new(unsafe {
+                crate::SharedPage::from_shared_mapping(
+                    storage.pointer(),
+                    trames_shared::ResidentStorage::SIZE,
+                    0,
+                    storage,
+                )
+            })
+        })
+    }
+}
+#[cfg(target_os = "none")]
+fn page_io_error(error: crate::MemoryError) -> trames_shared::io::Error {
+    match error {
+        crate::MemoryError::Pending(fault) => trames_shared::ResourcePending::io_error(fault.wait),
+        _ => trames_shared::io::ErrorKind::InvalidInput.into(),
+    }
+}
+#[cfg(target_os = "none")]
+impl trames_shared::ResidentPage for crate::SharedPage {
+    fn read(&self, at: usize, out: &mut [u8]) -> trames_shared::io::Result<()> {
+        self.request(at, out.len(), 0)
+            .map_err(page_io_error)?
+            .copy_read_into(at, out);
+        Ok(())
+    }
+    fn write(&self, at: usize, bytes: &[u8]) -> trames_shared::io::Result<()> {
+        let mut guard = self.request(at, bytes.len(), 0).map_err(page_io_error)?;
+        self.changed(&mut guard, at, bytes.len());
+        guard.copy_write_from(at, bytes);
+        Ok(())
+    }
+    fn prepare_clear(&self, at: usize) -> trames_shared::io::Result<Box<dyn FnOnce() + '_>> {
+        static ZERO: [u8; crate::PAGE_SIZE as usize] = [0; crate::PAGE_SIZE as usize];
+        let len = ZERO.len() - at;
+        let mut guard = self.request(at, len, 0).map_err(page_io_error)?;
+        Ok(Box::new(move || {
+            self.changed(&mut guard, at, len);
+            guard.copy_write_from(at, &ZERO[at..]);
+        }))
+    }
+}
+impl crate::SharedPage {
+    /// # Safety
+    /// The lease covers one aligned original page. Native consumers may
+    /// change logical EOF but must not shrink the physical allocation.
+    pub unsafe fn from_file_mapping(mapping: trames_shared::Mapping) -> Arc<Self> {
+        #[cfg(not(target_os = "none"))]
+        {
+            // SAFETY: the caller retains the file's physical geometry.
+            unsafe { SharedMapping::from_shared_file(mapping) }.shared_page()
+        }
+        #[cfg(target_os = "none")]
+        {
+            assert_eq!(mapping.len(), crate::PAGE_SIZE as usize);
+            assert_eq!(mapping.allocation_offset(), 0);
+            let page: Arc<dyn core::any::Any + Send + Sync> =
+                mapping.into_page().expect("mapped file page");
+            page.downcast::<Self>().expect("original memory provider")
+        }
+    }
+}
+
 /// Retained host resource mapping. Geometry is explicit: an executor may
 /// import complete host granules without moving bytes observed by a presenter.
 #[derive(Clone)]

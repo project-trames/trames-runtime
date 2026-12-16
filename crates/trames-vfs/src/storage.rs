@@ -1568,7 +1568,7 @@ fn decode(disk: &Arc<DiskStore>, data: &[u8]) -> Result<Filesystem> {
         }
     }
     Ok(Filesystem {
-        shared_budget: trames_shared::SharedBudget::new(memfd::MEMFD_BYTES as usize),
+        shared_budget: trames_shared::SharedBudget::default(),
         paths: paths.into(),
         inodes: nodes.values().map(Arc::downgrade).collect(),
         next_inode,

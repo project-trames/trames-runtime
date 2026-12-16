@@ -5,7 +5,7 @@ use alloc::sync::Arc;
 use core::time::Duration;
 use core::{sync::atomic::AtomicU64, sync::atomic::Ordering};
 use std::sync::Mutex;
-use trames_memory::{PageBacking, SharedMapping, SharedPage};
+use trames_memory::{PageBacking, SharedPage};
 use trames_shared::time::Instant;
 
 pub struct Clock {
@@ -184,7 +184,8 @@ pub fn bind(
     if memory.read_array::<8>(address + 96).ok() != Some(MAGIC) {
         return Ok(None);
     }
-    let file = trames_shared::SharedFile::anonymous().map_err(|_| MemoryError::BackingIo(5))?;
+    let file =
+        trames_memory::anonymous_file(Default::default()).map_err(|_| MemoryError::BackingIo(5))?;
     file.set_len(PAGE_SIZE as usize)
         .map_err(|_| MemoryError::BackingIo(5))?;
     let mapping = file
@@ -192,8 +193,7 @@ pub fn bind(
         .map_err(|_| MemoryError::BackingIo(5))?;
     // SAFETY: only this retained SharedFile owns its fixed physical geometry;
     // the host writer uses atomic metadata and the guest mapping is read-only.
-    let resource = unsafe { SharedMapping::from_shared_file(mapping.clone()) };
-    let page = resource.shared_page();
+    let page = unsafe { SharedPage::from_file_mapping(mapping.clone()) };
     // A nonzero entropy generation is published before any guest can run.
     unsafe { &*mapping.pointer().cast::<AtomicU64>().add(10) }.store(1, Ordering::Relaxed);
     unsafe { core::ptr::copy_nonoverlapping(MAGIC.as_ptr(), mapping.pointer().add(96), 8) };

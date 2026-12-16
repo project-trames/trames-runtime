@@ -639,7 +639,7 @@ impl Default for Cgroups {
             bpf: bpf::Registry::default(),
             nsdelegate: Arc::default(),
             fs: FsHandle::new(Filesystem {
-                shared_budget: trames_shared::SharedBudget::new(memfd::MEMFD_BYTES as usize),
+                shared_budget: trames_shared::SharedBudget::default(),
                 paths: BTreeMap::new().into(),
                 inodes: Vec::new(),
                 next_inode: ROOT,

@@ -71,7 +71,7 @@ impl PageStorage {
             // SAFETY: the VFS owns physical geometry. Guest truncate changes
             // logical EOF through SharedFile. Native descriptor consumers keep
             // their existing no-physical-shrink and device synchronization duty.
-            bytes: unsafe { trames_memory::SharedMapping::from_shared_file(map) }.shared_page(),
+            bytes: unsafe { trames_memory::SharedPage::from_file_mapping(map) },
             shared: true,
         }
     }
@@ -2913,6 +2913,7 @@ mod tests {
     #[test]
     fn memfd_native_views_share_guest_pages_and_keep_physical_budget_until_last_lease() {
         let mut v = Vfs::default();
+        let before = v.memfd_available();
         let fd = v.memfd_create(b"wayland-pool", 0).unwrap();
         v.truncate_fd(fd, PAGE_SIZE * 2).unwrap();
         let file = v.shared_file(fd).unwrap();
@@ -2934,13 +2935,13 @@ mod tests {
         }
         file.write_at(8, b"native!!").unwrap();
         assert_eq!(m.read_array::<8>(0x40008).unwrap(), *b"native!!");
-        let charged = crate::memfd::MEMFD_BYTES - file.capacity() as u64;
+        let charged = before - file.capacity() as u64;
         v.close(fd).unwrap();
         drop(m);
         drop(file);
         assert_eq!(v.memfd_available(), charged);
         drop(native);
-        assert_eq!(v.memfd_available(), crate::memfd::MEMFD_BYTES);
+        assert_eq!(v.memfd_available(), before);
     }
 
     #[test]

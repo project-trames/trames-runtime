@@ -1,79 +1,32 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Host-owned shared storage. Mappings retain physical storage while logical
-//! truncate/EOF remains a guest file property. No host pathname reaches guests.
+//! Shared inode policy. Only physical storage, descriptor transfer and
+//! admission primitives depend on the deployment.
+use crate::allocation::*;
 use crate::prelude::*;
-#[cfg(windows)]
-extern crate trames_platform as libc;
-use crate::io;
-use alloc::{collections::BTreeMap, collections::VecDeque, sync::Arc, sync::Weak};
-use core::{
-    ptr::NonNull, sync::atomic::AtomicBool, sync::atomic::AtomicU64, sync::atomic::AtomicUsize,
-    sync::atomic::Ordering,
-};
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
-use std::{fs::File, fs::OpenOptions, sync::Mutex, sync::OnceLock};
-#[cfg(unix)]
-use trames_platform::fd::AsRawFd;
-use trames_platform::{
-    fd::{AsFd, BorrowedFd, OwnedFd},
-    fs::{FileExt, OpenOptionsExt},
-};
-
 use crate::{
-    FileTransaction, FileTransactionLease, IoSignal, IoSubscription, Readiness, ResourcePending,
+    io, FileTransaction, FileTransactionLease, LogicalSize, Published, ResourcePending,
     ResourceWait,
 };
-#[cfg(test)]
-use crate::{IoWake, NativePipe};
-#[path = "sparse.rs"]
-mod sparse;
-use crate::allocation::*;
-use crate::LogicalSize;
-use sparse::{Windows, WINDOW};
-const MAP_BLOCK: usize = 65536;
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+#[cfg(feature = "hosted")]
+mod native;
+#[cfg(feature = "hosted")]
+use native::{host_page, lock_error, Mutex, Physical, WINDOW};
+#[cfg(feature = "hosted")]
+pub use native::{ExportLease, Mapping};
+#[cfg(not(feature = "hosted"))]
+mod resident;
+#[cfg(not(feature = "hosted"))]
+use resident::{host_page, lock_error, Mutex, Physical, WINDOW};
+#[cfg(not(feature = "hosted"))]
+pub use resident::{Mapping, ResidentPage, ResidentStorage};
+
 static NEXT_FILE: AtomicU64 = AtomicU64::new(1);
 type Key = (u64, u64);
-struct Entry {
-    owner: Weak<Inner>,
-    transfers: VecDeque<Weak<Transfer>>,
-}
-struct Transfer {
-    _file: SharedFile,
-    claimed: AtomicBool,
-    readiness: Arc<Readiness>,
-    context: Option<Arc<dyn SharedFileContext>>,
-}
-/// Keeps the original inode, logical EOF and budget through an in-flight FD.
-/// The receiving service retains this until import acknowledgement or disconnect.
-#[derive(Clone)]
-pub struct ExportLease(Arc<Transfer>);
-impl ExportLease {
-    pub fn subscribe(&self, signal: &Arc<IoSignal>) -> IoSubscription {
-        self.0.readiness.subscribe(signal)
-    }
-    pub fn claimed(&self) -> bool {
-        self.0.claimed.load(Ordering::Acquire)
-    }
-}
-fn registry() -> &'static Mutex<BTreeMap<Key, Entry>> {
-    static FILES: OnceLock<Mutex<BTreeMap<Key, Entry>>> = OnceLock::new();
-    FILES.get_or_init(Mutex::default)
-}
 fn invalid() -> io::Error {
     io::Error::from(io::ErrorKind::InvalidInput)
-}
-fn lock_error<T>(_: std::sync::PoisonError<T>) -> io::Error {
-    io::Error::other("shared storage lock poisoned")
-}
-fn host_page() -> usize {
-    static PAGE: OnceLock<usize> = OnceLock::new();
-    *PAGE.get_or_init(|| {
-        // SAFETY: sysconf reads a process constant and retains no pointer.
-        Some(trames_platform::page_size())
-            .filter(|v| v.is_power_of_two() && *v <= MAP_BLOCK)
-            .unwrap_or(MAP_BLOCK)
-    })
 }
 fn round(value: usize, alignment: usize) -> io::Result<usize> {
     value
@@ -82,20 +35,21 @@ fn round(value: usize, alignment: usize) -> io::Result<usize> {
         .ok_or_else(invalid)
 }
 struct Inner {
+    #[cfg(feature = "hosted")]
     allocation: SharedAllocation<Mutex<Charges>>,
-    file: File,
+    #[cfg(not(feature = "hosted"))]
+    allocation: Arc<SharedAllocation<Mutex<Charges>>>,
+    physical: Physical,
     key: Key,
     logical: AtomicUsize,
-    logical_observer: OnceLock<LogicalSize>,
+    logical_observer: Published<LogicalSize>,
     capacity: AtomicUsize,
-    windows: Windows,
     owned: bool,
     resize: Mutex<()>,
-    mappings: Mutex<BTreeMap<(usize, usize), Weak<Region>>>,
-    attachment: OnceLock<Arc<dyn core::any::Any + Send + Sync>>,
-    accounting: OnceLock<Arc<dyn SharedFileAccounting>>,
-    default_context: OnceLock<Arc<dyn SharedFileContext>>,
-    transaction: OnceLock<Arc<FileTransaction>>,
+    attachment: Published<Arc<dyn core::any::Any + Send + Sync>>,
+    accounting: Published<Arc<dyn SharedFileAccounting>>,
+    default_context: Published<Arc<dyn SharedFileContext>>,
+    transaction: Published<Arc<FileTransaction>>,
 }
 /// Cloneable inode capability, not a guest descriptor or a borrowed byte slice.
 #[derive(Clone)]
@@ -108,40 +62,52 @@ impl core::fmt::Debug for SharedFile {
             .finish()
     }
 }
-fn anonymous_file() -> io::Result<File> {
-    for _ in 0..32 {
-        let serial = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("trames-shared-{}-{serial}", std::process::id()));
-        let file = match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-        {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        };
-        #[cfg(windows)]
-        trames_platform::mark_sparse(&file)?;
-        // The descriptor alone owns the inode; no cleanup pathname is kept.
-        std::fs::remove_file(&path)?;
-        return Ok(file);
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "shared inode name collision",
-    ))
-}
 
 impl SharedFile {
+    fn new(
+        physical: Physical,
+        key: Key,
+        size: usize,
+        owned: bool,
+        #[cfg(feature = "hosted")] budget: SharedBudget,
+    ) -> Self {
+        // File length fits signed loff_t, including a partly occupied final page.
+        let capacity = round(size, host_page()).expect("validated shared inode size");
+        Self(
+            Arc::new(Inner {
+                #[cfg(not(feature = "hosted"))]
+                allocation: physical.allocation.clone(),
+                physical,
+                key,
+                logical: AtomicUsize::new(size),
+                #[cfg(feature = "hosted")]
+                logical_observer: Published::new(),
+                #[cfg(not(feature = "hosted"))]
+                logical_observer: Published::from(LogicalSize::new(size as u64)),
+                capacity: AtomicUsize::new(capacity),
+                #[cfg(feature = "hosted")]
+                allocation: SharedAllocation::new(budget),
+                owned,
+                resize: Mutex::default(),
+                attachment: Published::new(),
+                accounting: Published::new(),
+                default_context: Published::new(),
+                transaction: Published::new(),
+            }),
+            None,
+        )
+    }
     /// Called under the original VFS inode admission; native consumers retain
     /// their existing byte/protocol synchronization responsibility.
     pub fn begin_transaction(&self) -> Result<Option<FileTransactionLease>, Arc<dyn ResourceWait>> {
+        #[cfg(feature = "hosted")]
         let _charges = self.0.allocation.charged.lock().unwrap();
-        self.0.transaction.get_or_init(Arc::default).try_acquire()
+        #[cfg(not(feature = "hosted"))]
+        let _charges = self.0.allocation.charged.lock()?;
+        self.0
+            .transaction
+            .get_or_publish(Arc::default)
+            .try_acquire()
     }
     pub fn transaction_available(&self) -> bool {
         self.0
@@ -154,110 +120,6 @@ impl SharedFile {
             transaction.check()?;
         }
         Ok(())
-    }
-    pub fn anonymous() -> io::Result<Self> {
-        Self::anonymous_in(SharedBudget::default())
-    }
-    pub fn anonymous_in(budget: SharedBudget) -> io::Result<Self> {
-        Self::register(anonymous_file()?, true, budget)
-    }
-    fn register(file: File, owned: bool, budget: SharedBudget) -> io::Result<Self> {
-        let stat = file.metadata()?;
-        if !stat.is_file() || stat.len() > MAX_SHARED_LENGTH as u64 {
-            return Err(invalid());
-        }
-        #[cfg(unix)]
-        let key = (stat.dev(), stat.ino());
-        #[cfg(windows)]
-        let key = trames_platform::file_key(&file)?;
-        let mut registry = registry().lock().map_err(lock_error)?;
-        if let Some(entry) = registry.get_mut(&key) {
-            if let Some(owner) = entry.owner.upgrade() {
-                // One acknowledgement per delivered FD, even when the same inode
-                // is exported several times or across independent connections.
-                let mut acknowledged = None;
-                while let Some(weak) = entry.transfers.pop_front() {
-                    if let Some(lease) = weak.upgrade() {
-                        if !lease.claimed.swap(true, Ordering::AcqRel) {
-                            acknowledged = Some(lease);
-                            break;
-                        }
-                    }
-                }
-                drop(registry);
-                if let Some(lease) = &acknowledged {
-                    lease.readiness.notify_locked();
-                }
-                let context = acknowledged
-                    .as_ref()
-                    .and_then(|lease| lease.context.clone())
-                    .or_else(|| owner.default_context.get().cloned());
-                return Ok(Self(owner, context));
-            }
-        }
-        registry.retain(|_, entry| entry.owner.strong_count() != 0);
-        let size = stat.len() as usize;
-        let capacity = round(size, host_page())?;
-        let owner = Arc::new(Inner {
-            file,
-            key,
-            logical: AtomicUsize::new(size),
-            logical_observer: OnceLock::new(),
-            capacity: AtomicUsize::new(capacity),
-            allocation: SharedAllocation::new(budget),
-            windows: Windows::default(),
-            owned,
-            resize: Mutex::default(),
-            mappings: Mutex::default(),
-            attachment: OnceLock::new(),
-            accounting: OnceLock::new(),
-            default_context: OnceLock::new(),
-            transaction: OnceLock::new(),
-        });
-        registry.insert(
-            key,
-            Entry {
-                owner: Arc::downgrade(&owner),
-                transfers: VecDeque::new(),
-            },
-        );
-        Ok(Self(owner, None))
-    }
-    /// Import an FD delivered by the native bridge. Known inodes recover their
-    /// original logical-size/lifetime capability instead of inventing a copy.
-    pub fn import(fd: OwnedFd) -> io::Result<Self> {
-        Self::register(
-            trames_platform::file_from_fd(fd)?,
-            false,
-            SharedBudget::default(),
-        )
-    }
-    /// A raw consumer cannot resolve segmented data through our inode registry.
-    pub fn duplicate_fd(&self) -> io::Result<OwnedFd> {
-        if self.0.owned && self.len() > WINDOW {
-            return Err(io::Error::from_raw_os_error(libc::EOVERFLOW));
-        }
-        self.0.file.as_fd().try_clone_to_owned()
-    }
-    pub fn export(&self) -> io::Result<(OwnedFd, ExportLease)> {
-        let _context = self.context_scope();
-        // The receiver imports this identity with its lease and recovers all windows.
-        let fd = self.0.file.as_fd().try_clone_to_owned()?;
-        let lease = Arc::new(Transfer {
-            _file: self.clone(),
-            claimed: AtomicBool::new(false),
-            readiness: Arc::default(),
-            context: self
-                .0
-                .accounting
-                .get()
-                .and_then(|accounting| accounting.context()),
-        });
-        let mut registry = registry().lock().map_err(lock_error)?;
-        let entry = registry.get_mut(&self.key()).ok_or_else(invalid)?;
-        entry.transfers.retain(|weak| weak.strong_count() != 0);
-        entry.transfers.push_back(Arc::downgrade(&lease));
-        Ok((fd, ExportLease(lease)))
     }
     pub fn key(&self) -> Key {
         self.0.key
@@ -300,10 +162,11 @@ impl SharedFile {
         if let Some(size) = self.0.logical_observer.get() {
             return size.clone();
         }
+        #[cfg(feature = "hosted")]
         let _resize = self.0.resize.lock().unwrap();
         self.0
             .logical_observer
-            .get_or_init(|| LogicalSize::new(self.len() as u64))
+            .get_or_publish(|| LogicalSize::new(self.len() as u64))
             .clone()
     }
     pub fn is_empty(&self) -> bool {
@@ -373,9 +236,11 @@ impl SharedFile {
         }
         // Preserve the existing charged -> resize lock order for allocation
         // changes. Never hold an accounting callback lock across host IO.
-        let _allocation = (self.0.accounting.get().is_some() || self.0.transaction.get().is_some())
-            .then(|| self.0.allocation.charged.lock().map_err(lock_error))
-            .transpose()?;
+        let _allocation = (cfg!(not(feature = "hosted"))
+            || self.0.accounting.get().is_some()
+            || self.0.transaction.get().is_some())
+        .then(|| self.0.allocation.charged.lock().map_err(lock_error))
+        .transpose()?;
         self.check_transaction()?;
         let _resize = self.0.resize.lock().map_err(lock_error)?;
         self.resize_locked(length)
@@ -386,12 +251,7 @@ impl SharedFile {
         if length < old {
             // Never remove physical pages from under native/GPU leases. Zero
             // truncated bytes now, so a later grow cannot resurrect old data.
-            if length < WINDOW {
-                Self::clear_file_range(&self.0.file, length, old.min(WINDOW) - length)?;
-            }
-            if old > WINDOW {
-                self.0.windows.clear(length.max(WINDOW), old)?;
-            }
+            self.0.physical.clear(length, old)?;
         }
         self.publish_len(length);
         if length <= old {
@@ -406,9 +266,7 @@ impl SharedFile {
     fn ensure_capacity(&self, length: usize) -> io::Result<()> {
         let needed = round(length, host_page())?;
         if needed > self.capacity() {
-            if self.capacity() < WINDOW {
-                self.0.file.set_len(needed.min(WINDOW) as u64)?;
-            }
+            self.0.physical.grow(self.capacity(), needed)?;
             self.0.capacity.store(needed, Ordering::Release);
         }
         Ok(())
@@ -424,70 +282,6 @@ impl SharedFile {
             size.store(length as u64, Ordering::Relaxed);
         }
     }
-    fn clear_file_range(file: &File, offset: usize, length: usize) -> io::Result<()> {
-        fn zeros(file: &File, mut start: usize, end: usize) -> io::Result<()> {
-            let zeros = [0; 16384];
-            let mut current = [0; 16384];
-            while start < end {
-                let count = (end - start).min(zeros.len());
-                file.read_exact_at(&mut current[..count], start as u64)?;
-                if current[..count].iter().any(|byte| *byte != 0) {
-                    file.write_all_at(&zeros[..count], start as u64)?;
-                }
-                start += count;
-            }
-            Ok(())
-        }
-        if length == 0 {
-            return Ok(());
-        }
-        let end = offset.checked_add(length).ok_or_else(invalid)?;
-        let first = round(offset, host_page())?.min(end);
-        let last = (end & !(host_page() - 1)).max(first);
-        zeros(file, offset, first)?;
-        if last > first {
-            #[cfg(target_os = "linux")]
-            // SAFETY: retained regular inode and validated nonnegative range.
-            let punched = unsafe {
-                libc::fallocate(
-                    file.as_raw_fd(),
-                    3,
-                    first as libc::off_t,
-                    (last - first) as libc::off_t,
-                )
-            } == 0;
-            #[cfg(target_vendor = "apple")]
-            let punched = {
-                #[repr(C)]
-                struct Punch {
-                    flags: u32,
-                    reserved: u32,
-                    offset: i64,
-                    length: i64,
-                }
-                let mut punch = Punch {
-                    flags: 0,
-                    reserved: 0,
-                    offset: first as i64,
-                    length: (last - first) as i64,
-                };
-                // SAFETY: Darwin F_PUNCHHOLE (99), a live regular FD, public
-                // fpunchhole layout, and host-page-aligned retained extent.
-                (unsafe { libc::fcntl(file.as_raw_fd(), 99, &mut punch) }) == 0
-            };
-            #[cfg(windows)]
-            let punched =
-                trames_platform::zero_file_range(file, first as u64, (last - first) as u64).is_ok();
-            #[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
-            let punched = false;
-            if !punched {
-                // A filesystem without hole punching must not materialize a
-                // sparse window by writing zeroes into every hole.
-                zeros(file, first, last)?;
-            }
-        }
-        zeros(file, last, end)
-    }
     pub fn read_at(&self, offset: u64, count: usize) -> io::Result<Vec<u8>> {
         let size = self
             .len()
@@ -495,11 +289,7 @@ impl SharedFile {
             .min(count);
         let mut bytes = read_buffer(size)?;
         if size != 0 {
-            if self.0.owned && offset + size as u64 > WINDOW as u64 {
-                self.read_windows(offset as usize, &mut bytes)?;
-            } else {
-                self.0.file.read_exact_at(&mut bytes, offset)?;
-            }
+            self.read_bytes(offset as usize, &mut bytes)?;
         }
         Ok(bytes)
     }
@@ -520,9 +310,7 @@ impl SharedFile {
                 .map_or(length, |accounting| accounting.write_chunk(offset, length))
         };
         if (!self.0.owned || end <= WINDOW) && chunk(offset, bytes.len()) >= bytes.len() {
-            return self.write_part(offset, bytes.len(), || {
-                self.0.file.write_at(bytes, offset as u64)
-            });
+            return self.write_part(offset, bytes.len(), || self.0.physical.write(offset, bytes));
         }
         // Each completed window is a valid partial write if a later backing
         // allocation or write fails.
@@ -539,14 +327,7 @@ impl SharedFile {
                 })
                 .min(chunk(at, remaining).max(1));
             let part = &bytes[done..done + n];
-            let result = self.write_part(at, n, || {
-                if !self.0.owned || at < WINDOW {
-                    self.0.file.write_at(part, at as u64)
-                } else {
-                    let file = self.0.windows.get(at - local, true)?.unwrap();
-                    file.write_at(part, local as u64)
-                }
-            });
+            let result = self.write_part(at, n, || self.0.physical.write(at, part));
             match result {
                 Ok(written) if written == n => done += written,
                 Ok(written) => return Ok(done + written),
@@ -598,130 +379,26 @@ impl SharedFile {
         if length == 0 || end > self.capacity() {
             return Err(invalid());
         }
-        let start = offset & !(MAP_BLOCK - 1);
-        let mapped_len = round(end - start, MAP_BLOCK)?.min(self.capacity() - start);
-        let mut mappings = self.0.mappings.lock().map_err(lock_error)?;
-        let key = (start, mapped_len);
-        let (region, accounting) = match mappings.get(&key).and_then(Weak::upgrade) {
-            Some(region) => self.with_charge_and_pin(
-                offset,
-                length,
-                SharedFileAccess::Map,
-                |_| length,
-                || Ok(region),
-            )?,
-            None => {
-                let (region, accounting) = self.with_charge_and_pin(
-                    offset,
-                    length,
-                    SharedFileAccess::Map,
-                    |_| length,
-                    || self.map_region(start, mapped_len).map(Arc::new),
-                )?;
-                mappings.retain(|_, p| p.strong_count() != 0);
-                mappings.insert(key, Arc::downgrade(&region));
-                (region, accounting)
-            }
-        };
-        Ok(Mapping {
-            region,
-            offset: offset - start,
-            length,
-            _accounting: accounting,
-        })
-    }
-}
-impl AsFd for SharedFile {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        self.0.file.as_fd()
-    }
-}
-struct Region {
-    pointer: NonNull<u8>,
-    length: usize,
-    file_offset: Option<u64>,
-    window: Option<Arc<File>>,
-    #[cfg(windows)]
-    _native: trames_platform::Mapping,
-    _owner: Arc<Inner>,
-}
-// SAFETY: metadata is immutable; raw mapped bytes have no Rust references here.
-// Each user must retain its existing CPU-region or protocol buffer ownership.
-unsafe impl Send for Region {}
-unsafe impl Sync for Region {}
-impl Drop for Region {
-    fn drop(&mut self) {
-        // SAFETY: the final lease owns this exact complete mmap, with no refs.
-        #[cfg(unix)]
-        unsafe {
-            libc::munmap(self.pointer.as_ptr().cast(), self.length);
-        }
-    }
-}
-#[derive(Clone)]
-pub struct Mapping {
-    region: Arc<Region>,
-    offset: usize,
-    length: usize,
-    _accounting: Option<Arc<dyn Send + Sync>>,
-}
-impl Mapping {
-    pub fn len(&self) -> usize {
-        self.length
-    }
-    pub fn is_empty(&self) -> bool {
-        self.length == 0
-    }
-    pub fn pointer(&self) -> *mut u8 {
-        self.region.pointer.as_ptr().wrapping_add(self.offset)
-    }
-    pub fn allocation_pointer(&self) -> *mut u8 {
-        self.region.pointer.as_ptr()
-    }
-    pub fn allocation_len(&self) -> usize {
-        self.region.length
-    }
-    pub fn allocation_offset(&self) -> usize {
-        self.offset
-    }
-    /// Physical alias for an owned file whose retained storage never shrinks.
-    /// Logical EOF remains independent. Foreign files and composite windows do
-    /// not acquire this capability merely because they have a descriptor.
-    pub fn file_alias(&self) -> Option<(BorrowedFd<'_>, u64)> {
-        let offset = self.region.file_offset?;
-        let file = self
-            .region
-            .window
-            .as_deref()
-            .unwrap_or(&self.region._owner.file);
-        Some((file.as_fd(), offset))
-    }
-    /// # Safety
-    /// The caller excludes overlapping CPU writers for the callback. No borrowed
-    /// slice may escape; native GPU users retain Mapping and use raw pointers.
-    pub unsafe fn with_read<T>(&self, offset: usize, len: usize, f: impl FnOnce(&[u8]) -> T) -> T {
-        assert!(offset <= self.length && len <= self.length - offset);
-        // SAFETY: proven range and the caller's scoped region ownership.
-        f(unsafe { core::slice::from_raw_parts(self.pointer().add(offset), len) })
-    }
-    /// # Safety
-    /// The caller owns exclusive CPU access to this byte region for the callback.
-    /// Protocol-invalid GPU races can change pixels, but must not create Rust refs.
-    pub unsafe fn with_write<T>(
-        &self,
-        offset: usize,
-        len: usize,
-        f: impl FnOnce(&mut [u8]) -> T,
-    ) -> T {
-        assert!(offset <= self.length && len <= self.length - offset);
-        // SAFETY: same retained range and caller's exclusive byte ownership.
-        f(unsafe { core::slice::from_raw_parts_mut(self.pointer().add(offset), len) })
+        self.map_physical(offset, length, end)
     }
 }
 
+#[cfg(all(test, not(feature = "hosted")))]
+#[path = "storage/resident_tests.rs"]
+mod resident_tests;
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "hosted")]
+    use super::native::anonymous_file;
     use super::*;
+    use crate::{IoSignal, IoSubscription, Readiness};
+    #[cfg(feature = "hosted")]
+    use crate::{IoWake, NativePipe};
+    use core::sync::atomic::AtomicBool;
+    #[cfg(feature = "hosted")]
+    use std::fs::File;
+    #[cfg(feature = "hosted")]
+    use trames_platform::fs::FileExt;
 
     #[test]
     fn resource_wait_keeps_committed_write_prefix_instead_of_returning_a_short_write() {
@@ -790,6 +467,7 @@ mod tests {
         assert_eq!(file.read_at(0, 3).unwrap(), b"abc");
     }
     #[test]
+    #[cfg(feature = "hosted")]
     fn export_acknowledgement_notifies_after_releasing_the_shared_inode_registry() {
         struct Target {
             file: SharedFile,
@@ -825,11 +503,13 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "hosted")]
     fn importing_a_pipe_as_shared_storage_rejects_the_original_capability_without_panicking() {
         let (reader, _writer) = NativePipe::pair().unwrap();
         assert!(SharedFile::import(reader.into_fd()).is_err());
     }
     #[test]
+    #[cfg(feature = "hosted")]
     fn in_flight_fds_preserve_logical_eof_and_budget_before_receiver_import() {
         let budget = SharedBudget::new(host_page());
         let file = SharedFile::anonymous_in(budget.clone()).unwrap();
@@ -855,6 +535,7 @@ mod tests {
         assert_eq!(budget.available(), host_page());
     }
     #[test]
+    #[cfg(feature = "hosted")]
     fn fd_import_and_independent_mappings_share_the_original_inode_bytes() {
         let file = SharedFile::anonymous().unwrap();
         file.set_len(131072).unwrap();
@@ -876,6 +557,7 @@ mod tests {
         }
     }
     #[test]
+    #[cfg(feature = "hosted")]
     fn truncate_retains_physical_leases_and_regrowth_is_zeroed() {
         let file = SharedFile::anonymous().unwrap();
         file.write_at(0, &vec![9; 8192]).unwrap();
@@ -901,6 +583,7 @@ mod tests {
         }
     }
     #[test]
+    #[cfg(feature = "hosted")]
     fn max_sparse_eof_aliases_high_pages_and_restarts_with_zeroes() {
         let page = host_page();
         let file = SharedFile::anonymous_in(SharedBudget::new(4 * page)).unwrap();
@@ -944,6 +627,7 @@ mod tests {
         );
     }
     #[test]
+    #[cfg(feature = "hosted")]
     fn physical_aliases_keep_high_window_offsets_and_reject_composite_or_foreign_files() {
         let page = host_page();
         let file = SharedFile::anonymous().unwrap();

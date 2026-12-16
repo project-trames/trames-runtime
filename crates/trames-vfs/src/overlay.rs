@@ -1487,7 +1487,7 @@ impl Vfs {
         }
         let ro = readonly || o.upper.is_none();
         let fs = Filesystem {
-            shared_budget: trames_shared::SharedBudget::new(memfd::MEMFD_BYTES as usize),
+            shared_budget: trames_shared::SharedBudget::default(),
             paths: paths.into(),
             inodes: unique.into_values().collect(),
             next_inode: next,

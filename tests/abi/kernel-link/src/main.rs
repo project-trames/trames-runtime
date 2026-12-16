@@ -7,8 +7,6 @@
 
 extern crate alloc;
 
-#[path = "../../../../crates/trames-memory/src/parallel/mapping/admission.rs"]
-mod admission;
 mod arena;
 mod bytes;
 #[path = "../../../../crates/trames-memory/src/parallel/mapping/domain.rs"]
@@ -107,6 +105,7 @@ pub extern "C" fn kernel_probe() -> u32 {
     arena::isolated(memory::load);
     arena::isolated(memory::fork);
     arena::isolated(memory::alias);
+    arena::isolated(memory::shared_file);
     arena::isolated(memory::task_copies);
     arena::isolated(memory::query_resume);
     arena::isolated(packet::dns);
@@ -2587,7 +2586,7 @@ fn mapping_completion() {
     }
     let task: Arc<dyn IoWake> = Arc::new(Task);
     let signal = IoSignal::new(42, Arc::downgrade(&task));
-    let gate = admission::Gate::default();
+    let gate = trames_shared::access::Gate::<false>::default();
     let read = gate.enter().unwrap();
     let nested = gate.try_read().unwrap();
     assert!(gate.write().is_none());

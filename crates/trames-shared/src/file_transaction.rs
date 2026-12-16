@@ -165,9 +165,8 @@ mod tests {
         assert!(file.try_acquire().unwrap().is_some());
     }
 
-    #[cfg(feature = "hosted")]
     #[test]
-    fn native_aliases_keep_transaction_ownership_across_threads_and_writeback_can_progress() {
+    fn aliases_keep_transaction_ownership_across_threads_and_writeback_can_progress() {
         let file = crate::SharedFile::anonymous().unwrap();
         file.write_at(0, b"base").unwrap();
         let lease = file.begin_transaction().unwrap().unwrap();

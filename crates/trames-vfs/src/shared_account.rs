@@ -74,8 +74,7 @@ impl Page {
             .map_err(crate::storage::host_errno)?;
         // SAFETY: original SharedFile geometry and lifetime are retained in the
         // mapping; CPU aliases all reuse this resource's weak canonical page.
-        let bytes =
-            unsafe { trames_memory::SharedMapping::from_shared_file(mapping) }.shared_page();
+        let bytes = unsafe { trames_memory::SharedPage::from_file_mapping(mapping) };
         self.owners.bind_cache(&bytes);
         self.owners
             .publish_cache(&bytes)

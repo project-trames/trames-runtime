@@ -7,6 +7,61 @@ type Abi = trames_elf::Aarch64Abi;
 #[cfg(target_arch = "x86_64")]
 type Abi = trames_elf::X86_64Abi;
 
+pub fn shared_file() {
+    use alloc::sync::Arc;
+    use trames_shared::{SharedBudget, MAX_SHARED_LENGTH};
+    let budget = SharedBudget::new(8192);
+    let file = trames_memory::anonymous_file(budget.clone()).unwrap();
+    file.set_len(MAX_SHARED_LENGTH).unwrap();
+    assert_eq!(budget.available(), 8192);
+    let base = 1usize << 40;
+    assert_eq!(file.write_at((base - 2) as u64, b"abcd").unwrap(), 4);
+    let map = || {
+        // SAFETY: one aligned physical page of the retained memory provider.
+        unsafe { SharedPage::from_file_mapping(file.map(base, 4096).unwrap()) }
+    };
+    let page = map();
+    let alias = map();
+    assert!(Arc::ptr_eq(&page, &alias));
+    page.try_with_read(0, 2, |_| {
+        let err = file.write_at((base - 1) as u64, b"!Z").unwrap_err();
+        let pending = trames_shared::ResourcePending::detail(&err).unwrap();
+        assert_eq!(pending.progress, 1);
+        assert!(!pending.wait.ready());
+        assert!(trames_shared::ResourcePending::from_io(
+            &file.read_at(base as u64, 2).unwrap_err()
+        )
+        .is_some());
+        assert!(
+            trames_shared::ResourcePending::from_io(&file.set_len(base - 1).unwrap_err()).is_some()
+        );
+        assert_eq!(file.len(), MAX_SHARED_LENGTH);
+        assert_eq!(file.read_at((base - 2) as u64, 2).unwrap(), b"a!");
+        pending.wait.clone()
+    })
+    .map(|wait| assert!(wait.ready()))
+    .unwrap();
+    file.write_at((base - 1) as u64, b"b").unwrap();
+    page.copy_write(0, b"XY");
+    assert_eq!(file.read_at((base - 2) as u64, 4).unwrap(), b"abXY");
+    file.set_len(base + 1).unwrap();
+    let mut tail = [0; 2];
+    alias.copy_read(0, &mut tail);
+    assert_eq!(&tail, b"X\0");
+    file.set_len(base).unwrap();
+    file.set_len(base + 4096).unwrap();
+    alias.copy_read(0, &mut tail);
+    assert_eq!(tail, [0; 2]);
+    alias.copy_write(0, b"old");
+    assert_eq!(file.read_at(base as u64, 3).unwrap(), [0; 3]);
+    assert!(!Arc::ptr_eq(&alias, &map()));
+    drop(file);
+    drop(page);
+    assert_eq!(budget.available(), 0);
+    drop(alias);
+    assert_eq!(budget.available(), 8192);
+}
+
 pub fn regions() {
     let page = SharedPage::zero();
     let wait = page
