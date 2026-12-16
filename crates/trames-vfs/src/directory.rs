@@ -8,10 +8,13 @@ use trames_shared::prelude::*;
 /// while the store serializes its manifest. Atime is independent.
 pub(super) struct EntryTimes<'a> {
     parents: [Option<&'a super::Inode>; 2],
-    _guards: [Option<std::sync::MutexGuard<'a, ()>>; 2],
+    _guards: [Option<super::operation::Claim<'a>>; 2],
 }
 impl<'a> EntryTimes<'a> {
-    pub fn lock(first: Option<&'a super::Inode>, second: Option<&'a super::Inode>) -> Self {
+    pub fn lock(
+        first: Option<&'a super::Inode>,
+        second: Option<&'a super::Inode>,
+    ) -> super::Result<Self> {
         let mut parents = [first, second];
         if let (Some(a), Some(b)) = (first, second) {
             if core::ptr::eq(a, b) {
@@ -20,11 +23,14 @@ impl<'a> EntryTimes<'a> {
                 parents.swap(0, 1);
             }
         }
-        let guards = parents.map(|p| p.map(|n| n.metadata.lock().unwrap()));
-        Self {
+        let take = |parent: Option<&'a super::Inode>| {
+            parent.map(|node| node.metadata.for_caller()).transpose()
+        };
+        let guards = [take(parents[0])?, take(parents[1])?];
+        Ok(Self {
             parents,
             _guards: guards,
-        }
+        })
     }
     pub fn commit(
         &self,

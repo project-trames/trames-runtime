@@ -962,7 +962,7 @@ impl Vfs {
         ids: mounts::idmap::Ids<'_>,
     ) -> Result<()> {
         let (stored_uid, stored_gid) = (ids.stored(false, uid)?, ids.stored(true, gid)?);
-        let _metadata = node.metadata.lock().unwrap();
+        let _metadata = node.metadata.for_caller()?;
         #[cfg(all(feature = "hostfs", unix))]
         if let Some(host) = node.host.get() {
             host.metadata_file()?.refresh_permissions(&node)?;

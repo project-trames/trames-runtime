@@ -320,8 +320,7 @@ pub(super) fn replay(bytes: &mut Vec<u8>, wal: &[u8]) -> Result<usize> {
 pub(super) fn recover(disk: &DiskStore, bytes: &mut Vec<u8>) -> Result<()> {
     let path = disk.root.join("manifest.wal");
     if !path.try_exists().map_err(host_errno)? {
-        *disk.checkpoint.lock().unwrap() =
-            Some(ManifestSnapshot::new(journal::Image::decode(bytes)?));
+        *disk.checkpoint.acquire()? = Some(ManifestSnapshot::new(journal::Image::decode(bytes)?));
         return Ok(());
     }
     regular(&path)?;
@@ -346,7 +345,7 @@ pub(super) fn recover(disk: &DiskStore, bytes: &mut Vec<u8>) -> Result<()> {
         replay(bytes, &wal)?;
         journal::Image::decode(bytes)?
     };
-    *disk.checkpoint.lock().unwrap() = Some(ManifestSnapshot::new(image));
+    *disk.checkpoint.acquire()? = Some(ManifestSnapshot::new(image));
     // open_disk publishes a fresh sequenced checkpoint before guest mutations.
     Ok(())
 }
@@ -526,7 +525,7 @@ mod store_tests {
                     .as_ref()
                     .unwrap()
                     .checkpoint
-                    .lock()
+                    .acquire()
                     .unwrap()
                     .as_ref()
                     .unwrap()

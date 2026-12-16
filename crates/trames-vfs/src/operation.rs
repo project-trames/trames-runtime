@@ -71,7 +71,7 @@ impl trames_shared::ResourceWait for Gate {
     }
 }
 
-/// Per-page admission. The common case stores only the ownership flag.
+/// Per-object admission. The common case stores only the ownership flag.
 /// Allocate a wake source only for actual contention and retire it when
 /// this owner leaves. No parked operation retains a stack borrow.
 #[derive(Default)]
@@ -81,19 +81,64 @@ enum Ownership {
     #[default]
     Free,
     Active,
-    Contended(Permit),
+    Contended(alloc::boxed::Box<Waiters>),
+}
+use trames_shared::queue::{Record, Records};
+type Finalizer = alloc::boxed::Box<dyn FnOnce() + Send + Sync>;
+struct Waiters {
+    permit: Permit,
+    closing: Records<Finalizer>,
+}
+fn run_finalizer(record: Arc<Record<Finalizer>>) {
+    // A popped record has no other strong links. Never execute a destructor
+    // under the short ownership slot or under the FIFO's link gate.
+    let job = Arc::into_inner(record).expect("detached finalizer").target;
+    job();
 }
 pub(crate) struct Claim<'a> {
     owner: &'a Exclusive,
 }
 impl Drop for Claim<'_> {
     fn drop(&mut self) {
-        // Retire the permit after leaving the short slot. Wake callbacks may
-        // immediately admit another owner on this same object.
-        drop(self.owner.0.replace(Ownership::Free));
+        loop {
+            let next = self.owner.0.with(|state| {
+                if let Ownership::Contended(waiters) = state {
+                    if let Some(job) = waiters.closing.pop() {
+                        return Ok(job);
+                    }
+                }
+                Err(core::mem::take(state))
+            });
+            match next {
+                Ok(job) => run_finalizer(job),
+                // Retire the permit outside the slot. A subscriber can
+                // immediately acquire this same object from its wake callback.
+                Err(owner) => return drop(owner),
+            }
+        }
     }
 }
 impl Exclusive {
+    /// Last-close cleanup cannot return a wait to its caller. Preserve
+    /// synchronous Hosted close. A resident owner completes pending finalizers
+    /// in order before releasing the transaction to ordinary contenders.
+    pub(crate) fn finish(&self, job: impl FnOnce() + Send + Sync + 'static) {
+        #[cfg(not(target_os = "none"))]
+        {
+            let _owner = self.enter_blocking();
+            job();
+        }
+        #[cfg(target_os = "none")]
+        {
+            if let Some(_owner) = self.try_enter() {
+                return job();
+            }
+            let mut record = Some(Record::new(alloc::boxed::Box::new(job) as Finalizer));
+            if let Ok(_owner) = self.acquire(&mut record) {
+                run_finalizer(record.take().unwrap());
+            }
+        }
+    }
     pub(crate) fn busy(&self) -> bool {
         self.0.with(|state| !matches!(state, Ownership::Free))
     }
@@ -108,27 +153,44 @@ impl Exclusive {
         })
     }
     pub(crate) fn enter(&self) -> core::result::Result<Claim<'_>, Arc<Gate>> {
+        self.acquire(&mut None)
+    }
+    fn acquire(
+        &self,
+        job: &mut Option<Arc<Record<Finalizer>>>,
+    ) -> core::result::Result<Claim<'_>, Arc<Gate>> {
+        let enqueue = |owner: &mut Waiters, job: &mut Option<Arc<Record<Finalizer>>>| {
+            if let Some(record) = job.take() {
+                owner.closing.push(record);
+            }
+            Err(owner.permit.gate())
+        };
         if let Some(result) = self.0.with(|state| match state {
             Ownership::Free => {
                 *state = Ownership::Active;
                 Some(Ok(Claim { owner: self }))
             }
-            Ownership::Contended(owner) => Some(Err(owner.gate())),
+            Ownership::Contended(owner) => Some(enqueue(owner, job)),
             Ownership::Active => None,
         }) {
             return result;
         }
         let gate = Arc::new(Gate::default());
-        let mut permit = gate.try_enter();
+        let mut pending = Some(alloc::boxed::Box::new(Waiters {
+            permit: gate.try_enter().unwrap(),
+            closing: Records::default(),
+        }));
         self.0.with(|state| match state {
             Ownership::Free => {
                 *state = Ownership::Active;
                 Ok(Claim { owner: self })
             }
-            Ownership::Contended(owner) => Err(owner.gate()),
+            Ownership::Contended(owner) => enqueue(owner, job),
             Ownership::Active => {
-                *state = Ownership::Contended(permit.take().unwrap());
-                Err(gate.clone())
+                let mut owner = pending.take().unwrap();
+                let wait = enqueue(&mut owner, job);
+                *state = Ownership::Contended(owner);
+                wait
             }
         })
     }

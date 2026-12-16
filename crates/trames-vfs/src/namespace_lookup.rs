@@ -30,7 +30,7 @@ impl Vfs {
         must_be_absent: bool,
     ) -> Result<NodeRef> {
         let filesystem = path.filesystem(self);
-        let _namespace = filesystem.namespace.lock().unwrap();
+        let _namespace = filesystem.namespace.for_caller()?;
         let path = self.rebase_indexed(path)?;
         if exclusive {
             self.landlock_check_parent(&path, None, landlock::make(mode))?;
@@ -84,7 +84,7 @@ impl Vfs {
                 &path,
             )
         };
-        let parent_times = directory::EntryTimes::lock(parent.as_deref(), None);
+        let parent_times = directory::EntryTimes::lock(parent.as_deref(), None)?;
         let mut fs = filesystem.borrow_mut();
         if must_be_absent && fs.paths.contains_key(&path.key) {
             return Err(Errno(17));

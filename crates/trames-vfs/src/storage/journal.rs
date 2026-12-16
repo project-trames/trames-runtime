@@ -701,36 +701,26 @@ impl ManifestSnapshot {
     }
 }
 impl DiskStore {
-    fn reclaim_retired(&self) -> Result<()> {
-        let mut retired = self.retired.lock().unwrap();
-        while let Some(&ino) = retired.last() {
-            for suffix in ["dat", "cap"] {
-                match fs::remove_file(
-                    self.root
-                        .join("objects")
-                        .join(format!("{ino:016x}.{suffix}")),
-                ) {
-                    Ok(()) => {
-                        self.objects_generation.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(host_errno(error)),
+    pub(super) fn remove_object(&self, ino: u64) -> Result<()> {
+        // Keep the data name occupied until all old sidecars are gone.
+        let path = self.object_path(ino);
+        for file in [path.with_extension("cap"), path] {
+            match fs::remove_file(file) {
+                Ok(()) => {
+                    self.objects_generation.fetch_add(1, Ordering::Relaxed);
                 }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(host_errno(error)),
             }
-            retired.pop();
         }
-        drop(retired);
+        Ok(())
+    }
+    fn reclaim_retired(&self) -> Result<()> {
+        self.objects.sweep(|ino| self.remove_object(ino))?;
         self.sync_objects()
     }
     pub(super) fn sync_dirty_objects(&self) -> Result<()> {
-        let files = {
-            let mut files = self.canonical_files.lock().unwrap();
-            files.retain(|_, file| file.strong_count() != 0);
-            files
-                .values()
-                .filter_map(alloc::sync::Weak::upgrade)
-                .collect::<Vec<_>>()
-        };
+        let files = self.objects.files();
         for file in files {
             file.sync_dirty()?;
         }
@@ -771,7 +761,7 @@ impl DiskStore {
         self.reclaim_retired()
     }
     pub(super) fn flush_namespace(&self) -> Result<()> {
-        let mut checkpoint = self.checkpoint.lock().unwrap();
+        let mut checkpoint = self.checkpoint.acquire()?;
         if let Some(state) = checkpoint.as_mut() {
             self.flush_journal(state)?;
         }
@@ -924,7 +914,7 @@ impl Filesystem {
         if disk.initializing.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let mut checkpoint = disk.checkpoint.lock().unwrap();
+        let mut checkpoint = disk.checkpoint.acquire()?;
         if checkpoint.is_none() {
             drop(checkpoint);
             return self.checkpoint_full(None);
@@ -937,7 +927,7 @@ impl Filesystem {
             // mutation can still fail and roll back after an admission wait.
             disk.commit_image(&mut checkpoint, bytes)?;
         }
-        let mut pending = self.paths.journal();
+        let mut pending = self.paths.journal()?;
         let state = checkpoint.as_mut().unwrap();
         let result = state.changes(self, &pending, node);
         pending.clear();
@@ -957,7 +947,7 @@ impl Filesystem {
         // Explicit checkpoint observes file metadata too. Ordinary writes update
         // it under their original byte guard without a namespace transaction.
         if self.disk.is_some() {
-            self.paths.journal().all = true;
+            self.paths.journal()?.all = true;
         }
         self.checkpoint(overlay)?;
         if let Some(overlay) = overlay {
@@ -976,35 +966,39 @@ impl Drop for Filesystem {
         let Some(disk) = self.disk.clone() else {
             return;
         };
-        if disk.initializing.load(Ordering::Relaxed) || disk.checkpoint.lock().unwrap().is_none() {
+        if disk.initializing.load(Ordering::Relaxed) {
             return;
         }
-        // Last canonical filesystem owner, never ordinary guest FD close.
-        // Capture final file metadata without requiring a full manifest write;
-        // retain the complete WAL for normal recovery/reader consumers.
-        let result = (|| {
-            let mut checkpoint = disk.checkpoint.lock().unwrap();
-            let state = checkpoint.as_mut().unwrap();
-            state.operations.clear();
-            // Never promote unpublished staged paths on close. Only metadata
-            // of already accepted inode identities can enter the final frame.
-            let mut seen = alloc::collections::BTreeSet::new();
-            for node in self.paths.values() {
-                let ino = node.borrow().inode;
-                if state.image.nodes.contains_key(&ino) && seen.insert(ino) {
-                    state.node(node)?;
+        // Last filesystem owner. Preserve its accepted inode identities
+        // through a contending journal transaction, without retaining a stack
+        // borrow or silently abandoning final writeback on contention.
+        let paths = core::mem::replace(&mut self.paths, BTreeMap::new().into());
+        let checkpoint = disk.checkpoint.clone();
+        checkpoint.finish(move |snapshot| {
+            let Some(state) = snapshot.as_mut() else {
+                return;
+            };
+            let result = (|| {
+                state.operations.clear();
+                // Never promote unpublished staged paths on close. Only metadata
+                // of already accepted inode identities can enter the final frame.
+                let mut seen = alloc::collections::BTreeSet::new();
+                for node in paths.values() {
+                    let ino = node.borrow().inode;
+                    if state.image.nodes.contains_key(&ino) && seen.insert(ino) {
+                        state.node(node)?;
+                    }
                 }
+                if !state.operations.is_empty() {
+                    disk.append_transaction(state, state.image.next_inode, state.image.limits)?;
+                }
+                disk.sync_dirty_objects()?;
+                disk.flush_journal(state)
+            })();
+            if let Err(error) = result {
+                trames_shared::eprintln!("trames: private store close failed: {}", error.0);
             }
-            if !state.operations.is_empty() {
-                disk.append_transaction(state, state.image.next_inode, state.image.limits)?;
-            }
-            drop(checkpoint);
-            disk.sync_dirty_objects()?;
-            disk.flush_namespace()
-        })();
-        if let Err(error) = result {
-            trames_shared::eprintln!("trames: private store close failed: {}", error.0);
-        }
+        });
     }
 }
 
@@ -1012,9 +1006,7 @@ impl Drop for DiskStore {
     fn drop(&mut self) {
         // A pending orphan job can outlive the canonical filesystem. This is
         // the last store owner, not ordinary close of a guest descriptor.
-        if !self.retired.get_mut().unwrap().is_empty()
-            && self.checkpoint.get_mut().unwrap().is_some()
-        {
+        if self.objects.pending() {
             if let Err(error) = self.flush_namespace() {
                 trames_shared::eprintln!("trames: final store close failed: {}", error.0);
             }

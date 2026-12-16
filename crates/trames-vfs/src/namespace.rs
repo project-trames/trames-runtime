@@ -319,7 +319,7 @@ impl Vfs {
         }
         source.writable()?;
         let filesystem = source.filesystem(self);
-        let _namespace = filesystem.namespace.lock().unwrap();
+        let _namespace = filesystem.namespace.for_caller()?;
         let source = self.rebase_indexed(source)?;
         let dest = self.rebase_indexed(dest)?;
         let exchange = flags == RENAME_EXCHANGE;
@@ -439,7 +439,7 @@ impl Vfs {
             }
         }
         let _change = self.path_change();
-        let parent_times = directory::EntryTimes::lock(Some(&old_parent), Some(&new_parent));
+        let parent_times = directory::EntryTimes::lock(Some(&old_parent), Some(&new_parent))?;
         let mut fs = filesystem.borrow_mut();
         let mut moves = Vec::new();
         let mut plan = |from: &ResolvedPath,
@@ -563,7 +563,7 @@ impl Vfs {
         link: Option<&Arc<inotify::Link>>,
         ids: mounts::idmap::Ids<'_>,
     ) -> Result<()> {
-        let _metadata = node.metadata.lock().unwrap();
+        let _metadata = node.metadata.for_caller()?;
         #[cfg(all(feature = "hostfs", unix))]
         if let Some(host) = node.host.get() {
             host.metadata_file()?.refresh_permissions(&node)?;
@@ -840,7 +840,7 @@ impl Vfs {
             }
         };
         let _retry = self.metadata_retry(target_on_wait);
-        let _metadata = node.metadata.lock().unwrap();
+        let _metadata = node.metadata.for_caller()?;
         self.pseudo_immutable(&node)?;
         {
             let n = node.borrow();

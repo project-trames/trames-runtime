@@ -165,7 +165,7 @@ impl HostEdit {
         version: Option<&storage::DataVersion>,
         validate: impl FnOnce(u64, &mut dyn Read) -> Result<bool>,
     ) -> Result<Option<u64>> {
-        let _namespace = self.filesystem.namespace.lock().unwrap();
+        let _namespace = self.filesystem.namespace.for_caller()?;
         vfs.check_parent_write(&self.path)?;
         if vfs.node(&self.path).is_ok() {
             vfs.check_remove(&self.path)?;

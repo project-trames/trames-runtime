@@ -18,7 +18,7 @@ pub(super) struct Index {
     entries: BTreeMap<Vec<u8>, NodeRef>,
     identity: u64,
     generation: u64,
-    pending: std::sync::Mutex<Pending>,
+    pending: resource_io::Data<Pending>,
 }
 impl From<BTreeMap<Vec<u8>, NodeRef>> for Index {
     fn from(entries: BTreeMap<Vec<u8>, NodeRef>) -> Self {
@@ -26,7 +26,7 @@ impl From<BTreeMap<Vec<u8>, NodeRef>> for Index {
             entries,
             identity: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             generation: 0,
-            pending: Default::default(),
+            pending: resource_io::Data::new(Pending::default()),
         }
     }
 }
@@ -104,7 +104,7 @@ impl DerefMut for Index {
     fn deref_mut(&mut self) -> &mut Self::Target {
         // The original FS write guard excludes readers. Unknown bulk edits
         // use a cold full logical diff; normal insert/remove record exact keys.
-        let pending = self.pending.get_mut().unwrap();
+        let pending = self.pending.get_mut();
         if pending.enabled {
             pending.all = true;
             pending.keys.clear();
@@ -152,16 +152,16 @@ impl Pending {
     }
 }
 impl Index {
-    pub(super) fn journal(&self) -> std::sync::MutexGuard<'_, Pending> {
-        let mut pending = self.pending.lock().unwrap();
+    pub(super) fn journal(&self) -> Result<trames_shared::sync::RwLockWriteGuard<'_, Pending>> {
+        let mut pending = self.pending.write()?;
         if !pending.enabled {
             pending.enabled = true;
             pending.all = true;
         }
-        pending
+        Ok(pending)
     }
     pub(super) fn journal_rename(&mut self, from: &[u8], to: &[u8], exchange: bool) {
-        let pending = self.pending.get_mut().unwrap();
+        let pending = self.pending.get_mut();
         if !pending.enabled || pending.all {
             return;
         }
@@ -178,10 +178,7 @@ impl Index {
         }
     }
     pub(super) fn insert(&mut self, key: Vec<u8>, node: NodeRef) -> Option<NodeRef> {
-        self.pending
-            .get_mut()
-            .unwrap()
-            .key(&key, self.entries.get(&key));
+        self.pending.get_mut().key(&key, self.entries.get(&key));
         self.invalidate();
         self.entries.insert(key, node)
     }
@@ -190,7 +187,7 @@ impl Index {
         Vec<u8>: core::borrow::Borrow<Q>,
     {
         if let Some((at, old)) = self.entries.get_key_value(key) {
-            self.pending.get_mut().unwrap().key(at, Some(old));
+            self.pending.get_mut().key(at, Some(old));
         }
         self.invalidate();
         self.entries.remove(key)

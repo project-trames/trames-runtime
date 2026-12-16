@@ -54,7 +54,7 @@ impl Vfs {
             (inherited.unwrap_or(gid), attrs)
         };
         let content = Content::File(self.empty_data_at(&directory)?);
-        let _namespace = fs.namespace.lock().unwrap();
+        let _namespace = fs.namespace.for_caller()?;
         let mut data = fs.borrow_mut();
         data.admit_inode()?;
         let object_inode = match &content {

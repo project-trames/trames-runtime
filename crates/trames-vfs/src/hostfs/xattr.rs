@@ -121,7 +121,9 @@ impl XattrTarget {
         value: Option<&[u8]>,
         flags: u32,
     ) -> Result<()> {
-        let _metadata = acl::name(name).then(|| self.node.metadata.lock().unwrap());
+        let _metadata = acl::name(name)
+            .then(|| self.node.metadata.for_caller())
+            .transpose()?;
         self.allowed(v, name, true)?;
         #[cfg(target_os = "linux")]
         if acl::name(name) {

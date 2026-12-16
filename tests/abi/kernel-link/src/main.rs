@@ -23,6 +23,8 @@ mod file_cache;
 mod identity;
 mod locals;
 mod memory;
+#[path = "../../../../crates/trames-vfs/src/storage/objects.rs"]
+mod objects;
 mod packet;
 #[path = "../../../../crates/trames-memory/src/userfault/pending.rs"]
 mod pending;
@@ -124,6 +126,7 @@ pub extern "C" fn kernel_probe() -> u32 {
     arena::isolated(memory::shared_file);
     arena::isolated(file_position);
     arena::isolated(file_bytes);
+    arena::isolated(store_transactions);
     arena::isolated(cache::file);
     arena::isolated(cache::shmem);
     arena::isolated(epoll::admission);
@@ -2931,6 +2934,63 @@ fn file_position() {
     assert_eq!(file.snapshot(), 43);
 }
 
+fn store_transactions() {
+    let checkpoint = Arc::new(objects::Checkpoint::<usize>::default());
+    let before = arena::remaining();
+    let mut writer = checkpoint.acquire().unwrap();
+    assert_eq!(before, arena::remaining());
+    *writer = Some(7);
+    let scope = resource_io::Scope::enter();
+    assert!(matches!(checkpoint.acquire(), Err(Errno(11))));
+    let wait = scope.finish().unwrap().wait;
+    let nested = checkpoint.clone();
+    checkpoint.finish(move |state| {
+        assert_eq!(state.take(), Some(8));
+        assert!(!PREEMPT.disabled());
+        *state = Some(9);
+        nested.finish(|state| {
+            assert_eq!(state.take(), Some(10));
+            *state = Some(11);
+        });
+    });
+    let observed = wait.clone();
+    checkpoint.finish(move |state| {
+        assert!(!observed.ready() && !PREEMPT.disabled());
+        assert_eq!(state.take(), Some(9));
+        *state = Some(10);
+    });
+    *writer = Some(8);
+    drop(writer);
+    assert!(wait.ready());
+    assert_eq!(*checkpoint.acquire().unwrap(), Some(11));
+    checkpoint.finish(|state| assert_eq!(state.take(), Some(11)));
+    assert!(checkpoint.acquire().unwrap().is_none());
+
+    let objects = objects::Objects::default();
+    let file = Arc::new(7u8);
+    objects.register(1, &file);
+    let files = objects.files();
+    drop(file);
+    assert_eq!(*files[0], 7);
+    drop(files);
+    assert!(objects.files().is_empty());
+    objects.retire(1);
+    assert_eq!(objects.sweep(|_| Err(Errno(5))), Err(Errno(5)));
+    assert!(objects.contains(1));
+    objects
+        .sweep(|id| {
+            assert!(!PREEMPT.disabled());
+            assert_eq!(id, 1);
+            objects.retire(2);
+            Ok(())
+        })
+        .unwrap();
+    objects.reclaim(1, |_| panic!()).unwrap();
+    assert!(objects.contains(2));
+    objects.reclaim(2, |_| Ok(())).unwrap();
+    assert!(!objects.pending());
+}
+
 fn file_bytes() {
     use trames_shared::{IoSignal, IoWake};
     struct Task;
@@ -2939,7 +2999,8 @@ fn file_bytes() {
             assert!(!PREEMPT.disabled());
         }
     }
-    let data = resource_io::Data::new(alloc::vec![41u8]);
+    let mut data = resource_io::Data::new(Vec::new());
+    data.get_mut().push(41u8);
     let task: Arc<dyn IoWake> = Arc::new(Task);
     let signal = IoSignal::new(71, Arc::downgrade(&task));
     let before = arena::remaining();

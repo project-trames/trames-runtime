@@ -478,7 +478,7 @@ struct Inode {
     directory: bool,
     active_file_work: core::sync::atomic::AtomicUsize,
     layout: trames_shared::Published<Arc<trames_memory::layout::Layout>>,
-    metadata: std::sync::Mutex<()>,
+    metadata: operation::Exclusive,
     // Immutable device behavior belongs to inode identity, not its pathname.
     simple_device: Option<simple_device::Kind>,
     mount_target: core::sync::atomic::AtomicBool,
@@ -514,7 +514,7 @@ impl Inode {
             fuse_leaf: Default::default(),
             active_file_work: core::sync::atomic::AtomicUsize::new(0),
             layout: Default::default(),
-            metadata: std::sync::Mutex::new(()),
+            metadata: Default::default(),
             simple_device: simple_device::Kind::content(&node.content),
             mount_target: core::sync::atomic::AtomicBool::new(false),
             #[cfg(all(feature = "hostfs", unix))]

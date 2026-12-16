@@ -33,8 +33,8 @@ struct CapabilityPublication {
 }
 impl CapabilitiesWork {
     pub(super) fn run(&mut self) -> Result<()> {
-        let _namespace = self.filesystem.namespace.lock().unwrap();
-        let _metadata = self.node.metadata.lock().unwrap();
+        let _namespace = self.filesystem.namespace.for_caller()?;
+        let _metadata = self.node.metadata.for_caller()?;
         if !self.prepared {
             self.filesystem.prepare_metadata(&self.node)?;
             self.prepared = true;
@@ -487,7 +487,7 @@ impl Vfs {
         // This original filesystem-wide attribute budget and its checkpoint
         // must commit/roll back together. No ordinary byte/metadata read uses
         // this namespace transaction guard.
-        let _namespace = fs.namespace.lock().unwrap();
+        let _namespace = fs.namespace.for_caller()?;
         let lower_acl_remove = name == acl::ACCESS
             && value.is_none()
             && fs
@@ -495,7 +495,7 @@ impl Vfs {
                 .overlay
                 .as_ref()
                 .is_some_and(|overlay| overlay.uncopied_inode(&node));
-        let _metadata = node.metadata.lock().unwrap();
+        let _metadata = node.metadata.for_caller()?;
         if name.starts_with(b"user.") || trusted_attribute(name) {
             self.pseudo_metadata_mutable(&node)?;
         } else {

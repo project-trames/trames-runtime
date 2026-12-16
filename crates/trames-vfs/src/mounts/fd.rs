@@ -576,7 +576,7 @@ impl Vfs {
                 .get(b"/".as_slice())
                 .cloned()
                 .ok_or(Errno(5))?;
-            let _metadata = root.metadata.lock().unwrap();
+            let _metadata = root.metadata.for_caller()?;
             let mut node = root.borrow_mut();
             let (mode, uid, gid) = special::options(&options, node.mode & 0o7777, true)?;
             node.mode = (node.mode & !0o7777) | mode;

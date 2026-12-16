@@ -350,3 +350,56 @@ fn first_disk_charge_is_shared_and_registration_cannot_cancel_growth() {
     drop(backing);
     assert_eq!(disk.used.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn failed_sidecar_removal_keeps_retirement_until_reuse_can_commit() {
+    let dir = Store::new();
+    let disk = DiskStore::open(&dir.0, None).unwrap();
+    let path = disk.object_path(74);
+    let sidecar = path.with_extension("cap");
+    let original = disk.create(74).unwrap();
+    assert!(matches!(disk.create(74), Err(Errno(17))));
+    drop(original);
+    std::fs::create_dir(&sidecar).unwrap();
+    assert!(disk.create(74).is_err());
+    assert!(disk.objects.contains(74) && path.is_file());
+    std::fs::remove_dir(&sidecar).unwrap();
+    std::fs::write(&sidecar, b"old").unwrap();
+    let replacement = disk.create(74).unwrap();
+    assert!(!disk.objects.contains(74) && !sidecar.exists());
+    std::fs::write(&sidecar, b"new").unwrap();
+    {
+        let _transaction = disk.checkpoint.acquire().unwrap();
+        disk.objects.sweep(|ino| disk.remove_object(ino)).unwrap();
+    }
+    assert!(path.is_file());
+    assert_eq!(std::fs::read(&sidecar).unwrap(), b"new");
+    assert_eq!(disk.objects.files().len(), 1);
+    drop(replacement);
+    assert!(disk.objects.files().is_empty());
+}
+
+#[test]
+fn final_close_and_retry_do_not_double_remove_or_retain_live_files() {
+    let dir = Store::new();
+    let disk = DiskStore::open(&dir.0, None).unwrap();
+    let first = disk.create(75).unwrap();
+    let second = disk.create(76).unwrap();
+    let pins = disk.objects.files();
+    drop(first);
+    assert!(!disk.objects.pending());
+    drop(pins);
+    let _transaction = disk.checkpoint.acquire().unwrap();
+    let second = core::cell::RefCell::new(Some(second));
+    disk.objects
+        .sweep(|ino| {
+            assert_eq!(ino, 75);
+            drop(second.borrow_mut().take());
+            disk.remove_object(ino)
+        })
+        .unwrap();
+    assert!(disk.objects.contains(76) && !disk.objects.contains(75));
+    assert!(!disk.object_path(75).exists() && disk.object_path(76).exists());
+    disk.objects.sweep(|ino| disk.remove_object(ino)).unwrap();
+    assert!(!disk.objects.pending() && !disk.object_path(76).exists());
+}

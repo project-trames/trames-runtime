@@ -21,22 +21,22 @@ pub struct Pty {
 /// A host session may resume the same terminal with new original task actors.
 /// Only actual signal events read this binding; ordinary byte I/O does not.
 #[derive(Default)]
-struct EmbeddingRoute(std::sync::RwLock<Option<Arc<dyn TerminalSignals>>>);
+struct EmbeddingRoute(trames_shared::state::Slot<Option<Arc<dyn TerminalSignals>>>);
 impl TerminalSignals for EmbeddingRoute {
     fn signal(&self, session: u32, group: u32, signal: u32) {
-        let route = self.0.read().unwrap().clone();
+        let route = self.0.load();
         if let Some(route) = route {
             route.signal(session, group, signal);
         }
     }
     fn clear_session(&self, terminal: u32, session: u32) {
-        let route = self.0.read().unwrap().clone();
+        let route = self.0.load();
         if let Some(route) = route {
             route.clear_session(terminal, session);
         }
     }
     fn hangup(&self, terminal: u32, session: u32, group: u32) {
-        let route = self.0.read().unwrap().clone();
+        let route = self.0.load();
         if let Some(route) = route {
             route.hangup(terminal, session, group);
         }
@@ -70,16 +70,19 @@ impl Drop for PtyEnd {
             self.pair.notify();
             if let Some(mount) = self.pair.mount.as_ref().filter(|m| m.devpts.is_some()) {
                 let key = format!("/{}", self.pair.number).into_bytes();
-                let _namespace = mount.fs.namespace.lock().unwrap();
-                let mut fs = mount.fs.borrow_mut();
-                if fs
-                    .paths
-                    .get(&key)
-                    .is_some_and(|node| Arc::ptr_eq(node, &self.pair.slave))
-                {
-                    fs.paths.remove(&key);
-                    self.pair.slave.borrow_mut().links = 0;
-                }
+                let nodes = mount.fs.shared.clone();
+                let slave = self.pair.slave.clone();
+                mount.fs.namespace.finish(move || {
+                    let mut fs = nodes.borrow_mut();
+                    if fs
+                        .paths
+                        .get(&key)
+                        .is_some_and(|node| Arc::ptr_eq(node, &slave))
+                    {
+                        fs.paths.remove(&key);
+                        slave.borrow_mut().links = 0;
+                    }
+                });
             }
         }
         // Preserve the metadata projection through ordinary final-close
@@ -109,7 +112,7 @@ impl Pty {
     }
     pub fn bind_signal_route(&self, route: Arc<dyn TerminalSignals>) {
         if let Some(binding) = &self.embedding_route {
-            let old = binding.0.write().unwrap().replace(route);
+            let old = binding.0.replace(Some(route));
             drop(old);
             self.io.bind_signal_route(binding.clone());
         } else {
@@ -370,7 +373,7 @@ impl Devpts {
     }
     pub(super) fn reconfigure(&self, data: &[u8]) -> Result<()> {
         let options = Self::options(data)?;
-        let _namespace = self.fs.namespace.lock().unwrap();
+        let _namespace = self.fs.namespace.for_caller()?;
         let ptmx = self
             .fs
             .borrow()
@@ -378,7 +381,7 @@ impl Devpts {
             .get(b"/ptmx".as_slice())
             .cloned()
             .ok_or(Errno(5))?;
-        let _metadata = ptmx.metadata.lock().unwrap();
+        let _metadata = ptmx.metadata.for_caller()?;
         ptmx.borrow_mut().mode = 0o20000 | options.ptmxmode;
         *self.options.borrow_mut() = options;
         Ok(())
@@ -410,7 +413,7 @@ impl Devpts {
         Ok(out)
     }
     fn allocate_slave(&self, id: u32, credentials: &Credentials) -> Result<(u32, NodeRef)> {
-        let _namespace = self.fs.namespace.lock().unwrap();
+        let _namespace = self.fs.namespace.for_caller()?;
         let mut fs = self.fs.borrow_mut();
         let options = self.options.borrow();
         let number = (0..options.max)

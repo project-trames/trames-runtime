@@ -250,7 +250,7 @@ impl Vfs {
         }
         let fs = self.mqueue_fs()?;
         let reserved = self.shared_files().reserve()?;
-        let _namespace = fs.namespace.lock().unwrap();
+        let _namespace = fs.namespace.for_caller()?;
         let mut data = fs.borrow_mut();
         let node = if let Some(node) = data.paths.get(&key) {
             if flags & (CREATE | EXCLUSIVE) == (CREATE | EXCLUSIVE) {
@@ -314,7 +314,7 @@ impl Vfs {
     pub fn mq_unlink(&self, name: &[u8]) -> Result<()> {
         let key = key(name, true)?;
         let fs = self.mqueue_fs()?;
-        let _namespace = fs.namespace.lock().unwrap();
+        let _namespace = fs.namespace.for_caller()?;
         let mut data = fs.borrow_mut();
         let node = data.paths.get(&key).ok_or(Errno(2))?;
         let root = data.paths[b"/".as_slice()].borrow();

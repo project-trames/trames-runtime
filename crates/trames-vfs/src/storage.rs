@@ -15,6 +15,7 @@ mod journal;
 mod journal_tests;
 #[cfg(not(target_os = "none"))]
 mod native_io;
+mod objects;
 pub(super) mod projection_caps;
 #[cfg(test)]
 mod resource_tests;
@@ -388,7 +389,7 @@ impl Drop for DiskBacking {
             if let Some(store) = &self._store {
                 // A lost unsynced unlink frame must leave the prior checkpoint's
                 // object available. Reclaim only after namespace durability.
-                store.retired.lock().unwrap().push(self.inode);
+                store.objects.retire(self.inode);
             } else {
                 let _ = fs::remove_file(&self.path);
             }
@@ -504,11 +505,7 @@ impl FileData {
         let inode = data.backing.inode;
         let file = crate::file_data::PlainFile::new(crate::file_data::Bytes::Disk(data));
         if let Some(store) = store {
-            store
-                .canonical_files
-                .lock()
-                .unwrap()
-                .insert(inode, Arc::downgrade(&file));
+            store.objects.register(inode, &file);
         }
         Self::Plain(file)
     }
@@ -821,7 +818,7 @@ struct ManifestSnapshot {
 pub(super) struct DiskStore {
     root: PathBuf,
     _lock: File,
-    checkpoint: std::sync::Mutex<Option<ManifestSnapshot>>,
+    checkpoint: Arc<objects::Checkpoint<ManifestSnapshot>>,
     initializing: core::sync::atomic::AtomicBool,
     wal_bytes: AtomicU64,
     pub(super) wal_records: AtomicU64,
@@ -842,9 +839,7 @@ pub(super) struct DiskStore {
     #[cfg(test)]
     pub(super) wal_rollback_failures: core::sync::atomic::AtomicUsize,
     pub(super) used: Arc<AtomicU64>,
-    retired: std::sync::Mutex<Vec<u64>>,
-    pub(super) canonical_files:
-        std::sync::Mutex<BTreeMap<u64, alloc::sync::Weak<crate::file_data::PlainFile>>>,
+    objects: objects::Objects<crate::file_data::PlainFile>,
     // One cold creation handoff slot, never an FD per closed cached inode.
     newborn: trames_shared::state::Slot<Option<(u64, DiskLease)>>,
 }
@@ -921,7 +916,7 @@ impl DiskStore {
         Ok(Arc::new(Self {
             root,
             _lock: lock,
-            checkpoint: std::sync::Mutex::new(None),
+            checkpoint: Default::default(),
             initializing: core::sync::atomic::AtomicBool::new(false),
             wal_bytes: AtomicU64::new(0),
             wal_records: AtomicU64::new(0),
@@ -939,8 +934,7 @@ impl DiskStore {
             #[cfg(test)]
             wal_rollback_failures: core::sync::atomic::AtomicUsize::new(0),
             used: Arc::new(AtomicU64::new(0)),
-            retired: Default::default(),
-            canonical_files: Default::default(),
+            objects: Default::default(),
             newborn: Default::default(),
         }))
     }
@@ -953,27 +947,14 @@ impl DiskStore {
         options.read(true).write(true).create_new(true);
         #[cfg(unix)]
         options.mode(0o600);
-        let file = match options.open(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                // Failed, unpublished allocations may reuse their inode number.
-                // Accepted inode numbers are never allocated again. Reclaim only
-                // a retired identity, never an unknown live or hostile path.
-                let mut retired = self.retired.lock().unwrap();
-                let Some(index) = retired.iter().position(|&ino| ino == inode) else {
-                    return Err(host_errno(error));
-                };
-                fs::remove_file(&path).map_err(host_errno)?;
-                match fs::remove_file(path.with_extension("cap")) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(host_errno(e)),
-                }
-                retired.swap_remove(index);
-                options.open(&path).map_err(host_errno)?
-            }
-            Err(error) => return Err(host_errno(error)),
-        };
+        // Only failed unpublished allocations can reuse an inode. Serialize
+        // their removal with a durable sweep, rechecking after admission.
+        // An unrelated or hostile path is always subject to create_new.
+        if self.objects.contains(inode) {
+            let _checkpoint = self.checkpoint.acquire()?;
+            self.objects.reclaim(inode, |ino| self.remove_object(ino))?;
+        }
+        let file = options.open(&path).map_err(host_errno)?;
         #[cfg(windows)]
         trames_platform::mark_sparse(&file).map_err(host_errno)?;
         let file: DiskLease = Arc::new(file);
@@ -1228,7 +1209,7 @@ impl Filesystem {
         }
         // One manifest transaction per store, including snapshot construction.
         // Other filesystems and ordinary byte I/O remain independent.
-        let mut commit = disk.checkpoint.lock().unwrap();
+        let mut commit = disk.checkpoint.acquire()?;
         let sequence = commit.as_ref().map_or(0, |state| state.image.sequence);
         let mut nodes = BTreeMap::new();
         for n in self.paths.values() {
@@ -1286,8 +1267,9 @@ impl Filesystem {
         if out.len() as u64 > MAX_MANIFEST {
             return Err(Errno(28));
         }
+        let mut pending = self.paths.journal()?;
         disk.commit_image(&mut commit, out)?;
-        self.paths.journal().clear();
+        pending.clear();
         Ok(())
     }
 }

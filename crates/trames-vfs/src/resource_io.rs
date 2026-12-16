@@ -75,6 +75,9 @@ impl<T> Data<T> {
     pub(crate) fn new(value: T) -> Self {
         Self(trames_shared::sync::RwLock::new(value))
     }
+    pub(crate) fn get_mut(&mut self) -> &mut T {
+        self.0.get_mut().unwrap()
+    }
     pub(crate) fn admit_write(
         &self,
     ) -> Result<RwLockWriteGuard<'_, T>, Arc<dyn trames_shared::ResourceWait>> {

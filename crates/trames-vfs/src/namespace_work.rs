@@ -1372,7 +1372,7 @@ mod tests {
             path: b"/used/new".to_vec(),
             mode: 0o755,
         });
-        let blocked = namespace.lock().unwrap();
+        let blocked = namespace.for_caller().unwrap();
         let worker = std::thread::spawn(move || finish(work));
         let deadline = Instant::now() + Duration::from_secs(5);
         while !used.in_use() && Instant::now() < deadline {

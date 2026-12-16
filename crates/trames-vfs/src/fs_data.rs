@@ -19,7 +19,7 @@ pub(super) struct FsResources {
     pub write_admission: Arc<operation::Gate>,
     pub writers: Arc<mapped::Writers>,
     pub quota: Arc<file_accounting::FileQuota>,
-    pub namespace: Arc<std::sync::Mutex<()>>,
+    pub namespace: Arc<operation::Exclusive>,
     #[cfg(all(feature = "hostfs", unix))]
     pub host: Option<Arc<hostfs::HostFs>>,
     overlay: Option<Arc<overlay::Overlay>>,

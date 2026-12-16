@@ -451,7 +451,7 @@ impl Vfs {
             #[cfg(all(feature = "hostfs", unix))]
             let native_created = if let Some(host) = &p.filesystem_ref(self).host {
                 let filesystem = p.filesystem(self);
-                let _namespace = filesystem.namespace.lock().unwrap();
+                let _namespace = filesystem.namespace.for_caller()?;
                 self.landlock_check_parent(&p, None, landlock::MAKE_REG)?;
                 match host.create_open(&filesystem, &p, flags, mode, self.umask()) {
                     Ok((node, lease)) => {

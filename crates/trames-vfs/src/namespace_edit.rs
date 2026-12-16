@@ -241,7 +241,7 @@ impl Vfs {
             return Err(Errno(18));
         }
         let filesystem = dest.filesystem(self);
-        let _namespace = filesystem.namespace.lock().unwrap();
+        let _namespace = filesystem.namespace.for_caller()?;
         let source = self.rebase_indexed(source.clone())?;
         let dest = self.rebase_indexed(dest.clone())?;
         let source = &source;
@@ -303,14 +303,14 @@ impl Vfs {
                 return Err(Errno(28));
             }
         }
+        let parent = filesystem.borrow().paths.get(&dest.parent().key).cloned();
+        let parent_times = directory::EntryTimes::lock(parent.as_deref(), None)?;
+        let now = storage::Timestamp::now();
+        let source_metadata = source.metadata.for_caller()?;
         #[cfg(all(feature = "hostfs", unix))]
         if let Some(host) = &filesystem.host {
             host.link(&filesystem, &host_source, dest)?;
         }
-        let parent = filesystem.borrow().paths.get(&dest.parent().key).cloned();
-        let parent_times = directory::EntryTimes::lock(parent.as_deref(), None);
-        let now = storage::Timestamp::now();
-        let source_metadata = source.metadata.lock().unwrap();
         let (old_mode, old_ctime) = {
             let mut n = source.borrow_mut();
             let old = (n.mode, n.times[2]);
@@ -504,7 +504,7 @@ impl Vfs {
         trailing: bool,
     ) -> Result<()> {
         let filesystem = p.filesystem(self);
-        let _namespace = filesystem.namespace.lock().unwrap();
+        let _namespace = filesystem.namespace.for_caller()?;
         let p = self.rebase_indexed(p)?;
         if self.is_mount_root(&p) {
             return Err(Errno(16));
@@ -591,9 +591,9 @@ impl Vfs {
                 return Err(Errno(39));
             }
         }
-        let parent_times = directory::EntryTimes::lock(Some(&parent), None);
+        let parent_times = directory::EntryTimes::lock(Some(&parent), None)?;
         let now = storage::Timestamp::now();
-        let node_metadata = node.metadata.lock().unwrap();
+        let node_metadata = node.metadata.for_caller()?;
         let old_ctime = {
             let mut n = node.borrow_mut();
             n.links -= 1;
