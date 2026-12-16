@@ -231,7 +231,7 @@ impl Vfs {
             self.umask_capability(),
             publication.cloned(),
         );
-        query.prepared.borrow_mut().fuse = Some(Box::new(pending));
+        query.prepare(|p| &mut p.fuse, Some(Box::new(pending)));
         query.defer()
     }
 }

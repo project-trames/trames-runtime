@@ -846,9 +846,9 @@ impl Vfs {
                         operation,
                     )));
                     if owner {
-                        query.prepared.borrow_mut().owner_continuation = continuation;
+                        query.prepare(|p| &mut p.owner_continuation, continuation);
                     } else {
-                        query.prepared.borrow_mut().continuation = continuation;
+                        query.prepare(|p| &mut p.continuation, continuation);
                     }
                     return query.defer();
                 }
@@ -921,7 +921,7 @@ impl Vfs {
                                 );
                             }
                             let query = self.query.as_ref().ok_or(Errno(95))?;
-                            query.prepared.borrow_mut().fuse = Some(Box::new(pending));
+                            query.prepare(|p| &mut p.fuse, Some(Box::new(pending)));
                             return query.defer();
                         }
                     }
@@ -1097,7 +1097,7 @@ impl Vfs {
                                 self.credentials.open_identity(),
                             );
                         }
-                        query.prepared.borrow_mut().fuse = Some(Box::new(pending));
+                        query.prepare(|p| &mut p.fuse, Some(Box::new(pending)));
                         return query.defer();
                     }
                 }
@@ -1321,7 +1321,7 @@ impl Vfs {
                             );
                         }
                         let query = self.query.as_ref().ok_or(Errno(95))?;
-                        query.prepared.borrow_mut().fuse = Some(Box::new(pending));
+                        query.prepare(|p| &mut p.fuse, Some(Box::new(pending)));
                         return query.defer();
                     }
                     if let Content::Symlink(target) = &n.content {

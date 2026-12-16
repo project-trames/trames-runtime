@@ -12,6 +12,7 @@ struct LayerState {
     preparing: usize,
 }
 use alloc::collections::BTreeSet;
+mod copies;
 mod copy_up;
 #[cfg(test)]
 #[path = "overlay/copy_up_tests.rs"]
@@ -336,9 +337,7 @@ pub(super) struct Overlay {
     lower: SharedCell<Tree>,
     lower_numbers: SharedCell<BTreeMap<usize, u64>>,
     baseline: SharedCell<BTreeMap<Vec<u8>, Entry>>,
-    uncopied: SharedCell<BTreeSet<usize>>,
-    copying: Arc<SharedCell<copy_up::Copies>>,
-    dirty: SharedCell<BTreeSet<usize>>,
+    copying: Arc<copies::Copies<resource_io::Data<copy_up::Copy>>>,
     userxattr: bool,
     options: Vec<u8>,
     projected: bool,
@@ -430,7 +429,7 @@ impl Overlay {
             let node = Vfs::overlay_layer_inode(&source, inode, Some((source_layer, false)))?;
             node.borrow_mut().links = 1;
             fs.track_inode(&node)?;
-            self.uncopied.borrow_mut().insert(pointer(&node));
+            self.copying.register(pointer(&node));
             node
         };
         if !upper {
@@ -598,7 +597,7 @@ impl Overlay {
         Vfs::filesystem_empty_data(&mut upper.fs.borrow_mut())
     }
     pub(super) fn uncopied_inode(&self, node: &NodeRef) -> bool {
-        self.uncopied.borrow().contains(&pointer(node))
+        self.copying.lower(pointer(node))
     }
     pub(super) fn copy_up(&self, node: &NodeRef, truncate: bool) -> Result<()> {
         copy_up::run(self, node, truncate)
@@ -767,13 +766,14 @@ impl Overlay {
         };
         let key = |p: &[u8]| Layer::relative(&root, p);
         let baseline = self.baseline.borrow();
+        let mut dirty = self.copying.dirty();
         let mut changed = BTreeSet::new();
         for (p, n) in &fs.paths {
             let modified = baseline.get(p).is_none_or(|e| {
                 e.node.upgrade().is_none_or(|old| !Arc::ptr_eq(&old, n))
                     || e.metadata != Metadata::of(&n.borrow())
             });
-            if modified || self.dirty.borrow().contains(&pointer(n)) {
+            if modified || dirty.contains(&pointer(n)) {
                 changed.insert(p.clone());
             }
         }
@@ -814,8 +814,9 @@ impl Overlay {
                 }
                 self.copy_up(fs.paths.get(&p).ok_or(Errno(5))?, false)?;
             }
+            dirty = self.copying.dirty();
             for (p, n) in &fs.paths {
-                if self.dirty.borrow().contains(&pointer(n)) {
+                if dirty.contains(&pointer(n)) {
                     changed.insert(p.clone());
                 }
             }
@@ -1000,9 +1001,8 @@ impl Overlay {
         projections.committed = true;
         drop(baseline);
         *self.baseline.borrow_mut() = snapshot(&fs.paths);
-        self.dirty.borrow_mut().clear();
         let live: BTreeSet<_> = fs.paths.values().map(pointer).collect();
-        self.uncopied.borrow_mut().retain(|id| live.contains(id));
+        self.copying.checkpoint(&live, &dirty);
         Ok(())
     }
     pub(super) fn prepare_tmpfile(&self, node: &NodeRef) -> Result<()> {
@@ -1424,9 +1424,7 @@ impl Vfs {
             lower: SharedCell::new(lower),
             lower_numbers: SharedCell::default(),
             baseline: SharedCell::default(),
-            uncopied: SharedCell::default(),
             copying: Arc::default(),
-            dirty: SharedCell::default(),
             userxattr,
             options: data.to_vec(),
             projected,
@@ -1484,14 +1482,14 @@ impl Vfs {
                         (Arc::downgrade(&copy), Arc::downgrade(&source)),
                     );
                 } else {
-                    o.uncopied.borrow_mut().insert(pointer(&copy));
+                    o.copying.register(pointer(&copy));
                 }
                 if is_upper {
                     clones.insert(id, copy.clone());
                 }
                 copy
             };
-            if o.uncopied.borrow().contains(&pointer(&n)) || is_upper && o.projected {
+            if o.uncopied_inode(&n) || is_upper && o.projected {
                 n.borrow_mut().links += 1;
             }
             paths.insert(path, n);

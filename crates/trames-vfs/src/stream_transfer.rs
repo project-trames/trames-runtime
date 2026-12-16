@@ -110,9 +110,8 @@ pub struct StreamTransfer {
     source_position: Option<transfer_io::Position>,
     output_position: Option<transfer_io::Position>,
     validated: bool,
-    cancelled: bool,
 }
-pub(super) struct CancelledTransfer {
+struct CancelledTransfer {
     _io: transfer_io::Io,
     position: Option<transfer_io::Position>,
     output: Option<transfer_io::Position>,
@@ -140,7 +139,8 @@ impl Drop for CancelledTransfer {
 }
 impl Drop for StreamTransfer {
     fn drop(&mut self) {
-        drop(self.cancel_pending());
+        let request = self.io.fuse_signal_request();
+        transfer_io::retire(request, self.cancel_pending());
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -157,8 +157,7 @@ pub struct TransferWait {
     pub deadline: Option<Instant>,
 }
 impl StreamTransfer {
-    pub(super) fn cancel_pending(&mut self) -> CancelledTransfer {
-        self.cancelled = true;
+    fn cancel_pending(&mut self) -> CancelledTransfer {
         let prefix = if self.mode == TransferMode::Tee {
             0
         } else {
@@ -253,7 +252,6 @@ impl StreamTransfer {
             source_position: None,
             output_position: None,
             validated: false,
-            cancelled: false,
         }
     }
     pub fn tee(input: SharedFd, output: SharedFd, count: u64, flags: u32) -> Result<Self> {
@@ -423,9 +421,6 @@ impl StreamTransfer {
         Ok(wait)
     }
     pub(crate) fn execute(&mut self, v: &mut Vfs) -> Result<FileValue> {
-        if self.cancelled {
-            return Err(Errno(4));
-        }
         let source = &self.input.open;
         let dest = &self.output.open;
         if !self.validated {
@@ -744,7 +739,7 @@ mod tests {
         FileWork::from_vfs(
             v,
             output.filesystem_target(),
-            FileCommand::Transfer(Arc::new(std::sync::Mutex::new(StreamTransfer::new(
+            FileCommand::Transfer(Box::new(StreamTransfer::new(
                 file(v, input),
                 output,
                 Ok(None),
@@ -752,7 +747,7 @@ mod tests {
                 n,
                 true,
                 0,
-            )))),
+            ))),
         )
     }
     fn finish(work: FileWork) -> Result<u64> {

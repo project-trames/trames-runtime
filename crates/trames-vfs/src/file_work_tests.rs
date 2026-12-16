@@ -377,12 +377,7 @@ fn file_copy_keeps_imported_input_across_output_layout_changes_and_fd_reuse() {
         target(&v, output),
         FileCommand::Copy {
             input: target(&v, source),
-            transfer: Arc::new(std::sync::Mutex::new(FileCopy::new(
-                Ok(Some(0)),
-                Ok(Some(0)),
-                2 * PAGE_SIZE,
-                true,
-            ))),
+            transfer: Box::new(FileCopy::new(Ok(Some(0)), Ok(Some(0)), 2 * PAGE_SIZE, true)),
         },
     );
     let FileOutcome::Layout(work) = work.run() else {
@@ -499,12 +494,7 @@ fn same_inode_forward_copy_repeats_only_at_eof_and_preserves_offsets() {
         let count = storage::MAX_TRANSFER as u64 + 17;
         let command = FileCommand::Copy {
             input: target(&v, fd),
-            transfer: Arc::new(std::sync::Mutex::new(FileCopy::new(
-                Ok(Some(2)),
-                Ok(None),
-                count,
-                false,
-            ))),
+            transfer: Box::new(FileCopy::new(Ok(Some(2)), Ok(None), count, false)),
         };
         let work = FileWork::from_vfs(&v, target(&v, fd), command);
         assert!(
@@ -547,12 +537,7 @@ fn file_copy_resumes_after_a_committed_chunk_and_a_layout_wait() {
         target(&v, output),
         FileCommand::Copy {
             input: target(&v, source),
-            transfer: Arc::new(std::sync::Mutex::new(FileCopy::new(
-                Ok(None),
-                Ok(None),
-                (block + 7) as u64,
-                true,
-            ))),
+            transfer: Box::new(FileCopy::new(Ok(None), Ok(None), (block + 7) as u64, true)),
         },
     );
     let FileOutcome::Layout(work) = work.run() else {
@@ -593,12 +578,7 @@ fn limited_copy(
         target(v, out),
         FileCommand::Copy {
             input: target(v, fd),
-            transfer: Arc::new(std::sync::Mutex::new(FileCopy::new(
-                Ok(from),
-                Ok(to),
-                count,
-                true,
-            ))),
+            transfer: Box::new(FileCopy::new(Ok(from), Ok(to), count, true)),
         },
     );
     let FileOutcome::Complete(reply) = work.run() else {

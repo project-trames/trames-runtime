@@ -524,23 +524,26 @@ impl Vfs {
             }
             drop(n);
             if let Some(query) = self.query.as_ref().filter(|query| query.metadata_call) {
-                query.prepared.borrow_mut().capabilities = Some(Box::new(CapabilitiesWork {
-                    node: node.clone(),
-                    filesystem: fs.clone(),
-                    _mount: mount
-                        .as_ref()
-                        .map(|mount| mounts::MountUse::new(mount.clone())),
-                    caps,
-                    flags,
-                    prepared: false,
-                    admitted: false,
-                    synced: false,
-                    lease: None,
-                    sync: None,
-                    publication: None,
-                    rollback: None,
-                    notify: false,
-                }));
+                query.prepare(
+                    |p| &mut p.capabilities,
+                    Some(Box::new(CapabilitiesWork {
+                        node: node.clone(),
+                        filesystem: fs.clone(),
+                        _mount: mount
+                            .as_ref()
+                            .map(|mount| mounts::MountUse::new(mount.clone())),
+                        caps,
+                        flags,
+                        prepared: false,
+                        admitted: false,
+                        synced: false,
+                        lease: None,
+                        sync: None,
+                        publication: None,
+                        rollback: None,
+                        notify: false,
+                    })),
+                );
                 return query.defer();
             }
             fs.prepare_metadata(&node)?;

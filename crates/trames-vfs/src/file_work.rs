@@ -145,8 +145,8 @@ impl FileTarget {
         {
             return true;
         }
-        matches!(command, FileCommand::Transfer(t) if t.lock().unwrap().waits())
-            || matches!(command, FileCommand::Copy { transfer, .. } if transfer.lock().unwrap().io.blocked())
+        matches!(command, FileCommand::Transfer(t) if t.waits())
+            || matches!(command, FileCommand::Copy { transfer, .. } if transfer.io.blocked())
             || matches!(command, FileCommand::Read { .. })
                 && self
                     .0
@@ -258,7 +258,7 @@ impl FileTarget {
             return true;
         }
         match command {
-            FileCommand::Transfer(transfer) => transfer.lock().unwrap().host_work_owned(),
+            FileCommand::Transfer(transfer) => transfer.host_work_owned(),
             FileCommand::Read { count, .. } if *count < 16 * 1024 => false,
             FileCommand::Write { bytes, .. }
                 if bytes.len() < 16 * 1024 && self.0.open.flags.get() & 0x1000 == 0 =>
@@ -286,7 +286,7 @@ impl FileTarget {
             ) && console.io.host_work();
         }
         if let FileCommand::Transfer(transfer) = operation {
-            return transfer.lock().unwrap().host_work();
+            return transfer.host_work();
         }
         if matches!(
             operation,
@@ -319,7 +319,7 @@ impl FileTarget {
         let persistent = data.disk_source().is_some();
         match operation {
             FileCommand::Copy { .. } => true,
-            FileCommand::Transfer(transfer) => transfer.lock().unwrap().host_work(),
+            FileCommand::Transfer(transfer) => transfer.host_work(),
             FileCommand::Seek { .. } => persistent,
             FileCommand::Stat | FileCommand::ReadDirectory { .. } => false,
             FileCommand::Seals(add) => add.is_some_and(|add| add & 8 != 0) && data.mapped_work(),
@@ -389,7 +389,8 @@ impl SharedFd {
     }
 }
 
-#[derive(Clone)]
+/// Transfer cursors have exactly one owner from descriptor admission to
+/// cancellation or completion. Moving this command also moves the cursor.
 pub enum FileCommand {
     ReadDirectory {
         count: usize,
@@ -432,10 +433,10 @@ pub enum FileCommand {
         whence: u32,
     },
     Stat,
-    Transfer(Arc<std::sync::Mutex<StreamTransfer>>),
+    Transfer(Box<StreamTransfer>),
     Copy {
         input: FileTarget,
-        transfer: Arc<std::sync::Mutex<FileCopy>>,
+        transfer: Box<FileCopy>,
     },
 }
 impl From<file_io_policy::FileControl> for FileCommand {
@@ -502,7 +503,6 @@ pub struct FileWork {
     io: cgroup::IoContext,
     paths: Box<PathQueries>,
     target: Option<FileTarget>,
-    _transfer: Option<TransferLease>,
     command: FileCommand,
     exclusive: bool,
     layout_exclusive: Option<trames_memory::layout::LayoutExclusive>,
@@ -574,46 +574,6 @@ impl Drop for ProcPosition {
     }
 }
 struct FileActive(Arc<Inode>);
-enum TransferLease {
-    Copy(Arc<std::sync::Mutex<FileCopy>>),
-    Stream(Arc<std::sync::Mutex<StreamTransfer>>),
-}
-impl TransferLease {
-    fn new(command: &FileCommand) -> Option<Self> {
-        match command {
-            FileCommand::Copy { transfer, .. } => Some(Self::Copy(transfer.clone())),
-            FileCommand::Transfer(transfer) => Some(Self::Stream(transfer.clone())),
-            _ => None,
-        }
-    }
-}
-impl Drop for TransferLease {
-    fn drop(&mut self) {
-        let (request, retired): (_, Box<dyn Send>) = match self {
-            Self::Copy(transfer) => {
-                let mut transfer = transfer.lock().unwrap();
-                (
-                    transfer.io.fuse_signal_request(),
-                    Box::new(transfer.cancel_pending()),
-                )
-            }
-            Self::Stream(transfer) => {
-                let mut transfer = transfer.lock().unwrap();
-                (
-                    transfer.io.fuse_signal_request(),
-                    Box::new(transfer.cancel_pending()),
-                )
-            }
-        };
-        // Original resource callbacks run outside the per-call state mutex.
-        // A daemon keeps this receipt until its cancellation becomes terminal.
-        let retired = match request {
-            Some(request) => request.retain_cancellation(retired),
-            None => Some(retired),
-        };
-        drop(retired);
-    }
-}
 impl Drop for FileActive {
     fn drop(&mut self) {
         self.0.active_file_work.fetch_sub(1, Ordering::Relaxed);
@@ -851,7 +811,7 @@ impl FileWork {
         }
         self.namespace.as_ref().is_some_and(|work| work.waiting())
             || !self.proc_wait.is_empty()
-            || matches!(&self.command, FileCommand::Transfer(t) if t.lock().unwrap().waits())
+            || matches!(&self.command, FileCommand::Transfer(t) if t.waits())
     }
     pub fn ready(&self) -> bool {
         if self
@@ -905,7 +865,7 @@ impl FileWork {
             return work.ready();
         }
         match &self.command {
-            FileCommand::Transfer(t) => t.lock().unwrap().ready(),
+            FileCommand::Transfer(t) => t.ready(),
             _ => self.proc_wait.iter().all(|page| page.ready()),
         }
     }
@@ -986,6 +946,9 @@ impl FileWork {
         }
         if let Some((console, writing)) = self.console_wait() {
             let subscriptions = console.io.subscribe(signal);
+            // Guest subscriptions carry their own readiness direction.
+            #[cfg(target_os = "none")]
+            let _ = writing;
             #[cfg(not(target_os = "none"))]
             let native: Vec<_> = console
                 .io
@@ -1020,7 +983,7 @@ impl FileWork {
             return Ok(work.wait_sources(signal));
         }
         match &self.command {
-            FileCommand::Transfer(t) => t.lock().unwrap().wait_sources(signal),
+            FileCommand::Transfer(t) => t.wait_sources(signal),
             _ => Ok(TransferWait {
                 subscriptions: self.proc_wait.iter().map(|p| p.subscribe(signal)).collect(),
                 ..Default::default()
@@ -1048,7 +1011,7 @@ impl FileWork {
             return console.io.native_wait_fds(console.stream);
         }
         match &self.command {
-            FileCommand::Transfer(t) => t.lock().unwrap().native_wait_fds(),
+            FileCommand::Transfer(t) => t.native_wait_fds(),
             _ => Vec::new(),
         }
     }
@@ -1156,7 +1119,6 @@ impl FileWork {
             io: cgroup::IoContext::capture(),
             paths: Box::new(paths),
             target: None,
-            _transfer: None,
             command: FileCommand::SyncAll,
             exclusive: false,
             layout_exclusive: None,
@@ -1230,7 +1192,6 @@ impl FileWork {
             io: cgroup::IoContext::capture(),
             paths: Box::new(paths.file_context(&target, &command)),
             target: Some(target),
-            _transfer: TransferLease::new(&command),
             command,
             exclusive: false,
             layout_exclusive: None,
@@ -1262,7 +1223,6 @@ impl FileWork {
             io: cgroup::IoContext::capture(),
             paths: Box::new(PathQueries::file_view(vfs, &target, &command)),
             target: Some(target),
-            _transfer: TransferLease::new(&command),
             command,
             exclusive: false,
             layout_exclusive: None,
@@ -1345,7 +1305,7 @@ impl FileWork {
         if self.input_active.is_none() {
             let input = match &self.command {
                 FileCommand::Copy { input, .. } => Some(input.clone()),
-                FileCommand::Transfer(t) => t.lock().unwrap().input.file_target(),
+                FileCommand::Transfer(t) => t.input.file_target(),
                 _ => None,
             };
             if let Some(input) = input {
@@ -1496,7 +1456,7 @@ impl FileWork {
             return Self::proc_outcome(result, || Self::new(paths, target, command));
         }
         let resource_scope = resource_io::Scope::enter();
-        let reply = paths.file_command(&target, &command, false);
+        let reply = paths.file_command(&target, &mut command, false);
         if let Some(pending) = resource_scope.finish() {
             let mut work = Self::new(paths, target, command);
             work.resource_wait = Some(pending.wait);
@@ -1846,7 +1806,7 @@ impl FileWork {
                     let query = view.query.as_ref().unwrap();
                     query
                         .take_deferred()
-                        .then(|| query.prepared.borrow_mut().open.take())
+                        .then(|| query.prepared.with(|p| p.open.take()))
                         .flatten()
                 };
                 if let Some(open) = open {
@@ -2035,7 +1995,7 @@ impl FileWork {
             ))
         } else if let Some(target) = &self.target {
             self.paths
-                .file_command(target, &self.command, self.exclusive)
+                .file_command(target, &mut self.command, self.exclusive)
         } else {
             Some((
                 self.paths
@@ -2115,9 +2075,7 @@ impl FileWork {
             .as_ref()
             .unwrap()
             .prepared
-            .borrow_mut()
-            .fuse
-            .take();
+            .with(|p| p.fuse.take());
         if let Some(pending) = pending {
             // Keep original daemon metadata even when the accepted descriptor
             // itself has no FUSE handle; retries must not submit it again.
@@ -2186,7 +2144,7 @@ impl PathQueries {
                 result
             });
         let query = view.query.as_ref().unwrap();
-        let accepted = query.prepared.borrow_mut().open.take();
+        let accepted = query.prepared.with(|p| p.open.take());
         if let Some(open) = accepted {
             // The resolver owns the original OFD before any numeric publication.
             // Release only this hidden reservation; FD reuse cannot retarget it.
@@ -2196,24 +2154,20 @@ impl PathQueries {
                 FileCommand::Truncate(length),
             )));
         }
-        let pending = {
-            let mut prepared = query.prepared.borrow_mut();
-            prepared
-                .fuse
+        let (pending, walk) = query.prepared.with(|p| {
+            if let Some(pending) = p.fuse.take() {
+                return (Some(pending), None);
+            }
+            let walk = p
+                .owner_continuation
                 .take()
-                .or_else(|| {
-                    prepared
-                        .owner_continuation
-                        .take()
-                        .map(|walk| Box::new(fuse::Metadata::continuation(&view, walk, true)))
-                })
-                .or_else(|| {
-                    prepared
-                        .continuation
-                        .take()
-                        .map(|walk| Box::new(fuse::Metadata::continuation(&view, walk, false)))
-                })
-        };
+                .map(|w| (w, true))
+                .or_else(|| p.continuation.take().map(|w| (w, false)));
+            (None, walk)
+        });
+        let pending = pending.or_else(|| {
+            walk.map(|(walk, owner)| Box::new(fuse::Metadata::continuation(&view, walk, owner)))
+        });
         if let Some(pending) = pending {
             query.take_deferred();
             drop(view);
@@ -2279,11 +2233,9 @@ impl PathQueries {
             .query
             .as_ref()?
             .prepared
-            .borrow_mut()
-            .work
-            .take()
+            .with(|p| p.work.take())
         {
-            return Some(work.into_inner().unwrap());
+            return Some(*work);
         }
         let pending = self
             .view
@@ -2291,9 +2243,7 @@ impl PathQueries {
             .query
             .as_ref()?
             .prepared
-            .borrow_mut()
-            .fuse
-            .take()?;
+            .with(|p| p.fuse.take())?;
         let mut work = FileWork::sync_all(self.retain_context());
         work.fuse_stat = Some(pending);
         Some(work)
@@ -2308,9 +2258,7 @@ impl PathQueries {
             .query
             .as_ref()?
             .prepared
-            .borrow_mut()
-            .open
-            .take()?;
+            .with(|p| p.open.take())?;
         let mut work = FileWork::new(self, open.target.clone(), FileCommand::TruncateOpen);
         work.open = Some(Box::new(open));
         Some(work)
@@ -2360,7 +2308,7 @@ impl PathQueries {
     fn file_command(
         &self,
         target: &FileTarget,
-        command: &FileCommand,
+        command: &mut FileCommand,
         exclusive: bool,
     ) -> Option<(Result<FileValue>, bool)> {
         self.file_operation(exclusive, |view| command.execute_target(view, target))
@@ -2409,7 +2357,7 @@ impl Vfs {
                 self.event_link(&target.path, &target.node),
             )?;
             let query = self.query.as_ref().ok_or(Errno(95))?;
-            query.prepared.borrow_mut().fuse = Some(Box::new(operation));
+            query.prepare(|p| &mut p.fuse, Some(Box::new(operation)));
             return query.defer();
         }
         let files = self
@@ -2425,28 +2373,28 @@ impl FileCommand {
     fn daemon_backed(&self) -> bool {
         match self {
             Self::Copy { input, .. } => input.daemon_backed(),
-            Self::Transfer(transfer) => transfer.lock().unwrap().daemon_backed(),
+            Self::Transfer(transfer) => transfer.daemon_backed(),
             _ => false,
         }
     }
     fn transfer_io<T>(&self, f: impl FnOnce(&transfer_io::Io) -> T) -> Option<T> {
         match self {
-            Self::Copy { transfer, .. } => Some(f(&transfer.lock().unwrap().io)),
-            Self::Transfer(transfer) => Some(f(&transfer.lock().unwrap().io)),
+            Self::Copy { transfer, .. } => Some(f(&transfer.io)),
+            Self::Transfer(transfer) => Some(f(&transfer.io)),
             _ => None,
         }
     }
     fn transfer_io_mut<T>(&mut self, f: impl FnOnce(&mut transfer_io::Io) -> T) -> Option<T> {
         match self {
-            Self::Copy { transfer, .. } => Some(f(&mut transfer.lock().unwrap().io)),
-            Self::Transfer(transfer) => Some(f(&mut transfer.lock().unwrap().io)),
+            Self::Copy { transfer, .. } => Some(f(&mut transfer.io)),
+            Self::Transfer(transfer) => Some(f(&mut transfer.io)),
             _ => None,
         }
     }
-    fn complete_transfer_io(&self, value: Result<FileValue>) {
+    fn complete_transfer_io(&mut self, value: Result<FileValue>) {
         match self {
-            Self::Copy { transfer, .. } => transfer.lock().unwrap().io.complete(value),
-            Self::Transfer(transfer) => transfer.lock().unwrap().io.complete(value),
+            Self::Copy { transfer, .. } => transfer.io.complete(value),
+            Self::Transfer(transfer) => transfer.io.complete(value),
             _ => unreachable!("accepted transfer reply"),
         }
     }
@@ -2456,7 +2404,6 @@ impl FileCommand {
                 crate::output_resources::OutputScope::retain(|| input.0.clone())
             }
             Self::Transfer(transfer) => crate::output_resources::OutputScope::retain(|| {
-                let transfer = transfer.lock().unwrap();
                 (transfer.input.clone(), transfer.output.clone())
             }),
             _ => {}
@@ -2465,7 +2412,7 @@ impl FileCommand {
     /// Data operations use the accepted OFD directly. In particular, a short
     /// joined call does not allocate/swap a private files_struct just to reach
     /// the same resource, and close/reuse cannot retarget an accepted call.
-    fn execute_target(&self, v: &mut Vfs, target: &FileTarget) -> Result<FileValue> {
+    fn execute_target(&mut self, v: &mut Vfs, target: &FileTarget) -> Result<FileValue> {
         if let Some(console) = target.0.open.console.get() {
             let flags = target.0.open.flags.get();
             match self {
@@ -2494,10 +2441,12 @@ impl FileCommand {
             open: OpenHandle::Shared(target.0.open.clone()),
             cloexec: false.into(),
         };
-        match self {
+        if let Self::Transfer(transfer) = self {
+            return transfer.execute(v);
+        }
+        match &*self {
             Self::Seals(add) => Vfs::seals_description(&descriptor, *add)
                 .map(|value| FileValue::Count(value as u64)),
-            Self::Transfer(transfer) => transfer.lock().unwrap().execute(v),
             Self::Read {
                 count,
                 offset: None,
@@ -2531,7 +2480,7 @@ impl FileCommand {
                 {
                     return Err(Errno(22));
                 }
-                let count = if let Self::WriteSync { data_only, .. } = self {
+                let count = if let Self::WriteSync { data_only, .. } = &*self {
                     v.file_write_sync_description(&descriptor, bytes, *offset, *data_only)?
                 } else {
                     v.file_write_description(&descriptor, bytes, *offset)?
@@ -2550,13 +2499,13 @@ impl FileCommand {
             }
         }
     }
-    fn execute(&self, v: &mut Vfs, fd: u32) -> Result<FileValue> {
+    fn execute(&mut self, v: &mut Vfs, fd: u32) -> Result<FileValue> {
         match self {
-            FileCommand::Transfer(transfer) => transfer.lock().unwrap().execute(v),
+            FileCommand::Transfer(transfer) => transfer.execute(v),
             FileCommand::ReadDirectory { count } => v.getdents(fd, *count).map(FileValue::Bytes),
-            FileCommand::Copy { input, transfer } => v.with_file_peer(input, |v, input| {
-                transfer.lock().unwrap().execute(v, input, fd)
-            }),
+            FileCommand::Copy { input, transfer } => {
+                v.with_file_peer(input, |v, input| transfer.execute(v, input, fd))
+            }
             FileCommand::Seek { offset, whence } => {
                 v.seek(fd, *offset, *whence).map(FileValue::Count)
             }
@@ -2653,7 +2602,6 @@ pub struct FileCopy {
     start_to: Option<u64>,
     source_position: Option<transfer_io::Position>,
     output_position: Option<transfer_io::Position>,
-    cancelled: bool,
 }
 struct CopyStage {
     from: u64,
@@ -2695,7 +2643,8 @@ impl Drop for CancelledCopy {
 }
 impl Drop for FileCopy {
     fn drop(&mut self) {
-        drop(self.cancel_pending());
+        let request = self.io.fuse_signal_request();
+        transfer_io::retire(request, self.cancel_pending());
     }
 }
 fn io_errno(error: file_io_policy::Error, signal: impl FnOnce()) -> Errno {
@@ -2780,7 +2729,6 @@ pub(super) fn repeat_tail(seed: &[u8], count: usize) -> Vec<u8> {
 
 impl FileCopy {
     fn cancel_pending(&mut self) -> CancelledCopy {
-        self.cancelled = true;
         let prefix_end = self
             .stage
             .as_ref()
@@ -2838,13 +2786,9 @@ impl FileCopy {
             start_to: None,
             source_position: None,
             output_position: None,
-            cancelled: false,
         }
     }
     fn execute(&mut self, v: &mut Vfs, input: u32, output: u32) -> Result<FileValue> {
-        if self.cancelled {
-            return Err(Errno(4));
-        }
         if self.stage.is_none() {
             if !self.range {
                 Vfs::check_sendfile_modes(v.flags(input)?, v.flags(output)?)?;
@@ -2938,7 +2882,7 @@ impl FileCopy {
             ));
             let command = FileCommand::Copy {
                 input,
-                transfer: Arc::new(std::sync::Mutex::new(self)),
+                transfer: Box::new(self),
             };
             match v.transfer_work(FileWork::from_vfs(v, target, command))? {
                 FileValue::Transfer { count, .. } => Ok(count),
@@ -3133,7 +3077,7 @@ impl Vfs {
             FileOutcome::Complete(reply) => reply.result,
             FileOutcome::Waiting(work) | FileOutcome::Layout(work) | FileOutcome::Owner(work) => {
                 let query = self.query.as_ref().ok_or(Errno(95))?;
-                query.prepared.borrow_mut().work = Some(std::sync::Mutex::new(work));
+                query.prepare(|p| &mut p.work, Some(Box::new(work)));
                 query.defer()
             }
         }

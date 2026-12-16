@@ -21,7 +21,7 @@ fn splice_command(
     let target = output.filesystem_target();
     (
         target,
-        FileCommand::Transfer(Arc::new(std::sync::Mutex::new(StreamTransfer::new(
+        FileCommand::Transfer(Box::new(StreamTransfer::new(
             input,
             output,
             Ok(None),
@@ -29,7 +29,7 @@ fn splice_command(
             count,
             true,
             flags,
-        )))),
+        ))),
     )
 }
 fn device_fd(v: &Vfs) -> u32 {
@@ -49,12 +49,12 @@ fn copy(v: &Vfs, input: u32, output: u32, range: bool) -> FileWork {
         original(v, output).filesystem_target(),
         FileCommand::Copy {
             input: original(v, input).filesystem_target(),
-            transfer: Arc::new(std::sync::Mutex::new(FileCopy::new(
+            transfer: Box::new(FileCopy::new(
                 Ok(range.then_some(0)),
                 Ok(range.then_some(8)),
                 if range { 4 } else { 6 },
                 range,
-            ))),
+            )),
         },
     )
 }

@@ -1145,24 +1145,24 @@ impl NamespaceWork {
         if !deferred {
             return NamespaceRun::Complete(result);
         }
-        let capabilities = query.prepared.borrow_mut().capabilities.take();
+        let capabilities = query.prepared.with(|p| p.capabilities.take());
         if let Some(capabilities) = capabilities {
             self.capabilities = Some(capabilities);
             return self.execute(view);
         }
-        let parents = query.prepared.borrow_mut().namespace.take();
+        let parents = query.prepared.with(|p| p.namespace.take());
         if let Some(parents) = parents {
             self.parents = Some(parents);
             return self.execute(view);
         }
-        let pending = query.prepared.borrow_mut().fuse.take();
+        let pending = query.prepared.with(|p| p.fuse.take());
         if let Some(f) = pending {
             self.fuse = Some(f);
             NamespaceRun::Waiting
         } else {
-            let owner = query.prepared.borrow_mut().owner_continuation.take();
+            let owner = query.prepared.with(|p| p.owner_continuation.take());
             let needs_owner = owner.is_some();
-            let walk = owner.or_else(|| query.prepared.borrow_mut().continuation.take());
+            let walk = owner.or_else(|| query.prepared.with(|p| p.continuation.take()));
             if let Some(walk) = walk {
                 self.fuse = Some(Box::new(fuse::Metadata::continuation(
                     view,

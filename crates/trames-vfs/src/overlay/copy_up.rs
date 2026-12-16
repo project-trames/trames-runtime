@@ -2,12 +2,10 @@
 //! A copy-up owns its unpublished provider and completed byte prefixes.
 use super::*;
 use alloc::sync::Weak;
-use std::sync::Mutex;
-
-pub(super) type Copies = BTreeMap<usize, Weak<Mutex<Copy>>>;
+use resource_io::Data;
 pub(super) struct Copy {
-    copies: Weak<SharedCell<Copies>>,
-    owner: Weak<Mutex<Copy>>,
+    copies: Weak<copies::Copies<Data<Copy>>>,
+    owner: Weak<Data<Copy>>,
     node: NodeRef,
     truncate: bool,
     resources: Option<CgroupResourceContext>,
@@ -16,14 +14,9 @@ pub(super) struct Copy {
 }
 impl Drop for Copy {
     fn drop(&mut self) {
-        if let Some(copies) = self.copies.upgrade() {
-            let mut copies = copies.borrow_mut();
-            let id = pointer(&self.node);
-            if copies
-                .get(&id)
-                .is_some_and(|copy| Weak::ptr_eq(copy, &self.owner))
-            {
-                copies.remove(&id);
+        if self.result.is_none() {
+            if let Some(copies) = self.copies.upgrade() {
+                copies.finish(pointer(&self.node), &self.owner, false);
             }
         }
     }
@@ -112,9 +105,6 @@ impl Copy {
         }))
     }
     fn step(&mut self, overlay: &Overlay) -> Result<()> {
-        if let Some(result) = self.result {
-            return result;
-        }
         if self.stage.is_none() {
             self.stage = self.prepare(overlay)?;
             if self.stage.is_none() {
@@ -197,32 +187,29 @@ impl Copy {
 
 pub(super) fn run(overlay: &Overlay, node: &NodeRef, truncate: bool) -> Result<()> {
     let id = pointer(node);
-    if !overlay.uncopied.borrow().contains(&id) {
+    let Some(copy) = overlay.copying.acquire(id, || {
+        Arc::new_cyclic(|owner| {
+            Data::new(Copy {
+                copies: Arc::downgrade(&overlay.copying),
+                owner: owner.clone(),
+                node: node.clone(),
+                truncate,
+                resources: Some(CgroupResourceContext::capture()),
+                stage: None,
+                result: None,
+            })
+        })
+    }) else {
         return Ok(());
-    }
-    let copy = {
-        let mut copies = overlay.copying.borrow_mut();
-        if let Some(copy) = copies.get(&id).and_then(Weak::upgrade) {
-            copy
-        } else {
-            // No filesystem, node, byte or quota callback under this weak map.
-            let copy = Arc::new_cyclic(|owner| {
-                Mutex::new(Copy {
-                    copies: Arc::downgrade(&overlay.copying),
-                    owner: owner.clone(),
-                    node: node.clone(),
-                    truncate,
-                    resources: Some(CgroupResourceContext::capture()),
-                    stage: None,
-                    result: None,
-                })
-            });
-            copies.insert(id, Arc::downgrade(&copy));
-            copy
-        }
     };
     let (result, pending, notifications, retired) = {
-        let mut cursor = copy.lock().unwrap();
+        let mut cursor = copy.admit_write().map_err(|wait| {
+            let wait = trames_memory::PageWait::resource(wait);
+            resource_io::memory_error(resource_io::holding(wait, copy.clone()).fault(0))
+        })?;
+        if let Some(result) = cursor.result {
+            return result;
+        }
         let _resources = cursor.resources.as_ref().map(|resources| resources.enter());
         let scope = resource_io::Scope::enter();
         let result = cursor.step(overlay);
@@ -233,6 +220,7 @@ pub(super) fn run(overlay: &Overlay, node: &NodeRef, truncate: bool) -> Result<(
             .and_then(|stage| stage.source_sync.as_mut())
             .map(|sync| sync.take_notifications());
         let retired = if pending.is_none() {
+            overlay.copying.finish(id, &cursor.owner, result.is_ok());
             cursor.result = Some(result);
             Some((cursor.stage.take(), cursor.resources.take()))
         } else {
@@ -241,25 +229,13 @@ pub(super) fn run(overlay: &Overlay, node: &NodeRef, truncate: bool) -> Result<(
         (result, pending, notifications, retired)
     };
     // Ticket notifications, source pins, staged bytes and captured origins are
-    // all retired outside the per-copy progress mutex and provider byte locks.
+    // all retired outside the per-copy progress guard and provider byte locks.
     drop(notifications);
     drop(retired);
     if let Some(pending) = pending {
         return Err(resource_io::memory_error(
             resource_io::holding(pending.wait, copy).fault(0),
         ));
-    }
-    if result.is_ok() {
-        overlay.uncopied.borrow_mut().remove(&id);
-        overlay.dirty.borrow_mut().insert(id);
-    }
-    let mut copies = overlay.copying.borrow_mut();
-    if copies
-        .get(&id)
-        .and_then(Weak::upgrade)
-        .is_some_and(|current| Arc::ptr_eq(&current, &copy))
-    {
-        copies.remove(&id);
     }
     result
 }

@@ -62,14 +62,14 @@ impl FileWork {
             let query = view.query.as_ref().unwrap();
             let deferred = query.take_deferred();
             let next = if deferred {
-                query.prepared.borrow_mut().work.take()
+                query.prepared.with(|p| p.work.take())
             } else {
                 None
             };
             (result, deferred, next)
         };
         if let Some(next) = next {
-            return FileOutcome::Waiting(next.into_inner().unwrap());
+            return FileOutcome::Waiting(*next);
         }
         if deferred {
             // Copy-up finished and O_TRUNC still needs the ordinary original

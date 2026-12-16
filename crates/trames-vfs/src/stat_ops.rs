@@ -10,7 +10,7 @@ impl Vfs {
         if let Some((m, fs)) = mount.and_then(|m| m.fs.fuse.as_ref().map(|fs| (m, fs))) {
             let query = self.query.as_ref().ok_or(Errno(95))?;
             let pending = fuse::Metadata::stat_inode(self, m, fs, inode.clone())?;
-            query.prepared.borrow_mut().fuse = Some(Box::new(pending));
+            query.prepare(|p| &mut p.fuse, Some(Box::new(pending)));
             return query.defer();
         }
         let (mut out, directory) = {
@@ -306,7 +306,7 @@ impl Vfs {
     pub(super) fn stat_open(&self, o: &OpenDescription) -> Result<[u8; 128]> {
         if let Some(events::SharedControl::FuseFile(file)) = &o.control {
             let q = self.query.as_ref().ok_or(Errno(95))?;
-            q.prepared.borrow_mut().fuse = Some(Box::new(file.stat(self)?));
+            q.prepare(|p| &mut p.fuse, Some(Box::new(file.stat(self)?)));
             return q.defer();
         }
         if let Some(namespace) = &o.namespace_resource {

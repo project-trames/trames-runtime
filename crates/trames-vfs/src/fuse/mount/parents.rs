@@ -189,7 +189,7 @@ impl Parent {
                 self.directory = Some(DirectoryOperand::new(path, node));
             }
             Err(error) => {
-                self.pending = v.query.as_ref().unwrap().prepared.borrow_mut().fuse.take();
+                self.pending = v.query.as_ref().unwrap().prepared.with(|p| p.fuse.take());
                 if self.pending.is_none() {
                     return Err(error);
                 }

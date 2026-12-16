@@ -1265,7 +1265,7 @@ impl Vfs {
     ) -> Result<()> {
         let query = self.query.as_ref().ok_or(Errno(95))?;
         let pending = PendingNamespace::new(self, path.into(), action, dest, rights)?;
-        query.prepared.borrow_mut().namespace = Some(Box::new(pending));
+        query.prepare(|p| &mut p.namespace, Some(Box::new(pending)));
         query.defer()
     }
 }

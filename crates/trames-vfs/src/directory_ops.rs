@@ -145,9 +145,12 @@ impl Vfs {
             .and_then(|mount| mount.fs.fuse.as_ref().map(|fs| (mount, fs)))
         {
             let query = self.query.as_ref().ok_or(Errno(95))?;
-            query.prepared.borrow_mut().fuse = Some(Box::new(fuse::Metadata::change_directory(
-                self, mount, fs, n, root,
-            )?));
+            query.prepare(
+                |p| &mut p.fuse,
+                Some(Box::new(fuse::Metadata::change_directory(
+                    self, mount, fs, n, root,
+                )?)),
+            );
             return query.defer();
         }
         #[cfg(all(feature = "hostfs", unix))]

@@ -6,7 +6,7 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct PreparedPath {
-    pub work: Option<std::sync::Mutex<FileWork>>,
+    pub work: Option<Box<FileWork>>,
     pub capabilities: Option<Box<xattr::CapabilitiesWork>>,
     pub open: Option<file_work::PreparedOpen>,
     pub fuse: Option<Box<fuse::Metadata>>,
@@ -31,7 +31,7 @@ pub(super) struct Authority {
     pub(super) joined_owner: bool,
     deferred: Arc<core::sync::atomic::AtomicBool>,
     pub(super) file_layout_exclusive: bool,
-    pub(super) prepared: Arc<SharedCell<PreparedPath>>,
+    pub(super) prepared: Arc<trames_shared::state::Slot<PreparedPath>>,
     pub(super) namespace_uses: ActiveMounts,
     pub(super) topology_paths: Option<Box<RefCell<namespace_work::AcceptedPaths>>>,
 }
@@ -68,6 +68,20 @@ impl ActiveMounts {
     }
 }
 impl Authority {
+    // The current resolver prepares the value before publishing. A replaced
+    // operation may own tasks, descriptors and daemon receipts. Drop it after
+    // releasing the slot, including when one lookup redirects into another.
+    pub(super) fn prepare<T>(
+        &self,
+        field: fn(&mut PreparedPath) -> &mut Option<T>,
+        value: Option<T>,
+    ) {
+        drop(
+            self.prepared
+                .with(|state| core::mem::replace(field(state), value)),
+        );
+    }
+
     pub(super) fn pin_mount(&self, mount: Option<&Arc<Mount>>) {
         self.namespace_uses.pin(mount);
     }
@@ -473,8 +487,13 @@ impl PathQueries {
         }
         {
             let view = self.view.borrow();
-            let prepared = view.query.as_ref().unwrap().prepared.borrow();
-            if prepared.open.is_some() || prepared.fuse.is_some() {
+            if view
+                .query
+                .as_ref()
+                .unwrap()
+                .prepared
+                .with(|p| p.open.is_some() || p.fuse.is_some())
+            {
                 return None;
             }
         }

@@ -2349,7 +2349,7 @@ fn copy_import<Q: core::borrow::Borrow<trames_vfs::PathQueries>>(
         };
         let target = output.filesystem_target();
         let transfer = trames_vfs::StreamTransfer::tee(input, output, a[2], a[3] as u32)
-            .map(|op| trames_vfs::FileCommand::Transfer(Arc::new(std::sync::Mutex::new(op))));
+            .map(|op| trames_vfs::FileCommand::Transfer(Box::new(op)));
         return Some(Ok((
             target,
             transfer,
@@ -2424,16 +2424,14 @@ fn copy_import<Q: core::borrow::Borrow<trames_vfs::PathQueries>>(
         && trames_vfs::StreamTransfer::admitted(&input, &output)
     {
         let target = output.filesystem_target();
-        let command = trames_vfs::FileCommand::Transfer(Arc::new(std::sync::Mutex::new(
-            trames_vfs::StreamTransfer::new(
-                input,
-                output,
-                offset(from),
-                offset(to),
-                count,
-                splice,
-                flags,
-            ),
+        let command = trames_vfs::FileCommand::Transfer(Box::new(trames_vfs::StreamTransfer::new(
+            input,
+            output,
+            offset(from),
+            offset(to),
+            count,
+            splice,
+            flags,
         )));
         return Some(Ok((
             target,
@@ -2471,12 +2469,12 @@ fn copy_import<Q: core::borrow::Borrow<trames_vfs::PathQueries>>(
     let output = output.file_target().expect("accepted regular output");
     let command = Ok(trames_vfs::FileCommand::Copy {
         input,
-        transfer: Arc::new(std::sync::Mutex::new(trames_vfs::FileCopy::new(
+        transfer: Box::new(trames_vfs::FileCopy::new(
             offset(from),
             offset(to),
             count,
             range,
-        ))),
+        )),
     });
     Some(Ok((
         output,

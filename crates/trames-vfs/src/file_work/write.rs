@@ -803,18 +803,18 @@ mod tests {
             let output = v.open_at(AT_FDCWD, b"/original", 2, 0).unwrap();
             let source = target(&v, input);
             let dest = target(&v, output);
-            let transfer = Arc::new(std::sync::Mutex::new(FileCopy::new(
+            let transfer = Box::new(FileCopy::new(
                 Ok(explicit.then_some(0)),
                 Ok(explicit.then_some(0)),
                 4,
                 true,
-            )));
+            ));
             let FileOutcome::Waiting(work) = FileWork::run_owned(
                 &mut v,
                 dest.clone(),
                 FileCommand::Copy {
                     input: source.clone(),
-                    transfer: transfer.clone(),
+                    transfer,
                 },
             ) else {
                 panic!("copy retains partial output");
@@ -844,10 +844,8 @@ mod tests {
                 dest.0.open.file_position.snapshot(),
                 if explicit { 3 } else { 4 }
             );
-            assert!(
-                transfer.lock().unwrap().stage.is_none(),
-                "the old request snapshot does not retain a completed position"
-            );
+            assert!(!source.0.open.file_position.busy());
+            assert!(!dest.0.open.file_position.busy());
             assert_eq!(v.read(input, 8).unwrap(), 17u64.to_le_bytes());
             assert_eq!(v.read(output, 8).unwrap(), 19u64.to_le_bytes());
         }
@@ -860,18 +858,13 @@ mod tests {
         let output = v.open_at(AT_FDCWD, b"/original", 2, 0).unwrap();
         let source = target(&v, input);
         let dest = target(&v, output);
-        let transfer = Arc::new(std::sync::Mutex::new(FileCopy::new(
-            Ok(None),
-            Ok(None),
-            4,
-            true,
-        )));
+        let transfer = Box::new(FileCopy::new(Ok(None), Ok(None), 4, true));
         let FileOutcome::Waiting(work) = FileWork::run_owned(
             &mut v,
             dest.clone(),
             FileCommand::Copy {
                 input: source.clone(),
-                transfer: transfer.clone(),
+                transfer,
             },
         ) else {
             panic!("copy output wait");
@@ -880,7 +873,8 @@ mod tests {
         assert_eq!(file.read_at(0, 4).unwrap(), b"abse");
         assert_eq!(source.0.open.file_position.snapshot(), 2);
         assert_eq!(dest.0.open.file_position.snapshot(), 2);
-        assert!(transfer.lock().unwrap().stage.is_none());
+        assert!(!source.0.open.file_position.busy());
+        assert!(!dest.0.open.file_position.busy());
         assert!(file.begin_transaction().unwrap().is_some());
     }
     #[test]
@@ -892,7 +886,7 @@ mod tests {
             let output = v.open_at(AT_FDCWD, b"/original", 2, 0).unwrap();
             let dest = target(&v, output);
             let source = v.shared_files().lookup(input).unwrap().unwrap();
-            let transfer = Arc::new(std::sync::Mutex::new(StreamTransfer::new(
+            let transfer = Box::new(StreamTransfer::new(
                 source,
                 dest.0.clone(),
                 Ok(None),
@@ -900,12 +894,10 @@ mod tests {
                 4,
                 true,
                 0,
-            )));
-            let FileOutcome::Waiting(work) = FileWork::run_owned(
-                &mut v,
-                dest.clone(),
-                FileCommand::Transfer(transfer.clone()),
-            ) else {
+            ));
+            let FileOutcome::Waiting(work) =
+                FileWork::run_owned(&mut v, dest.clone(), FileCommand::Transfer(transfer))
+            else {
                 panic!("splice output wait");
             };
             assert_eq!(
@@ -946,9 +938,8 @@ mod tests {
             assert_eq!(
                 v.read(input, 8),
                 Err(Errno(11)),
-                "an old request snapshot cannot consume the prefix twice"
+                "retiring the cursor cannot consume the prefix twice"
             );
-            drop(transfer);
         }
     }
     #[test]
@@ -958,12 +949,7 @@ mod tests {
         let fd = v.open_at(AT_FDCWD, b"/self", 2, 0).unwrap();
         v.seek(fd, 3, 0).unwrap();
         let original = target(&v, fd);
-        let transfer = Arc::new(std::sync::Mutex::new(FileCopy::new(
-            Ok(Some(0)),
-            Ok(None),
-            9,
-            false,
-        )));
+        let transfer = Box::new(FileCopy::new(Ok(Some(0)), Ok(None), 9, false));
         assert_eq!(
             transfer_count(FileWork::run_owned(
                 &mut v,

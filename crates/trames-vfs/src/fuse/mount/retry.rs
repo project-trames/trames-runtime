@@ -35,50 +35,44 @@ impl PathRetry {
         lookup_done: bool,
     ) {
         let Some(query) = &v.query else { return };
-        let mut prepared = query.prepared.borrow_mut();
-        if let Some(pending) = &mut prepared.fuse {
-            if !pending.retry_armed() {
-                let mut retry = Self::capture(
-                    v,
-                    dirfd,
-                    path,
-                    follow,
-                    retain_magic,
-                    policy,
-                    stop_magic,
-                    operation,
-                    accepted,
-                );
-                retry.lookup_done = lookup_done;
-                pending.arm_retry(retry);
+        fn slot(
+            prepared: &mut crate::path_queries::PreparedPath,
+        ) -> Option<&mut Option<Box<PathRetry>>> {
+            if let Some(pending) = &mut prepared.fuse {
+                return Some(&mut pending.retry);
             }
-        } else {
-            let crate::path_queries::PreparedPath {
-                owner_continuation,
-                continuation,
-                ..
-            } = &mut *prepared;
-            if let Some((walk, _)) = owner_continuation
+            let (walk, _) = prepared
+                .owner_continuation
                 .as_deref_mut()
-                .or(continuation.as_deref_mut())
-            {
-                if walk.retry.is_none() {
-                    let mut retry = Self::capture(
-                        v,
-                        dirfd,
-                        path,
-                        follow,
-                        retain_magic,
-                        policy,
-                        stop_magic,
-                        operation,
-                        accepted,
-                    );
-                    retry.lookup_done = lookup_done;
-                    walk.retry = Some(retry);
-                }
-            }
+                .or(prepared.continuation.as_deref_mut())?;
+            Some(&mut walk.retry)
         }
+        if !query
+            .prepared
+            .with(|p| slot(p).is_some_and(|s| s.is_none()))
+        {
+            return;
+        }
+        // Descriptor capture and path allocation must run with preemption
+        // enabled. Only the first retry of this lookup is admitted.
+        let mut retry = Self::capture(
+            v,
+            dirfd,
+            path,
+            follow,
+            retain_magic,
+            policy,
+            stop_magic,
+            operation,
+            accepted,
+        );
+        retry.lookup_done = lookup_done;
+        let mut candidate = Some(retry);
+        query.prepared.with(|p| {
+            if let Some(dest) = slot(p).filter(|s| s.is_none()) {
+                *dest = candidate.take();
+            }
+        });
     }
     #[allow(clippy::too_many_arguments)] // The original pathname lookup operands.
     pub(crate) fn capture(
@@ -231,11 +225,6 @@ impl PathPlan {
     }
 }
 impl Metadata {
-    pub(crate) fn arm_retry(&mut self, retry: Box<PathRetry>) {
-        if self.retry.is_none() {
-            self.retry = Some(retry);
-        }
-    }
     pub(crate) fn retry_armed(&self) -> bool {
         self.retry.is_some()
     }

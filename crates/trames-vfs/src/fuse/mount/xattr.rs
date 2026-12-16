@@ -554,7 +554,7 @@ impl Vfs {
         let Some(pending) = Metadata::xattr(self, mount, node, file, call, link)? else {
             return Ok(());
         };
-        query.prepared.borrow_mut().fuse = Some(Box::new(pending));
+        query.prepare(|p| &mut p.fuse, Some(Box::new(pending)));
         query.defer()
     }
 }

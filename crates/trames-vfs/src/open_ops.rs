@@ -96,13 +96,16 @@ impl Vfs {
             Ok(entry) => entry,
             Err(e) => {
                 if let Some(q) = &self.query {
-                    if let Some(work) = q.prepared.borrow_mut().fuse.as_mut() {
+                    // The resolver still owns the operation until it returns
+                    // the deferred open. Attach the reservation off-slot.
+                    if let Some(mut work) = q.prepared.with(|p| p.fuse.take()) {
                         work.reserve_open(
                             reservation,
                             mode,
                             self.umask_capability(),
                             publication.cloned(),
                         );
+                        q.prepare(|p| &mut p.fuse, Some(work));
                     }
                 }
                 return Err(e);
@@ -341,7 +344,7 @@ impl Vfs {
                 self.umask_capability(),
                 publication.cloned(),
             );
-            query.prepared.borrow_mut().fuse = Some(Box::new(pending));
+            query.prepare(|p| &mut p.fuse, Some(Box::new(pending)));
             return query.defer();
         }
         let pressure_control = self
@@ -603,7 +606,7 @@ impl Vfs {
                         },
                         pending.wait,
                     );
-                    query.prepared.borrow_mut().work = Some(std::sync::Mutex::new(work));
+                    query.prepare(|p| &mut p.work, Some(Box::new(work)));
                     return query.defer();
                 }
                 return Err(resource_io::memory_error(pending.wait.fault(0)));
@@ -873,13 +876,18 @@ impl Vfs {
                     file.file_target()
                 };
                 if let Some(target) = target {
-                    query.prepared.borrow_mut().open = Some(file_work::PreparedOpen {
-                        _truncate_access: write_access,
-                        reservation: reservation.take().expect("original unpublished open slot"),
-                        target,
-                        cloexec: descriptor.cloexec,
-                        publication: publication.cloned(),
-                    });
+                    query.prepare(
+                        |p| &mut p.open,
+                        Some(file_work::PreparedOpen {
+                            _truncate_access: write_access,
+                            reservation: reservation
+                                .take()
+                                .expect("original unpublished open slot"),
+                            target,
+                            cloexec: descriptor.cloexec,
+                            publication: publication.cloned(),
+                        }),
+                    );
                     return query.defer();
                 }
             }

@@ -224,7 +224,7 @@ impl Metadata {
         result: Result<Option<FileValue>>,
     ) -> Result<Option<FileValue>> {
         let query = v.query.as_ref().unwrap();
-        if let Some(continuation) = query.prepared.borrow_mut().owner_continuation.take() {
+        if let Some(continuation) = query.prepared.with(|p| p.owner_continuation.take()) {
             self._usage = continuation
                 .0
                 .current
@@ -235,7 +235,7 @@ impl Metadata {
             self.kind = ResultKind::OwnerWalk(continuation);
             return Ok(None);
         }
-        if let Some(continuation) = query.prepared.borrow_mut().continuation.take() {
+        if let Some(continuation) = query.prepared.with(|p| p.continuation.take()) {
             self._usage = continuation
                 .0
                 .current
@@ -246,7 +246,7 @@ impl Metadata {
             self.kind = ResultKind::NativeWalk(continuation);
             return Ok(None);
         }
-        let pending = query.prepared.borrow_mut().fuse.take();
+        let pending = query.prepared.with(|p| p.fuse.take());
         if let Some(pending) = pending {
             self.adopt_walk_request(pending);
             Ok(None)

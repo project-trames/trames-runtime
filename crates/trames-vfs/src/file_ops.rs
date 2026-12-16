@@ -218,7 +218,7 @@ impl Vfs {
                 // enclosing pipe reservation, offsets and read/write cursor.
                 {
                     let target = transfer.output.filesystem_target();
-                    let command = FileCommand::Transfer(Arc::new(std::sync::Mutex::new(transfer)));
+                    let command = FileCommand::Transfer(Box::new(transfer));
                     return match self.transfer_work(FileWork::from_vfs(self, target, command))? {
                         FileValue::Transfer { count, .. } => Ok(count as usize),
                         _ => unreachable!("retained splice result"),

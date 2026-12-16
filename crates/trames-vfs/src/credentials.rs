@@ -794,7 +794,7 @@ impl Vfs {
                 if let Some(events::SharedControl::FuseFile(file)) = &open.control {
                     let query = self.query.as_ref().ok_or(Errno(95))?;
                     if let Some(pending) = fuse::Metadata::access_file(self, file, mode)? {
-                        query.prepared.borrow_mut().fuse = Some(Box::new(pending));
+                        query.prepare(|p| &mut p.fuse, Some(Box::new(pending)));
                         return query.defer();
                     }
                     return Ok(());
@@ -893,7 +893,7 @@ impl Vfs {
         {
             let query = self.query.as_ref().ok_or(Errno(95))?;
             if let Some(request) = fuse::Metadata::access_inode(self, m, fs, node.clone(), mode)? {
-                query.prepared.borrow_mut().fuse = Some(Box::new(request));
+                query.prepare(|p| &mut p.fuse, Some(Box::new(request)));
                 return query.defer();
             }
             return Ok(());

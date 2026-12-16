@@ -167,12 +167,7 @@ fn copy_up_write_wait_keeps_both_buffers_and_cancel_refunds_only_the_unpublished
         let task = v.cgroup_task(1).unwrap();
         let scope = task.resource_scope();
         let work = accepted(&v, 2);
-        let held = overlay
-            .copying
-            .borrow()
-            .get(&pointer(&node))
-            .unwrap()
-            .clone();
+        let held = overlay.copying.pending(pointer(&node)).unwrap();
         assert!(held.upgrade().is_some());
         assert_eq!(stat(&mut v, "a", "rios="), 32);
         assert_eq!(stat(&mut v, "a", "wios="), 1);
@@ -265,12 +260,7 @@ fn another_accepted_open_can_finish_the_shared_copy_after_the_first_waiter_cance
     let task = v.cgroup_task(1).unwrap();
     let scope = task.resource_scope();
     let first = accepted(&v, 2);
-    let held = overlay
-        .copying
-        .borrow()
-        .get(&pointer(&node))
-        .unwrap()
-        .clone();
+    let held = overlay.copying.pending(pointer(&node)).unwrap();
     write(&mut v, b"/sys/fs/cgroup/b/cgroup.procs", b"1");
     drop(scope);
     let _other = task.resource_scope();

@@ -517,12 +517,12 @@ fn proc_cgroup_and_mqueue_reads_commit_only_copied_bytes_and_wake_original_posit
                 .file_target()
                 .unwrap();
             let paths = v.path_queries();
-            let command = trames_vfs::FileCommand::Read {
+            let command = || trames_vfs::FileCommand::Read {
                 count: 8,
                 offset: None,
             };
             let trames_vfs::FileOutcome::Complete(reply) =
-                trames_vfs::FileWork::new(&paths, original.clone(), command.clone()).run()
+                trames_vfs::FileWork::new(&paths, original.clone(), command()).run()
             else {
                 panic!("resident original control read");
             };
@@ -534,7 +534,7 @@ fn proc_cgroup_and_mqueue_reads_commit_only_copied_bytes_and_wake_original_posit
             assert_eq!(copy.progress(&mut memory).unwrap_err().address, 0x11000);
             assert_eq!(v.seek(duplicate, 0, 1), Err(Errno(11)));
             let trames_vfs::FileOutcome::Waiting(next) =
-                trames_vfs::FileWork::new(&paths, original, command).run()
+                trames_vfs::FileWork::new(&paths, original, command()).run()
             else {
                 panic!("second read waits even with O_NONBLOCK");
             };

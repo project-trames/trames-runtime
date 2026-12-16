@@ -1,6 +1,41 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 
+/// Only a fresh read, write or allocation can follow dirty-page writeback.
+/// Never duplicate an accepted transfer or its position and pipe leases.
+fn cache_command(command: &FileCommand) -> FileCommand {
+    use FileCommand::*;
+    match command {
+        Read { count, offset } => Read {
+            count: *count,
+            offset: *offset,
+        },
+        Write { bytes, offset } => Write {
+            bytes: bytes.clone(),
+            offset: *offset,
+        },
+        WriteSync {
+            bytes,
+            offset,
+            data_only,
+        } => WriteSync {
+            bytes: bytes.clone(),
+            offset: *offset,
+            data_only: *data_only,
+        },
+        Allocate {
+            mode,
+            offset,
+            length,
+        } => Allocate {
+            mode: *mode,
+            offset: *offset,
+            length: *length,
+        },
+        _ => unreachable!("command cannot defer to cache writeback"),
+    }
+}
+
 pub(crate) struct File {
     pub(super) reference: LookupRef,
     pub(super) _usage: Option<Arc<ConnectionUse>>,
@@ -773,7 +808,7 @@ impl File {
                     ResultKind::CacheCommand(Box::new(AfterCache {
                         file: self.clone(),
                         original: original.clone(),
-                        command: command.clone(),
+                        command: cache_command(command),
                         pending,
                     })),
                 )
@@ -851,7 +886,7 @@ impl File {
                         ResultKind::CacheCommand(Box::new(AfterCache {
                             file: self.clone(),
                             original: original.clone(),
-                            command: command.clone(),
+                            command: cache_command(command),
                             pending,
                         })),
                     )

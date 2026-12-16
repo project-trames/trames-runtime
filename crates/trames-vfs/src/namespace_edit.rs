@@ -132,7 +132,7 @@ impl Vfs {
             let fs = mount.fs.fuse.as_ref().ok_or(Errno(5))?;
             let query = self.query.as_ref().ok_or(Errno(95))?;
             let pending = fuse::Metadata::readlink_inode(self, mount, fs, node.clone())?;
-            query.prepared.borrow_mut().fuse = Some(Box::new(pending));
+            query.prepare(|p| &mut p.fuse, Some(Box::new(pending)));
             return query.defer();
         }
         let n = node.borrow();

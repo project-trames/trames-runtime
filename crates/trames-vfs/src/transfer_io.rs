@@ -3,6 +3,14 @@
 //! output. The enclosing FileWork owns request cancellation and layout admission.
 use super::*;
 
+/// A daemon that has accepted a request owns the cancellation receipt until
+/// its terminal reply. Ordinary completion drops the cursor without boxing it.
+pub(super) fn retire(request: Option<Arc<fuse::Request>>, lease: impl Send + 'static) {
+    if let Some(request) = request {
+        drop(request.retain_cancellation(Box::new(lease)));
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Step {
     SourceStat,
@@ -303,7 +311,7 @@ impl Io {
         let query = v.query.as_ref().ok_or(Errno(95))?;
         if let Some(pending) = pending {
             self.pending = Some(step);
-            query.prepared.borrow_mut().fuse = Some(Box::new(pending));
+            query.prepare(|p| &mut p.fuse, Some(Box::new(pending)));
         }
         query.defer()
     }

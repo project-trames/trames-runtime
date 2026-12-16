@@ -2868,12 +2868,15 @@ impl Vfs {
         }
         if let Some(fs) = &m.fs.fuse {
             let query = self.query.as_ref().ok_or(Errno(95))?;
-            query.prepared.borrow_mut().fuse = Some(Box::new(fuse::Metadata::statfs(
-                self,
-                m,
-                fs,
-                inode.unwrap_or_else(|| m.root.clone()),
-            )?));
+            query.prepare(
+                |p| &mut p.fuse,
+                Some(Box::new(fuse::Metadata::statfs(
+                    self,
+                    m,
+                    fs,
+                    inode.unwrap_or_else(|| m.root.clone()),
+                )?)),
+            );
             return query.defer();
         }
         let capacity = if matches!(m.kind, Kind::Root | Kind::Tmpfs | Kind::Overlay) {

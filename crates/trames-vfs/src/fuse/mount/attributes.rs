@@ -475,7 +475,7 @@ impl Vfs {
         let query = self.query.as_ref().ok_or(Errno(95))?;
         let fs = mount.fs.fuse.as_ref().unwrap();
         let operation = Metadata::attributes(self, mount, fs, node, file, change, link)?;
-        query.prepared.borrow_mut().fuse = Some(Box::new(operation));
+        query.prepare(|p| &mut p.fuse, Some(Box::new(operation)));
         query.defer()
     }
     pub(crate) fn fuse_path_attributes(

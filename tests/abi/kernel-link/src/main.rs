@@ -22,6 +22,8 @@ mod epoll;
 mod file_cache;
 #[path = "../../../../crates/trames-vfs/src/fs_context/registry.rs"]
 mod fs_registry;
+#[path = "../../../../crates/trames-vfs/src/overlay/copies.rs"]
+mod overlay_copies;
 use trames_kernel::files::terminal::devpts;
 mod identity;
 mod locals;
@@ -138,6 +140,7 @@ pub extern "C" fn kernel_probe() -> u32 {
     arena::isolated(store_transactions);
     arena::isolated(mount_publication);
     arena::isolated(fs_registry);
+    arena::isolated(overlay_copies);
     arena::isolated(pty_registry);
     arena::isolated(cache::file);
     arena::isolated(cache::shmem);
@@ -2970,6 +2973,42 @@ fn pty_registry() {
     assert_eq!(limits.read(Count), 0);
     assert_eq!(registry.live().len(), 1);
     assert_eq!(registry.reserve().unwrap().id, 1);
+}
+fn overlay_copies() {
+    use alloc::sync::Arc;
+    let table = overlay_copies::Copies::<u32>::default();
+    table.register(13);
+    table.register(14);
+    let winner = Arc::new(1);
+    let loser = Arc::new(2);
+    let accepted = table
+        .acquire(13, || {
+            table.acquire(13, || winner.clone()).unwrap();
+            loser.clone()
+        })
+        .unwrap();
+    assert!(Arc::ptr_eq(&accepted, &winner));
+    table.finish(13, &Arc::downgrade(&loser), false);
+    assert_eq!(*table.acquire(13, || panic!()).unwrap(), 1);
+    table.finish(13, &Arc::downgrade(&winner), true);
+    let first = table.dirty();
+    assert!(!table.lower(13) && first.contains(&13));
+    let pending = table.acquire(14, || loser.clone()).unwrap();
+    table.finish(14, &Arc::downgrade(&pending), false);
+    let retry = table.acquire(14, || winner.clone()).unwrap();
+    table.finish(14, &Arc::downgrade(&retry), true);
+    table.checkpoint(&[13, 14].into_iter().collect(), &first);
+    assert!(table.dirty().iter().copied().eq([14]));
+    // A complete concurrent installation between lookup and claim must
+    // not repeat any copy or provider effects.
+    table.register(15);
+    assert!(table
+        .acquire(15, || {
+            let own = table.acquire(15, || winner.clone()).unwrap();
+            table.finish(15, &Arc::downgrade(&own), true);
+            loser.clone()
+        })
+        .is_none());
 }
 fn fs_registry() {
     use core::cell::Cell;
