@@ -91,6 +91,8 @@
 
 [第 320 批](../validation/common-kernel-hosted-task-copies-20261216.md)让内核两种部署直接依赖原内存库，共用任务参数、用户拷贝及缺页恢复。真实 Guest 地址空间与 VFS 仍待切换。
 
+[第 321 批](../validation/common-kernel-hosted-exec-stack-20261216.md)ARM 动态 Guest 和 Hosted 共用 exec 参数导入、预算和初始栈。旧 Guest 的独立栈构造已删除。ELF 映射、VFS 和运行中栈增长仍需继续迁移。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
