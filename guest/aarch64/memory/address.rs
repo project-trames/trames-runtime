@@ -21,7 +21,10 @@ mod spaces;
 pub(crate) use frames::StagedPage;
 pub(crate) use spaces::reserve_space;
 pub(crate) fn stack_room(sp: u64) -> bool {
-    frames::room((sparse::STACK_TOP - sp).div_ceil(PAGE_SIZE) as usize + 3)
+    let pages = (sparse::STACK_TOP - sp).div_ceil(PAGE_SIZE) as usize;
+    frames::room(
+        pages + pages.div_ceil(512) + pages.div_ceil(512 * 512) + pages.div_ceil(512 * 512 * 512),
+    )
 }
 pub(crate) fn audit_frames() {
     assert_eq!(frames::bytes(), (0, 0));
@@ -36,7 +39,7 @@ pub(crate) use pages::{
     AUX_BYTES,
 };
 mod sparse;
-pub(crate) use sparse::{page_table_kb, peak, prepare_stack, STACK_TOP, STREAMS};
+pub(crate) use sparse::{page_table_kb, peak, prepare_stack, set_stack_limit, STACK_TOP, STREAMS};
 // Initial threads-max policy budgets one eighth of the frame grants
 // at a nominal 16 KiB per task. Actual allocation stays demand-driven.
 pub(crate) const DEFAULT_THREADS: u32 =
@@ -121,7 +124,7 @@ pub(crate) fn archive_window() -> core::ops::Range<usize> {
     }
     ARCHIVE..ARCHIVE + bytes
 }
-pub const STACK_SIZE: usize = 8 << 20;
+pub const STACK_SIZE: usize = trames_kernel::image::DEFAULT_STACK as usize;
 const _: () = assert!(
     BASE + SIZE <= KERNEL_TEXT
         && KERNEL_TEXT + BLOCK <= TABLES

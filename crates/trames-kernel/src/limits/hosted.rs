@@ -40,10 +40,7 @@ impl Limits {
                     trames_vfs::posix_mq::DEFAULT_BYTES,
                 ),
                 (u64::MAX, u64::MAX),
-                (
-                    vfs.memory_resource_limits().stack(),
-                    trames_vfs::MemoryResourceLimits::STACK_SIZE,
-                ),
+                (vfs.memory_resource_limits().stack(), u64::MAX),
                 (u64::MAX, u64::MAX),
             ])),
             file_size: vfs.file_size_limit_handle(),

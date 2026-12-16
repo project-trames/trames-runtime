@@ -1,36 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Copy all caller-owned paths and vectors before replacing the mappings.
 use super::{memory, path, process, Files, FILES, MAX_PATH};
-use crate::exec::{Image, Stage, Start, MAX_ITEMS};
+use crate::exec::{Image, Stage, Start};
 use alloc::{boxed::Box, vec, vec::Vec};
 use trames_execution::Aarch64Abi;
-
-fn vector(mut at: u64, bytes: &mut [u8], used: &mut usize, limit: usize) -> Result<usize, u32> {
-    if at == 0 {
-        return Ok(0);
-    }
-    for n in 0..=limit {
-        let mut ptr = [0; 8];
-        memory::read(at, &mut ptr)?;
-        let string = u64::from_le_bytes(ptr);
-        if string == 0 {
-            return Ok(n);
-        }
-        if n == limit {
-            return Err(7);
-        }
-        let len = path(string, &mut bytes[*used..])
-            .map_err(|e| if e == 36 { 7 } else { e })?
-            .len();
-        *used += len + 1;
-        at = at.checked_add(8).ok_or(14u32)?;
-    }
-    unreachable!()
-}
 
 pub(super) struct Pending {
     name: Vec<u8>,
     strings: Vec<u8>,
+    soft: u64,
     argc: usize,
     envc: usize,
     entropy: [u8; 16],
@@ -45,18 +23,28 @@ pub fn execve(args: [u64; 6]) -> Result<Option<Start>, u32> {
         return Err(2);
     }
     name.truncate(len);
-    let mut strings = vec![0; 4096];
-    let mut used = 0;
-    let mut argc = vector(args[1], &mut strings, &mut used, MAX_ITEMS)?;
-    if argc == 0 {
-        argc = 1;
-        used = 1
-    }
-    let envc = vector(args[2], &mut strings, &mut used, MAX_ITEMS - argc)?;
-    strings.truncate(used);
+    let soft = process::stack_limit();
+    let mut strings = Vec::new();
+    // Pack directly from the reverse copy order without one allocation per
+    // retained string. No user pointers survive an external filesystem wait.
+    let [argc, envc] = crate::exec::vectors(
+        [args[1], args[2]],
+        soft,
+        &name,
+        memory::read,
+        |e| e,
+        |_, value| {
+            strings.try_reserve(value.len() + 1).map_err(|_| 12u32)?;
+            strings.push(0);
+            strings.extend(value.iter().rev().copied());
+            Ok(())
+        },
+    )?;
+    strings.reverse();
     let pending = Box::new(Pending {
         name,
         strings,
+        soft,
         argc,
         envc,
         entropy: memory::entropy::sample(),
@@ -80,6 +68,7 @@ impl Pending {
             cwd: files.cwd,
             name: &self.name,
             strings: &self.strings,
+            soft: self.soft,
             argc: self.argc,
             envc: self.envc,
             ids: identity.ids(),

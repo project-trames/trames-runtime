@@ -9,11 +9,11 @@ use trames_shared::prelude::*;
 #[cfg(test)]
 #[path = "image_resource_tests.rs"]
 mod resource_tests;
-pub const STACK_TOP: u64 = 0x0000_7fff_fff0_0000;
+// Keep the grow-down VMA below the signal trampoline on every VA profile.
+pub const STACK_TOP: u64 = 0x0000_7fff_ffd0_0000 - PAGE_SIZE;
 pub const STACK_SIZE: u64 = trames_vfs::MemoryResourceLimits::STACK_SIZE;
-// Upper bound for importing argv before the new image takes its limit snapshot.
-pub const EXEC_ARGUMENT_BYTES: usize = STACK_SIZE as usize / 4;
-pub const EXEC_STRING_BYTES: usize = 32 * PAGE_SIZE as usize;
+pub use trames_kernel::image::EXEC_STRING_BYTES;
+pub const EXEC_ARGUMENT_BYTES: usize = trames_kernel::image::argument_bytes(STACK_SIZE);
 #[derive(Debug)]
 pub enum ImageError {
     Arguments(&'static str),
@@ -23,31 +23,6 @@ impl From<MemoryError> for ImageError {
     fn from(value: MemoryError) -> Self {
         Self::Memory(value)
     }
-}
-fn push_string(
-    writes: &mut Vec<(u64, Vec<u8>)>,
-    cursor: &mut u64,
-    string: &[u8],
-    stack_top: u64,
-) -> Result<u64, ImageError> {
-    if string.len() >= EXEC_STRING_BYTES {
-        return Err(ImageError::Arguments("argument string too long"));
-    }
-    if string.contains(&0) {
-        return Err(ImageError::Arguments("NUL in argv or envp"));
-    }
-    let len = string
-        .len()
-        .checked_add(1)
-        .ok_or(ImageError::Arguments("string size"))?;
-    *cursor = cursor
-        .checked_sub(len as u64)
-        .filter(|&address| address >= stack_top - STACK_SIZE)
-        .ok_or(ImageError::Arguments("argument stack exhausted"))?;
-    let mut bytes = string.to_vec();
-    bytes.push(0);
-    writes.push((*cursor, bytes));
-    Ok(*cursor)
 }
 /// Architecture-specific auxv and signal trampoline. No architecture field is stored.
 pub trait ProcessAbi: ExecutionArchitecture {
@@ -186,96 +161,50 @@ impl<A: ProcessAbi> InitialStackFor<A> {
         exec_filename: Option<&[u8]>,
         soft: u64,
     ) -> Result<Self, ImageError> {
-        if argv.is_empty() {
-            return Err(ImageError::Arguments("argv[0] is required"));
-        }
-        // Keep the already running image intact on setrlimit. Only the next
-        // exec obtains this new stack VMA and argument budget.
-        let soft = soft.min(STACK_SIZE);
-        let stack_size = soft.next_multiple_of(PAGE_SIZE);
-        let mut budget = (soft as usize / 4).max(131072);
-        for value in argv.iter().chain(envp) {
-            budget = budget
-                .checked_sub(value.len() + 1 + 8)
-                .ok_or(ImageError::Arguments("argument list too long"))?;
-        }
-        let mut writes = Vec::new();
-        let stack_top = STACK_TOP.min(elf.memory.va_limit() - 0x10_0000);
-        let mut cursor = stack_top;
-        let mut arguments = Vec::new();
-        let mut environment = Vec::new();
-        let execfn = exec_filename
-            .map(|name| push_string(&mut writes, &mut cursor, name, stack_top))
-            .transpose()?;
-        // Linux places argv[0..] then envp[0..] in increasing address order.
-        // libuv uses that contiguous region for process.title. Packing forwards
-        // onto a descending stack reverses it and can underflow its area length.
-        for value in envp.iter().rev() {
-            environment.push(push_string(&mut writes, &mut cursor, value, stack_top)?);
-        }
-        environment.reverse();
-        for value in argv.iter().rev() {
-            arguments.push(push_string(&mut writes, &mut cursor, value, stack_top)?);
-        }
-        arguments.reverse();
-        // Keep the actual contiguous string spans on their original mm. Loaded
-        // host vectors and later pointer-array edits are not proc byte authority.
-        let arg_start = arguments[0];
-        let arg_end = arguments.last().unwrap() + argv.last().unwrap().len() as u64 + 1;
-        let env_start = environment.first().copied().unwrap_or(arg_end);
-        let env_end = environment
-            .last()
-            .map_or(arg_end, |last| last + envp.last().unwrap().len() as u64 + 1);
-        let platform = push_string(&mut writes, &mut cursor, A::NAME.as_bytes(), stack_top)?;
-        cursor -= 16;
+        use trames_kernel::image::{Entry, Error};
+        let stack_top =
+            trames_execution::signal_trampoline_address(elf.memory.va_limit()) - PAGE_SIZE;
         let mut entropy = [0; 16];
         crate::fill_entropy(&mut entropy)
             .map_err(|_| ImageError::Arguments("host entropy source unavailable"))?;
-        writes.push((cursor, entropy.to_vec()));
-        // Static Linux auxv, including real host entropy for the guest stack guard.
-        let (hwcap, hwcap2, min_stack) = A::capabilities(features);
-        let mut auxv = vec![
-            (6u64, PAGE_SIZE),
-            (17, 100),      // AT_CLKTCK: the same Linux USER_HZ used by /proc stat.
-            (15, platform), // AT_PLATFORM points into the new image.
-            (16, hwcap),
-            (26, hwcap2),
-            (27, 28), // AT_RSEQ_FEATURE_SIZE: through mm_cid.
-            (28, 32), // AT_RSEQ_ALIGN.
-            (9, elf.entry),
-            (7, elf.interpreter_base),
-            (11, credentials.uid as u64),
-            (12, credentials.euid as u64),
-            (13, credentials.gid as u64),
-            (14, credentials.egid as u64),
-            (23, u64::from(credentials.secure_exec())),
-            (31, execfn.unwrap_or(arguments[0])),
-            (25, cursor),
-        ];
-        if let Some(min_stack) = min_stack {
-            auxv.push((51, min_stack));
+        let plan = Entry {
+            top: stack_top,
+            soft,
+            filename: exec_filename,
+            platform: A::NAME.as_bytes(),
+            ids: [
+                credentials.uid,
+                credentials.euid,
+                credentials.gid,
+                credentials.egid,
+            ],
+            secure: credentials.secure_exec(),
+            capabilities: A::capabilities(features),
+            entry: elf.entry,
+            interpreter_base: elf.interpreter_base,
+            phdr: elf.phdr,
+            phnum: elf.phnum,
+            extra: extra_auxv,
         }
-        if let Some(phdr) = elf.phdr {
-            auxv.extend([(3, phdr), (4, 56), (5, elf.phnum as u64)]);
-        }
-        auxv.extend_from_slice(extra_auxv);
-        auxv.push((0, 0));
-        let mut words = vec![argv.len() as u64];
-        words.extend(arguments);
-        words.push(0);
-        words.extend(environment);
-        words.push(0);
-        for (key, value) in auxv {
-            words.extend([key, value]);
-        }
-        let sp = cursor
-            .checked_sub(words.len() as u64 * 8)
-            .map(|v| v & !15)
-            .filter(|&v| v >= stack_top - stack_size)
-            .ok_or(ImageError::Arguments("argument stack exhausted"))?;
+        .build(
+            argv.len(),
+            envp.len(),
+            argv.iter().chain(envp).map(Vec::as_slice),
+            entropy,
+        )
+        .map_err(|e| match e {
+            Error::Arguments(s) => ImageError::Arguments(s),
+            Error::Allocation => ImageError::Memory(MemoryError::Limit),
+        })?;
+        let sp = plan.sp;
+        // A high or unlimited soft limit must not eagerly reserve the entire VA space.
+        let stack_size = soft
+            .min(STACK_SIZE)
+            .next_multiple_of(PAGE_SIZE)
+            .max((stack_top - sp).next_multiple_of(PAGE_SIZE));
         let ranges = trames_memory::ImageRanges {
-            arguments: (arg_start, arg_end),
-            environment: (env_start, env_end),
+            arguments: plan.arguments,
+            environment: plan.environment,
             start_stack: sp,
             executable: trames_memory::ExecutableRanges {
                 code: elf.code,
@@ -283,11 +212,7 @@ impl<A: ProcessAbi> InitialStackFor<A> {
                 start_brk: elf.brk_base,
             },
         };
-        let mut bytes = Vec::with_capacity(words.len() * 8);
-        for word in words {
-            bytes.extend(word.to_le_bytes());
-        }
-        writes.push((sp, bytes));
+        let writes = vec![(sp, plan.bytes)];
         Ok(Self {
             abi: PhantomData,
             writes,

@@ -24,6 +24,7 @@ pub use trames_shared::{
 };
 pub mod futex;
 pub mod identity;
+pub mod image;
 pub mod lifecycle;
 pub mod limits;
 pub mod parked;

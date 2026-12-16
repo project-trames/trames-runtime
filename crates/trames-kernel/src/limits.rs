@@ -138,7 +138,7 @@ impl<P: ShortLocks> Policy<P> {
         let previous = values.get(resource).unwrap_or((ceiling, ceiling));
         if let Some(value) = next {
             if value.1 > previous.1 && !privileged
-                || !matches!(resource, 1 | 2 | 4 | 9 | 12) && value.1 > ceiling
+                || !matches!(resource, 1..=4 | 9 | 12) && value.1 > ceiling
             {
                 return Err(1);
             }

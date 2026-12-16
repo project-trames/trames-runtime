@@ -923,32 +923,6 @@ fn write_u64(m: &mut Memory, a: u64, v: u64) -> Result<(), Errno> {
     m.write(a, &v.to_le_bytes()).map_err(|_| Errno(14))
 }
 
-fn strings(
-    m: &impl trames_memory::CpuMemory,
-    address: u64,
-    remaining: &mut usize,
-) -> Result<Vec<Vec<u8>>, Errno> {
-    if address == 0 {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::new();
-    let mut slot = address;
-    loop {
-        let a = m.read_u64(slot).map_err(|_| Errno(14))?;
-        if a == 0 {
-            return Ok(out);
-        }
-        *remaining = remaining.checked_sub(8).ok_or(Errno(7))?;
-        let limit = (*remaining).min(trames_linux::image::EXEC_STRING_BYTES);
-        let value = m.read_c_string(a, limit).map_err(|e| match e {
-            trames_memory::MemoryError::Limit => Errno(7),
-            _ => Errno(14),
-        })?;
-        *remaining -= value.len() + 1;
-        out.push(value);
-        slot = slot.checked_add(8).ok_or(Errno(14))?;
-    }
-}
 impl<C: Cpu> Kernel<C> {
     fn publish_task(&self, id: u32, p: &Process<C>) {
         self.publish_task_core(id, p);

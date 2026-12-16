@@ -71,9 +71,13 @@ def check(args, image, ram, length, folder):
 
     def boot(argv, environ):
         # The previous runner has exited and no mapping survives. Rewrite
-        # the full boot prefix, including the credential and stdin slots.
+        # the prefix and optional argument tail, preserving the archive.
         with ram.open('r+b') as stream:
-            stream.write(boot_header(image, length, argv, b'', environ))
+            prefix, tail = boot_header(image, length, argv, b'', environ)
+            stream.write(prefix)
+            stream.seek(RAM + length)
+            stream.write(tail)
+            stream.truncate(RAM + archive_capacity(length + len(tail)))
 
     env = dict(ENV, HOME='/tmp', TMPDIR='/tmp', SHELL='/bin/dash')
     password = secrets.token_hex(18)

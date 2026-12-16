@@ -16,7 +16,7 @@ use trames_kernel::{
 
 pub mod family;
 mod registration;
-pub(crate) use registration::{live, visit};
+pub(crate) use registration::{live, target_with_bank, visit};
 pub use registration::{release_robust, robust, target};
 #[path = "../common/queue.rs"]
 mod queue;

@@ -10,17 +10,11 @@ pub(super) mod names;
 pub(crate) use names::name_area;
 pub(crate) const AUX_BYTES: usize = 54 * 8;
 
-pub(crate) fn save_auxv<const N: usize>(aux: [u64; N]) {
-    // Linux arm64 AT_VECTOR_SIZE includes unused entries and AT_NULL.
-    const {
-        assert!(N * 8 <= AUX_BYTES);
-    }
+pub(crate) fn save_auxv(aux: &[u8]) {
     with_map(|m| {
         m.aux.fill(0);
-        for (slot, word) in m.aux.chunks_exact_mut(8).zip(aux) {
-            slot.copy_from_slice(&word.to_le_bytes());
-        }
-        m.aux_len = N * 8;
+        m.aux[..aux.len()].copy_from_slice(aux);
+        m.aux_len = aux.len();
     })
 }
 

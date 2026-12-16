@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Process limits shared by syscall dispatch and procfs.
+pub const DEFAULT_STACK: u64 = 8 << 20;
 pub const MESSAGE_QUEUE_BYTES: u64 = 819_200;
 /// Current mutable pairs from one original process-limit transaction.
 #[derive(Clone, Copy, Debug)]

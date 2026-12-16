@@ -94,18 +94,6 @@ impl Probe {
         }
         self.input(at + n, limit - n)
     }
-    fn argv(&self, at: u64) -> Check {
-        if at != 0 {
-            for i in 0..crate::exec::MAX_ITEMS as u64 {
-                let [addr] = self.words(at.saturating_add(i * 8))?;
-                if addr == 0 {
-                    break;
-                }
-                self.string(addr)?;
-            }
-        }
-        Ok(())
-    }
     fn arguments(&self, n: u32, [a, b, c, d, e, f]: [u64; 6], sp: u64) -> Check {
         use trames_kernel::files::handle;
         use Access::{Read, Write};
@@ -490,8 +478,17 @@ impl Probe {
             }
             221 => {
                 self.string(a)?;
-                self.argv(b)?;
-                self.argv(c)?;
+                crate::exec::vectors(
+                    [b, c],
+                    crate::process::stack_limit(),
+                    &[],
+                    |at, bytes| {
+                        self.input(at, bytes.len() as u64)?;
+                        read(at, bytes).map_err(|_| Stop::Invalid)
+                    },
+                    Stop::Error,
+                    |_, _| Ok(()),
+                )?;
             }
             240 => self.input(d, 128)?,
             260 => {

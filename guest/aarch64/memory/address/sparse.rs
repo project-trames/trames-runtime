@@ -67,6 +67,7 @@ pub(super) struct Space {
     tables: usize,
     volume: usize,
     stack: u64,
+    stack_limit: u64,
 }
 
 const _: () = assert!(
@@ -237,6 +238,7 @@ pub(super) fn fork(child: usize) {
         let dst = &mut *state(child);
         dst.ranges.copy_from(&src.ranges);
         dst.stack = src.stack;
+        dst.stack_limit = src.stack_limit;
         assert_eq!((dst.count, dst.volume, dst.tables), (0, 0, 0));
         dst.files = src.files.clone();
         dst.count = src.count;
@@ -339,13 +341,26 @@ impl Space {
     }
 }
 
+// Keep one scalar per process bank. A fault can occur inside an active task
+// borrow, so growth must never reenter the task or resource policy.
+pub(crate) fn set_stack_limit(bank: usize, soft: u64) {
+    // SAFETY: the target is live on this single-CPU profile. Limit exchange
+    // runs outside map edits, and cannot schedule or call an external service.
+    unsafe {
+        (*state(bank)).stack_limit = soft;
+    }
+}
+
 // Exec has committed a fresh address space. Only pages containing the
 // initial argument vector need to be present for the EL1 copies. All
 // subsequent growth and COW go through normal sparse faults.
-pub(crate) fn prepare_stack(sp: u64) {
+pub(crate) fn prepare_stack(sp: u64, soft: u64) {
     active(|s| {
         assert_eq!(s.stack, 0);
-        s.stack = STACK_TOP - 32 * PAGE_SIZE;
+        s.stack_limit = soft;
+        let first = sp & !(PAGE_SIZE - 1);
+        let initial = soft.min(32 * PAGE_SIZE).next_multiple_of(PAGE_SIZE);
+        s.stack = first.min(STACK_TOP - initial);
         assert!(sp >= s.stack && sp < STACK_TOP);
         s.ranges
             .replace(s.stack..STACK_TOP, Some(Permissions::RW))
@@ -357,10 +372,21 @@ pub(crate) fn prepare_stack(sp: u64) {
 }
 impl Space {
     fn grow_stack(&mut self, va: u64, access: Access) -> Option<Permissions> {
-        if va < STACK_LOW || va >= self.stack {
+        if va < HIGH + GUARD || va >= self.stack {
             return None;
         }
         let start = va & !(PAGE_SIZE - 1);
+        let bank = super::bank();
+        let soft = if bank == owner_id() {
+            self.stack_limit
+        } else {
+            // SAFETY: vfork borrows the parent's tables, but its own bank
+            // is distinct and retains its independent limit.
+            unsafe { (*state(bank)).stack_limit }
+        };
+        if STACK_TOP - start > soft {
+            return None;
+        }
         let p = self.ranges.rights(self.stack)?;
         if !effective(p).allows(access) || !self.ranges.vacant(start - GUARD..self.stack) {
             return None;

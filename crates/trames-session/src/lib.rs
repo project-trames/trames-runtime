@@ -1135,14 +1135,16 @@ mod tests {
         let max_string = trames_linux::image::EXEC_STRING_BYTES;
         let budget = trames_linux::image::EXEC_ARGUMENT_BYTES;
         let arg = "a".repeat(max_string - 1);
-        let env = "b".repeat(budget - max_string - 2 * 8 - 1);
-        assert!(initial_stack(
-            &mut elf(),
-            core::slice::from_ref(&arg),
-            core::slice::from_ref(&env)
-        )
-        .is_ok());
-        assert!(initial_stack(&mut elf(), &[arg], &[env + "b"]).is_err());
+        let mut remaining = budget - max_string - 8;
+        let mut env = Vec::new();
+        while remaining > 0 {
+            let bytes = remaining.min(max_string + 8);
+            env.push("b".repeat(bytes - 9));
+            remaining -= bytes;
+        }
+        assert!(initial_stack(&mut elf(), core::slice::from_ref(&arg), &env).is_ok());
+        env.last_mut().unwrap().push('b');
+        assert!(initial_stack(&mut elf(), &[arg], &env).is_err());
         assert!(initial_stack(&mut elf(), &["x".repeat(max_string)], &[]).is_err());
     }
     #[test]

@@ -39,10 +39,19 @@ pub(crate) fn visit(mut f: impl FnMut(u32, u32, &mut process::State)) {
     }
 }
 pub fn target<T>(tid: u32, f: impl FnOnce(&mut process::State) -> T) -> Result<T, u32> {
+    target_with_bank(tid, |_, state| f(state))
+}
+pub(crate) fn target_with_bank<T>(
+    tid: u32,
+    f: impl FnOnce(usize, &mut process::State) -> T,
+) -> Result<T, u32> {
     let id = live(tid)?;
     let handle = owned(id);
     let mut slot = handle.0.borrow_mut();
-    Ok(f(slot.state.get_or_insert_with(Default::default)))
+    Ok(f(
+        slot.bank,
+        slot.state.get_or_insert_with(Default::default),
+    ))
 }
 
 pub fn robust(number: u32, a: [u64; 6]) -> Result<u64, u32> {

@@ -39,6 +39,8 @@ impl State {
                     };
                     values.0[idx] = if resource == 7 {
                         (soft(), max)
+                    } else if resource == 3 {
+                        (max, u64::MAX)
                     } else {
                         (max, max)
                     };
@@ -51,6 +53,13 @@ impl State {
 
 pub(super) fn copy(parent: &Limits) -> Limits {
     Rc::new(Policy::new(parent.snapshot()))
+}
+pub fn stack_limit() -> u64 {
+    schedule::with_state(|s| {
+        s.limits
+            .as_ref()
+            .map_or(memory::STACK_SIZE as u64, |p| p.get(3).0)
+    })
 }
 pub fn locked() -> u64 {
     schedule::with_state(|s| s.limits.as_ref().map_or(0, |p| p.get(8).0))
@@ -85,13 +94,13 @@ pub fn limits(number: u32, args: [u64; 6]) -> Result<u64, u32> {
     let mut transfer = Transfer::new(number, args);
     result(transfer.advance(&mut User, |resource, next| {
         let caller = schedule::with_state(|t| t.ids.get_or_insert_with(Default::default).clone());
-        schedule::target(tid, |t| {
+        schedule::target_with_bank(tid, |bank, t| {
             if tid != 0 && tid != schedule::current().tid {
                 limits::authorize(&caller, t.ids.get_or_insert_with(Default::default))?;
             }
             let privileged = caller.has_cap(capabilities::SYS_RESOURCE);
             let p = t.policy();
-            if !matches!(resource, 4 | 6 | 7 | 8) && next.is_some() {
+            if !matches!(resource, 3 | 4 | 6 | 7 | 8) && next.is_some() {
                 let old = p.exchange(resource, None, fixed(), ceiling(), |_| {}, privileged)?;
                 if next != Some(old) {
                     // Keep common validation and privilege errors, without
@@ -108,7 +117,18 @@ pub fn limits(number: u32, args: [u64; 6]) -> Result<u64, u32> {
                 }
                 return Ok(old);
             }
-            p.exchange(resource, next, fixed(), ceiling(), |_| {}, privileged)
+            p.exchange(
+                resource,
+                next,
+                fixed(),
+                ceiling(),
+                |soft| {
+                    if resource == 3 {
+                        memory::set_stack_limit(bank, soft);
+                    }
+                },
+                privileged,
+            )
         })?
     }))
     .map(|_| 0)

@@ -53,7 +53,11 @@ impl<C: Cpu> Kernel<C> {
         budget: usize,
         clock_origin: Instant,
     ) -> Result<(), Errno> {
-        let ExecInputs { path, argv, envp } = exec_inputs(&mut p.memory, a)?;
+        let ExecInputs { path, argv, envp } = exec_inputs(
+            &mut p.memory,
+            a,
+            p.linux.vfs.memory_resource_limits().stack(),
+        )?;
         Self::exec_strings(p, dirfd, path, argv, envp, flags, budget, clock_origin)
     }
     #[cfg(all(test, trames_interpreter_conformance))]
@@ -106,7 +110,11 @@ impl<C: Cpu> Kernel<C> {
             } else {
                 (a[0] as i32, [a[1], a[2], a[3], 0, 0, 0], a[4] as u32)
             };
-            let ExecInputs { path, argv, envp } = exec_inputs(&mut p.memory, a)?;
+            let ExecInputs { path, argv, envp } = exec_inputs(
+                &mut p.memory,
+                a,
+                p.linux.vfs.memory_resource_limits().stack(),
+            )?;
             Self::prepare_exec_strings(p, dirfd, path, argv, envp, flags, budget, clock_origin)
         };
         match image {
@@ -1532,7 +1540,11 @@ impl Request {
         } else {
             (a[0] as i32, [a[1], a[2], a[3], 0, 0, 0], a[4] as u32)
         };
-        let ExecInputs { path, argv, envp } = exec_inputs(&mut p.memory, a)?;
+        let ExecInputs { path, argv, envp } = exec_inputs(
+            &mut p.memory,
+            a,
+            p.linux.vfs.memory_resource_limits().stack(),
+        )?;
         let file = p
             .linux
             .vfs
@@ -1970,13 +1982,32 @@ struct ExecInputs {
     argv: Vec<Vec<u8>>,
     envp: Vec<Vec<u8>>,
 }
-fn exec_inputs(memory: &mut Memory, a: [u64; 6]) -> Result<ExecInputs, Errno> {
+fn exec_inputs(memory: &mut Memory, a: [u64; 6], soft: u64) -> Result<ExecInputs, Errno> {
     use trames_memory::UserAbi;
     crate::profile::GuestAbi::with_user(memory, |memory| {
         let path = Linux::path(memory, a[0])?;
-        let mut budget = trames_linux::image::EXEC_ARGUMENT_BYTES;
-        let argv = strings(memory, a[1], &mut budget)?;
-        let envp = strings(memory, a[2], &mut budget)?;
+        let (mut argv, mut envp) = (Vec::new(), Vec::new());
+        trames_kernel::image::import(
+            [a[1], a[2]],
+            soft,
+            &path,
+            |at| memory.read_u64(at).map_err(|_| Errno(14)),
+            |at, limit| {
+                memory.read_c_string(at, limit).map_err(|e| match e {
+                    trames_memory::MemoryError::Limit => Errno(7),
+                    _ => Errno(14),
+                })
+            },
+            |env, value| {
+                let out = if env { &mut envp } else { &mut argv };
+                out.try_reserve(1).map_err(|_| Errno(12))?;
+                out.push(value);
+                Ok(())
+            },
+            Errno,
+        )?;
+        argv.reverse();
+        envp.reverse();
         Ok(ExecInputs { path, argv, envp })
     })
 }

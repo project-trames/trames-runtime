@@ -66,7 +66,7 @@ impl Default for MemoryResourceLimits {
     }
 }
 impl MemoryResourceLimits {
-    pub const STACK_SIZE: u64 = 1 << 20;
+    pub const STACK_SIZE: u64 = trames_kernel_files::limits::DEFAULT_STACK;
     pub fn stack(&self) -> u64 {
         self.0[4].load(Ordering::Relaxed)
     }
