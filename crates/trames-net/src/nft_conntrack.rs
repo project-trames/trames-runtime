@@ -131,7 +131,7 @@ pub(super) fn request(
     request_state(&shared, requests, port, admin, slots, capacity)
 }
 fn request_state(
-    shared: &std::sync::Mutex<crate::conntrack::State>,
+    shared: &trames_shared::sync::Mutex<crate::conntrack::State>,
     requests: &[&[u8]],
     port: u32,
     admin: bool,
@@ -256,7 +256,8 @@ mod tests {
     #[test]
     fn delete_transactions_do_not_restore_deleted_flows_or_erase_parallel_packets() {
         use alloc::sync::Arc;
-        use std::{sync::Barrier, sync::Mutex};
+        use std::sync::Barrier;
+        use trames_shared::sync::Mutex;
         let state = Arc::new(Mutex::new(crate::conntrack::State::default()));
         let deletes: Vec<_> = (0..64)
             .map(|index| {
@@ -310,6 +311,100 @@ mod tests {
         assert_eq!(flows.len(), 128);
         assert!(flows.iter().all(|(t, _)| t.original.tuple.source.ip()
             == "172.17.0.3".parse::<core::net::IpAddr>().unwrap()));
+    }
+    #[test]
+    fn admitted_parallel_deletes_commit_once_and_preserve_live_connections() {
+        use alloc::sync::Arc;
+        use std::{
+            sync::Barrier,
+            thread,
+            time::{Duration, Instant},
+        };
+        use trames_shared::{IoSignal, IoWake};
+        struct Wake(thread::Thread);
+        impl IoWake for Wake {
+            fn wake_io(&self, _: &Arc<IoSignal>) {
+                self.0.unpark();
+            }
+        }
+        fn admitted(socket: &crate::Socket, run: impl FnOnce(&crate::Socket)) {
+            let task: Arc<dyn IoWake> = Arc::new(Wake(thread::current()));
+            let signal = IoSignal::new(1, Arc::downgrade(&task));
+            let mut run = Some(run);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                signal.reset();
+                let waiting = match socket.with_control(&signal, |s| run.take().unwrap()(s)) {
+                    Ok(()) => return,
+                    Err(waiting) => waiting,
+                };
+                assert!(run.is_some());
+                while !signal.ready() {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    assert!(!left.is_zero(), "missed connection-state wake");
+                    thread::park_timeout(left);
+                }
+                drop(waiting);
+            }
+        }
+        let net = crate::Network::new(crate::NetworkMode::Loopback);
+        let state = net.1.graph.read().unwrap().connections(net.namespace_id());
+        let open = |index: u16| {
+            let p = crate::conntrack::message(
+                format!("172.17.0.2:{}", 40000 + index).parse().unwrap(),
+                "198.18.0.1:80".parse().unwrap(),
+                6,
+                2,
+                &[],
+            );
+            let mut state = state.lock().unwrap();
+            let flow = state.begin(&p, 42).unwrap();
+            state.finish(flow, true);
+            flow.id as u32
+        };
+        let deletes: Vec<_> = (0..64)
+            .map(|i| {
+                let mut payload = data(2);
+                number(&mut payload, 12, open(i));
+                message(0x102, 5, i as u32, 0, &payload)
+            })
+            .collect();
+        let controls: Vec<_> = (0..8).map(|_| net.socket(16, 3, 12).unwrap()).collect();
+        let transport = net.socket(2, 2, 0).unwrap();
+        let barrier = Barrier::new(9);
+        thread::scope(|threads| {
+            for (socket, batch) in controls.iter().zip(deletes.chunks_exact(8)) {
+                let barrier = &barrier;
+                threads.spawn(move || {
+                    barrier.wait();
+                    for request in batch {
+                        admitted(socket, |s| {
+                            assert_eq!(
+                                s.send_bytes_authorized(request, 0, None, true),
+                                Ok(request.len())
+                            );
+                            let ack = s.recv(4096, crate::MSG_DONTWAIT).unwrap().data;
+                            assert_eq!(i32::from_le_bytes(ack[16..20].try_into().unwrap()), 0);
+                            assert!(matches!(
+                                s.recv(4096, crate::MSG_DONTWAIT),
+                                Err(NetError(11))
+                            ));
+                        });
+                    }
+                });
+            }
+            barrier.wait();
+            for i in 64..192 {
+                admitted(&transport, |_| {
+                    open(i);
+                });
+            }
+        });
+        let live = state.lock().unwrap().records();
+        assert_eq!(live.len(), 128);
+        assert!(live
+            .iter()
+            .all(|(flow, _)| flow.original.tuple.source.port() >= 40064));
     }
     #[test]
     fn original_docker_dump_replay_delete_is_scoped_atomic_and_authorized() {

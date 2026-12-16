@@ -143,18 +143,36 @@ impl Default for Ruleset {
 /// takes the original rules transaction. It publishes no packet/guest bytes.
 #[derive(Default)]
 pub(crate) struct Firewall {
-    rules: std::sync::RwLock<Ruleset>,
+    rules: trames_shared::sync::RwLock<Ruleset>,
     active: core::sync::atomic::AtomicBool,
 }
 impl From<Ruleset> for Firewall {
     fn from(rules: Ruleset) -> Self {
         Self {
             active: core::sync::atomic::AtomicBool::new(rules.has_rules()),
-            rules: std::sync::RwLock::new(rules),
+            rules: trames_shared::sync::RwLock::new(rules),
         }
     }
 }
 impl Firewall {
+    #[cfg(target_os = "none")]
+    pub(crate) fn reserve_on(
+        &self,
+        signal: &alloc::sync::Arc<trames_shared::IoSignal>,
+    ) -> core::result::Result<trames_shared::sync::Reservation<'_>, trames_shared::IoSubscription>
+    {
+        self.rules.reserve_on(signal)
+    }
+    #[cfg(target_os = "none")]
+    pub(crate) fn read_on(
+        &self,
+        signal: &alloc::sync::Arc<trames_shared::IoSignal>,
+    ) -> core::result::Result<
+        trames_shared::sync::RwLockReadGuard<'_, Ruleset>,
+        trames_shared::IoSubscription,
+    > {
+        self.rules.read_on(signal)
+    }
     pub(super) fn release_port(&self, port: u32) {
         let mut rules = self.rules.write().unwrap();
         let before = rules.tables.len();
@@ -168,7 +186,9 @@ impl Firewall {
     pub fn has_rules(&self) -> bool {
         self.active.load(core::sync::atomic::Ordering::Relaxed)
     }
-    pub fn read(&self) -> std::sync::LockResult<std::sync::RwLockReadGuard<'_, Ruleset>> {
+    pub fn read(
+        &self,
+    ) -> trames_shared::sync::LockResult<trames_shared::sync::RwLockReadGuard<'_, Ruleset>> {
         self.rules.read()
     }
 }

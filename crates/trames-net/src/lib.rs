@@ -172,7 +172,11 @@ impl Network {
             Ok(fabric) => fabric,
             Err(error) => return Ok(Err(error)),
         };
-        fabric.with_admission(signal, || run(self))
+        fabric.with_admission(signal, || {
+            #[cfg(target_os = "none")]
+            let _configuration = self.1.graph.reserve_on(signal)?;
+            Ok(run(self))
+        })?
     }
     /// Trusted embedder test/service mapping; never reachable from a guest syscall.
     pub fn map_host_ip(
@@ -643,28 +647,87 @@ impl Socket {
         self.operation
             .with_control(signal, || self.with_transport(signal, true, run))?
     }
-    // A control turn can move an idle socket onto an existing fabric.
-    // UDP can also select a different route for each datagram. A native
-    // stream's ordinary reads/writes never join this transaction. The
-    // scheduler uses Network::with_packet_path for first group creation.
+    // Enter the socket before the packet stack. Every subsequent step is
+    // nonblocking. A miss drops earlier permits before returning a waiter.
+    // A native stream without packet policy never needs fabric custody.
     fn with_transport<R>(
         &self,
         signal: &Arc<trames_shared::IoSignal>,
         control: bool,
         run: impl FnOnce(&Self) -> R,
     ) -> core::result::Result<R, trames_shared::IoSubscription> {
-        match &self.backend {
-            SocketBackend::Virtual(socket) => {
-                return socket.fabric().with_admission(signal, || run(self))
-            }
+        let group = &self.namespace.fabric;
+        let fabric = match &self.backend {
+            SocketBackend::Virtual(socket) => Some(socket.fabric()),
+            SocketBackend::Packet(_) => group.installed().cloned(),
+            SocketBackend::Netlink(_) if control => group.installed().cloned(),
             SocketBackend::Hybrid(socket) if control || socket.can_use_fabric() => {
-                if let Some(fabric) = self.namespace.fabric.installed() {
-                    return fabric.with_admission(signal, || run(self));
-                }
+                group.installed().cloned()
             }
-            _ => {}
+            SocketBackend::Native(_) if control => group.installed().cloned(),
+            _ => None,
+        };
+        let enter = || {
+            #[cfg(target_os = "none")]
+            {
+                self.with_resources(signal, control, fabric.is_some(), run)
+            }
+            #[cfg(not(target_os = "none"))]
+            {
+                Ok(run(self))
+            }
+        };
+        match &fabric {
+            Some(fabric) => fabric.with_admission(signal, enter)?,
+            None => enter(),
         }
-        Ok(run(self))
+    }
+    #[cfg(target_os = "none")]
+    fn with_resources<R>(
+        &self,
+        signal: &Arc<trames_shared::IoSignal>,
+        control: bool,
+        in_fabric: bool,
+        run: impl FnOnce(&Self) -> R,
+    ) -> core::result::Result<R, trames_shared::IoSubscription> {
+        let ns = &self.namespace;
+        // Link changes and multicast fanout can visit other namespaces and
+        // reply queues. Reserve the original topology before the first edit.
+        if let SocketBackend::Netlink(socket) = &self.backend {
+            if control {
+                let _edit = ns.graph.reserve_on(signal)?;
+                return Ok(run(self));
+            }
+            let _view = ns.graph.read_on(signal)?;
+            let _queue = socket.reserve_replies(signal)?;
+            return Ok(run(self));
+        }
+        let view = ns.graph.read_on(signal)?;
+        if matches!(self.backend, SocketBackend::Packet(_)) {
+            // Packet handles always belong to the admitted fabric, including
+            // mapped rings and retirement by the protocol driver.
+            return Ok(run(self));
+        }
+        let rules = view.firewall(ns.id());
+        let _writer = control.then(|| rules.reserve_on(signal)).transpose()?;
+        let _reader = (!control).then(|| rules.read_on(signal)).transpose()?;
+        // Test the selector only after pinning the rules. Otherwise a
+        // concurrently installed filter could send an unadmitted native
+        // stream through a peer namespace while its driver is running.
+        if !control && !rules.has_rules() {
+            return Ok(run(self));
+        }
+        let track = || {
+            let connections = view.connections(ns.id());
+            let _tracking = connections.reserve_on(signal)?;
+            Ok(run(self))
+        };
+        if !in_fabric {
+            if let Some(fabric) = ns.fabric.installed() {
+                return fabric.with_admission(signal, track)?;
+            }
+        }
+        track()
     }
     fn may_bind(&self) -> bool {
         matches!(&self.backend,SocketBackend::Hybrid(socket) if socket.may_bind())

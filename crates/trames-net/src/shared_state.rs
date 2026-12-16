@@ -3,9 +3,12 @@
 //! values use their own mutex. These cells never publish guest memory.
 use alloc::sync::Arc;
 use core::{net::SocketAddr, sync::atomic::*, time::Duration};
+#[cfg(not(target_os = "none"))]
 use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use trames_shared::prelude::*;
 use trames_shared::state::Slot;
+#[cfg(target_os = "none")]
+use trames_shared::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use trames_shared::{Custody, CustodyWrite, IoSignal, IoSubscription};
 
 pub(crate) trait Value: Copy {
@@ -107,11 +110,36 @@ impl<T> State<T> {
     pub fn new(value: T) -> Self {
         Self(RwLock::new(value))
     }
+    #[cfg(target_os = "none")]
+    pub fn reserve_on(
+        &self,
+        signal: &Arc<IoSignal>,
+    ) -> Result<trames_shared::sync::Reservation<'_>, IoSubscription> {
+        self.0.reserve_on(signal)
+    }
     pub fn borrow(&self) -> RwLockReadGuard<'_, T> {
-        self.0.read_recursive()
+        #[cfg(not(target_os = "none"))]
+        {
+            self.0.read_recursive()
+        }
+        #[cfg(target_os = "none")]
+        {
+            self.0
+                .read()
+                .expect("read outside admitted socket operation")
+        }
     }
     pub fn borrow_mut(&self) -> RwLockWriteGuard<'_, T> {
-        self.0.write()
+        #[cfg(not(target_os = "none"))]
+        {
+            self.0.write()
+        }
+        #[cfg(target_os = "none")]
+        {
+            self.0
+                .write()
+                .expect("write outside admitted socket operation")
+        }
     }
 }
 /// The userspace packet stack has one actual mutable fabric transaction. It

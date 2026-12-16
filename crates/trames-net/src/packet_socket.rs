@@ -2,24 +2,51 @@
 //! AF_PACKET on guest-owned IP-fabric links. Native host sockets are not taps.
 use crate::*;
 use alloc::{collections::VecDeque, sync::Weak};
-use core::{sync::atomic::AtomicUsize, sync::atomic::Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+#[cfg(not(target_os = "none"))]
 use parking_lot::Mutex;
+#[cfg(target_os = "none")]
+use trames_shared::sync::Mutex;
+use trames_shared::{collections::CatalogMap, state::Catalog};
+
 #[derive(Default)]
 pub(crate) struct Hub {
-    active: AtomicUsize,
+    active: AtomicBool,
     block_rings: AtomicUsize,
-    sockets: Mutex<Vec<Weak<Receiver>>>,
+    sockets: Catalog<CatalogMap<usize, Weak<Receiver>>>,
 }
 impl Hub {
+    // Registration never owns a socket or a namespace. Pin the current
+    // receivers, then retire blocks and run filters outside the catalog.
+    fn listeners(&self) -> Vec<Arc<Receiver>> {
+        self.sockets
+            .inspect(|s| s.iter().filter_map(|(_, r)| r.upgrade()).collect())
+    }
+    fn register(&self, receiver: &Arc<Receiver>) {
+        let weak = Arc::downgrade(receiver);
+        self.sockets.edit_and_publish(
+            |s| {
+                s.insert(weak.as_ptr().addr(), weak.clone());
+            },
+            |_| self.active.store(true, Relaxed),
+        );
+    }
+    fn unregister(&self, receiver: &Arc<Receiver>) {
+        let key = Arc::as_ptr(receiver).addr();
+        self.sockets.edit_and_publish(
+            |s| {
+                s.remove(&key);
+            },
+            |s| self.active.store(!s.is_empty(), Relaxed),
+        );
+    }
     pub fn block_delay(&self) -> Option<Duration> {
         if self.block_rings.load(Relaxed) == 0 {
             return None;
         }
-        self.sockets
-            .lock()
-            .iter()
-            .filter_map(Weak::upgrade)
-            .filter_map(|r| r.state.lock().ring.as_ref()?.block_deadline())
+        self.listeners()
+            .into_iter()
+            .filter_map(|r| r.state_guard().ring.as_ref()?.block_deadline())
             .min()
             .map(|d| d.saturating_duration_since(trames_shared::time::Instant::now()))
     }
@@ -28,8 +55,8 @@ impl Hub {
             return;
         }
         let now = trames_shared::time::Instant::now();
-        for r in self.sockets.lock().iter().filter_map(Weak::upgrade) {
-            let mut s = r.state.lock();
+        for r in self.listeners() {
+            let mut s = r.state_guard();
             let losing = s.dropped != 0;
             if s.ring
                 .as_mut()
@@ -41,16 +68,10 @@ impl Hub {
         }
     }
     pub fn link_wakes(&self, wakes: &mut Vec<Arc<trames_shared::Readiness>>) {
-        wakes.extend(
-            self.sockets
-                .lock()
-                .iter()
-                .filter_map(Weak::upgrade)
-                .map(|r| r.readiness.clone()),
-        );
+        wakes.extend(self.listeners().into_iter().map(|r| r.readiness.clone()));
     }
     pub fn active(&self) -> bool {
-        self.active.load(Relaxed) != 0
+        self.active.load(Relaxed)
     }
     pub fn observe(
         &self,
@@ -101,17 +122,11 @@ impl Hub {
         } else {
             frame.ingress_type(frame.destination() == device.mac) as u8
         };
-        let sockets: Vec<_> = self
-            .sockets
-            .lock()
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect();
-        for socket in sockets {
+        for socket in self.listeners() {
             if sender.is_some_and(|r| core::ptr::eq(r, Arc::as_ptr(&socket))) {
                 continue;
             }
-            let mut state = socket.state.lock();
+            let mut state = socket.state_guard();
             if state.protocol == 0
                 || state.protocol != 3 && state.protocol != protocol
                 || state.index != 0 && state.index != device.index
@@ -226,15 +241,29 @@ struct State {
     dropped: u32,
 }
 pub(crate) struct Receiver {
+    hub: Arc<Hub>,
     kind: u32,
     state: Mutex<State>,
     readiness: Arc<trames_shared::Readiness>,
     protocol_changed: Arc<trames_shared::Readiness>,
 }
+impl Receiver {
+    fn state_guard(&self) -> impl core::ops::DerefMut<Target = State> + '_ {
+        #[cfg(not(target_os = "none"))]
+        {
+            self.state.lock()
+        }
+        #[cfg(target_os = "none")]
+        {
+            self.state
+                .lock()
+                .expect("packet receiver requires network admission")
+        }
+    }
+}
 pub(super) struct Socket {
     namespace: Arc<netlink::Namespace>,
     kind: u32,
-    hub: Arc<Hub>,
     receiver: Arc<Receiver>,
 }
 impl core::ops::Deref for Socket {
@@ -279,8 +308,8 @@ impl Socket {
         let socket = Arc::new(Self {
             namespace,
             kind,
-            hub: hub.clone(),
             receiver: Arc::new(Receiver {
+                hub: hub.clone(),
                 kind,
                 state: Mutex::new(State {
                     memberships: Default::default(),
@@ -307,11 +336,7 @@ impl Socket {
                 protocol_changed,
             }),
         });
-        let mut registry = hub.sockets.lock();
-        registry.retain(|s| s.strong_count() != 0);
-        registry.push(Arc::downgrade(&socket.receiver));
-        hub.active.fetch_add(1, Relaxed);
-        drop(registry);
+        hub.register(&socket.receiver);
         Ok(socket)
     }
     pub fn bind_bytes(&self, a: &[u8]) -> Result<()> {
@@ -327,7 +352,7 @@ impl Socket {
                 return Err(NetError(95));
             }
         }
-        let mut s = self.state.lock();
+        let mut s = self.state_guard();
         s.index = index;
         if protocol != 0 {
             s.protocol = protocol;
@@ -336,7 +361,7 @@ impl Socket {
     }
     pub fn local_bytes(&self) -> Result<Vec<u8>> {
         let (index, protocol) = {
-            let s = self.state.lock();
+            let s = self.state_guard();
             (s.index, s.protocol)
         };
         let d = self
@@ -373,7 +398,7 @@ impl Socket {
         let (index, protocol) = if let Some(a) = destination {
             decode(a)?
         } else {
-            let s = self.state.lock();
+            let s = self.state_guard();
             (s.index, s.protocol)
         };
         if index == 0 {
@@ -429,14 +454,14 @@ impl Socket {
         Ok(bytes.len())
     }
     pub fn last_packet_ns(&self) -> Result<u64> {
-        self.state.lock().last_packet_ns.ok_or(NetError(2))
+        self.state_guard().last_packet_ns.ok_or(NetError(2))
     }
     pub fn recv(&self, count: usize, flags: u32) -> Result<Received> {
         if flags & !(MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT) != 0 {
             return Err(NetError(95));
         }
         self.namespace.root_stack()?.fabric().tick();
-        let mut s = self.state.lock();
+        let mut s = self.state_guard();
         let (packet, address, stamp) = s.queue.front().ok_or(NetError(11))?;
         let stamp = *stamp;
         let n = count.min(packet.len());
@@ -465,7 +490,7 @@ impl Socket {
     pub fn poll(&self, events: u16) -> Result<u16> {
         self.namespace.root_stack()?.fabric().tick();
         let (index, ready) = {
-            let s = self.state.lock();
+            let s = self.state_guard();
             (
                 s.index,
                 4 | if !s.queue.is_empty() || s.ring.as_ref().is_some_and(|r| r.readable()) {
@@ -495,13 +520,13 @@ impl Socket {
             .map(|s| s.fabric().next_wait())
     }
     pub fn poll_epoch(&self) -> [u64; 2] {
-        [self.state.lock().epoch, 0]
+        [self.state_guard().epoch, 0]
     }
     pub fn subscribe(&self, s: &Arc<trames_shared::IoSignal>) -> trames_shared::IoSubscription {
         self.readiness.subscribe(s)
     }
     pub fn set_filter(&self, bytes: Option<&[u8]>) -> Result<()> {
-        let mut s = self.state.lock();
+        let mut s = self.state_guard();
         if s.locked {
             return Err(NetError(1));
         }
@@ -513,7 +538,7 @@ impl Socket {
         Ok(())
     }
     pub fn statistics(&self, capacity: usize, writable: usize) -> Result<([u8; 12], usize)> {
-        let mut s = self.state.lock();
+        let mut s = self.state_guard();
         let size = capacity.min(if s.version == 2 { 12 } else { 8 });
         if writable < size {
             return Err(NetError(14));
@@ -538,8 +563,7 @@ impl Socket {
         if offset != 0 || !shared {
             return Err(NetError(22));
         }
-        self.state
-            .lock()
+        self.state_guard()
             .ring
             .as_ref()
             .ok_or(NetError(22))?
@@ -547,11 +571,11 @@ impl Socket {
     }
     pub fn set_option_bytes(&self, level: u32, name: u32, bytes: &[u8]) -> Result<()> {
         if (level, name) == (1, 13) {
-            self.state.lock().linger = crate::parse_linger(bytes)?;
+            self.state_guard().linger = crate::parse_linger(bytes)?;
             return Ok(());
         }
         if (level, name) == (263, 5) {
-            let mut s = self.state.lock();
+            let mut s = self.state_guard();
             if s.ring.as_ref().is_some_and(|r| r.mapped()) {
                 return Err(NetError(16));
             }
@@ -589,7 +613,7 @@ impl Socket {
                 return Err(NetError(22));
             }
             let key = (index, kind, bytes[8..14].try_into().unwrap());
-            let mut s = self.state.lock();
+            let mut s = self.state_guard();
             if name == 1 {
                 *s.memberships.entry(key).or_default() += 1;
             } else {
@@ -615,7 +639,7 @@ impl Socket {
         )
     }
     pub fn set_option(&self, level: u32, name: u32, value: i32) -> Result<()> {
-        let mut s = self.state.lock();
+        let mut s = self.state_guard();
         match (level, name) {
             (1, 8) => s.buffer = crate::socket_buffer_size(name, value),
             (1, 7) => s.send_buffer = crate::socket_buffer_size(name, value),
@@ -632,7 +656,7 @@ impl Socket {
         Ok(())
     }
     pub fn get_option(&self, level: u32, name: u32) -> Result<i32> {
-        let s = self.state.lock();
+        let s = self.state_guard();
         match (level, name) {
             (1, 3) => Ok(self.kind as i32),
             (1, 4) => Ok(0),
@@ -649,7 +673,7 @@ impl Socket {
         }
     }
     pub fn linger(&self) -> [u8; 8] {
-        crate::linger_bytes(self.state.lock().linger)
+        crate::linger_bytes(self.state_guard().linger)
     }
     pub fn address_size(&self) -> usize {
         20
@@ -681,10 +705,75 @@ impl Socket {
 }
 impl Drop for Socket {
     fn drop(&mut self) {
-        let s = self.state.lock();
-        if s.version == 2 && s.ring.is_some() {
+        // A packet observer may still own the receiver and its current
+        // loan. Retire membership immediately, without taking that loan.
+        self.hub.unregister(&self.receiver);
+    }
+}
+
+impl Drop for Receiver {
+    fn drop(&mut self) {
+        #[cfg(not(target_os = "none"))]
+        let state = self.state.get_mut();
+        #[cfg(target_os = "none")]
+        let state = self.state.get_mut().unwrap();
+        if state.version == 2 && state.ring.is_some() {
             self.hub.block_rings.fetch_sub(1, Relaxed);
         }
-        self.hub.active.fetch_sub(1, Relaxed);
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn final_packet_close_retires_membership_before_a_pinned_observer_finishes() {
+        let network = Network::managed_uplink(NetworkMode::Loopback).unwrap();
+        let socket = Socket::new(network.1.clone(), 2, 0x0800u16.to_be() as u32).unwrap();
+        let hub = socket.hub.clone();
+        socket
+            .set_option_bytes(263, 10, &2u32.to_le_bytes())
+            .unwrap();
+        let request: Vec<_> = [4096u32, 1, 256, 16, 20, 0, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        socket.set_option_bytes(263, 5, &request).unwrap();
+        let live = hub.listeners();
+        assert_eq!(live.len(), 1);
+        let state = live[0].state_guard();
+        drop(socket);
+        assert!(!hub.active());
+        assert!(hub.listeners().is_empty());
+        assert!(state.ring.is_some());
+        drop(state);
+        drop(live);
+        assert_eq!(hub.block_rings.load(Relaxed), 0);
+    }
+    #[test]
+    fn packet_registrations_are_independent_under_parallel_install_and_close() {
+        let network = Network::managed_uplink(NetworkMode::Loopback).unwrap();
+        let hub = network
+            .1
+            .graph
+            .read()
+            .unwrap()
+            .packet_hub(network.namespace_id());
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|threads| {
+            for _ in 0..8 {
+                threads.spawn(|| {
+                    let sockets: Vec<_> = (0..32)
+                        .map(|_| Socket::new(network.1.clone(), 2, 0).unwrap())
+                        .collect();
+                    barrier.wait();
+                    let count = hub.listeners().len();
+                    barrier.wait();
+                    drop(sockets);
+                    assert_eq!(count, 256);
+                });
+            }
+        });
+        assert!(!hub.active());
+        assert!(hub.listeners().is_empty());
     }
 }

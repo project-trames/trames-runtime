@@ -16,7 +16,7 @@ pub(super) struct Namespace {
     pub(crate) nft_packet_hooks: Cell<bool>,
     // Netlink sockets also pin the complete stack, not just link metadata.
     pub(crate) stack: trames_shared::Published<virtualnet::Network>,
-    pub(crate) graph: alloc::sync::Arc<std::sync::RwLock<crate::netdev::Topology>>,
+    pub(crate) graph: alloc::sync::Arc<trames_shared::sync::RwLock<crate::netdev::Topology>>,
     pub(crate) fabric: Arc<crate::protocol::Group>,
     pub(crate) driver: Arc<crate::protocol::Driver>,
     listeners: Arc<SharedState<Vec<Weak<Socket>>>>,
@@ -33,8 +33,9 @@ pub(super) struct Namespace {
 impl Default for Namespace {
     fn default() -> Self {
         let id = NEXT_NAMESPACE.fetch_add(1, Ordering::Relaxed);
-        let graph =
-            alloc::sync::Arc::new(std::sync::RwLock::new(crate::netdev::Topology::default()));
+        let graph = alloc::sync::Arc::new(trames_shared::sync::RwLock::new(
+            crate::netdev::Topology::default(),
+        ));
         let ip_settings = Arc::default();
         graph
             .write()
@@ -320,6 +321,14 @@ fn notify_request(
     }
 }
 impl Socket {
+    #[cfg(target_os = "none")]
+    pub(super) fn reserve_replies(
+        &self,
+        signal: &Arc<trames_shared::IoSignal>,
+    ) -> core::result::Result<trames_shared::sync::Reservation<'_>, trames_shared::IoSubscription>
+    {
+        self.replies.reserve_on(signal)
+    }
     pub fn new(
         namespace: Arc<Namespace>,
         _info: Option<NetworkInfo>,

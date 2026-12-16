@@ -764,3 +764,57 @@ fn hybrid_admission_covers_the_live_packet_path_and_keeps_native_tcp_independent
         .ok()
         .unwrap();
 }
+
+#[test]
+fn network_configuration_and_capture_wait_before_entering_the_packet_stack() {
+    struct Wake;
+    impl trames_shared::IoWake for Wake {
+        fn wake_io(&self, _: &Arc<trames_shared::IoSignal>) {}
+    }
+    let target: Arc<dyn trames_shared::IoWake> = Arc::new(Wake);
+    let signal = |id| trames_shared::IoSignal::new(id, Arc::downgrade(&target));
+    let net = Network::managed_uplink(NetworkMode::Loopback).unwrap();
+    let packet = net.socket(17, 2, 0x0800u16.to_be() as u32).unwrap();
+    let config = net.socket(16, 3, 0).unwrap();
+    let control = signal(1);
+    let data = signal(2);
+    let (configuration, receive) = net
+        .with_packet_path(&signal(3), |_| {
+            Ok(std::thread::scope(|threads| {
+                threads
+                    .spawn(|| {
+                        let a = config
+                            .with_control(&control, |_| panic!("premature link change"))
+                            .err()
+                            .unwrap();
+                        let b = packet
+                            .with_data(&data, |_| panic!("premature packet consume"))
+                            .err()
+                            .unwrap();
+                        assert!(!data.ready() && !control.ready());
+                        (a, b)
+                    })
+                    .join()
+                    .unwrap()
+            }))
+        })
+        .ok()
+        .unwrap()
+        .unwrap();
+    assert!(data.ready() && control.ready());
+    drop((configuration, receive));
+    control.reset();
+    data.reset();
+    config
+        .with_control(&control, |_| {
+            let _topology = net.1.graph.try_write().unwrap();
+        })
+        .ok()
+        .unwrap();
+    packet
+        .with_data(&data, |s| {
+            assert!(matches!(s.recv(80, MSG_DONTWAIT), Err(NetError(11))))
+        })
+        .ok()
+        .unwrap();
+}

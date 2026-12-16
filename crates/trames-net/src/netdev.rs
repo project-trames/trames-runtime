@@ -7,8 +7,8 @@ use core::{
     net::IpAddr, net::Ipv4Addr, net::Ipv6Addr, sync::atomic::AtomicBool, sync::atomic::AtomicU64,
     sync::atomic::Ordering::Relaxed,
 };
-use std::{sync::Mutex, sync::RwLock};
 use trames_shared::prelude::*;
+use trames_shared::sync::{Mutex, RwLock};
 /// The same loopback flag is shared by topology and its packet-stack view.
 /// This metadata does not publish packet/guest bytes.
 pub(crate) struct Loopback(AtomicBool);
