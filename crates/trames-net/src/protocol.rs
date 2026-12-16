@@ -16,6 +16,9 @@ impl Group {
         drop(self.state.set(candidate));
         self.state.get().expect("published fabric")
     }
+    pub fn installed(&self) -> Option<&Fabric> {
+        self.state.get()
+    }
     pub fn fabric(&self) -> Result<&Fabric> {
         match self.state.get() {
             Some(f) => Ok(f),

@@ -477,8 +477,11 @@ impl Socket {
             98
         }))
     }
+    // Port ownership lives on the fabric node. Keep that object's custody
+    // from conflict detection through publishing handles and socket metadata.
+    // A separate bind lock would invert the order for an admitted caller.
     pub fn bind(&self, a: SocketAddr) -> Result<()> {
-        let _binding = self.network.0.binding.lock();
+        let _binding = self.network.0.fabric.0.transaction();
         if let SocketAddr::V6(mut scoped) = a {
             let multicast_scope = self.family == 10
                 && self.kind == 2
@@ -523,7 +526,7 @@ impl Socket {
             .is_some_and(|view| view.ip_settings.get(crate::IpSysctl::Ipv6NonlocalBind) != 0)
     }
     pub(super) fn ensure_bound(&self) -> Result<()> {
-        let _binding = self.network.0.binding.lock();
+        let _binding = self.network.0.fabric.0.transaction();
         if self.state.borrow().bound.is_some() {
             return Ok(());
         }
@@ -789,7 +792,7 @@ impl Socket {
             }
         };
         let shared = self.state.borrow().shared_tcp_binding;
-        let _binding = shared.then(|| self.network.0.binding.lock());
+        let _binding = shared.then(|| self.network.0.fabric.0.transaction());
         if shared && !self.port_free(bound, PortUse::Listen) {
             return Err(NetError(98));
         }
@@ -949,7 +952,6 @@ impl Socket {
         if self.kind != 2 {
             return Err(NetError(97));
         }
-        let _binding = self.network.0.binding.lock();
         let mut fabric = self.network.0.fabric.0.borrow_mut();
         let node = fabric
             .nodes
@@ -1053,7 +1055,9 @@ impl Socket {
             s.connection = Connection::Connected;
             return Ok(());
         }
-        let binding = bound.is_none().then(|| self.network.0.binding.lock());
+        let binding = bound
+            .is_none()
+            .then(|| self.network.0.fabric.0.transaction());
         if binding.is_some() {
             self.fabric().tick();
         }
@@ -2686,7 +2690,6 @@ impl Socket {
         if self.kind != 4 && self.network.0.routing.get().is_none() {
             return Err(NetError(95));
         }
-        let _binding = self.network.0.binding.lock();
         let mut fabric = self.network.0.fabric.0.borrow_mut();
         let node = fabric
             .nodes

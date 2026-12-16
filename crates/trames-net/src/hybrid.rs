@@ -52,10 +52,9 @@ pub(super) struct Socket {
     uid: Cell<u32>,
     path: Cell<Path>,
     poll_revision: Cell<u64>,
-    bound: Cell<Option<SocketAddr>>,
+    bound: trames_shared::Published<SocketAddr>,
     peer: Cell<Option<SocketAddr>>,
     listening: Cell<bool>,
-    automatic_binding: parking_lot::Mutex<()>,
     options: native::SavedOptions,
 }
 impl Socket {
@@ -79,10 +78,9 @@ impl Socket {
             uid: Cell::new(0),
             path: Cell::new(Path::Idle),
             poll_revision: Cell::new(0),
-            bound: Cell::new(None),
+            bound: trames_shared::Published::new(),
             peer: Cell::new(None),
             listening: Cell::new(false),
-            automatic_binding: parking_lot::Mutex::new(()),
             options: Default::default(),
         }))
     }
@@ -146,7 +144,7 @@ impl Socket {
         s.set_owner_uid(self.uid.get());
         self.options
             .replay(|level, name, value| s.set_option_bytes(level, name, value))?;
-        if let Some(bound) = self.bound.get() {
+        if let Some(&bound) = self.bound.get() {
             s.bind(bound)?;
         }
         *branch = Some(s.clone());
@@ -156,14 +154,14 @@ impl Socket {
         if self.kind == 2 && self.bound.get().is_none() {
             if let Ok(a) = native.local_addr() {
                 if a.port() != 0 {
-                    self.bound.set(Some(SocketAddr::new(
+                    let _ = self.bound.set(SocketAddr::new(
                         if self.family == 2 {
                             core::net::Ipv4Addr::UNSPECIFIED.into()
                         } else {
                             core::net::Ipv6Addr::UNSPECIFIED.into()
                         },
                         a.port(),
-                    )));
+                    ));
                 }
             }
         }
@@ -200,6 +198,7 @@ impl Socket {
         let bound = self
             .bound
             .get()
+            .copied()
             .or_else(|| {
                 self.native
                     .borrow()
@@ -337,7 +336,7 @@ impl Socket {
         if self.internal(address.ip()) {
             let guest = self.guest()?;
             guest.bind(address)?;
-            self.bound.set(Some(guest.local_addr()?));
+            let _ = self.bound.set(guest.local_addr()?);
             self.path.set(Path::Guest);
             return Ok(());
         }
@@ -355,7 +354,7 @@ impl Socket {
                     .update(|revision| revision.wrapping_add(1));
                 return Err(error);
             }
-            self.bound.set(Some(native.local_addr()?));
+            let _ = self.bound.set(native.local_addr()?);
             self.path.set(Path::Both);
             return Ok(());
         }
@@ -378,7 +377,7 @@ impl Socket {
         } else {
             self.path.set(Path::Native);
         }
-        self.bound.set(Some(actual));
+        let _ = self.bound.set(actual);
         Ok(())
     }
     pub fn listen(&self, backlog: u32) -> Result<()> {
@@ -470,6 +469,15 @@ impl Socket {
             self.native()?.shutdown(how)
         }
     }
+    pub(super) fn can_use_fabric(&self) -> bool {
+        self.kind != 1 || matches!(self.path.get(), Path::Guest | Path::Both)
+    }
+    // The first datagram may publish both a real and a virtual port.
+    // Only that transition needs the original socket's exclusive turn.
+    // Once published the logical binding is retained until final close.
+    pub(super) fn may_bind(&self) -> bool {
+        self.kind == 2 && self.bound.get().is_none() && self.path.get() != Path::Guest
+    }
     pub fn send(&self, bytes: &[u8], flags: u32, address: Option<SocketAddr>) -> Result<usize> {
         self.send_control(bytes, flags, address, Default::default())
     }
@@ -492,18 +500,15 @@ impl Socket {
                 return s.send_control(bytes, flags, address.or(self.peer.get()), info);
             }
             if self.bound.get().is_none() {
-                let _binding = self.automatic_binding.lock();
-                if self.bound.get().is_none() {
-                    let wildcard = SocketAddr::new(
-                        if self.family == 2 {
-                            core::net::Ipv4Addr::UNSPECIFIED.into()
-                        } else {
-                            core::net::Ipv6Addr::UNSPECIFIED.into()
-                        },
-                        0,
-                    );
-                    self.bind(wildcard)?;
-                }
+                let wildcard = SocketAddr::new(
+                    if self.family == 2 {
+                        core::net::Ipv4Addr::UNSPECIFIED.into()
+                    } else {
+                        core::net::Ipv6Addr::UNSPECIFIED.into()
+                    },
+                    0,
+                );
+                self.bind(wildcard)?;
             }
             self.path.set(Path::Both);
             return s.send_control(bytes, flags, address.or(self.peer.get()), info);

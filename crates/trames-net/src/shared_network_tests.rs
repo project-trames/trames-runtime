@@ -563,3 +563,204 @@ fn inet_inode_snapshots_retain_each_original_description_until_last_close() {
     drop(pinned);
     assert!(net.inet_inodes().is_empty());
 }
+
+#[test]
+fn admitted_binding_waits_for_the_fabric_before_any_port_change() {
+    struct Wake;
+    impl trames_shared::IoWake for Wake {
+        fn wake_io(&self, _: &Arc<trames_shared::IoSignal>) {}
+    }
+    let target: Arc<dyn trames_shared::IoWake> = Arc::new(Wake);
+    let signal = |id| trames_shared::IoSignal::new(id, Arc::downgrade(&target));
+    let owner = signal(1);
+    let control = signal(2);
+    let data = signal(3);
+    let fabric = Fabric::new().unwrap();
+    let network = Network::virtual_network(&fabric, 2, NetworkMode::Full).unwrap();
+    let first = network.socket(2, 2, 0).unwrap();
+    let second = network.socket(2, 2, 0).unwrap();
+    let address = "127.0.0.1:38999".parse().unwrap();
+    let (binding, send) = first
+        .with_data(&owner, |_| {
+            std::thread::scope(|threads| {
+                threads
+                    .spawn(|| {
+                        let binding = second
+                            .with_control(&control, |_| panic!("binding ran before admission"))
+                            .err()
+                            .unwrap();
+                        let send = second
+                            .with_data(&data, |_| panic!("send ran before admission"))
+                            .err()
+                            .unwrap();
+                        assert!(!control.ready() && !data.ready());
+                        (binding, send)
+                    })
+                    .join()
+                    .unwrap()
+            })
+        })
+        .ok()
+        .unwrap();
+    assert!(control.ready() && data.ready());
+    drop((binding, send));
+    control.reset();
+    data.reset();
+    assert_eq!(second.local_addr().unwrap().port(), 0);
+    second
+        .with_control(&control, |socket| socket.bind(address))
+        .ok()
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.bind(address), Err(NetError(98)));
+    first
+        .with_data(&data, |socket| socket.send(b"retry", 0, Some(address)))
+        .ok()
+        .unwrap()
+        .unwrap();
+    let packet = second.recv(10, 0).unwrap();
+    assert_eq!(packet.data, b"retry");
+    assert!(matches!(second.recv(10, 0), Err(NetError(11))));
+}
+
+#[test]
+fn namespace_first_use_publishes_one_live_node_until_last_close() {
+    let network = Network::new(NetworkMode::Loopback);
+    let fabric = network.1.fabric.fabric().unwrap().clone();
+    assert_eq!(fabric.stats().environments, 0);
+    let gate = Barrier::new(8);
+    std::thread::scope(|threads| {
+        for _ in 0..8 {
+            threads.spawn(|| {
+                gate.wait();
+                let stack = network.1.root_stack().unwrap();
+                assert!(stack.fabric().same(&fabric));
+                assert_eq!(fabric.stats().environments, 1);
+            });
+        }
+    });
+    let child = network.isolated().unwrap();
+    assert_eq!(fabric.stats().environments, 2);
+    let keep = network.socket(16, 3, 0).unwrap();
+    drop(network);
+    assert_eq!(fabric.stats().environments, 2);
+    drop(keep);
+    assert_eq!(fabric.stats().environments, 1);
+    drop(child);
+    assert_eq!(fabric.stats().environments, 0);
+}
+
+#[test]
+fn hybrid_first_datagrams_share_one_port_across_send_interfaces() {
+    let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    receiver
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let address = receiver.local_addr().unwrap();
+    let network = Network::new(NetworkMode::Full);
+    let sender = network.socket(2, 2, 0).unwrap();
+    assert!(sender.may_bind());
+    let gate = Barrier::new(8);
+    std::thread::scope(|scope| {
+        for id in 0u8..8 {
+            let gate = &gate;
+            let sender = &sender;
+            scope.spawn(move || {
+                gate.wait();
+                let result = if id % 2 == 0 {
+                    sender.send(&[id], 0, Some(address))
+                } else {
+                    sender.send_datagram(&[id], 0, Some(address), Default::default())
+                };
+                assert_eq!(result, Ok(1));
+            });
+        }
+    });
+    assert!(!sender.may_bind());
+    let port = sender.local_addr().unwrap().port();
+    let mut seen = 0u8;
+    for _ in 0..8 {
+        let mut byte = [0];
+        let (n, source) = receiver.recv_from(&mut byte).unwrap();
+        assert_eq!((n, source.port()), (1, port));
+        seen |= 1 << byte[0];
+    }
+    assert_eq!(seen, 255);
+}
+
+#[test]
+fn hybrid_admission_covers_the_live_packet_path_and_keeps_native_tcp_independent() {
+    struct Wake;
+    impl trames_shared::IoWake for Wake {
+        fn wake_io(&self, _: &Arc<trames_shared::IoSignal>) {}
+    }
+    let owner: Arc<dyn trames_shared::IoWake> = Arc::new(Wake);
+    let signal = |id| trames_shared::IoSignal::new(id, Arc::downgrade(&owner));
+    let first = signal(1);
+    let contender = signal(2);
+    let net = Network::new(NetworkMode::Full);
+    let socket = net.socket(2, 2, 0).unwrap();
+    let stream = net.socket(2, 1, 0).unwrap();
+    let lazy = net.socket(2, 2, 0).unwrap();
+    let pending = signal(4);
+    let waiting = net
+        .with_packet_path(&first, |_| {
+            Ok(std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let subscription = lazy
+                            .with_control(&pending, |_| panic!("premature first bind"))
+                            .err()
+                            .unwrap();
+                        assert!(!pending.ready());
+                        assert!(net.1.stack.get().is_none());
+                        subscription
+                    })
+                    .join()
+                    .unwrap()
+            }))
+        })
+        .ok()
+        .unwrap()
+        .unwrap();
+    assert!(pending.ready());
+    drop(waiting);
+    assert_eq!(lazy.local_addr().unwrap().port(), 0);
+    socket
+        .with_control(&first, |s| s.bind("0.0.0.0:0".parse().unwrap()))
+        .ok()
+        .unwrap()
+        .unwrap();
+    let fabric = net.1.stack.get().unwrap().fabric();
+    let wait = fabric
+        .with_admission(&first, || {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let wait = socket
+                            .with_data(&contender, |_| panic!("busy fabric"))
+                            .err()
+                            .unwrap();
+                        stream
+                            .with_data(&signal(3), |s| assert!(s.direct_control().is_some()))
+                            .ok()
+                            .unwrap();
+                        assert!(!contender.ready());
+                        wait
+                    })
+                    .join()
+                    .unwrap()
+            })
+        })
+        .ok()
+        .unwrap();
+    assert!(contender.ready());
+    drop(wait);
+    contender.reset();
+    socket
+        .with_data(&contender, |s| {
+            assert_ne!(s.local_addr().unwrap().port(), 0)
+        })
+        .ok()
+        .unwrap();
+}

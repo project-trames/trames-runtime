@@ -172,6 +172,15 @@ struct Scope<T: AfterUnlock + 'static> {
     permit: Option<trames_shared::Admission<Body<T>>>,
     outer: bool,
 }
+impl<T: AfterUnlock> Scope<T> {
+    fn begin(mut body: trames_shared::OwnedWrite<Body<T>>) -> Self {
+        let outer = core::mem::replace(&mut body.scoped, true);
+        Self {
+            permit: Some(body.into_admission()),
+            outer,
+        }
+    }
+}
 impl<T: AfterUnlock> Drop for Scope<T> {
     fn drop(&mut self) {
         let mut body = self.permit.take().unwrap().write();
@@ -202,13 +211,18 @@ impl<T: AfterUnlock> FabricState<T> {
     where
         T: 'static,
     {
-        let mut body = self.0.admit_on(signal)?.write();
-        let outer = core::mem::replace(&mut body.scoped, true);
-        let _scope = Scope {
-            permit: Some(body.into_admission()),
-            outer,
-        };
+        let _scope = Scope::begin(self.0.admit_on(signal)?.write());
         Ok(f())
+    }
+    /// Keep custody, never a borrow, between the steps of one synchronous
+    /// operation. Guest entry first obtains nonblocking admission. Hosted
+    /// callers can also enter directly. The outer scope delivers all wakes.
+    #[must_use]
+    pub fn transaction(&self) -> impl Drop + '_
+    where
+        T: 'static,
+    {
+        Scope::begin(self.0.write_owned())
     }
     pub fn borrow(&self) -> FabricGuard<'_, T> {
         FabricGuard(Some(self.0.borrow_mut()))
@@ -265,6 +279,10 @@ mod tests {
                     })
                     .ok()
                     .unwrap();
+                {
+                    let _nested = state.transaction();
+                    let _read = state.borrow();
+                }
                 assert!(!completed.load(Ordering::Relaxed));
                 Err::<(), _>(5)
             })

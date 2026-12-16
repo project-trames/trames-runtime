@@ -26,7 +26,6 @@ pub(super) struct Namespace {
     // Held by every live socket via its namespace. The VFS owns ucounts
     // policy; standalone networks have no synthetic namespace quota.
     _owner: Option<Arc<dyn Send + Sync>>,
-    stack_init: parking_lot::Mutex<()>,
     live: Cell<usize>,
     next: Cell<u32>,
     ports: SharedState<BTreeSet<(u32, u32)>>,
@@ -58,7 +57,6 @@ impl Default for Namespace {
             ping_range: Cell::new([0, i32::MAX as u32]),
             ip_settings,
             _owner: None,
-            stack_init: parking_lot::Mutex::new(()),
             live: Cell::new(0),
             next: Cell::new(0),
             ports: SharedState::default(),
@@ -123,32 +121,10 @@ impl Namespace {
         if let Some(stack) = self.stack.get() {
             return Ok(stack.clone());
         }
-        let _initialization = self.stack_init.lock();
-        if let Some(stack) = self.stack.get() {
-            return Ok(stack.clone());
-        }
-        let n = self.native.get().ok_or(NetError(95))?;
-        let fabric = self.fabric.fabric()?;
-        let view = crate::netdev::View {
-            graph: self.graph.clone(),
-            namespace: self.id(),
-            ip_settings: self.ip_settings.clone(),
-        };
-        let stack = fabric.dynamic_environment(
-            n.mode(),
-            view,
-            self.loopback
-                .clone()
-                .unwrap_or_else(|| Arc::new(crate::netdev::Loopback::new(true))),
-        )?;
-        fabric.bind_driver(&self.fabric.changed);
-        self.stack
-            .set(stack.clone())
-            .ok()
-            .expect("root stack initialized under namespace gate");
-        drop(_initialization);
-        self.fabric.changed.notify_atomic();
-        Ok(stack)
+        self.initialize_stack(self.native.get().ok_or(NetError(95))?.mode())
+    }
+    pub(super) fn initialize_stack(&self, mode: NetworkMode) -> Result<virtualnet::Network> {
+        self.fabric.fabric()?.dynamic_environment(mode, self)
     }
     pub fn id(&self) -> u64 {
         self.id

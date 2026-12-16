@@ -233,7 +233,6 @@ struct NamespaceData {
     live: Arc<Quota>,
     ephemeral_port: Cell<u16>,
     standalone_ports: trames_kernel_net::PortSettings,
-    binding: parking_lot::Mutex<()>,
     finished: Cell<bool>,
     isolated: Cell<bool>,
     loopback_up: alloc::sync::Arc<crate::netdev::Loopback>,
@@ -694,14 +693,7 @@ impl Fabric {
         Ok(())
     }
     pub(crate) fn bind_driver(&self, changed: &Arc<trames_shared::Readiness>) {
-        let mut inner = self.0.borrow_mut();
-        if !inner
-            .drivers
-            .iter()
-            .any(|d| d.as_ptr() == Arc::as_ptr(changed))
-        {
-            inner.drivers.push(Arc::downgrade(changed));
-        }
+        self.0.borrow_mut().bind_driver(changed);
     }
     /// Admit one synchronous operation on the original fabric. On contention
     /// retain only the subscription and retry the whole operation when woken.
@@ -903,7 +895,6 @@ impl Fabric {
                 live: Arc::default(),
                 ephemeral_port: Cell::new(0),
                 standalone_ports: Default::default(),
-                binding: parking_lot::Mutex::new(()),
                 finished: Cell::new(false),
                 isolated: Cell::new(false),
                 loopback_up: alloc::sync::Arc::new(crate::netdev::Loopback::new(true)),
@@ -918,45 +909,67 @@ impl Fabric {
     pub(super) fn dynamic_environment(
         &self,
         mode: NetworkMode,
-        routing: crate::netdev::View,
-        loopback_up: alloc::sync::Arc<crate::netdev::Loopback>,
+        namespace: &crate::netlink::Namespace,
     ) -> Result<Network> {
+        // All contenders have selected the same group fabric. Check the
+        // original namespace under node ownership before allocating a key.
         let mut i = self.0.borrow_mut();
+        if let Some(existing) = namespace.stack.get() {
+            return Ok(existing.clone());
+        }
+        let routing = crate::netdev::View {
+            graph: namespace.graph.clone(),
+            namespace: namespace.id(),
+            ip_settings: namespace.ip_settings.clone(),
+        };
+        let loopback_up = namespace
+            .loopback
+            .clone()
+            .unwrap_or_else(|| Arc::new(crate::netdev::Loopback::new(true)));
         let key = i.next_node;
-        i.next_node = i.next_node.checked_add(1).ok_or(NetError(28))?;
+        let next = key.checked_add(1).ok_or(NetError(28))?;
         let mut node = make_node(2, i.now())?;
         node.set_ip_settings(&routing.ip_settings);
-        let ns = Arc::new(Namespace {
-            data: Arc::new(NamespaceData {
-                fabric: self.clone(),
-                key,
-                info: NetworkInfo {
-                    id: 2,
-                    ipv4: Ipv4Addr::UNSPECIFIED,
-                    ipv6: Ipv6Addr::UNSPECIFIED,
-                    gateway4: Ipv4Addr::UNSPECIFIED,
-                    gateway6: Ipv6Addr::UNSPECIFIED,
-                    mtu: 1500,
-                    prefix4: 0,
-                    prefix6: 0,
-                },
-                mode,
-                live: Arc::default(),
-                ephemeral_port: Cell::new(0),
-                standalone_ports: Default::default(),
-                binding: parking_lot::Mutex::new(()),
-                finished: Cell::new(false),
-                isolated: Cell::new(true),
-                loopback_up,
-                managed_uplink: routing.managed_uplink(),
-                routing: trames_shared::Published::from(routing),
-            }),
+        // Complete fallible setup before constructing a namespace whose
+        // destructor would enter this same fabric on an error path.
+        let data = Arc::new(NamespaceData {
+            fabric: self.clone(),
+            key,
+            info: NetworkInfo {
+                id: 2,
+                ipv4: Ipv4Addr::UNSPECIFIED,
+                ipv6: Ipv6Addr::UNSPECIFIED,
+                gateway4: Ipv4Addr::UNSPECIFIED,
+                gateway6: Ipv6Addr::UNSPECIFIED,
+                mtu: 1500,
+                prefix4: 0,
+                prefix6: 0,
+            },
+            mode,
+            live: Arc::default(),
+            ephemeral_port: Cell::new(0),
+            standalone_ports: Default::default(),
+            finished: Cell::new(false),
+            isolated: Cell::new(true),
+            loopback_up,
+            managed_uplink: routing.managed_uplink(),
+            routing: trames_shared::Published::from(routing),
         });
-        node.owner = Arc::downgrade(&ns.data);
+        node.owner = Arc::downgrade(&data);
         node.iface.set_any_ip(true);
         node.configure_dynamic()?;
+        let ns = Arc::new(Namespace { data });
+        i.next_node = next;
         i.nodes.insert(key, node);
-        Ok(Network(ns))
+        i.bind_driver(&namespace.fabric.changed);
+        let stack = Network(ns);
+        namespace
+            .stack
+            .set(stack.clone())
+            .ok()
+            .expect("exclusive node publication");
+        i.driver_dirty = true;
+        Ok(stack)
     }
     pub(super) fn tick(&self) {
         let mut inner = self.0.borrow_mut();
@@ -1025,6 +1038,16 @@ impl crate::shared_state::AfterUnlock for Inner {
     }
 }
 impl Inner {
+    fn bind_driver(&mut self, changed: &Arc<trames_shared::Readiness>) {
+        if !self
+            .drivers
+            .iter()
+            .any(|d| d.as_ptr() == Arc::as_ptr(changed))
+        {
+            self.drivers.push(Arc::downgrade(changed));
+        }
+    }
+
     fn uplink_changed(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         self.driver_dirty = true;

@@ -160,6 +160,20 @@ impl Network {
         self.1.notify(changes);
         Ok(())
     }
+    /// Admit the original packet stack before a namespace operation which
+    /// may create its first route, tunnel or virtual socket. Construction can
+    /// fail independently of contention. Native-only callers skip this path.
+    pub fn with_packet_path<R>(
+        &self,
+        signal: &Arc<trames_shared::IoSignal>,
+        run: impl FnOnce(&Self) -> Result<R>,
+    ) -> core::result::Result<Result<R>, trames_shared::IoSubscription> {
+        let fabric = match self.1.fabric.fabric() {
+            Ok(fabric) => fabric,
+            Err(error) => return Ok(Err(error)),
+        };
+        fabric.with_admission(signal, || run(self))
+    }
     /// Trusted embedder test/service mapping; never reachable from a guest syscall.
     pub fn map_host_ip(
         &self,
@@ -257,26 +271,9 @@ impl Network {
             Backend::Native(n) => n.mode(),
             Backend::Virtual(n) => n.mode(),
         };
-        let fabric = self.1.fabric.fabric()?;
-        let loopback = alloc::sync::Arc::new(netdev::Loopback::new(false));
-        let namespace = Arc::new(self.1.isolated(loopback.clone(), owner));
-        let view = netdev::View {
-            graph: namespace.graph.clone(),
-            namespace: namespace.id(),
-            ip_settings: namespace.ip_settings.clone(),
-        };
-        let stack = fabric.dynamic_environment(mode, view, loopback)?;
-        fabric.bind_driver(&namespace.fabric.changed);
-        namespace
-            .stack
-            .set(stack.clone())
-            .ok()
-            .expect("new namespace stack");
-        stack.attach_routing(netdev::View {
-            graph: namespace.graph.clone(),
-            namespace: namespace.id(),
-            ip_settings: namespace.ip_settings.clone(),
-        })?;
+        let loopback = Arc::new(netdev::Loopback::new(false));
+        let namespace = Arc::new(self.1.isolated(loopback, owner));
+        let stack = namespace.initialize_stack(mode)?;
         namespace.nft_packet_hooks.set(true);
         Ok(Self(Backend::Virtual(stack), namespace))
     }
@@ -630,7 +627,11 @@ impl Socket {
         signal: &Arc<trames_shared::IoSignal>,
         run: impl FnOnce(&Self) -> R,
     ) -> core::result::Result<R, trames_shared::IoSubscription> {
-        self.operation.with_data(signal, || run(self))
+        if self.may_bind() {
+            return self.with_control(signal, run);
+        }
+        self.operation
+            .with_data(signal, || self.with_transport(signal, false, run))?
     }
     /// Exclusive control turns include bind, connect, option and ownership
     /// changes. The closure returns before a task can give up its stack.
@@ -639,7 +640,43 @@ impl Socket {
         signal: &Arc<trames_shared::IoSignal>,
         run: impl FnOnce(&Self) -> R,
     ) -> core::result::Result<R, trames_shared::IoSubscription> {
-        self.operation.with_control(signal, || run(self))
+        self.operation
+            .with_control(signal, || self.with_transport(signal, true, run))?
+    }
+    // A control turn can move an idle socket onto an existing fabric.
+    // UDP can also select a different route for each datagram. A native
+    // stream's ordinary reads/writes never join this transaction. The
+    // scheduler uses Network::with_packet_path for first group creation.
+    fn with_transport<R>(
+        &self,
+        signal: &Arc<trames_shared::IoSignal>,
+        control: bool,
+        run: impl FnOnce(&Self) -> R,
+    ) -> core::result::Result<R, trames_shared::IoSubscription> {
+        match &self.backend {
+            SocketBackend::Virtual(socket) => {
+                return socket.fabric().with_admission(signal, || run(self))
+            }
+            SocketBackend::Hybrid(socket) if control || socket.can_use_fabric() => {
+                if let Some(fabric) = self.namespace.fabric.installed() {
+                    return fabric.with_admission(signal, || run(self));
+                }
+            }
+            _ => {}
+        }
+        Ok(run(self))
+    }
+    fn may_bind(&self) -> bool {
+        matches!(&self.backend,SocketBackend::Hybrid(socket) if socket.may_bind())
+    }
+    fn with_send<R>(&self, send: impl FnOnce() -> R) -> R {
+        if self.may_bind() {
+            let _operation = self.operation.write();
+            send()
+        } else {
+            let _operation = self.operation.read_recursive();
+            send()
+        }
     }
     fn firewall(&self) -> Arc<nftables::Firewall> {
         self.namespace
@@ -1124,44 +1161,45 @@ impl Socket {
         destination: Option<SocketAddr>,
         mut control: DatagramControl,
     ) -> Result<usize> {
-        let _operation = self.operation.read_recursive();
-        if let Some(info) = &mut control.packet_info {
-            self.namespace.refresh_native();
-            let graph = self.namespace.graph.read().unwrap();
-            let owned_ip = match info.address {
-                core::net::IpAddr::V6(ip) => ip
-                    .to_ipv4_mapped()
-                    .map_or(info.address, core::net::IpAddr::V4),
-                ip => ip,
-            };
-            if info.interface != 0 {
-                let device = graph.device(self.namespace.id(), info.interface)?;
-                if info.address.is_unspecified() {
-                    info.address = device
-                        .addresses
-                        .iter()
-                        .find(|a| a.ip.is_ipv4() == info.address.is_ipv4())
-                        .ok_or(NetError(99))?
-                        .ip;
-                } else if !device.addresses.iter().any(|a| {
-                    a.ip == owned_ip
-                        || device.kind == DeviceKind::Loopback
-                            && owned_ip.is_loopback()
-                            && a.contains(owned_ip)
-                }) {
+        self.with_send(|| {
+            if let Some(info) = &mut control.packet_info {
+                self.namespace.refresh_native();
+                let graph = self.namespace.graph.read().unwrap();
+                let owned_ip = match info.address {
+                    core::net::IpAddr::V6(ip) => ip
+                        .to_ipv4_mapped()
+                        .map_or(info.address, core::net::IpAddr::V4),
+                    ip => ip,
+                };
+                if info.interface != 0 {
+                    let device = graph.device(self.namespace.id(), info.interface)?;
+                    if info.address.is_unspecified() {
+                        info.address = device
+                            .addresses
+                            .iter()
+                            .find(|a| a.ip.is_ipv4() == info.address.is_ipv4())
+                            .ok_or(NetError(99))?
+                            .ip;
+                    } else if !device.addresses.iter().any(|a| {
+                        a.ip == owned_ip
+                            || device.kind == DeviceKind::Loopback
+                                && owned_ip.is_loopback()
+                                && a.contains(owned_ip)
+                    }) {
+                        return Err(NetError(99));
+                    }
+                }
+                if !owned_ip.is_unspecified() && !graph.own(self.namespace.id(), owned_ip) {
                     return Err(NetError(99));
                 }
             }
-            if !owned_ip.is_unspecified() && !graph.own(self.namespace.id(), owned_ip) {
-                return Err(NetError(99));
+            match &self.backend {
+                SocketBackend::Native(s) => s.send_datagram(bytes, flags, destination, control),
+                SocketBackend::Virtual(s) => s.send_control(bytes, flags, destination, control),
+                SocketBackend::Hybrid(s) => s.send_control(bytes, flags, destination, control),
+                _ => Err(NetError(95)),
             }
-        }
-        match &self.backend {
-            SocketBackend::Native(s) => s.send_datagram(bytes, flags, destination, control),
-            SocketBackend::Virtual(s) => s.send_control(bytes, flags, destination, control),
-            SocketBackend::Hybrid(s) => s.send_control(bytes, flags, destination, control),
-            _ => Err(NetError(95)),
-        }
+        })
     }
     pub fn ancillary_hop(&self) -> Option<(u32, u32, u8)> {
         let _operation = self.operation.read_recursive();
@@ -1460,13 +1498,12 @@ impl Socket {
             }
             return self.send_bytes(bytes, flags, None);
         }
-        let _operation = self.operation.read_recursive();
-        match &self.backend {
+        self.with_send(|| match &self.backend {
             SocketBackend::Native(socket) => socket.send(bytes, flags, address),
             SocketBackend::Hybrid(socket) => socket.send(bytes, flags, address),
             SocketBackend::Virtual(socket) => socket.send(bytes, flags, address),
             SocketBackend::Packet(_) | SocketBackend::Netlink(_) => unreachable!(),
-        }
+        })
     }
     delegate!(
         read_recursive,
