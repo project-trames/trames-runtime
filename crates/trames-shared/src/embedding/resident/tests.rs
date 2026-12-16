@@ -1,0 +1,270 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+extern crate std;
+use super::*;
+use crate::{executors, service_io, EmbeddingWait};
+use alloc::vec::Vec;
+use core::{cell::Cell, sync::atomic::AtomicUsize, time::Duration};
+use std::{
+    sync::{mpsc, Mutex, OnceLock},
+    thread,
+};
+
+crate::thread_local! {static INDEX: Cell<usize> = const { Cell::new(0) };}
+#[derive(Default)]
+struct Events {
+    interrupt: OnceLock<(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>)>,
+    armed: Option<mpsc::Sender<()>>,
+    kicks: AtomicUsize,
+}
+impl Events {
+    fn event(&self) -> &(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>) {
+        self.interrupt.get_or_init(|| {
+            let (tx, rx) = mpsc::channel();
+            (tx, Mutex::new(rx))
+        })
+    }
+}
+impl CpuEvents for Events {
+    fn current(&self) -> usize {
+        INDEX.with(Cell::get)
+    }
+    fn interrupt(&self, cpu: usize) {
+        assert!(!crate::spin::current().disabled());
+        assert_eq!(cpu, 72);
+        self.kicks.fetch_add(1, Relaxed);
+        self.event().0.send(()).unwrap();
+    }
+    fn sleep(&self, deadline: Option<Instant>) {
+        assert!(!crate::spin::current().disabled());
+        assert_eq!(self.current(), 72);
+        assert_eq!(deadline, None);
+        self.armed.as_ref().unwrap().send(()).unwrap();
+        self.event()
+            .1
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .expect("missed armed wake");
+    }
+}
+fn board(events: Arc<Events>) -> Arc<Resident> {
+    Resident::new(NonZeroUsize::new(73).unwrap(), events)
+}
+
+#[test]
+fn targeted_wake_and_concurrent_senders_drain_every_turn_on_the_owner() {
+    let (tx, rx) = mpsc::channel();
+    let events = Arc::new(Events {
+        armed: Some(tx),
+        ..Default::default()
+    });
+    let board = board(events.clone());
+    let counters: Arc<[AtomicUsize]> = (0..4).map(|_| AtomicUsize::new(0)).collect();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            INDEX.with(|c| c.set(72));
+            board.serve().unwrap();
+            assert!(executors().is_none());
+        });
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        board
+            .boot(|| {
+                let handle = executors().unwrap();
+                thread::scope(|producers| {
+                    for id in 0..4 {
+                        let handle = handle.clone();
+                        let counters = counters.clone();
+                        producers.spawn(move || {
+                            for n in 0..512 {
+                                let counters = counters.clone();
+                                handle
+                                    .dispatch(
+                                        72,
+                                        Box::new(move || {
+                                            assert!(!crate::spin::current().disabled());
+                                            INDEX.with(|c| assert_eq!(c.get(), 72));
+                                            assert_eq!(counters[id].fetch_add(1, Relaxed), n);
+                                        }),
+                                    )
+                                    .unwrap();
+                            }
+                        });
+                    }
+                });
+            })
+            .unwrap();
+    });
+    assert!(events.kicks.load(Relaxed) > 0);
+    assert!(counters.iter().all(|n| n.load(Relaxed) == 512));
+}
+
+#[test]
+fn nested_wait_services_devices_but_never_starts_a_second_epoch() {
+    let events = Arc::<Events>::default();
+    let board = board(events.clone());
+    let order = Arc::new(Slot::new(Vec::with_capacity(4)));
+    board
+        .boot(|| {
+            let handle = executors().unwrap();
+            assert!(board.serve().is_err());
+            assert!(handle.dispatch(73, Box::new(|| panic!())).is_err());
+            let outer = EmbeddingWait::new().unwrap();
+            let first = order.clone();
+            handle
+                .dispatch(
+                    0,
+                    Box::new(move || {
+                        first.with(|v| v.push(1));
+                        let inner = EmbeddingWait::new().unwrap();
+                        let signal = inner.wake();
+                        let callback = first.clone();
+                        executors()
+                            .unwrap()
+                            .submit(Box::new(move || {
+                                callback.with(|v| v.push(2));
+                                signal.notify();
+                            }))
+                            .unwrap();
+                        inner.wait().unwrap();
+                        first.with(|v| v.push(3));
+                    }),
+                )
+                .unwrap();
+            let second = order.clone();
+            let complete = outer.wake();
+            handle
+                .dispatch(
+                    0,
+                    Box::new(move || {
+                        second.with(|v| v.push(4));
+                        complete.notify();
+                    }),
+                )
+                .unwrap();
+            outer.wait().unwrap();
+        })
+        .unwrap();
+    assert_eq!(order.with(core::mem::take), [1, 2, 3, 4]);
+    assert_eq!(events.kicks.load(Relaxed), 0);
+}
+
+#[test]
+fn shutdown_cancels_outside_the_gate_and_rejects_reentry() {
+    struct Cancel(Arc<dyn Executors>, Arc<AtomicUsize>);
+    impl Drop for Cancel {
+        fn drop(&mut self) {
+            assert!(!crate::spin::current().disabled());
+            assert!(self.0.submit(Box::new(|| panic!())).is_err());
+            self.1.fetch_add(1, Relaxed);
+        }
+    }
+    let board = board(Arc::default());
+    let count = Arc::<AtomicUsize>::default();
+    let handle = board
+        .boot(|| {
+            let handle = executors().unwrap();
+            for _ in 0..32 {
+                let count = count.clone();
+                handle
+                    .submit(Box::new(move || {
+                        count.fetch_add(1, Relaxed);
+                    }))
+                    .unwrap();
+            }
+            service_io();
+            assert_eq!(count.load(Relaxed), 1);
+            let cancel = Cancel(handle.clone(), count.clone());
+            handle
+                .submit(Box::new(move || {
+                    drop(cancel);
+                    panic!()
+                }))
+                .unwrap();
+            handle
+        })
+        .unwrap();
+    board.shutdown();
+    assert_eq!(count.load(Relaxed), 2);
+    assert!(handle.dispatch(0, Box::new(|| panic!())).is_err());
+    assert!(board.boot(|| panic!()).is_err());
+    assert!(executors().is_none());
+}
+
+#[test]
+fn control_wait_preserves_early_notification_and_does_not_call_back() {
+    let board = board(Arc::default());
+    let count = Arc::<AtomicUsize>::default();
+    board
+        .boot(|| {
+            let handle = executors().unwrap();
+            let ran = count.clone();
+            handle
+                .dispatch(
+                    0,
+                    Box::new(move || {
+                        ran.fetch_add(1, Relaxed);
+                    }),
+                )
+                .unwrap();
+            let wait = EmbeddingWait::new().unwrap();
+            handle.wait_control(wait.signal());
+            assert_eq!(count.load(Relaxed), 0);
+            wait.wake().notify();
+            handle.wait_control(wait.signal());
+            assert_eq!(count.load(Relaxed), 0);
+        })
+        .unwrap();
+    assert_eq!(count.load(Relaxed), 1);
+}
+
+#[test]
+fn a_completion_wakes_its_waiting_cpu_while_another_turn_is_queued() {
+    let (tx, rx) = mpsc::channel();
+    let (signal, receive) = mpsc::channel();
+    let events = Arc::new(Events {
+        armed: Some(tx),
+        ..Default::default()
+    });
+    let board = board(events.clone());
+    let finished = Arc::<AtomicBool>::default();
+    thread::scope(|scope| {
+        board
+            .boot(|| {
+                let handle = executors().unwrap();
+                let done = finished.clone();
+                handle
+                    .dispatch(
+                        72,
+                        Box::new(move || {
+                            let wait = EmbeddingWait::new().unwrap();
+                            signal.send(wait.wake()).unwrap();
+                            wait.wait().unwrap();
+                            assert!(wait.signal().ready());
+                            done.store(true, Release);
+                        }),
+                    )
+                    .unwrap();
+                let check = finished.clone();
+                let (ack, received) = mpsc::channel();
+                handle
+                    .dispatch(
+                        72,
+                        Box::new(move || {
+                            assert!(check.load(Acquire));
+                            ack.send(()).unwrap();
+                        }),
+                    )
+                    .unwrap();
+                scope.spawn(|| {
+                    INDEX.with(|c| c.set(72));
+                    board.serve().unwrap();
+                });
+                let wake = receive.recv_timeout(Duration::from_secs(5)).unwrap();
+                rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                wake.notify();
+                received.recv_timeout(Duration::from_secs(5)).unwrap();
+            })
+            .unwrap();
+    });
+    assert!(events.kicks.load(Relaxed) > 0);
+}

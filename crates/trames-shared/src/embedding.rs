@@ -5,6 +5,21 @@ use crate::{io, time::Instant, IoSignal, IoSubscription, IoWake, Protocol, Resou
 use alloc::{sync::Arc, vec::Vec};
 use core::cell::RefCell;
 
+mod resident;
+pub use resident::{CpuEvents, Resident};
+
+/// At a job boundary the current CPU can service one cold request before
+/// selecting another user task. Never enter with a job or queue guard.
+pub fn service_io() {
+    let pending = CURRENT.with(|state| {
+        let driver = state.borrow();
+        driver.as_ref().filter(|d| d.io_pending()).cloned()
+    });
+    if let Some(driver) = pending {
+        driver.service_io();
+    }
+}
+
 /// Installed by the resident scheduler. dispatch queues an owned turn on
 /// the requested CPU and returns without running it inline. Each turn enters
 /// with its own embedding driver and remains on that CPU until return.
@@ -32,6 +47,12 @@ pub fn executors() -> Option<Arc<dyn Executors>> {
 /// last readiness check must either prevent idle or wake the armed CPU.
 /// No guest task, object guard, or host descriptor is owned by this driver.
 pub trait EmbeddingDriver: IoWake {
+    /// A local hint only. Called under the current binding borrow. Must
+    /// neither call into the embedding nor consume work.
+    fn io_pending(&self) -> bool {
+        false
+    }
+    fn service_io(&self) {}
     fn executors(&self) -> Option<Arc<dyn Executors>> {
         None
     }

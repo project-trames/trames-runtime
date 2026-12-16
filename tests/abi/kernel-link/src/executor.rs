@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Real resident completion and device queues with an explicit test executor.
+//! Real resident completion and device queues on the common resident executor.
 #[path = "../../../../crates/trames-session/src/workers/resident_disk.rs"]
 mod disk;
 #[path = "../../../../crates/trames-session/src/workers/mailbox.rs"]
@@ -10,62 +10,25 @@ use core::{
     time::Duration,
 };
 use trames_shared::{
-    io, state::Slot, time::Instant, with_embedding, EmbeddingDriver, Executors, IoSignal, IoWake,
-    Protocol, ProtocolSource, ProtocolTurn, Protocols, Readiness,
+    io, time::Instant, CpuEvents, EmbeddingWait, IoSignal, IoWake, Protocol, ProtocolSource,
+    ProtocolTurn, Readiness, Resident,
 };
 
-#[derive(Default)]
-struct Service {
-    work: Slot<Option<Box<dyn FnOnce() + Send>>>,
-    reject: AtomicBool,
-}
-impl Executors for Service {
-    fn dispatch(&self, _: usize, turn: Box<dyn FnOnce() + Send>) -> io::Result<()> {
-        self.submit(turn)
+// The static ELF cannot enter Linux for interrupts. All work in this probe
+// is issued locally, including a notification before the first idle arm.
+struct Events;
+impl CpuEvents for Events {
+    fn current(&self) -> usize {
+        crate::locals::trames_guest_cpu()
     }
-    fn submit(&self, work: Box<dyn FnOnce() + Send>) -> io::Result<()> {
-        assert!(!crate::PREEMPT.disabled());
-        if self.reject.load(Relaxed) {
-            return Err(io::Error::from_raw_os_error(5));
-        }
-        assert!(self.work.replace(Some(work)).is_none());
-        Ok(())
+    fn interrupt(&self, _: usize) {
+        panic!("unarmed interrupt")
     }
-    fn wait_control(&self, _: &Arc<IoSignal>) {
-        panic!()
-    }
-    fn wake_control(&self, _: &Arc<IoSignal>) {
-        panic!()
+    fn sleep(&self, _: Option<Instant>) {
+        panic!("unexpected hardware idle")
     }
 }
-#[derive(Default)]
-struct Driver {
-    service: Arc<Service>,
-    protocols: Protocols,
-    calls: AtomicUsize,
-}
-impl EmbeddingDriver for Driver {
-    fn executors(&self) -> Option<Arc<dyn Executors>> {
-        Some(self.service.clone())
-    }
-    fn execution_slots(&self) -> core::num::NonZeroUsize {
-        core::num::NonZeroUsize::new(73).unwrap()
-    }
-    fn wait(&self, signal: &Arc<IoSignal>, _: Option<Instant>) -> io::Result<()> {
-        assert!(!crate::PREEMPT.disabled());
-        self.service.work.take().expect("expected cold work")();
-        assert!(signal.ready());
-        Ok(())
-    }
-}
-impl IoWake for Driver {
-    fn wake_io(&self, signal: &Arc<IoSignal>) {
-        assert!(!crate::PREEMPT.disabled());
-        if self.protocols.wake(signal) {
-            self.calls.fetch_add(1, Relaxed);
-        }
-    }
-}
+
 struct Work(Arc<AtomicUsize>);
 impl disk::Work for Work {
     fn run(self) {
@@ -87,6 +50,7 @@ struct Link {
     input: Arc<Readiness>,
     closed: AtomicBool,
     visits: AtomicUsize,
+    completed: Arc<Readiness>,
 }
 impl Protocol for Link {
     fn identity(&self) -> usize {
@@ -100,7 +64,9 @@ impl Protocol for Link {
     }
     fn progress(&self, _: &Arc<IoSignal>) -> io::Result<ProtocolTurn> {
         assert!(!crate::PREEMPT.disabled());
-        self.visits.fetch_add(1, Relaxed);
+        if self.visits.fetch_add(1, Relaxed) != 0 {
+            self.completed.notify_atomic();
+        }
         Ok(ProtocolTurn::Observed((
             vec![ProtocolSource::Local(self.input.clone())],
             None,
@@ -108,77 +74,86 @@ impl Protocol for Link {
     }
 }
 pub fn session(elf: &[u8]) {
-    let driver = Arc::new(Driver::default());
-    with_embedding(driver.clone(), || crate::session::probe(elf));
-    assert!(driver.service.work.take().is_none());
+    let board = Resident::new(core::num::NonZeroUsize::MIN, Arc::new(Events));
+    board.boot(|| crate::session::probe(elf)).unwrap();
+    assert!(trames_shared::executors().is_none());
 }
 pub fn probe() {
-    let driver = Arc::new(Driver::default());
-    with_embedding(driver.clone(), || {
-        assert_eq!(trames_shared::execution_slots(), 73);
-        let (send, receive) = mailbox::channel();
-        let peer = send.clone();
-        assert!(matches!(
-            receive.recv_timeout(Duration::ZERO),
-            Err(mailbox::RecvTimeoutError::Timeout)
-        ));
-        for id in 0..100 {
-            assert!(send.send(id).is_ok());
-        }
-        for id in 0..100 {
-            assert!(matches!(receive.recv(),Ok(value) if value==id));
-        }
-        drop(send);
-        driver
-            .service
-            .dispatch(
-                0,
-                Box::new(move || {
-                    assert!(peer.send(777).is_ok());
-                }),
-            )
-            .unwrap();
-        assert!(matches!(receive.recv(), Ok(777)));
-        assert!(matches!(
-            receive.recv(),
-            Err(mailbox::RecvTimeoutError::Disconnected)
-        ));
-        let (late, gone) = mailbox::channel();
-        drop(gone);
-        assert!(late.send(7).is_err());
-        let count = Arc::new(AtomicUsize::new(0));
-        let queue = disk::Queue::new();
-        queue.submit(Work(count.clone()));
-        assert_eq!(count.load(Relaxed), 0);
-        queue.shutdown();
-        assert_eq!(count.load(Relaxed), 1);
-        queue.submit(Work(count.clone()));
-        driver.service.reject.store(true, Relaxed);
-        let other = disk::Queue::new();
-        other.submit(Work(count.clone()));
-        other.shutdown();
-        assert_eq!(count.load(Relaxed), 21);
+    let board = Resident::new(core::num::NonZeroUsize::new(73).unwrap(), Arc::new(Events));
+    board
+        .boot(|| {
+            assert_eq!(trames_shared::execution_slots(), 73);
+            let service = trames_shared::executors().unwrap();
+            let (send, receive) = mailbox::channel();
+            let peer = send.clone();
+            assert!(matches!(
+                receive.recv_timeout(Duration::ZERO),
+                Err(mailbox::RecvTimeoutError::Timeout)
+            ));
+            for id in 0..100 {
+                assert!(send.send(id).is_ok());
+            }
+            for id in 0..100 {
+                assert!(matches!(receive.recv(),Ok(value) if value==id));
+            }
+            drop(send);
+            service
+                .dispatch(
+                    0,
+                    Box::new(move || {
+                        assert!(peer.send(777).is_ok());
+                    }),
+                )
+                .unwrap();
+            assert!(matches!(receive.recv(), Ok(777)));
+            assert!(matches!(
+                receive.recv(),
+                Err(mailbox::RecvTimeoutError::Disconnected)
+            ));
+            let (late, gone) = mailbox::channel();
+            drop(gone);
+            assert!(late.send(7).is_err());
+            let count = Arc::new(AtomicUsize::new(0));
+            let queue = disk::Queue::new();
+            queue.submit(Work(count.clone()));
+            assert_eq!(count.load(Relaxed), 0);
+            queue.shutdown();
+            assert_eq!(count.load(Relaxed), 1);
+            queue.submit(Work(count.clone()));
+            assert_eq!(count.load(Relaxed), 11);
 
-        let resource = Arc::new(Link::default());
-        let target: Arc<dyn IoWake> = driver.clone();
-        let registry = &driver.protocols;
-        for _ in 0..2 {
-            registry.register(resource.clone(), Arc::downgrade(&target));
-        }
-        assert!(registry.pending() && registry.due());
-        registry.progress().unwrap();
-        // First subscription must resample to cover input racing registration.
-        assert!(registry.due() && registry.external());
-        registry.progress().unwrap();
-        assert!(!registry.due() && registry.external() && registry.deadline().is_none());
-        resource.input.notify_atomic();
-        assert!(registry.due());
-        registry.progress().unwrap();
-        assert_eq!(resource.visits.load(Relaxed), 3);
-        resource.closed.store(true, Relaxed);
-        resource.changed.notify_atomic();
-        registry.progress().unwrap();
-        assert!(!registry.pending());
-        assert_eq!(driver.calls.load(Relaxed), 3);
-    });
+            let resource = Arc::new(Link::default());
+            let mut wait = EmbeddingWait::new().unwrap();
+            for _ in 0..2 {
+                wait.wake().register_protocol(resource.clone()).unwrap();
+            }
+            for visits in 2..=3 {
+                wait.begin();
+                wait.retain([resource.completed.subscribe(wait.signal())]);
+                if visits == 3 {
+                    resource.input.notify_atomic();
+                }
+                wait.wait().unwrap();
+                // First registration resamples once, subsequent input only once.
+                assert_eq!(resource.visits.load(Relaxed), visits);
+            }
+            resource.closed.store(true, Relaxed);
+            resource.changed.notify_atomic();
+            let completion = wait.wake();
+            wait.begin();
+            service
+                .submit(Box::new(move || completion.notify()))
+                .unwrap();
+            wait.wait().unwrap();
+            assert_eq!(resource.visits.load(Relaxed), 3);
+            assert_eq!(Arc::strong_count(&resource), 1); // retired from protocol registry
+
+            let other = disk::Queue::new();
+            other.submit(Work(count.clone()));
+            board.shutdown(); // Cancel unstarted work without a device callback.
+            other.submit(Work(count.clone())); // Rejection also returns ownership.
+            other.shutdown();
+            assert_eq!(count.load(Relaxed), 31);
+        })
+        .unwrap();
 }

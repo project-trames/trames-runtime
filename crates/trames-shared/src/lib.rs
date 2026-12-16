@@ -83,8 +83,8 @@ pub fn execution_slots() -> usize {
 mod embedding;
 #[cfg(not(feature = "hosted"))]
 pub use embedding::{
-    execution_slots, executors, with_embedding, EmbeddingDriver, EmbeddingWait, EmbeddingWake,
-    Executors,
+    execution_slots, executors, service_io, with_embedding, CpuEvents, EmbeddingDriver,
+    EmbeddingWait, EmbeddingWake, Executors, Resident,
 };
 #[cfg(unix)]
 #[cfg(feature = "hosted")]

@@ -2342,6 +2342,8 @@ impl<C: Cpu> Epoch<C> {
         false
     }
     pub fn take_with_engine(&self, slot: usize, engine: &mut C::Engine) -> Option<Box<Job<C>>> {
+        #[cfg(target_os = "none")]
+        trames_shared::service_io();
         let mut exits = ExitRequests::default();
         let mut q = self.queues.lock();
         #[cfg(not(target_os = "none"))]
