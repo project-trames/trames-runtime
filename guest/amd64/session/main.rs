@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Trusted single-CPU Session boot. No CPL3 mappings or syscall services
+//! are supplied by the monitor. The board provides a physical entropy page.
+#![recursion_limit = "1024"]
+#![no_std]
+#![no_main]
+extern crate alloc;
+use core::arch::global_asm;
+
+#[path = "../../common/entropy.rs"]
+mod entropy;
+
+const ENTROPY: usize = DIRECT as usize + 0x101000;
+#[unsafe(no_mangle)]
+pub fn trames_guest_entropy(bytes: &mut [u8]) -> Result<(), trames_shared::entropy::Unavailable> {
+    entropy::fill(trames_kernel::entropy::Supplement::EMPTY, bytes)
+}
+
+const DIRECT: u64 = 0xffff_ffff_8000_0000;
+#[path = "cpu.rs"]
+mod arch;
+#[path = "../../common/cpu.rs"]
+mod cpu;
+#[path = "../../common/session.rs"]
+mod session;
+mod time;
+global_asm!(include_str!("entry.S"));

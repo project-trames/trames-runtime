@@ -9,7 +9,7 @@ PHDRS {
 SECTIONS {
     .boot 0x10000 : { KEEP(*(.text.boot)) } :boot
     ASSERT(. <= 0x11000, "identity boot page overflow")
-    .text 0xffff000000200000 : { KEEP(*(.text.entry)) *(.text .text.*) } :code
+    .text trames_text : { KEEP(*(.text.entry)) *(.text .text.*) } :code
     .rodata ALIGN(4096) : { *(.rodata .rodata.*) } :ro
     .data ALIGN(4096) : { *(.data .data.*) *(.got .got.*) *(.arena) } :rw
     .bss (NOLOAD) : { *(.bss .bss.*) } :rw

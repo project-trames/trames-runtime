@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Trusted single-CPU Session boot. No EL0 mappings or syscall services
+//! Trusted single-CPU Session boot. No user-mode mappings or syscall services
 //! are supplied by the monitor. The board provides a physical entropy page.
 use super::{cpu, time, DIRECT};
 use alloc::sync::Arc;
@@ -17,6 +17,7 @@ mod arena;
 #[path = "counter.rs"]
 mod counter;
 
+#[cfg(target_arch = "aarch64")]
 const BOOT_ARENA: usize = DIRECT as usize + 0x190000;
 const HEADER: usize = DIRECT as usize + 0x100000;
 pub(super) static PREEMPT: Preemption = Preemption::new();
@@ -111,7 +112,7 @@ impl CpuEvents for Events {
         time::sleep(deadline_ticks(at));
     }
 }
-fn word(index: usize) -> u64 {
+pub(super) fn word(index: usize) -> u64 {
     // SAFETY: validated launch header in permanently mapped supervisor RAM.
     unsafe { (HEADER as *const u64).add(index).read() }
 }
@@ -201,7 +202,8 @@ impl Page {
         let in_pool = |start: usize, end: usize| {
             ptr >= start && ptr.checked_add(len).is_some_and(|last| last <= end)
         };
-        if !in_pool(BOOT_ARENA, BOOT_ARENA + 0x20000)
+        let boot = arena::boot_range();
+        if !in_pool(boot.start, boot.end)
             && !in_pool((DIRECT + word(5)) as usize, (DIRECT + word(2)) as usize)
         {
             return Err(MemoryError::BackingIo(95));
@@ -229,7 +231,7 @@ impl Drop for Page {
         unsafe { dealloc(self.pointer(), PAGE) }
     }
 }
-// SAFETY: no references to the bytes. Single-CPU image, EL0 is stopped
+// SAFETY: no references to the bytes. Single-CPU image, user-mode is stopped
 // throughout every kernel byte loan. No device accesses these frames.
 unsafe impl Send for Page {}
 unsafe impl Sync for Page {}
@@ -247,7 +249,7 @@ unsafe impl HardwareStorage for Page {
 /// Keep the original resident page (including its quota and any external
 /// publication token) for as long as a hardware entry can refer to it.
 struct Imported(SharedMapping);
-// SAFETY: same stopped-EL0 exclusion as Page. Import accepts only complete
+// SAFETY: same stopped-user-mode exclusion as Page. Import accepts only complete
 // aligned resident pages from our RAM pools. Permissions remain with the
 // original SharedPage and the fault admission, including read-only storage.
 unsafe impl HardwareStorage for Imported {

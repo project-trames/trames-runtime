@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Pack the same production Session image for AArch64 HVF and KVM."""
+"""Pack a production Session image for HVF, KVM or WHPX."""
 from pathlib import Path
 import argparse
 import struct
@@ -13,7 +13,8 @@ sys.path.insert(0, str(HERE.parent / 'kernel-link'))
 from check import inspect_code, inspect_elf, kernel_inputs
 
 RAM = 128 << 20
-BASE = 0xffff000000000000
+ARM_BASE = 0xffff000000000000
+AMD64_BASE = 0xffffffff80000000
 PAGE = 4096
 UXN, PXN = 1 << 54, 1 << 53
 RW = UXN | PXN | 0x703
@@ -73,29 +74,38 @@ def launch(root, argv, environment, stdin):
 
 
 def pack(kernel, user):
-    # The low root only covers the identity trampoline. All permanent
-    # mappings live in TTBR1. The kernel supplies every EL0 translation.
+    # Only the bootstrap trampoline uses an identity mapping.
+    # Session supplies every user translation on both architectures.
     data = kernel.read_bytes()
     entry, ph = struct.unpack_from('<QQ', data, 24)
     stride, count = struct.unpack_from('<HH', data, 54)
     if entry != 0x10000:
         raise ValueError('unexpected boot PC')
+    machine, = struct.unpack_from('<H', data, 18)
+    if machine not in (62, 183):
+        raise ValueError('unexpected ELF architecture')
+    x86 = machine == 62
+    base = AMD64_BASE if x86 else ARM_BASE
+    rw = (1 << 63) | 3 if x86 else RW
+    ro = rw & ~2 if x86 else RW | 128
+    rx = 1 if x86 else UXN | 0x783
     ram = bytearray(RAM)
     tables = iter(i for i in range(0x3000, 0x100000, PAGE) if i != entry)
 
-    def page(ipa, flags, low=False):
-        table = 0x1000 if low else 0x2000
+    def page(ipa, flags, low=False, physical=None):
+        table = 0x1000 if low or x86 else 0x2000
+        va = ipa if low else base + ipa
         for shift in (39, 30, 21):
-            at = table + ((ipa >> shift) & 511) * 8
+            at = table + ((va >> shift) & 511) * 8
             value, = struct.unpack_from('<Q', ram, at)
             if not value:
                 value = next(tables) | 3
                 struct.pack_into('<Q', ram, at, value)
             table = value & -PAGE
-        at = table + ((ipa >> 12) & 511) * 8
+        at = table + ((va >> 12) & 511) * 8
         if struct.unpack_from('<Q', ram, at)[0]:
             raise ValueError(f'duplicate boot mapping {ipa:#x}')
-        struct.pack_into('<Q', ram, at, ipa | flags)
+        struct.pack_into('<Q', ram, at, (ipa if physical is None else physical) | flags)
 
     end = 0
     for i in range(count):
@@ -103,21 +113,25 @@ def pack(kernel, user):
         if kind != 1:
             continue
         low = va == entry
-        start = va if low else va - BASE
+        start = va if low else va - base
         if (start % PAGE or size > mem or off + size > len(data) or start + mem > RAM
                 or (low and (mem > PAGE or flags != 5)) or (not low and start < 0x200000)):
-            raise ValueError(f'invalid EL1 region {va:#x}')
+            raise ValueError(f'invalid kernel region {va:#x}')
         for addr in range(start, start + mem, PAGE):
-            page(addr, {4: RW | 128, 5: UXN | 0x783, 6: RW}[flags], low)
+            page(addr, {4: ro, 5: rx, 6: rw}[flags], low)
         ram[start:start + size] = data[off:off + size]
         end = max(end, align(start + mem))
 
-    page(0x100000, RW)
-    page(0x101000, RW | 128)
-    for addr in range(0x190000, 0x1b0000, PAGE):
-        page(addr, RW)
-    for ipa in (128 << 20, 160 << 20, (160 << 20) + 65536, 256 << 20):
-        page(ipa, PXN | UXN | 0x407)
+    page(0x100000, rw)
+    page(0x101000, ro)
+    if x86:
+        page(0x1000, rw)
+        page(0x110000, rw | 0x18, physical=0xfee00000)
+    else:
+        for addr in range(0x190000, 0x1b0000, PAGE):
+            page(addr, rw)
+        for ipa in (128 << 20, 160 << 20, (160 << 20) + 65536, 256 << 20):
+            page(ipa, PXN | UXN | 0x407)
     # Non-executable kernel stack with guard pages on both sides.
     top = end + PAGE + (2 << 20)
     image = top + PAGE
@@ -126,42 +140,50 @@ def pack(kernel, user):
     if heap + (43 << 20) > RAM:
         raise ValueError('static test VM grant too small')
     for addr in range(end + PAGE, top, PAGE):
-        page(addr, RW)
+        page(addr, rw)
     for addr in range(image, image + len(payload_bytes), PAGE):
-        page(addr, RW | 128)
+        page(addr, ro)
     for addr in range(heap, RAM, PAGE):
-        page(addr, RW)
+        page(addr, rw)
     ram[image:image + len(payload_bytes)] = payload_bytes
-    struct.pack_into('<6Q', ram, 0x100000, BASE + top, 0, RAM, image, len(payload_bytes), heap)
+    struct.pack_into('<6Q', ram, 0x100000, base + top, 0, RAM, image, len(payload_bytes), heap)
     return memoryview(ram)[:heap]
 
 
-def build(directory):
-    args, _ = kernel_inputs('aarch64-unknown-none-softfloat', ['--features', 'guest-entropy'], full=True)
+def build(directory, amd64=False):
+    arch = "amd64" if amd64 else "aarch64"
+    isa = "x86_64" if amd64 else "aarch64"
+    args, _ = kernel_inputs('x86_64-unknown-none' if amd64 else 'aarch64-unknown-none-softfloat',
+                            ['--features', 'guest-amd64,guest-entropy' if amd64 else 'guest-entropy'], full=True)
     kernel = directory / 'kernel'
+    base = AMD64_BASE if amd64 else ARM_BASE
     subprocess.run([*args, '-Cno-redzone=yes', '-Clink-arg=--defsym=trames_boot_cpus=1',
-                    '-Clink-arg=-Tguest/aarch64/session/kernel.ld',
-                    'guest/aarch64/session/main.rs', '-o', kernel], check=True)
-    inspect_elf(kernel, 'aarch64')
-    inspect_code(kernel, 'aarch64', guest=True, cpus=1)
+                    f'-Clink-arg=--defsym=trames_text={base + 0x200000:#x}',
+                    '-Clink-arg=-Tguest/common/session.ld',
+                    f'guest/{arch}/session/main.rs', '-o', kernel], check=True)
+    inspect_elf(kernel, isa)
+    inspect_code(kernel, isa, guest=True, cpus=1)
     return kernel
 
 
-def payload(directory):
+def payload(directory, amd64=False, *, probe=False):
     tools = Path(subprocess.check_output(['rustc', '--print', 'target-libdir'],
                                          text=True).strip()).parent / 'bin'
-    obj = directory / 'arm.o'
-    user = directory / 'arm'
-    subprocess.run(['clang', '--target=aarch64-linux-gnu', '-DSESSION_BOOT', '-c', HERE / 'arm.S', '-o', obj], check=True)
-    subprocess.run([tools / 'rust-lld', '-flavor', 'gnu', '-m', 'aarch64elf', '-z', 'max-page-size=4096',
+    name = ('amd64_session' if probe else 'init') if amd64 else 'arm'
+    isa = 'x86_64' if amd64 else 'aarch64'
+    obj = directory / (name + '.o')
+    user = directory / name
+    subprocess.run(['clang', f'--target={isa}-linux-gnu', '-DSESSION_BOOT', '-c', HERE / (name + '.S'), '-o', obj], check=True)
+    subprocess.run([tools / 'rust-lld', '-flavor', 'gnu', '-m', 'elf_x86_64' if amd64 else 'aarch64elf', '-z', 'max-page-size=4096',
                     '-T', HERE / 'user.ld', obj, '-o', user], check=True)
-    inspect_elf(user, 'aarch64')
+    inspect_elf(user, isa)
     return user
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path)
+    parser.add_argument('--amd64', action='store_true')
     parser.add_argument('--rootfs', type=Path)
     parser.add_argument('--env', action='append', default=[])
     parser.add_argument('--stdin', type=Path)
@@ -173,5 +195,5 @@ if __name__ == '__main__':
     out.mkdir(parents=True, exist_ok=True)
     user = (launch(filesystem(args.rootfs), args.argv, args.env,
                    args.stdin.read_bytes() if args.stdin else b'')
-            if args.rootfs else payload(out))
-    (out / 'session.ram').write_bytes(pack(build(out), user))
+            if args.rootfs else payload(out, args.amd64))
+    (out / 'session.ram').write_bytes(pack(build(out, args.amd64), user))

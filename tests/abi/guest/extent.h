@@ -7,6 +7,7 @@ enum { RAM = 4 << 20, EXTENT = 64 * 4096, MAX_SLOTS = 4 };
 
 struct provider {
     unsigned char *ram;
+    int session;
     uint64_t mode;
     uint32_t sequence;
     double sent, returned;

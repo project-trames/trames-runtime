@@ -1,0 +1,227 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! CPL3 execution with the original amd64 Session ABI and signal classifier.
+use super::{
+    cpu::{Tables, User},
+    session::{self, Page},
+    time, DIRECT,
+};
+use core::{arch::asm, mem::offset_of};
+use trames_engine::{CpuFault, SliceOutcome};
+use trames_execution::{
+    X86_64Abi, X86_64Exception, X86_64Features, X86_64RegisterFile, X86_64Registers,
+    X86_64UserState,
+};
+use trames_kernel::signal::x86_64::{classify_exception, Exception};
+use trames_memory::{parallel::View, HardwareStorage, MemoryError};
+pub const FEATURES: X86_64Features = X86_64Features;
+pub const NAMES: &str = "fpu tsc msr pae cx8 cmov mmx fxsr sse sse2 syscall nx lm";
+pub const POINTER_IMPORTS: bool = false;
+pub const BRANCH: u64 = 7;
+const BOOT: u64 = 0x1000;
+pub fn sync_code() {} // IRETQ serializes instruction fetch on every return.
+pub fn init_root(page: &Page) {
+    // SAFETY: only the final, supervisor-only PML4 slot is shared.
+    unsafe {
+        page.pointer()
+            .cast::<u64>()
+            .add(511)
+            .write(((DIRECT + BOOT) as *const u64).add(511).read_volatile())
+    }
+}
+fn activate(pa: u64) {
+    // SAFETY: PCID disabled, no global user entries. CR3 switching
+    // invalidates all user translations before we can release leases.
+    unsafe { asm!("mov cr3, {}",in(reg) pa,options(nostack)) }
+}
+pub fn detach() {
+    activate(BOOT)
+}
+impl Tables {
+    pub(crate) fn activate(&self) {
+        activate(self.pages[0].physical_address())
+    }
+    pub(crate) fn leaf(pa: u64, _read: bool, writable: bool, execute: bool) -> u64 {
+        pa | 5 | ((writable as u64) << 1) | ((!execute as u64) << 63)
+    }
+    pub(crate) unsafe fn install(slot: *mut u64, va: u64, leaf: u64, _execute: bool) {
+        // SAFETY: unique PTE under the current mm's hardware read scope.
+        unsafe {
+            let old = slot.read_volatile();
+            slot.write_volatile(leaf);
+            if old != 0 {
+                asm!("invlpg [{}]",in(reg) va,options(nostack));
+            }
+        }
+    }
+}
+
+impl X86_64RegisterFile for User {
+    #[inline(always)]
+    fn general_registers(&self) -> &X86_64Registers {
+        &self.0.regs
+    }
+    #[inline(always)]
+    fn general_registers_mut(&mut self) -> &mut X86_64Registers {
+        &mut self.0.regs
+    }
+    #[inline(always)]
+    fn original_syscall(&self) -> u64 {
+        self.0.orig_rax
+    }
+    #[inline(always)]
+    fn set_original_syscall(&mut self, number: u64) {
+        self.0.orig_rax = number;
+    }
+}
+
+const _: () = assert!(
+    offset_of!(X86_64Registers, rax) == 0
+        && offset_of!(X86_64Registers, rsp) == 56
+        && offset_of!(X86_64Registers, r8) == 64
+        && offset_of!(X86_64Registers, rip) == 128
+        && offset_of!(X86_64Registers, rflags) == 136
+);
+
+unsafe extern "C" {
+    fn enter_user(regs: *mut X86_64Registers, fp: *mut u8, trap: *mut [u64; 4]);
+}
+fn base(msr: u32, value: u64) {
+    // SAFETY: only canonical task FS/GS bases, no kernel TLS via either segment.
+    unsafe {
+        asm!("wrmsr",in("ecx")msr,in("eax")value as u32,in("edx")(value>>32) as u32,options(nostack))
+    }
+}
+fn read_base(msr: u32) -> u64 {
+    let (lo, hi): (u32, u32);
+    // SAFETY: only the two user TLS MSRs in long mode.
+    unsafe { asm!("rdmsr",in("ecx")msr,out("eax")lo,out("edx")hi,options(nostack)) }
+    (u64::from(hi) << 32) | u64::from(lo)
+}
+fn selectors() -> (u16, u16) {
+    let (fs, gs);
+    // SAFETY: read visible selector values, without modifying the hidden bases.
+    unsafe { asm!("mov {0:x}, fs","mov {1:x}, gs",out(reg)fs,out(reg)gs,options(nostack,nomem)) }
+    (fs, gs)
+}
+fn load_tls(state: &X86_64UserState) {
+    let (fs, gs) = selectors();
+    // SAFETY: only null or user-accessible data/readable-code segments
+    // in this CPU's permanent GDT. Set hidden bases after the selectors.
+    unsafe {
+        if fs != state.fs_selector {
+            asm!("mov fs, {0:x}",in(reg)state.fs_selector,options(nostack))
+        }
+        if gs != state.gs_selector {
+            asm!("mov gs, {0:x}",in(reg)state.gs_selector,options(nostack))
+        }
+    }
+    base(0xc0000100, state.fs_base);
+    base(0xc0000101, state.gs_base);
+}
+fn user_selector(selector: u16) -> bool {
+    matches!(selector & !3, 0 | 40 | 48)
+}
+fn canonical(address: u64) -> bool {
+    ((address as i64) << 16 >> 16) as u64 == address
+}
+
+impl User {
+    pub(crate) fn execute(
+        &mut self,
+        view: &View,
+        tables: &mut Tables,
+    ) -> Result<SliceOutcome<X86_64Abi>, MemoryError> {
+        let state = &mut self.0;
+        let saved = (
+            state.trap,
+            state.error_code,
+            state.fault_address,
+            state.orig_rax,
+        );
+        if !canonical(state.regs.rip)
+            || !canonical(state.regs.rsp)
+            || !user_selector(state.fs_selector)
+            || !user_selector(state.gs_selector)
+            || !state.fp.valid()
+            || state.fs_base >= 1 << 47
+            || state.gs_base >= 1 << 47
+        {
+            return Ok(SliceOutcome::Fault(CpuFault::Exception(X86_64Exception {
+                pc: state.regs.rip,
+                vector: 13,
+                error_code: 0,
+                address: None,
+                signal: 11,
+                code: 128,
+            })));
+        }
+        load_tls(state);
+        let outcome = self.resume(view, tables, saved);
+        // A segment load by the task can reset the hidden base even
+        // when the selector value appears unchanged. Capture once on
+        // return to Session, never for internal hardware page repairs.
+        let state = &mut self.0;
+        (state.fs_selector, state.gs_selector) = selectors();
+        state.fs_base = read_base(0xc0000100);
+        state.gs_base = read_base(0xc0000101);
+        outcome
+    }
+    fn resume(
+        &mut self,
+        view: &View,
+        tables: &mut Tables,
+        saved: (u64, u64, u64, u64),
+    ) -> Result<SliceOutcome<X86_64Abi>, MemoryError> {
+        let state = &mut self.0;
+        loop {
+            let mut trap = [0; 4];
+            // SAFETY: FXSAVE64 state is aligned and validated, kernel
+            // uses only integer registers. The CPU owns the frame until return.
+            unsafe { enter_user(&mut state.regs, state.fp.0.as_mut_ptr(), &mut trap) }
+            match trap[0] {
+                256 => {
+                    state.orig_rax = state.regs.rax;
+                    return Ok(SliceOutcome::Syscall { instructions: 0 });
+                }
+                64 => {
+                    time::wake();
+                    session::preempted();
+                    return Ok(SliceOutcome::Yield { instructions: 0 });
+                }
+                _ => (),
+            }
+            [state.trap, state.error_code, state.fault_address, _] = trap;
+            state.orig_rax = u64::MAX;
+            match classify_exception(state, trap[3]) {
+                Some(Exception::PageFault { address, access }) => {
+                    session::faulted();
+                    if address >= <X86_64Abi as trames_execution::GuestAbi>::ADDRESS_LIMIT {
+                        return Err(MemoryError::Unmapped(address));
+                    }
+                    tables.fault(view, address, access)?;
+                    (
+                        state.trap,
+                        state.error_code,
+                        state.fault_address,
+                        state.orig_rax,
+                    ) = saved;
+                }
+                Some(Exception::Signal(fault)) => {
+                    return Ok(SliceOutcome::Fault(CpuFault::Exception(X86_64Exception {
+                        pc: state.regs.rip,
+                        vector: state.trap as u32,
+                        error_code: state.error_code,
+                        address: Some(fault.address),
+                        signal: fault.signal,
+                        code: fault.code,
+                    })))
+                }
+                None => {
+                    return Ok(SliceOutcome::Fault(CpuFault::Host(alloc::format!(
+                        "unexpected user trap {trap:x?}"
+                    ))))
+                }
+            }
+        }
+    }
+}

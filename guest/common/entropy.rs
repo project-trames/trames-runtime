@@ -29,6 +29,9 @@ pub(crate) fn take<T>(seed: Supplement, max: usize, copy: impl FnOnce(&[u8]) -> 
         // SAFETY: no live page borrow or guard. Synchronous device
         // store completes after the provider has replaced the page.
         unsafe {
+            #[cfg(target_arch = "x86_64")]
+            asm!("out 0xf7, eax",in("eax") 1u32, options(nostack));
+            #[cfg(target_arch = "aarch64")]
             asm!("dsb ish","str {value:w}, [{port}]","dmb ish",
                 value=in(reg) 1u32,port=in(reg) crate::ENDPOINT as usize + 0x30,options(nostack))
         };

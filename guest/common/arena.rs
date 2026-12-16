@@ -358,7 +358,7 @@ static HEAP: Arena = Arena::new();
 /// SAFETY: range is fresh zeroed memory, exclusively donated to this
 /// arena. Zero is valid for all Buddy fields. Initialize in place to avoid
 /// placing the free list on a vCPU stack.
-#[cfg(any(target_arch = "aarch64", test))]
+#[allow(dead_code)] // Fixed-memory fixtures do not donate pages.
 unsafe fn donate(state: &mut Buddy, start: usize, end: usize) {
     assert!(
         start != 0
@@ -375,7 +375,8 @@ unsafe fn donate(state: &mut Buddy, start: usize, end: usize) {
 
 /// SAFETY: the boot CPU donates this exclusive, aligned supervisor
 /// range for the rest of the VM lifetime, before any allocation.
-#[cfg(all(target_arch = "aarch64", not(test)))]
+#[cfg(not(test))]
+#[allow(dead_code)]
 pub unsafe fn extend(
     base: usize,
     end: usize,
@@ -401,6 +402,13 @@ pub unsafe fn extend(
         all,
         free: all,
     };
+}
+
+#[cfg(not(test))]
+#[allow(dead_code)]
+pub fn boot_range() -> core::ops::Range<usize> {
+    let start = HEAP.base() as usize;
+    start..start + CAPACITY
 }
 
 #[cfg(not(test))]

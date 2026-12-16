@@ -11,6 +11,7 @@
 } } while (0)
 
 #include "extent.h"
+#include "session.h"
 
 struct processor {
     WHV_PARTITION_HANDLE vm;
@@ -65,12 +66,13 @@ static DWORD WINAPI execute(void *arg) {
     p->hr = WHvRunVirtualProcessor(p->vm, p->index, &p->stop, sizeof(p->stop));
     p->entries = 1;
     while (SUCCEEDED(p->hr) && p->stop.ExitReason == WHvRunVpExitReasonX64IoPortAccess &&
-           (p->pause || p->stop.IoPortAccess.PortNumber == 0xf6)) {
+           (p->pause || p->stop.IoPortAccess.PortNumber == (p->provider && p->provider->session ? 0xf7 : 0xf6))) {
         // Both protocols use OUT imm8, EAX. Resume after the two-byte instruction.
         const WHV_X64_IO_PORT_ACCESS_CONTEXT *io = &p->stop.IoPortAccess;
         if (!io->AccessInfo.IsWrite || io->AccessInfo.AccessSize != 4 ||
             p->stop.VpContext.InstructionLength != 2 ||
             (p->pause ? io->PortNumber != 0xf5 || io->Rax != (0x4d355000u | p->index)
+                      : p->provider && p->provider->session ? io->Rax != 1 || !replenish(p->provider->ram)
                       : !handle_extent(p->provider, (UINT32)io->Rax))) {
             p->hr = E_FAIL;
             return 1;
@@ -94,21 +96,24 @@ static UINT32 result_of(const struct processor *p) {
     const WHV_RUN_VP_EXIT_CONTEXT *stop = &p->stop;
     printf("WHvRunVirtualProcessor=%u reason=%u rip=%#llx\n", p->entries,
            (unsigned)stop->ExitReason, stop->VpContext.Rip);
-    if (stop->ExitReason != WHvRunVpExitReasonX64IoPortAccess) return 1;
+    if (stop->ExitReason != WHvRunVpExitReasonX64IoPortAccess) return UINT32_MAX;
     WHV_X64_IO_PORT_ACCESS_CONTEXT io = stop->IoPortAccess;
     printf("port=%#x result=%#llx write=%u size=%u\n", (unsigned)io.PortNumber, io.Rax,
            (unsigned)io.AccessInfo.IsWrite, (unsigned)io.AccessInfo.AccessSize);
     if (io.PortNumber != 0xf4 || !io.AccessInfo.IsWrite || io.AccessInfo.AccessSize != 4)
-        return 1;
+        return UINT32_MAX;
     return (UINT32)io.Rax;
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2) return 2;
+    int session = argc == 3 && strcmp(argv[2], "--capture") == 0;
+    if (!session && argc != 2) return 2;
+    unsigned size = session ? SESSION_RAM : RAM;
+    if (session && _setmode(_fileno(stdout), _O_BINARY) == -1) return 2;
     FILE *image = NULL;
-    void *ram = VirtualAlloc(NULL, RAM, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!ram || fopen_s(&image, argv[1], "rb") || fread(ram, 1, RAM, image) != RAM ||
-        fgetc(image) != EOF || ferror(image)) return 2;
+    void *ram = VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!ram || fopen_s(&image, argv[1], "rb") || (session ? !load_session(ram, image) :
+        fread(ram, 1, RAM, image) != RAM || fgetc(image) != EOF || ferror(image))) return 2;
     fclose(image);
 
     int avx = ((const uint64_t *)ram)[0x11f010 / 8] == 1;
@@ -144,7 +149,9 @@ int main(int argc, char **argv) {
     ((UINT64 *)ram)[0x11f038 / 8] = tsc_hz;
     struct provider provider = {0};
     provider.vm = vm;
-    unsigned initial = initial_size(&provider, ram);
+    provider.session = session;
+    provider.ram = ram;
+    unsigned initial = session ? size : initial_size(&provider, ram);
     if (!initial) return 2;
     CHECK(WHvMapGpaRange(vm, ram, 0, initial, WHvMapGpaRangeFlagRead |
                          WHvMapGpaRangeFlagWrite | WHvMapGpaRangeFlagExecute));
@@ -158,6 +165,7 @@ int main(int argc, char **argv) {
     cpus[0].provider = &provider;
     HANDLE peer = NULL;
     set_epoch(ram);
+    if (session) session_epoch(ram);
     struct stamp start = sample();
     if (count == 2) {
         peer = CreateThread(NULL, 0, execute, &cpus[1], 0, NULL);
@@ -169,16 +177,21 @@ int main(int argc, char **argv) {
         CloseHandle(peer);
     }
     if (!join_injection(&provider)) return 2;
-    report(ram, start, sample());
-    report_extent(&provider);
+    struct stamp end = sample();
+    if (!session) {
+        report(ram, start, end);
+        report_extent(&provider);
+    }
     for (UINT32 i = 0; i < count; ++i) {
         CHECK(cpus[i].hr);
         CHECK(WHvDeleteVirtualProcessor(vm, i));
     }
     CHECK(WHvDeletePartition(vm));
     if (count == 2 && !report_smp(ram, result_of(&cpus[1]))) return 1;
-    VirtualFree(ram, 0, MEM_RELEASE);
     UINT32 result = result_of(&cpus[0]);
+    int status = session ? capture_session(ram, result, end.wall-start.wall) : 0;
+    VirtualFree(ram, 0, MEM_RELEASE);
+    if (session) return status;
     if ((result >> 8) == 0x4d3500) return (int)(result & 255);
     return result != 0x4d340001;
 }

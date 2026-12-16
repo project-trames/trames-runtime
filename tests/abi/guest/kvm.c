@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include "extent.h"
+#include "session.h"
 
 static int check(int result, const char *name) {
     if (result < 0) {
@@ -23,10 +24,10 @@ static int check(int result, const char *name) {
 }
 #define call(fd, op, arg) check(ioctl(fd, op, arg), #op)
 
-static void enable_avx(int kvm, int cpu) {
+static void configure_cpuid(int kvm, int cpu, int avx) {
     const unsigned max = 256;
     struct kvm_cpuid2 *id = calloc(1, sizeof(*id) + max * sizeof(id->entries[0]));
-    if (!id || !call(kvm, KVM_CHECK_EXTENSION, KVM_CAP_XCRS)) exit(2);
+    if (!id || (avx && !call(kvm, KVM_CHECK_EXTENSION, KVM_CAP_XCRS))) exit(2);
     id->nent = max;
     call(kvm, KVM_GET_SUPPORTED_CPUID, id);
     int features = 0, state = 0;
@@ -35,7 +36,7 @@ static void enable_avx(int kvm, int cpu) {
         if (leaf->function == 1) features = (leaf->ecx & 0x14000000) == 0x14000000;
         if (leaf->function == 13 && leaf->index == 0) state = (leaf->eax & 7) == 7;
     }
-    if (!features || !state) { fputs("KVM lacks AVX state\n", stderr); exit(2); }
+    if (avx && (!features || !state)) { fputs("KVM lacks AVX state\n", stderr); exit(2); }
     call(cpu, KVM_SET_CPUID2, id);
     free(id);
 }
@@ -49,7 +50,7 @@ struct processor {
     struct provider *provider;
 };
 
-static struct processor create_cpu(int kvm, int vm, void *ram, unsigned index) {
+static struct processor create_cpu(int kvm, int vm, void *ram, unsigned index, int session) {
     int cpu = call(vm, KVM_CREATE_VCPU, index);
     int khz = call(cpu, KVM_GET_TSC_KHZ, 0);
     if (!khz) exit(2);
@@ -58,7 +59,7 @@ static struct processor create_cpu(int kvm, int vm, void *ram, unsigned index) {
     struct kvm_run *run = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, cpu, 0);
     if (run == MAP_FAILED) exit(2);
     int avx = ((const uint64_t *)ram)[0x11f010 / 8] == 1;
-    if (avx) enable_avx(kvm, cpu);
+    if (avx || session) configure_cpuid(kvm, cpu, avx);
     struct kvm_sregs s;
     call(cpu, KVM_GET_SREGS, &s);
     s.cs = (struct kvm_segment){.selector = 8, .type = 11, .s = 1, .present = 1,
@@ -102,10 +103,12 @@ static void *execute(void *arg) {
         ++p->entries;
     }
     struct kvm_run *exit_info = p->run;
-    while (exit_info->exit_reason == KVM_EXIT_IO && exit_info->io.port == 0xf6) {
+    while (exit_info->exit_reason == KVM_EXIT_IO && exit_info->io.port == (p->provider && p->provider->session ? 0xf7 : 0xf6)) {
         if (exit_info->io.direction != KVM_EXIT_IO_OUT || exit_info->io.count != 1 ||
             exit_info->io.size != 4 ||
-            !handle_extent(p->provider, *(uint32_t *)((char *)exit_info + exit_info->io.data_offset)))
+            (p->provider && p->provider->session ?
+             *(uint32_t *)((char *)exit_info + exit_info->io.data_offset) != 1 || !replenish(p->provider->ram) :
+             !handle_extent(p->provider, *(uint32_t *)((char *)exit_info + exit_info->io.data_offset))))
             exit(2);
         call(p->cpu, KVM_RUN, 0);
         ++p->entries;
@@ -116,13 +119,15 @@ static void *execute(void *arg) {
 static uint32_t result_of(struct processor *p);
 
 int main(int argc, char **argv) {
-    if (argc != 2) return 2;
-    alarm(5);
+    int session = argc == 3 && strcmp(argv[2], "--capture") == 0;
+    if (!session && argc != 2) return 2;
+    unsigned size = session ? SESSION_RAM : RAM;
+    alarm(session ? 25 : 5);
     FILE *image = fopen(argv[1], "rb");
-    void *ram = mmap(NULL, RAM, PROT_READ | PROT_WRITE,
+    void *ram = mmap(NULL, size, PROT_READ | PROT_WRITE,
                      MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
-    if (!image || ram == MAP_FAILED || fread(ram, 1, RAM, image) != RAM ||
-        fgetc(image) != EOF || ferror(image)) return 2;
+    if (!image || ram == MAP_FAILED || (session ? !load_session(ram, image) :
+        fread(ram, 1, RAM, image) != RAM || fgetc(image) != EOF || ferror(image))) return 2;
     fclose(image);
 
     // The KVM test profile uses a 1 GHz local APIC bus, independent of TSC.
@@ -133,30 +138,37 @@ int main(int argc, char **argv) {
     int vm = call(kvm, KVM_CREATE_VM, 0);
     call(vm, KVM_CREATE_IRQCHIP, 0);
     struct provider provider = {.vm = vm};
-    unsigned initial = initial_size(&provider, ram);
+    provider.session = session;
+    provider.ram = ram;
+    unsigned initial = session ? size : initial_size(&provider, ram);
     if (!initial) return 2;
     struct kvm_userspace_memory_region region = {
         .memory_size = initial, .userspace_addr = (uintptr_t)ram,
     };
     call(vm, KVM_SET_USER_MEMORY_REGION, &region);
     int dual = ((uint64_t *)ram)[0x11f048 / 8] != 0;
-    struct processor first = create_cpu(kvm, vm, ram, 0);
+    struct processor first = create_cpu(kvm, vm, ram, 0, session);
     first.provider = &provider;
     struct processor second = {0};
     pthread_t peer;
-    if (dual) second = create_cpu(kvm, vm, ram, 1);
+    if (dual) second = create_cpu(kvm, vm, ram, 1, session);
     // Only the opt-in lock-owner and memory-loan probes can reenter.
     // There is no loop servicing guest syscalls or faults.
     set_epoch(ram);
+    if (session) session_epoch(ram);
     struct stamp start = sample();
     if (dual && pthread_create(&peer, NULL, execute, &second)) return 2;
     execute(&first);
     if (dual && pthread_join(peer, NULL)) return 2;
     if (!join_injection(&provider)) return 2;
-    report(ram, start, sample());
-    report_extent(&provider);
+    struct stamp end = sample();
+    if (!session) {
+        report(ram, start, end);
+        report_extent(&provider);
+    }
     if (dual && !report_smp(ram, result_of(&second))) return 1;
     uint32_t result = result_of(&first);
+    if (session) return capture_session(ram, result, end.wall-start.wall);
     if ((result >> 8) == 0x4d3500) return (int)(result & 255);
     return result != 0x4d340001;
 }

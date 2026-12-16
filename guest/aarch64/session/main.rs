@@ -7,7 +7,7 @@
 extern crate alloc;
 use core::arch::global_asm;
 
-#[path = "../entropy.rs"]
+#[path = "../../common/entropy.rs"]
 mod entropy;
 const ENDPOINT: u64 = DIRECT + 0x10000000;
 const ENTROPY: usize = DIRECT as usize + 0x101000;
@@ -19,6 +19,9 @@ pub fn trames_guest_entropy(bytes: &mut [u8]) -> Result<(), trames_shared::entro
 #[path = "../gic.rs"]
 mod gic;
 use session::finish;
+#[path = "cpu.rs"]
+mod arch;
+#[path = "../../common/cpu.rs"]
 mod cpu;
 #[path = "../../common/session.rs"]
 mod session;

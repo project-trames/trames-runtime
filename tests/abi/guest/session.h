@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Immutable test image plus a finite RAM grant. No user pointers are taken
+// from registers: the supervisor publishes checked physical output intervals.
+#ifdef _WIN32
+#include <bcrypt.h>
+#include <fcntl.h>
+#include <io.h>
+#pragma comment(lib, "bcrypt.lib")
+#else
+#include <sys/random.h>
+#endif
+
+enum { SESSION_RAM = 128 << 20 };
+static int replenish(void *ram) {
+    unsigned char *page = (unsigned char *)ram + 0x101000;
+#ifdef _WIN32
+    return BCryptGenRandom(NULL, page, 4096, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
+#else
+    size_t n = 0;
+    while (n < 4096) {
+        ssize_t size = getrandom(page + n, 4096 - n, 0);
+        if (size < 0 && errno == EINTR) continue;
+        if (size <= 0) return 0;
+        n += (size_t)size;
+    }
+    return 1;
+#endif
+}
+static int load_session(void *ram, FILE *image) {
+    size_t bytes = fread(ram, 1, SESSION_RAM, image);
+    const uint64_t *header = (const uint64_t *)ram + 0x100000 / 8;
+    return !ferror(image) && feof(image) && bytes >= 0x200000 && header[2] == SESSION_RAM &&
+        bytes == header[5] && header[3] <= bytes && header[4] <= bytes - header[3] &&
+        replenish(ram);
+}
+static void session_epoch(void *ram) {
+    uint64_t *words = (uint64_t *)ram;
+    uint64_t *header = words + 0x100000 / 8;
+    header[1] = words[0x11f040 / 8];
+    header[11] = words[0x11f038 / 8];
+    header[12] = words[0x11f028 / 8];
+}
+static int capture_session(void *ram, uint32_t result, double seconds) {
+    const unsigned char *p = (const unsigned char *)ram;
+    const uint64_t *h = (const uint64_t *)(p + 0x100000);
+    const uint64_t *report = h + 64;
+    if (h[128]) fprintf(stderr, "diagnostic: %.3072s\n", (const char *)(h + 128));
+    if (result > 255 || result != report[3]) return 1;
+    for (int i = 7; i <= 9; i += 2) {
+        if (h[i+1] > SESSION_RAM || h[i] > SESSION_RAM - h[i+1]) return 2;
+    }
+    printf("Session exit=%u faults=%llu preempt=%llu idle=%llu bytes=%llu ns=%.0f\n",
+           result, (unsigned long long)report[0], (unsigned long long)report[1],
+           (unsigned long long)report[2], (unsigned long long)(h[7]+h[9]), seconds*1e9);
+    printf("CAPTURE %u %llu %llu\n", result, (unsigned long long)h[7], (unsigned long long)h[9]);
+    for (int i = 7; i <= 9; i += 2) {
+        if (fwrite(p+h[i+1], 1, h[i], stdout) != h[i]) return 2;
+    }
+    return fflush(stdout) != 0;
+}

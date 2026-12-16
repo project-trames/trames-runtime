@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Linux LP64 executable. No monitor interface. Each invalid access runs in
+// a fresh process and must terminate with the same signal as on Linux.
+.intel_syntax noprefix
+.global _start
+_start:
+    cmp qword ptr [rsp], 2
+    jne fail
+    mov rsi, [rsp+16]
+    movzx eax, byte ptr [rsi]
+    mov rdi, 0xffffffff80200000
+    cmp al, 'r'
+    je read
+    cmp al, 'w'
+    je write
+    cmp al, 'x'
+    je execute
+    cmp al, 'i'
+    je illegal
+    cmp al, 't'
+    je breakpoint
+    cmp al, 'd'
+    je divide
+    cmp al, 'm'
+    je unmapped
+    cmp al, 'p'
+    je protected
+    cmp al, 'n'
+    je noexec
+    cmp al, 's'
+    jne fail
+
+    // Exercise both TLS bases, real signal delivery, sigreturn and the
+    // complete XMM bank across a syscall-free loop with timer preemption.
+    mov ax, 43
+    mov fs, ax
+    mov gs, ax
+    mov edi, 0x1002
+    lea rsi, [rip+first]
+    mov eax, 158
+    syscall
+    test rax, rax
+    jne fail
+    mov edi, 0x1001
+    lea rsi, [rip+second]
+    mov eax, 158
+    syscall
+    test rax, rax
+    jne fail
+    mov ax, fs
+    test ax, ax
+    jne fail
+    mov ax, gs
+    test ax, ax
+    jne fail
+    mov edi, 10
+    lea rsi, [rip+action]
+    xor edx, edx
+    mov r10d, 8
+    mov eax, 13
+    syscall
+    test rax, rax
+    jne fail
+    // Force two entropy page refills before the final exit.
+    lea rdi, [rip+buffer]
+    mov esi, 9000
+    xor edx, edx
+1:
+    mov eax, 318
+    syscall
+    test rax, rax
+    jle fail
+    add rdi, rax
+    sub rsi, rax
+    jne 1b
+    fld1
+    ldmxcsr [rip+control]
+    .irp i,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        mov eax, 0x101 + \i
+        movd xmm\i, eax
+        pshufd xmm\i, xmm\i, 0
+    .endr
+    mov eax, 39
+    syscall
+    mov edi, eax
+    mov esi, 10
+    mov eax, 62
+    syscall
+    test eax, eax
+    jnz fail
+    cmp byte ptr [rip+seen], 1
+    jne fail
+    mov ebx, 0x1234
+    mov r15d, 0x5678
+    mov ecx, 30000000
+2:
+    sub ecx, 1
+    jnz 2b
+    cmp ebx, 0x1234
+    jne fail
+    cmp r15d, 0x5678
+    jne fail
+    cmp dword ptr fs:[0], 111
+    jne fail
+    cmp dword ptr gs:[0], 222
+    jne fail
+    fistp dword ptr [rip+buffer]
+    cmp dword ptr [rip+buffer], 1
+    jne fail
+    stmxcsr [rip+buffer]
+    cmp dword ptr [rip+buffer], 0x3f80
+    jne fail
+    .irp i,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        movdqu [rip+buffer], xmm\i
+        .irp j,0,4,8,12
+            cmp dword ptr [rip+buffer+\j], 0x101 + \i
+            jne fail
+        .endr
+    .endr
+    xor edi, edi
+    jmp done
+handler:
+    mov byte ptr [rip+seen], 1
+    fninit
+    .irp i,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        pxor xmm\i, xmm\i
+    .endr
+    ret
+restorer:
+    mov eax, 15
+    syscall
+    ud2
+noexec:
+    lea rdi, [rip+second]
+    mov byte ptr [rdi], 0xc3
+execute:
+    call rdi
+    jmp fail
+unmapped:
+    xor edi, edi
+read:
+    mov rax, [rdi]
+    jmp fail
+protected:
+    lea rdi, [rip+_start]
+write:
+    mov byte ptr [rdi], 0
+    jmp fail
+illegal:
+    ud2
+breakpoint:
+    int3
+    jmp fail
+divide:
+    xor ecx, ecx
+    div ecx
+fail:
+    mov edi, 99
+done:
+    mov eax, 231
+    syscall
+    ud2
+.data
+action:
+    .quad handler, 0x04000000, restorer, 0
+first:
+    .long 111
+second:
+    .long 222
+control:
+    .long 0x3f80
+.bss
+seen:
+    .zero 1
+buffer:
+    .zero 9000

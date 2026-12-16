@@ -15,6 +15,7 @@ mod arena;
 mod boot;
 #[path = "../common/counter.rs"]
 mod counter;
+#[path = "../common/entropy.rs"]
 mod entropy;
 #[path = "../common/exec.rs"]
 mod exec;

@@ -2,12 +2,14 @@
 """Run the distribution through the production Session and a supplied VM monitor."""
 import argparse
 from pathlib import Path
+import platform
+import struct
 import re
 import subprocess
 import tempfile
 
-from arm_alpine import CASES, ENV, files, native
-from arm_session import filesystem, launch, pack
+from arm_alpine import distribution_cases, ENV, files, native, INTERP
+from arm_session import filesystem, launch, pack, payload, sized
 
 # Keep the original distribution probes, including exact stdout and exit status.
 EXTRA = [
@@ -35,12 +37,21 @@ def check(monitor, ram, expected):
     return run.stdout[:header.start()].decode().splitlines()[-1]
 
 
-def alpine(rootfs):
+def alpine(rootfs, amd64=False):
     root = filesystem(rootfs)
-    cases = [(name, argv, stdin, stdout, b'', code) for name, argv, stdin, stdout, code in CASES]
+    cases = [(name, argv, stdin, stdout, b'', code) for name, argv, stdin, stdout, code in distribution_cases(amd64)]
     cases += [(name, ['/bin/sh', '-c', script], out if name == 'streams' else b'', out, err, code)
               for name, script, out, err, code in EXTRA]
     return root, cases
+
+
+def amd64_probes(directory):
+    binary = payload(directory, amd64=True, probe=True).read_bytes()
+    root = sized(b'probe') + struct.pack('<QQQqQ', 0o755, 0, 0, 0, 1) + sized(binary)
+    probes = [('kernel-read', 'r', 139), ('kernel-write', 'w', 139), ('kernel-exec', 'x', 139),
+              ('unmapped', 'm', 139), ('ro', 'p', 139), ('nx', 'n', 139), ('ud2', 'i', 132),
+              ('int3', 't', 133), ('divide', 'd', 136), ('preempt-fp', 's', 0)]
+    return root, [(name, ['/probe', arg], b'', b'', b'', code) for name, arg, code in probes]
 
 
 def debian(rootfs, probe, memfd):
@@ -77,7 +88,7 @@ def suite(kernel, monitor, root, cases, selected):
             ram.write_bytes(pack(kernel, launch(root, argv, env, stdin)))
             try:
                 result = check(monitor, ram, (stdout, stderr, code))
-                field = {'sleep': 'idle', 'preempt': 'preempt'}.get(name)
+                field = {'sleep': 'idle', 'preempt': 'preempt', 'preempt-fp': 'preempt'}.get(name)
                 if field and not re.search(rf' {field}=[1-9][0-9]* ', result):
                     raise ValueError(f'missing {field} in {result}')
                 print(name, result, flush=True)
@@ -90,7 +101,8 @@ def suite(kernel, monitor, root, cases, selected):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('rootfs', type=Path)
+    parser.add_argument('rootfs', type=Path, nargs='?')
+    parser.add_argument('--amd64-probes', action='store_true')
     parser.add_argument('--debian-probe', type=Path)
     parser.add_argument('--memfd', type=Path)
     parser.add_argument('--native', action='store_true')
@@ -98,6 +110,14 @@ if __name__ == '__main__':
     parser.add_argument('--monitor', type=Path)
     parser.add_argument('--case', action='append')
     args = parser.parse_args()
+    if args.amd64_probes:
+        if not args.kernel or not args.monitor or args.rootfs or args.native:
+            parser.error('--amd64-probes needs only --kernel and --monitor')
+        with tempfile.TemporaryDirectory() as directory:
+            suite(args.kernel, args.monitor.resolve(), *amd64_probes(Path(directory)), args.case)
+        raise SystemExit(0)
+    if not args.rootfs:
+        parser.error('provide a root filesystem')
     if args.native:
         with tempfile.TemporaryDirectory() as directory:
             temp = Path(directory)
@@ -113,11 +133,15 @@ if __name__ == '__main__':
                     for k in 'mf':
                         arm_memfd.native(args, k)
             else:
-                binaries, _, _ = files(args.rootfs, temp)
-                native(temp, binaries)
+                amd64 = platform.machine() == 'x86_64'
+                interp = '/lib/ld-musl-x86_64.so.1' if amd64 else INTERP
+                binaries, _, _ = files(args.rootfs, temp, interp)
+                native(temp, binaries, amd64)
     if args.kernel and args.monitor:
+        with args.kernel.open('rb') as f:
+            amd64 = f.read(20)[18:20] == b'\x3e\x00'
         inputs = (debian(args.rootfs, args.debian_probe, args.memfd)
-                  if args.debian_probe else alpine(args.rootfs))
+                  if args.debian_probe else alpine(args.rootfs, amd64))
         suite(args.kernel, args.monitor.resolve(), *inputs, args.case)
     elif not args.native:
         parser.error('provide --kernel and --monitor, or --native')

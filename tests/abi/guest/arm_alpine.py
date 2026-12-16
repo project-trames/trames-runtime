@@ -50,12 +50,12 @@ CASES = [
 ]
 
 
-def files(rootfs, temp):
+def files(rootfs, temp, interp=INTERP):
     with tarfile.open(rootfs) as archive:
         if archive.getmember('./bin/sh').linkname not in ('/bin/busybox', 'busybox'):
             raise ValueError('not a BusyBox shell')
         binaries = []
-        for path in ('/bin/busybox', INTERP):
+        for path in ('/bin/busybox', interp):
             item = archive.getmember('.' + path)
             if not item.isreg() or not 0 < item.size <= MIB:
                 raise ValueError(f'invalid {path}')
@@ -71,7 +71,7 @@ def files(rootfs, temp):
         if target != '../usr/lib/os-release':
             raise ValueError('unexpected relative link')
         (temp / 'etc/os-release').symlink_to(target)
-        offsets = [archive.getmember('.' + path).offset_data for path in ('/bin/busybox', INTERP)]
+        offsets = [archive.getmember('.' + path).offset_data for path in ('/bin/busybox', interp)]
         offsets.append(archive.getmember('./bin/sh').offset)
     with gzip.open(rootfs, 'rb') as stream:
         volume = bytearray()
@@ -83,13 +83,20 @@ def files(rootfs, temp):
     return binaries, offsets, volume
 
 
-def native(temp, binaries):
-    app, loader = temp / 'busybox', temp / 'ld-musl-aarch64.so.1'
+def distribution_cases(amd64=False):
+    for name, argv, stdin, expected, code in CASES:
+        if amd64 and name == 'uname':
+            expected = b'Linux x86_64\n'
+        yield name, argv, stdin, expected, code
+
+
+def native(temp, binaries, amd64=False):
+    app, loader = temp / 'busybox', temp / ('ld-musl-x86_64.so.1' if amd64 else 'ld-musl-aarch64.so.1')
     for file, data in zip((app, loader), binaries):
         file.write_bytes(data)
         file.chmod(0o700)
     (temp / 'sh').symlink_to(app)
-    for name, argv, stdin, expected, code in CASES:
+    for name, argv, stdin, expected, code in distribution_cases(amd64):
         # Invoke this distribution's own loader, independent of the host libc.
         result = subprocess.run([loader, temp / Path(argv[0]).name, *argv[1:]], env=ENV, cwd=temp,
                                 input=stdin, capture_output=True, timeout=5)
