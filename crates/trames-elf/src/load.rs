@@ -10,8 +10,8 @@ pub struct ImageLoader<'a, A: GuestAbi> {
     file: Option<MappingFileInfo>,
     interpreter: Option<(Input<'a>, Option<MappingFileInfo>)>,
     memory: Option<Memory>,
-    work: Option<ImageWork<A>>,
-    main: Option<Image>,
+    work: Option<ImageWork>,
+    main: Option<Layout>,
     wait: Option<Arc<trames_memory::PageWait>>,
     resources: trames_memory::CgroupMemoryContext,
 }
@@ -66,7 +66,7 @@ impl<'a, A: GuestAbi> ImageLoader<'a, A> {
         if let Some((bytes, _)) = &interpreter {
             loader_header::<A>(bytes, INTERPRETER_BASE.min(va_limit / 2))?;
         }
-        let work = Some(ImageWork::<A>::new(&memory, header)?);
+        let work = Some(ImageWork::new(&memory, header)?);
         Ok(Self {
             abi: PhantomData,
             bytes,
@@ -107,14 +107,14 @@ impl<'a, A: GuestAbi> ImageLoader<'a, A> {
                     self.wait = Some(fault.wait);
                     return Ok(None);
                 }
-                result => self.main = Some(result?),
+                result => result?,
             }
-            self.work = None;
+            self.main = Some(self.work.take().unwrap().plan.layout);
         }
         let (start_entry, interpreter_base) = if let Some((bytes, file)) = &mut self.interpreter {
             let memory = self.memory.as_mut().unwrap();
             if self.work.is_none() {
-                self.work = Some(ImageWork::<A>::new(
+                self.work = Some(ImageWork::new(
                     memory,
                     loader_header::<A>(bytes, INTERPRETER_BASE.min(memory.va_limit() / 2))?,
                 )?);
@@ -130,7 +130,8 @@ impl<'a, A: GuestAbi> ImageLoader<'a, A> {
                     return Ok(None);
                 }
                 result => {
-                    let loader = result?;
+                    result?;
+                    let loader = self.work.take().unwrap().plan.layout;
                     (loader.entry, loader.bias)
                 }
             }
@@ -146,9 +147,9 @@ impl<'a, A: GuestAbi> ImageLoader<'a, A> {
             phnum: main.phnum,
             start_entry,
             interpreter_base,
-            code: main.executable.code,
-            data: main.executable.data,
-            brk_base: main.executable.start_brk,
+            code: main.code,
+            data: main.data,
+            brk_base: main.end,
         }))
     }
 }

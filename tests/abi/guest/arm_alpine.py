@@ -289,7 +289,7 @@ def guest(runner, temp, image, binaries, offsets, volume):
     count = struct.unpack_from('<H', binaries[0], 56)[0]
     load = next(i for i in range(phoff, phoff + count * 56, 56)
                 if struct.unpack_from('<I', binaries[0], i)[0] == 1)
-    bad.append(('writable code', RAM + offsets[0] + load + 4, '<I', 7, 0xe015))
+    bad.append(('invalid load flags', RAM + offsets[0] + load + 4, '<I', 8, 0xe016))
     for name, offset, fmt, value, code in bad:
         altered = ram.copy()
         struct.pack_into(fmt, altered, offset, value)

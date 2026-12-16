@@ -79,7 +79,7 @@ impl Input {
         let archive = (!root.writable(id)).then(|| root.node(id).data);
         let plan = if let Some(bytes) = archive {
             let header = Header::<A>::parse(bytes, bias).map_err(|_| 0xe012u32)?;
-            Plan::parse(header, bias, length, archive)?
+            Plan::parse(header, bias, archive)?
         } else {
             self.metadata.prepare::<A, _>(
                 length,
@@ -98,7 +98,7 @@ impl Input {
             )?;
             let header = Header::<A>::parse_with(length, bias, |range| self.metadata.get(range))
                 .map_err(|_| 0xe012u32)?;
-            Plan::parse(header, bias, length, None)?
+            Plan::parse(header, bias, None)?
         };
         if bias != BASE && plan.interpreter.is_some() {
             return Err(0xe013);
@@ -114,23 +114,22 @@ impl Input {
         if plan.archive.is_some() {
             return Ok(plan);
         }
-        // Plan::parse checks the full virtual span and forbids overlapping
-        // segments. The interpreter's bias is above the application's end.
-        for segment in &plan.segments[self.segment..] {
-            let (start, end, _) = segment.file_range(plan.length);
+        // Stage only file bytes that survive later fixed mappings.
+        for segment in &plan.image.loads[self.segment..] {
             // Keep the incomplete page across a parked read. Advance the
             // segment cursor only for bytes that were actually copied.
             let page = super::PAGE_SIZE as usize;
-            while self.copied < end - start {
+            while self.copied < segment.bytes {
                 let offset = self.copied / page * page;
                 if self.copied == offset && self.partial.is_none() {
                     plan.staged.try_reserve(1).map_err(|_| 12u32)?;
                     self.partial = Some(crate::memory::StagedPage::stage()?);
                 }
                 let dest = self.partial.as_mut().unwrap().staging_bytes();
-                let len = page.min(end - start - offset);
+                let len = page.min(segment.bytes - offset);
                 let mut copied = self.copied - offset;
-                let result = reader.read(id, start + offset, &mut dest[..len], &mut copied);
+                let result =
+                    reader.read(id, segment.offset + offset, &mut dest[..len], &mut copied);
                 self.copied = offset + copied;
                 result?;
                 plan.staged.push_back(self.partial.take().unwrap());
@@ -162,7 +161,7 @@ impl Stage {
             return Ok((app, None));
         };
         let loader = resolve(path)?;
-        let bias = app.layout.end.next_multiple_of(65536);
+        let bias = app.image.layout.end.next_multiple_of(65536);
         self.ld.inspect::<A>(&mut reader, loader, bias)?;
         let ld = self.ld.stage(&mut reader, loader)?;
         self.inputs = (program, Some(loader));

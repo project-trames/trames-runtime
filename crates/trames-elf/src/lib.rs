@@ -21,7 +21,7 @@ pub const INTERPRETER_BASE: u64 = 0x7000_0000_0000;
 use trames_memory::{MappingFileInfo, Memory, MemoryError, Permissions, PAGE_SIZE};
 
 pub use trames_execution::elf::MAX_ELF_SIZE;
-use trames_execution::elf::{Error as PlanError, Header, Segment};
+use trames_execution::elf::{Error as PlanError, Header, Layout, LoadPlan};
 #[cfg(test)]
 use trames_execution::elf::{EH_SIZE, PH_SIZE};
 const _: () = assert!(PAGE_SIZE == trames_execution::elf::PAGE_SIZE);
@@ -33,6 +33,7 @@ impl From<PlanError> for ElfError {
             PlanError::Unsupported(s) => Self::Unsupported(s),
             PlanError::SegmentMapping(s) => Self::SegmentMapping(s),
             PlanError::Interpreter(n) => Self::Interpreter(n),
+            PlanError::Allocation => Self::Memory(MemoryError::Limit),
         }
     }
 }
@@ -97,56 +98,24 @@ pub fn interpreter(bytes: &[u8]) -> Result<Option<&[u8]>, ElfError> {
 pub fn interpreter_for<A: GuestAbi>(bytes: &[u8]) -> Result<Option<&[u8]>, ElfError> {
     Ok(Header::<A>::parse(bytes, 0x4000_0000)?.interpreter)
 }
-struct Image {
-    entry: u64,
-    phdr: Option<u64>,
-    phnum: u16,
-    bias: u64,
-    executable: trames_memory::ExecutableRanges,
-}
-struct ImageWork<A: GuestAbi> {
-    abi: PhantomData<A>,
-    image: Option<Image>,
-    segments: Vec<Segment>,
+struct ImageWork {
+    plan: LoadPlan,
     index: usize,
     mapped: bool,
     recorded: bool,
     written: usize,
     protected: u8,
 }
-impl<A: GuestAbi> ImageWork<A> {
-    fn new(memory: &Memory, header: Header<'_, A>) -> Result<Self, ElfError> {
-        use ElfError::SegmentMapping;
-        let mut segments = Vec::new();
-        let trames_execution::elf::Layout {
-            entry,
-            code,
-            data,
-            end,
-            bias,
-            phdr,
-            phnum,
-            ..
-        } = header.plan(|segment| segments.push(segment))?;
-        // A fixed segment in a single image may replace an earlier segment.
-        // A separately placed PIE interpreter must not replace the main image.
-        if bias != 0 && segments.iter().any(|s| !memory.is_free(s.base, s.size)) {
-            return Err(SegmentMapping("dynamic image address collision"));
+impl ImageWork {
+    fn new<A: GuestAbi>(memory: &Memory, header: Header<'_, A>) -> Result<Self, ElfError> {
+        let plan = header.loads()?;
+        // Overlap within this image has already been resolved. A separately
+        // placed PIE interpreter must not replace the main image.
+        if plan.layout.bias != 0 && plan.loads.iter().any(|s| !memory.is_free(s.base, s.size)) {
+            return Err(ElfError::SegmentMapping("dynamic image address collision"));
         }
         Ok(Self {
-            abi: PhantomData,
-            image: Some(Image {
-                entry,
-                phdr,
-                phnum,
-                bias,
-                executable: trames_memory::ExecutableRanges {
-                    code,
-                    data,
-                    start_brk: end,
-                },
-            }),
-            segments,
+            plan,
             index: 0,
             mapped: false,
             recorded: false,
@@ -159,8 +128,8 @@ impl<A: GuestAbi> ImageWork<A> {
         bytes: &mut Input<'_>,
         memory: &mut Memory,
         file: Option<&MappingFileInfo>,
-    ) -> Result<Image, ElfError> {
-        while let Some(s) = self.segments.get(self.index) {
+    ) -> Result<(), ElfError> {
+        while let Some(s) = self.plan.loads.get(self.index) {
             if !self.mapped {
                 match memory.map(s.base, s.size, Permissions::RW) {
                     Err(MemoryError::Overlap(_)) => {
@@ -170,29 +139,23 @@ impl<A: GuestAbi> ImageWork<A> {
                 }
                 self.mapped = true;
             }
-            let mut file_pages = 0;
-            if s.filesz != 0 {
-                let (start, end, pages) = s.file_range(bytes.len());
-                file_pages = pages;
-                if !self.recorded {
-                    if let Some(file) = file {
-                        memory.record_image_file(s.base, file_pages, start as u64, file.clone());
-                    }
-                    self.recorded = true;
+            let file_pages = s.file_pages;
+            if file_pages != 0 && !self.recorded {
+                if let Some(file) = file {
+                    memory.record_image_file(s.base, file_pages, s.offset as u64, file.clone());
                 }
-                if start < end {
-                    while self.written < end - start {
-                        let count = (end - start - self.written).min(PAGE_SIZE as usize);
-                        memory.write(
-                            s.base + self.written as u64,
-                            bytes
-                                .segment(start + self.written..start + self.written + count, end)?,
-                        )?;
-                        self.written += count;
-                    }
-                }
+                self.recorded = true;
             }
-            let (permissions, anonymous) = s.protections::<A>();
+            while self.written < s.bytes {
+                let count = (s.bytes - self.written).min(PAGE_SIZE as usize);
+                let at = s.offset + self.written;
+                memory.write(
+                    s.base + self.written as u64,
+                    bytes.segment(at..at + count, s.file_end())?,
+                )?;
+                self.written += count;
+            }
+            let (permissions, anonymous) = (s.file, s.anonymous);
             if file_pages == s.size || anonymous == permissions {
                 if self.protected == 0 {
                     memory.protect(s.base, s.size, permissions)?;
@@ -210,12 +173,8 @@ impl<A: GuestAbi> ImageWork<A> {
                     self.protected = 2;
                 }
             }
-            if A::ELF_IMPLICIT_READ && file_pages != 0 {
-                memory.report_write_only(
-                    s.base,
-                    file_pages.min(s.size),
-                    !s.permissions.read && (s.permissions.write || s.permissions.execute),
-                );
+            if file_pages != 0 && s.implicit_read {
+                memory.report_write_only(s.base, file_pages, true);
             }
             self.index += 1;
             self.mapped = false;
@@ -223,7 +182,7 @@ impl<A: GuestAbi> ImageWork<A> {
             self.written = 0;
             self.protected = 0;
         }
-        Ok(self.image.take().expect("completed ELF image"))
+        Ok(())
     }
 }
 
@@ -296,6 +255,40 @@ mod tests {
         assert_eq!(image.memory.read_u64(0x1080).unwrap(), 0);
     }
 
+    #[test]
+    fn overlapping_loads_keep_prefix_suffix_and_partial_bss() {
+        let mut bytes = image();
+        bytes.resize(4 * 4096, 0);
+        bytes[56..58].copy_from_slice(&2u16.to_le_bytes());
+        bytes[24..32].copy_from_slice(&0x1100u64.to_le_bytes());
+        bytes[96..104].copy_from_slice(&8193u64.to_le_bytes());
+        bytes[104..112].copy_from_slice(&16384u64.to_le_bytes());
+        let pos = EH_SIZE + PH_SIZE;
+        bytes[pos..pos + 4].copy_from_slice(&1u32.to_le_bytes());
+        bytes[pos + 4..pos + 8].copy_from_slice(&2u32.to_le_bytes());
+        for (field, value) in [
+            (8, 12288u64),
+            (16, 8192),
+            (32, 4096),
+            (40, 4096),
+            (48, 4096),
+        ] {
+            bytes[pos + field..pos + field + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes[4096] = 12;
+        bytes[8192..8194].copy_from_slice(&[57, 89]);
+        bytes[12288] = 42;
+        let mut loaded = load(&bytes, 4 * 4096).unwrap();
+        assert_eq!(loaded.memory.virtual_bytes(), 16384);
+        assert_eq!(loaded.memory.read_array::<4>(0x1000).unwrap(), *b"\x7fELF");
+        assert_eq!(loaded.memory.read_array::<1>(0x2000).unwrap(), [42]);
+        loaded.memory.write(0x2000, &[91]).unwrap();
+        assert!(loaded.memory.fetch_u32(0x2000).is_err());
+        assert_eq!(loaded.memory.read_array::<2>(0x3000).unwrap(), [57, 0]);
+        assert!(loaded.memory.write(0x3000, &[0]).is_err());
+        assert_eq!(loaded.memory.read_array::<1>(0x4000).unwrap(), [0]);
+        loaded.memory.write(0x4000, &[1]).unwrap();
+    }
     #[test]
     fn loads_permissions_zero_fill_and_phdr() {
         let e = load(&image(), 4096).unwrap();

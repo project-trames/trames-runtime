@@ -5,7 +5,11 @@ use crate::{memory::Permissions, GuestAbi};
 use core::marker::PhantomData;
 
 #[cfg(any(test, feature = "elf-input"))]
+mod loads;
+#[cfg(any(test, feature = "elf-input"))]
 mod metadata;
+#[cfg(any(test, feature = "elf-input"))]
+pub use loads::{Load, LoadPlan};
 #[cfg(any(test, feature = "elf-input"))]
 pub use metadata::Metadata;
 
@@ -22,6 +26,7 @@ pub enum Error {
     Unsupported(&'static str),
     SegmentMapping(&'static str),
     Interpreter(u32),
+    Allocation,
 }
 
 pub struct Layout {
@@ -93,7 +98,7 @@ impl Segment {
         let p = self.permissions;
         (
             Permissions {
-                read: p.read || A::ELF_IMPLICIT_READ && (p.write || p.execute),
+                read: p.read || p.write || A::ELF_IMPLICIT_READ && p.execute,
                 ..p
             },
             Permissions {

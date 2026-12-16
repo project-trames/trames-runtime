@@ -486,6 +486,7 @@ pub fn install(va: u64, rights: Permissions, page: ImagePage) {
                     origin,
                     offset,
                     rights,
+                    write_only: page.implicit_read,
                     source: if bytes.is_empty() {
                         0
                     } else {
@@ -508,13 +509,14 @@ pub fn install(va: u64, rights: Permissions, page: ImagePage) {
             offset,
             private: Some(private),
             rights,
+            write_only: page.implicit_read,
             resident: true,
             ..EMPTY
         };
         // SAFETY: first installation after preflight. No EL0 entry
         // until the complete image has been synchronized.
         unsafe {
-            entry(va).write_volatile(user_page(frame, rights));
+            entry(va).write_volatile(m.pages[i].translation());
         }
     })
 }

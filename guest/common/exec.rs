@@ -11,7 +11,7 @@ mod stage;
 use core::{ptr, slice};
 pub use stage::Stage;
 use trames_execution::{
-    elf::{Header, Layout, Segment, PAGE_SIZE},
+    elf::{Error as ElfError, Header, LoadPlan, PAGE_SIZE},
     memory::Permissions,
     GuestAbi,
 };
@@ -84,6 +84,7 @@ pub struct Start {
 /// transfers its private staging frame at the successful exec commit.
 pub struct ImagePage {
     pub data: PageData,
+    pub implicit_read: bool,
     // BSS outside the file's last page is anonymous.
     pub file: Option<(bool, u64)>,
 }
@@ -95,18 +96,15 @@ pub enum PageData {
 
 struct Plan {
     staged: alloc::collections::VecDeque<crate::memory::StagedPage>,
-    length: usize,
     archive: Option<&'static [u8]>,
     interpreter: Option<Vec<u8>>,
-    segments: Vec<Segment>,
-    layout: Layout,
+    image: LoadPlan,
 }
 
 impl Plan {
     fn parse<A: GuestAbi>(
         mut header: Header<'_, A>,
         bias: u64,
-        length: usize,
         archive: Option<&'static [u8]>,
     ) -> Result<Self, u32> {
         // Keep the interval above brk contiguous for top-down mmap.
@@ -119,87 +117,50 @@ impl Plan {
                 .map_err(|_| 0xe014u32)?
         };
         let interpreter = header.interpreter.map(<[u8]>::to_vec);
-        let mut segments: Vec<Segment> = Vec::new();
-
-        let mut error = None;
-        let layout = header
-            .plan(|s| {
-                if error.is_some() {
-                    return;
-                }
-                if s.base < bias
-                    || s.base
-                        .checked_add(s.size)
-                        .is_none_or(|end| end > BASE + SIZE)
-                {
-                    error = Some(0xe014);
-                    return;
-                }
-                let (start, end, file_pages) = s.file_range(length);
-                if start > end || end - start > s.size as usize {
-                    error = Some(0xe014);
-                    return;
-                }
-                let (file, anon) = s.protections::<A>();
-                if segments
-                    .iter()
-                    .any(|other| s.base < other.base + other.size && other.base < s.base + s.size)
-                {
-                    error = Some(0xe015);
-                    return;
-                }
-                for offset in (0..s.size).step_by(PAGE_SIZE as usize) {
-                    let p = if offset < file_pages { file } else { anon };
-                    if !p.read || p.write && p.execute {
-                        error = Some(0xe015);
-                        return;
-                    }
-                }
-                if segments.try_reserve(1).is_err() {
-                    error = Some(12);
-                    return;
-                }
-                segments.push(s);
-            })
-            .map_err(|_| 0xe016u32)?;
-        if let Some(e) = error {
-            return Err(e);
-        }
-        // Only the main executable may have fixed addresses. PT_LOAD
-        // bounds above apply to both formats, and the interpreter must
-        // still be relocatable above the last application segment.
-        if layout.bias != bias && !(bias == BASE && layout.bias == 0) {
+        let image = header.loads().map_err(|e| match e {
+            ElfError::Allocation => 12u32,
+            _ => 0xe016,
+        })?;
+        // The current EL1 leaf backend can install an executable only
+        // inside the low user window. Placement does not change ELF rules.
+        if image
+            .loads
+            .iter()
+            .any(|s| s.base < bias || s.end() > BASE + SIZE)
+            || (image.layout.bias != bias && !(bias == BASE && image.layout.bias == 0))
+        {
             return Err(0xe014);
         }
         Ok(Self {
             staged: Default::default(),
-            length,
             archive,
             interpreter,
-            segments,
-            layout,
+            image,
         })
     }
 
-    fn install<A: GuestAbi>(&mut self, loader: bool, page: &impl Fn(u64, Permissions, ImagePage)) {
-        for s in &self.segments {
-            let (start, end, file_pages) = s.file_range(self.length);
-            let (file, anon) = s.protections::<A>();
+    fn install(&mut self, loader: bool, page: &impl Fn(u64, Permissions, ImagePage)) {
+        for s in &self.image.loads {
             for offset in (0..s.size).step_by(PAGE_SIZE as usize) {
-                let p = if offset < file_pages { file } else { anon };
-                let at = (offset as usize).min(end - start);
-                let limit = (at + PAGE_SIZE as usize).min(end - start);
+                let at = (offset as usize).min(s.bytes);
+                let limit = (at + PAGE_SIZE as usize).min(s.bytes);
                 let data = if let Some(bytes) = self.archive {
-                    PageData::Archive(&bytes[start + at..start + limit])
+                    PageData::Archive(&bytes[s.offset + at..s.offset + limit])
+                } else if limit == at {
+                    PageData::Archive(&[])
                 } else {
-                    if limit == at {
-                        PageData::Archive(&[])
-                    } else {
-                        PageData::Staged(self.staged.pop_front().unwrap())
-                    }
+                    PageData::Staged(self.staged.pop_front().unwrap())
                 };
-                let file = (offset < file_pages).then_some((loader, start as u64 + offset));
-                page(s.base + offset, p, ImagePage { data, file });
+                let file = (offset < s.file_pages).then_some((loader, s.offset as u64 + offset));
+                page(
+                    s.base + offset,
+                    s.permissions(offset),
+                    ImagePage {
+                        data,
+                        file,
+                        implicit_read: file.is_some() && s.implicit_read,
+                    },
+                );
             }
         }
     }
@@ -333,10 +294,10 @@ impl Image<'_> {
             ids,
             secure: ids[0] != ids[1] || ids[2] != ids[3],
             capabilities: (0, 0, None),
-            entry: app.layout.entry,
-            interpreter_base: ld.as_deref().map_or(0, |loader| loader.layout.bias),
-            phdr: Some(app.layout.phdr.ok_or(0xe017u32)?),
-            phnum: app.layout.phnum,
+            entry: app.image.layout.entry,
+            interpreter_base: ld.as_deref().map_or(0, |loader| loader.image.layout.bias),
+            phdr: app.image.layout.phdr,
+            phnum: app.image.layout.phnum,
             extra: &[],
         }
         .build(argc, envc, strings.split(|&b| b == 0), entropy)
@@ -347,14 +308,15 @@ impl Image<'_> {
         let sp = plan.sp;
         if replace.is_some()
             && !trames_kernel::image::fits_space(crate::memory::address_limit(), || {
-                // The segment plan rejects overlapping loads and places the
+                // The segment plan resolves overlapping loads and places the
                 // interpreter above the program. Holes between loads are free.
                 let top = super::memory::STACK_TOP;
                 let stack = trames_kernel::regions::initial_stack(top, sp, soft);
                 let loads = app
-                    .segments
+                    .image
+                    .loads
                     .iter()
-                    .chain(ld.iter().flat_map(|plan| plan.segments.iter()));
+                    .chain(ld.iter().flat_map(|plan| plan.image.loads.iter()));
                 top - stack.start + loads.map(|segment| segment.size).sum::<u64>()
             })
         {
@@ -365,18 +327,18 @@ impl Image<'_> {
             return Err(12);
         }
         if let Some((reset, _)) = replace {
-            reset(app.layout.end);
+            reset(app.image.layout.end);
         }
-        let entry = ld.as_deref().unwrap_or(app).layout.entry;
-        app.install::<A>(false, &page);
+        let entry = ld.as_deref().unwrap_or(app).image.layout.entry;
+        app.install(false, &page);
         if let Some(loader) = ld {
-            loader.install::<A>(true, &page)
+            loader.install(true, &page)
         }
         super::memory::prepare_stack(sp, soft);
         super::memory::save_auxv(plan.auxv());
         // SAFETY: every page from sp through STACK_TOP is private and writable.
         // The prepared kernel buffer does not overlap the new user stack.
         unsafe { ptr::copy_nonoverlapping(plan.bytes.as_ptr(), sp as *mut u8, plan.bytes.len()) }
-        Ok(Some((Start { entry, sp }, app.layout.end)))
+        Ok(Some((Start { entry, sp }, app.image.layout.end)))
     }
 }

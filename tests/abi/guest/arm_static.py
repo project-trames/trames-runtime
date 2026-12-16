@@ -43,12 +43,24 @@ def main():
         if struct.unpack_from('<HH', code, 16) != (kind, 183):
             parser.error('expected AArch64 ET_EXEC and ET_DYN in order')
     many = segmented(fixed)
+    # Extend the earlier mapping over page 18, then replace that page
+    # with a different file offset. The entry must see the later mapping.
+    overlap = bytearray(many)
+    overlap[-12288] = 45
+    struct.pack_into('<QQ', overlap, 64+17*56+32, 8192, 8192)
+    struct.pack_into('<Q', overlap, 64+18*56+8, 17*4096)
+    permissions = bytearray(many)
+    for index, flags in [(1, 0), (18, 2), (19, 1)]:
+        struct.pack_into('<I', permissions, 64+index*56+4, flags)
+    rwx = bytearray(many)
+    struct.pack_into('<I', rwx, 64+19*56+4, 7)
+    valid = [('fixed', fixed, 0), ('pie', pie, 0), ('many', many, 27),
+             ('overlap', overlap, 45), ('permissions', permissions, 27), ('rwx', rwx, 27)]
     bad = bytearray(many)
-    # Reject overlap at the end of preflight, including during execve.
-    struct.pack_into('<Q', bad, 64+18*56+16, 0x400000)
+    struct.pack_into('<H', bad, 18, 62)  # wrong machine
     if args.native:
         with tempfile.TemporaryDirectory() as tmp:
-            for name, data, status in [('fixed', fixed, 0), ('pie', pie, 0), ('many', many, 27)]:
+            for name, data, status in valid:
                 exe = Path(tmp) / name
                 exe.write_bytes(data)
                 exe.chmod(0o700)
@@ -58,16 +70,13 @@ def main():
                 print('native', name)
     elif not args.images:
         parser.error('provide at least one image or --native')
-    archive = userspace(args.root, ['dash'], [LD, 'libc.so.6'],
-                        {'usr/bin/fixed': fixed, 'usr/bin/pie': pie,
-                         'usr/bin/many': many, 'usr/bin/bad': bad})
-    cases = [
-        ('fixed', ['/bin/fixed', 'ok'], 0),
-        ('pie', ['/bin/pie', 'ok'], 0),
-        ('many', ['/bin/many'], 27),
+    files = {'usr/bin/' + name: data for name, data, _ in valid}
+    files['usr/bin/bad'] = bad
+    archive = userspace(args.root, ['dash'], [LD, 'libc.so.6'], files)
+    cases = [(name, ['/bin/' + name, 'ok'], status) for name, _, status in valid] + [
         ('replace', ['/bin/pie', 'dynamic'], 0),
         ('rollback', ['/bin/fixed', 'reject'], 0),
-        ('overlap', ['/bin/bad'], None),
+        ('machine', ['/bin/bad'], None),
         ('watch', ['/bin/fixed', 'watch'], 0),
         ('write', ['/bin/fixed', 'copy'], 0),
         # Launch programs come from the immutable boot archive. The
@@ -81,7 +90,7 @@ def main():
             for name, argv, status in cases:
                 print('running', name, flush=True)
                 ram = bundle(image, archive, argv, b'')
-                expected = 0xe015 if status is None else 0x4d350000 | status
+                expected = 0xe012 if status is None else 0x4d350000 | status
                 report = run(args.runner, folder / 'boot.ram', ram, b'', expected,
                              (folder / 'disk', str(2 << 20)), '--store')
                 if status is None and any(report[:2]):
