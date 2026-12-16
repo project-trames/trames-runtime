@@ -207,6 +207,8 @@
 
 [第 378 批](../validation/common-kernel-hosted-vulkan-20261216.md)双架构静态程序通过 Vulkan 路由和任务生命周期检查，完整 Session 已能直接暴露自身的编译问题。
 
+[第 379 批](../validation/common-kernel-hosted-session-20261216.md)原 Session 通过两个裸目标的独立编译、链接和单槽测试执行，保留 Hosted 执行器，特权路径和多核尚待接入。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
