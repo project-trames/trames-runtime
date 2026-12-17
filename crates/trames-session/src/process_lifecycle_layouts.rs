@@ -213,7 +213,7 @@ pub(in crate::process) fn join_layout<C: Cpu>(
     for report in request.layout().readers() {
         let mut candidates = tasks.memory(&report);
         candidates.sort_by_key(|(pid, _)| !epoch.is_some_and(|e| e.contains(*pid)));
-        for (pid, task) in candidates {
+        for (_, task) in candidates {
             let _custody = match tasks::admit_on(&task, &request.signal) {
                 Ok(Some(permit)) => permit,
                 Ok(None) => continue,
@@ -238,7 +238,7 @@ pub(in crate::process) fn join_layout<C: Cpu>(
                 p.memory.commit_parallel()?;
                 break;
             }
-            if epoch.is_some_and(|e| e.request_file_layouts(pid)) {
+            if epoch.is_some_and(|e| e.request_file_layouts(&p.memory)) {
                 break;
             }
             let subscription = p.memory.subscribe_parallel_idle(&request.signal);

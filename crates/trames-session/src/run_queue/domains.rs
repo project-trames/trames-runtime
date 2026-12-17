@@ -194,6 +194,12 @@ impl<C: Cpu> Entry<C> {
         }
     }
 }
+pub(super) enum MemoryRequest {
+    Bytes,
+    ProcReads,
+    Layouts,
+}
+
 #[derive(Default)]
 pub(super) struct Domains<C: Cpu> {
     pub host_pause: Arc<AtomicBool>,
@@ -289,7 +295,7 @@ impl<C: Cpu> Domains<C> {
             job.work.memory.as_deref().unwrap().commit_domains()
         });
         if pending {
-            self.pause_layouts(job.work.pid, exits);
+            self.request_memory(id, MemoryRequest::Layouts, exits);
         }
     }
     pub fn register_waiting(&mut self, job: &mut Job<C>, id: u64) {
@@ -403,20 +409,30 @@ impl<C: Cpu> Domains<C> {
             entry.domain.pause(exits);
         }
     }
-    pub fn pause_proc_reads(&mut self, pid: u32, exits: &mut ExitRequests) -> bool {
-        let Some(&id) = self.tasks.get(&pid) else {
+    // The task chosen while looking up the original memory may have
+    // returned its CPU by now. A CLONE_VM peer can still own a View and
+    // itself be waiting for this work. Select the live domain under the
+    // same queue lock that publishes the pause, without a second PID lookup.
+    pub(super) fn request_memory(
+        &mut self,
+        id: u64,
+        request: MemoryRequest,
+        exits: &mut ExitRequests,
+    ) -> bool {
+        let Some(entry) = self.entries.get(&id) else {
             return false;
         };
-        self.pause_bytes(id, exits);
-        self.entries.get_mut(&id).unwrap().proc_reads = true;
-        true
-    }
-    pub fn pause_layouts(&mut self, pid: u32, exits: &mut ExitRequests) -> bool {
-        let Some(&id) = self.tasks.get(&pid) else {
+        // An exec may keep an empty owned entry until checkpoint restore.
+        // It has no actor to service new metadata work.
+        if entry.members == 0 && !matches!(request, MemoryRequest::Bytes) {
             return false;
-        };
+        }
         self.pause_bytes(id, exits);
-        self.entries.get_mut(&id).unwrap().layouts = true;
+        match request {
+            MemoryRequest::Bytes => {}
+            MemoryRequest::ProcReads => self.entries.get_mut(&id).unwrap().proc_reads = true,
+            MemoryRequest::Layouts => self.entries.get_mut(&id).unwrap().layouts = true,
+        }
         true
     }
     pub fn running(&mut self, pid: u32) {
@@ -1289,6 +1305,64 @@ mod tests {
         epoch.restore_checkpoint(checkpoint, false);
         epoch.stop();
         assert_eq!(epoch.drain().len(), 2);
+    }
+    #[test]
+    fn maintenance_follows_the_live_mm_after_the_selected_task_retires() {
+        for layout in [false, true] {
+            let epoch = Epoch::new(Arc::new(Control::new(10000)));
+            let mut mm = memory();
+            let mut alias = mm.share();
+            let view = alias.parallel_view(&mut Default::default()).unwrap();
+            epoch.add(job(1, Box::new(view.clone()), &epoch));
+            epoch.add(job(2, Box::new(view), &epoch));
+            let leader = epoch.take(0).unwrap();
+            assert_eq!(leader.work.pid, 1);
+            let active = epoch.take(1).unwrap();
+            assert!(epoch.contains(1));
+            // The original owner is still valid in the task directory while
+            // the last CPU return is being collected by a different executor.
+            epoch.finish(leader.finish_retired(
+                Some(SliceOutcome::Yield { instructions: 0 }),
+                0,
+                crate::worker_syscalls::Exit {
+                    status: 0,
+                    groups: Vec::new(),
+                },
+            ));
+            let retired = epoch.take_source_retired();
+            assert_eq!(retired.len(), 1);
+            assert!(!epoch.contains(1));
+            assert!(epoch.contains(2));
+            assert!(!epoch.request_proc_reads(&memory()));
+            let request = || {
+                if layout {
+                    epoch.request_file_layouts(&mm)
+                } else {
+                    epoch.request_proc_reads(&mm)
+                }
+            };
+            assert!(request());
+            assert!(epoch.take_checkpoint().is_none());
+            epoch.park(active, None);
+            let first = epoch
+                .take_checkpoint()
+                .expect("live sibling returns its view");
+            assert_eq!((first.proc_reads, first.layouts), (!layout, layout));
+            assert_eq!(first.jobs.len(), 1);
+            assert_eq!(first.jobs[0].work.pid, 2);
+            assert!(request());
+            epoch.restore_checkpoint(first, true);
+            let next = epoch
+                .take_checkpoint()
+                .expect("late mm request survives restore");
+            assert_eq!((next.proc_reads, next.layouts), (!layout, layout));
+            epoch.restore_checkpoint(next, true);
+            let survivor = epoch.take(0).unwrap();
+            assert_eq!(survivor.work.pid, 2);
+            epoch.park(survivor, None);
+            epoch.stop();
+            assert_eq!(epoch.drain().len(), 1);
+        }
     }
     #[test]
     fn byte_request_during_an_owned_scope_is_not_lost_on_restore() {

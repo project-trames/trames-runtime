@@ -46,7 +46,9 @@ impl<C: Cpu> Kernel<C> {
             {
                 continue;
             }
-            if epoch.is_some_and(|epoch| epoch.request_proc_reads(pid)) {
+            if epoch
+                .is_some_and(|epoch| epoch.request_proc_reads(&self.processes.read(&pid).memory))
+            {
                 continue;
             }
             let mut wait = self.proc_read_wait();

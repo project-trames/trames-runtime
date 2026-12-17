@@ -2170,22 +2170,25 @@ impl<C: Cpu> Epoch<C> {
     /// Locate the scheduler's current domain through an actual original task.
     /// The owner selected that task by MemoryReport resource identity, never a
     /// decoder epoch number or a PID from a prior incarnation.
-    pub fn request_proc_reads(&self, pid: u32) -> bool {
-        let mut exits = ExitRequests::default();
-        let mut q = self.queues.lock();
-        if !q.domains.pause_proc_reads(pid, &mut exits) {
-            return false;
-        }
-        self.capture_paused(&mut q);
-        self.notify(&mut q);
-        drop(q);
-        dispatch_exits(exits);
-        true
+    pub fn request_proc_reads(&self, memory: &trames_memory::Memory) -> bool {
+        self.request_memory(
+            memory.coordinator_ownership().0,
+            domains::MemoryRequest::ProcReads,
+        )
     }
-    pub fn request_file_layouts(&self, pid: u32) -> bool {
+    pub fn request_file_layouts(&self, memory: &trames_memory::Memory) -> bool {
+        self.request_memory(
+            memory.coordinator_ownership().0,
+            domains::MemoryRequest::Layouts,
+        )
+    }
+    pub fn pause_memory(&self, id: u64) -> bool {
+        self.request_memory(id, domains::MemoryRequest::Bytes)
+    }
+    fn request_memory(&self, id: u64, request: domains::MemoryRequest) -> bool {
         let mut exits = ExitRequests::default();
         let mut q = self.queues.lock();
-        if !q.domains.pause_layouts(pid, &mut exits) {
+        if !q.domains.request_memory(id, request, &mut exits) {
             return false;
         }
         self.capture_paused(&mut q);
@@ -3079,19 +3082,6 @@ impl<C: Cpu> Epoch<C> {
     }
     pub fn source_lifecycle(&self) -> bool {
         self.lifecycle.get().is_some()
-    }
-    pub fn pause_memory(&self, id: u64) -> bool {
-        let mut exits = ExitRequests::default();
-        let mut q = self.queues.lock();
-        if !q.domains.contains(id) {
-            return false;
-        }
-        q.domains.pause_bytes(id, &mut exits);
-        self.capture_paused(&mut q);
-        self.notify(&mut q);
-        drop(q);
-        dispatch_exits(exits);
-        true
     }
     /// All launched workers must have acknowledged stop before this call.
     pub fn drain(&self) -> Vec<Done<C>> {

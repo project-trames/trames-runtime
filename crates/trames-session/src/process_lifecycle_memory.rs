@@ -36,11 +36,11 @@ impl<C: Cpu> Lifecycle<C> {
                 if p.memory.serve_mapping_statistics(&report) {
                     break;
                 }
-                if epoch.request_proc_reads(pid) {
+                if epoch.request_proc_reads(&p.memory) {
                     break;
                 }
-                // A sleeping/nonmember task is still an original mm owner. Its
-                // external borrower release wakes this same resource directly.
+                // No executing member of this mm remains. Only an external
+                // borrower can now keep the original views alive.
                 let signal = trames_shared::IoSignal::new(pid, target.clone());
                 let subscription = p.memory.subscribe_parallel_idle(&signal);
                 if !p.memory.parallel_views_quiescent() {
