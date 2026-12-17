@@ -18,11 +18,9 @@ struct State {
 struct Completed {
     group: Weak<MemoryCgroup>,
     generation: (u64, u64),
-    bytes: usize,
 }
 struct Request {
     group: Arc<MemoryCgroup>,
-    bytes: usize,
     generation: (u64, u64),
     done: AtomicBool,
     changed: Arc<trames_shared::Readiness>,
@@ -49,10 +47,15 @@ impl crate::CgroupReclaim for crate::report::Report {
         0
     }
     fn release_mappings(&self, group: &Arc<MemoryCgroup>, bytes: usize) -> Option<Arc<PageWait>> {
+        if bytes == 0 {
+            return None;
+        }
         let report = MemoryReport(self.owner.upgrade()?.0.get()?.upgrade()?);
         if !report.alive() || !report.supports_reads() {
             return None;
         }
+        // Every checkpoint drains all stale aliases for this group.
+        // A larger target alone cannot make a completed scan useful again.
         let generation = report.reclaim_generation();
         let request = self
             .reclaims
@@ -66,9 +69,7 @@ impl crate::CgroupReclaim for crate::report::Report {
                     .completed
                     .retain(|entry| entry.group.strong_count() != 0);
                 if requests.completed.iter().any(|entry| {
-                    entry.group.as_ptr() == Arc::as_ptr(group)
-                        && entry.generation == generation
-                        && entry.bytes >= bytes
+                    entry.group.as_ptr() == Arc::as_ptr(group) && entry.generation == generation
                 }) {
                     return None;
                 }
@@ -81,14 +82,12 @@ impl crate::CgroupReclaim for crate::report::Report {
                             !request.done.load(Acquire)
                                 && Arc::ptr_eq(&request.group, group)
                                 && request.generation == generation
-                                && request.bytes >= bytes
                         })
                 {
                     Some(request)
                 } else {
                     let request = Arc::new(Request {
                         group: group.clone(),
-                        bytes,
                         generation,
                         done: AtomicBool::new(false),
                         changed: Arc::default(),
@@ -125,38 +124,27 @@ impl MemoryReport {
             })
         });
         for request in requests {
-            if let Some(memory) = memory.as_deref_mut() {
-                memory.reclaim_clean_mappings(&request.group, request.bytes);
-            }
-            self.0.reclaims.get().unwrap().0.edit(|state| {
-                state.completed.retain(|entry| {
-                    entry.group.strong_count() != 0
-                        && !(entry.group.as_ptr() == Arc::as_ptr(&request.group)
-                            && entry.generation != request.generation)
-                });
-                if let Some(entry) = state.completed.iter_mut().find(|entry| {
-                    entry.group.as_ptr() == Arc::as_ptr(&request.group)
-                        && entry.generation == request.generation
-                }) {
-                    entry.bytes = entry.bytes.max(request.bytes);
-                } else {
+            if memory
+                .as_deref_mut()
+                .is_some_and(|memory| memory.reclaim_clean_mappings(&request.group))
+            {
+                self.0.reclaims.get().unwrap().0.edit(|state| {
+                    state.completed.retain(|entry| {
+                        entry.group.strong_count() != 0
+                            && entry.group.as_ptr() != Arc::as_ptr(&request.group)
+                    });
                     state.completed.push(Completed {
                         group: Arc::downgrade(&request.group),
                         generation: request.generation,
-                        bytes: request.bytes,
                     });
-                }
-            });
+                });
+            }
             request.finish();
         }
     }
 }
 impl Memory {
-    fn reclaim_clean_mappings(&mut self, group: &MemoryCgroup, bytes: usize) {
-        self.scan_pressure_pages();
-        if bytes == 0 {
-            return;
-        }
+    fn reclaim_clean_mappings(&mut self, group: &MemoryCgroup) -> bool {
         // The source checkpoint already committed all returned workers. An
         // external View/byte pin keeps its real physical lease independently.
         if self
@@ -164,14 +152,19 @@ impl Memory {
             .as_ref()
             .is_some_and(|cache| cache.has_uncommitted())
         {
-            return;
+            return false;
         }
-        drop(self.parallel_cache.take());
-        let mut offered = 0usize;
-        for (&base, &index) in &self.pages {
-            if offered >= bytes {
-                break;
+        self.scan_pressure_pages();
+        // The provider already selected how many physical pages to evict.
+        // Retire every stale alias, even when several map the same allocation.
+        // The requested byte count is not a count of virtual addresses.
+        let mut run: Option<core::ops::Range<u64>> = None;
+        let release = |range| {
+            if let Some(state) = &self.execution_state {
+                state.release_joined_mappings(range);
             }
+        };
+        for (&base, &index) in &self.pages {
             let page = self.frames[index].as_mut().unwrap();
             let Some(backing) = &page.backing else {
                 continue;
@@ -185,7 +178,9 @@ impl Memory {
             // A different mm may already have reloaded and dirtied the current
             // canonical page. Retiring this PTE does not evict that provider's
             // new bytes; provider custody and dirty writeback remain intact.
-            if !backing.object.reclaimed(group) {
+            if (!page.charge.evicted() && backing.object.mapped_residents().is_some())
+                || !backing.object.reclaimed(group)
+            {
                 continue;
             }
             page.charge.retire_mapping();
@@ -195,13 +190,26 @@ impl Memory {
             page.bytes = Arc::new(PageBytes::Zero);
             page.data_revision = page.data_revision.wrapping_add(1);
             page.instruction_revision = page.instruction_revision.wrapping_add(1);
-            self.parallel_mappings.insert(base);
-            offered = offered.saturating_add(PAGE_SIZE as usize);
+            if self.parallel_cache.is_some() {
+                self.parallel_mappings.insert(base);
+            }
+            if let Some(previous) = run.as_mut().filter(|r| r.end == base) {
+                previous.end += PAGE_SIZE;
+            } else if let Some(previous) = run.replace(base..base + PAGE_SIZE) {
+                release(previous);
+            }
         }
-        self.invalidate_translations();
-        // Ordinary cache reclaim now observes the actual released pins. Its
-        // return value, rather than the number of retired PTEs, accounts bytes.
-        group.reclaim(bytes);
+        if let Some(last) = run {
+            release(last);
+            self.invalidate_translations();
+            self.revision = self.revision.wrapping_add(1);
+            // Drop old frame owners through the joined TLB/MMU journal.
+            // Keep all unrelated descriptors and their physical storage.
+            self.reclaim_unused();
+        }
+        // The requesting pressure pass retries the providers after all
+        // address spaces join. Never rescan the entire group once per mm.
+        true
     }
 }
 #[cfg(test)]
@@ -223,11 +231,11 @@ mod tests {
         drop(cancelled);
         assert!(!report.has_requested_reads());
         let first = group.release_mappings(PAGE_SIZE as usize).unwrap();
-        let second = group.release_mappings(PAGE_SIZE as usize).unwrap();
+        let second = group.release_mappings(2 * PAGE_SIZE as usize).unwrap();
         assert!(memory.activate_proc_reads());
         assert!(first.ready() && second.ready());
         drop((first, second));
-        assert!(group.release_mappings(PAGE_SIZE as usize).is_none());
+        assert!(group.release_mappings(4 * PAGE_SIZE as usize).is_none());
         assert_eq!(group.reclaimed_bytes(), 0);
     }
     #[test]

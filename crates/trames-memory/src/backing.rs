@@ -511,6 +511,14 @@ impl MappedResidents {
     /// The caller holds the original layout mutation admission. Detached COW
     /// pages keep their private leases; file aliases fault a new cache identity.
     pub fn invalidate_cache(&self) {
+        self.invalidate_members(false);
+    }
+    /// Under the provider's layout admission, after mark_reclaimed and
+    /// detachment. New aliases must never inherit this retirement request.
+    pub fn invalidate_evicted_cache(&self) {
+        self.invalidate_members(true);
+    }
+    fn invalidate_members(&self, evicted: bool) {
         let members: Vec<_> = self.0.inspect(|members| match members {
             Members::Empty => Vec::new(),
             Members::One(member) => member.upgrade().into_iter().collect(),
@@ -520,7 +528,7 @@ impl MappedResidents {
                 .collect(),
         });
         for member in members {
-            member.invalidate_cache(&self.1);
+            member.invalidate_cache(&self.1, evicted);
         }
         self.1.invalidate();
     }

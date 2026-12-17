@@ -22,6 +22,11 @@ impl Physical {
             waiters: AtomicUsize::new(0),
         }
     }
+    pub(super) fn reclaimed_pages(&self) -> u64 {
+        // PhysicalCharge::drop propagates to this domain once, including
+        // completions after writeback or the release of the last external pin.
+        (self.root.reclaimed_bytes() / PAGE_SIZE as usize) as u64
+    }
     pub(super) fn waiting(&self) -> bool {
         self.waiters.load(Ordering::Relaxed) != 0
     }
@@ -76,14 +81,7 @@ impl PressureTask {
                 .is_ok()
         {
             let pass = Pass(self.domain.clone());
-            let before = zone.root.reclaimed_bytes();
-            let pending = zone.root.pressure(high.saturating_sub(free));
-            let freed = zone.root.reclaimed_bytes().saturating_sub(before);
-            if freed != 0 {
-                self.domain
-                    .reclaimed_pages((freed / PAGE_SIZE as usize) as u64);
-            }
-            if let Some(wait) = pending {
+            if let Some(wait) = zone.root.pressure(high.saturating_sub(free)) {
                 let resource = Arc::new(ReclaimWait {
                     wait,
                     pass: Slot::new(Some(pass)),
@@ -178,6 +176,27 @@ mod tests {
             panic!("physical wait")
         };
         fault.wait
+    }
+
+    #[test]
+    fn reclaim_follows_last_physical_pin_across_wait_and_actor_migration() {
+        let (_, domain, actor) = setup();
+        let _scope = actor.scope();
+        let owners = crate::MappedResidents::default();
+        let pin = owners.cache_charge().unwrap();
+        assert!(owners.mark_reclaimed());
+        owners.invalidate_evicted_cache();
+        assert_eq!(domain.reclaimed(), 0);
+        actor.set(Some(MemoryCgroup::new(None)));
+        drop(pin);
+        assert_eq!(domain.reclaimed(), 1);
+        assert_eq!(domain.scanned_pages(), 1);
+        // Observing or polling another pass cannot recount that completion.
+        domain.physical_root().unwrap().reclaim(PAGE_SIZE as usize);
+        assert_eq!(domain.reclaimed(), 1);
+        let hosted = MemoryPressure::with_source(Arc::new(PressureMemory::default), false, None);
+        hosted.reclaimed_pages(3);
+        assert_eq!((hosted.scanned_pages(), hosted.reclaimed()), (3, 3));
     }
 
     #[test]

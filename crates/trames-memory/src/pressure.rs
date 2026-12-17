@@ -448,11 +448,22 @@ impl MemoryPressure {
         }
         text.into_bytes()
     }
+    fn physical_reclaimed(&self) -> u64 {
+        self.physical
+            .as_ref()
+            .map_or(0, physical::Physical::reclaimed_pages)
+    }
     pub fn scanned_pages(&self) -> u64 {
-        self.scans.load(Ordering::Relaxed)
+        // Include the provider's successful page selections in addition to
+        // original-mm scans, just as for hosted page-out notifications.
+        self.scans
+            .load(Ordering::Relaxed)
+            .wrapping_add(self.physical_reclaimed())
     }
     pub fn reclaimed(&self) -> u64 {
-        self.evicted.load(Ordering::Relaxed)
+        self.evicted
+            .load(Ordering::Relaxed)
+            .wrapping_add(self.physical_reclaimed())
     }
     pub fn anonymous_refaults(&self) -> u64 {
         self.refaults.load(Ordering::Relaxed)
@@ -1034,12 +1045,7 @@ impl Memory {
             .flatten()
             .filter(|page| page.charge.resident())
             .count();
-        let anonymous = self
-            .anonymous
-            .populated()
-            .into_iter()
-            .filter(|&a| self.anonymous.page(a).is_some_and(|p| p.charge.resident()))
-            .count();
+        let anonymous = self.anonymous.resident_count();
         let inspected = (frames + anonymous) as u64;
         pressure.scans.fetch_add(inspected, Ordering::Relaxed);
         inspected
@@ -1439,6 +1445,28 @@ mod tests {
         drop(monitor);
         assert!(fault.wait.ready());
     }
+    #[test]
+    fn sparse_pressure_scan_counts_only_live_populated_pages_in_split_ranges() {
+        let mut memory = Memory::new(1 << 20);
+        memory.set_total_limit(1 << 20).unwrap();
+        let domain = memory.memory_pressure(None);
+        let base = 0x10000;
+        let end = base + (1u64 << 32);
+        memory.map_anonymous_live(base, end - base).unwrap();
+        assert_eq!(memory.scan_pressure_pages(), 0);
+        let mut registry = crate::parallel::Registry::default();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        for at in [base, base + PAGE_SIZE, end - PAGE_SIZE] {
+            view.write_array(at, [7u8]).unwrap();
+        }
+        drop(view);
+        memory.commit_parallel().unwrap();
+        assert_eq!(memory.scan_pressure_pages(), 3);
+        memory.unmap(base + PAGE_SIZE, PAGE_SIZE).unwrap();
+        assert_eq!(memory.scan_pressure_pages(), 2);
+        assert_eq!(domain.scanned_pages(), 5);
+    }
+
     #[test]
     fn original_budget_stalls_without_charging_then_resumes_after_real_release() {
         let mut memory = Memory::new(1 << 20);

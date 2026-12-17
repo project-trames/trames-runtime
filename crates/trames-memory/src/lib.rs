@@ -309,6 +309,10 @@ pub trait ExecutionState: core::any::Any + Send + Sync {
     /// pages for backends using HardwareWrites::with_dirty_tracking. They
     /// must also arrange invalidation before any processor re-enters.
     fn harvest_hardware_writes(&self, _mark: &mut dyn FnMut(u64)) {}
+    /// Release cached pins of evicted pages after all execution views of
+    /// this mm have returned and committed. No live mapping edit or remote
+    /// wait is permitted here. Other backends revalidate via the journal.
+    fn release_joined_mappings(&self, _range: core::ops::Range<u64>) {}
     /// Backends opt in only after implementing live PTE withdrawal and the
     /// mandatory reentry/flush handshake. Software engines opt in separately.
     fn concurrent_mappings(&self) -> bool {

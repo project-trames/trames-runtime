@@ -614,6 +614,30 @@ impl Anonymous {
         }
         self.ranges.insert(start, Range { end, page, store });
     }
+    /// Count live resident pages directly. The VMA's template charge never
+    /// represents the individually faulted pages. Split VMAs can share one
+    /// store, so only inspect addresses still covered by each live range.
+    pub(super) fn resident_count(&self) -> usize {
+        let mut count = 0;
+        for (&start, range) in &self.ranges {
+            let store = &range.store;
+            if store.native {
+                // A failed native residency query contributes only the pages
+                // actually observed. Never allocate a dense VM-sized bitmap.
+                let _ = store.visit_resident(start, range.end, |_| count += 1);
+            } else {
+                for shard in store.shards.iter().filter_map(ShardSlot::get) {
+                    count += shard.inspect(|s| {
+                        s.pages
+                            .range(start..range.end)
+                            .filter(|(_, p)| p.charge.resident())
+                            .count()
+                    });
+                }
+            }
+        }
+        count
+    }
     pub fn populated(&self) -> Vec<u64> {
         let mut seen = BTreeSet::new();
         let mut pages = Vec::new();

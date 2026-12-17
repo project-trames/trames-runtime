@@ -84,23 +84,38 @@ pub struct User(pub(crate) State);
 // retains it while detached. Mapping changes still join all workers;
 // do not opt into live edits without a remote invalidation protocol.
 struct Space([Slot<Option<Tables>>; CPUS]);
+impl Space {
+    fn joined(&self, mut visit: impl FnMut(&mut Tables)) {
+        // Memory has joined *this mm*, including migrated tasks. Never
+        // retain the slot guard across a walk or the release of a byte pin.
+        for slot in &self.0 {
+            let Some(mut tables) = slot.take() else {
+                continue;
+            };
+            visit(&mut tables);
+            assert!(slot.replace(Some(tables)).is_none());
+        }
+    }
+}
 impl ExecutionState for Space {
     fn invalidate_instructions(&self) {
         arch::sync_code();
     }
     fn harvest_hardware_writes(&self, mark: &mut dyn FnMut(u64)) {
-        // Memory has joined *this mm*, including migrated tasks. Do not hold
-        // the slot guard during a walk. A dormant root can still describe an
-        // older mapping generation and must never report an old VA again.
-        for slot in &self.0 {
-            let Some(mut tables) = slot.take() else {
-                continue;
-            };
+        self.joined(|tables| {
+            // A dormant root may still describe an older mapping generation.
             if core::mem::take(&mut tables.pending) {
                 tables.harvest(mark);
             }
-            assert!(slot.replace(Some(tables)).is_none());
-        }
+        });
+    }
+    fn release_joined_mappings(&self, range: Range<u64>) {
+        self.joined(|tables| {
+            // Sleeping CPUs may not reenter for a long time. Return their
+            // pins now, but leave version and publication validation intact.
+            assert!(!tables.pending);
+            tables.withdraw(core::iter::once(range.clone()));
+        });
     }
 }
 // Mirror just the populated descriptors. Keys are full virtual prefixes,
@@ -234,6 +249,13 @@ impl Tables {
             );
         }
     }
+    fn withdraw(&mut self, ranges: impl IntoIterator<Item = Range<u64>>) {
+        self.quiesce();
+        for range in ranges {
+            self.writes.remove_range(range.clone());
+            self.root.revoke(&range);
+        }
+    }
     fn synchronize(&mut self, view: &View) -> bool {
         let version = view.hardware_view_version().0;
         if self.version == version && view.hardware_publication_matches(&self.publication) {
@@ -246,11 +268,7 @@ impl Tables {
             return false;
         };
         if !ranges.is_empty() {
-            self.quiesce();
-            for range in ranges {
-                self.writes.remove_range(range.clone());
-                self.root.revoke(&range);
-            }
+            self.withdraw(ranges);
         }
         self.version = version;
         self.publication = view.hardware_publication();

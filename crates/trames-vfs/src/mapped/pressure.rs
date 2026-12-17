@@ -138,7 +138,9 @@ impl FilePage {
         let PageStorage::Published { bytes, .. } = &*original else {
             unreachable!()
         };
-        if !source.discard_mapped_cache(*offset, &self.owners, bytes) {
+        if !source.discard_mapped_cache(*offset, &self.owners, bytes, || {
+            drop(self.reclaimed_owner.replace(Arc::downgrade(&owner)));
+        }) {
             let mut retired = original;
             self.bytes.with(|current| {
                 if Arc::ptr_eq(current, &deferred) {
@@ -147,7 +149,6 @@ impl FilePage {
             });
             return;
         }
-        drop(self.reclaimed_owner.replace(Arc::downgrade(&owner)));
         self.source_generation.fetch_add(1, Ordering::Relaxed);
         drop(_permit);
         if let Some(state) = state.upgrade() {

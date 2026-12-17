@@ -18,6 +18,8 @@
 
 [第 416 批共享页写入采集](../validation/common-kernel-session-writes-20261217.md)已接入生产 Guest。E0、E1 部分完成。继续核对 Hosted 回退、首次提交、调度与 SIMD，E2 同时处理进程创建、回收和执行视图重建时的内存耗尽。
 
+[第 417 批文件页与执行视图回收](../validation/common-kernel-session-reclaim-20261217.md)。空回收保留原快照，按淘汰代次撤销旧别名，最后一个物理引用释放时计数。三后端单核与四核共 18 次探针通过。2 GiB HVF 完成交互，1 GiB 仍出现套接字准入断言和并行视图复制时物理堆耗尽。E2 部分完成。
+
 ### 第 402–414 批的执行依据
 
 第 381–402 批已在四种虚拟化环境启动原 Session。以下是第 402 批自省时确定的任务。未完成的旧板清理、兼容性和产品验收继续纳入后续批次。
@@ -298,6 +300,8 @@
 [第 415 批同机执行与 Firefox 基线](../validation/common-kernel-session-execution-20261217.md)。五对 WHPX 测量中 Guest 的 getpid 更快，保留 4,096 个可写共享页时，无关匿名页的保护往返却约为 Hosted 的 26 倍。Firefox 收齐图片响应后仍有明显延迟，优先对照真实脏页登记。1 GiB HVF 的 fork 仍会因分配失败整机退出。
 
 [第 416 批共享页写入采集](../validation/common-kernel-session-writes-20261217.md)。生产 Guest 复用写入登记和提交，amd64 与 Hosted 共用脏位处理，AArch64 在会合后重新设置写保护。WHPX 五对只换内核的 Firefox 图片完成中位数由 3,849 降至 1,056 ms。另五对同期 Guest 与 Hosted 分别为 1,107 与 1,472 ms，Guest 启动仍慢，未排除 Hosted 回退。1 GiB HVF 在进程创建和并行视图重建时均可因分配失败退出。
+
+[第 417 批文件页与执行视图回收](../validation/common-kernel-session-reclaim-20261217.md)。空回收保留原快照，按淘汰代次撤销旧别名，最后一个物理引用释放时计数。三后端单核与四核共 18 次探针通过。2 GiB HVF 完成交互，1 GiB 仍出现套接字准入断言和并行视图复制时物理堆耗尽。E2 部分完成。
 
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 

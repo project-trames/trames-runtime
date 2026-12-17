@@ -444,7 +444,7 @@ impl Cache {
                 continue;
             }
             page.reclaimed_owner.bind(&owner);
-            page.owners.invalidate_cache();
+            page.owners.invalidate_evicted_cache();
             *allocation = Arc::default();
             state.valid = false;
             state.generation = state.generation.wrapping_add(1);

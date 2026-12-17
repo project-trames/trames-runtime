@@ -84,7 +84,7 @@ impl Account {
     pub(super) fn reclaim_generation(&self) -> (u64, u64) {
         (
             self.reclaim_identity,
-            self.reclaim_epoch.load(Ordering::Relaxed),
+            self.reclaim_epoch.load(Ordering::Acquire),
         )
     }
     pub(super) fn bind_reclaimer(&self, report: &Arc<crate::report::Report>) {
@@ -538,7 +538,14 @@ impl Charge {
         });
         drop(old);
     }
-    pub(super) fn invalidate_cache(&self, cache: &Arc<crate::cgroup_memory::SharedCharge>) {
+    pub(super) fn evicted(&self) -> bool {
+        self.state.load() == Residency::EVICTED
+    }
+    pub(super) fn invalidate_cache(
+        &self,
+        cache: &Arc<crate::cgroup_memory::SharedCharge>,
+        evicted: bool,
+    ) {
         let (old, released) = self.ownership.edit(|owner| {
             if !owner
                 .cache
@@ -547,13 +554,22 @@ impl Charge {
             {
                 return (None, false);
             }
-            self.account.reclaim_epoch.fetch_add(1, Ordering::Relaxed);
             let rss = matches!(
                 self.state.load(),
                 Residency::RESIDENT | Residency::PRIVATE_CACHE
             );
-            if rss {
+            // The same backing may already have new owners when the mm
+            // checkpoint runs. Only the original attached charges are stale,
+            // including a cold alias held by a cached execution snapshot.
+            if evicted && self.state.load() != Residency::RETIRED {
+                self.state.store(Residency::EVICTED);
+                // Publish only successful pressure discards. A later fault
+                // does not introduce another stale execution mapping.
+                self.account.reclaim_epoch.fetch_add(1, Ordering::Release);
+            } else if rss {
                 self.state.store(Residency::ABSENT);
+            }
+            if rss {
                 self.account.refund(PAGE_SIZE as usize);
             }
             (owner.physical.take(), rss)
@@ -636,7 +652,6 @@ impl Charge {
                 };
                 let link = if detach { owner.cache.take() } else { None };
                 let tracked = if first && owner.cache.is_some() {
-                    self.account.reclaim_epoch.fetch_add(1, Ordering::Relaxed);
                     owner.physical.clone()
                 } else {
                     None

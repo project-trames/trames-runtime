@@ -95,7 +95,12 @@ impl HardwareWrites {
     /// Withdraw through replace so writer clocks, epochs and dirty work follow
     /// exactly the same lifetime as on a single page fault.
     pub fn remove_range(&mut self, range: Range<u64>) {
-        for va in self.refresh_addresses(Some(core::slice::from_ref(&range))) {
+        // The caller can be returning physical pages under pressure. Do
+        // not allocate an address list proportional to the evicted set.
+        if range.is_empty() {
+            return;
+        }
+        while let Some((&va, _)) = self.bindings.range(range.clone()).next() {
             self.replace(va, None);
         }
     }

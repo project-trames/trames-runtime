@@ -18,6 +18,11 @@ impl CachePage {
     }
 }
 impl PageBacking for CachePage {
+    fn reclaimed(&self, _: &MemoryCgroup) -> bool {
+        // Simulate a provider retaining the last eviction's owner across
+        // a refault. Only the invalidated charges should be retired.
+        true
+    }
     fn mapped_residents(&self) -> Option<&MappedResidents> {
         Some(&self.owners)
     }
@@ -60,6 +65,97 @@ fn mapped(page: &Arc<CachePage>, shared: bool) -> Memory {
         .map_backed(BASE, vec![page.clone()], shared, Permissions::RW, false)
         .unwrap();
     memory
+}
+
+#[test]
+fn joined_eviction_releases_all_old_aliases_without_rebuilding_unrelated_frames() {
+    use core::ops::Range;
+    #[derive(Default)]
+    struct Backend(trames_shared::state::Slot<Vec<Range<u64>>>);
+    impl crate::ExecutionState for Backend {
+        fn invalidate_instructions(&self) {}
+        fn release_joined_mappings(&self, range: Range<u64>) {
+            self.0.with(|all| all.push(range));
+        }
+    }
+    let group = MemoryCgroup::new(None);
+    let target = Arc::new(CgroupMemoryTarget::default());
+    let _scope = target.scope();
+    target.set(Some(group.clone()));
+    let cache = CachePage::new();
+    let other = CachePage::new();
+    let mut memory = mapped(&cache, true);
+    for (n, backing) in [(1, &cache), (2, &other), (3, &cache)] {
+        memory
+            .map_backed(
+                BASE + n * PAGE_SIZE,
+                vec![backing.clone()],
+                true,
+                Permissions::RW,
+                false,
+            )
+            .unwrap();
+    }
+    let backend = Arc::new(Backend::default());
+    memory.set_execution_state(backend.clone());
+    let mut registry = crate::parallel::Registry::default();
+    registry.use_hardware();
+    let report = memory.memory_report();
+    report.bind_read_waker(Arc::new(|_| {}));
+    let view = memory.parallel_view(&mut registry).unwrap();
+    for n in 0..4 {
+        assert_eq!(view.read_array::<1>(BASE + n * PAGE_SIZE).unwrap(), [9]);
+    }
+    let wait = group.release_mappings(PAGE_SIZE as usize).unwrap();
+    assert!(
+        !memory.activate_proc_reads(),
+        "retained view must block withdrawal"
+    );
+    drop(view);
+    memory.commit_parallel().unwrap();
+    assert!(memory.activate_proc_reads() && wait.ready());
+    assert!(backend.0.replace(Vec::new()).is_empty());
+    let view = memory.parallel_view(&mut registry).unwrap();
+    assert_eq!(
+        registry.metrics.full_rebuilds, 1,
+        "no-op kept the original snapshot"
+    );
+    drop(view);
+    memory.commit_parallel().unwrap();
+
+    assert!(cache.owners.mark_reclaimed());
+    cache.owners.invalidate_evicted_cache();
+    assert_eq!(memory.resident_bytes(), PAGE_SIZE as usize);
+    let wait = group.release_mappings(PAGE_SIZE as usize).unwrap();
+    assert!(memory.activate_proc_reads() && wait.ready());
+    assert_eq!(
+        backend.0.replace(Vec::new()),
+        vec![
+            BASE..BASE + 2 * PAGE_SIZE,
+            BASE + 3 * PAGE_SIZE..BASE + 4 * PAGE_SIZE
+        ]
+    );
+    let view = memory.parallel_view(&mut registry).unwrap();
+    assert_eq!(registry.metrics.full_rebuilds, 1);
+    assert_eq!(registry.metrics.incremental_updates, 1);
+    for n in 0..4 {
+        assert_eq!(view.read_array::<1>(BASE + n * PAGE_SIZE).unwrap(), [9]);
+    }
+    drop(view);
+    memory.commit_parallel().unwrap();
+    assert_eq!(memory.resident_bytes(), 4 * PAGE_SIZE as usize);
+    assert!(group.release_mappings(8 * PAGE_SIZE as usize).is_none());
+    assert!(!report.has_requested_reads());
+    assert!(other.owners.mark_reclaimed());
+    other.owners.invalidate_evicted_cache();
+    let wait = group.release_mappings(PAGE_SIZE as usize).unwrap();
+    assert!(memory.activate_proc_reads() && wait.ready());
+    assert_eq!(
+        backend.0.replace(Vec::new()),
+        vec![BASE + 2 * PAGE_SIZE..BASE + 3 * PAGE_SIZE],
+        "only the newer eviction can revoke a mapping"
+    );
+    assert_eq!(memory.resident_bytes(), 3 * PAGE_SIZE as usize);
 }
 
 #[test]

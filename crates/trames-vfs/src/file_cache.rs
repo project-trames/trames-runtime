@@ -269,6 +269,7 @@ impl Cache {
         offset: u64,
         owners: &Arc<MappedResidents>,
         bytes: &Arc<SharedPage>,
+        publish_owner: impl FnOnce(),
     ) -> bool {
         let Some(page) = self.lookup(offset) else {
             return false;
@@ -290,7 +291,10 @@ impl Cache {
             return false;
         }
         let retired = page.contents.replace(None);
-        page.owners.invalidate_cache();
+        // The mm checkpoint can run as soon as it observes the first
+        // invalidated charge. Publish its group while fill is excluded.
+        publish_owner();
+        page.owners.invalidate_evicted_cache();
         drop(retired);
         true
     }

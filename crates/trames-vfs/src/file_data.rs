@@ -447,10 +447,11 @@ impl PlainFile {
         offset: u64,
         owners: &Arc<trames_memory::MappedResidents>,
         bytes: &Arc<trames_memory::SharedPage>,
+        publish_owner: impl FnOnce(),
     ) -> bool {
         self.cache
             .as_ref()
-            .is_some_and(|cache| cache.discard_mapped(offset, owners, bytes))
+            .is_some_and(|cache| cache.discard_mapped(offset, owners, bytes, publish_owner))
     }
     pub(super) fn fault_requires_io(&self, offset: u64) -> bool {
         self.disk_backed()

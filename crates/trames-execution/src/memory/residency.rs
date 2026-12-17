@@ -18,6 +18,9 @@ pub enum Admission {
 impl Residency {
     pub const ABSENT: Self = Self(0);
     pub const ZERO: Self = Self(1);
+    /// The file cache has evicted its bytes. The original mm may still
+    /// have an old translation. A successful refault supersedes this notice.
+    pub const EVICTED: Self = Self(4);
     pub const RESIDENT: Self = Self(2);
     /// Native extent accounts its own pages until materialization.
     pub const NATIVE: Self = Self(3);
@@ -44,7 +47,7 @@ impl Residency {
     }
     #[inline]
     pub const fn needs_quota(self) -> bool {
-        matches!(self, Self::ABSENT | Self::ZERO)
+        matches!(self, Self::ABSENT | Self::ZERO | Self::EVICTED)
     }
     #[inline]
     pub const fn read_ready(self) -> bool {
@@ -107,6 +110,7 @@ mod tests {
         for (state, read, write, child) in [
             (R::ABSENT, FirstTouch, FirstTouch, R::ABSENT),
             (R::ZERO, FirstTouch, FirstTouch, R::ZERO),
+            (R::EVICTED, FirstTouch, FirstTouch, R::ABSENT),
             (R::RESIDENT, Ready, Ready, R::FORK_SHARED),
             (R::NATIVE, Ready, Ready, R::FORK_SHARED),
             (R::PRIVATE_CACHE, Ready, CopyCache, R::PRIVATE_CACHE),
