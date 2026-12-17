@@ -593,6 +593,67 @@ mod physical {
         assert_eq!(fs::read(live).unwrap(), b"preserve");
     }
     #[test]
+    fn import_keeps_one_lease_and_clean_filesystem_sync_does_not_reopen_objects() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        struct Counter(Local, AtomicUsize);
+        impl Channel for Counter {
+            fn max_payload(&self) -> usize {
+                self.0.max_payload()
+            }
+            fn exchange(&self, request: Request, payload: Payload<'_>) -> Result<[u64; 3]> {
+                if request.reopens_object() {
+                    self.1.fetch_add(1, Relaxed);
+                }
+                self.0.exchange(request, payload)
+            }
+        }
+        let dir = Store::new();
+        let channel = Arc::new(Counter(
+            Local(Device::open(&dir.0, None, true).unwrap()),
+            AtomicUsize::new(0),
+        ));
+        let disk = Remote::attach(channel.clone(), true).unwrap();
+        let mut v = Vfs::open_store(Box::new(disk.clone()), Default::default()).unwrap();
+        let bytes = vec![42; 3 * 65536 + 7];
+        v.import_reader(b"/many", &mut bytes.as_slice(), true)
+            .unwrap();
+        assert_eq!(channel.1.load(Relaxed), 0);
+        v.sync().unwrap();
+        disk.publish_install().unwrap();
+        channel.1.store(0, Relaxed);
+        v.sync().unwrap();
+        assert_eq!(channel.1.load(Relaxed), 0);
+        let image = v.executable_file_at(AT_FDCWD, b"/many", 0).unwrap();
+        let mut reader = ExecutableRead::new(image).unwrap();
+        assert_eq!(reader.read_range(0..4096).unwrap().unwrap(), bytes[..4096]);
+        assert_eq!(
+            reader.read_range(4096..bytes.len()).unwrap().unwrap(),
+            bytes[4096..]
+        );
+        assert_eq!(channel.1.swap(0, Relaxed), 1);
+        drop(reader);
+        // Opening again must obtain a new lease. The just-published inode
+        // retains none. A subsequent write must reach the next sync.
+        let fd = v.open_at(AT_FDCWD, b"/many", 2, 0).unwrap();
+        v.sync_fd(fd, false).unwrap();
+        assert_ne!(channel.1.load(Relaxed), 0);
+        assert_eq!(v.pwrite(fd, b"new", 0).unwrap(), 3);
+        v.close(fd).unwrap();
+        channel.1.store(0, Relaxed);
+        v.sync().unwrap();
+        assert_ne!(channel.1.load(Relaxed), 0);
+        channel.1.store(0, Relaxed);
+        v.sync().unwrap();
+        assert_eq!(channel.1.load(Relaxed), 0);
+        drop(v);
+        drop(channel);
+        let native = Vfs::open_disk(&dir.0, Default::default()).unwrap();
+        let mut expected = bytes;
+        expected[..3].copy_from_slice(b"new");
+        assert_eq!(native.executable(b"/many").unwrap(), expected);
+    }
+
+    #[test]
     fn original_vfs_reopens_remote_store_in_both_directions() {
         let dir = Store::new();
         let open = |create| Vfs::open_store(Box::new(remote(&dir, create)?), Default::default());

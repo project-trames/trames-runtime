@@ -6,7 +6,10 @@ const env = {...process.env};
 if (env.TEST_TCP) env.PASSWORD = require('node:crypto').randomBytes(18).toString('hex');
 const server = require('node:child_process').spawn(process.execPath, process.argv.slice(1),
                                                    {stdio: 'inherit', env});
-server.on('exit', (code, signal) => { throw Error('early exit ' + code + ' ' + signal); });
+let stopping = false;
+server.on('exit', (code, signal) => {
+  if (!stopping) throw Error('early exit ' + code + ' ' + signal);
+});
 
 const endpoint = process.env.TEST_TCP
   ? {host: process.env.TEST_TCP, port: 8080}
@@ -68,13 +71,14 @@ async function login() {
 
 async function main() {
   const delay = require('node:timers/promises').setTimeout;
-  for (let i = 0; ; ++i) {
+  const deadline = performance.now() + Number(env.TEST_READY_MS || 7500);
+  for (;;) {
     try {
       const health = JSON.parse(await get('/healthz'));
       assert.ok(['alive', 'expired'].includes(health.status) && 'lastHeartbeat' in health);
       break;
     } catch (e) {
-      if (i >= 300 || !['ENOENT', 'ECONNREFUSED', 'NOT_READY'].includes(e.code)) throw e;
+      if (performance.now() >= deadline || !['ENOENT', 'ECONNREFUSED', 'NOT_READY'].includes(e.code)) throw e;
       await delay(25);
     }
   }
@@ -93,7 +97,7 @@ async function main() {
   if (process.env.CHECK_SESSION) {
     const fs = require('node:fs');
     const {DatabaseSync} = require('node:sqlite');
-    const root = '/tmp/.local/share/code-server/';
+    const root = process.env.HOME + '/.local/share/code-server/';
     const cache = root + 'CachedProfilesData/__default__profile__/extensions.builtin.cache';
     const saved = (dir, key) => {
       const file = dir + '/state.vscdb';
@@ -110,7 +114,7 @@ async function main() {
       await delay(50);
       try {
         if (!saved(root + 'User/globalStorage', 'telemetry.currentSessionDate') ||
-            !saved('/tmp/.vscode-oss-shared/sharedStorage', '__$__isNewStorageMarker')) continue;
+            !saved(process.env.HOME + '/.vscode-oss-shared/sharedStorage', '__$__isNewStorageMarker')) continue;
         const contents = JSON.parse(fs.readFileSync(cache, 'utf8'));
         assert.ok(contents.result.length > 0);
         console.log('session committed', contents.result.length);
@@ -126,6 +130,14 @@ async function main() {
     cookie = undefined;
     assert.match((await request('/', 302)).headers.location, /login/);
     console.log('logged out', endpoint.host);
+  }
+  if (env.CHECK_SHUTDOWN) {
+    stopping = true;
+    const exited = require('node:events').once(server, 'exit');
+    assert.ok(server.kill('SIGTERM'));
+    const [code, signal] = await exited;
+    assert.ok(code === 0 || signal === 'SIGTERM', JSON.stringify({code, signal}));
+    console.log('server stopped');
   }
   process.exit(0);
 }

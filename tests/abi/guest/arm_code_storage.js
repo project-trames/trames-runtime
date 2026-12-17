@@ -5,7 +5,7 @@ const {DatabaseSync} = require('node:sqlite');
 const assert = require('node:assert/strict');
 for (const dir of ['.local/share/code-server/User/globalStorage',
                    '.vscode-oss-shared/sharedStorage']) {
-  const db = new DatabaseSync('/tmp/' + dir + '/state.vscdb', {readOnly: true});
+  const db = new DatabaseSync(process.env.HOME + '/' + dir + '/state.vscdb', {readOnly: true});
   assert.deepEqual(db.prepare('PRAGMA integrity_check').all().map(row => row.integrity_check), ['ok']);
   const count = db.prepare('SELECT count(*) AS n FROM ItemTable').get().n;
   console.log('integrity ok', dir, count);
@@ -16,7 +16,7 @@ for (const dir of ['.local/share/code-server/User/globalStorage',
   db.close();
 }
 if (process.env.CHECK_SESSION) {
-  const cache = '/tmp/.local/share/code-server/CachedProfilesData/__default__profile__/extensions.builtin.cache';
+  const cache = process.env.HOME + '/.local/share/code-server/CachedProfilesData/__default__profile__/extensions.builtin.cache';
   const contents = JSON.parse(require('node:fs').readFileSync(cache, 'utf8'));
   assert.ok(contents.result.length > 0);
   console.log('session recovered', contents.result.length);

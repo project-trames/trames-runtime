@@ -333,8 +333,11 @@ static int packet_splice(void) {
 #include "arm_ring_execution.h"
 #include "arm_ring_transfer.h"
 #include "arm_ring_file.h"
+#include "arm_ring_epoll.h"
 int main(void){
-    int control=enter_tests();
+    int control=ring_epoll();
+    if(control)return control;
+    control=enter_tests();
     if(control)return control;
     control=ring_file();
     if(control)return control;

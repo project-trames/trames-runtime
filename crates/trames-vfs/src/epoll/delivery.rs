@@ -12,6 +12,9 @@ pub struct EpollBlocked {
     _file: Option<SharedFd>,
 }
 impl EpollBlocked {
+    pub fn gate_identity(&self) -> usize {
+        Arc::as_ptr(&self.gate) as usize
+    }
     pub(super) fn new(gate: Arc<Gate>, file: Option<SharedFd>) -> Self {
         Self { gate, _file: file }
     }

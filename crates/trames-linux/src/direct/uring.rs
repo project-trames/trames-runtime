@@ -897,7 +897,7 @@ impl UringSnapshot {
                     || r.sqe.file_control().is_some()
                     || matches!(
                         r.sqe.opcode(),
-                        13 | 16 | 18 | 19 | 20 | 21 | 28 | 34 | 45 | 54 | 56 | 57 | 62
+                        13 | 16 | 18 | 19 | 20 | 21 | 28 | 29 | 34 | 45 | 54 | 56 | 57 | 62
                     )
                     || r.sqe.opcode() == 6
                         && !matches!(

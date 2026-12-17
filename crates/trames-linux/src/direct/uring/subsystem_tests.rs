@@ -1670,3 +1670,93 @@ fn multishot_accept_uses_last_two_slots_of_sparse_million_file_table() {
     l.cancel_uring(&mut m, 7);
     assert_eq!(cq(&mut m, &r), (11, -125));
 }
+
+#[test]
+fn epoll_ctl_sqe_preserves_the_event_and_both_opens_through_contention() {
+    use crate::epoll_abi::DATA;
+    let (mut linux, mut memory, fd, ring) = setup(8);
+    let v = &mut linux.vfs;
+    let event = v.eventfd(1, 0).unwrap();
+    let _event_alias = v.dup(event, 0, false).unwrap();
+    let epoll = v.epoll_create(0).unwrap();
+    let alias = v.dup(epoll, 0, false).unwrap();
+    let d = direct(
+        &linux,
+        &memory,
+        &mut UringEpoch::default(),
+        &Default::default(),
+    )
+    .with_membership(linux.vfs.shared_files());
+    let t = target();
+    let ctl = |op, addr| {
+        let mut s = scalar(29, epoll, addr, op, 77);
+        s[8..16].copy_from_slice(&u64::from(event).to_le_bytes());
+        s
+    };
+    let addr = 0x2100;
+    memory.write_array(addr, 1u32.to_le_bytes()).unwrap();
+    memory
+        .write_array(addr + DATA, 55u64.to_le_bytes())
+        .unwrap();
+    for (op, ptr, expected) in [
+        (1, 0, -14),
+        (3, addr, -2),
+        (1, addr, 0),
+        (1, addr, -17),
+        (2, 0, 0),
+        (2, 0, -2),
+        (1, addr, 0),
+    ] {
+        assert_eq!(
+            submit(&d, &mut memory, fd, &ring, ctl(op, ptr), &t),
+            expected
+        );
+    }
+
+    // Fault the epoll_wait copyout while it owns the original epoll gate.
+    let page = crate::direct::file::copyout_tests::install(&mut memory, 0x5000);
+    let IoAttempt::Blocked(wait) = d
+        .start(
+            22,
+            [epoll as u64, 0x4ffe, 1, 0, 0, 0],
+            &mut memory,
+            8,
+            &Arc::downgrade(&t),
+            None,
+        )
+        .unwrap()
+    else {
+        panic!("expected pending event copy")
+    };
+    memory
+        .write_array(addr + DATA, 88u64.to_le_bytes())
+        .unwrap();
+    add(&mut memory, &ring, ctl(3, addr));
+    let IoAttempt::Blocked(control) = enter(&d, fd, 1, 1, &mut memory, &t) else {
+        panic!("the ring must release its execution slot")
+    };
+    let v = &mut linux.vfs;
+    v.shared_files().close_range(event, event, 0, 1).unwrap();
+    assert_eq!(v.eventfd(2, 0).unwrap(), event);
+    v.shared_files().close_range(epoll, epoll, 0, 1).unwrap();
+    assert_eq!(v.epoll_create(0).unwrap(), epoll);
+    memory
+        .write_array(addr + DATA, 99u64.to_le_bytes())
+        .unwrap();
+    page.finish();
+    assert!(matches!(
+        d.resume(wait, &mut memory),
+        IoAttempt::Complete(Ok(1))
+    ));
+    assert!(control.signal.ready());
+    assert!(matches!(
+        d.urings.resume(control, &mut memory),
+        IoAttempt::Complete(Ok(1))
+    ));
+    assert_eq!(cq(&mut memory, &ring), (77, 0));
+    assert_eq!(
+        v.epoll_wait(alias, 1, |_, _| Ok(None)).unwrap(),
+        vec![(1, 88)]
+    );
+    assert!(v.epoll_wait(epoll, 1, |_, _| Ok(None)).unwrap().is_empty());
+}

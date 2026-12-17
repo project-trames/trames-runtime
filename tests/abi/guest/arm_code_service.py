@@ -100,8 +100,8 @@ def volume(package, manifest, root):
                           ('node_modules/iconv-lite/encodings/',))
 
 
-def boot(image, data, mode, transport='unix'):
-    argv = arguments('/' + PREFIX, '/tmp/editor.sock', '/etc/config.yaml')
+def command(mode, transport='unix', *, root='/' + PREFIX, home='/tmp'):
+    argv = arguments(root, '/tmp/editor.sock', '/etc/config.yaml')
     stdin = b''
     host = TCP.get(transport)
     if host:
@@ -116,12 +116,16 @@ def boot(image, data, mode, transport='unix'):
     elif mode in ('check-storage', 'check-persistence'):
         check_db = Path(__file__).with_name('arm_code_storage.js').read_text()
         argv = [argv[0], '--no-warnings', '-e', check_db]
-    env = dict(ENV, HOME='/tmp', TMPDIR='/tmp')
+    env = dict(ENV, HOME=home, TMPDIR='/tmp')
     if host and mode in ('client', 'persist'):
         env['TEST_TCP'] = host
     if mode in ('persist', 'check-persistence'):
         env['CHECK_SESSION'] = '1'
-    return bundle(image, data, argv, stdin, env)
+    return argv, stdin, env
+
+
+def boot(image, data, mode, transport='unix'):
+    return bundle(image, data, *command(mode, transport))
 
 
 def main():

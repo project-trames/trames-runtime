@@ -102,6 +102,9 @@ pub struct ExecutableFile {
 /// One original executable input. The caller retains its ExecutingFile lease;
 /// completed input survives cache reclaim, namespace edits and worker changes.
 pub struct ExecutableRead {
+    // One accepted input can read thousands of pages. Retain only the
+    // backing handles, never a byte guard or borrowed page across a wait.
+    handles: DiskReadCache,
     file: Arc<ExecutableFile>,
     length: usize,
     bytes: Vec<u8>,
@@ -119,6 +122,7 @@ impl ExecutableRead {
         };
         let length = usize::try_from(length).map_err(|_| Errno(75))?;
         Ok(Self {
+            handles: DiskReadCache::default(),
             file,
             length,
             bytes: Vec::new(),
@@ -171,7 +175,9 @@ impl ExecutableRead {
             );
             let scope = resource_io::Scope::enter();
             let result = match &self.file.node.borrow().content {
-                Content::File(data) => data.read_at(offset as u64, count),
+                Content::File(data) => {
+                    data.read_at_cached(offset as u64, count, Some(&mut self.handles))
+                }
                 _ => Err(Errno(13)),
             };
             if let Some(pending) = scope.finish() {

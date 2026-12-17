@@ -308,6 +308,8 @@ pub struct UringRequest {
     pub parts: Option<Vec<(u64, usize)>>,
     pub path: Option<Vec<u8>>,
     pub how: Option<OpenHow>,
+    /// Imported at submission, before any linked predecessor can block.
+    pub epoll_event: (u32, u64),
 }
 #[derive(Clone)]
 pub struct UringSelection {

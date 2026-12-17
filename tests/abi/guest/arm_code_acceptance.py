@@ -1,14 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Exercise code-server's HTTP and durable session paths on HVF or KVM."""
-import argparse
-import os
-from pathlib import Path
+"""Check the common service protocol and legacy browser recovery reports."""
 import re
-import subprocess
-import tempfile
 
-from arm_code_service import TCP, boot, volume
+from arm_code_service import TCP
 
 
 def verify(report, mode, transport='unix'):
@@ -36,6 +31,13 @@ def verify(report, mode, transport='unix'):
     processes = [int(x) for x in field('PROCESS').split()]
     if processes[:4] != ([0, 0, 0, 0] if reboot else [2, 2, 0, 0]):
         raise ValueError((mode, processes))
+    count = check_output(text, mode, transport)
+    print(mode, calls, faults, stack, ns, 'extensions', count, flush=True)
+    return count
+
+
+def check_output(text, mode, transport):
+    reboot = mode == 'check-persistence'
     if reboot:
         for folder in ('.local/share/code-server/User/globalStorage', '.vscode-oss-shared/sharedStorage'):
             if not re.search(r'^integrity ok ' + re.escape(folder) + r' [1-9]\d*$', text, re.M):
@@ -60,36 +62,4 @@ def verify(report, mode, transport='unix'):
         if not match:
             raise ValueError((mode, text))
         count = int(match[1])
-    print(mode, calls, faults, stack, ns, 'extensions', count, flush=True)
     return count
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--transport', choices=['unix', *TCP], default='unix')
-    parser.add_argument('package', type=Path)
-    parser.add_argument('manifest', type=Path)
-    parser.add_argument('root', type=Path)
-    parser.add_argument('runner', type=Path)
-    parser.add_argument('images', nargs='+', type=Path)
-    args = parser.parse_args()
-    data = volume(args.package, args.manifest, args.root)
-    env = dict(os.environ, TRAMES_GUEST_SERVICE_TEST='1', TRAMES_GUEST_TIMEOUT_REPORT='1')
-    for image in args.images:
-        print(image, args.transport, flush=True)
-        with tempfile.TemporaryDirectory() as tmp:
-            folder = Path(tmp)
-            ram = folder / 'boot.ram'
-            counts = []
-            for mode in ('client', 'persist', 'check-persistence'):
-                disk = folder / ('plain' if mode == 'client' else 'session')
-                ram.write_bytes(boot(image, data, mode, args.transport))
-                result = subprocess.run([args.runner, ram, '--store', disk, str(8 << 20)],
-                                        capture_output=True, env=env, timeout=35, check=True)
-                counts.append(verify(result.stdout.decode(), mode, args.transport))
-            if counts[1] != counts[2]:
-                raise ValueError(('extension count changed after reboot', counts))
-
-
-if __name__ == '__main__':
-    main()

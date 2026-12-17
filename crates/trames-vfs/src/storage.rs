@@ -223,7 +223,11 @@ impl DiskObject {
         self.open(self.backing.sync_needs_write())?
             .sync(data_only)?;
         self.backing.sync_caps()?;
-        self.backing.dirty.store(0, Ordering::Relaxed);
+        // A data-only barrier need not persist all metadata. A later full
+        // filesystem sync must still include this object.
+        if !data_only {
+            self.backing.dirty.store(0, Ordering::Relaxed);
+        }
         Ok(())
     }
 }
@@ -586,12 +590,20 @@ impl FileData {
         }
     }
     pub fn read_at(&self, offset: u64, count: usize) -> Result<Vec<u8>> {
+        self.read_at_cached(offset, count, None)
+    }
+    pub(super) fn read_at_cached(
+        &self,
+        offset: u64,
+        count: usize,
+        cache: Option<&mut DiskReadCache>,
+    ) -> Result<Vec<u8>> {
         match self {
-            Self::Plain(data) => data.read_at(offset, count, None),
+            Self::Plain(data) => data.read_at(offset, count, cache),
             Self::Mapped(data) => data.read_at(offset, count),
-            Self::Layer(file) => file.read(|data| data.read_at(offset, count)),
+            Self::Layer(file) => file.read(|data| data.read_at_cached(offset, count, cache)),
             Self::Lower(node) => match &node.borrow().content {
-                Content::File(data) => data.read_at(offset, count),
+                Content::File(data) => data.read_at_cached(offset, count, cache),
                 _ => Err(Errno(5)),
             },
             Self::Shared(file) => {
@@ -820,7 +832,8 @@ impl DiskStore {
                 }),
                 charge: trames_shared::Published::new(),
                 preallocated_on_load: 0,
-                dirty: Default::default(),
+                // Even a newly created empty object needs its first barrier.
+                dirty: 1.into(),
                 remove_on_drop: core::sync::atomic::AtomicBool::new(true),
                 _store: Some(self.clone()),
                 #[cfg(all(feature = "hostfs", unix))]
@@ -2057,7 +2070,12 @@ impl FilesystemSync {
         while let Some(node) = self.nodes.get(self.index) {
             if self.current.is_none() {
                 if let Content::File(data) = &node.borrow().content {
-                    self.current = Some(mapped::DataSync::capture(data, false)?);
+                    match data {
+                        // Private regular files track writes under their byte
+                        // guard. Mappings and overlays still drain their pages.
+                        FileData::Plain(file) => file.sync_dirty()?,
+                        _ => self.current = Some(mapped::DataSync::capture(data, false)?),
+                    }
                 }
             }
             if let Some(current) = &mut self.current {

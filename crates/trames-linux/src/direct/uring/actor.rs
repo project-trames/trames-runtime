@@ -37,6 +37,7 @@ struct Accepted {
     page: Option<Arc<trames_memory::PageWait>>,
     input: Option<Box<file_input::Bytes>>,
     fifo_open: Option<trames_vfs::FifoOpen>,
+    epoll: Option<Box<(trames_vfs::EpollControl, trames_vfs::EpollBlocked)>>,
     direct: Option<Box<direct_files::Operation>>,
     context: Arc<Execution>,
     owner: u64,
@@ -272,6 +273,31 @@ impl Execution {
                     file.readiness(s.op_flags() as u16)
                 };
                 request.meta.observe_poll(events, epoch).map(|n| (n, true))
+            }
+            29 => {
+                let control = if let Some(wait) = call.epoll.take() {
+                    wait.0
+                } else {
+                    let (events, data) = request.epoll_event;
+                    match self.descriptors.prepare_epoll_control(
+                        s.fd() as u32,
+                        s.length(),
+                        s.offset() as u32,
+                        events,
+                        data,
+                    )? {
+                        Ok(control) => control,
+                        Err(error) => return Some(Err(error)),
+                    }
+                };
+                match control.attempt_wait() {
+                    Ok(None) => Ok((0, true)),
+                    Ok(Some(blocked)) => {
+                        call.epoll = Some(Box::new((control, blocked)));
+                        Err(Errno(11))
+                    }
+                    Err(error) => Err(error),
+                }
             }
             18 | 28 => {
                 if s.opcode() == 28 && s.op_flags() != 0 {
@@ -525,6 +551,7 @@ impl UringActor {
                 file: None,
                 byte: None,
                 fifo_open: None,
+                epoll: None,
                 direct: None,
             },
         );
@@ -572,6 +599,7 @@ impl UringActor {
             call.import.is_some(),
             call.page.as_ref().map(|page| Arc::as_ptr(page) as usize),
             call.socket.as_ref().map(|s| s.uring_wait_kind()),
+            call.epoll.as_ref().map(|wait| wait.1.gate_identity()),
             call.file.as_ref().map(|f| f.wait_revision),
         );
         if request.deferred_file && call.import.is_none() {
@@ -630,6 +658,7 @@ impl UringActor {
                 call.import.is_some(),
                 call.page.as_ref().map(|page| Arc::as_ptr(page) as usize),
                 call.socket.as_ref().map(|s| s.uring_wait_kind()),
+                call.epoll.as_ref().map(|wait| wait.1.gate_identity()),
                 call.file.as_ref().map(|f| f.wait_revision),
             );
         original.selection = selection;
@@ -652,6 +681,9 @@ impl UringActor {
             let call = accepted.get(&(ring as *const Uring as usize, sequence))?;
             if let Some(page) = &call.page {
                 return Some(page.subscribe(signal));
+            }
+            if let Some(wait) = &call.epoll {
+                return Some(vec![wait.1.subscribe(signal)]);
             }
             if let Some(open) = &call.fifo_open {
                 return Some(vec![open.subscribe(signal)]);

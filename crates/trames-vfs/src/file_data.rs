@@ -849,7 +849,8 @@ impl PlainFile {
     pub(super) fn sync_dirty(&self) -> Result<()> {
         let data = self.bytes.read()?;
         if let Bytes::Disk(d) = &*data {
-            if d.backing.dirty.load(Ordering::Relaxed) != 0 {
+            // External host files can change outside the VFS byte guard.
+            if d.backing._store.is_none() || d.backing.dirty.load(Ordering::Relaxed) != 0 {
                 d.sync_content(false)?;
             }
         }

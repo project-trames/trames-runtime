@@ -84,6 +84,10 @@ pub struct Request {
     target: Encoded,
 }
 impl Request {
+    #[cfg(test)]
+    pub(crate) fn reopens_object(&self) -> bool {
+        self.op == OPEN
+    }
     pub fn is_install_publication(&self) -> bool {
         self.op == PUBLISH_INSTALL
     }

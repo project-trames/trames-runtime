@@ -3,7 +3,13 @@
 use super::*;
 use trames_kernel_files::staging::{self, Completion, Pending};
 
-type File = Arc<file_data::PlainFile>;
+// The unpublished file is the only owner of this stream. Keep the original
+// writable description through partial writes, waits and the final sync.
+// Publishing the file must not pin a native handle for the inode lifetime.
+struct File {
+    _lease: Option<storage::DiskLease>,
+    data: Arc<file_data::PlainFile>,
+}
 type Wait = Arc<trames_memory::PageWait>;
 struct Provider<'a>(&'a Vfs, u64);
 
@@ -21,27 +27,25 @@ impl<R: Read> staging::Backend<R, File, Wait> for Provider<'_> {
         wait.ready()
     }
     fn create(&self) -> Completion<File, Wait> {
-        let (result, pending) = capture(|| {
-            let data = self.0.empty_data()?;
-            if let storage::FileData::Plain(file) = &data {
-                file.prepare_import(self.1)?;
-            }
-            Ok(data)
-        });
-        match result {
-            Ok(storage::FileData::Plain(file)) => (Ok(file), pending),
-            Ok(_) => (Err(Errno(5)), None),
-            Err(error) => (Err(error), pending),
-        }
+        capture(|| {
+            let storage::FileData::Plain(data) = self.0.empty_data()? else {
+                return Err(Errno(5));
+            };
+            data.prepare_import(self.1)?;
+            Ok(File {
+                _lease: data.private_lease(true)?,
+                data,
+            })
+        })
     }
     fn read(&self, reader: &mut R, buf: &mut [u8]) -> Completion<usize, Wait> {
         capture(|| reader.read(buf).map_err(storage::host_errno))
     }
     fn write(&self, file: &File, offset: u64, bytes: &[u8]) -> Completion<usize, Wait> {
-        capture(|| file.write_at(offset, bytes))
+        capture(|| file.data.write_at(offset, bytes))
     }
     fn sync(&self, file: &File) -> Completion<(), Wait> {
-        capture(|| file.sync(false))
+        capture(|| file.data.sync(false))
     }
 }
 pub(crate) struct StagedImport<R> {
@@ -59,7 +63,7 @@ impl<R: Read> StagedImport<R> {
         self.work.wait()
     }
     pub(crate) fn file(&self) -> storage::FileData {
-        storage::FileData::Plain(self.work.file().clone())
+        storage::FileData::Plain(self.work.file().data.clone())
     }
     pub(crate) fn bytes(&self) -> u64 {
         self.work.bytes()

@@ -543,10 +543,27 @@ pub(crate) fn import_request(
         parts: None,
         path: None,
         how: None,
+        epoll_event: (0, 0),
     };
     let s = &request.meta.sqe;
     if request.meta.error.is_some() {
         return Some(request);
+    }
+    if s.opcode() == 29 {
+        // EPOLL_CTL takes numeric descriptors at issue. Only its event is
+        // copied now, using the submitting ABI, including DEL's ignored ptr.
+        let args = [
+            s.fd() as u64,
+            s.length() as u64,
+            s.offset(),
+            s.address(),
+            0,
+            0,
+        ];
+        match Linux::epoll_control_parameters(args, memory) {
+            Ok(event) => request.epoll_event = event,
+            Err(error) => request.meta.error = Some(error),
+        }
     }
     if s.path_op() {
         match s.path_how(open_flags, |at, size| {

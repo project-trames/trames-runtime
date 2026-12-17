@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Trace a trusted standalone Linux arm64 release on Linux, then test its CLI on HVF/KVM."""
+"""Generate a native file manifest for legacy browser and forwarding fixtures."""
 import argparse
 from pathlib import Path
 import re
@@ -8,8 +8,11 @@ import subprocess
 import tarfile
 import tempfile
 
-from arm_debian import LIB
-from arm_node import ENV, LIBS, MAX_VOLUME, bundle, run, userspace
+from arm_alpine import ENV, MAX_VOLUME, bundle
+from arm_debian import LD, LIB, userspace
+
+LIBS = (LD, 'libc.so.6', 'libm.so.6', 'libgcc_s.so.1', 'libstdc++.so.6',
+        'libdl.so.2', 'libpthread.so.0')
 
 VERSION = b'4.141.0 8b41915d25547e2edd553bab03ea4cbd621f98c5 with Code 1.141.0\n'
 CONFIG = b'{}\n'
@@ -74,30 +77,13 @@ def volume(package, manifest, root, extra=(), directories=(), *, support=None, s
     dirs = sorted({str(d) for f in files for d in Path(f).parents if len(d.parts) >= 3 and str(d) != LIB})
     return userspace(root, (), LIBS, files, directories=dirs)
 
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--native', action='store_true', help='generate manifest on arm64 Linux')
     parser.add_argument('package', type=Path)
     parser.add_argument('manifest', type=Path)
-    parser.add_argument('root', type=Path)
-    parser.add_argument('runner', type=Path)
-    parser.add_argument('images', nargs='+', type=Path)
     args = parser.parse_args()
-    if args.native:
-        with tempfile.TemporaryDirectory() as tmp:
-            trace(args.package, args.manifest, Path(tmp).resolve())
-    data = volume(args.package, args.manifest, args.root)
-    print('archive', len(data), flush=True)
-    # Match bin/code-server's final exec. /tmp is the mutable object grant.
-    argv = [f'/{PREFIX}/lib/node', f'/{PREFIX}', '--version', '--config', '/etc/config.yaml']
-    for image in args.images:
-        with tempfile.TemporaryDirectory() as tmp:
-            folder = Path(tmp)
-            ram = bundle(image, data, argv, b'', dict(ENV, HOME='/tmp'))
-            result = run(args.runner, folder / 'boot.ram', ram, VERSION, 0x4d350000,
-                         (folder / 'disk', '8192'), expected_missing=(425,))
-            print(image, 'version', VERSION, *result, 'ENOSYS 425', flush=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        trace(args.package, args.manifest, Path(tmp).resolve())
 
 
 if __name__ == '__main__':

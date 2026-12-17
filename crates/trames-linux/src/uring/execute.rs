@@ -276,6 +276,11 @@ pub(crate) fn retained(
             }
             .map(scalar)
         }
+        29 => {
+            let (events, data) = request.epoll_event;
+            vfs.epoll_ctl(s.fd() as u32, s.length(), s.offset() as u32, events, data)
+                .map(|()| (0, true))
+        }
         45 => vfs
             .socket(s.fd() as u32, s.offset() as u32 | s.op_flags(), s.length())
             .map(|fd| (fd as i32, true)),
