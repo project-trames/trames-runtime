@@ -66,7 +66,7 @@ pub(super) fn present() -> bool {
 pub(super) fn initialize() -> bool {
     word(26) == 1
 }
-pub(super) fn root() -> Result<Vfs, Box<dyn core::error::Error>> {
+pub(super) fn root() -> Result<(Vfs, Option<Remote>), Box<dyn core::error::Error>> {
     let start = word(24);
     let stride = word(25);
     let limit = if word(27) != 0 {
@@ -95,6 +95,10 @@ pub(super) fn root() -> Result<Vfs, Box<dyn core::error::Error>> {
         start: (DIRECT + start) as usize,
         stride: stride as usize,
     };
-    let remote = Remote::attach(Arc::new(board))?;
-    Ok(Vfs::open_store(Box::new(remote), Default::default())?)
+    let remote = Remote::attach(Arc::new(board), initialize())?;
+    let publish = initialize().then(|| remote.clone());
+    Ok((
+        Vfs::open_store(Box::new(remote), Default::default())?,
+        publish,
+    ))
 }

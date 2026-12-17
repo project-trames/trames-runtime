@@ -6,7 +6,12 @@ use std::{
     path::Path,
     slice,
 };
-use trames_vfs::disk_provider::device::{Device, Packet};
+use trames_vfs::disk_provider::device::{Device, Packet, VERSION};
+
+#[unsafe(no_mangle)]
+pub extern "C" fn session_disk_version() -> u64 {
+    VERSION
+}
 
 /// # Safety
 /// path is a valid, NUL-terminated monitor argument.
@@ -36,7 +41,20 @@ pub unsafe extern "C" fn session_disk_submit(device: &Device, base: *mut Packet,
     unsafe {
         let mut packet = base.read_volatile();
         let data = slice::from_raw_parts_mut(base.add(1).cast(), size - header);
+        // ABI test monitor only. Simulate loss of the entire process on
+        // either side of the commit without a guest-visible test syscall.
+        let cut = packet
+            .request
+            .is_install_publication()
+            .then(|| std::env::var_os("TRAMES_TEST_INSTALL_CUT"))
+            .flatten();
+        if cut.as_deref() == Some(std::ffi::OsStr::new("before")) {
+            std::process::exit(81);
+        }
         device.submit(&mut packet, data);
+        if packet.error == 0 && cut.as_deref() == Some(std::ffi::OsStr::new("after")) {
+            std::process::exit(82);
+        }
         base.write_volatile(packet);
     }
 }

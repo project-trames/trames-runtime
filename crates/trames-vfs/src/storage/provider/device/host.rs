@@ -18,6 +18,7 @@ enum Handle {
 pub struct Device {
     handles: RwLock<BTreeMap<u64, Arc<Handle>>>,
     next: AtomicU64,
+    installation: RwLock<()>,
     // Drop the exclusive lock after the final handle.
     store: Native,
 }
@@ -28,22 +29,16 @@ impl Device {
         if !initialize && !path.try_exists().map_err(host_errno)? {
             return Err(Errno(2));
         }
-        let store = Native::open(path, owner_lock)?;
+        let mut store = Native::open(path, owner_lock)?;
         if initialize {
-            for key in [Key::Manifest, Key::PendingManifest, Key::Journal] {
-                if store.info(key)?.is_some() {
-                    return Err(Errno(17));
-                }
-            }
-            if store.keys()?.next().transpose()?.is_some() {
-                return Err(Errno(17));
-            }
+            store.begin_install()?;
         } else if store.info(Key::Manifest)?.is_none() {
             return Err(Errno(2));
         }
         Ok(Self {
             store,
             next: AtomicU64::new(1),
+            installation: RwLock::default(),
             handles: RwLock::default(),
         })
     }
@@ -85,6 +80,17 @@ impl Device {
             return Err(Errno(22));
         }
         let done = Ok([0; 3]);
+        if r.is_install_publication() {
+            if r.handle != 0 || r.args != [0; 3] || r.key != [0; 3] || r.target != [0; 3] {
+                return Err(Errno(22));
+            }
+            let _exclusive = self.installation.try_write().ok_or(Errno(16))?;
+            self.store.publish_install()?;
+            return done;
+        }
+        // Only the unpublished grant needs exclusion against publication.
+        // All requests after the rename bypass the installation lock.
+        let _install = self.store.installing().then(|| self.installation.read());
         match r.op {
             SPACE => {
                 return Ok(self
@@ -92,7 +98,13 @@ impl Device {
                     .space()
                     .map_or([0; 3], |s| [s.total_bytes, s.available_bytes, 0]))
             }
-            FEATURES => return Ok([VERSION, self.store.sync_needs_write() as u64, 0]),
+            FEATURES => {
+                return Ok([
+                    VERSION,
+                    self.store.sync_needs_write() as u64,
+                    self.store.installing() as u64,
+                ])
+            }
             INFO => {
                 return Ok(match self.store.info(key()?)? {
                     None => [0; 3],

@@ -2,6 +2,7 @@
 //! Native private-store adapter. Only generated keys can address the
 //! exclusively locked directory. Guest names never enter the host filesystem.
 use super::*;
+use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::{
@@ -9,7 +10,10 @@ use std::{
     fs::{File, OpenOptions},
     path::{Path, PathBuf},
 };
+const INSTALL: &str = "manifest.install";
+
 pub(super) struct Native {
+    installing: AtomicBool,
     root: PathBuf,
     _lock: File,
 }
@@ -41,6 +45,9 @@ fn sync_host_directory(path: &Path) -> Result<()> {
 }
 impl Native {
     pub(super) fn open(path: &Path, owner_lock: Option<&Path>) -> Result<Self> {
+        Self::open_inner(path, owner_lock, false)
+    }
+    fn open_inner(path: &Path, owner_lock: Option<&Path>, reset: bool) -> Result<Self> {
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]
@@ -53,6 +60,7 @@ impl Native {
             if ![
                 "objects",
                 "manifest",
+                INSTALL,
                 "manifest.new",
                 "manifest.wal",
                 ".lock",
@@ -80,6 +88,14 @@ impl Native {
         options.mode(0o600);
         let lock = options.open(&lock_path).map_err(host_errno)?;
         lock.try_lock().map_err(|_| Errno(16))?;
+        // Inspect under the same lease used to publish. Never recover an
+        // interrupted import as a missing manifest and an empty namespace.
+        match fs::symlink_metadata(root.join(INSTALL)) {
+            Ok(m) if reset && m.is_file() => {}
+            Ok(_) => return Err(Errno(22)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(host_errno(e)),
+        }
         let objects = root.join("objects");
         if !objects.try_exists().map_err(host_errno)? {
             builder.create(&objects).map_err(host_errno)?;
@@ -92,7 +108,64 @@ impl Native {
             return Err(Errno(22));
         }
 
-        Ok(Self { root, _lock: lock })
+        Ok(Self {
+            root,
+            _lock: lock,
+            installing: AtomicBool::new(false),
+        })
+    }
+    pub(super) fn begin_install(&mut self) -> Result<()> {
+        for key in [Key::Manifest, Key::PendingManifest, Key::Journal] {
+            if self.info(key)?.is_some() {
+                return Err(Errno(17));
+            }
+        }
+        if self.keys()?.next().transpose()?.is_some() {
+            return Err(Errno(17));
+        }
+        // Reserve the name before the first write. Until the first normal
+        // checkpoint replaces it, the empty marker means "no manifest".
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        options
+            .open(self.root.join(INSTALL))
+            .map_err(host_errno)?
+            .sync_all()
+            .map_err(host_errno)?;
+        self.sync_directory(Directory::Root)?;
+        if let Some(parent) = self.root.parent() {
+            sync_host_directory(parent)?;
+        }
+        *self.installing.get_mut() = true;
+        Ok(())
+    }
+    pub(super) fn installing(&self) -> bool {
+        self.installing.load(Ordering::Acquire)
+    }
+    // The device excludes other submissions until the rename completes.
+    pub(super) fn publish_install(&self) -> Result<()> {
+        if !self.installing() {
+            return Err(Errno(17));
+        }
+        if self.info(Key::Manifest)?.is_none() || self.info(Key::PendingManifest)?.is_some() {
+            return Err(Errno(22));
+        }
+        self.sync_file(Key::Manifest)?;
+        self.sync_directory(Directory::Objects)?;
+        self.sync_directory(Directory::Root)?;
+        let live = self.root.join("manifest");
+        match fs::symlink_metadata(&live) {
+            Ok(_) => return Err(Errno(17)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(host_errno(e)),
+        }
+        fs::rename(self.root.join(INSTALL), live).map_err(host_errno)?;
+        // After rename the regular namespace is authoritative, even if
+        // the final directory flush or the acknowledgement fails.
+        self.installing.store(false, Ordering::Release);
+        self.sync_directory(Directory::Root)
     }
     pub(super) fn keys(&self) -> Result<impl Iterator<Item = Result<Key>> + Send + 'static> {
         Ok(fs::read_dir(self.root.join("objects"))
@@ -107,7 +180,11 @@ impl Native {
     }
     fn path(&self, key: Key) -> PathBuf {
         match key {
-            Key::Manifest => self.root.join("manifest"),
+            Key::Manifest => self.root.join(if self.installing() {
+                INSTALL
+            } else {
+                "manifest"
+            }),
             Key::PendingManifest => self.root.join("manifest.new"),
             Key::Journal => self.root.join("manifest.wal"),
             _ => self
@@ -172,6 +249,9 @@ impl StoreIo for Native {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(host_errno(e)),
         };
+        if key == Key::Manifest && meta.len() == 0 && self.installing() {
+            return Ok(None);
+        }
         #[cfg(unix)]
         let blocks = {
             use std::os::unix::fs::MetadataExt;
@@ -304,7 +384,7 @@ impl Vfs {
         Self::reset_disk_locked(path.as_ref(), Some(owner_lock))
     }
     fn reset_disk_locked(path: &Path, owner_lock: Option<&Path>) -> Result<()> {
-        let disk = Native::open(path, owner_lock)?;
+        let disk = Native::open_inner(path, owner_lock, true)?;
         fs::remove_dir_all(&disk.root).map_err(host_errno)
     }
     /// Open an app-owned store. Guest path bytes never become host file names.

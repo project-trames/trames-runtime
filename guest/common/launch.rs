@@ -67,11 +67,17 @@ impl<'a> Input<'a> {
     }
 }
 
+pub(super) struct Launch {
+    pub session: Runtime<cpu::User>,
+    pub init: Option<alloc::sync::Arc<init::Driver>>,
+    pub install: Option<trames_vfs::disk_provider::device::Remote>,
+}
+
 pub(super) fn load(
     transport: super::arena::BootInput<'_>,
     options: RuntimeOptions,
     output: &trames_linux::CapturedOutput,
-) -> Result<(Runtime<cpu::User>, Option<alloc::sync::Arc<init::Driver>>)> {
+) -> Result<Launch> {
     let image = transport.bytes();
     let existing = disk::present() && !disk::initialize();
     // V2 carries the deployment policy separately from the executable.
@@ -94,20 +100,21 @@ pub(super) fn load(
         _ if !disk::present() && image.starts_with(b"\x7fELF") => None,
         _ => return Err("invalid launch or mismatched disk grant".into()),
     };
-    let mut vfs = if disk::present() {
+    let (mut vfs, install) = if disk::present() {
         disk::root()?
     } else {
         let mut vfs = Vfs::default();
         let (total, _) = super::arena::usage();
         vfs.set_storage_limits(trames_vfs::StorageLimits::memory_capacity(total))?;
-        vfs
+        (vfs, None)
     };
     super::nic::configure(&mut vfs)?;
     if image.starts_with(b"\x7fELF") {
-        return Ok((
-            Runtime::load_with_options(image, &["init".into()], &[], vfs, options)?,
-            None,
-        ));
+        return Ok(Launch {
+            session: Runtime::load_with_options(image, &["init".into()], &[], vfs, options)?,
+            init: None,
+            install: None,
+        });
     }
     let argv = input.strings()?;
     let mut envp = input.strings()?;
@@ -139,8 +146,9 @@ pub(super) fn load(
         None
     };
     let file = vfs.executable_file_at(AT_FDCWD, command.as_bytes(), 0)?;
-    Ok((
-        Runtime::load_file_with_options(file, &argv, &envp, vfs, options)?,
-        monitor,
-    ))
+    Ok(Launch {
+        session: Runtime::load_file_with_options(file, &argv, &envp, vfs, options)?,
+        init: monitor,
+        install,
+    })
 }

@@ -9,7 +9,7 @@ mod host;
 #[cfg(not(target_os = "none"))]
 pub use host::Device;
 
-pub const VERSION: u64 = 0x54524d5344534b31;
+pub const VERSION: u64 = 0x54524d5344534b32;
 const INFO: u64 = 1;
 const VISIT: u64 = 2;
 const NEXT: u64 = 3;
@@ -35,6 +35,7 @@ const RANGE: u64 = 22;
 const CLOSE: u64 = 23;
 const FEATURES: u64 = 24;
 const SPACE: u64 = 25;
+const PUBLISH_INSTALL: u64 = 26;
 
 type Encoded = [u64; 3];
 fn encode(key: Key) -> Encoded {
@@ -83,6 +84,9 @@ pub struct Request {
     target: Encoded,
 }
 impl Request {
+    pub fn is_install_publication(&self) -> bool {
+        self.op == PUBLISH_INSTALL
+    }
     fn new(op: u64) -> Self {
         Self {
             op,
@@ -117,6 +121,7 @@ pub trait Channel: Send + Sync {
     fn exchange(&self, request: Request, payload: Payload<'_>) -> Result<[u64; 3]>;
 }
 
+#[derive(Clone)]
 pub struct Remote {
     channel: Arc<dyn Channel>,
     write_sync: bool,
@@ -126,18 +131,24 @@ struct Lease {
     id: u64,
 }
 impl Remote {
-    pub fn attach(channel: Arc<dyn Channel>) -> Result<Self> {
+    pub fn attach(channel: Arc<dyn Channel>, initialize: bool) -> Result<Self> {
         if channel.max_payload() < 24 {
             return Err(Errno(22));
         }
-        let [version, write_sync, _] = channel.exchange(Request::new(FEATURES), Payload::None)?;
-        if version != VERSION || write_sync > 1 {
+        let [version, write_sync, staging] =
+            channel.exchange(Request::new(FEATURES), Payload::None)?;
+        if version != VERSION || write_sync > 1 || staging != u64::from(initialize) {
             return Err(Errno(71));
         }
         Ok(Self {
             channel,
             write_sync: write_sync != 0,
         })
+    }
+    /// Publish a fully synchronized first boot. A lost acknowledgement
+    /// must be resolved by reopening the volume, never by replaying install.
+    pub fn publish_install(self) -> Result<()> {
+        self.call(Request::new(PUBLISH_INSTALL)).map(|_| ())
     }
     fn call(&self, r: Request) -> Result<[u64; 3]> {
         self.channel.exchange(r, Payload::None)

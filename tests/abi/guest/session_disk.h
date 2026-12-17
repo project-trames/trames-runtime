@@ -2,6 +2,7 @@
 // Monitor-only grant. Keep the window locations outside guest-writable
 // memory and select the calling CPU from monitor state, never from an exit.
 #include <stdbool.h>
+extern uint64_t session_disk_version(void);
 extern void *session_disk_open(const char *path, bool initialize);
 extern void session_disk_submit(void *device, void *base, size_t size);
 extern void session_disk_close(void *device);
@@ -26,7 +27,7 @@ static int disk_attach(void *ram) {
     disk_device = session_disk_open(disk_path, disk_create);
     if (!disk_device) return 0;
     disk_windows = (unsigned char *)ram + h[5];
-    h[23] = UINT64_C(0x54524d5344534b31);
+    h[23] = session_disk_version();
     h[24] = h[5];
     h[25] = DISK_WINDOW;
     h[26] = disk_create;

@@ -401,11 +401,14 @@ extern "C" fn start_session() -> ! {
         .boot(|| {
             let options = RuntimeOptions::default();
             let mut output = Console::default();
-            let (mut session, init) =
-                launch::load(image, options, &output.capture).unwrap_or_else(|err| {
-                    diagnostic(format_args!("{err}"));
-                    finish(0xbad6)
-                });
+            let launch::Launch {
+                mut session,
+                init,
+                install,
+            } = launch::load(image, options, &output.capture).unwrap_or_else(|err| {
+                diagnostic(format_args!("{err}"));
+                finish(0xbad6)
+            });
             output.tty = console::Device::attach(output.capture.stdin.clone());
             if output.tty.is_some() || init.is_some() {
                 let mut terminal = trames_session::Terminal::default();
@@ -413,6 +416,19 @@ extern "C" fn start_session() -> ! {
                     terminal.resize((word(30) >> 16) as u16, word(30) as u16);
                 }
                 session.enable_terminal(terminal).unwrap();
+            }
+            // No user instruction has run. Include any changes made by
+            // init preparation and terminal setup in the first durable root.
+            if let Some(device) = install {
+                session
+                    .linux
+                    .vfs
+                    .sync()
+                    .and_then(|_| device.publish_install())
+                    .unwrap_or_else(|err| {
+                        diagnostic(format_args!("disk install {err}"));
+                        finish(0xbad8)
+                    });
             }
             let exit = session.run(&mut output, u64::MAX).unwrap_or_else(|err| {
                 diagnostic(format_args!("{err}"));

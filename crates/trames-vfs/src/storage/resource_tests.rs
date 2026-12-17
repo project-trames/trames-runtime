@@ -477,7 +477,7 @@ mod physical {
         }
     }
     fn remote(dir: &Store, create: bool) -> Result<Remote> {
-        Remote::attach(Arc::new(Local(Device::open(&dir.0, None, create)?)))
+        Remote::attach(Arc::new(Local(Device::open(&dir.0, None, create)?)), create)
     }
     #[test]
     fn private_store_lease_follows_handles_and_preserves_deleted_data() {
@@ -510,6 +510,7 @@ mod physical {
         assert_eq!(f.read_at(&mut bytes, 1024 * 1024 - 1).unwrap(), 5);
         assert_eq!(&bytes, b"\0tail");
         drop(f);
+        Vfs::reset_disk(&dir.0).unwrap();
         assert!(remote(&dir, true).is_ok());
     }
     #[test]
@@ -545,13 +546,58 @@ mod physical {
         assert_eq!(found.len(), 165);
         assert_eq!(r.visit(&mut |_| Err(Errno(12))), Err(Errno(12)));
         drop(r);
-        assert!(matches!(remote(&dir, true), Err(Errno(17))));
+        assert!(matches!(remote(&dir, true), Err(Errno(22))));
+    }
+    #[test]
+    fn incomplete_install_requires_explicit_reset_even_before_the_first_checkpoint() {
+        for checkpoint in [false, true] {
+            let dir = Store::new();
+            let r = remote(&dir, true).unwrap();
+            assert_eq!(r.clone().publish_install(), Err(Errno(22)));
+            assert_eq!(Vfs::reset_disk(&dir.0), Err(Errno(16)));
+            if checkpoint {
+                let mut v = Vfs::open_store(Box::new(r.clone()), Default::default()).unwrap();
+                let result: Result<()> = v.populate_staged(|v| {
+                    v.import_reader(b"/partial", &mut &b"bytes"[..], true)?;
+                    Err(Errno(28))
+                });
+                assert_eq!(result, Err(Errno(28)));
+            }
+            drop(r);
+            assert!(dir.0.join("manifest.install").is_file());
+            assert!(!dir.0.join("manifest").exists());
+            assert!(matches!(remote(&dir, false), Err(Errno(22))));
+            assert!(matches!(remote(&dir, true), Err(Errno(22))));
+            assert!(matches!(
+                Vfs::open_disk(&dir.0, Default::default()),
+                Err(Errno(22))
+            ));
+            assert!(!dir.0.join("manifest").exists());
+            Vfs::reset_disk(&dir.0).unwrap();
+            assert!(remote(&dir, true).is_ok());
+        }
+    }
+    #[test]
+    fn install_grant_is_checked_and_never_replaces_a_live_manifest() {
+        let dir = Store::new();
+        let channel = Arc::new(Local(Device::open(&dir.0, None, true).unwrap()));
+        assert!(matches!(
+            Remote::attach(channel.clone(), false),
+            Err(Errno(71))
+        ));
+        let r = Remote::attach(channel, true).unwrap();
+        let _v = Vfs::open_store(Box::new(r.clone()), Default::default()).unwrap();
+        let live = dir.0.join("manifest");
+        fs::write(&live, b"preserve").unwrap();
+        assert_eq!(r.publish_install(), Err(Errno(17)));
+        assert_eq!(fs::read(live).unwrap(), b"preserve");
     }
     #[test]
     fn original_vfs_reopens_remote_store_in_both_directions() {
         let dir = Store::new();
         let open = |create| Vfs::open_store(Box::new(remote(&dir, create)?), Default::default());
-        let mut v = open(true).unwrap();
+        let r = remote(&dir, true).unwrap();
+        let mut v = Vfs::open_store(Box::new(r.clone()), Default::default()).unwrap();
         let data: Vec<_> = (0..131073).map(|i| (i % 251) as u8).collect();
         assert!(v.capacity().volume_total_bytes.is_some());
         let fd = v.open_at(AT_FDCWD, b"/large", 0x42, 0o600).unwrap();
@@ -560,8 +606,16 @@ mod physical {
         v.close(fd).unwrap();
         v.import_reader(b"/one", &mut &b"guest"[..], true).unwrap();
         v.sync().unwrap();
+        assert!(!dir.0.join("manifest").exists());
+        r.clone().publish_install().unwrap();
+        assert_eq!(r.publish_install(), Err(Errno(17)));
+        assert!(!dir.0.join("manifest.install").exists());
         drop(v);
         assert!(matches!(open(true), Err(Errno(17))));
+        assert_eq!(
+            remote(&dir, false).unwrap().publish_install(),
+            Err(Errno(17))
+        );
         let mut native = Vfs::open_disk(&dir.0, Default::default()).unwrap();
         assert_eq!(native.executable(b"/one").unwrap(), b"guest");
         native
