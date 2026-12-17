@@ -9,10 +9,12 @@ use std::{
     process::{Command, Stdio},
 };
 use trames_vfs::Vfs;
+mod terminal;
 
-pub const USAGE: &str = "env run NAME --kernel guest --offline [--cpus N] [--memory-mib N] -- /absolute/command [ARG...]";
+pub const USAGE: &str = "env run NAME --kernel guest --offline [--pty] [--cpus N] [--memory-mib N] -- /absolute/command [ARG...]";
 
 pub struct Foreground<'a> {
+    pty: bool,
     cpus: Option<usize>,
     memory: Option<u64>,
     argv: &'a [String],
@@ -23,8 +25,13 @@ impl<'a> Foreground<'a> {
         let mut cpus = None;
         let mut memory = None;
         let mut offline = false;
+        let mut pty = false;
         loop {
             match args {
+                [flag, rest @ ..] if flag == "--pty" && !pty => {
+                    pty = true;
+                    args = rest;
+                }
                 [flag, rest @ ..] if flag == "--offline" && !offline => {
                     offline = true;
                     args = rest;
@@ -45,6 +52,7 @@ impl<'a> Foreground<'a> {
                         return Err(USAGE.into());
                     }
                     return Ok(Self {
+                        pty,
                         cpus,
                         memory,
                         argv: &args[1..],
@@ -81,14 +89,40 @@ impl<'a> Foreground<'a> {
         ))
     }
 
+    pub fn pty(&self) -> bool {
+        self.pty
+    }
+
+    pub fn run(
+        self,
+        config: &Manifest,
+        directory: &Path,
+        vfs: Vfs,
+        available: usize,
+    ) -> Result<u8> {
+        if self.pty {
+            return Err("Guest PTY requires a terminal adapter".into());
+        }
+        self.run_with_terminal(
+            config,
+            directory,
+            vfs,
+            available,
+            (0, 0),
+            |_| unreachable!(),
+        )
+    }
+
     /// Consume the cold VFS before the monitor takes the exclusive store lease.
     /// Unlike a resident desktop, this mode provides no host mounts or sockets.
-    pub fn run(
+    pub fn run_with_terminal(
         self,
         config: &Manifest,
         directory: &Path,
         mut vfs: Vfs,
         available: usize,
+        size: (u16, u16),
+        forward: impl FnOnce(trames_platform::local_net::UnixStream) -> io::Result<()>,
     ) -> Result<u8> {
         config.validate()?;
         if config.environment.kind != crate::boot::Target::Linux || config.boot.mode != Init::Shell
@@ -124,10 +158,9 @@ impl<'a> Foreground<'a> {
         if !login.user_found && login.user != "root" {
             return Err("configured login user does not exist in the guest".into());
         }
-        let mut stdin = io::stdin().lock();
         let mut input = Vec::new();
-        if !stdin.is_terminal() {
-            stdin.read_to_end(&mut input)?;
+        if !self.pty && !io::stdin().is_terminal() {
+            io::stdin().lock().read_to_end(&mut input)?;
         }
         let record = self.record(
             &login,
@@ -139,24 +172,42 @@ impl<'a> Foreground<'a> {
         drop(vfs);
         // The monitor consumes the entire record before attaching the store
         // or writing stdout. Close stdin even on failure and always reap it.
-        let mut child = Command::new(monitor)
+        let mut command = Command::new(monitor);
+        command
             .arg(image)
             .arg("--launch")
             .arg("--disk")
             .arg(directory.join("store"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()?;
+            .stderr(Stdio::inherit());
+        let link = self
+            .pty
+            .then(|| terminal::Link::new(&mut command, size))
+            .transpose()?;
+        let mut child = command.spawn()?;
         let mut pipe = child.stdin.take().expect("piped input");
         let sent = (|| -> io::Result<()> {
             for value in [cpus as u64, memory, record.len() as u64] {
                 pipe.write_all(&value.to_le_bytes())?;
             }
-            pipe.write_all(&record)
+            pipe.write_all(&record)?;
+            if let Some(link) = &link {
+                link.grant(&mut pipe, child.id())?;
+            }
+            Ok(())
         })();
         drop(pipe);
         drop(record);
+        let live = sent.and_then(|()| match link {
+            Some(link) => forward(link.accept(&mut child)?),
+            None => Ok(()),
+        });
+        if let Err(error) = live {
+            let _ = child.kill();
+            child.wait()?;
+            return Err(error.into());
+        }
         let output = child.wait_with_output()?;
         if !output.status.success() {
             return Err(format!(
@@ -166,7 +217,6 @@ impl<'a> Foreground<'a> {
             )
             .into());
         }
-        sent?;
         let (code, out, err) = capture(&output.stdout)?;
         io::stdout().lock().write_all(out)?;
         io::stderr().lock().write_all(err)?;
@@ -178,7 +228,12 @@ impl<'a> Foreground<'a> {
         let env = [
             "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
             "LANG=C.UTF-8".into(),
-            "TERM=dumb".into(),
+            if self.pty {
+                "TERM=xterm-256color"
+            } else {
+                "TERM=dumb"
+            }
+            .into(),
             format!("HOME={}", login.home),
             format!("USER={}", login.user),
             format!("LOGNAME={}", login.user),
@@ -249,6 +304,7 @@ mod tests {
             "--offline --cpus 1 --cpus 2 -- /bin/true",
             "--offline --memory-mib 0 -- /bin/true",
             "--offline --cpus 0 -- /bin/true",
+            "--offline --pty --pty -- /bin/true",
             "--offline --console -- /bin/true",
             "--offline -- true",
             "--offline --",

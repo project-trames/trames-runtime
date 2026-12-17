@@ -48,6 +48,41 @@ impl UnixListener {
     }
 }
 impl UnixStream {
+    /// Create an anonymous pair for transfer to a child. Check both ends
+    /// while the connecting socket is still live, then retire the listener.
+    pub fn pair() -> io::Result<(Self, Self)> {
+        use std::net::{Ipv4Addr, TcpListener, TcpStream};
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let client = TcpStream::connect(listener.local_addr()?)?;
+        let (peer, address) = listener.accept()?;
+        if address != client.local_addr()? {
+            return Err(io::Error::other("unexpected local socket peer"));
+        }
+        client.set_nodelay(true)?;
+        peer.set_nodelay(true)?;
+        Ok((Socket::from(client).into(), Socket::from(peer).into()))
+    }
+
+    /// The provider record is single-use, specific to the destination PID,
+    /// and must travel over a private channel. Hold self until import.
+    pub fn duplicate_to(&self, pid: u32, pipe: &mut impl Write) -> io::Result<()> {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{WSADuplicateSocketW, WSAPROTOCOL_INFOW};
+        let mut info = std::mem::MaybeUninit::<WSAPROTOCOL_INFOW>::zeroed();
+        // SAFETY: live socket, aligned and zero-initialized output record,
+        // including any padding. The pipe copies it before this scope ends.
+        unsafe {
+            if WSADuplicateSocketW(self.0.socket.as_raw_socket() as _, pid, info.as_mut_ptr()) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            pipe.write_all(std::slice::from_raw_parts(
+                info.as_ptr().cast(),
+                std::mem::size_of_val(&info),
+            ))
+        }
+    }
+
     pub fn connect(path: impl AsRef<Path>) -> io::Result<Self> {
         let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
         socket.connect(&SockAddr::unix(path)?)?;

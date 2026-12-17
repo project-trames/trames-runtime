@@ -55,8 +55,8 @@ class Screen:
         return part
 
 
-def interact(conn, network=False):
-    s = Screen(conn)
+def interact(conn, network=False, screen=Screen):
+    s = screen(conn)
     step = s.step
     step(b'')
     step(b'echo LIVX', b'LIVX')

@@ -18,7 +18,7 @@ for image in "${images[@]}"; do
     [[ $(basename "$image") =~ ^session-[1-9][0-9]*-[1-9][0-9]*\.ram$ ]] || exit 2
 done
 cargo build --locked --target-dir target -p trames-vfs --example session_disk
-cc -O2 -pthread -DSESSION_BOOT -DSESSION_DISK -DSESSION_STREAM -Wl,-dead_strip \
+cc -O2 -pthread -DSESSION_BOOT -DSESSION_DISK -DSESSION_STREAM -DSESSION_CONSOLE -Wl,-dead_strip \
     -framework Hypervisor -framework Foundation -framework CoreFoundation -framework CoreVideo \
     tests/abi/guest/arm.c target/debug/examples/libsession_disk.a -o "$out/trames-monitor"
 identity="${TRAMES_SIGN_IDENTITY:--}"

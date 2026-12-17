@@ -5,3 +5,4 @@ pub mod console;
 pub mod exec;
 
 pub mod ipc;
+pub mod terminal;

@@ -16,6 +16,27 @@ static int screen_fd;
 static unsigned screen_port, screen_bytes, screen_rows, screen_columns;
 static unsigned char *screen_area;
 static int screen_closed, screen_eof;
+#ifdef SESSION_DISK
+// The product receives an already paired endpoint via the launch pipe.
+// No address, descriptor or native protocol record comes from Guest RAM.
+#ifdef _WIN32
+static WSAPROTOCOL_INFOW screen_info;
+#endif
+static int screen_grant(void) {
+    uint16_t size[2];
+    if (fread(size, sizeof size, 1, stdin) != 1 || !size[0] || !size[1]) return 0;
+#ifdef _WIN32
+    if (fread(&screen_info, sizeof screen_info, 1, stdin) != 1) return 0;
+#else
+    if (fread(&screen_fd, sizeof screen_fd, 1, stdin) != 1 || screen_fd < 3) return 0;
+#endif
+    screen_rows = size[0];
+    screen_columns = size[1];
+    screen_bytes = 65536; // streaming window, not a session byte limit
+    screen_port = 1; // enabled, no connect() for disk_command
+    return 1;
+}
+#endif
 static int screen_options(int argc, char **argv) {
     if (argc < 9 || strcmp(argv[2], "--capture") || strcmp(argv[argc-5], "--console")) return argc;
     screen_port = session_seconds(argv[argc-4]);
@@ -41,14 +62,25 @@ static int screen_reserve(void *ram) {
     return 1;
 }
 static void screen_connect(void) {
-    screen_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    struct sockaddr_in addr = {0};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons((uint16_t)screen_port);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     int on = 1;
-    if (connect(screen_fd, (struct sockaddr *)&addr, sizeof addr) ||
-        setsockopt(screen_fd, IPPROTO_TCP, TCP_NODELAY, (const char *)&on, sizeof on)) exit(2);
+#ifdef SESSION_DISK
+    if (disk_command) {
+#ifdef _WIN32
+        screen_fd = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO,
+                               &screen_info, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+        if (screen_fd == INVALID_SOCKET) exit(2);
+#endif
+    } else
+#endif
+    {
+        screen_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        struct sockaddr_in addr = {0};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons((uint16_t)screen_port);
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (connect(screen_fd, (struct sockaddr *)&addr, sizeof addr) ||
+            setsockopt(screen_fd, IPPROTO_TCP, TCP_NODELAY, (const char *)&on, sizeof on)) exit(2);
+    }
 #ifdef _WIN32
     screen_socket_event = WSACreateEvent();
     if (!screen_socket_event ||
@@ -58,6 +90,9 @@ static void screen_connect(void) {
 #ifdef __APPLE__
     if (setsockopt(screen_fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on)) exit(2);
 #endif
+#endif
+#ifdef SESSION_DISK
+    if (disk_command && (fwrite("TRM-PTY1", 1, 8, stdout) != 8 || fflush(stdout))) exit(2);
 #endif
 }
 static void screen_close(void) {

@@ -267,6 +267,8 @@
 
 [第 403 批](../validation/common-kernel-session-product-20261217.md)。macOS 与 Windows Dev 的环境命令可显式选择 Guest 离线执行，已验证 Guest、Hosted、Guest 连续重开同一 Alpine 卷。沿用实例锁与原 Session，默认部署保持不变。下一步接入交互终端和后台生命周期，同步迁移旧调用者并扩大兼容性对照。
 
+[第 404 批](../validation/common-kernel-session-product-tty-20261217.md)。显式 Guest 前台命令支持 `--pty`，复用原 Session 的终端与作业控制。macOS HVF 通过宿主 PTY 与重定向测试，Windows Dev WHPX 通过重定向与同卷交接。Windows 原生窗口操作待验。下一步接入后台生命周期和实例内执行。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则

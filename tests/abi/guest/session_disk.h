@@ -24,6 +24,9 @@ static struct disk_sample (*disk_stats)[DISK_OPS];
 // input arrives on an anonymous pipe, never in a process argument or a file.
 // Append it in already mapped heap pages before attaching any devices.
 static int disk_command;
+#ifdef SESSION_CONSOLE
+static int screen_grant(void);
+#endif
 static int disk_launch(void *ram, uint64_t *h) {
     uint64_t request[3]; // linked CPUs, RAM grant, input size
     if (!disk_command) return 1;
@@ -33,7 +36,15 @@ static int disk_launch(void *ram, uint64_t *h) {
         request[2] < 8 || request[2] > h[2] - 8192 - h[5]) return 0;
     unsigned char *payload = (unsigned char *)ram + h[5];
     if (fread(payload, 1, request[2], stdin) != request[2] ||
-        fgetc(stdin) != EOF || ferror(stdin) || memcmp(payload, "TRAMESD3", 8)) return 0;
+        memcmp(payload, "TRAMESD3", 8)) return 0;
+    int tag = fgetc(stdin);
+#ifdef SESSION_CONSOLE
+    if (tag == 'T') {
+        if (!screen_grant()) return 0;
+        tag = fgetc(stdin);
+    }
+#endif
+    if (tag != EOF || ferror(stdin)) return 0;
     h[3] = h[5];
     h[4] = request[2];
     h[5] += (request[2] + 4095) & ~UINT64_C(4095);
