@@ -233,6 +233,8 @@
 
 [第 391 批](../validation/common-kernel-session-wan-20261217.md)。四核 HVF、ARM64 嵌套 KVM、amd64 KVM 和 WHPX 通过原网关访问 Alpine 官方仓库，完成 DNS、HTTPS、独立摘要比对与 apk 签名校验。修正共用 DNS 和 TCP、UDP 生命周期问题。验证使用宿主现有代理环境，产品接入、公网 IPv6 与性能仍待验收。
 
+[第 392 批](../validation/common-kernel-session-disk-20261217.md)。四核 HVF、ARM64 嵌套 KVM、amd64 KVM 和 WHPX 均完成 Alpine 安装和两次无归档重启，验证稀疏文件和日志恢复。HVF 联网写入、Hosted 读写、Guest 离线重开通过。新卷取消固定逻辑配额，显式配额继续生效。物理请求仍同步占用 vCPU，产品启动、旧终端和故障注入入口还要迁移。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
