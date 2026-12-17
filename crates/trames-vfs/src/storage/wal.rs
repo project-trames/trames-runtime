@@ -4,11 +4,9 @@
 use super::*;
 #[cfg(test)]
 use trames_shared::collections::HashMap;
-pub(super) const CHECKPOINT_BYTES: u64 = 4 * 1024 * 1024;
 const MAGIC: &[u8; 8] = b"TRMWAL01";
 #[cfg(test)]
 const BLOCK: usize = 32;
-const MAX_RECORD: u64 = MAX_MANIFEST * 2;
 
 #[cfg(test)]
 pub(super) fn encode(old: &[u8], new: &[u8]) -> Vec<u8> {
@@ -157,15 +155,16 @@ struct Image {
     length: usize,
     hash: u64,
 }
-fn materialize(spans: &[Span]) -> Vec<u8> {
+fn materialize(spans: &[Span]) -> Result<Vec<u8>> {
     let length = spans.iter().map(|p| p.length).sum();
-    let mut bytes = Vec::with_capacity(length);
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(length).map_err(|_| Errno(12))?;
     for span in spans {
         bytes.extend_from_slice(&span.bytes[span.start..span.start + span.length]);
     }
-    bytes
+    Ok(bytes)
 }
-fn push_span(out: &mut Vec<Span>, span: Span) {
+fn push_span(out: &mut Vec<Span>, span: Span) -> Result<()> {
     if let Some(last) = out
         .last_mut()
         .filter(|p| Arc::ptr_eq(&p.bytes, &span.bytes) && p.start + p.length == span.start)
@@ -177,7 +176,7 @@ fn push_span(out: &mut Vec<Span>, span: Span) {
     // Bound metadata even for hostile copy fan-out. Flatten only this prefix;
     // its predecessor remains immutable until the current frame is complete.
     if out.len() >= 32768 {
-        let bytes = materialize(out);
+        let bytes = materialize(out)?;
         let length = bytes.len();
         *out = vec![Span {
             bytes: Arc::new(bytes),
@@ -185,6 +184,7 @@ fn push_span(out: &mut Vec<Span>, span: Span) {
             length,
         }];
     }
+    Ok(())
 }
 fn apply(old: &Image, body: &[u8]) -> Result<Image> {
     let mut d = Decoder { data: body, at: 0 };
@@ -193,7 +193,7 @@ fn apply(old: &Image, body: &[u8]) -> Result<Image> {
     }
     let hash = d.u64()?;
     let length = d.u64()?;
-    if !(48..=MAX_MANIFEST).contains(&length) {
+    if length < 48 || length > isize::MAX as u64 {
         return Err(Errno(22));
     }
     let length = length as usize;
@@ -230,7 +230,7 @@ fn apply(old: &Image, body: &[u8]) -> Result<Image> {
                             start: span.start + offset,
                             length: n,
                         },
-                    );
+                    )?;
                     at += n;
                     count -= n;
                     index += 1;
@@ -248,7 +248,7 @@ fn apply(old: &Image, body: &[u8]) -> Result<Image> {
                         start: 0,
                         length: count,
                     },
-                );
+                )?;
                 produced += count;
             }
             _ => return Err(Errno(22)),
@@ -271,7 +271,7 @@ pub(super) fn replay(bytes: &mut Vec<u8>, wal: &[u8]) -> Result<usize> {
             return Err(Errno(22));
         }
         let length = u64::from_le_bytes(wal[at + 8..at + 16].try_into().unwrap());
-        if !(24..=MAX_RECORD).contains(&length) {
+        if length < 24 || length > isize::MAX as u64 {
             return Err(Errno(22));
         }
         let end = at.checked_add(24 + length as usize).ok_or(Errno(22))?;
@@ -309,7 +309,7 @@ pub(super) fn replay(bytes: &mut Vec<u8>, wal: &[u8]) -> Result<usize> {
         for body in &frames[first..] {
             image = apply(&image, body)?;
         }
-        let final_bytes = materialize(&image.spans);
+        let final_bytes = materialize(&image.spans)?;
         if checksum(&final_bytes) != image.hash {
             return Err(Errno(22));
         }
@@ -318,21 +318,11 @@ pub(super) fn replay(bytes: &mut Vec<u8>, wal: &[u8]) -> Result<usize> {
     Ok(at)
 }
 pub(super) fn recover(disk: &DiskStore, bytes: &mut Vec<u8>) -> Result<()> {
-    if disk.io.info(Key::Journal)?.is_none() {
+    let Some(info) = disk.io.info(Key::Journal)? else {
         *disk.checkpoint.acquire()? = Some(ManifestSnapshot::new(journal::Image::decode(bytes)?));
         return Ok(());
-    }
-    let mut wal = Vec::new();
-    // One large transaction can exceed the periodic threshold; bound recovery
-    // by the maximum frame plus one checkpoint interval, before allocation.
-    disk.io
-        .read(Key::Journal)?
-        .take(MAX_RECORD + CHECKPOINT_BYTES + 25)
-        .read_to_end(&mut wal)
-        .map_err(host_errno)?;
-    if wal.len() as u64 > MAX_RECORD + CHECKPOINT_BYTES + 24 {
-        return Err(Errno(22));
-    }
+    };
+    let wal = disk.read_metadata(Key::Journal, info.length)?;
     let image = if wal.starts_with(journal::MAGIC) {
         let mut image = journal::Image::decode(bytes)?;
         journal::replay(&mut image, &wal)?;
@@ -361,10 +351,12 @@ fn recover_missing_creations(
     let base_next = u64::from_le_bytes(base[24..32].try_into().map_err(|_| Errno(22))?);
     let mut missing = alloc::collections::BTreeSet::new();
     for (ino, node) in &image.nodes {
-        if *ino >= base_next && node.fixed[12] == 1 && node.references > 0 {
-            if disk.io.info(Key::Data(*ino))?.is_none() {
-                missing.insert(*ino);
-            }
+        if *ino >= base_next
+            && node.fixed[12] == 1
+            && node.references > 0
+            && disk.io.info(Key::Data(*ino))?.is_none()
+        {
+            missing.insert(*ino);
         }
     }
     if missing.is_empty() {

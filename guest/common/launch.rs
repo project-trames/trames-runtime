@@ -2,7 +2,7 @@
 //! Immutable boot transport for an indexed filesystem, argv, envp and stdin.
 //! Archive decoding stays outside the VM. Namespace policy and all file
 //! creation are shared with the Hosted distributor in trames_vfs::rootfs.
-use super::cpu;
+use super::{cpu, disk};
 use alloc::{boxed::Box, string::String, vec::Vec};
 use trames_session::{Runtime, RuntimeOptions};
 use trames_shared::io::Cursor;
@@ -73,9 +73,18 @@ pub(super) fn load(
     output: &trames_linux::CapturedOutput,
 ) -> Result<Runtime<cpu::User>> {
     let image = transport.bytes();
-    let mut vfs = Vfs::default();
-    let (total, _) = super::arena::usage();
-    vfs.set_storage_limits(trames_vfs::StorageLimits::memory_capacity(total))?;
+    let existing = disk::present() && !disk::initialize();
+    let mut vfs = if disk::present() {
+        if !image.starts_with(if existing { b"TRAMESD1" } else { b"TRAMESR1" }) {
+            return Err("disk grant does not match launch".into());
+        }
+        disk::root()?
+    } else {
+        let mut vfs = Vfs::default();
+        let (total, _) = super::arena::usage();
+        vfs.set_storage_limits(trames_vfs::StorageLimits::memory_capacity(total))?;
+        vfs
+    };
     super::nic::configure(&mut vfs)?;
     if image.starts_with(b"\x7fELF") {
         return Ok(Runtime::load_with_options(
@@ -88,18 +97,29 @@ pub(super) fn load(
     }
     let mut input = Input(
         image
-            .strip_prefix(b"TRAMESR1")
+            .strip_prefix(if existing { b"TRAMESD1" } else { b"TRAMESR1" })
             .ok_or("unknown launch format")?,
     );
     let argv = input.strings()?;
     let envp = input.strings()?;
     output.stdin.append(input.bytes()?);
-    let length = image.len() as u64;
-    let mut index = Index::new(&vfs, length);
-    while !input.0.is_empty() {
-        index.push(input.entry(length)?)?;
+    if existing {
+        if !input.0.is_empty() {
+            return Err("archive supplied on disk reopen".into());
+        }
+    } else {
+        let length = image.len() as u64;
+        let mut index = Index::new(&vfs, length);
+        while !input.0.is_empty() {
+            index.push(input.entry(length)?)?;
+        }
+        let install = |vfs: &mut Vfs| index.install(&mut Cursor::new(image), vfs);
+        if disk::present() {
+            vfs.populate_staged(install)?;
+        } else {
+            install(&mut vfs)?;
+        }
     }
-    index.install(&mut Cursor::new(image), &mut vfs)?;
     // Index::install copied the file bytes. argv, envp and stdin are
     // owned as well. Return the transport before loading the interpreter.
     drop(transport);

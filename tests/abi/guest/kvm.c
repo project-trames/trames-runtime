@@ -106,13 +106,25 @@ static void *execute(void *arg) {
         ++p->entries;
     }
     struct kvm_run *exit_info = p->run;
-    while (exit_info->exit_reason == KVM_EXIT_IO && exit_info->io.port == (p->provider && p->provider->session ? 0xf7 : 0xf6)) {
+    while (exit_info->exit_reason == KVM_EXIT_IO) {
+        int session = p->provider && p->provider->session;
+        unsigned port = exit_info->io.port;
+        int disk = 0;
+#ifdef SESSION_DISK
+        disk = session && port == 0xf8;
+#endif
+        if (!disk && port != (session ? 0xf7u : 0xf6u)) break;
         if (exit_info->io.direction != KVM_EXIT_IO_OUT || exit_info->io.count != 1 ||
-            exit_info->io.size != 4 ||
-            (p->provider && p->provider->session ?
-             *(uint32_t *)((char *)exit_info + exit_info->io.data_offset) != 1 || !replenish(p->provider->ram, p->index) :
-             !handle_extent(p->provider, *(uint32_t *)((char *)exit_info + exit_info->io.data_offset))))
-            exit(2);
+            exit_info->io.size != 4) exit(2);
+        uint32_t value;
+        memcpy(&value, (char *)exit_info + exit_info->io.data_offset, sizeof(value));
+#ifdef SESSION_DISK
+        if (disk) {
+            if (value != 1 || !disk_submit(p->index)) exit(2);
+        } else
+#endif
+        if (session ? value != 1 || !replenish(p->provider->ram, p->index)
+                    : !handle_extent(p->provider, value)) exit(2);
         call(p->cpu, KVM_RUN, 0);
         ++p->entries;
     }
@@ -122,6 +134,9 @@ static void *execute(void *arg) {
 static uint32_t result_of(struct processor *p);
 
 int main(int argc, char **argv) {
+#ifdef SESSION_DISK
+    argc = disk_options(argc, argv);
+#endif
 #ifdef SESSION_VHOST
     argc = net_options(argc, argv);
     if (argc < 0) return 2;
@@ -197,6 +212,9 @@ int main(int argc, char **argv) {
     free(threads);
     free(cpus);
     if (!join_injection(&provider)) return 2;
+#ifdef SESSION_DISK
+    disk_detach();
+#endif
     if (!session) {
         end = sample();
         report(ram, start, end);

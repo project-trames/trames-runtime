@@ -30,7 +30,10 @@ impl Queue {
         Self {
             state: Catalog::new(State {
                 index: Index::new(limit),
-                ..Default::default()
+                #[cfg(all(feature = "hostfs", unix))]
+                native_wds: BTreeSet::new(),
+                #[cfg(all(feature = "hostfs", unix))]
+                echoes: BTreeSet::new(),
             }),
             ..Default::default()
         }
@@ -145,7 +148,7 @@ impl Queue {
             }
             state.index.close()
         });
-        for (_, (_, mark)) in retired.iter() {
+        for (_, mark) in retired.values() {
             mark.retire();
         }
         #[cfg(all(feature = "hostfs", unix))]

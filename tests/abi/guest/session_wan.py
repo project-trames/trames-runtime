@@ -55,21 +55,25 @@ def run(args):
     with tempfile.TemporaryDirectory() as tmp:
         ram = Path(tmp) / 'session.ram'
         prepare(args, ram)
-        with subprocess.Popen([args.gateway, '--outbound'], stdout=subprocess.PIPE) as gateway:
-            try:
-                ready = gateway.stdout.readline().split()
-                if len(ready) != 2 or ready[0] != b'ready':
-                    raise RuntimeError('gateway failed to start')
-                port = str(int(ready[1]))
-                result = subprocess.run([args.monitor, ram, '--capture', '90', '--net-stream', port, '256'],
-                                        stdout=subprocess.PIPE, timeout=95)
-                print(gateway.communicate(timeout=5)[0].decode())
-                if result.returncode or gateway.returncode:
-                    raise RuntimeError((result.returncode, gateway.returncode, result.stdout[:600]))
-                check(result.stdout, args.reference)
-            finally:
-                if gateway.poll() is None:
-                    gateway.kill()
+        stream(args, ram)
+
+
+def stream(args, ram, *devices):
+    with subprocess.Popen([args.gateway, '--outbound'], stdout=subprocess.PIPE) as gateway:
+        try:
+            ready = gateway.stdout.readline().split()
+            if len(ready) != 2 or ready[0] != b'ready':
+                raise RuntimeError('gateway failed to start')
+            port = str(int(ready[1]))
+            result = subprocess.run([args.monitor, ram, '--capture', '90', '--net-stream', port, '256', *devices],
+                                    stdout=subprocess.PIPE, timeout=95)
+            print(gateway.communicate(timeout=5)[0].decode())
+            if result.returncode or gateway.returncode:
+                raise RuntimeError((result.returncode, gateway.returncode, result.stdout[:600]))
+            check(result.stdout, args.reference)
+        finally:
+            if gateway.poll() is None:
+                gateway.kill()
 
 
 if __name__ == '__main__':

@@ -51,12 +51,15 @@ static int report_cpus(const unsigned char *ram) {
     }
     return 1;
 }
+#ifdef SESSION_DISK
+#include "session_disk.h"
+#endif
 static int read_session(void *ram, FILE *image, size_t size, uint64_t direct) {
     const uint64_t *h = (const uint64_t *)ram + 0x100000 / 8;
     size_t bytes = fread(ram, 1, 0x200000, image);
     if (bytes != 0x200000 || !valid_prefix(h, size)) return 0;
     // Devices are granted by the monitor only, never by a packed image.
-    if (h[19]) return 0;
+    if (h[19] || h[23] || h[24] || h[25] || h[26]) return 0;
     // Word 18 transfers the launch pages to the kernel after import.
     if (h[18] > 1 || (h[18] && (h[3] & 4095))) return 0;
     uint64_t linked;
@@ -74,8 +77,13 @@ static int read_session(void *ram, FILE *image, size_t size, uint64_t direct) {
         session_cpus = (unsigned)linked;
     }
     size_t tail = h[5] - bytes;
-    return fread((unsigned char *)ram + bytes, 1, tail, image) == tail &&
-           fgetc(image) == EOF && !ferror(image);
+    if (fread((unsigned char *)ram + bytes, 1, tail, image) != tail ||
+        fgetc(image) != EOF || ferror(image)) return 0;
+#ifdef SESSION_DISK
+    return disk_attach(ram);
+#else
+    return 1;
+#endif
 }
 static int valid_output(const uint64_t *h, size_t size) {
     for (unsigned i = 7; i <= 9; i += 2)

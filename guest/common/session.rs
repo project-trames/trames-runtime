@@ -8,6 +8,8 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
 use trames_session::RuntimeOptions;
+#[path = "disk.rs"]
+mod disk;
 #[path = "launch.rs"]
 mod launch;
 #[path = "nic.rs"]
@@ -332,6 +334,12 @@ extern "C" fn start_session() -> ! {
                 diagnostic(format_args!("{err}"));
                 finish(0xbad7)
             });
+            if disk::present() {
+                session.linux.vfs.sync().unwrap_or_else(|err| {
+                    diagnostic(format_args!("disk sync {err}"));
+                    finish(0xbad8)
+                });
+            }
             (
                 exit.code,
                 output.0.stdout.snapshot(),

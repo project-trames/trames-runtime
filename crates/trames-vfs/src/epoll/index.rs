@@ -95,8 +95,9 @@ impl Watches {
 
 // The target owns only weak identities. Last close can release all watches
 // even with stale reader snapshots or an epoll descriptor in another table.
+type Parents = CatalogMap<(usize, u32), Weak<LiveEpoll>>;
 #[derive(Default)]
-pub(crate) struct Reverse(Published<Catalog<CatalogMap<(usize, u32), Weak<LiveEpoll>>>>);
+pub(crate) struct Reverse(Published<Catalog<Parents>>);
 impl Reverse {
     pub(super) fn add(&self, owner: &Arc<LiveEpoll>, number: u32) {
         let id = Arc::as_ptr(owner) as usize;
@@ -113,11 +114,7 @@ impl Reverse {
     }
     pub(super) fn parents(&self) -> Vec<Arc<LiveEpoll>> {
         self.0.get().map_or_else(Vec::new, |links| {
-            links.inspect(|map| {
-                map.iter()
-                    .filter_map(|(_, parent)| parent.upgrade())
-                    .collect()
-            })
+            links.inspect(|map| map.values().filter_map(Weak::upgrade).collect())
         })
     }
     pub(crate) fn close(&self, target: u64) {

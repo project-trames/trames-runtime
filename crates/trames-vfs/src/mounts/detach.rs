@@ -63,7 +63,7 @@ impl Invalidate {
         let weak_namespaces: Vec<_> = self
             .policy
             .namespaces
-            .inspect(|entries| entries.iter().map(|(_, ns)| ns.clone()).collect());
+            .inspect(|entries| entries.values().cloned().collect());
         let namespaces: Vec<_> = weak_namespaces
             .iter()
             .filter_map(alloc::sync::Weak::upgrade)

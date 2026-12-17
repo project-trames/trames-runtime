@@ -6,13 +6,15 @@
 //! keep daemon lookup references alive after the last actual path user exits.
 use super::*;
 
+type CacheEntry = (alloc::sync::Weak<identity::Index<Inode>>, (u64, u64));
+
 pub(crate) struct Directory {
     pub(super) node: u64,
     pub(super) attr: Arc<inode::Attr>,
     pub(super) acl: posix::Cache,
     pub(super) _lookup: Arc<LookupLease>,
     pub(super) linked: core::sync::atomic::AtomicBool,
-    pub(super) cache: Option<(alloc::sync::Weak<identity::Index<Inode>>, (u64, u64))>,
+    pub(super) cache: Option<CacheEntry>,
     pub(super) entry: Arc<entry::Entry>,
 }
 impl Drop for Directory {

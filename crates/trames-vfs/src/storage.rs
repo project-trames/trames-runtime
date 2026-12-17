@@ -29,11 +29,10 @@ pub(super) mod projection_caps;
 mod resource_tests;
 mod wal;
 
-pub const DEFAULT_DISK_BYTES: u64 = 16 * 1024 * 1024 * 1024;
-pub const DEFAULT_DISK_NODES: usize = 131_072;
-pub const MAX_DISK_NODES: usize = 262_144;
+/// No implicit quota. File offsets are signed, and the v3-v5 manifest
+/// represents both inode and path counts as unsigned 32-bit fields.
+pub const DEFAULT_DISK_BYTES: u64 = i64::MAX as u64;
 pub const MAX_TRANSFER: usize = 1024 * 1024;
-const MAX_MANIFEST: u64 = 128 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StorageLimits {
@@ -68,12 +67,12 @@ impl StorageLimits {
     pub fn disk() -> Self {
         Self {
             file_bytes: DEFAULT_DISK_BYTES,
-            nodes: DEFAULT_DISK_NODES,
+            nodes: u32::MAX as usize,
         }
     }
     fn validate(self) -> Result<()> {
         self.validate_memory()?;
-        if self.nodes > MAX_DISK_NODES {
+        if u32::try_from(self.nodes).is_err() {
             return Err(Errno(22));
         }
         Ok(())
@@ -105,7 +104,7 @@ pub struct StorageCapacity {
 }
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DiskOptions {
-    /// None preserves a reopened store's limits, or selects 16 GiB for a new store.
+    /// None preserves recorded limits. New stores have no implicit logical quota.
     pub limits: Option<StorageLimits>,
     pub volume_space: Option<VolumeSpace>,
 }
@@ -914,10 +913,25 @@ impl DiskStore {
     pub(super) fn fail_directory_syncs(&self, count: usize) {
         self.directory_failures.store(count, Ordering::Relaxed);
     }
+    /// The private owner lock makes the length stable during recovery.
+    /// Read only physical bytes, never a size claimed by a WAL frame.
+    fn read_metadata(&self, key: Key, len: u64) -> Result<Vec<u8>> {
+        let size = usize::try_from(len).map_err(|_| Errno(75))?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size).map_err(|_| Errno(12))?;
+        bytes.resize(size, 0);
+        let mut file = self.io.read(key)?;
+        file.read_exact(&mut bytes).map_err(host_errno)?;
+        if file.read(&mut [0]).map_err(host_errno)? != 0 {
+            return Err(Errno(5));
+        }
+        Ok(bytes)
+    }
     fn recover(&self, live: &BTreeMap<u64, NodeRef>) -> Result<()> {
         let mut garbage = Vec::new();
         let mut upgrades = Vec::new();
         self.io.visit(&mut |key| {
+            garbage.try_reserve(1).map_err(|_| Errno(12))?;
             match key {
                 Key::Grant(ino)
                     if live
@@ -939,6 +953,7 @@ impl DiskStore {
                     if let Some(caps) = caps {
                         file.restore_disk_caps(caps)?;
                         if legacy {
+                            upgrades.try_reserve(1).map_err(|_| Errno(12))?;
                             upgrades.push((file.clone(), caps));
                         }
                     } else {
@@ -948,15 +963,9 @@ impl DiskStore {
                 Key::Data(ino)
                     if live
                         .get(&ino)
-                        .is_some_and(|n| matches!(n.borrow().content, Content::File(_))) =>
-                {
-                    ()
-                }
+                        .is_some_and(|n| matches!(n.borrow().content, Content::File(_))) => {}
                 Key::Manifest | Key::PendingManifest | Key::Journal => return Err(Errno(22)),
                 _ => garbage.push(key),
-            }
-            if garbage.len() > MAX_DISK_NODES {
-                return Err(Errno(28));
             }
             Ok(())
         })?;
@@ -1090,9 +1099,6 @@ impl Filesystem {
             out.extend(path);
         }
         out.extend(checksum(&out).to_le_bytes());
-        if out.len() as u64 > MAX_MANIFEST {
-            return Err(Errno(28));
-        }
         let mut pending = self.paths.journal()?;
         disk.commit_image(&mut commit, out)?;
         pending.clear();
@@ -1535,16 +1541,8 @@ impl Vfs {
     fn restore_disk(mut disk: Arc<DiskStore>, options: DiskOptions) -> Result<Self> {
         let mut v = Vfs::default();
         Arc::get_mut(&mut disk).expect("unpublished store").used = v.fs.quota.used.clone();
-        if disk.io.info(Key::Manifest)?.is_some() {
-            let mut bytes = Vec::new();
-            disk.io
-                .read(Key::Manifest)?
-                .take(MAX_MANIFEST + 1)
-                .read_to_end(&mut bytes)
-                .map_err(host_errno)?;
-            if bytes.len() as u64 > MAX_MANIFEST {
-                return Err(Errno(22));
-            }
+        if let Some(info) = disk.io.info(Key::Manifest)? {
+            let mut bytes = disk.read_metadata(Key::Manifest, info.length)?;
             wal::recover(&disk, &mut bytes)?;
             v.fs = FsHandle::new(decode(&disk, &bytes)?);
         } else {
@@ -1606,7 +1604,20 @@ impl Vfs {
         Ok(())
     }
     pub fn capacity(&self) -> StorageCapacity {
-        Self::filesystem_capacity(&self.fs.borrow())
+        let (mut capacity, disk) = {
+            let fs = self.fs.borrow();
+            (Self::filesystem_capacity(&fs), fs.disk.clone())
+        };
+        // Query outside the namespace borrow. An explicit deployment
+        // snapshot retains its original accounting rules.
+        if capacity.volume_total_bytes.is_none() {
+            if let Some(space) = disk.and_then(|d| d.io.space()) {
+                capacity.volume_total_bytes = Some(space.total_bytes);
+                capacity.budget_bytes = capacity.budget_bytes.min(space.total_bytes);
+                capacity.available_bytes = capacity.available_bytes.min(space.available_bytes);
+            }
+        }
+        capacity
     }
     pub(super) fn filesystem_used_bytes(
         fs: &FsBorrow<'_, impl core::ops::Deref<Target = Filesystem>>,

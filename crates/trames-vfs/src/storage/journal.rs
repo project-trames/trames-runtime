@@ -147,7 +147,7 @@ fn read_attrs(d: &mut Decoder<'_>) -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
 }
 impl Image {
     pub(super) fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() < 48 || bytes.len() as u64 > MAX_MANIFEST {
+        if bytes.len() < 48 {
             return Err(Errno(22));
         }
         let (body, digest) = bytes.split_at(bytes.len() - 8);
@@ -254,7 +254,10 @@ impl Image {
     }
     pub(super) fn encode(&self) -> Result<Vec<u8>> {
         let live: alloc::collections::BTreeSet<_> = self.paths.values().copied().collect();
-        let mut out = b"TRAMESFS".to_vec();
+        let mut out = Vec::new();
+        out.try_reserve_exact(self.encoded_len)
+            .map_err(|_| Errno(12))?;
+        out.extend(b"TRAMESFS");
         out.extend(5u32.to_le_bytes());
         out.extend(self.limits.file_bytes.to_le_bytes());
         out.extend((self.limits.nodes as u32).to_le_bytes());
@@ -283,9 +286,6 @@ impl Image {
             out.extend((key.len() as u32).to_le_bytes());
             out.extend(ino.to_le_bytes());
             out.extend(key);
-        }
-        if out.len() as u64 > MAX_MANIFEST - 8 {
-            return Err(Errno(22));
         }
         out.extend(checksum(&out).to_le_bytes());
         Ok(out)
@@ -438,9 +438,6 @@ impl Image {
                 }
             }
             limits.validate()?;
-            if self.encoded_len as u64 > MAX_MANIFEST {
-                return Err(Errno(28));
-            }
             self.sequence = sequence;
             self.next_inode = next_inode;
             self.limits = limits;
@@ -472,7 +469,11 @@ pub(super) fn frame(
     out.extend(next_inode.to_le_bytes());
     out.extend(limits.file_bytes.to_le_bytes());
     out.extend((limits.nodes as u32).to_le_bytes());
-    out.extend((ops.len() as u32).to_le_bytes());
+    out.extend(
+        u32::try_from(ops.len())
+            .map_err(|_| Errno(75))?
+            .to_le_bytes(),
+    );
     for op in ops {
         match op {
             Op::Node(ino, r) => {
@@ -496,9 +497,6 @@ pub(super) fn frame(
         }
     }
     let length = out.len() - 24;
-    if length as u64 > MAX_MANIFEST {
-        return Err(Errno(22));
-    }
     out[16..24].copy_from_slice(&(length as u64).to_le_bytes());
     out.extend(checksum(&out[8..]).to_le_bytes());
     Ok(())
@@ -570,7 +568,8 @@ pub(super) fn replay_before(image: &mut Image, bytes: &[u8], before: Option<u64>
         }
         let sequence = u64::from_le_bytes(bytes[at + 8..at + 16].try_into().unwrap());
         let length = u64::from_le_bytes(bytes[at + 16..at + 24].try_into().unwrap());
-        if !(24..=MAX_MANIFEST).contains(&length)
+        if length < 24
+            || length > isize::MAX as u64
             || sequence == 0
             || previous.is_some_and(|old: u64| old.checked_add(1) != Some(sequence))
         {

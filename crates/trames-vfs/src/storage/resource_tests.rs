@@ -443,3 +443,133 @@ fn provider_and_path_open_share_the_original_volume_and_recovery_rules() {
     assert_eq!(restored.executable(b"/one").unwrap(), b"provider bytes");
     assert_eq!(restored.executable(b"/two").unwrap(), b"native bytes");
 }
+
+mod physical {
+    use super::*;
+    use provider::{device::*, Stage};
+    use trames_shared::io::{Seek, SeekFrom};
+    struct Local(Device);
+    impl Channel for Local {
+        fn max_payload(&self) -> usize {
+            127
+        }
+        fn exchange(&self, request: Request, payload: Payload<'_>) -> Result<[u64; 3]> {
+            let mut staging;
+            let buf = match payload {
+                Payload::None => &mut [][..],
+                Payload::Read(buf) => buf,
+                Payload::Write(buf) => {
+                    staging = buf.to_vec();
+                    &mut staging
+                }
+            };
+            assert!(buf.len() <= self.max_payload());
+            let mut packet = Packet {
+                request,
+                length: buf.len() as u64,
+                ..Default::default()
+            };
+            self.0.submit(&mut packet, buf);
+            match packet.error {
+                0 => Ok(packet.reply),
+                code => Err(Errno(code as u32)),
+            }
+        }
+    }
+    fn remote(dir: &Store, create: bool) -> Result<Remote> {
+        Remote::attach(Arc::new(Local(Device::open(&dir.0, None, create)?)))
+    }
+    #[test]
+    fn private_store_lease_follows_handles_and_preserves_deleted_data() {
+        let dir = Store::new();
+        assert!(matches!(remote(&dir, false), Err(Errno(2))));
+        let r = remote(&dir, true).unwrap();
+        let w = r.create_object(12).unwrap();
+        assert!(matches!(r.create_object(12), Err(Errno(17))));
+        w.write_at(b"tail", 1024 * 1024).unwrap();
+        let f = r.open_object(12, false).unwrap();
+        assert_eq!(host_errno(f.write_at(b"x", 0).unwrap_err()), Errno(9));
+        assert_eq!(host_errno(f.set_len(0).unwrap_err()), Errno(9));
+        assert_eq!(f.reserve(0, 1), Err(Errno(9)));
+        w.sync_range(0, 0, 0).unwrap();
+        w.sync(true).unwrap();
+        assert!(w.blocks().unwrap() > 0);
+        let backup = Key::Staged(12, 7, Stage::Old);
+        r.link(Key::Data(12), backup).unwrap();
+        r.remove(Key::Data(12)).unwrap();
+        r.rename(backup, Key::Data(13)).unwrap();
+        assert_eq!(
+            r.info(Key::Data(13)).unwrap().unwrap().length,
+            1024 * 1024 + 4
+        );
+        r.remove(Key::Data(13)).unwrap();
+        assert!(r.info(Key::Data(13)).unwrap().is_none());
+        drop((w, r));
+        assert!(matches!(remote(&dir, true), Err(Errno(16))));
+        let mut bytes = [0; 5];
+        assert_eq!(f.read_at(&mut bytes, 1024 * 1024 - 1).unwrap(), 5);
+        assert_eq!(&bytes, b"\0tail");
+        drop(f);
+        assert!(remote(&dir, true).is_ok());
+    }
+    #[test]
+    fn records_retain_position_and_directory_batches_allow_reentry() {
+        let dir = Store::new();
+        let r = remote(&dir, true).unwrap();
+        let mut wal = r.record(Key::Journal).unwrap();
+        wal.write_all(b"abc").unwrap();
+        assert_eq!(wal.seek(SeekFrom::End(-1)).unwrap(), 2);
+        assert_eq!(wal.stream_position().unwrap(), 2);
+        wal.set_len(2).unwrap();
+        wal.write_all(b"d").unwrap();
+        wal.flush().unwrap();
+        wal.sync_all().unwrap();
+        drop(wal);
+        let mut bytes = Vec::new();
+        r.read(Key::Journal)
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert_eq!(bytes, b"abd");
+        for i in 0..165 {
+            drop(r.record(Key::PendingGrant(i)).unwrap());
+        }
+        let mut found = alloc::collections::BTreeSet::new();
+        r.visit(&mut |key| {
+            let Key::PendingGrant(i) = key else { panic!() };
+            assert!(found.insert(i));
+            assert_eq!(r.info(key)?.unwrap().length, 0);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(found.len(), 165);
+        assert_eq!(r.visit(&mut |_| Err(Errno(12))), Err(Errno(12)));
+        drop(r);
+        assert!(matches!(remote(&dir, true), Err(Errno(17))));
+    }
+    #[test]
+    fn original_vfs_reopens_remote_store_in_both_directions() {
+        let dir = Store::new();
+        let open = |create| Vfs::open_store(Box::new(remote(&dir, create)?), Default::default());
+        let mut v = open(true).unwrap();
+        let data: Vec<_> = (0..131073).map(|i| (i % 251) as u8).collect();
+        assert!(v.capacity().volume_total_bytes.is_some());
+        let fd = v.open_at(AT_FDCWD, b"/large", 0x42, 0o600).unwrap();
+        assert_eq!(v.pwrite(fd, &data, 0).unwrap(), data.len());
+        assert_eq!(v.pread(fd, data.len(), 0).unwrap(), data);
+        v.close(fd).unwrap();
+        v.import_reader(b"/one", &mut &b"guest"[..], true).unwrap();
+        v.sync().unwrap();
+        drop(v);
+        assert!(matches!(open(true), Err(Errno(17))));
+        let mut native = Vfs::open_disk(&dir.0, Default::default()).unwrap();
+        assert_eq!(native.executable(b"/one").unwrap(), b"guest");
+        native
+            .import_reader(b"/two", &mut &b"hosted"[..], true)
+            .unwrap();
+        native.sync().unwrap();
+        drop(native);
+        let v = open(false).unwrap();
+        assert_eq!(v.executable(b"/two").unwrap(), b"hosted");
+    }
+}

@@ -80,6 +80,10 @@ static DWORD WINAPI execute(void *arg) {
 #ifdef SESSION_STREAM
         bell = net_port && (io->PortNumber == 0xe0 || io->PortNumber == 0xe4);
 #endif
+#ifdef SESSION_DISK
+        int disk = session && io->PortNumber == 0xf8;
+        if (!disk)
+#endif
         if (!bell && !p->pause && io->PortNumber != (session ? 0xf7 : 0xf6)) break;
         // The NIC uses OUT DX,EAX. All other devices use OUT imm8,EAX.
         if (!io->AccessInfo.IsWrite || io->AccessInfo.AccessSize != 4 ||
@@ -90,6 +94,11 @@ static DWORD WINAPI execute(void *arg) {
 #ifdef SESSION_STREAM
         if (bell) {
             net_kick();
+        } else
+#endif
+#ifdef SESSION_DISK
+        if (disk) {
+            if (io->Rax != 1 || !disk_submit(p->index)) { p->hr = E_FAIL; return 1; }
         } else
 #endif
         if (p->pause ? io->PortNumber != 0xf5 || io->Rax != (0x4d355000u | p->index)
@@ -161,6 +170,9 @@ static DWORD WINAPI watch_session(void *arg) {
 #endif
 
 int main(int argc, char **argv) {
+#ifdef SESSION_DISK
+    argc = disk_options(argc, argv);
+#endif
 #ifdef SESSION_STREAM
     argc = net_options(argc, argv);
     if (argc < 0) return 2;
@@ -293,6 +305,9 @@ int main(int argc, char **argv) {
     free(peers);
     free(cpus);
     if (!join_injection(&provider)) return 2;
+#ifdef SESSION_DISK
+    disk_detach();
+#endif
     if (!session) {
         end = sample();
         report(ram, start, end);

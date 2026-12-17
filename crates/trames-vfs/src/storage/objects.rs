@@ -142,7 +142,7 @@ impl<F> Objects<F> {
             return Ok(());
         }
         self.retired.with_snapshot(|map| {
-            for (ino, _) in map.iter() {
+            for ino in map.keys() {
                 self.reclaim(*ino, &remove)?;
             }
             Ok(())

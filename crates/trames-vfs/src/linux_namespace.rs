@@ -724,7 +724,10 @@ impl Vfs {
                         cwd_node: Some(root.root.clone()),
                         root_mount: Some(root.clone()),
                         cwd_mount: Some(root.clone()),
-                        ..Default::default()
+                        #[cfg(all(feature = "hostfs", unix))]
+                        host_cwd: None,
+                        #[cfg(all(feature = "hostfs", unix))]
+                        host_root: None,
                     };
                 });
             }

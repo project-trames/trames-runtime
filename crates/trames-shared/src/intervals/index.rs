@@ -206,6 +206,9 @@ impl<K: Copy + Ord, V> Ordered<K, V> {
     pub fn iter(&self) -> Entries<'_, K, V> {
         self.range(..)
     }
+    pub fn keys(&self) -> impl DoubleEndedIterator<Item = &K> {
+        self.iter().map(|(key, _)| key)
+    }
     pub fn values(&self) -> impl DoubleEndedIterator<Item = &V> {
         self.iter().map(|(_, value)| value)
     }
@@ -428,6 +431,8 @@ mod tests {
         }
         assert!(tree.root.is_none());
         assert!(snapshot.iter().eq(&oracle));
+        assert!(snapshot.keys().eq(oracle.keys()));
+        assert!(snapshot.keys().rev().eq(oracle.keys().rev()));
         assert!(snapshot.values().eq(oracle.values()));
         assert!(snapshot.values().rev().eq(oracle.values().rev()));
     }

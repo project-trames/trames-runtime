@@ -71,6 +71,11 @@ static void *serve_peer(void *arg) {
         if (address == ENDPOINT + 48) {
             refill(p);
         }
+#ifdef SESSION_DISK
+        else if (address == ENDPOINT + 0x108) {
+            if (!disk_submit(p->index)) exit(2);
+        }
+#endif
 #ifdef SESSION_STREAM
         else if (!net_mmio(address))
 #else

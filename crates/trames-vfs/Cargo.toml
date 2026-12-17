@@ -41,3 +41,7 @@ workspace = true
 [[example]]
 name = "guest_store"
 crate-type = ["staticlib"]
+
+[[example]]
+name = "session_disk"
+crate-type = ["staticlib"]

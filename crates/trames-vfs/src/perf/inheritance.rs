@@ -55,20 +55,16 @@ impl Family {
     fn totals(&self) -> Totals {
         self.state.inspect(|state| {
             let mut totals = state.retired;
-            for (_, member) in state.branches.iter() {
+            for member in state.branches.values() {
                 totals.add(member.branch.totals.get());
             }
             totals
         })
     }
     fn refresh(&self) {
-        let branches: Vec<_> = self.state.inspect(|state| {
-            state
-                .branches
-                .iter()
-                .map(|(_, m)| m.branch.clone())
-                .collect()
-        });
+        let branches: Vec<_> = self
+            .state
+            .inspect(|state| state.branches.values().map(|m| m.branch.clone()).collect());
         for branch in branches {
             if let (Some(clock), Some(group)) = (branch.clock.upgrade(), branch.group.upgrade()) {
                 // No parent/family lock is held while entering a child group.
@@ -108,11 +104,7 @@ impl Family {
     pub(super) fn close(&self) {
         let branches: Vec<_> = self.state.edit(|state| {
             state.closed = true;
-            state
-                .branches
-                .iter()
-                .map(|(_, m)| m.branch.clone())
-                .collect()
+            state.branches.values().map(|m| m.branch.clone()).collect()
         });
         for branch in branches {
             if let Some(clock) = branch.clock.upgrade() {

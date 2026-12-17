@@ -64,3 +64,28 @@ pub fn sync_directory(path: &std::path::Path) -> io::Result<()> {
         .open(path)?
         .sync_all()
 }
+
+/// Byte counts available to the caller on the volume holding a directory.
+pub fn volume_space(path: &std::path::Path) -> io::Result<(u64, u64)> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let mut wide: Vec<_> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    wide.push(0);
+    let (mut available, mut total) = (0u64, 0u64);
+    // SAFETY: NUL terminated path, writable counts, optional last output omitted.
+    if unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut available,
+            &mut total,
+            core::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((total, available))
+}

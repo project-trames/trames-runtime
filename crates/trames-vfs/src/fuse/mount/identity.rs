@@ -47,8 +47,8 @@ impl<T: Identity> Index<T> {
     }
     pub(super) fn live(&self) -> Vec<Arc<T>> {
         self.0.inspect(|map| {
-            map.iter()
-                .filter_map(|(_, entry)| entry.node.upgrade())
+            map.values()
+                .filter_map(|entry| entry.node.upgrade())
                 .collect()
         })
     }

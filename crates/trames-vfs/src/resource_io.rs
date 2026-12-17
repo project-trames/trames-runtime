@@ -190,6 +190,9 @@ fn remember(pending: Pending) -> Errno {
     Errno(11)
 }
 pub(super) fn host_errno(e: io::Error) -> Errno {
+    if let Some(error) = e.get_ref().and_then(|cause| cause.downcast_ref::<Errno>()) {
+        return *error;
+    }
     if let Some(error) = host_error(&e) {
         return error;
     }

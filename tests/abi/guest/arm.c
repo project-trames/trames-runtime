@@ -267,6 +267,9 @@ static bool launch_device(unsigned char *ram, uint64_t address) {
 #ifdef SESSION_STREAM
     if (net_mmio(address)) return true;
 #endif
+#ifdef SESSION_DISK
+    if (address == ENDPOINT + 0x108) return disk_submit(0);
+#endif
     const size_t entropy = entropy_page(0);
 #else
     const size_t entropy = 0x132000;
@@ -749,6 +752,9 @@ static int session_boot(const char *path, unsigned scenario, bool capture, unsig
     uint64_t elapsed;
     alarm(seconds);
     uint32_t code = run(memory, &elapsed);
+#ifdef SESSION_DISK
+    disk_detach();
+#endif
     alarm(0);
     uint64_t *report = header + 64;
     report_memory(header, ram_size);
@@ -783,6 +789,9 @@ static int session_boot(const char *path, unsigned scenario, bool capture, unsig
 #endif
 
 int main(int argc, char **argv) {
+#ifdef SESSION_DISK
+    argc = disk_options(argc, argv);
+#endif
 #if defined(SESSION_VHOST) || defined(SESSION_STREAM)
     argc = net_options(argc, argv);
     if (argc < 0) return 2;

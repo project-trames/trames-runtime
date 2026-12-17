@@ -9,7 +9,7 @@ use std::{
     fs::{File, OpenOptions},
     path::{Path, PathBuf},
 };
-struct Native {
+pub(super) struct Native {
     root: PathBuf,
     _lock: File,
 }
@@ -40,7 +40,7 @@ fn sync_host_directory(path: &Path) -> Result<()> {
         .map_err(host_errno)
 }
 impl Native {
-    fn open(path: &Path, owner_lock: Option<&Path>) -> Result<Self> {
+    pub(super) fn open(path: &Path, owner_lock: Option<&Path>) -> Result<Self> {
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]
@@ -94,6 +94,17 @@ impl Native {
 
         Ok(Self { root, _lock: lock })
     }
+    pub(super) fn keys(&self) -> Result<impl Iterator<Item = Result<Key>> + Send + 'static> {
+        Ok(fs::read_dir(self.root.join("objects"))
+            .map_err(host_errno)?
+            .map(|entry| {
+                let entry = entry.map_err(host_errno)?;
+                let name = entry.file_name();
+                let key = Key::parse_object(name.to_str().ok_or(Errno(22))?.as_bytes())?;
+                regular(&entry.path())?;
+                Ok(key)
+            }))
+    }
     fn path(&self, key: Key) -> PathBuf {
         match key {
             Key::Manifest => self.root.join("manifest"),
@@ -126,6 +137,34 @@ impl Native {
 }
 
 impl StoreIo for Native {
+    fn space(&self) -> Option<VolumeSpace> {
+        #[cfg(windows)]
+        let (total_bytes, available_bytes) = trames_platform::fs::volume_space(&self.root).ok()?;
+        #[cfg(unix)]
+        let (total_bytes, available_bytes) = {
+            use std::os::fd::AsRawFd;
+            // The owner lock may be on a different volume. Query the store.
+            let directory = File::open(&self.root).ok()?;
+            let mut out = core::mem::MaybeUninit::<libc::statvfs>::uninit();
+            // SAFETY: the directory is retained and success initializes statvfs.
+            if unsafe { libc::fstatvfs(directory.as_raw_fd(), out.as_mut_ptr()) } != 0 {
+                return None;
+            }
+            let out = unsafe { out.assume_init() };
+            // libc uses different field widths across supported targets.
+            fn bytes(blocks: impl Into<u64>, size: impl Into<u64>) -> u64 {
+                blocks.into().saturating_mul(size.into())
+            }
+            (
+                bytes(out.f_blocks, out.f_frsize),
+                bytes(out.f_bavail, out.f_frsize),
+            )
+        };
+        (total_bytes > 0 && available_bytes <= total_bytes).then_some(VolumeSpace {
+            total_bytes,
+            available_bytes,
+        })
+    }
     fn info(&self, key: Key) -> Result<Option<provider::Info>> {
         let meta = match fs::symlink_metadata(self.path(key)) {
             Ok(meta) if meta.is_file() => meta,
@@ -146,13 +185,7 @@ impl StoreIo for Native {
         }))
     }
     fn visit(&self, visit: &mut dyn FnMut(Key) -> Result<()>) -> Result<()> {
-        for entry in fs::read_dir(self.root.join("objects")).map_err(host_errno)? {
-            let entry = entry.map_err(host_errno)?;
-            let name = entry.file_name();
-            let key = Key::parse_object(name.to_str().ok_or(Errno(22))?.as_bytes())?;
-            regular(&entry.path())?;
-            visit(key)?;
-        }
+        self.keys()?.try_for_each(|key| visit(key?))?;
         Ok(())
     }
     fn open_object(&self, inode: u64, write: bool) -> Result<DiskLease> {

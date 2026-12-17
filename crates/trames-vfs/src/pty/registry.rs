@@ -56,13 +56,8 @@ impl<T> Registry<T> {
             .inspect(|index| index.pairs.get(&id).and_then(Weak::upgrade))
     }
     pub(crate) fn live(&self) -> alloc::vec::Vec<Arc<T>> {
-        self.index.inspect(|index| {
-            index
-                .pairs
-                .iter()
-                .filter_map(|(_, pair)| pair.upgrade())
-                .collect()
-        })
+        self.index
+            .inspect(|index| index.pairs.values().filter_map(Weak::upgrade).collect())
     }
     pub(crate) fn embed(&self, pair: &Arc<T>) {
         self.index

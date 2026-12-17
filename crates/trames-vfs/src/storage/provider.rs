@@ -101,6 +101,11 @@ pub trait RecordIo: Write + Seek + Send + Sync {
 /// must retain its progress at the executor boundary, never replay a
 /// successful rename or short write.
 pub trait Store: Send + Sync {
+    /// Physical space is a reporting snapshot, independent of the logical
+    /// byte quota. Sparse files need not occupy their entire logical size.
+    fn space(&self) -> Option<crate::VolumeSpace> {
+        None
+    }
     /// Missing names return None. Reject all non-regular objects.
     fn info(&self, key: Key) -> Result<Option<Info>>;
     /// Stream validated, regular object names. Do not hold a gate over
@@ -131,3 +136,5 @@ pub trait ObjectIo: Send + Sync {
     fn sync_range(&self, offset: u64, length: u64, flags: u32) -> Result<()>;
     fn sync(&self, data_only: bool) -> Result<()>;
 }
+
+pub mod device;

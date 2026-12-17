@@ -338,7 +338,7 @@ impl Clock {
     pub(super) fn filters(&self) -> Vec<Self> {
         self.0
             .filters
-            .inspect(|filters| filters.iter().map(|(_, clock)| clock.clone()).collect())
+            .inspect(|filters| filters.values().cloned().collect())
     }
     pub fn for_cpu(&self, cpu: u32) -> Self {
         if let Some(clock) = self.filter(cpu) {

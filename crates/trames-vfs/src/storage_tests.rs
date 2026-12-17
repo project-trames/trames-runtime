@@ -1089,28 +1089,65 @@ fn reopen_restores_byte_paths_hard_links_modes_times_and_bytes() {
     assert_eq!(v.read(other, 3).unwrap(), b"aZb");
 }
 #[test]
+fn new_volume_tracks_native_space_without_implicit_quota() {
+    let dir = Temp::new();
+    let mut v = dir.open();
+    let cap = v.capacity();
+    assert_eq!(
+        cap.budget_bytes,
+        cap.volume_total_bytes.unwrap().min(i64::MAX as u64)
+    );
+    assert!(cap.available_bytes <= cap.budget_bytes);
+    assert_eq!(cap.node_limit, u32::MAX as usize);
+    let fd = v.open_at(AT_FDCWD, b"/sparse", 0x42, 0o600).unwrap();
+    let offset = 17u64 << 30;
+    v.pwrite(fd, b"ok", offset).unwrap();
+    v.set_storage_limits(StorageLimits {
+        file_bytes: offset + 2,
+        nodes: 300_000,
+    })
+    .unwrap();
+    assert_eq!(v.pwrite(fd, b"!", offset + 2), Err(Errno(28)));
+    assert_eq!(
+        v.set_storage_limits(StorageLimits {
+            file_bytes: offset + 2,
+            nodes: u32::MAX as usize + 1
+        }),
+        Err(Errno(22))
+    );
+    v.sync().unwrap();
+    drop(v);
+    let mut v = dir.open();
+    assert_eq!(v.capacity().node_limit, 300_000);
+    let fd = v.open_at(AT_FDCWD, b"/sparse", 0, 0).unwrap();
+    assert_eq!(v.pread(fd, 2, offset).unwrap(), b"ok");
+}
+#[test]
 fn sparse_16_gib_file_exhausts_logical_quota_without_a_large_buffer() {
     let dir = Temp::new();
     let mut v = dir.open();
+    const QUOTA: u64 = 16 * 1024 * 1024 * 1024;
+    v.set_storage_limits(StorageLimits {
+        file_bytes: QUOTA,
+        ..StorageLimits::disk()
+    })
+    .unwrap();
     let fd = v.open_at(AT_FDCWD, b"/large", 0x42, 0o600).unwrap();
-    v.truncate_fd(fd, DEFAULT_DISK_BYTES).unwrap();
-    v.pwrite(fd, b"X", DEFAULT_DISK_BYTES - 1).unwrap();
-    assert_eq!(v.allocated_bytes(), DEFAULT_DISK_BYTES);
-    assert_eq!(v.pread(fd, 1, DEFAULT_DISK_BYTES - 1).unwrap(), b"X");
-    assert_eq!(v.pread(fd, 8, DEFAULT_DISK_BYTES - 9).unwrap(), [0; 8]);
-    assert_eq!(v.pwrite(fd, b"Y", DEFAULT_DISK_BYTES), Err(Errno(28)));
-    assert_eq!(v.truncate_fd(fd, DEFAULT_DISK_BYTES + 1), Err(Errno(28)));
-    assert_eq!(size(v.stat_fd(fd).unwrap()), DEFAULT_DISK_BYTES);
+    v.truncate_fd(fd, QUOTA).unwrap();
+    v.pwrite(fd, b"X", QUOTA - 1).unwrap();
+    assert_eq!(v.allocated_bytes(), QUOTA);
+    assert_eq!(v.pread(fd, 1, QUOTA - 1).unwrap(), b"X");
+    assert_eq!(v.pread(fd, 8, QUOTA - 9).unwrap(), [0; 8]);
+    assert_eq!(v.pwrite(fd, b"Y", QUOTA), Err(Errno(28)));
+    assert_eq!(v.truncate_fd(fd, QUOTA + 1), Err(Errno(28)));
+    assert_eq!(size(v.stat_fd(fd).unwrap()), QUOTA);
     let stat = v.stat_fd(fd).unwrap();
     assert!(u64::from_le_bytes(stat[64..72].try_into().unwrap()) * 512 < 1024 * 1024);
     assert_eq!(v.seek(fd, 0, 1).unwrap(), 0);
     v.sync().unwrap();
     drop(v);
     let v = dir.open();
-    assert_eq!(
-        size(v.stat_at(AT_FDCWD, b"/large").unwrap()),
-        DEFAULT_DISK_BYTES
-    );
+    assert_eq!(size(v.stat_at(AT_FDCWD, b"/large").unwrap()), QUOTA);
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

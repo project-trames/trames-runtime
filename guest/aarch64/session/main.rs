@@ -71,6 +71,12 @@ mod time {
             core::arch::asm!("dsb ishst", "msr ICC_SGI1R_EL1, {}", "isb", in(reg) command, options(nostack))
         }
     }
+    pub fn notify_disk() {
+        // SAFETY: the board completes this ordered write before EL1 resumes.
+        unsafe {
+            core::arch::asm!("dsb oshst","str wzr, [{}]", "dsb osh",in(reg) super::ENDPOINT+0x108,options(nostack))
+        }
+    }
     pub fn notify_net(queue: u16) {
         let port = super::ENDPOINT + 0x100 + 4 * u64::from(queue);
         // SAFETY: the board maps these two write-only doorbells as device memory.
