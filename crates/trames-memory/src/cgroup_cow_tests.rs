@@ -159,3 +159,46 @@ fn failed_fork_does_not_revoke_retained_permissions_or_leak_tentative_leases() {
     held.write_array(BASE, [9]).unwrap();
     assert_eq!(group.current(), 2 * PAGE);
 }
+
+#[test]
+fn hardware_fork_charges_before_waking_and_retries_without_copying_unpaid_bytes() {
+    let a = MemoryCgroup::new(None);
+    let b = MemoryCgroup::new(None);
+    b.set_limit(0);
+    let target = Arc::new(CgroupMemoryTarget::default());
+    let _scope = target.scope();
+    target.set(Some(a.clone()));
+    let parent = resident();
+    let mut child = parent.try_fork().unwrap();
+    let report = child.memory_report();
+    report.bind_read_waker(Arc::new(|_| {}));
+    target.set(Some(b.clone()));
+    let mut registry = crate::parallel::Registry::default();
+    registry.use_hardware_cow();
+    let mut view = child.parallel_view(&mut registry).unwrap();
+    view.enable_hardware();
+    assert_eq!(view.write_array(BASE, [8]), Err(MemoryError::Limit));
+    assert_eq!(view.read_array::<1>(BASE).unwrap(), [7]);
+    assert!(!report.has_requested_reads());
+    assert_eq!((a.current(), b.current()), (PAGE, 0));
+    assert_eq!(registry.metrics.cow_detach_bytes, 0);
+    b.set_limit(PAGE);
+    let Err(MemoryError::Pending(fault)) = view.write_array(BASE, [9]) else {
+        panic!("expected first store to park")
+    };
+    assert_eq!((a.current(), b.current()), (PAGE, PAGE));
+    drop(view);
+    child.commit_parallel().unwrap();
+    assert!(child.activate_proc_reads() && fault.wait.ready());
+    let mut next = child.parallel_view(&mut registry).unwrap();
+    next.enable_hardware();
+    next.write_array(BASE, [9]).unwrap();
+    drop(next);
+    child.commit_parallel().unwrap();
+    assert_eq!(parent.read_array::<1>(BASE).unwrap(), [7]);
+    assert_eq!(child.read_array::<1>(BASE).unwrap(), [9]);
+    drop(child);
+    assert_eq!((a.current(), b.current()), (PAGE, 0));
+    drop(parent);
+    assert_eq!(a.current(), 0);
+}

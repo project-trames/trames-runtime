@@ -35,12 +35,30 @@ int main(void) {
     check(child >= 0);
     if (!child) {
         check(*shared == 71 && p[0] == 1);
+        // A task sharing this child mm exits without writing its tid
+        // address. The kernel's clear_child_tid is the first store to
+        // this inherited page. The waiting owner must see zero on reap.
+        volatile unsigned *tid = (void *)(start + 2 * PAGE);
+        check(*tid == 3);
+        long stack = six(222, 0, 4 * PAGE, 3, 0x22, -1, 0);
+        check(stack > 0);
+        // CLONE_VM | CLONE_CHILD_CLEARTID | SIGCHLD. The unused TLS
+        // argument and child_tid trade places on amd64 and arm64.
+        long task = six(220, 0x200111, stack + 4 * PAGE, 0, tid, tid, 0);
+        check(task >= 0);
+        if (!task) {
+            call(93, 0, 0, 0);
+            __builtin_unreachable();
+        }
+        check(reap(task));
+        check(*tid == 0);
+        check(!call(215, stack, 4 * PAGE, 0));
         p[0] = 29;
         *shared = 83;
         return 0;
     }
     check(reap(child));
-    check(p[0] == 1 && *shared == 83);
+    check(p[0] == 1 && p[2 * PAGE] == 3 && *shared == 83);
     check(six(222, at, PAGE, 3, 0x32, -1, 0) == at);
     check(!*shared);
     check(!call(215, start, SIZE, 0));

@@ -32,6 +32,7 @@ impl Registry {
     pub fn share(&self) -> Self {
         Self {
             hardware: self.hardware,
+            hardware_cow: self.hardware_cow,
             mmu: self.mmu.clone(),
             shared: self.shared.clone(),
             code_epoch: self.code_epoch.clone(),

@@ -671,11 +671,11 @@ impl<C: Cpu> Lifecycle<C> {
                 crate::worker_syscalls::clear_tid(p.linux.thread_addresses(), &futex, memory)
             });
             if let Some(wait) = wait {
+                drop(view);
                 let signal = trames_shared::IoSignal::new(work.pid, target);
-                let subscriptions = wait.subscribe(&signal);
-                if wait.ready() {
-                    signal.notify();
-                }
+                let subscriptions =
+                    p.memory
+                        .subscribe_joined_fault(&mut registry, &wait, &signal)?;
                 return Ok(Some(Wait::Resource(tasks::AdmissionWait {
                     signal,
                     subscriptions,

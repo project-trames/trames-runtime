@@ -8,6 +8,8 @@ use trames_shared::{intervals::Index, state::Catalog};
 // generation and virtual address until the existing mm checkpoint. Requests
 // coalesce by page and never keep a cancelled waiter or a mapping alive.
 pub(super) type Demands = trames_shared::memory::WeakIndex<PageWait>;
+const STACK: u64 = 1;
+const FORK_WRITE: u64 = 2;
 impl MemoryReport {
     pub(super) fn demand(&self, address: u64, mapping: u64) -> MemoryError {
         self.request_page(address, mapping, None)
@@ -18,14 +20,31 @@ impl MemoryReport {
         identity: u64,
         policy: Option<&Arc<regions::MemoryPolicy>>,
     ) -> MemoryError {
+        self.request_mapping(
+            address,
+            identity,
+            if policy.is_some() { STACK } else { 0 },
+            policy,
+        )
+    }
+    pub(super) fn request_fork_write(&self, address: u64, identity: u64) -> MemoryError {
+        self.request_mapping(address, identity, FORK_WRITE, None)
+    }
+    fn request_mapping(
+        &self,
+        address: u64,
+        identity: u64,
+        kind: u64,
+        policy: Option<&Arc<regions::MemoryPolicy>>,
+    ) -> MemoryError {
         let requests = self.0.demands.get_or_publish(Default::default);
         if !self.alive() {
             return MemoryError::Unmapped(address);
         }
-        // A page-aligned address leaves the low bit free for a separate
+        // A page-aligned address leaves low bits free for each
         // request namespace. The wait retains the policy, never a task or mm.
         let page = address & !(PAGE_SIZE - 1);
-        let key = (u128::from(page | u64::from(policy.is_some())) << 64) | u128::from(identity);
+        let key = (u128::from(page | kind) << 64) | u128::from(identity);
         let (wait, created) = requests.intern(key, |_| true, || PageWait::demand(policy.cloned()));
         // Retirement may have detached its batch just before installation.
         // A second actor can already hold the same wait.
@@ -51,7 +70,9 @@ impl MemoryReport {
             };
             if let Some(mm) = memory.as_deref_mut() {
                 let base = (key >> 64) as u64 & !(PAGE_SIZE - 1);
-                if let Some(limits) = &wait.stack {
+                if (key >> 64) as u64 & FORK_WRITE != 0 {
+                    mm.activate_fork_write(base, key as u64);
+                } else if let Some(limits) = &wait.stack {
                     let (soft, space) = limits.bounds();
                     mm.expand_stack(base, soft, space);
                 } else {

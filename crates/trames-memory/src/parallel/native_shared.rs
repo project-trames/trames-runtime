@@ -28,7 +28,7 @@ impl View {
         if !frame.direct
             || frame.backed
             || frame.error.is_some()
-            || (write && frame.write_error.is_some())
+            || (write && !frame.admits_write())
             || frame.permissions.execute
             || (read && !frame.permissions.read)
             || (write && !frame.permissions.write)

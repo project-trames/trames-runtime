@@ -40,6 +40,7 @@ use alloc::sync::{Arc, Weak};
 #[derive(Default)]
 pub struct Registry {
     hardware: bool,
+    hardware_cow: bool,
     mmu: mmu::Pool,
     shared: registry::SharedPages,
     code_epoch: Arc<AtomicU64>,
@@ -145,8 +146,26 @@ impl ConcurrentPage {
             code_epoch,
         }
     }
+    fn forked(original: Arc<SharedPage>, epoch: Arc<AtomicU64>) -> Self {
+        // The read-only physical owner stays pinned, including across a
+        // failing allocation. Only this mm can publish a private successor.
+        let mut page = Self::from_storage(None, None, epoch);
+        page.identity = original.identity;
+        assert!(page.hardware_constant.set(original).is_ok());
+        page
+    }
     pub(super) fn mutable(&self) -> Option<&Arc<page::MutablePage>> {
-        self.bytes.as_ref().or_else(|| self.loaded.get())
+        self.bytes
+            .as_ref()
+            .or_else(|| self.loaded.get())
+            .or_else(|| {
+                // An ordinary constant's hardware export is not mutable RAM.
+                if self.constant.is_none() && self.source.is_none() {
+                    self.hardware_constant.get()
+                } else {
+                    None
+                }
+            })
     }
     fn load(&self) -> Result<(), MemoryError> {
         if self.source.is_none() {
@@ -222,6 +241,13 @@ impl ConcurrentPage {
                 page::MutablePage::new(bytes)
             }))
         };
+        Self::from_storage(immutable, mutable, code_epoch)
+    }
+    fn from_storage(
+        immutable: Option<Arc<PageBytes>>,
+        mutable: Option<Arc<page::MutablePage>>,
+        code_epoch: Arc<AtomicU64>,
+    ) -> Self {
         Self {
             identity: new_backing_identity(),
             hardware_constant: Default::default(),
@@ -342,11 +368,22 @@ pub(super) struct Frame {
     backing_domain: Option<(u64, u64)>,
     error: Option<MemoryError>,
     write_error: Option<MemoryError>,
+    // Logical permissions are unchanged. Neither physical admission nor
+    // a concurrent first writer may make this frozen cohort writable.
+    fork_source: Option<Weak<PageBytes>>,
     #[cfg(feature = "native-code")]
     lazy_cpu: trames_shared::Published<Option<mmu::LazyPage>>,
 }
 
 impl Frame {
+    #[inline]
+    fn pending_fork(&self) -> bool {
+        self.fork_source.is_some() && self.bytes.loaded.get().is_none()
+    }
+    #[inline]
+    fn admits_write(&self) -> bool {
+        !self.pending_fork() && self.write_error.is_none()
+    }
     /// Same VM/storage, changed software permissions. Retain the old storage
     /// protocol and private bits: an old raw writer or guarded reader can still
     /// finish its admitted scope. In particular do not infer physical sharing
@@ -377,6 +414,7 @@ impl Frame {
             backing_domain: self.backing_domain,
             error: self.error.clone(),
             write_error: self.write_error.clone(),
+            fork_source: self.fork_source.clone(),
             #[cfg(feature = "native-code")]
             lazy_cpu: trames_shared::Published::new(),
         }
@@ -492,6 +530,7 @@ pub(super) struct Snapshot {
     locks: locking::Locks,
     pub(super) anonymous: anonymous::Anonymous,
     hardware: bool,
+    hardware_cow: bool,
     hardware_generation: u64,
     hardware_chunks: BTreeMap<u64, u64>,
     hardware_changes: trames_execution::memory::revocation::HardwareHistory,
@@ -604,6 +643,7 @@ pub struct View {
     hardware_chunks: [Cell<(u64, u64)>; 16],
     private_mode: PrivateMode,
     hardware_mode: bool,
+    sole_hardware: bool,
     raw_enabled: bool,
     raw_writes: core::cell::RefCell<BTreeMap<u64, crate::PageWriter>>,
     read_leases: core::cell::RefCell<BTreeMap<(u64, usize), Box<ReadLease>>>,
@@ -671,6 +711,7 @@ impl View {
             hardware_chunks: core::array::from_fn(|_| Cell::new((u64::MAX, 0))),
             private_mode: PrivateMode::Guarded,
             hardware_mode: false,
+            sole_hardware: false,
             raw_enabled: false,
             raw_writes: Default::default(),
             read_leases: Default::default(),
@@ -691,6 +732,15 @@ impl View {
     }
     pub fn layout_requested(&self) -> bool {
         self.publication.as_ref().is_some_and(|p| p.pending())
+    }
+    /// Allow local hardware COW for a single admitted actor.
+    /// # Safety
+    /// The caller has the complete mm cohort under the same custody
+    /// contract as try_private_epoch. Do not admit another actor, clone
+    /// this view or access the original mm before joining this epoch.
+    pub unsafe fn admit_sole_hardware(&mut self) {
+        self.sole_hardware =
+            self.hardware_mode && self.snapshot.users.count.load(Ordering::Acquire) == 1;
     }
     /// Admit the private-page fast path for one joined runtime epoch.
     /// Returns false if any other View of this VM survives, across generations.
@@ -843,6 +893,12 @@ impl View {
 impl Registry {
     pub fn use_hardware(&mut self) {
         self.hardware = true;
+    }
+    /// The backend supports local fork faults and synchronous withdrawal
+    /// of inactive roots. All other backends keep their existing admission.
+    pub fn use_hardware_cow(&mut self) {
+        self.use_hardware();
+        self.hardware_cow = true;
     }
 }
 impl Memory {

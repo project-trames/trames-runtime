@@ -598,16 +598,30 @@ impl Charge {
         if self.read_ready() {
             return Ok(());
         }
-        self.admit(false)
+        self.admit(false, || Ok(()))
     }
     pub(super) fn ensure_write(&self) -> Result<(), MemoryError> {
         if self.write_ready() {
             return Ok(());
         }
-        self.admit(true)
+        self.admit(true, || Ok(()))
+    }
+    /// Allocate only after the physical reservation, before publishing it.
+    /// On failure both the old owner and the write fault remain unchanged.
+    pub(super) fn prepare_fork_storage<T>(
+        &self,
+        allocate: impl FnOnce() -> Result<T, MemoryError>,
+    ) -> Result<T, MemoryError> {
+        self.admit(true, allocate)
     }
     #[cold]
-    fn admit(&self, write: bool) -> Result<(), MemoryError> {
+    fn admit<T>(
+        &self,
+        write: bool,
+        prepare: impl FnOnce() -> Result<T, MemoryError>,
+    ) -> Result<T, MemoryError> {
+        let mut prepare = Some(prepare);
+        let mut storage = None;
         let mut permit = self.ownership.claim()?;
         loop {
             let (action, cache, shared) = permit.sample(|owner| {
@@ -620,7 +634,11 @@ impl Charge {
                 (action, owner.cache.clone(), shared)
             });
             if action == Admission::Ready {
-                return Ok(());
+                drop(permit);
+                return match prepare {
+                    Some(prepare) => prepare(),
+                    None => Ok(storage.unwrap()),
+                };
             }
             let first = action == Admission::FirstTouch;
             let ticket = first.then(|| Ticket::reserve(&self.account)).transpose()?;
@@ -643,6 +661,11 @@ impl Charge {
                 }
                 Admission::Ready => unreachable!(),
             };
+            // No ownership guard spans allocation. Rechecking a changed
+            // lease must never call the allocation callback a second time.
+            if let Some(prepare) = prepare.take() {
+                storage = Some(prepare()?);
+            }
             let keep = action == Admission::CheckForkOwner && !shared;
             let Some((old, link, tracked)) = permit.commit(|owner| {
                 let old = if keep {
@@ -674,7 +697,7 @@ impl Charge {
                 self.account.track_reclaimer(&physical);
             }
             self.record_fault();
-            return Ok(());
+            return Ok(storage.unwrap());
         }
     }
 }

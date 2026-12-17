@@ -32,6 +32,11 @@ impl PageWait {
             ..Self::default()
         })
     }
+    /// A joined owner can complete its own mapping request. External I/O
+    /// and byte-owner waits must remain with their original provider.
+    pub(crate) fn mapping_request(&self) -> bool {
+        self.demand.strong_count() != 0
+    }
     pub fn ready(&self) -> bool {
         self.complete.load(Ordering::Acquire)
             || self

@@ -301,7 +301,7 @@ impl View {
         if !self.hardware_mode {
             return;
         }
-        let permissions = frame.permissions.admitted(frame.write_error.is_none());
+        let permissions = frame.permissions.admitted(frame.admits_write());
         let mut entry = Translation::new(address, frame, permissions, false, 0);
         if frame.charge.write_ready() {
             entry.tag |= Translation::RESIDENT;
@@ -620,7 +620,15 @@ impl View {
     fn describe_hardware(frame: &Frame, writable: bool) -> HardwarePageInfo {
         HardwarePageInfo {
             permissions: frame.permissions,
-            storage_id: frame.bytes.identity,
+            storage_id: if frame.fork_source.is_some() {
+                frame
+                    .bytes
+                    .loaded
+                    .get()
+                    .map_or(frame.bytes.identity, |p| p.identity)
+            } else {
+                frame.bytes.identity
+            },
             instruction_revision: if frame.permissions.execute {
                 (frame.code_revision, frame.bytes.instruction_revision())
             } else {
@@ -635,7 +643,7 @@ impl View {
         }
     }
     fn hardware_writable(frame: &Frame) -> bool {
-        frame.permissions.write && frame.write_error.is_none() && frame.charge.write_ready()
+        frame.permissions.write && frame.admits_write() && frame.charge.write_ready()
     }
     pub fn mark_hardware_write(&self, address: u64) -> Result<(), MemoryError> {
         let frame = self.frame(address, Access::Write)?;
@@ -774,6 +782,72 @@ impl View {
         // SAFETY: inherited frozen-view and import contract.
         let admission = unsafe { self.admit_hardware_page(address, access, allocate, import) }?;
         Ok((admission.owner, admission.info))
+    }
+
+    /// Split a resident private page directly on a sole hardware actor.
+    /// A read-only grant cannot be upgraded in place on a shared root.
+    /// Other cohorts use the ordinary joined mapping request.
+    ///
+    /// # Safety
+    /// The caller owns the faulting CPU's tables. Revoke any dormant
+    /// aliases and replace the faulting leaf before resuming user code.
+    /// allocate must return fresh, writable RAM initialized from its input.
+    pub unsafe fn split_hardware_fork(
+        &self,
+        address: u64,
+        allocate: impl FnOnce(Option<&[u8]>) -> Result<Arc<dyn crate::HardwareStorage>, MemoryError>,
+    ) -> Result<Option<HardwareAdmission>, MemoryError> {
+        if !self.sole_hardware || self.snapshot.userfaults.is_some() {
+            return Ok(None);
+        }
+        let base = address & !(PAGE_SIZE - 1);
+        let Some(&index) = self.snapshot.pages.get(&base) else {
+            return Ok(None);
+        };
+        let frame = &self.snapshot.frames[index];
+        if !frame.pending_fork()
+            || frame.error.is_some()
+            || frame.write_error.is_some()
+            || !frame.permissions.write
+            || frame.permissions.execute
+            || frame.hardware_track_writes
+            || frame.hardware_write_epoch.is_some()
+        {
+            return Ok(None);
+        }
+        let Some(source) = frame
+            .bytes
+            .hardware_constant
+            .get()
+            .filter(|_| frame.bytes.constant.is_none())
+        else {
+            return Ok(None);
+        };
+        // A sibling can exit or COW between publication and the first
+        // store. Count original PageBytes owners, never execution pins or
+        // quota leases. Sole custody excludes a new fork of this last mm.
+        let survivor = frame.fork_source.as_ref().unwrap().strong_count() == 1;
+        let owner = if let Some(owner) = survivor.then(|| source.retained_hardware()).flatten() {
+            frame.charge.ensure_write()?;
+            assert!(frame.bytes.loaded.set(source.clone()).is_ok());
+            self.mark_hardware_private_writes();
+            owner
+        } else {
+            let owner = frame
+                .charge
+                .prepare_fork_storage(|| allocate(Some(&source.snapshot())))?;
+            let split = Arc::new(SharedPage::from_hardware(owner.clone()));
+            assert!(frame.bytes.loaded.set(split).is_ok());
+            frame.bytes.dirty.store(u64::MAX, Ordering::Relaxed);
+            self.snapshot.dirty_pages.mark(frame.root_frame, false);
+            owner
+        };
+        self.remember_hardware_frame(base, frame);
+        Ok(Some(HardwareAdmission {
+            owner,
+            info: Self::describe_hardware(frame, true),
+            write: Some(self.write_token(frame)),
+        }))
     }
 
     /// Resolve the actual fault byte once. The caller already normalized the

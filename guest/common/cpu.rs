@@ -280,9 +280,25 @@ impl Tables {
         va: u64,
         access: Access,
     ) -> Result<(), MemoryError> {
-        // SAFETY: try_with_mapping_read covers installation and execution.
-        // Imported leases retain the same resident bytes and byte domain.
-        let grant = unsafe { view.admit_hardware_page(va, access, Page::export, Page::import) }?;
+        let split = if access == Access::Write {
+            // SAFETY: the scheduler proved sole custody. Our root was taken
+            // out of Space on entry. All other roots are detached.
+            unsafe { view.split_hardware_fork(va, Page::export) }?
+        } else {
+            None
+        };
+        let grant = if let Some(grant) = split {
+            let base = va & !4095;
+            let space = view
+                .execution_state::<Space>()
+                .expect("resident address space");
+            space.joined(|tables| tables.withdraw(core::iter::once(base..base + 4096)));
+            grant
+        } else {
+            // SAFETY: try_with_mapping_read covers installation and execution.
+            // Imported leases retain the same resident bytes and byte domain.
+            unsafe { view.admit_hardware_page(va, access, Page::export, Page::import) }?
+        };
         let p = grant.info.permissions;
         if (!p.read && !p.execute) || (access == Access::Write && !grant.info.writable) {
             return Err(MemoryError::Permission {
@@ -410,7 +426,7 @@ impl Cpu<Abi> for User {
         memory: &mut Memory,
         registry: &mut Registry,
     ) -> Result<(), MemoryError> {
-        registry.use_hardware();
+        registry.use_hardware_cow();
         memory.prepare_hardware()?;
         memory.get_or_init_execution_state(|| {
             Ok::<_, MemoryError>(Arc::new(Space(core::array::from_fn(|_| Slot::default()))))

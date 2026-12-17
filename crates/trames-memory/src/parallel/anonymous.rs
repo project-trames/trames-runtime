@@ -816,6 +816,7 @@ impl Anonymous {
             #[cfg(feature = "native-code")]
             lazy_cpu: trames_shared::Published::new(),
             write_error: None,
+            fork_source: None,
             base,
             root_frame: usize::MAX,
             permissions: r.permissions,

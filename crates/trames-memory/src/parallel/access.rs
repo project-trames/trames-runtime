@@ -375,7 +375,17 @@ impl View {
         if let Some(faults) = &self.snapshot.userfaults {
             faults.check(address, access)?;
         }
-        let permissions = frame.permissions.admitted(frame.write_error.is_none());
+        if access == Access::Write && frame.pending_fork() {
+            // The task owns its pressure/cgroup context here. On failure
+            // leave the original physical sharing and translations intact.
+            frame.charge.ensure_write()?;
+            return Err(self
+                .snapshot
+                .anonymous
+                .report
+                .request_fork_write(address, frame.bytes.identity));
+        }
+        let permissions = frame.permissions.admitted(frame.admits_write());
         // Slots reserve fixed 256-element chunks; a live Snapshot never moves
         // this Frame. Existing pointer tokens already cover anonymous Frames.
         let mut entry = Translation::new(
@@ -822,7 +832,7 @@ impl CpuMemory for View {
             || (write
                 && (!frame.permissions.write
                     || frame.permissions.execute
-                    || frame.write_error.is_some()
+                    || !frame.admits_write()
                     || !frame.charge.write_ready()
                     || self.snapshot.account.pressure_possible()
                     || crate::CgroupMemoryTarget::active()

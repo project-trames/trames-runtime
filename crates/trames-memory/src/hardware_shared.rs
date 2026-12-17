@@ -1116,6 +1116,129 @@ mod tests {
                 .all(|p| p.published.load(Ordering::Relaxed) == initial + 128));
         }
     }
+    #[test]
+    fn hardware_fork_last_survivor_upgrades_its_existing_page_without_copying() {
+        use crate::{parallel::Registry, Access, CpuMemory, Memory, Permissions};
+        let base = 0x40000;
+        let mut parent = Memory::default();
+        parent.map(base, PAGE_SIZE, Permissions::RW).unwrap();
+        let mut registry = Registry::default();
+        registry.use_hardware_cow();
+        let mut original = parent.parallel_view(&mut registry).unwrap();
+        original.enable_hardware();
+        // SAFETY: fresh private page in a single simulated hardware root.
+        let grant = unsafe {
+            original.admit_hardware_page(
+                base,
+                Access::Write,
+                |_| {
+                    Ok(Arc::new(Storage {
+                        bytes: Box::new(UnsafeCell::new([0; PAGE_SIZE as usize])),
+                        borrows: AtomicUsize::new(0),
+                    }))
+                },
+                |_| unreachable!(),
+            )
+        }
+        .unwrap();
+        unsafe { grant.owner.pointer().write(7) };
+        drop(original);
+        parent.commit_parallel().unwrap();
+        let sibling = parent.try_fork().unwrap();
+        parent.memory_report().bind_read_waker(Arc::new(|_| {}));
+        let mut view = parent.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        assert_eq!(view.read_array::<1>(base).unwrap(), [7]);
+        assert!(!view.hardware_page_info(base).unwrap().writable);
+        drop(sibling);
+        // SAFETY: no borrowers or other actors. The sole leaf belongs to us.
+        unsafe { view.admit_sole_hardware() };
+        let promoted =
+            unsafe { view.split_hardware_fork(base, |_| panic!("unnecessary page copy")) }
+                .unwrap()
+                .unwrap();
+        assert!(Arc::ptr_eq(&grant.owner, &promoted.owner));
+        unsafe { promoted.owner.pointer().write(9) };
+        drop(view);
+        parent.commit_parallel().unwrap();
+        assert_eq!(parent.read_array::<1>(base).unwrap(), [9]);
+    }
+
+    #[test]
+    fn hardware_fork_local_split_is_private_and_publishes_exactly_the_granted_page() {
+        use crate::{parallel::Registry, CpuMemory, Memory, MemoryError, Permissions};
+        let target = Arc::new(crate::CgroupMemoryTarget::default());
+        let _scope = target.scope();
+        let group = crate::MemoryCgroup::new(None);
+        target.set(Some(group.clone()));
+        let base = 0x40000;
+        let mut parent = Memory::default();
+        parent.map(base, PAGE_SIZE, Permissions::RW).unwrap();
+        let mut registry = Registry::default();
+        registry.use_hardware_cow();
+        let mut initial = parent.parallel_view(&mut registry).unwrap();
+        initial.enable_hardware();
+        initial.write_array(base, [8]).unwrap();
+        drop(initial);
+        parent.commit_parallel().unwrap();
+        let mut child = parent.try_fork().unwrap();
+        let report = child.memory_report();
+        report.bind_read_waker(Arc::new(|_| {}));
+        let mut view = child.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        let original = view.hardware_page_info(base).unwrap().storage_id;
+        // SAFETY: no actors enter this mm while we hold its only view.
+        unsafe { view.admit_sole_hardware() };
+        // SAFETY: no CPU has installed an alias in this simulated root.
+        let failure = unsafe { view.split_hardware_fork(base, |_| Err(MemoryError::Limit)) };
+        assert!(matches!(failure, Err(MemoryError::Limit)));
+        assert_eq!(group.current(), PAGE_SIZE as usize);
+        assert_eq!(view.read_array::<1>(base).unwrap(), [8]);
+        assert!(!view.hardware_page_info(base).unwrap().writable);
+        // SAFETY: the allocation is fresh, initialized and private. The
+        // simulated CPU has no other roots, users, or outstanding pointers.
+        let grant = unsafe {
+            view.split_hardware_fork(base, |bytes| {
+                let page = Storage {
+                    bytes: Box::new(UnsafeCell::new(bytes.unwrap().try_into().unwrap())),
+                    borrows: AtomicUsize::new(0),
+                };
+                Ok(Arc::new(page))
+            })
+        }
+        .unwrap()
+        .unwrap();
+        assert!(grant.info.writable);
+        assert_eq!(group.current(), 2 * PAGE_SIZE as usize);
+        assert_ne!(original, grant.info.storage_id);
+        assert_eq!(
+            view.hardware_page_info(base).unwrap().storage_id,
+            grant.info.storage_id
+        );
+        // SAFETY: exclusive simulated CPU store. No region borrows exist.
+        unsafe { grant.owner.pointer().write(9) };
+        assert_eq!(parent.read_array::<1>(base).unwrap(), [8]);
+        assert_eq!(view.read_array::<1>(base).unwrap(), [9]);
+        view.write_array(base + 1, [4]).unwrap();
+        // SAFETY: still the same sole actor. Already split pages use the normal leaf path.
+        assert!(
+            unsafe { view.split_hardware_fork(base, |_| panic!("duplicate allocation")) }
+                .unwrap()
+                .is_none()
+        );
+        assert!(!report.has_requested_reads());
+        drop(view);
+        child.commit_parallel().unwrap();
+        assert_eq!(child.read_array::<2>(base).unwrap(), [9, 4]);
+        let mut next = child.parallel_view(&mut registry).unwrap();
+        next.enable_hardware();
+        assert_eq!(
+            next.hardware_page_info(base).unwrap().storage_id,
+            grant.info.storage_id
+        );
+        assert_eq!(parent.read_array::<2>(base).unwrap(), [8, 0]);
+    }
+
     // SAFETY: tests grant bytes only through the page's existing region locks.
     unsafe impl Sync for Storage {}
     unsafe impl HardwareStorage for Storage {

@@ -593,6 +593,7 @@ impl Memory {
             .iter()
             .filter_map(|&base| snapshot.remove_frame(base))
             .collect();
+        let can_refault = registry.hardware_cow && snapshot.anonymous.report.supports_reads();
         let mut previous = removed.iter().peekable();
         let mut mmu_changed = Slots::new();
         for base in changed {
@@ -612,7 +613,15 @@ impl Memory {
                 // conservative serial behavior for custom backings.
                 return None;
             }
-            let frame = prepare_frame(self.identity, page, base, root_frame, old, registry)?;
+            let frame = prepare_frame(
+                self.identity,
+                page,
+                base,
+                root_frame,
+                old,
+                can_refault,
+                registry,
+            )?;
             let adoption = snapshot.hardware
                 && snapshot.anonymous.cached(base).is_some_and(|old| {
                     old.permissions == frame.permissions

@@ -301,3 +301,172 @@ fn retired_views_keep_reused_slots_with_live_neighbors_and_snapshot_generations(
         assert!(!memory.has_parallel_users());
     }
 }
+
+#[test]
+fn hardware_fork_first_store_joins_its_original_mm_once_and_preserves_sibling_bytes() {
+    let base = 0x40000;
+    let mut parent = Memory::default();
+    parent.map(base, 16 * PAGE_SIZE, Permissions::RW).unwrap();
+    let mut registry = Registry::default();
+    registry.use_hardware_cow();
+    let mut initial = parent.parallel_view(&mut registry).unwrap();
+    initial.enable_hardware();
+    for n in 0..16 {
+        initial
+            .write_array(base + n * PAGE_SIZE, [1 + n as u8])
+            .unwrap();
+    }
+    drop(initial);
+    parent.commit_parallel().unwrap();
+    let mut child = parent.try_fork().unwrap();
+    parent.memory_report().bind_read_waker(Arc::new(|_| {}));
+    let report = child.memory_report();
+    report.bind_read_waker(Arc::new(|_| {}));
+    let mut peer = parent.parallel_view(&mut registry).unwrap();
+    peer.enable_hardware();
+    let mut first = child.parallel_view(&mut registry).unwrap();
+    first.enable_hardware();
+    let mut second = child.parallel_view(&mut registry).unwrap();
+    second.enable_hardware();
+    for n in 0..16 {
+        let at = base + n * PAGE_SIZE;
+        let original = peer.hardware_page_info(at).unwrap();
+        let copy = first.hardware_page_info(at).unwrap();
+        assert!(original.permissions.write && !original.writable && !copy.writable);
+        assert_eq!(original.storage_id, copy.storage_id);
+        assert_eq!(first.read_array::<1>(at).unwrap(), [1 + n as u8]);
+    }
+    assert_eq!(registry.metrics.cow_detach_bytes, 0);
+    let before = first.hardware_view_version();
+    let Err(MemoryError::Pending(a)) = first.write_array(base + 3, [42]) else {
+        panic!("expected a joined COW")
+    };
+    assert_eq!(a.address, base + 3);
+    assert!(!second.hardware_page_info(base).unwrap().writable);
+    let Err(MemoryError::Pending(b)) = second.write_array(base + 4, [42]) else {
+        panic!("expected coalesced COW")
+    };
+    assert!(Arc::ptr_eq(&a.wait, &b.wait));
+    assert!(report.has_requested_reads());
+    assert!(!child.activate_proc_reads());
+    drop((first, second));
+    child.commit_parallel().unwrap();
+    assert!(child.activate_proc_reads());
+    assert!(a.wait.ready());
+    let mut next = child.parallel_view(&mut registry).unwrap();
+    next.enable_hardware();
+    assert_ne!(before.0, next.hardware_view_version().0);
+    assert_eq!(registry.metrics.cow_detach_bytes, PAGE_SIZE);
+    assert_eq!(registry.metrics.incremental_pages, 1);
+    next.write_array(base, [23]).unwrap();
+    assert_eq!(peer.read_array::<1>(base).unwrap(), [1]);
+    assert_ne!(
+        peer.hardware_page_info(base).unwrap().storage_id,
+        next.hardware_page_info(base).unwrap().storage_id
+    );
+    assert_eq!(
+        peer.hardware_page_info(base + PAGE_SIZE)
+            .unwrap()
+            .storage_id,
+        next.hardware_page_info(base + PAGE_SIZE)
+            .unwrap()
+            .storage_id
+    );
+    drop((peer, next));
+    parent.commit_parallel().unwrap();
+    child.commit_parallel().unwrap();
+    assert_eq!(child.read_array::<1>(base).unwrap(), [23]);
+    assert_eq!(parent.read_array::<1>(base).unwrap(), [1]);
+}
+
+#[test]
+fn hardware_fork_rechecks_protection_and_mapping_after_first_store_wait() {
+    let base = 0x40000;
+    let mut parent = Memory::default();
+    parent.map(base, 2 * PAGE_SIZE, Permissions::RW).unwrap();
+    parent.write_array(base, [3]).unwrap();
+    parent.write_array(base + PAGE_SIZE, [6]).unwrap();
+    let mut child = parent.try_fork().unwrap();
+    let mut registry = Registry::default();
+    registry.use_hardware_cow();
+    child.memory_report().bind_read_waker(Arc::new(|_| {}));
+    let mut view = child.parallel_view(&mut registry).unwrap();
+    view.enable_hardware();
+    assert_eq!(view.read_array::<1>(base).unwrap(), [3]);
+    let Err(MemoryError::Pending(a)) = view.write_array(base, [99]) else {
+        panic!("expected COW")
+    };
+    let Err(MemoryError::Pending(b)) = view.write_array(base + PAGE_SIZE, [99]) else {
+        panic!("expected COW")
+    };
+    drop(view);
+    child.commit_parallel().unwrap();
+    child.map_fixed(base, PAGE_SIZE, Permissions::RW).unwrap();
+    child
+        .protect(base + PAGE_SIZE, PAGE_SIZE, Permissions::R)
+        .unwrap();
+    assert!(child.activate_proc_reads() && a.wait.ready() && b.wait.ready());
+    let mut view = child.parallel_view(&mut registry).unwrap();
+    view.enable_hardware();
+    assert_eq!(view.read_array::<1>(base).unwrap(), [0]);
+    assert!(matches!(
+        view.write_array(base + PAGE_SIZE, [10]),
+        Err(MemoryError::Permission { .. })
+    ));
+    assert_eq!(view.read_array::<1>(base + PAGE_SIZE).unwrap(), [6]);
+    assert_eq!(parent.read_array::<1>(base).unwrap(), [3]);
+}
+
+#[test]
+fn joined_exit_store_services_its_own_cow_after_the_last_borrow() {
+    use trames_shared::{IoSignal, IoWake};
+    struct Wake;
+    impl IoWake for Wake {
+        fn wake_io(&self, _: &Arc<IoSignal>) {}
+    }
+    let target: Arc<dyn IoWake> = Arc::new(Wake);
+    let base = 0x40000;
+    let mut parent = Memory::default();
+    parent.map(base, PAGE_SIZE, Permissions::RW).unwrap();
+    let mut registry = Registry::default();
+    registry.use_hardware_cow();
+    let mut initial = parent.parallel_view(&mut registry).unwrap();
+    initial.write_array(base, 117u32.to_ne_bytes()).unwrap();
+    drop(initial);
+    parent.commit_parallel().unwrap();
+    let mut child = parent.try_fork().unwrap();
+    child.memory_report().bind_read_waker(Arc::new(|_| {}));
+    let held = child.parallel_view(&mut registry).unwrap();
+    let mut exit = child.current_parallel_view().unwrap();
+    let Err(MemoryError::Pending(fault)) = exit.write_array(base, [0; 4]) else {
+        panic!("expected first store to request COW")
+    };
+    drop(exit);
+    let idle = IoSignal::new(1, Arc::downgrade(&target));
+    let parked = child
+        .subscribe_joined_fault(&mut registry, &fault.wait, &idle)
+        .unwrap();
+    assert!(!idle.ready() && !fault.wait.ready());
+    drop(held);
+    assert!(idle.ready());
+    drop(parked);
+    let ready = IoSignal::new(2, Arc::downgrade(&target));
+    let _sub = child
+        .subscribe_joined_fault(&mut registry, &fault.wait, &ready)
+        .unwrap();
+    assert!(ready.ready() && fault.wait.ready());
+    let mut retry = child.current_parallel_view().unwrap();
+    retry.write_array(base, [0; 4]).unwrap();
+    drop(retry);
+    child.commit_parallel().unwrap();
+    assert_eq!(child.read_array::<4>(base).unwrap(), [0; 4]);
+    assert_eq!(parent.read_array::<4>(base).unwrap(), 117u32.to_ne_bytes());
+    let external = PageWait::default();
+    let other = IoSignal::new(3, Arc::downgrade(&target));
+    let _sub = child
+        .subscribe_joined_fault(&mut registry, &external, &other)
+        .unwrap();
+    assert!(!other.ready());
+    external.finish();
+    assert!(other.ready());
+}

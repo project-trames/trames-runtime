@@ -8,6 +8,7 @@ pub(super) fn prepare_frame(
     base: u64,
     root_frame: usize,
     previous: Option<&Frame>,
+    can_refault: bool,
     registry: &mut Registry,
 ) -> Option<Frame> {
     page.refresh_private_backing();
@@ -48,6 +49,16 @@ pub(super) fn prepare_frame(
         .backing
         .as_ref()
         .is_none_or(|b| !b.shared && b.private_copy);
+    // A new, joined hardware cohort can keep the fork snapshot until
+    // a real write. External pins and retained writers already received
+    // isolated child storage in try_fork_for. Do not infer COW merely from
+    // an extra descriptor reference or an unfaulted zero.
+    let fork_cow = can_refault
+        && direct_owned
+        && page.permissions.write
+        && Arc::strong_count(&page.bytes) > 1
+        && page.charge.resident()
+        && page.charge.fork_pending();
     let direct = direct_owned
         || resident_backing.is_some()
         || (source.is_some()
@@ -115,9 +126,18 @@ pub(super) fn prepare_frame(
         } else {
             make()
         }
+    } else if fork_cow && page.bytes.shared().is_none() {
+        // Heap and mapped storage have no concurrent writers. Retaining
+        // the exact PageBytes also forces any original-mm mutation to COW.
+        registry.metrics.shared_frames += 1;
+        Arc::new(ConcurrentPage::from_storage(
+            Some(page.bytes.clone()),
+            None,
+            registry.code_epoch.clone(),
+        ))
     } else if direct_owned {
         let shared = if page.bytes.shared().is_some()
-            && (Arc::strong_count(&page.bytes) == 1 || !page.permissions.write)
+            && (fork_cow || Arc::strong_count(&page.bytes) == 1 || !page.permissions.write)
         {
             page.bytes.shared().unwrap().clone()
         } else {
@@ -145,8 +165,12 @@ pub(super) fn prepare_frame(
             shared
         };
         registry.metrics.shared_frames += 1;
-        if let Some(previous) = previous.filter(|f| {
-            f.direct
+        if fork_cow {
+            Arc::new(ConcurrentPage::forked(shared, registry.code_epoch.clone()))
+        } else if let Some(previous) = previous.filter(|f| {
+            // A fork wrapper still identifies and pins the read-only source.
+            f.fork_source.is_none()
+                && f.direct
                 && f.bytes
                     .mutable()
                     .is_some_and(|old| Arc::ptr_eq(old, &shared))
@@ -258,6 +282,7 @@ pub(super) fn prepare_frame(
         ),
         error,
         write_error,
+        fork_source: fork_cow.then(|| Arc::downgrade(&page.bytes)),
         charge: page.charge.clone(),
         private_access: if private_unique {
             PrivateMode::Exclusive as u8
@@ -296,6 +321,36 @@ pub(super) fn prepare_frame(
 }
 
 impl Memory {
+    /// Re-enter through the original mapping journal. The first writer
+    /// already paid for its physical owner. A changed mapping or a newer
+    /// fork must retry against the new generation instead.
+    pub(crate) fn activate_fork_write(&mut self, base: u64, identity: u64) {
+        let Some(snapshot) = self.parallel_cache.as_ref().map(|c| &c.snapshot) else {
+            return;
+        };
+        let Some(&slot) = snapshot.pages.get(&base) else {
+            return;
+        };
+        let old = &snapshot.frames[slot];
+        if old.fork_source.is_none() || old.bytes.identity != identity || !old.charge.write_ready()
+        {
+            return;
+        }
+        let Some(&index) = self.pages.get(&base) else {
+            return;
+        };
+        let page = self.frames[index].as_ref().unwrap();
+        if !Arc::ptr_eq(&page.charge, &old.charge) || !page.permissions.write {
+            return;
+        }
+        // Frozen readers keep the old storage until they all leave. The
+        // next prepare_frame can take sole ownership or detach one page.
+        if self.parallel_mappings.insert(base) {
+            self.invalidate_translations();
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
     /// Workers journal mapped writes before the next original-mm commit. Aliases
     /// of the same file page share the physical frame's dirty fragments.
     pub(crate) fn worker_dirty_backing(&self, base: u64) -> Option<bool> {
@@ -336,6 +391,37 @@ impl Memory {
             self.vma_policy.nodes.clone(),
         ))
     }
+    /// Park a byte operation performed by the owner of a stopped mm. An
+    /// ordinary actor can wait for the next checkpoint, but the current
+    /// checkpoint cannot wait on a request only it can service. Subscribe
+    /// before checking the last external borrower and never keep the view
+    /// across a retry. The caller must have dropped its view and stopped
+    /// private execution before entering this path.
+    pub fn subscribe_joined_fault(
+        &mut self,
+        registry: &mut Registry,
+        wait: &PageWait,
+        signal: &Arc<trames_shared::IoSignal>,
+    ) -> Result<Vec<trames_shared::IoSubscription>, MemoryError> {
+        let mut subscriptions = wait.subscribe(signal);
+        if wait.mapping_request() && !wait.ready() {
+            let idle = self.subscribe_parallel_idle(signal);
+            if self.parallel_views_quiescent() {
+                drop(idle);
+                self.commit_parallel()?;
+                // Publication drains local demands before layout admission.
+                // A blocked layout will be acquired by the normal view retry.
+                drop(self.parallel_view(registry));
+            } else {
+                subscriptions.push(idle);
+            }
+        }
+        if wait.ready() {
+            signal.notify();
+        }
+        Ok(subscriptions)
+    }
+
     /// Subscribe before checking quiescence. This covers external retained
     /// generations as well as jobs in the current execution queue.
     pub fn subscribe_parallel_idle(
@@ -471,6 +557,7 @@ impl Memory {
         // retain an earlier one while fork peers allocate duplicate snapshots.
         if self.parallel_cache.as_ref().is_some_and(|c| {
             c.snapshot.hardware != registry.hardware
+                || c.snapshot.hardware_cow != registry.hardware_cow
                 || c.snapshot.va_limit != self.va_limit()
                 || !Arc::ptr_eq(&c.snapshot.code_epoch, &registry.code_epoch)
                 || c.source_fork_epoch != self.fork_epoch.get()
@@ -562,6 +649,7 @@ impl Memory {
             registry.metrics.code_invalidations +=
                 u64::from(cache.snapshot.code_revision != self.code_revision);
         }
+        let can_refault = registry.hardware_cow && self.memory_report().supports_reads();
         let old = self.parallel_cache.take();
         let mut frames = Slots::new();
         let mut positions: Slots<_> = (0..self.frames.len()).map(|_| None).collect();
@@ -581,7 +669,15 @@ impl Memory {
             let previous = old
                 .as_ref()
                 .and_then(|c| c.snapshot.pages.get(&base).map(|&i| &c.snapshot.frames[i]));
-            let frame = prepare_frame(self.identity, page, base, root_frame, previous, registry)?;
+            let frame = prepare_frame(
+                self.identity,
+                page,
+                base,
+                root_frame,
+                previous,
+                can_refault,
+                registry,
+            )?;
             let count = identities.entry(frame.bytes.identity).or_insert(0usize);
             alias_count += usize::from(*count == 1);
             *count += 1;
@@ -634,6 +730,7 @@ impl Memory {
             account: self.account.clone(),
             anonymous,
             hardware: registry.hardware,
+            hardware_cow: registry.hardware_cow,
             hardware_generation,
             hardware_chunks,
             hardware_changes: Default::default(),
@@ -770,6 +867,17 @@ impl Memory {
                     let page = self.frames[frame.root_frame]
                         .as_mut()
                         .expect("mapped shared bytes");
+                    if frame.fork_source.is_some() {
+                        if let Some(split) = frame.bytes.loaded.get() {
+                            // The sole hardware actor installed this byte
+                            // owner on its first write. Keep that allocation,
+                            // including subsequent stores in the same slice.
+                            if !page.bytes.shared().is_some_and(|p| Arc::ptr_eq(p, split)) {
+                                page.bytes = Arc::new(PageBytes::Concurrent(split.clone()));
+                                self.parallel_mappings.insert(frame.base);
+                            }
+                        }
+                    }
                     assert!(
                         direct_matches(page, frame),
                         "mapping changes require joined commit"

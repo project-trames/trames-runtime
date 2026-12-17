@@ -685,6 +685,11 @@ impl<C: Cpu> Lifecycle<C> {
             if owners != views.len() {
                 continue;
             }
+            if let [only] = views.as_mut_slice() {
+                // SAFETY: the task permits cover every root owner and all
+                // actors are stopped. The View rejects retained borrowers.
+                unsafe { only.admit_sole_hardware() };
+            }
             // SAFETY: every actual root owner is in this admitted cohort. All
             // its CPU/service actors are paused and original task/mm permits
             // exclude metadata access. The View API rejects external borrows,
