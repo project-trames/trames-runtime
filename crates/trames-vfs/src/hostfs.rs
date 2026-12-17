@@ -872,7 +872,7 @@ impl HostFs {
                         capabilities: None,
                         length: meta.st_size.max(0) as u64,
                         backing: Arc::new(storage::DiskBacking {
-                            files: resource_io::Data::new(Default::default()),
+                            files: trames_shared::state::Slot::new(Default::default()),
                             charge: trames_shared::Published::new(),
                             preallocated_on_load: 0,
                             dirty: Default::default(),

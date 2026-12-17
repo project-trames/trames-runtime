@@ -167,7 +167,7 @@ pub(super) struct DiskBacking {
     pub(super) host: Option<Arc<hostfs::HostFile>>,
     pub(super) inode: u64,
     // Open descriptions own strong leases; closed cached inodes own no FDs.
-    pub(super) files: resource_io::Data<FileHandles>,
+    pub(super) files: trames_shared::state::Slot<FileHandles>,
     pub(super) charge: trames_shared::Published<Arc<file_accounting::FileCharge>>,
     pub(super) preallocated_on_load: u64,
     // Updated under the original PlainFile byte guard; no per-byte counter.
@@ -274,7 +274,7 @@ impl DiskBacking {
             use std::os::unix::fs::MetadataExt;
             return Ok(host.metadata()?.blocks());
         }
-        let cached = self.files.read()?.cached(false);
+        let cached = self.files.with(|files| files.cached(false));
         if let Some(file) = cached {
             return file.blocks();
         }
@@ -295,14 +295,16 @@ impl DiskBacking {
         self.handle(write).map(Some)
     }
     pub(super) fn handle(&self, write: bool) -> Result<DiskLease> {
-        if self._store.is_none() {
+        let Some(store) = &self._store else {
             return self.open(write);
-        }
-        let mut files = self.files.write()?;
-        let cached = files.cached(write);
-        if files.newborn {
-            files.newborn = false;
-            let retired = self._store.as_ref().unwrap().newborn.with(|birth| {
+        };
+        // Only pin a weak handle and detach the birth marker under the
+        // inode gate. Opening or closing a provider handle can leave the VM.
+        let (cached, newborn) = self
+            .files
+            .with(|files| (files.cached(write), core::mem::take(&mut files.newborn)));
+        if newborn {
+            let retired = store.newborn.with(|birth| {
                 if birth.as_ref().is_some_and(|(ino, _)| *ino == self.inode) {
                     birth.take()
                 } else {
@@ -314,9 +316,20 @@ impl DiskBacking {
         if let Some(file) = cached {
             return Ok(file);
         }
+
+        // Another opener may publish while this request is in the device.
+        // Prefer its compatible lease. Release both the losing handle and
+        // any displaced weak allocation after leaving the metadata gate.
         let file = self.open(write)?;
-        files.entries[usize::from(write)] = Some(Arc::downgrade(&file));
-        Ok(file)
+        let mut candidate = Some(Arc::downgrade(&file));
+        let winner = self.files.with(|files| {
+            let winner = files.cached(write);
+            if winner.is_none() {
+                core::mem::swap(&mut files.entries[usize::from(write)], &mut candidate);
+            }
+            winner
+        });
+        Ok(winner.unwrap_or(file))
     }
     /// Prepare a zero-cost account before publishing the first size.
     /// The backing keeps it alive even after the final OFD closes if
@@ -829,7 +842,7 @@ impl DiskStore {
             capabilities: None,
             length: 0,
             backing: Arc::new(DiskBacking {
-                files: resource_io::Data::new(FileHandles {
+                files: trames_shared::state::Slot::new(FileHandles {
                     entries: [None, Some(Arc::downgrade(&file))],
                     newborn: true,
                 }),
@@ -860,7 +873,7 @@ impl DiskStore {
             capabilities: None,
             length,
             backing: Arc::new(DiskBacking {
-                files: resource_io::Data::new(Default::default()),
+                files: trames_shared::state::Slot::new(Default::default()),
                 charge: trames_shared::Published::new(),
                 preallocated_on_load,
                 dirty: Default::default(),

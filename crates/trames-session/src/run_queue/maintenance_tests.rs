@@ -166,3 +166,42 @@ fn late_domain_retirement_invalidates_terminal_idle_probe() {
     assert_eq!(q.domains.take_retired(), [17]);
     assert!(epoch.terminal_idle(&q));
 }
+
+#[test]
+fn protocol_edge_during_its_turn_precedes_idle() {
+    struct Edge {
+        changed: Arc<trames_shared::Readiness>,
+        calls: core::sync::atomic::AtomicUsize,
+    }
+    impl trames_shared::HostProtocol for Edge {
+        fn identity(&self) -> usize {
+            self as *const Self as usize
+        }
+        fn alive(&self) -> bool {
+            true
+        }
+        fn changed(&self) -> Arc<trames_shared::Readiness> {
+            self.changed.clone()
+        }
+        fn progress(
+            &self,
+            _: &Arc<trames_vfs::IoSignal>,
+        ) -> trames_shared::io::Result<trames_shared::ProtocolTurn> {
+            // No other worker is asleep yet. The callback cannot rely on a
+            // future timer or on a second registration to deliver this edge.
+            if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                self.changed.notify_atomic();
+            }
+            Ok(trames_shared::ProtocolTurn::Observed((Vec::new(), None)))
+        }
+    }
+    let epoch = Epoch::<Cpu>::new(Arc::new(Control::new(1000)));
+    let edge = Arc::new(Edge {
+        changed: Arc::default(),
+        calls: Default::default(),
+    });
+    trames_vfs::IoWake::register_protocol(epoch.as_ref(), edge.clone()).unwrap();
+    assert!(epoch.take(0).is_none());
+    assert_eq!(edge.calls.load(Ordering::Relaxed), 2);
+    assert!(!epoch.protocols.due());
+}

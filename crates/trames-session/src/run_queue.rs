@@ -1004,6 +1004,9 @@ struct Queues<C: Cpu> {
     running: usize,
     running_slots: u64,
     completing: usize,
+    // One epoch consumer from selection until publication, including errors.
+    // The protocol registry's internal guard ends before queue reacquisition.
+    protocol_active: bool,
     finished: Vec<Done<C>>,
     retirement_notified: bool,
     initial_slots: Reservations,
@@ -2410,9 +2413,10 @@ impl<C: Cpu> Epoch<C> {
                     return None;
                 }
             }
-            if self.protocols.due() {
+            if !q.protocol_active && self.protocols.due() {
                 // Protocol progress can consume its deadline before publishing
                 // the resulting readiness through the original queue callback.
+                q.protocol_active = true;
                 q.completing += 1;
                 drop(q);
                 let result = self.protocols.progress(
@@ -2423,6 +2427,7 @@ impl<C: Cpu> Epoch<C> {
                     },
                 );
                 q = self.queues.lock();
+                q.protocol_active = false;
                 q.completing -= 1;
                 if let Err(error) = result {
                     let _ = self.host_error.set(Arc::new(error));
@@ -2499,7 +2504,13 @@ impl<C: Cpu> Epoch<C> {
                 .next_deadline()
                 .into_iter()
                 .chain(self.timers.get().and_then(|t| t.next_deadline()))
-                .chain(self.protocols.deadline())
+                // The active owner is responsible for publishing the next
+                // deadline. A peer must not spin on the expired previous one.
+                .chain(
+                    (!q.protocol_active)
+                        .then(|| self.protocols.deadline())
+                        .flatten(),
+                )
                 .chain(q.custody_waits.iter().filter_map(CustodyWait::deadline))
                 .chain(
                     self.lifecycle
@@ -2532,6 +2543,13 @@ impl<C: Cpu> Epoch<C> {
                         |job| job.cpu_share().map(|share| share.service()),
                     )
                 };
+            // A protocol callback can raise a second edge between
+            // consuming the previous one and registering this sleeper.
+            // Recheck under the same guard used by wake_io before either
+            // the host event wait or the resident idle transition.
+            if available.is_none() && !q.protocol_active && self.protocols.due() {
+                continue;
+            }
             let external = q.parked.external() || self.protocols.external();
             // Runnable work drains host events at most once per 500 us;
             // an idle executor still enters the original blocking wait now.
@@ -2612,7 +2630,12 @@ impl<C: Cpu> Epoch<C> {
                 q.domains.running(work.pid);
                 // A woken worker may have taken a pinned task ahead of the
                 // flexible task that selected it. Pass remaining ready work on.
-                if !q.ready.is_empty() {
+                // Also hand off a newly published deadline if this worker
+                // takes the last job while peers are asleep with older timers.
+                if !q.ready.is_empty()
+                    || ((q.sleeping_slots != 0 || q.host_waiting)
+                        && (deadline.is_some() || self.protocols.due()))
+                {
                     self.notify(&mut q);
                 }
                 return Some(job);
@@ -2686,8 +2709,15 @@ impl<C: Cpu> Epoch<C> {
                         wait.until(at);
                     }
                     self.slot_changed[slot].arm(wait.signal().clone());
+                    let reason = trames_shared::IdleReason::Queue {
+                        running: q.running_slots,
+                        sleeping: q.sleeping_slots,
+                        ready: q.ready.len(),
+                        contended: self.ready_slots.load(Ordering::Relaxed),
+                        completing: q.completing,
+                    };
                     drop(q);
-                    wait.wait()
+                    wait.wait_for(reason)
                 });
                 q = self.queues.lock();
                 self.slot_changed[slot].disarm();

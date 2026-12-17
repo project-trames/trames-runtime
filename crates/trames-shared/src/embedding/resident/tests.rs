@@ -34,7 +34,7 @@ impl CpuEvents for Events {
         self.kicks.fetch_add(1, Relaxed);
         self.event().0.send(()).unwrap();
     }
-    fn sleep(&self, deadline: Option<Instant>) {
+    fn sleep(&self, deadline: Option<Instant>, _: IdleReason) {
         assert!(!crate::spin::current().disabled());
         assert_eq!(self.current(), 72);
         assert_eq!(deadline, None);
@@ -381,4 +381,107 @@ fn ready_protocol_runs_on_busy_turn_and_in_nested_wait() {
             outer.wait().unwrap();
         })
         .unwrap();
+}
+
+/// A protocol belongs to the CPU, even after the turn that registered it
+/// returns. The test clock is fixed; inject a device edge at the actual idle
+/// boundary instead of relying on the host scheduler.
+struct IdleProtocol {
+    changed: Arc<crate::Readiness>,
+    calls: AtomicUsize,
+    deadline: Instant,
+    board: Weak<Resident>,
+    fail: bool,
+}
+impl Protocol for IdleProtocol {
+    fn identity(&self) -> usize {
+        self as *const Self as usize
+    }
+    fn alive(&self) -> bool {
+        true
+    }
+    fn changed(&self) -> Arc<crate::Readiness> {
+        self.changed.clone()
+    }
+    fn progress(&self, _: &Arc<IoSignal>) -> io::Result<crate::ProtocolTurn> {
+        assert!(!crate::spin::current().disabled());
+        if self.fail {
+            return Err(io::Error::from_raw_os_error(5));
+        }
+        let count = self.calls.fetch_add(1, Relaxed);
+        if count == 0 {
+            return Ok(crate::ProtocolTurn::Observed((
+                Vec::new(),
+                Some(Instant::now()),
+            )));
+        }
+        if count == 2 {
+            self.board.upgrade().unwrap().shutdown();
+        }
+        Ok(crate::ProtocolTurn::Observed((
+            Vec::new(),
+            Some(self.deadline),
+        )))
+    }
+}
+struct IdleEvents {
+    edge: Arc<crate::Readiness>,
+    deadline: Instant,
+    sleeps: AtomicUsize,
+}
+impl CpuEvents for IdleEvents {
+    fn current(&self) -> usize {
+        0
+    }
+    fn interrupt(&self, cpu: usize) {
+        assert_eq!(cpu, 0)
+    }
+    fn sleep(&self, deadline: Option<Instant>, reason: IdleReason) {
+        assert!(matches!(reason, IdleReason::Executor));
+        assert_eq!(deadline, Some(self.deadline));
+        assert_eq!(self.sleeps.fetch_add(1, Relaxed), 0);
+        self.edge.notify_atomic();
+    }
+}
+
+#[test]
+fn outer_executor_honors_protocol_timer_edge_and_error_after_turn() {
+    for fail in [false, true] {
+        let events = Arc::new(IdleEvents {
+            edge: Arc::default(),
+            deadline: Instant::now() + Duration::from_secs(1),
+            sleeps: AtomicUsize::new(0),
+        });
+        let board = Resident::new(NonZeroUsize::MIN, events.clone());
+        let device = Arc::new(IdleProtocol {
+            changed: events.edge.clone(),
+            calls: AtomicUsize::new(0),
+            deadline: events.deadline,
+            board: Arc::downgrade(&board),
+            fail,
+        });
+        let entry = device.clone();
+        board
+            .enqueue(
+                0,
+                Box::new(move || {
+                    EmbeddingWait::new()
+                        .unwrap()
+                        .wake()
+                        .register_protocol(entry)
+                        .unwrap();
+                }),
+                false,
+            )
+            .unwrap();
+        let result = board.serve();
+        if fail {
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(5));
+            assert_eq!(events.sleeps.load(Relaxed), 0);
+        } else {
+            result.unwrap();
+            assert_eq!(device.calls.load(Relaxed), 3);
+            assert_eq!(events.sleeps.load(Relaxed), 1);
+        }
+    }
 }

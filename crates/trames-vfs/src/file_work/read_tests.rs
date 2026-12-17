@@ -35,6 +35,12 @@ fn stat(v: &mut Vfs, field: &str) -> u64 {
         .find_map(|word| word.strip_prefix(field).map(|value| value.parse().unwrap()))
         .unwrap_or(0)
 }
+fn check_three_page_read(v: &mut Vfs) {
+    // One throttled page and one contiguous two-page tail after lifting
+    // the limit. Reclaim or a warm probe must never charge the prefix again.
+    assert_eq!(stat(v, "rios="), 2);
+    assert_eq!(stat(v, "rbytes="), 12288);
+}
 fn setup(store: &Store) -> (Vfs, Vec<u8>, u32, FileTarget) {
     let mut v = Vfs::open_disk(&store.0, Default::default()).unwrap();
     v.set_runtime_info(1, Default::default());
@@ -192,8 +198,7 @@ fn query_splice_keeps_its_outer_transfer_while_a_regular_child_waits_for_io() {
             assert_eq!(v.read(reader, 12288).unwrap(), original);
             assert_eq!(target.0.open.file_position.snapshot(), 12288);
             assert_eq!(v.seek(fd, 0, 1), Ok(0));
-            assert_eq!(stat(&mut v, "rios="), 3);
-            assert_eq!(stat(&mut v, "rbytes="), 12288);
+            check_three_page_read(&mut v);
         }
         assert_eq!(
             text(&mut v, b"/sys/fs/cgroup/b/memory.current"),
@@ -289,12 +294,7 @@ fn all_read_entries_keep_prefix_owner_position_and_original_inode_until_copyout(
                 _ => panic!("the accepted read keeps its original position mode"),
             }
             assert_eq!(v.seek(fd, 0, 1).unwrap(), 0, "the reused FD is independent");
-            assert_eq!(
-                stat(&mut v, "rios="),
-                3,
-                "the reclaimed prefix is not read twice"
-            );
-            assert_eq!(stat(&mut v, "rbytes="), 12288);
+            check_three_page_read(&mut v);
             one_access(&mut v, notify);
         }
     }
@@ -403,7 +403,7 @@ fn native_unlink_keeps_the_original_open_backend_and_read_prefix() {
         .unwrap();
     assert_eq!(bytes, original);
     assert_eq!(v.seek(fd, 0, 1).unwrap(), 12288);
-    assert_eq!(stat(&mut v, "rios="), 3);
+    check_three_page_read(&mut v);
     one_access(&mut v, notify);
 }
 #[test]
@@ -490,7 +490,7 @@ fn fast_cross_page_reads_fall_back_before_cold_io_and_warm_reads_issue_no_backen
     .into_bytes()
     .unwrap();
     assert_eq!(bytes, original);
-    assert_eq!(stat(&mut v, "rios="), 3);
+    check_three_page_read(&mut v);
     // Only existing cached bytes remain in the fast path, including unaligned
     // page boundaries, and no new controller charge can occur in that probe.
     assert_eq!(
@@ -502,6 +502,6 @@ fn fast_cross_page_reads_fall_back_before_cold_io_and_warm_reads_issue_no_backen
             .unwrap(),
         original[7..8199]
     );
-    assert_eq!(stat(&mut v, "rios="), 3);
+    check_three_page_read(&mut v);
     drop(resources);
 }

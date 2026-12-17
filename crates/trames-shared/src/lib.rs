@@ -84,7 +84,7 @@ mod embedding;
 #[cfg(not(feature = "hosted"))]
 pub use embedding::{
     execution_slots, executors, io_pending, service_io, with_embedding, CpuEvents, EmbeddingDriver,
-    EmbeddingWait, EmbeddingWake, Executors, Resident,
+    EmbeddingWait, EmbeddingWake, Executors, IdleReason, Resident,
 };
 #[cfg(unix)]
 #[cfg(feature = "hosted")]

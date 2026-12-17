@@ -99,6 +99,7 @@ fn unlocked_protocol_return_observes_completion_before_dispatch_or_sleep() {
                     })
                     .collect();
                 entrance.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert!(epoch.queues.lock().protocol_active);
                 match ending {
                     0 => epoch.stop(),
                     1 => epoch.cancel(),
@@ -115,6 +116,9 @@ fn unlocked_protocol_return_observes_completion_before_dispatch_or_sleep() {
                     epoch.add(job(7, &epoch));
                 }
                 release.send(()).unwrap();
+                // A second callback must fail immediately instead of parking
+                // forever on a release belonging to the first one.
+                drop(release);
                 let until = Instant::now() + Duration::from_secs(1);
                 let outcomes: Vec<_> = (0..slots)
                     .map(|_| returned.recv_timeout(until.saturating_duration_since(Instant::now())))
@@ -133,6 +137,7 @@ fn unlocked_protocol_return_observes_completion_before_dispatch_or_sleep() {
                     outcomes.iter().all(|r| *r == Ok(true)),
                     "slots={slots} ending={ending} queued={queued}: {outcomes:?}"
                 );
+                assert!(!epoch.queues.lock().protocol_active);
                 if ending == 6 {
                     assert_eq!(end, Some(crate::execution_control::End::Budget));
                 }

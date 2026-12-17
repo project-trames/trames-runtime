@@ -62,6 +62,8 @@ def cases(amd64):
         if amd64 and name == 'javascript':
             expected = b'x64 42\n'
         yield 'node-' + name, [node, *args], env, b'', expected
+    yield 'concurrent-open', [node, '-e', (HERE / 'session_open.js').read_text()], env, b'', (
+        b'independent concurrent opens 512\n')
     sqlite = (HERE / 'arm_sqlite.js').read_text()
     for phase, expected in [('seed', b'commit and rollback ok\n'), ('verify', b'readback ok\n')]:
         args = [node, '--no-warnings', '-e', sqlite, phase, WORKSPACE + '/probe.db']
@@ -70,7 +72,7 @@ def cases(amd64):
     yield 'terminal', [node, '-e', terminal, root, WORKSPACE], env, b'', b'terminal and watch ok\n'
     for transport in ('unix', *TCP):
         argv, stdin, service = command('persist', transport, root=root, home=HOME)
-        yield transport, argv, dict(service, CHECK_SHUTDOWN='1', TEST_READY_MS='120000'), stdin, None
+        yield transport, argv, dict(service, CHECK_SHUTDOWN='1', TEST_READY_MS='120000', TEST_STAGES='1'), stdin, None
         argv, stdin, check = command('check-persistence', transport, root=root, home=HOME)
         argv[-1] += """
 assert.equal(require('node:fs').readFileSync(process.env.HOME + '/workspace/editor.txt', 'utf8'), '41\\n');
@@ -98,7 +100,7 @@ def verify(name, data, expected, committed):
             raise ValueError((name, 'extension count changed', committed, count))
         committed = count
     for line in header.splitlines():
-        if line.startswith(b'SCHEDULE '):
+        if line.startswith((b'SCHEDULE ', b'DISK ')):
             print(name, line.decode(), flush=True)
     print(name, header.decode().splitlines()[-1], text.strip(), flush=True)
     return committed
@@ -115,10 +117,11 @@ def main():
     parser.add_argument('--timeout', type=int, default=240, help='seconds per boot')
     parser.add_argument('--compare', type=Path, action='append',
                         help='compare IPv4 boots with another kernel on the initialized disk, repeatable')
-    parser.add_argument('--cycles', type=int, default=1, help='complete rotations of all kernels')
+    parser.add_argument('--cycles', type=int,
+                        help='repeat IPv4 boots on the same volume, rotating any comparison kernels')
     args = parser.parse_args()
-    if args.cycles < 1 or (not args.compare and args.cycles != 1):
-        parser.error('use --compare with a positive number of cycles')
+    if args.cycles is not None and args.cycles < 1:
+        parser.error('use a positive number of cycles')
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         ram = folder / 'boot.ram'
@@ -137,16 +140,16 @@ def main():
                                   '--init-disk' if fresh else '--disk', folder / 'store'],
                                  timeout=args.timeout + 15, capture_output=True)
             if run.returncode:
-                raise ValueError((name, run.returncode, run.stdout[-500:], run.stderr[-500:]))
+                raise ValueError((name, run.returncode, run.stdout[-500:], run.stderr))
             return verify(name, run.stdout, expected, committed), capture(run.stdout)[0]
 
         committed = None
-        if not args.compare:
+        if not args.compare and args.cycles is None:
             for name in workloads:
                 committed, _ = boot(args.kernel, name, committed)
             return
 
-        kernels = [*args.compare, args.kernel]
+        kernels = [*(args.compare or []), args.kernel]
         if len(set(k.resolve() for k in kernels)) != len(kernels):
             parser.error('provide distinct kernels')
         for name in ('version', 'terminal', 'tcp4'):
@@ -155,7 +158,7 @@ def main():
             f.seek(0x100000 + 128)
             cpus, = struct.unpack('<Q', f.read(8))
         samples = {k: [] for k in kernels}
-        for i in range(len(kernels) * args.cycles):
+        for i in range(len(kernels) * (args.cycles or 1)):
             offset = i % len(kernels)
             for kernel in kernels[offset:] + kernels[:offset]:
                 print('round', i + 1, kernel, flush=True)

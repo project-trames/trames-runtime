@@ -30,7 +30,7 @@ pub(crate) fn device_interrupt() {
 use trames_shared::io;
 use trames_vfs::{ConsoleIo, ConsoleStream};
 
-use trames_shared::{spin::Preemption, time::Instant, CpuEvents, Resident};
+use trames_shared::{spin::Preemption, time::Instant, CpuEvents, IdleReason, Resident};
 #[path = "arena.rs"]
 #[allow(dead_code)]
 mod arena;
@@ -232,19 +232,76 @@ pub(super) fn deadline_ticks(at: Instant) -> u64 {
         .checked_after(epoch.origin(), at.since_boot())
         .unwrap_or(u64::MAX)
 }
+// Optional monitor diagnostics. This is the existing per-CPU report page,
+// never a guest address supplied by a user task. Only the owner writes the
+// sleep sample. Remote CPUs count actual wake requests in a separate word.
+// The monitor never supplies a decision or wakes a processor to collect it.
+const IDLE_TRACE: u64 = 0x5452414d49444c31;
+fn idle_report(cpu: usize) -> Option<&'static [core::sync::atomic::AtomicU64; 12]> {
+    if word(80) != IDLE_TRACE {
+        return None;
+    }
+    let base = if CPUS == 1 {
+        HEADER + 81 * 8
+    } else {
+        word(0) as usize + cpu * word(17) as usize + 8192 + 64
+    };
+    // SAFETY: online indices have disjoint, permanently mapped aligned
+    // pages. The end-of-run report uses only the first five words.
+    Some(unsafe { &*(base as *const _) })
+}
+
 struct Events;
 impl CpuEvents for Events {
     fn current(&self) -> usize {
         trames_guest_cpu()
     }
     fn interrupt(&self, cpu: usize) {
+        if let Some(report) = idle_report(cpu) {
+            report[11].fetch_add(1, Relaxed);
+        }
         interrupt(cpu)
     }
-    fn sleep(&self, deadline: Option<Instant>) {
+    fn sleep(&self, deadline: Option<Instant>, reason: IdleReason) {
         // An untimed idle is valid even on a single execution slot.
         // Hardware interrupts wake it. Only the monitor owns test deadlines.
-        local().waits.fetch_add(1, Relaxed);
-        time::sleep(deadline.map_or(0, deadline_ticks));
+        let sequence = local().waits.fetch_add(1, Relaxed) + 1;
+        let until = deadline.map_or(0, deadline_ticks);
+        let Some(r) = idle_report(trames_guest_cpu()) else {
+            return time::sleep(until);
+        };
+        let (kind, queue) = match reason {
+            IdleReason::Executor => (1, [0; 5]),
+            IdleReason::Control => (2, [0; 5]),
+            IdleReason::Resource => (3, [0; 5]),
+            IdleReason::Queue {
+                running,
+                sleeping,
+                ready,
+                contended,
+                completing,
+            } => (
+                4,
+                [
+                    running,
+                    sleeping,
+                    ready as u64,
+                    contended,
+                    completing as u64,
+                ],
+            ),
+        };
+        r[1].store(sequence as u64, Relaxed);
+        r[2].store(time::counter(), Relaxed);
+        r[3].store(until, Relaxed);
+        r[4].store(local().enters.load(Relaxed) as u64, Relaxed);
+        r[5].store(r[11].load(Relaxed), Relaxed);
+        for (dst, value) in r[6..11].iter().zip(queue) {
+            dst.store(value, Relaxed);
+        }
+        r[0].store(kind, core::sync::atomic::Ordering::Release);
+        time::sleep(until);
+        r[0].store(0, core::sync::atomic::Ordering::Release);
     }
 }
 use time::interrupt;

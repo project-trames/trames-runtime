@@ -12,6 +12,14 @@ static void *disk_device;
 static unsigned char *disk_windows;
 enum { DISK_WINDOW = 65536 };
 
+#ifdef SESSION_DISK_STATS
+// Monitor-only breakdown, one writer per lane. Bucket zero covers unknown
+// opcodes. Neither request validation nor device service depends on it.
+enum { DISK_OPS = 27 };
+struct disk_sample { uint64_t calls, requested, errors; };
+static struct disk_sample (*disk_stats)[DISK_OPS];
+#endif
+
 static int disk_options(int argc, char **argv) {
     if (argc < 6 || strcmp(argv[2], "--capture")) return argc;
     disk_create = !strcmp(argv[argc - 2], "--init-disk");
@@ -24,6 +32,10 @@ static int disk_attach(void *ram) {
     if (!disk_path) return 1;
     uint64_t *h = (uint64_t *)ram + 0x100000 / 8;
     if (session_cpus > (h[2] - 8192 - h[5]) / DISK_WINDOW) return 0;
+#ifdef SESSION_DISK_STATS
+    disk_stats = calloc(session_cpus, sizeof *disk_stats);
+    if (!disk_stats) return 0;
+#endif
     disk_device = session_disk_open(disk_path, disk_create);
     if (!disk_device) return 0;
     disk_windows = (unsigned char *)ram + h[5];
@@ -36,10 +48,39 @@ static int disk_attach(void *ram) {
 }
 static int disk_submit(unsigned cpu) {
     if (!disk_device || cpu >= session_cpus) return 0;
-    session_disk_submit(disk_device, disk_windows + (size_t)cpu * DISK_WINDOW, DISK_WINDOW);
+    unsigned char *window = disk_windows + (size_t)cpu * DISK_WINDOW;
+#ifdef SESSION_DISK_STATS
+    // Fixed little-endian Packet layout in storage/provider/device.rs.
+    uint64_t op, bytes, error;
+    memcpy(&op, window, sizeof op);
+    memcpy(&bytes, window + 11 * 8, sizeof bytes);
+    struct disk_sample *bucket = &disk_stats[cpu][op < DISK_OPS ? op : 0];
+    bucket->calls++;
+    bucket->requested += bytes;
+#endif
+    session_disk_submit(disk_device, window, DISK_WINDOW);
+#ifdef SESSION_DISK_STATS
+    memcpy(&error, window + 12 * 8, sizeof error);
+    bucket->errors += error != 0;
+#endif
     return 1;
 }
 static void disk_detach(void) {
     if (disk_device) session_disk_close(disk_device);
     disk_device = NULL;
+#ifdef SESSION_DISK_STATS
+    if (!disk_stats) return;
+    for (unsigned op = 0; op < DISK_OPS; ++op) {
+        unsigned long long calls = 0, bytes = 0, errors = 0;
+        for (unsigned i = 0; i < session_cpus; ++i) {
+            calls += disk_stats[i][op].calls;
+            bytes += disk_stats[i][op].requested;
+            errors += disk_stats[i][op].errors;
+        }
+        if (calls) printf("DISK op=%u calls=%llu requested=%llu errors=%llu\n",
+                          op, calls, bytes, errors);
+    }
+    free(disk_stats);
+    disk_stats = NULL;
+#endif
 }

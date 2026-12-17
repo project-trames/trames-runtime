@@ -8,6 +8,22 @@ use core::cell::RefCell;
 mod resident;
 pub use resident::{CpuEvents, Resident};
 
+/// Copy-only snapshot of the last scheduling decision. It is diagnostic
+/// information, never an authority for waking a CPU or selecting a task.
+#[derive(Clone, Copy, Debug)]
+pub enum IdleReason {
+    Executor,
+    Control,
+    Resource,
+    Queue {
+        running: u64,
+        sleeping: u64,
+        ready: usize,
+        contended: u64,
+        completing: usize,
+    },
+}
+
 /// A CPU may only renew its current task while its own device lane and
 /// protocol timers have no work. Never dispatch I/O from a CPU entry.
 pub fn io_pending() -> bool {
@@ -76,6 +92,14 @@ pub trait EmbeddingDriver: IoWake {
         core::num::NonZeroUsize::MIN
     }
     fn wait(&self, signal: &Arc<IoSignal>, deadline: Option<Instant>) -> io::Result<()>;
+    fn wait_for(
+        &self,
+        signal: &Arc<IoSignal>,
+        deadline: Option<Instant>,
+        _reason: IdleReason,
+    ) -> io::Result<()> {
+        self.wait(signal, deadline)
+    }
 }
 
 crate::thread_local! {
@@ -160,10 +184,15 @@ impl EmbeddingWait {
         self.deadline = Some(self.deadline.map_or(at, |previous| previous.min(at)));
     }
     pub fn wait(&self) -> io::Result<()> {
+        self.wait_for(IdleReason::Resource)
+    }
+    pub fn wait_for(&self, reason: IdleReason) -> io::Result<()> {
         if self.signal().ready() || self.deadline.is_some_and(|at| Instant::now() >= at) {
             return Ok(());
         }
-        self.wake.driver.wait(self.signal(), self.deadline)
+        self.wake
+            .driver
+            .wait_for(self.signal(), self.deadline, reason)
     }
     pub fn resource(&mut self, resource: &dyn ResourceWait) -> io::Result<()> {
         while !resource.ready() {

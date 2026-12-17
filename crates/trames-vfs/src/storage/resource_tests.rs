@@ -593,6 +593,87 @@ mod physical {
         assert_eq!(fs::read(live).unwrap(), b"preserve");
     }
     #[test]
+    fn concurrent_private_opens_publish_one_compatible_lease_without_waiting_on_io() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering::Relaxed},
+            mpsc, Mutex,
+        };
+        use std::time::Duration;
+
+        struct Gate {
+            device: Local,
+            opens: AtomicUsize,
+            entered: mpsc::Sender<()>,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+        impl Channel for Gate {
+            fn max_payload(&self) -> usize {
+                self.device.max_payload()
+            }
+            fn exchange(&self, request: Request, payload: Payload<'_>) -> Result<[u64; 3]> {
+                if request.reopens_object() && self.opens.fetch_add(1, Relaxed) == 0 {
+                    self.entered.send(()).unwrap();
+                    self.release
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap();
+                }
+                self.device.exchange(request, payload)
+            }
+        }
+        for (first_write, second_write) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let dir = Store::new();
+            let (entered, waiting) = mpsc::channel();
+            let (release, resume) = mpsc::channel();
+            let gate = Arc::new(Gate {
+                device: Local(Device::open(&dir.0, None, true).unwrap()),
+                opens: AtomicUsize::new(0),
+                entered,
+                release: Mutex::new(resume),
+            });
+            let store =
+                DiskStore::from_provider(Box::new(Remote::attach(gate.clone(), true).unwrap()));
+            let data = store.create(17).unwrap();
+            let (backing, _) = data.disk_source().unwrap();
+            drop(backing.handle(true).unwrap());
+            assert_eq!(gate.opens.load(Relaxed), 0, "lost creation lease");
+            let peer = backing.clone();
+            let first = std::thread::spawn(move || peer.handle(first_write));
+            waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+            let (publish, published) = mpsc::channel();
+            let peer = backing.clone();
+            let second =
+                std::thread::spawn(move || publish.send(peer.handle(second_write)).unwrap());
+            let received = published.recv_timeout(Duration::from_secs(2));
+            release.send(()).unwrap();
+            let a = first.join().unwrap().unwrap();
+            second.join().unwrap();
+            let b = received
+                .expect("second opener blocked on provider I/O")
+                .unwrap();
+            // An existing writer can serve a reader. A read-only lease
+            // must never be used for a later writable description.
+            assert_eq!(Arc::ptr_eq(&a, &b), !first_write || second_write);
+            assert!(Arc::ptr_eq(
+                &backing.handle(false).unwrap(),
+                if first_write { &a } else { &b }
+            ));
+            let writer = backing.handle(true).unwrap();
+            if first_write || second_write {
+                assert!(Arc::ptr_eq(&writer, if first_write { &a } else { &b }));
+            } else {
+                assert!(!Arc::ptr_eq(&writer, &a));
+            }
+            drop((a, b, writer));
+            let before = gate.opens.load(Relaxed);
+            drop(backing.handle(false).unwrap());
+            assert_eq!(gate.opens.load(Relaxed), before + 1);
+        }
+    }
+    #[test]
     fn import_keeps_one_lease_and_clean_filesystem_sync_does_not_reopen_objects() {
         use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
         struct Counter(Local, AtomicUsize);

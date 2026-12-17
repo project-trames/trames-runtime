@@ -29,6 +29,9 @@ static int replenish(void *ram, unsigned cpu) {
 }
 static int load_session(void *ram, FILE *image, size_t size) {
     if (!read_session(ram, image, size, UINT64_C(0xffff800000000000))) return 0;
+#ifdef SESSION_WATCHDOG_MS
+    ((uint64_t *)ram)[0x100000 / 8 + 80] = UINT64_C(0x5452414d49444c31);
+#endif
     for (unsigned i = 0; i < session_cpus; ++i)
         if (!replenish(ram, i)) return 0;
     return 1;
@@ -62,3 +65,27 @@ static int capture_session(void *ram, size_t size, uint32_t result, double secon
     }
     return fflush(stdout) != 0;
 }
+
+#ifdef SESSION_WATCHDOG_MS
+// Diagnostic builds only. Read the cached topology, never a guest pointer.
+// Samples describe the last decision on each CPU, not a concurrent queue
+// snapshot. The raw start and deadline values use the guest counter epoch.
+static void report_idle(const unsigned char *ram) {
+    for (unsigned cpu = 0; cpu < session_cpus; ++cpu) {
+        size_t base = session_cpus == 1 ? 0x100000 + 81 * 8 : cpu_top(cpu) + 8192 + 64;
+        const volatile uint64_t *r = (const volatile uint64_t *)(ram + base);
+        unsigned long long v[12];
+        for (unsigned n = 0; n < 12; ++n) v[n] = r[n];
+        if (!v[1]) continue;
+        if (r[0] != v[0] || r[1] != v[1]) {
+            fprintf(stderr, "IDLE cpu=%u changing\n", cpu);
+            continue;
+        }
+        const char *kind = v[0] == 1 ? "executor" : v[0] == 2 ? "control" :
+                           v[0] == 3 ? "resource" : v[0] == 4 ? "queue" : "returned";
+        fprintf(stderr, "IDLE cpu=%u kind=%s seq=%llu start=%llu until=%llu entries=%llu "
+                "kicks=%llu/%llu running=%#llx sleeping=%#llx ready=%llu contended=%#llx completing=%llu\n",
+                cpu, kind, v[1], v[2], v[3], v[4], v[5], v[11], v[6], v[7], v[8], v[9], v[10]);
+    }
+}
+#endif

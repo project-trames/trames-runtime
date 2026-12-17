@@ -21,6 +21,17 @@
 #include "session_vhost.h"
 #endif
 
+#ifdef SESSION_WATCHDOG_MS
+#include <signal.h>
+// Only a timed-out diagnostic run dispatches this callback. Do not use
+// stdio from SIGALRM. Keep alarm as a backstop if diagnostics cannot run.
+static void expired(union sigval value) {
+    report_idle(value.sival_ptr);
+    fflush(stderr);
+    _Exit(124);
+}
+#endif
+
 static int check(int result, const char *name) {
     if (result < 0) {
         perror(name);
@@ -210,6 +221,19 @@ int main(int argc, char **argv) {
 #endif
     set_epoch(ram);
     if (session) session_epoch(ram);
+#ifdef SESSION_WATCHDOG_MS
+    timer_t watchdog;
+    if (session) {
+        struct sigevent event = {.sigev_notify = SIGEV_THREAD, .sigev_notify_function = expired,
+                                 .sigev_value.sival_ptr = ram};
+        if (seconds > UINT32_MAX / 1000u) return 2;
+        unsigned ms = seconds ? seconds * 1000u : SESSION_WATCHDOG_MS;
+        struct itimerspec limit = {.it_value = {ms / 1000, (ms % 1000) * 1000000L}};
+        alarm(ms / 1000 + 6);
+        check(timer_create(CLOCK_MONOTONIC, &event, &watchdog), "watchdog");
+        check(timer_settime(watchdog, 0, &limit, NULL), "arm watchdog");
+    }
+#endif
     struct stamp start = sample();
     for (unsigned i = 1; i < count; ++i)
         if (pthread_create(&threads[i], NULL, execute, &cpus[i])) return 2;
@@ -230,6 +254,9 @@ int main(int argc, char **argv) {
 #endif
 #ifdef SESSION_CONSOLE
     if (screen_port) screen_stop();
+#endif
+#ifdef SESSION_WATCHDOG_MS
+    if (session) check(timer_delete(watchdog), "disarm watchdog");
 #endif
     free(threads);
     free(cpus);

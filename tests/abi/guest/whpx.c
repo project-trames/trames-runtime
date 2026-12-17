@@ -153,6 +153,7 @@ struct watchdog {
     UINT32 count;
     HANDLE done;
     DWORD milliseconds;
+    const unsigned char *ram;
 };
 static DWORD WINAPI watch_session(void *arg) {
     struct watchdog *w = arg;
@@ -167,6 +168,7 @@ static DWORD WINAPI watch_session(void *arg) {
         fprintf(stderr, "deadline cpu=%u hr=%#lx rip=%#llx rsp=%#llx flags=%#llx activity=%#llx\n",
                 i, (unsigned long)hr, values[0].Reg64, values[1].Reg64, values[2].Reg64, values[3].Reg64);
     }
+    report_idle(w->ram);
     fflush(stderr);
     ExitProcess(124);
 }
@@ -255,7 +257,7 @@ int main(int argc, char **argv) {
     if (session) session_epoch(ram);
 #ifdef SESSION_WATCHDOG_MS
     if (seconds > (INFINITE - 1) / 1000) return 2;
-    struct watchdog watch = {vm, count, NULL, seconds ? seconds * 1000 : SESSION_WATCHDOG_MS};
+    struct watchdog watch = {vm, count, NULL, seconds ? seconds * 1000 : SESSION_WATCHDOG_MS, ram};
     HANDLE watcher = NULL;
     if (session) {
         watch.done = CreateEvent(NULL, TRUE, FALSE, NULL);

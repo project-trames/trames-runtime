@@ -2,7 +2,7 @@
 //! Resident executor for the original Session. One consumer per online CPU.
 //! Only the outer embedding can enter an epoch. While an epoch waits for
 //! devices it may make progress on cold work, never recursively run a CPU.
-use super::{with_embedding, EmbeddingDriver, Executors};
+use super::{with_embedding, EmbeddingDriver, Executors, IdleReason};
 use crate::{
     io,
     queue::{Record, Records},
@@ -30,7 +30,7 @@ use core::{
 pub trait CpuEvents: Send + Sync {
     fn current(&self) -> usize;
     fn interrupt(&self, cpu: usize);
-    fn sleep(&self, deadline: Option<Instant>);
+    fn sleep(&self, deadline: Option<Instant>, reason: IdleReason);
 }
 type Work = Box<dyn FnOnce() + Send>;
 type Jobs = Records<Slot<Option<Work>>>;
@@ -127,13 +127,13 @@ impl Resident {
             }
             let value = run();
             self.shutdown();
-            driver.serve();
+            driver.serve()?;
             Ok(value)
         })?
     }
     /// Entry for each other CPU. A late entry must still drain accepted work.
     pub fn serve(self: &Arc<Self>) -> io::Result<()> {
-        self.enter(Driver::serve)
+        self.enter(Driver::serve)?
     }
     /// Close each producer queue before cancelling its unclaimed device jobs.
     /// Never run destructors or interrupt another CPU under the link gate.
@@ -163,11 +163,11 @@ impl Driver {
     fn lane(&self) -> &Lane {
         &self.resident.lanes[self.cpu]
     }
-    fn idle(&self, deadline: Option<Instant>) {
+    fn idle(&self, deadline: Option<Instant>, reason: IdleReason) {
         let _ = self
             .lane()
             .idle
-            .wait(|| self.resident.events.sleep(deadline));
+            .wait(|| self.resident.events.sleep(deadline, reason));
     }
     fn run(&self, device: bool) -> bool {
         if self.in_device.load(Relaxed) || (!device && self.in_turn.load(Relaxed)) {
@@ -196,16 +196,27 @@ impl Driver {
         busy.store(false, Relaxed);
         true
     }
-    fn serve(&self) {
+    fn serve(&self) -> io::Result<()> {
+        let mut result = Ok(());
         loop {
-            let device = self.io_pending() && self.run(true);
-            if self.run(false) || device {
+            // Retire accepted turns even when protocol progress fails. Never
+            // restart a device after the producer queues have closed.
+            if self.lane().queue.with(|q| q.closed) {
+                while self.run(false) {}
+                return result;
+            }
+            if let Err(error) = self.service_io() {
+                result = Err(error);
+                self.resident.shutdown();
                 continue;
             }
-            if self.lane().queue.with(|q| q.closed && q.turns.is_empty()) {
-                return;
+            // An outer CPU can outlive the turn that registered a protocol.
+            // Recheck after callbacks (including first subscription) and
+            // arm the next transport deadline even without a waiting task.
+            if self.run(false) || self.io_pending() {
+                continue;
             }
-            self.idle(None);
+            self.idle(self.protocols.deadline(), IdleReason::Executor);
         }
     }
 }
@@ -214,7 +225,7 @@ impl Executors for Driver {
     fn wait_control(&self, signal: &Arc<IoSignal>) {
         // This stack still owns scheduler metadata. Never service other work.
         if !signal.ready() {
-            self.idle(None);
+            self.idle(None, IdleReason::Control);
         }
     }
     fn wake_control(&self, _: &Arc<IoSignal>) {
@@ -263,6 +274,14 @@ impl EmbeddingDriver for Driver {
         Ok(())
     }
     fn wait(&self, signal: &Arc<IoSignal>, deadline: Option<Instant>) -> io::Result<()> {
+        self.wait_for(signal, deadline, IdleReason::Resource)
+    }
+    fn wait_for(
+        &self,
+        signal: &Arc<IoSignal>,
+        deadline: Option<Instant>,
+        reason: IdleReason,
+    ) -> io::Result<()> {
         loop {
             if signal.ready() || deadline.is_some_and(|at| at <= Instant::now()) {
                 return Ok(());
@@ -292,7 +311,7 @@ impl EmbeddingDriver for Driver {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
-            self.idle(until);
+            self.idle(until, reason);
         }
     }
 }

@@ -37,6 +37,12 @@ def verify(report, mode, transport='unix'):
 
 
 def check_output(text, mode, transport):
+    # The service can answer every HTTP request and exit cleanly while a
+    # background extension or workspace operation has already failed.
+    failure = re.search(r'^.*(?:rejected promise not handled|UnhandledPromiseRejection|\bFileSystemError\b).*$',
+                        text, re.I | re.M)
+    if failure:
+        raise ValueError((mode, transport, failure[0]))
     reboot = mode == 'check-persistence'
     if reboot:
         for folder in ('.local/share/code-server/User/globalStorage', '.vscode-oss-shared/sharedStorage'):
