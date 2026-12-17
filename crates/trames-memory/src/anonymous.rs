@@ -217,10 +217,7 @@ impl Store {
                 None => zero
                     .get_or_insert_with(|| {
                         Arc::new(Resident {
-                            bytes: Arc::new(SharedPage::from_owned(
-                                PageBytes::Zero,
-                                slot.take().unwrap()(),
-                            )),
+                            bytes: SharedPage::from_owned(PageBytes::Zero, slot.take().unwrap()()),
                             charge: Charge::new(&self.account),
                         })
                     })

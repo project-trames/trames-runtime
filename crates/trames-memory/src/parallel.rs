@@ -368,8 +368,8 @@ pub(super) struct Frame {
     backing_domain: Option<(u64, u64)>,
     error: Option<MemoryError>,
     write_error: Option<MemoryError>,
-    // Logical permissions are unchanged. Neither physical admission nor
-    // a concurrent first writer may make this frozen cohort writable.
+    // Logical permissions are unchanged. A complete hardware cohort may
+    // restore writes to the original storage once the last sibling leaves.
     fork_source: Option<Weak<PageBytes>>,
     #[cfg(feature = "native-code")]
     lazy_cpu: trames_shared::Published<Option<mmu::LazyPage>>,
@@ -630,6 +630,13 @@ pub(super) struct Users {
     count: core::sync::atomic::AtomicUsize,
     idle: trames_shared::Published<Arc<trames_shared::Readiness>>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HardwareActors {
+    Unverified,
+    One,
+    Multiple,
+}
+
 /// Send, with worker-local translations and read leases; never Sync.
 pub struct View {
     stack_limits: Option<Arc<regions::MemoryPolicy>>,
@@ -643,7 +650,7 @@ pub struct View {
     hardware_chunks: [Cell<(u64, u64)>; 16],
     private_mode: PrivateMode,
     hardware_mode: bool,
-    sole_hardware: bool,
+    hardware_actors: HardwareActors,
     raw_enabled: bool,
     raw_writes: core::cell::RefCell<BTreeMap<u64, crate::PageWriter>>,
     read_leases: core::cell::RefCell<BTreeMap<(u64, usize), Box<ReadLease>>>,
@@ -711,7 +718,7 @@ impl View {
             hardware_chunks: core::array::from_fn(|_| Cell::new((u64::MAX, 0))),
             private_mode: PrivateMode::Guarded,
             hardware_mode: false,
-            sole_hardware: false,
+            hardware_actors: HardwareActors::Unverified,
             raw_enabled: false,
             raw_writes: Default::default(),
             read_leases: Default::default(),
@@ -733,14 +740,32 @@ impl View {
     pub fn layout_requested(&self) -> bool {
         self.publication.as_ref().is_some_and(|p| p.pending())
     }
-    /// Allow local hardware COW for a single admitted actor.
+    /// A complete hardware cohort may restore write access to the same
+    /// physical page. Replacing the page still requires exclusive custody.
+    ///
     /// # Safety
-    /// The caller has the complete mm cohort under the same custody
-    /// contract as try_private_epoch. Do not admit another actor, clone
-    /// this view or access the original mm before joining this epoch.
-    pub unsafe fn admit_sole_hardware(&mut self) {
-        self.sole_hardware =
-            self.hardware_mode && self.snapshot.users.count.load(Ordering::Acquire) == 1;
+    /// All original mm owners must be stopped and admitted together. Do
+    /// not fork, clone views or access the original mm until the cohort
+    /// rejoins. Views from earlier generations disqualify this admission.
+    pub unsafe fn admit_hardware_epoch(views: &mut [&mut Self]) {
+        let Some(first) = views.first() else { return };
+        if !first.hardware_mode || !first.snapshot.hardware_cow {
+            return;
+        }
+        let actors = if first.snapshot.users.count.load(Ordering::Acquire) != views.len()
+            || views
+                .iter()
+                .any(|v| !v.hardware_mode || !Arc::ptr_eq(&v.snapshot, &first.snapshot))
+        {
+            HardwareActors::Unverified
+        } else if views.len() == 1 {
+            HardwareActors::One
+        } else {
+            HardwareActors::Multiple
+        };
+        for view in views {
+            view.hardware_actors = actors;
+        }
     }
     /// Admit the private-page fast path for one joined runtime epoch.
     /// Returns false if any other View of this VM survives, across generations.

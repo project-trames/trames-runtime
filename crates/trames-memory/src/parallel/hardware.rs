@@ -785,8 +785,8 @@ impl View {
     }
 
     /// Split a resident private page directly on a sole hardware actor.
-    /// A read-only grant cannot be upgraded in place on a shared root.
-    /// Other cohorts use the ordinary joined mapping request.
+    /// Replacing a shared root's storage requires a joined mapping request.
+    /// Same-storage upgrades go through ordinary write admission instead.
     ///
     /// # Safety
     /// The caller owns the faulting CPU's tables. Revoke any dormant
@@ -797,7 +797,7 @@ impl View {
         address: u64,
         allocate: impl FnOnce(Option<&[u8]>) -> Result<Arc<dyn crate::HardwareStorage>, MemoryError>,
     ) -> Result<Option<HardwareAdmission>, MemoryError> {
-        if !self.sole_hardware || self.snapshot.userfaults.is_some() {
+        if self.hardware_actors != HardwareActors::One || self.snapshot.userfaults.is_some() {
             return Ok(None);
         }
         let base = address & !(PAGE_SIZE - 1);
@@ -823,25 +823,18 @@ impl View {
         else {
             return Ok(None);
         };
-        // A sibling can exit or COW between publication and the first
-        // store. Count original PageBytes owners, never execution pins or
-        // quota leases. Sole custody excludes a new fork of this last mm.
-        let survivor = frame.fork_source.as_ref().unwrap().strong_count() == 1;
-        let owner = if let Some(owner) = survivor.then(|| source.retained_hardware()).flatten() {
-            frame.charge.ensure_write()?;
-            assert!(frame.bytes.loaded.set(source.clone()).is_ok());
-            self.mark_hardware_private_writes();
-            owner
-        } else {
-            let owner = frame
-                .charge
-                .prepare_fork_storage(|| allocate(Some(&source.snapshot())))?;
-            let split = Arc::new(SharedPage::from_hardware(owner.clone()));
-            assert!(frame.bytes.loaded.set(split).is_ok());
-            frame.bytes.dirty.store(u64::MAX, Ordering::Relaxed);
-            self.snapshot.dirty_pages.mark(frame.root_frame, false);
-            owner
-        };
+        // The ordinary access path can upgrade the same physical page.
+        // Returning None keeps all dormant read-only leaves intact.
+        if frame.fork_source.as_ref().unwrap().strong_count() == 1 {
+            return Ok(None);
+        }
+        let owner = frame
+            .charge
+            .prepare_fork_storage(|| allocate(Some(&source.snapshot())))?;
+        let split = Arc::new(SharedPage::from_hardware(owner.clone()));
+        assert!(frame.bytes.loaded.set(split).is_ok());
+        frame.bytes.dirty.store(u64::MAX, Ordering::Relaxed);
+        self.snapshot.dirty_pages.mark(frame.root_frame, false);
         self.remember_hardware_frame(base, frame);
         Ok(Some(HardwareAdmission {
             owner,

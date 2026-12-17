@@ -677,11 +677,14 @@ impl MutablePage {
             Bytes::Hardware(storage)
         })
     }
+    /// A sibling may release its last PageBytes between inspecting the
+    /// owner count and try_unwrap. If unwrap then transfers concurrent
+    /// storage, retain its exact physical backing and reservation domain.
     pub(crate) fn from_owned(
         bytes: crate::mmu::PageBytes,
         slot: Option<alloc::sync::Arc<crate::mmu::Slot>>,
-    ) -> Self {
-        match bytes {
+    ) -> alloc::sync::Arc<Self> {
+        alloc::sync::Arc::new(match bytes {
             crate::mmu::PageBytes::Zero => Self::new_zero(slot),
             crate::mmu::PageBytes::Heap(bytes) => Self::from_box(bytes),
             crate::mmu::PageBytes::Mapped {
@@ -693,8 +696,8 @@ impl MutablePage {
                 offset,
                 _lease,
             }),
-            crate::mmu::PageBytes::Concurrent(_) => unreachable!("already shared"),
-        }
+            crate::mmu::PageBytes::Concurrent(shared) => return shared,
+        })
     }
     /// Register after canonical permission/residency checks. Only ordinary raw
     /// observers use this capability; ordered and reference-borrowing operations

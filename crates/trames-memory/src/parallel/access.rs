@@ -379,11 +379,29 @@ impl View {
             // The task owns its pressure/cgroup context here. On failure
             // leave the original physical sharing and translations intact.
             frame.charge.ensure_write()?;
-            return Err(self
-                .snapshot
-                .anonymous
-                .report
-                .request_fork_write(address, frame.bytes.identity));
+            // Complete admission keeps the original mm's PageBytes alive
+            // and excludes a new fork. Count original owners, not pins,
+            // execution views, translations or physical charge references.
+            // Another actor can win publication, but all actors publish
+            // the very same mutable storage. Old RO translations therefore
+            // keep reading the right bytes and upgrade on their own fault.
+            if let Some(page) = frame.bytes.hardware_constant.get().filter(|_| {
+                self.hardware_actors != HardwareActors::Unverified
+                    && self.snapshot.userfaults.is_none()
+                    && !frame.permissions.execute
+                    && !frame.hardware_track_writes
+                    && frame.hardware_write_epoch.is_none()
+                    && frame.bytes.constant.is_none()
+                    && frame.fork_source.as_ref().unwrap().strong_count() == 1
+            }) {
+                frame.bytes.loaded.get_or_publish(|| page.clone());
+            } else {
+                return Err(self
+                    .snapshot
+                    .anonymous
+                    .report
+                    .request_fork_write(address, frame.bytes.identity));
+            }
         }
         let permissions = frame.permissions.admitted(frame.admits_write());
         // Slots reserve fixed 256-element chunks; a live Snapshot never moves

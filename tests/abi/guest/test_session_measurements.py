@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Measurement invariants independent of the VM backend."""
+import struct
 import sys
 import tempfile
 import unittest
@@ -9,9 +10,33 @@ from unittest.mock import patch
 from session_execution import decode
 from session_firefox_compare import observed
 from session_firefox_report import metrics, paired, profile
+from session_mappings import cow_rows, verify_cow
 
 
 class Measurements(unittest.TestCase):
+    def test_cow_measurements_require_all_cases_and_a_clean_exit(self):
+        for tasks, cases in (
+            (False, [(n, n // stride, 11, 12, 13, 14)
+                     for n in (64, 512, 2048) for stride in (64, 1)]),
+            (True, [(peer, last, 13, 14) for peer in (0, 1) for last in (0, 1)]),
+        ):
+            record = struct.Struct(f'<{len(cases[0])}Q')
+            data = b''.join(record.pack(*case) for case in cases)
+            header = f'Session exit=0\nCAPTURE 0 {len(data)} 0\n'.encode()
+            rows = verify_cow(header + data, tasks=tasks)['cases']
+            self.assertEqual(rows, cow_rows(data, tasks=tasks))
+            self.assertEqual(len(rows), len(cases))
+            self.assertEqual(rows[-1]['write_ns'], 13)
+            self.assertEqual(rows[-1]['reread_ns'], 14)
+            for bad in (data[:-1], data + b'!', data[record.size:] + data[:record.size],
+                        data[:record.size] + data[:-record.size]):
+                with self.assertRaises(ValueError):
+                    cow_rows(bad, tasks=tasks)
+            with self.assertRaises(ValueError):
+                cow_rows(data, tasks=not tasks)
+            with self.assertRaises(ValueError):
+                verify_cow(header.replace(b'CAPTURE 0', b'CAPTURE 1') + data, tasks=tasks)
+
     def test_observer_distinguishes_application_failure_from_disconnection(self):
         class Failed(Exception):
             pass

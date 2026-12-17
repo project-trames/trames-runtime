@@ -1119,49 +1119,83 @@ mod tests {
     #[test]
     fn hardware_fork_last_survivor_upgrades_its_existing_page_without_copying() {
         use crate::{parallel::Registry, Access, CpuMemory, Memory, Permissions};
-        let base = 0x40000;
-        let mut parent = Memory::default();
-        parent.map(base, PAGE_SIZE, Permissions::RW).unwrap();
-        let mut registry = Registry::default();
-        registry.use_hardware_cow();
-        let mut original = parent.parallel_view(&mut registry).unwrap();
-        original.enable_hardware();
-        // SAFETY: fresh private page in a single simulated hardware root.
-        let grant = unsafe {
-            original.admit_hardware_page(
-                base,
-                Access::Write,
-                |_| {
-                    Ok(Arc::new(Storage {
-                        bytes: Box::new(UnsafeCell::new([0; PAGE_SIZE as usize])),
-                        borrows: AtomicUsize::new(0),
-                    }))
-                },
-                |_| unreachable!(),
-            )
-        }
-        .unwrap();
-        unsafe { grant.owner.pointer().write(7) };
-        drop(original);
-        parent.commit_parallel().unwrap();
-        let sibling = parent.try_fork().unwrap();
-        parent.memory_report().bind_read_waker(Arc::new(|_| {}));
-        let mut view = parent.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
-        assert_eq!(view.read_array::<1>(base).unwrap(), [7]);
-        assert!(!view.hardware_page_info(base).unwrap().writable);
-        drop(sibling);
-        // SAFETY: no borrowers or other actors. The sole leaf belongs to us.
-        unsafe { view.admit_sole_hardware() };
-        let promoted =
-            unsafe { view.split_hardware_fork(base, |_| panic!("unnecessary page copy")) }
+        for readers in [0, 1, 7] {
+            let base = 0x40000;
+            let mut parent = Memory::default();
+            parent.map(base, PAGE_SIZE, Permissions::RW).unwrap();
+            let mut registry = Registry::default();
+            registry.use_hardware_cow();
+            let mut original = parent.parallel_view(&mut registry).unwrap();
+            original.enable_hardware();
+            // SAFETY: fresh private page in a single simulated hardware root.
+            let grant = unsafe {
+                original.admit_hardware_page(
+                    base,
+                    Access::Write,
+                    |_| {
+                        Ok(Arc::new(Storage {
+                            bytes: Box::new(UnsafeCell::new([0; PAGE_SIZE as usize])),
+                            borrows: AtomicUsize::new(0),
+                        }))
+                    },
+                    |_| unreachable!(),
+                )
+            }
+            .unwrap();
+            unsafe { grant.owner.pointer().write(7) };
+            drop(original);
+            parent.commit_parallel().unwrap();
+            let sibling = parent.try_fork().unwrap();
+            parent.memory_report().bind_read_waker(Arc::new(|_| {}));
+            let mut view = parent.parallel_view(&mut registry).unwrap();
+            view.enable_hardware();
+            assert_eq!(view.read_array::<1>(base).unwrap(), [7]);
+            assert!(!view.hardware_page_info(base).unwrap().writable);
+            let mut peers = (0..readers).map(|_| view.clone()).collect::<Vec<_>>();
+            for peer in &mut peers {
+                assert_eq!(peer.read_array::<1>(base).unwrap(), [7]);
+            }
+            drop(sibling);
+            // SAFETY: all original actors are stopped. The physical store
+            // below is sequential, with every observer using the same pin.
+            let mut all = peers.iter_mut().collect::<Vec<_>>();
+            all.push(&mut view);
+            unsafe { crate::parallel::View::admit_hardware_epoch(&mut all) };
+            drop(all);
+            let promoted = unsafe {
+                assert!(view
+                    .split_hardware_fork(base, |_| panic!("unnecessary page copy"))
+                    .unwrap()
+                    .is_none());
+                view.admit_hardware_page(
+                    base,
+                    Access::Write,
+                    |_| panic!("unnecessary page copy"),
+                    |_| unreachable!(),
+                )
                 .unwrap()
+            };
+            assert!(Arc::ptr_eq(&grant.owner, &promoted.owner));
+            unsafe { promoted.owner.pointer().write(9) };
+            for peer in &mut peers {
+                assert_eq!(peer.read_array::<1>(base).unwrap(), [9]);
+                let again = unsafe {
+                    peer.admit_hardware_page(
+                        base,
+                        Access::Write,
+                        |_| unreachable!(),
+                        |_| unreachable!(),
+                    )
+                }
                 .unwrap();
-        assert!(Arc::ptr_eq(&grant.owner, &promoted.owner));
-        unsafe { promoted.owner.pointer().write(9) };
-        drop(view);
-        parent.commit_parallel().unwrap();
-        assert_eq!(parent.read_array::<1>(base).unwrap(), [9]);
+                assert!(Arc::ptr_eq(&grant.owner, &again.owner));
+                assert!(again.info.writable);
+            }
+            drop((view, peers));
+            parent.commit_parallel().unwrap();
+            assert_eq!(parent.read_array::<1>(base).unwrap(), [9]);
+            assert_eq!(registry.metrics.cow_detach_bytes, 0);
+        }
     }
 
     #[test]
@@ -1188,7 +1222,7 @@ mod tests {
         view.enable_hardware();
         let original = view.hardware_page_info(base).unwrap().storage_id;
         // SAFETY: no actors enter this mm while we hold its only view.
-        unsafe { view.admit_sole_hardware() };
+        unsafe { crate::parallel::View::admit_hardware_epoch(&mut [&mut view]) };
         // SAFETY: no CPU has installed an alias in this simulated root.
         let failure = unsafe { view.split_hardware_fork(base, |_| Err(MemoryError::Limit)) };
         assert!(matches!(failure, Err(MemoryError::Limit)));

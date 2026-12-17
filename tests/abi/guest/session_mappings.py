@@ -14,11 +14,15 @@ from arm_session_check import capture, check
 from session_probes import build_probes
 
 
-def cow_rows(data):
-    """Decode session_cow stdout from a Session monitor or the product CLI."""
-    fields = ('pages', 'changed', 'child_ns', 'read_ns', 'write_ns', 'reread_ns')
-    expected = [(pages, pages // stride) for pages in (64, 512, 2048) for stride in (64, 1)]
-    record = struct.Struct('<6Q')
+def cow_rows(data, *, tasks=False):
+    """Decode fork probe stdout from a Session monitor or the product CLI."""
+    if tasks:
+        fields = ('peer', 'last', 'write_ns', 'reread_ns')
+        expected = [(peer, last) for peer in (0, 1) for last in (0, 1)]
+    else:
+        fields = ('pages', 'changed', 'child_ns', 'read_ns', 'write_ns', 'reread_ns')
+        expected = [(pages, pages // stride) for pages in (64, 512, 2048) for stride in (64, 1)]
+    record = struct.Struct(f'<{len(fields)}Q')
     if len(data) != len(expected) * record.size:
         raise ValueError(('unexpected COW output length', len(data)))
     rows = list(record.iter_unpack(data))
@@ -27,11 +31,11 @@ def cow_rows(data):
     return [dict(zip(fields, row)) for row in rows]
 
 
-def verify_cow(data):
+def verify_cow(data, *, tasks=False):
     header, code, out, err = capture(data)
     if code or err:
         raise ValueError(('fork probe', code, err[:160]))
-    return dict(header=header.decode().splitlines()[-1], cases=cow_rows(out))
+    return dict(header=header.decode().splitlines()[-1], cases=cow_rows(out, tasks=tasks))
 
 
 def main():
@@ -42,6 +46,8 @@ def main():
                       help='exhaust a 128 MiB guest and verify parent and fork recovery')
     test.add_argument('--cow', action='store_true',
                       help='verify parent and child isolation and time sparse and dense writes')
+    test.add_argument('--cow-tasks', action='store_true',
+                      help='measure first stores across process and shared-mm lifetimes')
     output = parser.add_mutually_exclusive_group(required=True)
     output.add_argument('--monitor', type=Path)
     output.add_argument('--image', type=Path)
@@ -51,17 +57,17 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         name = 'session_pressure' if args.pressure else 'session_mappings'
-        if args.cow:
-            name = 'session_cow'
+        if args.cow or args.cow_tasks:
+            name = 'session_cow_tasks' if args.cow_tasks else 'session_cow'
         probe, = build_probes(folder, amd64, (name,))
         image = args.image or folder / 'maps.ram'
-        memory = 128 << 20 if args.pressure or args.cow else None
+        memory = 128 << 20 if args.pressure or args.cow or args.cow_tasks else None
         image.write_bytes(pack(args.kernel, probe.read_bytes(), memory))
         if args.monitor:
-            if args.cow:
+            if args.cow or args.cow_tasks:
                 run = subprocess.run([args.monitor.resolve(), image, '--capture', '20'],
                                      capture_output=True, timeout=25, check=True)
-                print(json.dumps(verify_cow(run.stdout)))
+                print(json.dumps(verify_cow(run.stdout, tasks=args.cow_tasks)))
                 return
             result = check(args.monitor.resolve(), image, (b'', b'', 0))
             print(result)

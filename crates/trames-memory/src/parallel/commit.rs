@@ -160,7 +160,7 @@ pub(super) fn prepare_frame(
                     }
                 })
                 .flatten();
-            let shared = Arc::new(SharedPage::from_owned(owned, slot));
+            let shared = SharedPage::from_owned(owned, slot);
             page.bytes = Arc::new(PageBytes::Concurrent(shared.clone()));
             shared
         };

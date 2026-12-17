@@ -303,6 +303,87 @@ fn retired_views_keep_reused_slots_with_live_neighbors_and_snapshot_generations(
 }
 
 #[test]
+fn hardware_fork_last_owner_release_between_count_and_unwrap_preserves_storage() {
+    for release in [false, true] {
+        let storage = Arc::new(SharedPage::new([7; PAGE_SIZE as usize]));
+        let bytes = Arc::new(PageBytes::Concurrent(storage.clone()));
+        let mut sibling = Some(bytes.clone());
+        assert!(Arc::strong_count(&bytes) > 1);
+        // Force both interleavings of the last sibling's exit against
+        // prepare_frame and serial exclusive-read promotion.
+        if release {
+            drop(sibling.take());
+        }
+        let owned = Arc::try_unwrap(bytes).unwrap_or_else(|held| (*held).clone());
+        let promoted = SharedPage::from_owned(owned, None);
+        assert_eq!(Arc::ptr_eq(&promoted, &storage), release);
+        assert_eq!(promoted.snapshot()[0], 7);
+        promoted.with_write(0, 1, |out| out[0] = 9);
+        assert_eq!(storage.snapshot()[0], if release { 9 } else { 7 });
+        if let Some(sibling) = sibling {
+            assert_eq!(sibling.snapshot()[0], 7);
+        }
+    }
+}
+
+#[test]
+fn hardware_fork_first_writers_share_the_surviving_page_only_in_a_complete_epoch() {
+    let base = 0x40000;
+    let mut parent = Memory::default();
+    parent.map(base, PAGE_SIZE, Permissions::RW).unwrap();
+    let mut registry = Registry::default();
+    registry.use_hardware_cow();
+    let mut initial = parent.parallel_view(&mut registry).unwrap();
+    initial.enable_hardware();
+    initial.write_array(base, [7, 7]).unwrap();
+    drop(initial);
+    parent.commit_parallel().unwrap();
+    let sibling = parent.try_fork().unwrap();
+    let report = parent.memory_report();
+    report.bind_read_waker(Arc::new(|_| {}));
+    let mut a = parent.parallel_view(&mut registry).unwrap();
+    let mut b = a.clone();
+    a.enable_hardware();
+    drop(sibling);
+    // SAFETY: both actors are stopped. Only one uses hardware.
+    unsafe { View::admit_hardware_epoch(&mut [&mut a, &mut b]) };
+    assert!(a.hardware_actors == HardwareActors::Unverified);
+    assert!(b.hardware_actors == HardwareActors::Unverified);
+    b.enable_hardware();
+    let retained = a.clone();
+    // SAFETY: both tasks are stopped. A retained non-task borrow must
+    // disqualify the entire epoch even with just one original owner.
+    unsafe { View::admit_hardware_epoch(&mut [&mut a, &mut b]) };
+    assert!(a.hardware_actors == HardwareActors::Unverified);
+    assert!(b.hardware_actors == HardwareActors::Unverified);
+    drop(retained);
+    // SAFETY: the two actors have exclusive custody until both join.
+    unsafe { View::admit_hardware_epoch(&mut [&mut a, &mut b]) };
+    assert!(a.hardware_actors == HardwareActors::Multiple);
+    assert!(b.hardware_actors == HardwareActors::Multiple);
+    assert_eq!(a.read_array::<2>(base).unwrap(), [7, 7]);
+    assert_eq!(b.read_array::<2>(base).unwrap(), [7, 7]);
+    let start = Barrier::new(2);
+    std::thread::scope(|scope| {
+        let write = |mut view: View, offset: u64| {
+            start.wait();
+            view.write_array(base + offset, [9 + offset as u8]).unwrap();
+            view
+        };
+        let other = scope.spawn(move || write(b, 1));
+        let first = write(a, 0);
+        let second = other.join().unwrap();
+        for view in [first, second] {
+            assert_eq!(view.read_array::<2>(base).unwrap(), [9, 10]);
+        }
+    });
+    assert!(!report.has_requested_reads());
+    parent.commit_parallel().unwrap();
+    assert_eq!(parent.read_array::<2>(base).unwrap(), [9, 10]);
+    assert_eq!(registry.metrics.cow_detach_bytes, 0);
+}
+
+#[test]
 fn hardware_fork_first_store_joins_its_original_mm_once_and_preserves_sibling_bytes() {
     let base = 0x40000;
     let mut parent = Memory::default();

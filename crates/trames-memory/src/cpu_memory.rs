@@ -986,7 +986,7 @@ impl Memory {
                         .unwrap_or_else(|_| unreachable!("fresh MMU page"));
                 }
             }
-            let storage = alloc::sync::Arc::new(crate::SharedPage::from_owned(owned, None));
+            let storage = crate::SharedPage::from_owned(owned, None);
             self.frames[frame].as_mut().unwrap().bytes =
                 alloc::sync::Arc::new(crate::mmu::PageBytes::Concurrent(storage));
             if self.parallel_cache.is_some() {
@@ -1439,9 +1439,15 @@ impl CpuMemory for Memory {
                 &mut page.bytes,
                 alloc::sync::Arc::new(crate::mmu::PageBytes::Zero),
             );
-            let owned = alloc::sync::Arc::try_unwrap(old).ok()?;
+            let owned = match alloc::sync::Arc::try_unwrap(old) {
+                Ok(owned) => owned,
+                Err(old) => {
+                    page.bytes = old;
+                    return None;
+                }
+            };
             page.bytes = alloc::sync::Arc::new(crate::mmu::PageBytes::Concurrent(
-                alloc::sync::Arc::new(crate::SharedPage::from_owned(owned, None)),
+                crate::SharedPage::from_owned(owned, None),
             ));
         }
         self.translated_page(entry).bytes.shared()?.data_token()
