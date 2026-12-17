@@ -361,3 +361,39 @@ fn waitable_cancellation_drains_before_handle_close_and_reuse() {
         drop(wake);
     }
 }
+
+#[test]
+fn sparse_reservations_keep_data_across_range_batches_and_reopen() {
+    use fs::FileExt;
+    let (backing, path) = file();
+    mark_sparse(&backing).unwrap();
+    // Exercise more ranges than one FSCTL result buffer can hold.
+    let base = (5u64 << 30) + 11;
+    let step = 256 * 1024;
+    for i in 0..132 {
+        backing
+            .write_all_at(&[1 + i as u8], base + i * step)
+            .unwrap();
+    }
+    let end = base + 131 * step + 123;
+    let reserved = end - base;
+    materialize_range(&backing, base, end).unwrap();
+    materialize_range(&backing, base + 3, end - 1).unwrap();
+    drop(backing);
+    let reopened = File::open(&path).unwrap();
+    let allocated = file_allocated_bytes(&reopened).unwrap();
+    assert!(
+        allocated >= reserved && allocated < 2 * reserved,
+        "{allocated}"
+    );
+    assert_eq!(reopened.metadata().unwrap().len(), end);
+    for i in 0..132 {
+        let mut bytes = [0; 3];
+        reopened
+            .read_exact_at(&mut bytes, base + i * step - 1)
+            .unwrap();
+        assert_eq!(bytes, [0, 1 + i as u8, 0]);
+    }
+    drop(reopened);
+    std::fs::remove_file(path).unwrap();
+}

@@ -89,6 +89,8 @@ pub struct Info {
     pub length: u64,
     /// None when file metadata cannot supply an allocation count.
     pub blocks: Option<u64>,
+    /// Exact physical end prepaid beyond visible EOF, independent of st_blocks.
+    pub reserved: Option<u64>,
 }
 
 pub trait RecordIo: Write + Seek + Send + Sync {

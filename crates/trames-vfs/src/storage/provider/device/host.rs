@@ -108,7 +108,12 @@ impl Device {
             INFO => {
                 return Ok(match self.store.info(key()?)? {
                     None => [0; 3],
-                    Some(Info { length, blocks }) => [
+                    Some(Info {
+                        length,
+                        reserved: Some(end),
+                        ..
+                    }) => [3, length, end],
+                    Some(Info { length, blocks, .. }) => [
                         1 + blocks.is_some() as u64,
                         length,
                         blocks.unwrap_or_default(),

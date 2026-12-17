@@ -833,7 +833,9 @@ impl DiskStore {
         let info = self.io.info(Key::Data(inode))?.ok_or(Errno(2))?;
         let length = info.length;
         let allocated = info.blocks.unwrap_or_default().saturating_mul(512);
-        let preallocated_on_load = if allocated > length.div_ceil(4096).saturating_mul(4096) {
+        let preallocated_on_load = if let Some(end) = info.reserved {
+            end
+        } else if allocated > length.div_ceil(4096).saturating_mul(4096) {
             allocated
         } else {
             0

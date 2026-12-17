@@ -10,12 +10,19 @@ use std::{
     fs::{File, OpenOptions},
     path::{Path, PathBuf},
 };
+mod reservation;
 const INSTALL: &str = "manifest.install";
 
 pub(super) struct Native {
     installing: AtomicBool,
     root: PathBuf,
+    reservations: Arc<reservation::DirectoryState>,
     _lock: File,
+}
+impl Drop for Native {
+    fn drop(&mut self) {
+        self.reservations.close();
+    }
 }
 impl provider::RecordIo for File {
     fn sync_all(&self) -> io::Result<()> {
@@ -59,6 +66,7 @@ impl Native {
             let entry = entry.map_err(host_errno)?;
             if ![
                 "objects",
+                reservation::DIR,
                 "manifest",
                 INSTALL,
                 "manifest.new",
@@ -109,6 +117,7 @@ impl Native {
         }
 
         Ok(Self {
+            reservations: reservation::DirectoryState::open(&root, reset)?,
             root,
             _lock: lock,
             installing: AtomicBool::new(false),
@@ -177,6 +186,17 @@ impl Native {
                 regular(&entry.path())?;
                 Ok(key)
             }))
+    }
+    // Physical staging is for capability records. Linux names and hard
+    // links share a single inode, so they never alias hidden bytes this way.
+    fn check_alias(&self, from: Key, to: Key) -> Result<()> {
+        if [from, to]
+            .into_iter()
+            .any(|k| matches!(k, Key::Data(i) if self.reservations.length(i).is_some()))
+        {
+            return Err(Errno(22));
+        }
+        Ok(())
     }
     fn path(&self, key: Key) -> PathBuf {
         match key {
@@ -259,8 +279,18 @@ impl StoreIo for Native {
         };
         #[cfg(not(unix))]
         let blocks = None;
+        if let Key::Data(inode) = key {
+            if let Some(length) = self.reservations.length(inode) {
+                return Ok(Some(provider::Info {
+                    length: length.min(meta.len()),
+                    reserved: Some(meta.len()),
+                    blocks: None,
+                }));
+            }
+        }
         Ok(Some(provider::Info {
             length: meta.len(),
+            reserved: None,
             blocks,
         }))
     }
@@ -269,7 +299,9 @@ impl StoreIo for Native {
         Ok(())
     }
     fn open_object(&self, inode: u64, write: bool) -> Result<DiskLease> {
-        Ok(Arc::new(self.open_regular(Key::Data(inode), write)?))
+        Ok(self
+            .reservations
+            .wrap(inode, self.open_regular(Key::Data(inode), write)?, write))
     }
     fn create_object(&self, inode: u64) -> Result<DiskLease> {
         let mut options = OpenOptions::new();
@@ -281,10 +313,17 @@ impl StoreIo for Native {
             .map_err(host_errno)?;
         #[cfg(windows)]
         trames_platform::mark_sparse(&file).map_err(host_errno)?;
-        Ok(Arc::new(file))
+        self.reservations.remove(inode)?;
+        Ok(self.reservations.wrap(inode, file, true))
     }
     fn read(&self, key: Key) -> Result<Box<dyn Read + Send>> {
-        Ok(Box::new(self.open_regular(key, false)?))
+        let file = self.open_regular(key, false)?;
+        if let Key::Data(inode) = key {
+            if let Some(length) = self.reservations.length(inode) {
+                return Ok(Box::new(file.take(length)));
+            }
+        }
+        Ok(Box::new(file))
     }
     fn record(&self, key: Key) -> Result<Box<dyn provider::RecordIo>> {
         let mut options = OpenOptions::new();
@@ -316,12 +355,18 @@ impl StoreIo for Native {
         Ok(Box::new(file))
     }
     fn remove(&self, key: Key) -> Result<()> {
-        fs::remove_file(self.path(key)).map_err(host_errno)
+        fs::remove_file(self.path(key)).map_err(host_errno)?;
+        if let Key::Data(inode) = key {
+            self.reservations.remove(inode)?;
+        }
+        Ok(())
     }
     fn link(&self, from: Key, to: Key) -> Result<()> {
+        self.check_alias(from, to)?;
         fs::hard_link(self.path(from), self.path(to)).map_err(host_errno)
     }
     fn rename(&self, from: Key, to: Key) -> Result<()> {
+        self.check_alias(from, to)?;
         fs::rename(self.path(from), self.path(to)).map_err(host_errno)
     }
     fn sync_file(&self, key: Key) -> Result<()> {

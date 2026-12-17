@@ -511,9 +511,48 @@ static int inherited_pool(void){
     return 0;
 }
 
+// Separate boots with the same private disk. A successful KEEP_SIZE must
+// outlive the final open description. Neither the gap nor its reserved tail
+// may become readable before the corresponding EOF is published.
+static int reservation(char phase){
+    const word base=2UL<<20, amount=1UL<<20;
+    int fd=four(56,-100,"/tmp/extents",phase=='h'?0xc2:2,0600);
+    word stat[32];
+    char data[12]={0};
+    check(fd>=0);
+    if(phase=='h'){
+        check(call(64,fd,"prefix",6)==6);
+        check(!four(47,fd,1,base,amount));
+        check(call(62,fd,0,1)==6 && call(62,fd,0,2)==6);
+        check(!four(67,fd,data,1,base));
+    }else if(phase=='g'){
+        check(call(62,fd,0,2)==6);
+        check(four(67,fd,data,sizeof data,0)==6 && data[0]=='p' && data[5]=='x');
+        check(!call(80,fd,stat,0) && stat[8]*512>=amount);
+        check(call(64,fd,"!",1)==1);
+        check(!call(46,fd,base+123,0));
+        check(four(67,fd,data,12,base+121)==2 && !data[0] && !data[1]);
+    }else if(phase=='t'){
+        check(call(62,fd,0,2)==base+123);
+        check(four(67,fd,data,12,0)==12 && data[6]=='!' && !data[7]);
+        check(!call(80,fd,stat,0) && stat[8]*512>=amount);
+        check(!call(46,fd,3,0));
+    }else{
+        check(call(62,fd,0,2)==3);
+        check(!call(80,fd,stat,0) && stat[8]*512<amount);
+        check(!four(47,fd,0,base,amount));
+        check(call(62,fd,0,1)==3 && call(62,fd,0,2)==base+amount);
+        check(four(67,fd,data,12,0)==12 && data[2]=='e' && !data[3] && !data[6]);
+        check(!call(80,fd,stat,0) && stat[8]*512>=amount);
+    }
+    closefd(fd);
+    return 0;
+}
+
 int main(int argc,char **argv){
     if(argc>1){
         switch(argv[1][0]){
+            case 'h': case 'g': case 't': case 'f': return reservation(argv[1][0]);
             case 'a': return cold_enter(1);
             case 'e': return cold_enter(0);
             case 'n': case 's': case 'v': return cold_socket(argv[1][0]);

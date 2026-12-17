@@ -33,7 +33,8 @@ def cases(probe, abi):
     root += sized(b'probe') + struct.pack('<QQQqQ', 0o755, 0, 0, 0, 1) + sized(probe.read_bytes())
     yield 'abi', abi.read_bytes(), None
     yield 'inherit', launch(root, ['/probe'], [], b''), None
-    for case in ('write', 'pairs', 'read', 'create', 'open', 'names', 'socket', 'verify', 'args', 'enter'):
+    for case in ('write', 'pairs', 'read', 'create', 'open', 'names', 'socket', 'verify', 'args', 'enter',
+                 'hold', 'grow', 'truncate', 'finish'):
         create = case == 'write'
         data = launch(root if create else b'', ['/probe', case], [], b'', reopen=not create)
         yield case, data, '--init-disk' if create else '--disk'

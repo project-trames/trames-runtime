@@ -179,7 +179,15 @@ impl Store for Remote {
             1 | 2 => Ok(Some(Info {
                 length,
                 blocks: (kind == 2).then_some(blocks),
+                reserved: None,
             })),
+            3 if matches!(key, Key::Data(_)) && length <= blocks && blocks <= i64::MAX as u64 => {
+                Ok(Some(Info {
+                    length,
+                    blocks: None,
+                    reserved: Some(blocks),
+                }))
+            }
             _ => Err(Errno(5)),
         }
     }

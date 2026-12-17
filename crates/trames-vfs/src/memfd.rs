@@ -292,7 +292,9 @@ impl Vfs {
                         usize::try_from(length).map_err(|_| Errno(27))?,
                     )
                     .map_err(storage::host_errno)?;
-                } else if matches!(request, FileResize::Allocate { mode: 1, .. }) {
+                } else {
+                    // Both fallocate modes must actually reserve the range.
+                    // Only the following EOF publication differs.
                     data.reserve_keep_size(offset, end)?;
                 }
             }

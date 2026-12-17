@@ -626,4 +626,165 @@ mod physical {
         let v = open(false).unwrap();
         assert_eq!(v.executable(b"/two").unwrap(), b"hosted");
     }
+    // Reopen an NTFS-style private volume on all hosts. The ordinary data
+    // file has physical bytes beyond logical EOF; only its prefix is visible.
+    fn with_hidden_tail(dir: &Store) -> (u64, PathBuf, PathBuf) {
+        let mut v = Vfs::open_disk(&dir.0, Default::default()).unwrap();
+        let fd = v.open_at(AT_FDCWD, b"/held", 0x42, 0o700).unwrap();
+        v.write(fd, b"prefix").unwrap();
+        let inode = u64::from_le_bytes(v.stat_fd(fd).unwrap()[8..16].try_into().unwrap());
+        v.close(fd).unwrap();
+        v.sync().unwrap();
+        drop(v);
+        let name = Key::Data(inode).object_name().unwrap();
+        let data = dir.0.join("objects").join(&name);
+        let records = dir.0.join("reservations-v1");
+        fs::create_dir(&records).unwrap();
+        let marker = records.join(&name);
+        let mut bytes = b"TRMEOF01".to_vec();
+        bytes.extend(6u64.to_le_bytes());
+        bytes.extend((!6u64).to_le_bytes());
+        fs::write(&marker, bytes).unwrap();
+        let f = OpenOptions::new().write(true).open(&data).unwrap();
+        f.set_len(1 << 20).unwrap();
+        (inode, data, marker)
+    }
+
+    #[test]
+    fn reserved_tail_reopens_over_device_then_hosted_and_refunds_quota_on_shrink() {
+        let dir = Store::new();
+        let (inode, data, marker) = with_hidden_tail(&dir);
+        fs::write(marker.with_extension("new"), b"interrupted").unwrap();
+        let r = remote(&dir, false).unwrap();
+        assert!(!marker.with_extension("new").exists());
+        let mut bytes = Vec::new();
+        r.read(Key::Data(inode))
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert_eq!(bytes, b"prefix");
+        let info = r.info(Key::Data(inode)).unwrap().unwrap();
+        assert_eq!((info.length, info.reserved), (6, Some(1 << 20)));
+        let mut v = Vfs::open_store(Box::new(r), Default::default()).unwrap();
+        assert_eq!(v.allocated_bytes(), 1 << 20);
+        v.set_storage_limits(StorageLimits {
+            file_bytes: 1 << 20,
+            ..StorageLimits::disk()
+        })
+        .unwrap();
+        let fd = v.open_at(AT_FDCWD, b"/held", 2, 0).unwrap();
+        assert_eq!(v.seek(fd, 0, 2), Ok(6));
+        assert_eq!(v.pread(fd, 12, 0).unwrap(), b"prefix");
+        assert_eq!(v.allocate_fd(fd, 1, 1 << 20, 1), Err(Errno(28)));
+        v.pwrite(fd, b"end", 8192).unwrap();
+        assert_eq!(v.seek(fd, 0, 2), Ok(8195));
+        assert_eq!(v.allocated_bytes(), 1 << 20);
+        v.close(fd).unwrap();
+        v.sync().unwrap();
+        drop(v);
+        let mut v = Vfs::open_disk(&dir.0, Default::default()).unwrap();
+        let fd = v.open_at(AT_FDCWD, b"/held", 2, 0).unwrap();
+        assert_eq!(v.seek(fd, 0, 2), Ok(8195));
+        assert_eq!(v.pread(fd, 8, 8190).unwrap(), b"\0\0end");
+        v.truncate_fd(fd, 16384).unwrap();
+        assert_eq!(fs::metadata(&data).unwrap().len(), 1 << 20);
+        assert_eq!(v.pread(fd, 32, 16374).unwrap(), [0; 10]);
+        v.truncate_fd(fd, 3).unwrap();
+        assert_eq!(v.allocated_bytes(), 3);
+        assert!(!marker.exists());
+        assert_eq!(fs::metadata(&data).unwrap().len(), 3);
+        v.sync().unwrap();
+        drop(v);
+        let v =
+            Vfs::open_store(Box::new(remote(&dir, false).unwrap()), Default::default()).unwrap();
+        assert_eq!(v.executable(b"/held").unwrap(), b"pre");
+    }
+
+    #[test]
+    fn reserved_tail_rejects_corrupt_metadata_and_survives_interrupted_truncate() {
+        let dir = Store::new();
+        let (_, data, marker) = with_hidden_tail(&dir);
+        let record = fs::read(&marker).unwrap();
+        fs::write(&marker, &record[..20]).unwrap();
+        assert!(matches!(remote(&dir, false), Err(Errno(22))));
+        let mut bad = record.clone();
+        bad[8] ^= 8;
+        fs::write(&marker, bad).unwrap();
+        assert!(matches!(
+            Vfs::open_disk(&dir.0, Default::default()),
+            Err(Errno(22))
+        ));
+        fs::write(&marker, record).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&data)
+            .unwrap()
+            .set_len(2)
+            .unwrap();
+        let mut v = Vfs::open_disk(&dir.0, Default::default()).unwrap();
+        let fd = v.open_at(AT_FDCWD, b"/held", 2, 0).unwrap();
+        assert_eq!(v.pread(fd, 8, 0).unwrap(), b"pr");
+        v.pwrite(fd, b"!", 2).unwrap();
+        v.sync().unwrap();
+        drop(v);
+        assert!(!marker.exists());
+        let v = Vfs::open_disk(&dir.0, Default::default()).unwrap();
+        assert_eq!(v.executable(b"/held").unwrap(), b"pr!");
+    }
+
+    #[test]
+    fn reserved_tail_ends_on_full_growth_and_does_not_survive_inode_reuse() {
+        let dir = Store::new();
+        let (inode, _, marker) = with_hidden_tail(&dir);
+        let r = remote(&dir, false).unwrap();
+        let file = r.open_object(inode, true).unwrap();
+        file.write_at(b"!", (1 << 20) - 1).unwrap();
+        assert!(!marker.exists());
+        assert_eq!(r.info(Key::Data(inode)).unwrap().unwrap().length, 1 << 20);
+        drop(file);
+        drop(r);
+        let dir = Store::new();
+        let (inode, _, marker) = with_hidden_tail(&dir);
+        let r = remote(&dir, false).unwrap();
+        r.remove(Key::Data(inode)).unwrap();
+        assert!(!marker.exists());
+        let next = r.create_object(inode).unwrap();
+        next.write_at(b"new", 0).unwrap();
+        let info = r.info(Key::Data(inode)).unwrap().unwrap();
+        assert_eq!((info.length, info.reserved), (3, None));
+    }
+
+    #[test]
+    fn reserved_tail_snapshot_roundtrip_and_reset_after_incomplete_record() {
+        let dir = Store::new();
+        let (_, _, marker) = with_hidden_tail(&dir);
+        let copy = Store::new();
+        fs::create_dir_all(&copy.0).unwrap();
+        for item in fs::read_dir(&dir.0).unwrap() {
+            let entry = item.unwrap();
+            let target = copy.0.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                fs::create_dir(&target).unwrap();
+                for object in fs::read_dir(entry.path()).unwrap() {
+                    let object = object.unwrap();
+                    fs::copy(object.path(), target.join(object.file_name())).unwrap();
+                }
+            } else {
+                fs::copy(entry.path(), target).unwrap();
+            }
+        }
+        fs::write(&marker, b"short").unwrap();
+        assert!(matches!(remote(&dir, false), Err(Errno(22))));
+        Vfs::reset_disk(&dir.0).unwrap();
+        let mut v =
+            Vfs::open_store(Box::new(remote(&copy, false).unwrap()), Default::default()).unwrap();
+        assert_eq!(v.executable(b"/held").unwrap(), b"prefix");
+        let fd = v.open_at(AT_FDCWD, b"/held", 2, 0).unwrap();
+        v.truncate_fd(fd, 6).unwrap();
+        v.sync().unwrap();
+        drop(v);
+        assert!(!copy.0.join("reservations-v1").exists());
+        let v = Vfs::open_disk(&copy.0, Default::default()).unwrap();
+        assert_eq!(v.executable(b"/held").unwrap(), b"prefix");
+    }
 }
