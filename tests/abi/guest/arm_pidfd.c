@@ -13,6 +13,11 @@
 #define thread 0x80
 #define spawnfd 0x1000
 static int info[32];
+#ifdef __x86_64__
+enum { stat_mode=3 };
+#else
+enum { stat_mode=2 };
+#endif
 static long ready(long fd, int immediate) {
     struct pollfd p={(int)fd,0x41,0};
     struct duration t={!immediate,0};
@@ -30,14 +35,15 @@ static int errors(void){
     check(four(424,f,10,info,0)==-22);
     check(call(62,f,1,0)==-29 && call(63,f,info,1)==-22 && call(64,f,info,1)==-22);
     check(four(67,f,info,1,0)==-22 && look(f,gone)==-10 && get(f,-1)==-9);
+    check(four(68,f,info,1,0)==-22);
     return 0;
 }
 static int attributes(void){
     long f=openpid(pid(),NB), t=openpid(pid(),thread);
     check(f>=0 && t>=0 && flag(f)==1 && status(f)==(2|NB) && status(t)==(2|thread));
     check(!send(f,0) && !send(t,0) && !ready(f,1));
-    word a[16],b[16];
-    check(!call(80,f,a,0) && !call(80,t,b,0) && a[0]==b[0] && a[1]==b[1] && (unsigned)a[2]==0700);
+    word a[18],b[18];
+    check(!call(80,f,a,0) && !call(80,t,b,0) && a[0]==b[0] && a[1]==b[1] && (unsigned)a[stat_mode]==0700);
     check(!call(44,f,a,0) && a[0]==0x50494446);
     long d=get(f,t);
     check(d>=0 && flag(d)==1 && status(d)==status(t));
@@ -190,12 +196,27 @@ static int queued(void){
 static char stack[16384] __attribute__((aligned(16)));
 static int gate[2];
 extern long spawn(word *args,long size);
+#ifdef __x86_64__
+asm(".global spawn\nspawn:\n mov $435,%eax\n syscall\n test %rax,%rax\n jnz 1f\n call peer\n ud2\n1: ret\n");
+#else
 asm(".global spawn\nspawn:\n mov x8,#435\n svc 0\n cbz x0,peer\n ret\n");
+#endif
 __attribute__((used,noreturn)) static void peer(void) {
     char b;
     if(call(63,gate[0],&b,1)!=1) call(94,220,0,0);
     call(93,0,0,0);
     __builtin_unreachable();
+}
+// pidfd_open on a non-leader without PIDFD_THREAD changed errno in 6.15.
+static long missing_thread_flag(void){
+    char fields[6][65];
+    if(call(160,fields,0,0))return 0;
+    const char *p=fields[2];
+    unsigned major=0,minor=0;
+    while(*p>='0' && *p<='9')major=major*10+(*p++-'0');
+    if(*p++!='.')return 0;
+    while(*p>='0' && *p<='9')minor=minor*10+(*p++-'0');
+    return major>6 || (major==6 && minor>=15)?-2:-22;
 }
 static int worker(void){
     check(!call(59,gate,0,0));
@@ -204,7 +225,8 @@ static int worker(void){
     long t=spawn(a,sizeof a);
     check(t>0 && f>=0 && flag(f)==1 && (status(f)&thread));
     long second=openpid(t,thread);
-    check(openpid(t,0)==-2 && second>=0 && get(second,0)>=0);
+    long expected=missing_thread_flag();
+    check(expected && openpid(t,0)==expected && second>=0 && get(second,0)>=0);
     check(!send(f,0) && !four(424,second,0,0,2) && !ready(f,1));
     check(call(64,gate[1],"x",1)==1 && (ready(second,0)&1));
     check(look(f,gone)==-10);
@@ -255,8 +277,8 @@ static int fdinfo(void){
     char b[512];
     check(d>=0 && f>=0 && call(56,d,"03",0)==-2);
     check(call(61,d,b,sizeof b)>0);
-    word a[16],z[16];
-    check(!four(79,d,"3",a,0) && !call(80,f,z,0) && a[1]==z[1] && (unsigned)z[2]==0100444);
+    word a[18],z[18];
+    check(!four(79,d,"3",a,0) && !call(80,f,z,0) && a[1]==z[1] && (unsigned)z[stat_mode]==0100444);
     check(!call(44,f,z,0) && z[0]==0x9fa0);
     struct vector v[]={{b,5},{b+5,sizeof b-5}};
     long n=call(65,f,v,2);

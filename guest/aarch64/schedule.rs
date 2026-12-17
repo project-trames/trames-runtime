@@ -324,7 +324,6 @@ fn spawn_thread(
     frame: &Frame,
     image: *const Vectors,
 ) -> Result<u64, u32> {
-    let birth = family::pidfd::Birth::prepare(plan.pidfd)?;
     let domain = if super::exec::enabled() {
         super::files::group_admit(None)?
     } else {
@@ -337,9 +336,6 @@ fn spawn_thread(
     if super::exec::enabled() {
         family::join(task);
         super::files::inherit(task.slot, task.tid, domain);
-        if let Some(birth) = birth {
-            birth.thread(task)
-        }
     }
     let mut child = *frame;
     plan.start.apply(&mut child);
@@ -393,7 +389,6 @@ fn retire(task: Key, status: u64) {
     let mut last = false;
     if super::exec::enabled() {
         family::cancel_wait();
-        family::pidfd::retire(task);
         if let Some((code, fatal)) = family::leave(task, status) {
             super::files::release_image(current().tgid);
             let usage = super::interval::release();
@@ -1115,11 +1110,7 @@ fn restore_task(
         // than a slice on nested KVM. Start charging the incoming task
         // only once it can actually use its address space.
         if compete {
-            let ns = slot.state.as_ref().map_or(
-                super::process::State::USER_SLICE_NS,
-                super::process::State::slice_ns,
-            );
-            irq::competing_for(ns);
+            irq::competing();
         }
     }
     unsafe { frame.write(next) }

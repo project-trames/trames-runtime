@@ -73,18 +73,6 @@ impl<A: CloneAbi> CloneFor<A> {
         is_init: impl FnOnce() -> bool,
         local_admin: impl FnOnce() -> bool,
     ) -> Result<BirthPlan<A>, u32> {
-        self.admit_with_thread_pidfd(false, same_pid_namespace, is_init, local_admin)
-    }
-
-    /// Opt in only if the deployment publishes a distinct lifetime for
-    /// each thread and can install its pidfd in the shared table.
-    pub fn admit_with_thread_pidfd(
-        self,
-        thread_pidfd: bool,
-        same_pid_namespace: impl FnOnce() -> bool,
-        is_init: impl FnOnce() -> bool,
-        local_admin: impl FnOnce() -> bool,
-    ) -> Result<BirthPlan<A>, u32> {
         let a = self.arguments;
         let flags = a.flags;
         let has = |mask| flags & mask != 0;
@@ -96,11 +84,7 @@ impl<A: CloneAbi> CloneFor<A> {
             || has(CLONE_NEWPID) && has(THREAD | PARENT)
             || has(CLONE_NEWNS) && has(FS)
             || has(SIGHAND) && (!has(VM) || has(CLEAR_SIGHAND))
-            || threaded
-                && (!has(SIGHAND)
-                    || (!thread_pidfd && has(CLONE_PIDFD))
-                    || exit_signal != 0
-                    || !same_pid_namespace())
+            || threaded && (!has(SIGHAND) || exit_signal != 0 || !same_pid_namespace())
             || has(PARENT) && is_init()
         {
             return Err(22);

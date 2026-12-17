@@ -18,6 +18,8 @@
 
 [第 421 批退出期间的内存请求](../validation/common-kernel-session-mm-retirement-20261218.md)。通用 Session 按仍在使用的地址空间交接请求。原超时用例在四核 HVF、KVM、WHPX 共通过 16 次，Hosted 通过一次，另有 197 项 ARM64 Guest 回归通过。
 
+[第 422 批进程与线程生命周期](../validation/common-kernel-session-lifecycle-20261218.md)。生产 Session 接管进程、pidfd、等待和调度探针，HVF 通过 50 项，KVM 与 WHPX 各通过 48 项。原 gVisor 的 5 个线程用例在两种部署下显式启用后均通过，默认运行仍跳过。旧板独占 Rust 文件剩 112 个。
+
 **第 290 批后的实施顺序**按[现有 Hosted 内核 no_std 移植计划](hosted-kernel-nostd-20261216.md)执行。先跨整个 Hosted 内核按依赖类别迁移，锁与等待单独审查，暂停在 Guest 独立扩展 Linux 语义。第 4 节的单一状态所有权和第 9、10 节的验收要求继续适用。
 
 **首批进度**见 [M0 测量与 M1 内核抽取记录](../validation/common-kernel-20261213.md)。`9e7d5f2e` 的 Hosted 构建已复用任务身份、CPU 分配、定时器计算和 futex 完成状态。关闭默认特性可单独构建这部分 `no_std` 库。Guest 特权入口与内核 SIMD 对照仍在后续阶段。

@@ -17,11 +17,18 @@ def checked_results(directory):
     return plan, rows
 
 
+def userspace_abi(plan):
+    # Hosted and resident drivers historically used different field names.
+    return bool(plan.get('upstream_userspace_abi') or plan.get('test_on_gvisor'))
+
+
 def apply_retries(plan, rows, original, directories):
     identities = {s['name']: s['sha256'] for s in plan['suites']}
     result = {(r['suite'], r['case']): dict(r, source=str(original)) for r in rows}
     for directory in directories:
         retry_plan, retry_rows = checked_results(directory)
+        if userspace_abi(retry_plan) != userspace_abi(plan):
+            raise RuntimeError('Retry used a different upstream ABI mode')
         if any(identities.get(s['name']) != s['sha256'] for s in retry_plan['suites']):
             raise RuntimeError('Retry used different binaries')
         for field in ('runner_sha256', 'runtime_sha256'):

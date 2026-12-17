@@ -3,6 +3,7 @@
 use super::*;
 use trames_kernel_files::pid::descriptor::{Descriptor as Target, WaitKey};
 
+pub(super) const PIDFS_DEVICE: u64 = 10;
 pub const PIDFD_THREAD: u32 = 0x80; // O_EXCL
 
 pub struct PidFd {
@@ -116,6 +117,59 @@ impl FdFlags {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pidfs_identity_flags_and_edges_follow_the_original_target() {
+        let mut vfs = Vfs::default();
+        let target = Arc::new(PidFd::new(31, false, false));
+        let factory = vfs.descriptor_factory();
+        let install = |target, flags| {
+            factory
+                .reserve_pidfd(target, flags)
+                .unwrap()
+                .publish()
+                .unwrap()
+        };
+        let fd = install(target.clone(), PIDFD_THREAD);
+        let other = install(target.clone(), 0);
+        let flags = vfs.fd_flags_snapshot();
+        assert_eq!(flags.fcntl(fd, 3, 0), Ok(u64::from(2 | PIDFD_THREAD)));
+        flags.fcntl(fd, 4, O_NONBLOCK.into()).unwrap();
+        assert_eq!(
+            flags.fcntl(fd, 3, 0),
+            Ok(u64::from(2 | PIDFD_THREAD | O_NONBLOCK))
+        );
+        assert_eq!(flags.fcntl(other, 3, 0), Ok(2));
+        let stat = vfs.stat_fd(fd).unwrap();
+        assert_eq!(&stat[..16], &vfs.stat_fd(other).unwrap()[..16]);
+        assert_eq!(&stat[16..20], &0o700u32.to_le_bytes());
+        let fs = vfs.statfs_fd(fd).unwrap();
+        assert_eq!(&fs[..8], &trames_kernel_files::statfs::PIDFS.to_le_bytes());
+        assert_eq!(&fs[56..64], &stat[..8]);
+        assert_eq!(vfs.pread(fd, 1, 0), Err(Errno(22)));
+        assert_eq!(vfs.pwrite(fd, b"x", 0), Err(Errno(22)));
+        assert_eq!(vfs.seek(fd, 0, 0), Err(Errno(29)));
+        let epoll = vfs.epoll_create(0).unwrap();
+        vfs.epoll_ctl(epoll, 1, fd, 0x8000_0001, 91).unwrap();
+        let poll = || vfs.epoll_wait(epoll, 1, |_, _| Ok(None)).unwrap();
+        assert!(poll().is_empty());
+        target.publish(false);
+        assert_eq!(poll(), vec![(1, 91)]);
+        target.publish(false);
+        assert!(poll().is_empty());
+        target.publish(true);
+        assert_eq!(poll(), vec![(17, 91)]);
+        assert!(poll().is_empty());
+        let reused = install(Arc::new(PidFd::new(31, false, false)), 0);
+        assert_ne!(&stat[..16], &vfs.stat_fd(reused).unwrap()[..16]);
+        let regular = vfs
+            .open_at(AT_FDCWD, b"/new", 2 | O_CREAT | 0x80, 0o600)
+            .unwrap();
+        assert_eq!(
+            query_fd_flags(vfs.flags(regular).unwrap(), 3),
+            Ok(u64::from(2 | O_LARGEFILE))
+        );
+    }
 
     #[test]
     fn getfd_shares_the_open_description_and_uses_real_credentials() {

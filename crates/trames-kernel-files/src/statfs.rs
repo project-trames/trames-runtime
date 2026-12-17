@@ -5,6 +5,7 @@ pub const TMPFS: u64 = 0x0102_1994;
 pub const TRAMES: u64 = 0x5452414d4553;
 pub const PIPE: u64 = 0x50495045;
 pub const SOCKET: u64 = 0x534f434b;
+pub const PIDFS: u64 = 0x5049_4446;
 pub const ANON_INODE: u64 = 0x09041934;
 pub const SIZE: usize = 120;
 const BLOCK: u64 = 4096;

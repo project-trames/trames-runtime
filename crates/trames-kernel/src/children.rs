@@ -243,10 +243,10 @@ impl Child {
     fn publish(&self, status: Option<i32>, exited: bool) {
         self.publish_quiet(status, exited).notify();
     }
-    pub(crate) fn thread_source(task: &crate::signal::IoTask) -> Arc<Child> {
+    pub(crate) fn thread_source(task: &crate::signal::IoTask, tid: u32) -> Arc<Child> {
         Arc::new(Child(Mutex::new(State {
             record: Record {
-                id: task.tid(),
+                id: tid,
                 group: task.group(),
                 thread_source: true,
                 ..Default::default()

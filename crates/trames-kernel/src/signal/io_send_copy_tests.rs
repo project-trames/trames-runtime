@@ -34,14 +34,29 @@ fn fixture() -> (Task, Task, IoRoutes, trames_vfs::Vfs, Faults) {
 }
 #[test]
 fn pidfd_nonleader_requires_the_supported_thread_flag() {
-    let (_source, _leader, routes, vfs, _memory) = fixture();
-    let thread = task(&routes, 3);
-    routes.directory.publish(&thread.signals.io, 3, 2, 2, 0, 0);
+    let (source, leader, routes, vfs, mut memory) = fixture();
+    let mut thread = Signals {
+        io_directory: routes.directory.clone(),
+        ..Default::default()
+    };
+    thread.io.share_process(&leader.signals.io);
+    thread.publish_policy(&routes.namespace, true);
+    routes.directory.publish(&thread.io, 3, 2, 2, 0, 0);
     let factory = vfs.descriptor_factory();
     assert_eq!(routes.pidfd_open(&factory, 3, 0), Err(Errno(22)));
-    assert!(routes
+    let fd = routes
         .pidfd_open(&factory, 3, trames_vfs::PIDFD_THREAD)
-        .is_ok());
+        .unwrap();
+    for (scope, expected) in [(0, Ok(0)), (1, Ok(0)), (2, Ok(0)), (4, Err(Errno(3)))] {
+        let mut call = Call::new(
+            source.signals.io.clone(),
+            routes.clone(),
+            vfs.fd_flags_snapshot(),
+            424,
+            [fd, 0, 0, scope, 0, 0],
+        );
+        assert_eq!(call.check(&mut memory), Some(expected), "scope {scope}");
+    }
     assert!(routes.pidfd_open(&factory, 2, 0).is_ok());
     assert_eq!(routes.pidfd_open(&factory, 4, 0), Err(Errno(3)));
 }

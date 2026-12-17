@@ -324,18 +324,14 @@ fn arm_child_keeps_existing_stack_tls_and_full_inherited_context_rules() {
 }
 
 #[test]
-fn thread_pidfd_requires_deployment_support_and_its_own_output() {
+fn thread_pidfd_has_its_own_output() {
     let mut memory = memory();
     let mut words = [0; 11];
     words[0] = THREAD | VM | SIGHAND | CLONE_PIDFD | PARENT_SETTID;
     words[1] = 0x1100;
     words[3] = 0x1200;
     let request = clone3::<Aarch64Abi>(&mut memory, words, 88).unwrap();
-    assert!(matches!(request.admit(|| true, || true, || false), Err(22)));
-    let request = clone3::<Aarch64Abi>(&mut memory, words, 88).unwrap();
-    let plan = request
-        .admit_with_thread_pidfd(true, || true, || true, || false)
-        .unwrap();
+    let plan = request.admit(|| true, || true, || false).unwrap();
     assert!(plan.threaded);
     assert_eq!((plan.pidfd, plan.parent_tid), (Some(0x1100), Some(0x1200)));
 }

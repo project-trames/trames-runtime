@@ -11,7 +11,6 @@ impl Files {
     fn description_stat(&self, open: &Description) -> Result<[u8; 128], u32> {
         Ok(match &open.object {
             Object::Info(info) => info.stat(),
-            Object::Pid(h) => h.0.stat(),
             Object::Pipe(end) => end.stat(),
             Object::Socket(s) => s.stat(),
             Object::Fs(_) | Object::Event(_) | Object::Watch(_) | Object::Epoll(_) => event::stat(),

@@ -345,6 +345,10 @@ impl Vfs {
                 return self.stat_inode(&n, o.mount.as_ref());
             }
         }
+        let pid_inode = match &o.control {
+            Some(events::SharedControl::Pid(target)) => Some(target.wait_key().inode()),
+            _ => None,
+        };
         let owner = o
             .socket
             .as_ref()
@@ -356,7 +360,9 @@ impl Vfs {
                 whole_locks: trames_shared::Published::new(),
                 notifications: inotify::Marks::default(),
                 path_hint: Default::default(),
-                device: if o.namespace.is_some() {
+                device: if pid_inode.is_some() {
+                    pidfd::PIDFS_DEVICE
+                } else if o.namespace.is_some() {
                     17
                 } else if o.anonymous.is_some() {
                     16
@@ -368,7 +374,9 @@ impl Vfs {
                     1
                 },
                 content: Content::Null,
-                mode: if o.namespace.is_some() {
+                mode: if pid_inode.is_some() {
+                    0o700
+                } else if o.namespace.is_some() {
                     0o100444
                 } else if o.anonymous.is_some() {
                     0o600
@@ -383,10 +391,12 @@ impl Vfs {
                 } else {
                     0o20666
                 },
-                inode: o.namespace.as_ref().map_or_else(
-                    || o.pipe.as_ref().map_or(o.id, |p| p.pipe.inode),
-                    linux_namespace::NamespaceHandle::id,
-                ),
+                inode: pid_inode.unwrap_or_else(|| {
+                    o.namespace.as_ref().map_or_else(
+                        || o.pipe.as_ref().map_or(o.id, |p| p.pipe.inode),
+                        linux_namespace::NamespaceHandle::id,
+                    )
+                }),
                 links: 1,
                 uid: owner[0],
                 gid: owner[1],

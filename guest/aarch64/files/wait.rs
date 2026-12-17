@@ -75,9 +75,6 @@ impl Files {
         if n == 285 || n == 71 && self.regular_target(a[0] as u32) {
             return Some(copy::Copy::new(self, n, a).map(Call::Copy));
         }
-        if n == 424 {
-            return Some(pidfd::Signal::new(self, a).map(|s| Call::PidSignal(Box::new(s))));
-        }
         if n == 27 {
             return Some(inotify::Add::new(self, a).map(Call::AddWatch));
         }
@@ -230,7 +227,6 @@ impl Files {
             Call::Exec(_) | Call::Vectors { .. } | Call::Page { .. } => unreachable!(),
             Call::Lock(request) => request.run(self, waiter),
             Call::FdInfo(read) => read.run(self),
-            Call::PidSignal(send) => send.run(&self.root),
             Call::AddWatch(add) => Progress::Ready(add.run(self)),
             Call::Keys(reply) => {
                 if let Some((at, bytes)) = &reply.output {
@@ -558,7 +554,6 @@ pub(super) enum Call {
     Exec(Box<launch::Pending>),
     Map(memory::Mapping),
     AddWatch(inotify::Add),
-    PidSignal(Box<pidfd::Signal>),
     FdInfo(fdinfo::Read),
     Filesystem(statfs::Query),
     Handle(handle::Export),

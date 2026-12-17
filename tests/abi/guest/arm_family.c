@@ -16,7 +16,13 @@ static int joined[WORKERS+2], gate, pipes[2], ready, registered, events;
 static long parent, child, result;
 enum { FUTEX, PIPE, SURVIVE, WAIT, BIRTH, VFORK, FINISH, MANY, SIGWAIT, PRIVATE };
 extern long spawn(word,void *,word,word,int *,word);
+#ifdef __x86_64__
+// Linux clone on amd64 takes child_tid before TLS. Enter peer on the child's new stack.
+asm(".global spawn\nspawn:\n mov %r8,%r10\n mov %rcx,%r8\n mov $56,%eax\n syscall\n"
+    "test %rax,%rax\n jnz 1f\n mov %r9,%rdi\n call peer\n ud2\n1: ret\n");
+#else
 asm(".global spawn\nspawn:\n mov x8,#220\n svc 0\n cbnz x0,1f\n mov x0,x5\n b peer\n1: ret\n");
+#endif
 
 static long start(int index, int mode) {
     joined[index]=1;
@@ -200,7 +206,7 @@ static int set_threads(long policy,unsigned n){
     return four(68,policy,digits+first,len,0)==len;
 }
 static int many(int guest){
-    char bytes[WORKERS]={0};
+    static char bytes[WORKERS];
     check(!call(59,pipes,0,0));
     events=call(19,0,1,0);
     check(events>=0);
@@ -279,7 +285,7 @@ static volatile word cookie;
 static int spaces(int guest){
     enum { N=270 };
     long ids[N];
-    char bytes[N]={0};
+    char bytes[N];
     volatile word *sparse=(void *)six(222,1UL<<38,4096,3,0x100022,-1,0);
     check((word)sparse==(1UL<<38));
     cookie=9;
@@ -356,7 +362,13 @@ static int exhaust(void){
             int status=-1;
             check(waitfor(-1,&status,0)>0 && !status);
         }
-        check(waitfor(-1,0,1)==-10 && (!wave || previous==count));
+        long exhausted=waitfor(-1,0,1);
+        if(exhausted!=-10 || (wave && previous!=count)){
+            // Keep the original strict check, including counts on error.
+            long details[]={previous,count,exhausted};
+            call(64,2,details,sizeof details);
+            return 218;
+        }
         previous=count;
     }
     return 0;

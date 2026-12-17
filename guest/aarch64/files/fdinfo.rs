@@ -96,7 +96,6 @@ impl Info {
                 path.extend_from_slice(format!("/{}", info.fd).as_bytes());
                 return Ok(path);
             }
-            Object::Pid(_) => "anon_inode:[pidfd]".into(),
             Object::Fs(_) => "anon_inode:[fscontext]".into(),
             Object::Epoll(_) => "anon_inode:[eventpoll]".into(),
             Object::Event(_) => "anon_inode:[eventfd]".into(),
@@ -126,11 +125,6 @@ impl Info {
             writeln!(text, "tty-index:\t{index}").unwrap();
         }
         match &open.object {
-            Object::Pid(handle) => {
-                let p = &handle.0.identity;
-                let id = if p.reaped() { -1 } else { p.pid as i64 };
-                writeln!(text, "Pid:\t{id}\nNSpid:\t{id}").unwrap()
-            }
             Object::Watch(w) => {
                 if let Some(mask) = w.signal_mask() {
                     writeln!(text, "sigmask:\t{mask:016x}").unwrap()

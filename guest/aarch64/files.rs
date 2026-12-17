@@ -73,7 +73,6 @@ mod mount_fd;
 mod namespace;
 #[path = "../common/opening.rs"]
 mod opening;
-pub mod pidfd;
 #[path = "../common/pipe.rs"]
 mod pipe;
 pub(crate) use pipe::KeySink;
@@ -108,7 +107,6 @@ pub use tty::{interactive, listening, receive};
 enum Object {
     Info(fdinfo::Info),
     Fs(alloc::boxed::Box<RefCell<mount_fd::Context>>),
-    Pid(pidfd::Handle),
     Pipe(pipe::End),
     Socket(Rc<unix::Socket>),
     Event(event::Counter),
@@ -417,7 +415,6 @@ impl Files {
                     Object::Pipe(end) => Some(end.pipe.borrow().attributes.inode()),
                     Object::Socket(s) => Some(s.attributes.inode()),
                     Object::Info(_) => return fdinfo::Info::access(mode),
-                    Object::Pid(_) => return Ok(0),
                     Object::Fs(_) | Object::Watch(_) | Object::Event(_) | Object::Epoll(_) => {
                         return if mode & 1 != 0 { Err(13) } else { Ok(0) }
                     }
@@ -722,8 +719,6 @@ impl Files {
                     Object::Fs(_) if n == 63 => Err(61),
                     Object::Fs(_) if matches!(n, 62 | 67 | 68) => Err(29),
                     Object::Fs(_) => Err(9),
-                    Object::Pid(_) if n == 62 => Err(29),
-                    Object::Pid(_) => Err(22),
                     Object::Watch(_) if n == 62 => Ok(0),
                     Object::Watch(_) if matches!(n, 67 | 68) => Err(29),
                     Object::Epoll(_) | Object::Event(_) | Object::Watch(_) => Err(22),

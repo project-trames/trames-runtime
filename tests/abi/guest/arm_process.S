@@ -21,7 +21,7 @@ _start:
     and sp, x10, #-16
     cmp x24, #2
     b.eq replace
-    cmp x24, #3
+    cmp x24, #129
     b.eq replaced
     // Identity is inherited only as the child's parent.
     call 172
@@ -167,8 +167,8 @@ child:
     mov x0, #37
     call 93
 
-// Guest-only fixed profile. Refuse oversize vectors, commit a
-// replacement and check the closed descriptor and reset disposition.
+// One unterminated 32-page string exceeds Linux MAX_ARG_STRLEN on
+// 4 KiB pages. A vector of 129 short arguments must still work.
 replace:
     mov x25, #21
     mov x0, #1
@@ -176,14 +176,9 @@ replace:
     mov x2, #16
     expect 25, 16
     sub sp, sp, #1056
+    adr x0, overlong
+    stp x0, xzr, [sp]
     adr x0, program
-    mov x1, sp
-    mov x2, #129
-1:
-    str x0, [x1], #8
-    subs x2, x2, #1
-    b.ne 1b
-    str xzr, [x1]
     mov x1, sp
     mov x2, #0
     expect 221, -7
@@ -196,8 +191,13 @@ replace:
     mov x3, #8
     expect 134, 0
     adr x0, program
-    stp x0, x0, [sp]
-    stp x0, xzr, [sp, #16]
+    mov x1, sp
+    mov x2, #129
+1:
+    str x0, [x1], #8
+    subs x2, x2, #1
+    b.ne 1b
+    str xzr, [x1]
     mov x1, sp
     mov x2, #0
     call 221
@@ -316,7 +316,7 @@ gated:
     mov x0, x21
     call 94
 bad_access:
-    mov x0, #0x300000000
+    mov x0, #0xffff000000000000
     ldr x0, [x0]
     b fail
 
@@ -339,5 +339,7 @@ fail:
 program: .asciz "bin/probe"
 broken: .asciz "bin/broken"
 missing: .asciz "bin/missing"
+overlong: .fill 131072, 1, 0x41
+    .byte 0
 .data
 noticed: .word 0

@@ -9,6 +9,11 @@ use core::{
 pub struct WaitKey(NonZeroU64);
 
 impl WaitKey {
+    /// pidfs inode identity is stable across separate opens and PID reuse.
+    pub fn inode(self) -> u64 {
+        self.0.get()
+    }
+
     /// Allocate once on first descriptor or observation. Only uniqueness is
     /// required. Child publication is ordered by the family transaction.
     pub fn fresh() -> Self {

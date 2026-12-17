@@ -278,10 +278,7 @@ pub(super) fn thread_plan<A: CloneAbi>(
     const TID_FLAGS: u64 = 0x100000 | 0x200000 | 0x1000000;
     // This profile has no semop and therefore no undo entries. Accept
     // both empty and shared empty undo lists via common clone admission.
-    if !plan.threaded
-        || args.flags & !(CLONE_SETTLS | TID_FLAGS | SYSVSEM | trames_kernel::clone::CLONE_PIDFD)
-            != SHARED_THREAD
-    {
+    if !plan.threaded || args.flags & !(CLONE_SETTLS | TID_FLAGS | SYSVSEM) != SHARED_THREAD {
         return Err(38);
     }
     if args.stack >= A::ADDRESS_LIMIT {

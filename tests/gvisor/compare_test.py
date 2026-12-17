@@ -41,6 +41,16 @@ class ComparisonTests(unittest.TestCase):
             retry_selection(plan['suites'], inventory, plan,
                             [dict(r, status='passed') for r in rows], 'kvm', 'runtime')
 
+    def test_diagnostic_abi_results_never_replace_standard_results(self):
+        from linux import retry_selection
+        for field in ('test_on_gvisor', 'upstream_userspace_abi'):
+            other = dict(self.plan, **{field: True})
+            for a, b in [(self.plan, other), (other, self.plan)]:
+                with self.assertRaisesRegex(RuntimeError, 'ABI mode'):
+                    apply_retries(a, self.rows, Path('original'), [self.record(b, self.rows)])
+            with self.assertRaisesRegex(ValueError, 'ABI mode'):
+                retry_selection(self.plan['suites'], {}, other, self.rows, 'kvm', 'runtime')
+
     def test_missing_and_duplicate_results_are_rejected(self):
         for rows in (self.rows[:-1], self.rows + self.rows[:1]):
             with self.assertRaisesRegex(RuntimeError, 'Incomplete or duplicate'):

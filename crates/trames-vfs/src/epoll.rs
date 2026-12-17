@@ -217,6 +217,7 @@ pub(super) fn prepare_control(
         t.control,
         Some(
             events::SharedControl::Userfault(_)
+                | events::SharedControl::Pid(_)
                 | events::SharedControl::MessageQueue(_)
                 | events::SharedControl::Fuse(_)
                 | events::SharedControl::Tun(..)

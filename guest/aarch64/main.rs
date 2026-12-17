@@ -246,8 +246,6 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
             }
             other => other.map(|(id, _)| id),
         },
-        434 if exec::enabled() => schedule::family::pidfd_open(args),
-        438 if exec::enabled() => schedule::family::pidfd_getfd(args),
         220 => schedule::clone_thread(entry, frame, image),
         221 if exec::enabled() => {
             if !schedule::family::isolated() {
@@ -291,9 +289,6 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
             Ok(Some(value)) => Ok(value),
             Err(code) => Err(code),
         },
-        n if exec::enabled() && (trames_kernel::scheduling::call(n) || n == 168) => {
-            process::placement(n, args)
-        }
         124 => {
             frame.x[0] = 0;
             return Action::Yield;
@@ -304,7 +299,6 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         5..=17
         | 463..=466
         | 19..=22
-        | 424
         | 428..=433
         | 442
         | 441
@@ -412,7 +406,7 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         && (matches!(number, 135 | 293)
             // An immediately interrupted enter can return a positive submission
             // count while a temporary signal mask is still in force.
-            || (io || matches!(number, 22 | 441 | 72 | 73 | 129..=131 | 138 | 240 | 424))
+            || (io || matches!(number, 22 | 441 | 72 | 73 | 129..=131 | 138 | 240))
                 && process::interruptible())
     {
         Action::Deliver

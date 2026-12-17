@@ -403,6 +403,18 @@ impl IoTask {
         }
     }
 
+    /// Install the same per-thread exit record used by pidfd_open and ptrace
+    /// before publishing this new task. Its TID is still private to birth.
+    /// Dropping a failed birth drops the record with the unpublished task.
+    pub fn birth_thread_pidfd(&self, tid: u32) -> Arc<trames_vfs::PidFd> {
+        let source = crate::children::Child::thread_source(self, tid);
+        let handle = source.pidfd(tid);
+        let mut record = self.thread_wait.lock().unwrap();
+        debug_assert!(matches!(*record, ThreadWait::Unopened));
+        *record = ThreadWait::Open(source);
+        handle
+    }
+
     pub(super) fn thread_wait(&self, tid: u32) -> Option<Arc<crate::children::Child>> {
         let mut record = self.thread_wait.lock().unwrap();
         if tid != self.tid() || tid == self.tgid() {
@@ -411,7 +423,7 @@ impl IoTask {
         match &*record {
             ThreadWait::Open(source) => Some(source.clone()),
             ThreadWait::Unopened if self.live() => {
-                let source = crate::children::Child::thread_source(self);
+                let source = crate::children::Child::thread_source(self, tid);
                 *record = ThreadWait::Open(source.clone());
                 Some(source)
             }

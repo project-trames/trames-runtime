@@ -1,5 +1,7 @@
 # AArch64 Guest 稀疏映射、任务调度与 code-server 命令行
 
+> 历史记录。相关探针已于[第 422 批](common-kernel-session-lifecycle-20261218.md)迁到生产 Session。下文命令对应当时版本。
+
 [通用内核计划](../roadmap/trames-kernel-tramix-20261213.md#guest-内核同步与互斥锁) · 2026-12-15
 
 代码 `5e3f6071`。在[固定地址 ELF](common-kernel-guest-arm-node-20261215.md)基础上，AArch64 动态 Guest 已能执行发行包自带的 Node.js v24.21.0、JavaScript 及 code-server 4.141.0 的版本查询。当前结论只覆盖命令行入口。尚未监听服务端口、加载编辑器或验证 Windows WHPX。
@@ -13,7 +15,7 @@
 
 ## 调度调用组
 
-[通用策略](../../crates/trames-kernel/src/scheduling.rs)与[Guest 入口](../../guest/aarch64/process/scheduling.rs)处理 I/O 优先级、调度参数、策略、亲和性、优先级上下限、时间片、nice、getcpu 及调度属性。对应 AArch64 调用号 30–31、118–127（含已有的 yield）、140–141、168、274–275。覆盖当前线程、指定线程、进程组和用户选择，检查权限和资源限制，处理 fork 继承与 reset-on-fork。Linux 对照确认策略 7 的最小、最大优先级均为 0。
+[通用策略](../../crates/trames-kernel/src/scheduling.rs)与[Guest 入口](https://github.com/project-trames/trames-runtime/blob/65c827283b9a8e7e946aa0006219d1833c018caa/guest/aarch64/process/scheduling.rs)处理 I/O 优先级、调度参数、策略、亲和性、优先级上下限、时间片、nice、getcpu 及调度属性。对应 AArch64 调用号 30–31、118–127（含已有的 yield）、140–141、168、274–275。覆盖当前线程、指定线程、进程组和用户选择，检查权限和资源限制，处理 fork 继承与 reset-on-fork。Linux 对照确认策略 7 的最小、最大优先级均为 0。
 
 动态镜像仍只有 CPU 0 和节点 0。就绪任务轮转，竞争时以 250 微秒为普通时间片，按 nice 和 IDLE 调整预算。实时策略设置返回不支持，策略 7 没有外部 sched_ext 程序。I/O 优先级随任务保存，尚未作用于宿主设备队列。
 

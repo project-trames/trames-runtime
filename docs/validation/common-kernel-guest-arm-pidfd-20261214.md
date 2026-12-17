@@ -1,5 +1,7 @@
 # AArch64 Guest 进程描述符、等待与 fdinfo
 
+> 历史记录。相关探针已于[第 422 批](common-kernel-session-lifecycle-20261218.md)迁到生产 Session。下文命令对应当时版本。
+
 [通用内核计划](../roadmap/trames-kernel-tramix-20261213.md#guest-内核同步与互斥锁) · 2026-12-14
 
 ## 功能范围
@@ -14,7 +16,7 @@
 | 220 clone、435 clone3 | 支持现有 fork、vfork 和共享地址空间线程组合的 CLONE_PIDFD。legacy 复用 parent_tid 地址，clone3 允许两个不同的输出。验证失败回滚、表满、父子隔离和线程共享 |
 | 95 waitid、260 wait4、ppoll、epoll | P_PIDFD、WNOWAIT、WNOHANG、非阻塞 EAGAIN、自动回收、边沿通知及槽位复用 |
 
-[创建与退出](../../guest/aarch64/schedule/family/pidfd.rs)按进程记录保存身份。fork 在发布 pidfd 前完成父地址检查、子地址空间及文件表复制。非组长线程退出后直接进入已回收状态。进程退出后可以读到就绪状态，信号 0 仍成功，获取文件描述符返回 ESRCH。父进程回收后 poll 额外报告 HUP，旧句柄无法作用于复用执行槽的新任务。Hosted 的线程创建策略保持原样。
+[创建与退出](https://github.com/project-trames/trames-runtime/blob/65c827283b9a8e7e946aa0006219d1833c018caa/guest/aarch64/schedule/family/pidfd.rs)按进程记录保存身份。fork 在发布 pidfd 前完成父地址检查、子地址空间及文件表复制。非组长线程退出后直接进入已回收状态。进程退出后可以读到就绪状态，信号 0 仍成功，获取文件描述符返回 ESRCH。父进程回收后 poll 额外报告 HUP，旧句柄无法作用于复用执行槽的新任务。Hosted 的线程创建策略保持原样。
 
 ## 真实应用中发现的差异
 

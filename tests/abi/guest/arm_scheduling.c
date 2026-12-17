@@ -92,15 +92,22 @@ static int priorities(void){
 static int group(void){
     int p=0;
     word mask[2]={0,77};
-    check(get(0,sizeof mask,mask)==8 && mask[0]==1 && mask[1]==77);
-    check(set(0,1,mask)==0 && set(0,8,&(word){2})==-22);
+    check(get(0,sizeof mask,mask)==8 && mask[0] && mask[1]==77);
+    word one=mask[0]&-mask[0];
+    check(set(0,8,&one)==0);
+    if(one<256)check(set(0,1,&one)==0);
+    if(~mask[0])check(set(0,8,&(word){~mask[0]})==-22);
+    check(!set(0,8,mask));
     check(call(119,0,1,&(int){10})==-95);
     struct duration before,boost,idle;
     check(!call(127,0,&before,0) && before.sub>0);
-    check(!call(119,0,5,&p) && !call(127,0,&idle,0) && idle.sub<before.sub);
+    // Linux may report the same fair scheduling interval for all three
+    // policies. Check the policy and a valid interval independently.
+    check(!call(119,0,5,&p) && sched(0)==5 && !call(127,0,&idle,0));
+    check(!idle.sec && idle.sub>0 && idle.sub<1000000000);
     check(!call(119,0,0x40000003,&p));
     check(!call(140,1,0,-4) && call(141,2,0,0)==24);
-    check(!call(127,0,&boost,0) && boost.sub>before.sub);
+    check(!call(127,0,&boost,0) && !boost.sec && boost.sub>0 && boost.sub<1000000000);
     long id=fork();
     check(id>=0);
     if(!id){

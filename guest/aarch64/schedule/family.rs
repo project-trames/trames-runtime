@@ -3,14 +3,12 @@
 //! records outlive slot reuse and are matched only by monotonic PID.
 use super::*;
 use crate::{files, process};
-use alloc::{rc::Rc, sync::Arc};
+use alloc::sync::Arc;
 mod groups;
 use groups::recipient;
 pub(crate) use groups::subreaper;
 pub(super) use groups::{exit_status, hold, join, leave, pid, task_pid};
 pub use groups::{member, terminate, visit_siblings};
-pub(super) mod pidfd;
-pub use pidfd::{getfd as pidfd_getfd, open as pidfd_open};
 use trames_kernel::{
     clone::CloneFor,
     lifecycle::{
@@ -29,7 +27,6 @@ struct Zombie {
 struct Child {
     start: u64,
     zombie: Option<alloc::boxed::Box<Zombie>>,
-    pidfd: Option<Rc<files::pidfd::Target>>,
     session: u32,
     execed: bool,
     child_tid: Option<u64>,
@@ -39,7 +36,6 @@ struct Child {
     uid: u32,
 }
 struct Family {
-    threads: Slots<Option<Rc<files::pidfd::Target>>>,
     children: alloc::vec::Vec<Option<Child>>,
     waiting: Slots<Option<Call<Key>>>,
 }
@@ -48,14 +44,12 @@ struct Single(RefCell<Family>);
 // borrows end before returning to assembly, including when parking.
 unsafe impl Sync for Single {}
 const EMPTY: Family = Family {
-    threads: Slots::new([const { None }; BOOT]),
     children: alloc::vec::Vec::new(),
     waiting: Slots::new([const { None }; BOOT]),
 };
 static FAMILY: Single = Single(RefCell::new(EMPTY));
 pub(super) fn prepare(index: usize) -> Result<(), u32> {
     let mut family = FAMILY.0.borrow_mut();
-    family.threads.ensure(index, || None)?;
     family.waiting.ensure(index, || None)
 }
 
@@ -208,8 +202,7 @@ pub fn create(
     let request = CloneFor::decode(entry, memory::read).ok_or(38u32)??;
     let args = request.arguments;
     use trames_kernel::credentials::namespace::transition::CLONE_NEWNS;
-    let plan = request.admit_with_thread_pidfd(
-        true,
+    let plan = request.admit(
         || true,
         || true,
         || args.flags & CLONE_NEWNS != 0 && process::sys_admin(),
@@ -223,11 +216,10 @@ pub fn create(
         return spawn_thread(plan, frame, image).map(|tid| (tid, false));
     }
     // Only private processes and vfork share the single-CPU loader.
-    let extras = CLONE_NEWNS | 0x1000 | 0x80000 | 0x100000 | 0x200000 | 0x1000000 | (1 << 32);
+    let extras = CLONE_NEWNS | 0x80000 | 0x100000 | 0x200000 | 0x1000000 | (1 << 32);
     if !matches!(args.flags & !extras, 17 | 0x4111) {
         return Err(38);
     }
-    let birth = pidfd::Birth::prepare(plan.pidfd)?;
     let bank = groups::vacant()?;
     files::check_fork()?;
     let domain = files::group_admit(request.cgroup)?;
@@ -284,7 +276,6 @@ pub fn create(
     *child = Some(Child {
         start: crate::time::monotonic().as_millis() as u64 / 10,
         zombie: None,
-        pidfd: None,
         session,
         execed: false,
         child_tid: plan.child_tid,
@@ -298,9 +289,6 @@ pub fn create(
             ..Default::default()
         },
     });
-    if let Some(birth) = birth {
-        birth.process(child.as_mut().unwrap())
-    }
     drop(family);
     {
         let mut owner = smp::lock(&QUEUE);
@@ -381,7 +369,6 @@ pub(super) fn exit(pid: u32, status: u64, failure: bool, usage: Accounts) {
             };
             let auto = notify(child, code);
             child.record.finish(code, Some((auto, 0)));
-            child.publish();
             if child.record.reaped {
                 files::proc_reap(pid);
                 *item = None
@@ -403,7 +390,6 @@ pub(super) fn exit(pid: u32, status: u64, failure: bool, usage: Accounts) {
                 let auto = notify(child, code);
                 child.record.finish(code, Some((auto, 0)));
                 if child.record.reaped {
-                    child.publish();
                     files::proc_reap(child.record.id);
                     *item = None;
                 }
@@ -495,7 +481,6 @@ fn selected(parent: &Key, request: Wait) -> Option<Output> {
                 // Linux consumes before copyout. Neither WNOWAIT nor a
                 // resumed output cursor charges a second time.
                 interval::reap(usage);
-                child.publish();
                 files::proc_reap(child.record.id);
                 *item = None;
                 count(3)
@@ -527,12 +512,10 @@ fn progress(mut call: Call<Key>) -> Option<Result<u64, u32>> {
 }
 
 pub fn wait(number: u32, args: [u64; 6]) -> Option<Result<u64, u32>> {
-    progress(
-        match Wait::parse(active().tid, number, args, files::pidfd::wait) {
-            Ok(request) => Call::accepted(request),
-            Err(e) => Call::rejected(number, args, e),
-        },
-    )
+    progress(match Wait::parse(active().tid, number, args, |_| Err(9)) {
+        Ok(request) => Call::accepted(request),
+        Err(e) => Call::rejected(number, args, e),
+    })
 }
 
 pub(super) fn restore(task: Key, id: usize) {
@@ -724,4 +707,4 @@ pub fn job(number: u32, a: [u64; 6]) -> Result<u64, u32> {
 mod send;
 pub(super) use send::stop;
 pub(crate) use send::timer_signal;
-pub use send::{pid_signal, send, shutdown_init, terminal_signal};
+pub use send::{send, shutdown_init, terminal_signal};

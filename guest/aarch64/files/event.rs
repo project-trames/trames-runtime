@@ -249,10 +249,6 @@ impl Sources {
                 s.events(mask)
             }
             Object::Fs(_) => (0, none),
-            Object::Pid(h) => {
-                self.track(&h.0.notify);
-                h.0.identity.poll(mask)
-            }
             Object::Watch(w) => w.events(self, mask),
             Object::Event(c) => {
                 self.track(&c.notify);

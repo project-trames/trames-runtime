@@ -30,6 +30,8 @@
 
 [第 421 批退出期间的内存请求](../validation/common-kernel-session-mm-retirement-20261218.md)。通用 Session 按仍在使用的地址空间交接请求。原超时用例在四核 HVF、KVM、WHPX 共通过 16 次，Hosted 通过一次，另有 197 项 ARM64 Guest 回归通过。
 
+[第 422 批进程与线程生命周期](../validation/common-kernel-session-lifecycle-20261218.md)。生产 Session 接管进程、pidfd、等待和调度探针，HVF 通过 50 项，KVM 与 WHPX 各通过 48 项。原 gVisor 的 5 个线程用例在两种部署下显式启用后均通过，默认运行仍跳过。旧板独占 Rust 文件剩 112 个。
+
 ### 第 402–414 批的执行依据
 
 第 381–402 批已在四种虚拟化环境启动原 Session。以下是第 402 批自省时确定的任务。未完成的旧板清理、兼容性和产品验收继续纳入后续批次。
@@ -322,6 +324,8 @@
 [第 420 批自省与 421–440 批目标](../validation/common-kernel-review-420-20261218.md)。相同 245 项 ARM64 gVisor 用例中，当前 Hosted 通过 238 项，Guest 通过 237 项，均跳过 7 项。Guest 另有 1 项多核退出等待超时。先修退出停顿，再推进低内存回收、多线程换页和旧板清理。
 
 [第 421 批退出期间的内存请求](../validation/common-kernel-session-mm-retirement-20261218.md)。通用 Session 按仍在使用的地址空间交接请求。原超时用例在四核 HVF、KVM、WHPX 共通过 16 次，Hosted 通过一次，另有 197 项 ARM64 Guest 回归通过。
+
+[第 422 批进程与线程生命周期](../validation/common-kernel-session-lifecycle-20261218.md)。生产 Session 接管进程、pidfd、等待和调度探针，HVF 通过 50 项，KVM 与 WHPX 各通过 48 项。原 gVisor 的 5 个线程用例在两种部署下显式启用后均通过，默认运行仍跳过。旧板独占 Rust 文件剩 112 个。
 
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 

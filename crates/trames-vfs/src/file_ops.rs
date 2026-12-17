@@ -683,6 +683,9 @@ impl Vfs {
             position.value = position.value.saturating_add(count as u64);
             return Ok(count);
         }
+        if matches!(o.control, Some(events::SharedControl::Pid(_))) {
+            return Err(Errno(22));
+        }
         let node = o.node.clone().ok_or(Errno(29))?;
         self.pseudo_immutable(&node).map_err(|e| {
             // proc_reg_write returns EIO when the entry has no write operation.
@@ -937,6 +940,9 @@ impl Vfs {
         if let Some(data) = self.cgroup_read(&o, offset, count)? {
             o.notify_read(&data);
             return Ok(data);
+        }
+        if matches!(o.control, Some(events::SharedControl::Pid(_))) {
+            return Err(Errno(22));
         }
         let node = o.data_node().ok_or(Errno(29))?;
         let n = node.borrow();

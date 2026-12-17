@@ -83,7 +83,6 @@ impl Query {
         let (magic, device) = match &files.slot(args[0] as u32)?.open.object {
             Object::Node(id) => return Ok(query.node(files, *id)),
             Object::Info(info) => return Ok(query.node(files, info.dir)),
-            Object::Pid(_) => (0x50494446, 10),
             Object::Pipe(_) => (statfs::PIPE, 6),
             Object::Stream(_) => (statfs::PIPE, 3),
             Object::Socket(_) => (statfs::SOCKET, 8),

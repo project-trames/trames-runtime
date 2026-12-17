@@ -4,11 +4,19 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from resident import (TRACEE_WAIT, add_executables, capture, digest, group_timeout,
+from resident import (TRACEE_WAIT, add_executables, capture, command, digest, group_timeout,
                       groups, select, split_xml)
 
 
 class ResidentTests(unittest.TestCase):
+    def test_userspace_abi_is_explicit_and_keeps_the_same_selection(self):
+        normal = command('pidfd', ['T.A', 'T.B'], 1024)
+        diagnostic = command('pidfd', ['T.A', 'T.B'], 1024, test_on_gvisor=True)
+        self.assertIn('unset TEST_ON_GVISOR', normal[2])
+        self.assertNotIn('export TEST_ON_GVISOR=', normal[2])
+        self.assertIn('export TEST_ON_GVISOR=trames', diagnostic[2])
+        self.assertEqual(normal[3:], diagnostic[3:])
+
     def test_native_deadlines_are_preserved_across_groups(self):
         args = SimpleNamespace(timeout=30, suite_timeouts={})
         self.assertEqual(group_timeout(args, 'mmap_eternal', ['MmapEternalTest.PageTableLeak']), 1800)

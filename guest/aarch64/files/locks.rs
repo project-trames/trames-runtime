@@ -18,7 +18,6 @@ use trames_kernel::files::locks::{
 enum Key {
     Node(u64, u64),
     Pipe(usize),
-    Pid(u32),
     Anonymous(usize),
 }
 
@@ -122,7 +121,6 @@ impl Files {
                     .map_or_else(|| self.root.number(*id), |c| c.inode),
             ),
             Object::Pipe(end) => Key::Pipe(Rc::as_ptr(&end.pipe) as usize),
-            Object::Pid(handle) => Key::Pid(handle.0.identity.pid),
             _ => Key::Anonymous(open as *const _ as usize),
         }
     }

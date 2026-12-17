@@ -1,5 +1,7 @@
 # AArch64 Guest 外部命令、子进程与 SIGCHLD
 
+> 历史记录。相关探针已于[第 422 批](common-kernel-session-lifecycle-20261218.md)迁到生产 Session。下文命令对应当时版本。
+
 [通用内核计划](../roadmap/trames-kernel-tramix-20261213.md#guest-内核同步与互斥锁) · 2026-12-14
 
 ## 验证范围

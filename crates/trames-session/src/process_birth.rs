@@ -473,12 +473,21 @@ impl Birth {
         // executor. Joined/bootstrap callers use the same short transaction.
         // Fork Files first: only CLONE_FILES children share the returned descriptor.
         let pidfd = if let Some(pidfd_address) = plan.pidfd {
-            let target = child.wait_event.pidfd(id);
+            // A thread shares the leader's process wait event. Its pidfd
+            // instead follows the TID through exit, tracing and exec.
+            let (target, flags) = if threaded {
+                (
+                    child.signals.io.birth_thread_pidfd(id),
+                    trames_vfs::PIDFD_THREAD,
+                )
+            } else {
+                (child.wait_event.pidfd(id), 0)
+            };
             let slot = p
                 .linux
                 .vfs
                 .descriptor_factory()
-                .reserve_pidfd(target.clone(), 0)?;
+                .reserve_pidfd(target.clone(), flags)?;
             p.memory
                 .write(pidfd_address, &slot.number().to_le_bytes())
                 .map_err(|_| Errno(14))?;
@@ -640,6 +649,58 @@ mod tests {
         assert_eq!(birth.ids.created(), created);
         drop(occupied);
         assert!(birth.capacity.reserve().is_some());
+    }
+
+    #[test]
+    fn clone_thread_pidfd_rolls_back_copy_fault_and_observes_only_its_tid() {
+        let kernel = super::super::tests::kernel();
+        let mut parent = super::super::tests::admitted_process(&kernel);
+        kernel.publish_task(1, &parent);
+        let birth = Birth::capture(&kernel);
+        let leader = parent.wait_event.pidfd(1);
+        let flags = 0x11f00u64; // THREAD | PIDFD | VM | FS | FILES | SIGHAND
+        parent.memory.write(0x1000, &[0; 88]).unwrap();
+        parent
+            .memory
+            .write_array(0x1000, flags.to_le_bytes())
+            .unwrap();
+        parent
+            .memory
+            .write_array(0x1008, 1u64.to_le_bytes())
+            .unwrap();
+        let args = [0x1000, 88, 0, 0, 0, 0];
+        assert!(matches!(
+            birth.clone_entry(1, &mut parent, 435, args),
+            Err(Errno(14))
+        ));
+        parent
+            .memory
+            .write_array(0x1008, 0x1800u64.to_le_bytes())
+            .unwrap();
+        let child = birth.clone_entry(1, &mut parent, 435, args).unwrap();
+        let fd = read_u32(&parent.memory, 0x1800).unwrap();
+        assert_eq!(fd, 3);
+        let (target, status) = parent
+            .linux
+            .vfs
+            .fd_flags_snapshot()
+            .pidfd_flags(fd)
+            .unwrap();
+        assert_eq!(status & trames_vfs::PIDFD_THREAD, trames_vfs::PIDFD_THREAD);
+        assert_eq!(target.pid(), child.id);
+        assert!(!target.exited());
+        assert_ne!(leader.wait_key(), target.wait_key());
+        let (shared, _) = child
+            .process
+            .linux
+            .vfs
+            .fd_flags_snapshot()
+            .pidfd(fd)
+            .unwrap();
+        assert!(Arc::ptr_eq(&shared, &target));
+        child.process.signals.io.exit();
+        assert!(target.exited());
+        assert!(!leader.exited());
     }
 
     #[test]

@@ -36,13 +36,17 @@ def capture(data):
     return data[:header.start()], code, body[:out], body[out:]
 
 
-def check(monitor, ram, expected):
+def run_capture(monitor, ram):
     run = subprocess.run([monitor, ram, '--capture'], capture_output=True, timeout=25)
     if run.returncode:
         raise ValueError((run.returncode, run.stdout[:600], run.stderr[:600]))
-    header, code, out, err = capture(run.stdout)
+    return capture(run.stdout), run.stderr
+
+
+def check(monitor, ram, expected):
+    (header, code, out, err), monitor_err = run_capture(monitor, ram)
     if (out, err, code) != expected:
-        raise ValueError((code, len(out), len(err), out[:240], err[:240], run.stderr[:320]))
+        raise ValueError((code, len(out), len(err), out[:240], err[:240], monitor_err[:320]))
     return header.decode().splitlines()[-1]
 
 

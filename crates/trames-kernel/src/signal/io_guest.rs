@@ -311,7 +311,9 @@ impl IoRoutes {
             vec![if accepted.thread {
                 vec![task]
             } else {
-                self.directory.tasks(1, global)
+                // PIDFD_SIGNAL_THREAD_GROUP on a thread descriptor selects
+                // the group of the retained task, even for a non-leader TID.
+                self.directory.tasks(1, task.tgid())
             }]
         };
         self.deliver_signal(source, sig, accepted.thread, groups, user)

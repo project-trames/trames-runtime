@@ -4,20 +4,31 @@
 enum {
     nr_19 = 290, nr_20 = 291, nr_21 = 233, nr_22 = 281, // eventfd2, epoll
     nr_23 = 32, nr_25 = 72, nr_29 = 16, nr_33 = 259, // dup, fcntl, ioctl, mknodat
+    nr_30 = 251, nr_31 = 252, // ioprio_set, ioprio_get
     nr_44 = 138, nr_56 = 257, nr_57 = 3, nr_59 = 293, // fstatfs, openat, close, pipe2
     nr_62 = 8, nr_63 = 0, nr_64 = 1, nr_65 = 19, nr_66 = 20, nr_67 = 17,
+    nr_61 = 217, nr_68 = 18, nr_74 = 289, nr_79 = 262,
     nr_73 = 271, nr_76 = 275, nr_77 = 276, nr_78 = 267, // ppoll, splice, tee, readlinkat
     nr_46 = 77, nr_47 = 285, // ftruncate, fallocate
     nr_80 = 5, nr_84 = 277, nr_93 = 60, nr_101 = 35, // fstat, sync_file_range, exit, nanosleep
+    nr_94 = 231, nr_95 = 247, nr_97 = 272, nr_98 = 202, // exit_group, waitid, unshare, futex
+    nr_102 = 36, nr_103 = 38, // getitimer, setitimer
     nr_113 = 228, // clock_gettime
+    nr_118 = 142, nr_119 = 144, nr_120 = 145, nr_121 = 143,
     nr_122 = 203, nr_123 = 204, // sched_setaffinity, sched_getaffinity
+    nr_125 = 146, nr_126 = 147, nr_127 = 148,
+    nr_131 = 234, nr_136 = 127, nr_137 = 128, // tgkill, rt_sigpending, rt_sigtimedwait
+    nr_140 = 141, nr_141 = 140, nr_146 = 105, nr_154 = 109,
+    nr_160 = 63, nr_164 = 160, nr_166 = 95, nr_173 = 110, nr_178 = 186,
     nr_168 = 309, // getcpu
     nr_129 = 62, nr_134 = 13, nr_135 = 14, nr_172 = 39, // kill, rt_sigaction, rt_sigprocmask, getpid
     nr_198 = 41, nr_199 = 53, nr_200 = 49, nr_201 = 50, nr_202 = 43, nr_203 = 42, nr_204 = 51,
     nr_211 = 46, nr_212 = 47, // sendmsg, recvmsg
     nr_215 = 11, nr_220 = 56, nr_222 = 9, nr_226 = 10, nr_233 = 28,
+    nr_221 = 59, nr_274 = 314, nr_275 = 315, // execve, sched_setattr, sched_getattr
     nr_260 = 61, nr_261 = 302, nr_279 = 319, // wait4, prlimit64, memfd_create
     nr_425 = 425, nr_426 = 426, nr_427 = 427, nr_435 = 435, nr_437 = 437,
+    nr_424 = 424, nr_434 = 434, nr_438 = 438, // pidfds
 };
 static inline long amd64_call(long n, word a, word b, word c, word d, word e, word f) {
     register word r10 asm("r10") = d, r8 asm("r8") = e, r9 asm("r9") = f;

@@ -241,7 +241,9 @@ const OPEN_ONLY_FLAGS: u32 = O_CREAT | 0x80 | 0x100 | O_TRUNC; // O_EXCL and O_N
 pub fn query_fd_flags(flags: u32, command: u64) -> Result<u64> {
     match command {
         1 => Ok(u64::from(flags & O_CLOEXEC != 0)),
-        3 => Ok((flags & !(O_CLOEXEC | OPEN_ONLY_FLAGS)) as u64),
+        // File creation bits are stripped when opening a pathname. O_EXCL
+        // shares its value with the persistent status bit PIDFD_THREAD.
+        3 => Ok((flags & !O_CLOEXEC) as u64),
         _ => Err(Errno(22)),
     }
 }

@@ -3,7 +3,7 @@
 //! records: a retired child can retain its PID well past slot reuse.
 use super::*;
 use trames_kernel::signal::{
-    send::{queued, PidScope, SendInput},
+    send::{queued, SendInput},
     Info,
 };
 
@@ -222,36 +222,10 @@ pub fn send(number: u32, args: [u64; 6]) -> Result<u64, u32> {
     route(scope, target, a[1 + offset] as u32, user)
 }
 
-pub fn pid_signal(
-    target: &files::pidfd::Target,
-    scope: PidScope,
-    thread_file: bool,
-    sig: u32,
-    user: Option<[u8; 48]>,
-) -> Result<u64, u32> {
-    let id = target.identity.pid;
-    if let Some(ref info) = user {
-        scope.check(info, sig, current().tid == id)?;
-    }
-    // A process group can outlive its original leader. Group 1 must
-    // never be expressed as kill(-1), which would broadcast instead.
-    let (scope, pid) = if scope == PidScope::Group {
-        (Scope::Group, id)
-    } else if target.identity.reaped() {
-        return Err(3);
-    } else if scope.thread(thread_file) {
-        (Scope::Thread(None), id)
-    } else {
-        (Scope::Process, target.tgid)
-    };
-    route(scope, pid as i32, sig, user)
-}
-
 #[derive(Clone, Copy)]
 enum Scope {
     Thread(Option<u32>),
     Process,
-    Group,
 }
 
 fn route(scope: Scope, target: i32, sig: u32, user: Option<[u8; 48]>) -> Result<u64, u32> {
@@ -275,9 +249,7 @@ fn route(scope: Scope, target: i32, sig: u32, user: Option<[u8; 48]>) -> Result<
     // live task slot. A successful existence test cannot signal a new owner.
     for child in f.children.iter().flatten().filter(|c| c.record.exited) {
         let id = child.record.id;
-        let matched = if matches!(scope, Scope::Group) {
-            child.record.group == target as u32
-        } else if let Scope::Thread(owner) = scope {
+        let matched = if let Scope::Thread(owner) = scope {
             target as u32 == id && owner.is_none_or(|p| p == id)
         } else {
             match target {
@@ -314,15 +286,11 @@ fn route(scope: Scope, target: i32, sig: u32, user: Option<[u8; 48]>) -> Result<
                 continue;
             }
             visited |= 1 << bank;
-            let matches = if matches!(scope, Scope::Group) {
-                pgid == target as u32
-            } else {
-                match target {
-                    -1 => pid != 1 && pid != caller.tgid,
-                    0 => pgid == group,
-                    n if n < 0 => pgid == n.unsigned_abs(),
-                    n => pid == n as u32,
-                }
+            let matches = match target {
+                -1 => pid != 1 && pid != caller.tgid,
+                0 => pgid == group,
+                n if n < 0 => pgid == n.unsigned_abs(),
+                n => pid == n as u32,
             };
             if !matches {
                 continue;

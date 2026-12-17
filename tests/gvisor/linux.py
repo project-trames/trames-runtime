@@ -26,7 +26,10 @@ from run import (PEER_SUITES, SINGLE_CASE_SUITES, TRACEE_WAIT, UPSTREAM_WAIT_TIM
 HERE = Path(__file__).resolve().parent
 
 
-def retry_selection(suites, inventory, previous, rows, platform, runner_sha256):
+def retry_selection(suites, inventory, previous, rows, platform, runner_sha256, *, test_on_gvisor=False):
+    from compare import userspace_abi
+    if userspace_abi(previous) != test_on_gvisor:
+        raise ValueError('Retry upstream ABI mode differs')
     current_hashes = {g['suite']: g['sha256'] for g in inventory['groups']}
     if previous['platform'] != platform or any(current_hashes.get(s['name']) != s['sha256'] for s in previous['suites']):
         raise ValueError('Retry platform or test binaries differ')
@@ -59,6 +62,8 @@ def main():
     p.add_argument('--case-filter', help='Colon-separated fnmatch patterns for explicit diagnostic selection')
     p.add_argument('--retry-failed-from', type=Path, help='Retry only nonpassing/non-skipped cases from a complete matching run')
     a = p.parse_args()
+    if a.platform == 'native' and a.test_on_gvisor:
+        p.error('the userspace-kernel ABI mode only applies to Trames')
     if a.platform == 'kvm' and not a.runner: p.error('KVM requires --runner')
     if a.chunk_size < 1: p.error('chunk size must be positive')
     binaries, rootfs, out = a.binaries.resolve(), a.rootfs.resolve(), a.output.resolve()
@@ -75,7 +80,8 @@ def main():
         from compare import checked_results
         previous, prior_rows = checked_results(a.retry_failed_from)
         suites = retry_selection(suites, inventory, previous, prior_rows, a.platform,
-                                 digest(a.runner.resolve()) if a.runner else None)
+                                 digest(a.runner.resolve()) if a.runner else None,
+                                 test_on_gvisor=a.test_on_gvisor)
     fingerprint=hashlib.sha256()
     for path in sorted(rootfs.rglob('*')):
         fingerprint.update(str(path.relative_to(rootfs)).encode()+b'\0')

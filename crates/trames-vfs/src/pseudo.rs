@@ -1981,6 +1981,8 @@ impl Vfs {
             Some((0x444d4142, 16))
         } else if o.namespace_resource.is_some() {
             Some((0x6e736673, 17))
+        } else if matches!(o.control, Some(events::SharedControl::Pid(_))) {
+            Some((statfs::PIDFS, pidfd::PIDFS_DEVICE))
         } else if o.anonymous.is_some() {
             Some((statfs::ANON_INODE, 16))
         } else if o.socket.is_some() || o.local.is_some() {

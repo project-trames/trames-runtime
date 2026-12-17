@@ -47,12 +47,13 @@ def add_executables(root, files):
     return root, hashes
 
 
-def command(suite, cases, nofile):
+def command(suite, cases, nofile, *, test_on_gvisor=False):
     # Export actual GTest XML after the child has closed the file. Keep the
     # child's status and output separate, including binary stdout and stderr.
     work = '/tmp/gvisor'
     xml = work + '/result.xml'
-    wrapper = f'ulimit -Sn {nofile}; rc=0; ' + guest_wrapper(suite, pid2=True, mount_fusectl=True)
+    wrapper = f'ulimit -Sn {nofile}; rc=0; ' + guest_wrapper(
+        suite, pid2=True, mount_fusectl=True, test_on_gvisor=test_on_gvisor)
     wrapper += (' || rc=$?; if [ -f ' + xml + ' ]; then '
                 'n=$(wc -c < ' + xml + '); cat ' + xml + '; '
                 'printf "\\nTRAMES-XML %s\\n" "$n"; fi; exit "$rc"')
@@ -173,6 +174,8 @@ def main():
         parser.add_argument('--' + key, type=Path, required=True)
     parser.add_argument('--backend', choices=['hvf', 'kvm', 'whpx'], required=True)
     parser.add_argument('--suite', action='append')
+    parser.add_argument('--test-on-gvisor', action='store_true',
+                        help='Run a separate diagnostic in the upstream userspace-kernel ABI mode')
     parser.add_argument('--exec-file', action='append', default=[], metavar='/GUEST=HOST')
     parser.add_argument('--suite-timeout', action='append', default=[], metavar='SUITE=SECONDS')
     parser.add_argument('--chunk-size', type=int, default=1)
@@ -226,7 +229,7 @@ def main():
         rootfs_sha256=digest(args.rootfs), helper_sha256=hashes, extra_files_sha256=extra,
         suite_timeouts=args.suite_timeouts, upstream_wait_timeouts=UPSTREAM_WAIT_TIMEOUTS,
         memory_mib=args.memory_mib, timeout=args.timeout, chunk_size=args.chunk_size,
-        test_on_gvisor=False, process_context='pid2', fresh_vm=True,
+        test_on_gvisor=args.test_on_gvisor, process_context='pid2', fresh_vm=True,
         fixture_limits=['no host PTY or external networking fixture']))
     rows = []
     with tempfile.TemporaryDirectory() as tmp:
@@ -244,7 +247,8 @@ def main():
                     group = [dict(suite=name, case=c, status='fixture_failed',
                                   messages=['no host PTY'], code=None, seconds=0) for c in cases]
                 else:
-                    image = launch(files, command(name, cases, nofile), ['PATH=/bin:/usr/bin', 'HOME=/'], b'')
+                    argv = command(name, cases, nofile, test_on_gvisor=args.test_on_gvisor)
+                    image = launch(files, argv, ['PATH=/bin:/usr/bin', 'HOME=/'], b'')
                     group = run_group(args, ram, stem, image, name, cases)
                 rows.extend(group)
                 print(name, len(rows), dict(Counter(r['status'] for r in group)), flush=True)

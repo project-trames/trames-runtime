@@ -4,9 +4,7 @@
 use super::{memory, schedule, smp};
 use core::convert::Infallible;
 mod prctl;
-mod scheduling;
 pub use prctl::prctl;
-pub use scheduling::placement;
 mod credentials;
 pub(crate) mod keys;
 pub use credentials::{credential, group_count, inspect, inspect_proc, ExecIdentity, MAX_GROUPS};
