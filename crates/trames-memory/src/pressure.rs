@@ -1028,6 +1028,16 @@ impl Memory {
         pressure.register_report(&self.memory_report());
         pressure
     }
+    pub(super) fn record_pressure_scan(&self, inspected: u64) {
+        if let Some(pressure) = self
+            .account
+            .total
+            .as_ref()
+            .and_then(|total| total.pressure.get())
+        {
+            pressure.scans.fetch_add(inspected, Ordering::Relaxed);
+        }
+    }
     pub(super) fn scan_pressure_pages(&self) -> u64 {
         let Some(pressure) = self
             .account

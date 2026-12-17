@@ -1,0 +1,6 @@
+run,complete,firefox_signal,pgscan_direct,pgsteal_direct,psi_memory_full_us,all_ms,wheel_ms,requested_images,checkpoints,checkpoint_us,targets,checked,retired,empty,cache_passes,cache_us,discards,untracked,candidates,fallback,fallback_checks,contention,allocation,deferred
+targeted,False,SIGKILL,15826000,384129,34121761,,,80,,,,,,,,,,,,,,,,
+normal424,True,,0,0,0,488,9.493625000000172,216,,,,,,,,,,,,,,,,
+maptrace,False,SIGKILL,11688181,306980,30637199,,,60,1348,3261597,502445,11381201,1077877,1,8933,16850947,304897,40,2722287,333,10878772,316,0,1348
+blocks,False,SIGKILL,1000551,103884,5639407,,,33,,,,,,,,,,,,,,,,
+healthy,True,,0,0,0,502,25.71056249999959,216,,,,,,,,,,,,,,,,

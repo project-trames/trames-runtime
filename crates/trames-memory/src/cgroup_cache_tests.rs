@@ -7,10 +7,15 @@ struct CachePage {
     owners: MappedResidents,
     bytes: Arc<SharedPage>,
     identity: u64,
+    group: Option<Arc<MemoryCgroup>>,
 }
 impl CachePage {
     fn new() -> Arc<Self> {
+        Self::owned_by(None)
+    }
+    fn owned_by(group: Option<Arc<MemoryCgroup>>) -> Arc<Self> {
         Arc::new(Self {
+            group,
             owners: Default::default(),
             bytes: Arc::new(SharedPage::new([9; PAGE_SIZE as usize])),
             identity: crate::new_backing_identity(),
@@ -18,10 +23,12 @@ impl CachePage {
     }
 }
 impl PageBacking for CachePage {
-    fn reclaimed(&self, _: &MemoryCgroup) -> bool {
+    fn reclaimed(&self, group: &MemoryCgroup) -> bool {
         // Simulate a provider retaining the last eviction's owner across
         // a refault. Only the invalidated charges should be retired.
-        true
+        self.group
+            .as_ref()
+            .is_none_or(|owner| owner.is_within(group))
     }
     fn mapped_residents(&self) -> Option<&MappedResidents> {
         Some(&self.owners)
@@ -96,6 +103,8 @@ fn joined_eviction_releases_all_old_aliases_without_rebuilding_unrelated_frames(
             )
             .unwrap();
     }
+    memory.set_total_limit(1 << 28).unwrap();
+    let pressure = memory.memory_pressure(None);
     let backend = Arc::new(Backend::default());
     memory.set_execution_state(backend.clone());
     let mut registry = crate::parallel::Registry::default();
@@ -115,6 +124,7 @@ fn joined_eviction_releases_all_old_aliases_without_rebuilding_unrelated_frames(
     memory.commit_parallel().unwrap();
     assert!(memory.activate_proc_reads() && wait.ready());
     assert!(backend.0.replace(Vec::new()).is_empty());
+    assert_eq!(pressure.scanned_pages(), 0);
     let view = memory.parallel_view(&mut registry).unwrap();
     assert_eq!(
         registry.metrics.full_rebuilds, 1,
@@ -123,11 +133,15 @@ fn joined_eviction_releases_all_old_aliases_without_rebuilding_unrelated_frames(
     drop(view);
     memory.commit_parallel().unwrap();
 
+    // Peers in this test binary can advance the process-wide backing
+    // revision during the preceding no-op. Measure this eviction alone.
+    let updates = registry.metrics.incremental_updates;
     assert!(cache.owners.mark_reclaimed());
     cache.owners.invalidate_evicted_cache();
     assert_eq!(memory.resident_bytes(), PAGE_SIZE as usize);
     let wait = group.release_mappings(PAGE_SIZE as usize).unwrap();
     assert!(memory.activate_proc_reads() && wait.ready());
+    assert_eq!(pressure.scanned_pages(), 3);
     assert_eq!(
         backend.0.replace(Vec::new()),
         vec![
@@ -137,7 +151,7 @@ fn joined_eviction_releases_all_old_aliases_without_rebuilding_unrelated_frames(
     );
     let view = memory.parallel_view(&mut registry).unwrap();
     assert_eq!(registry.metrics.full_rebuilds, 1);
-    assert_eq!(registry.metrics.incremental_updates, 1);
+    assert_eq!(registry.metrics.incremental_updates - updates, 1);
     for n in 0..4 {
         assert_eq!(view.read_array::<1>(BASE + n * PAGE_SIZE).unwrap(), [9]);
     }
@@ -156,6 +170,7 @@ fn joined_eviction_releases_all_old_aliases_without_rebuilding_unrelated_frames(
         "only the newer eviction can revoke a mapping"
     );
     assert_eq!(memory.resident_bytes(), 3 * PAGE_SIZE as usize);
+    assert_eq!(pressure.scanned_pages(), 4);
 }
 
 #[test]
@@ -360,5 +375,102 @@ fn a_first_access_private_write_accounts_for_both_cache_and_cow_storage() {
         assert_eq!(group.current(), PAGE_SIZE as usize);
         drop(cache);
         assert_eq!(group.current(), 0);
+    }
+}
+
+#[test]
+fn eviction_hints_survive_other_groups_and_follow_moved_aliases() {
+    let group = MemoryCgroup::new(None);
+    let unrelated = MemoryCgroup::new(None);
+    let target = Arc::new(CgroupMemoryTarget::default());
+    let _scope = target.scope();
+    target.set(Some(group.clone()));
+    let cache = CachePage::owned_by(Some(group.clone()));
+    let mut memory = mapped(&cache, true);
+    memory.set_total_limit(1 << 28).unwrap();
+    let pressure = memory.memory_pressure(None);
+    let report = memory.memory_report();
+    report.bind_read_waker(Arc::new(|_| {}));
+    unrelated.register_reclaimer(&(report.0.clone() as Arc<dyn CgroupReclaim>));
+    assert_eq!(memory.read_array::<1>(BASE).unwrap(), [9]);
+    let moved = BASE + 10 * PAGE_SIZE;
+    memory
+        .remap(BASE, PAGE_SIZE, moved, PAGE_SIZE, true)
+        .unwrap();
+    assert_eq!(memory.read_array::<1>(moved).unwrap(), [9]);
+    assert!(cache.owners.mark_reclaimed());
+    cache.owners.invalidate_evicted_cache();
+    let stale = memory.frames[memory.pages[&moved]]
+        .as_ref()
+        .unwrap()
+        .charge
+        .clone();
+    assert!(stale.evicted());
+    for (i, controller) in [&unrelated, &group].into_iter().enumerate() {
+        let wait = controller.release_mappings(PAGE_SIZE as usize).unwrap();
+        assert!(memory.activate_proc_reads() && wait.ready());
+        let current = &memory.frames[memory.pages[&moved]].as_ref().unwrap().charge;
+        assert_eq!(Arc::ptr_eq(&stale, current), i == 0);
+        assert_eq!(pressure.scanned_pages(), 1 + i as u64);
+    }
+}
+
+#[test]
+fn stale_target_cannot_revoke_reused_address_or_private_copy() {
+    let group = MemoryCgroup::new(None);
+    let target = Arc::new(CgroupMemoryTarget::default());
+    let _scope = target.scope();
+    target.set(Some(group.clone()));
+    let cache = CachePage::new();
+    let mut memory = mapped(&cache, true);
+    let report = memory.memory_report();
+    report.bind_read_waker(Arc::new(|_| {}));
+    assert_eq!(memory.read_array::<1>(BASE).unwrap(), [9]);
+    assert!(cache.owners.mark_reclaimed());
+    cache.owners.invalidate_evicted_cache();
+    memory.unmap(BASE, PAGE_SIZE).unwrap();
+    let next = CachePage::new();
+    memory
+        .map_backed(BASE, vec![next.clone()], false, Permissions::RW, false)
+        .unwrap();
+    memory.write(BASE, &[47]).unwrap();
+    let wait = group.release_mappings(PAGE_SIZE as usize).unwrap();
+    assert!(memory.activate_proc_reads() && wait.ready());
+    assert_eq!(memory.read_array::<1>(BASE).unwrap(), [47]);
+    let mut original = [0];
+    next.bytes.copy_read(0, &mut original);
+    assert_eq!(original, [9]);
+}
+
+#[test]
+fn one_eviction_inspects_only_its_alias_in_a_populated_address_space() {
+    let group = MemoryCgroup::new(None);
+    let target = Arc::new(CgroupMemoryTarget::default());
+    let _scope = target.scope();
+    target.set(Some(group.clone()));
+    let cache = CachePage::new();
+    let mut memory = mapped(&cache, true);
+    memory.set_total_limit(1 << 28).unwrap();
+    let pressure = memory.memory_pressure(None);
+    let report = memory.memory_report();
+    report.bind_read_waker(Arc::new(|_| {}));
+
+    let count = 2048;
+    memory
+        .map(BASE + PAGE_SIZE, count * PAGE_SIZE, Permissions::RW)
+        .unwrap();
+    for n in 1..=count {
+        memory.write(BASE + n * PAGE_SIZE, &[37]).unwrap();
+    }
+    assert_eq!(memory.read_array::<1>(BASE).unwrap(), [9]);
+    assert_eq!(memory.resident_bytes() as u64, (count + 1) * PAGE_SIZE);
+    assert!(cache.owners.mark_reclaimed());
+    cache.owners.invalidate_evicted_cache();
+    let wait = group.release_mappings(PAGE_SIZE as usize).unwrap();
+    assert!(memory.activate_proc_reads() && wait.ready());
+    assert_eq!(pressure.scanned_pages(), 1);
+    assert_eq!(memory.resident_bytes() as u64, count * PAGE_SIZE);
+    for n in 1..=count {
+        assert_eq!(memory.read_array::<1>(BASE + n * PAGE_SIZE).unwrap(), [37]);
     }
 }

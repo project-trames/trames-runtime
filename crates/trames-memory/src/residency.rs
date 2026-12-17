@@ -61,6 +61,7 @@ pub(super) struct Account {
     reclaimer: trames_shared::state::Catalog<Reclaimers>,
     reclaim_identity: u64,
     reclaim_epoch: AtomicU64,
+    pub(super) targets: crate::cgroup_memory::reclaim::Targets,
 }
 impl Account {
     // Guest region ownership and first-touch accounting can both return a
@@ -228,6 +229,7 @@ impl Account {
             reclaimer: Default::default(),
             reclaim_identity: crate::new_backing_identity(),
             reclaim_epoch: AtomicU64::new(0),
+            targets: Default::default(),
         })
     }
     fn fork(&self) -> Arc<Self> {
@@ -242,6 +244,7 @@ impl Account {
             reclaimer: Default::default(),
             reclaim_identity: crate::new_backing_identity(),
             reclaim_epoch: AtomicU64::new(0),
+            targets: Default::default(),
         })
     }
     fn take(&self, bytes: usize) -> Result<(), MemoryError> {
@@ -302,7 +305,9 @@ pub(super) struct Charge {
 struct Ownership {
     physical: Option<Arc<crate::cgroup_memory::PhysicalCharge>>,
     native: Option<(Arc<crate::cgroup_memory::NativeCharge>, usize)>,
-    cache: Option<(Arc<crate::cgroup_memory::SharedCharge>, bool)>,
+    // Virtual addresses are page aligned. Keep MAP_PRIVATE in the low
+    // bit so the existing cache link still occupies two words.
+    cache: Option<(Arc<crate::cgroup_memory::SharedCharge>, u64)>,
 }
 impl Charge {
     pub(super) fn fresh(&self) -> Arc<Self> {
@@ -524,12 +529,21 @@ impl Charge {
     pub(super) fn read_ready(&self) -> bool {
         self.state.load().read_ready()
     }
+    pub(super) fn observe_untracked(&self) {
+        self.account.targets.require_scan();
+    }
+    fn publish_eviction(&self, base: u64) {
+        self.account.targets.push(base);
+        self.account.reclaim_epoch.fetch_add(1, Ordering::Release);
+    }
     pub(super) fn attach_cache(
         &self,
         cache: Arc<crate::cgroup_memory::SharedCharge>,
         private: bool,
+        base: u64,
     ) {
-        let mut next = Some((cache, private));
+        debug_assert!(base.is_multiple_of(PAGE_SIZE));
+        let mut next = Some((cache, base | u64::from(private)));
         let old = self.ownership.edit(|owner| {
             let prev = core::mem::replace(&mut owner.cache, next.take());
             let old = if self.resident() {
@@ -544,6 +558,10 @@ impl Charge {
             (prev, old)
         });
         drop(old);
+        // mremap and account rebinding can move an already stale alias.
+        if self.evicted() {
+            self.publish_eviction(base);
+        }
     }
     pub(super) fn evicted(&self) -> bool {
         self.state.load() == Residency::EVICTED
@@ -553,14 +571,14 @@ impl Charge {
         cache: &Arc<crate::cgroup_memory::SharedCharge>,
         evicted: bool,
     ) {
-        let (old, released) = self.ownership.edit(|owner| {
-            if !owner
+        let (old, released, base) = self.ownership.edit(|owner| {
+            let Some((_, mapping)) = owner
                 .cache
                 .as_ref()
-                .is_some_and(|(original, _)| Arc::ptr_eq(original, cache))
-            {
-                return (None, false);
-            }
+                .filter(|(original, _)| Arc::ptr_eq(original, cache))
+            else {
+                return (None, false, None);
+            };
             let rss = matches!(
                 self.state.load(),
                 Residency::RESIDENT | Residency::PRIVATE_CACHE
@@ -568,19 +586,23 @@ impl Charge {
             // The same backing may already have new owners when the mm
             // checkpoint runs. Only the original attached charges are stale,
             // including a cold alias held by a cached execution snapshot.
-            if evicted && self.state.load() != Residency::RETIRED {
+            let base = if evicted && self.state.load() != Residency::RETIRED {
                 self.state.store(Residency::EVICTED);
-                // Publish only successful pressure discards. A later fault
-                // does not introduce another stale execution mapping.
-                self.account.reclaim_epoch.fetch_add(1, Ordering::Release);
-            } else if rss {
-                self.state.store(Residency::ABSENT);
-            }
+                Some(*mapping & !1)
+            } else {
+                if rss {
+                    self.state.store(Residency::ABSENT);
+                }
+                None
+            };
             if rss {
                 self.account.refund(PAGE_SIZE as usize);
             }
-            (owner.physical.take(), rss)
+            (owner.physical.take(), rss, base)
         });
+        if let Some(base) = base {
+            self.publish_eviction(base);
+        }
         drop(old);
         if released {
             self.account.notify_release();
@@ -649,7 +671,7 @@ impl Charge {
             }
             let first = action == Admission::FirstTouch;
             let ticket = first.then(|| Ticket::reserve(&self.account)).transpose()?;
-            let private = cache.as_ref().is_some_and(|(_, private)| *private);
+            let private = cache.as_ref().is_some_and(|(_, mapping)| *mapping & 1 != 0);
             let detach = action == Admission::CopyCache || (first && private && write);
             // A first private store reaches the cache and then obtains its
             // own physical lease. Do not detach before both charges succeed.
@@ -768,6 +790,7 @@ impl Memory {
             reclaimer: Default::default(),
             reclaim_identity: crate::new_backing_identity(),
             reclaim_epoch: AtomicU64::new(0),
+            targets: Default::default(),
         }))
     }
     /// An exec address space joins the old VM's aggregate accounting domain.
@@ -790,6 +813,7 @@ impl Memory {
             reclaimer: Default::default(),
             reclaim_identity: crate::new_backing_identity(),
             reclaim_epoch: AtomicU64::new(0),
+            targets: Default::default(),
         }))
     }
     fn bind_account(&mut self, account: Arc<Account>) -> Result<(), MemoryError> {
@@ -841,6 +865,7 @@ impl Memory {
             reclaimer: Default::default(),
             reclaim_identity: crate::new_backing_identity(),
             reclaim_epoch: AtomicU64::new(0),
+            targets: Default::default(),
         }))?;
         Ok(true)
     }

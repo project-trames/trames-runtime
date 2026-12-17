@@ -34,6 +34,8 @@
 
 [第 423 批低内存追踪](../validation/common-kernel-session-pressure-trace-20261218.md)。四核 HVF 的 1 GiB Firefox 两次均因物理准入失败进入同步内存故障，第二轮与浏览器 PID 对应。每撤销一个映射别名检查约 30 和 48 个索引项，另有反复的干净缓存遍历。低内存应用仍未完成。
 
+[第 424 批按失效地址回收](../validation/common-kernel-session-targeted-reclaim-20261218.md)。通用内核在原地址空间定向检查失效映射，分块登记并发撤销。2,049 个驻留页中一次撤销只查一个地址。四核 HVF 的 2 GiB 浏览器完成，1 GiB 仍因 SIGKILL 失败。
+
 ### 第 402–414 批的执行依据
 
 第 381–402 批已在四种虚拟化环境启动原 Session。以下是第 402 批自省时确定的任务。未完成的旧板清理、兼容性和产品验收继续纳入后续批次。
@@ -330,6 +332,8 @@
 [第 422 批进程与线程生命周期](../validation/common-kernel-session-lifecycle-20261218.md)。生产 Session 接管进程、pidfd、等待和调度探针，HVF 通过 50 项，KVM 与 WHPX 各通过 48 项。原 gVisor 的 5 个线程用例在两种部署下显式启用后均通过，默认运行仍跳过。旧板独占 Rust 文件剩 112 个。
 
 [第 423 批低内存追踪](../validation/common-kernel-session-pressure-trace-20261218.md)。四核 HVF 的 1 GiB Firefox 两次均因物理准入失败进入同步内存故障，第二轮与浏览器 PID 对应。每撤销一个映射别名检查约 30 和 48 个索引项，另有反复的干净缓存遍历。低内存应用仍未完成。
+
+[第 424 批按失效地址回收](../validation/common-kernel-session-targeted-reclaim-20261218.md)。通用内核在原地址空间定向检查失效映射，分块登记并发撤销。2,049 个驻留页中一次撤销只查一个地址。四核 HVF 的 2 GiB 浏览器完成，1 GiB 仍因 SIGKILL 失败。
 
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 

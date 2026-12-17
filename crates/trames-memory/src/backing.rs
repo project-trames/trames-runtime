@@ -552,8 +552,8 @@ impl MappedResidents {
             self.1.cancel_unused();
         }
     }
-    fn attach(&self, charge: &Arc<Charge>, private: bool) {
-        charge.attach_cache(self.1.clone(), private);
+    fn attach(&self, charge: &Arc<Charge>, private: bool, base: u64) {
+        charge.attach_cache(self.1.clone(), private, base);
         self.0.edit(|owners| {
             let next = Arc::downgrade(charge);
             match owners {
@@ -592,9 +592,10 @@ pub(super) struct Backed {
     pub object: Arc<dyn PageBacking>,
     pub shared: bool,
     pub private_copy: bool,
-    // Only a cold range template carries this address. Splitting a range
-    // preserves the original provider offset even after its prefix is gone.
-    pub sparse_start: Option<u64>,
+    // A sparse template keeps the origin for provider offsets across splits.
+    // A materialized descriptor names the actual virtual alias in this mm.
+    template: bool,
+    base: u64,
     private_generation: u64,
     // An immutable kernel-output preflight may reach a truncated private page
     // before the next joined snapshot. Retain that admission for the actual
@@ -607,7 +608,8 @@ impl Clone for Backed {
             object: self.object.clone(),
             shared: self.shared,
             private_copy: self.private_copy,
-            sparse_start: self.sparse_start,
+            template: self.template,
+            base: self.base,
             private_generation: self.private_generation,
             // A fork has its own RSS account, installed by the caller. An
             // unmaterialized parent preflight is not a shared physical page.
@@ -616,26 +618,32 @@ impl Clone for Backed {
     }
 }
 impl Backed {
-    fn new(object: Arc<dyn PageBacking>, shared: bool) -> Self {
+    fn new(object: Arc<dyn PageBacking>, shared: bool, base: u64) -> Self {
         Self {
             object,
             shared,
             private_copy: false,
-            sparse_start: None,
+            template: false,
+            base,
             private_generation: 0,
             refault: Default::default(),
         }
     }
     pub(super) fn try_resolve(&mut self, base: u64) -> Result<(), MemoryError> {
-        if let Some(start) = self.sparse_start.take() {
+        if self.template {
+            let start = self.base;
             if base != start {
                 self.object = self.object.next_page((base - start) / PAGE_SIZE)?;
             }
+            self.template = false;
+            self.base = base;
         }
         Ok(())
     }
     pub(super) fn resolve(&mut self, base: u64) {
         if self.try_resolve(base).is_err() {
+            self.template = false;
+            self.base = base;
             // A provider unable to supply a mapped page faults on access.
             self.object = Arc::new(BeyondAnonymousEnd {
                 object: new_backing_identity(),
@@ -669,7 +677,7 @@ impl Backed {
             let charge = original.fresh();
             let owners = self.object.mapped_residents();
             if let Some(owners) = owners {
-                owners.attach(&charge, true);
+                owners.attach(&charge, true, self.base);
             }
             let mut prepared = Some((generation, charge.clone()));
             if self.refault.with(|slot| {
@@ -693,7 +701,12 @@ impl Backed {
     pub(super) fn attach(&self, charge: &Arc<Charge>) {
         if !self.private_copy {
             if let Some(owners) = self.object.mapped_residents() {
-                owners.attach(charge, !self.shared);
+                debug_assert!(!self.template);
+                owners.attach(charge, !self.shared, self.base);
+            } else {
+                // A provider without membership publishes no eviction hints.
+                // Preserve its original cold reclaimed(group) query.
+                charge.observe_untracked();
             }
         }
     }
@@ -899,8 +912,8 @@ impl Memory {
         shared: bool,
         mapping: Option<u64>,
     ) {
-        let mut template = Backed::new(source, shared);
-        template.sparse_start = Some(start);
+        let mut template = Backed::new(source, shared, start);
+        template.template = true;
         for (_, r) in self.anonymous.ranges.range_mut(start..end) {
             let page = Arc::make_mut(&mut r.page);
             page.backing = Some(template.clone());
@@ -1039,7 +1052,11 @@ impl Memory {
                 let frame = self.pages[&(address + i as u64 * PAGE_SIZE)];
                 let page = self.frames[frame].as_mut().expect("mapped page");
                 page.bytes = zero.clone();
-                page.backing = Some(Backed::new(object, shared_mapping));
+                page.backing = Some(Backed::new(
+                    object,
+                    shared_mapping,
+                    address + i as u64 * PAGE_SIZE,
+                ));
                 page.register_backing();
             }
         }
@@ -1461,6 +1478,9 @@ impl Memory {
             for (base, mut page) in pages {
                 page.instruction_revision = self.code_revision;
                 self.anonymous.remove(base, base + PAGE_SIZE);
+                if let Some(backing) = &mut page.backing {
+                    backing.base = base;
+                }
                 page.register_backing();
                 self.insert_owned_page(base, page);
             }
@@ -1540,6 +1560,9 @@ impl Memory {
                 .is_none_or(|b| b.object.cpu_borrow_safe())
         });
         for (i, mut page) in pages.into_iter().take(count).enumerate() {
+            if let Some(backing) = &mut page.backing {
+                backing.base = new + i as u64 * PAGE_SIZE;
+            }
             page.register_backing();
             page.instruction_revision = self.code_revision;
             let frame = self.pages[&(new + i as u64 * PAGE_SIZE)];

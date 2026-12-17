@@ -7,6 +7,112 @@ use core::{
 };
 use trames_shared::state::Catalog;
 
+// Candidates hold only addresses, never references to files, pages or tasks.
+// Grow in physical-page-sized blocks. Publishers allocate privately and join
+// the same list without ever removing another publisher's pending addresses.
+const ENTRIES: usize = (PAGE_SIZE as usize - 2 * core::mem::size_of::<usize>()) / 8;
+struct Block {
+    previous: Option<Box<Block>>,
+    len: usize,
+    bases: [u64; ENTRIES],
+}
+impl Block {
+    fn allocate() -> Option<Box<Self>> {
+        let block = Self {
+            previous: None,
+            len: 0,
+            bases: [0; ENTRIES],
+        };
+        #[cfg(target_os = "none")]
+        {
+            Box::try_new(block).ok()
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            Some(Box::new(block))
+        }
+    }
+}
+#[derive(Default)]
+struct Pending {
+    head: Option<Box<Block>>,
+    scan: bool,
+}
+impl Pending {
+    fn pop(&mut self) -> Option<Box<Block>> {
+        let mut head = self.head.take()?;
+        self.head = head.previous.take();
+        Some(head)
+    }
+    fn append(&mut self, base: u64) -> bool {
+        if self.scan {
+            return true;
+        }
+        let Some(block) = self.head.as_mut().filter(|b| b.len < ENTRIES) else {
+            return false;
+        };
+        block.bases[block.len] = base;
+        block.len += 1;
+        true
+    }
+    fn visit(mut self, mut visit: impl FnMut(u64)) {
+        // Sort each block in place. Late duplicates in another block are
+        // harmless: the original mm checks the current charge on every hit.
+        while let Some(mut block) = self.pop() {
+            let bases = &mut block.bases[..block.len];
+            bases.sort_unstable();
+            for (i, &base) in bases.iter().enumerate() {
+                if i == 0 || base != bases[i - 1] {
+                    visit(base);
+                }
+            }
+        }
+    }
+}
+impl Drop for Pending {
+    fn drop(&mut self) {
+        // Large address spaces must not recurse through the kernel stack.
+        while self.pop().is_some() {}
+    }
+}
+#[derive(Default)]
+pub(crate) struct Targets(trames_shared::state::Slot<Pending>);
+impl Targets {
+    pub(crate) fn require_scan(&self) {
+        drop(self.0.replace(Pending {
+            head: None,
+            scan: true,
+        }));
+    }
+    pub(crate) fn push(&self, base: u64) {
+        if !self.0.with(|pending| pending.append(base)) {
+            self.extend(base, Block::allocate());
+        }
+    }
+    fn extend(&self, base: u64, mut fresh: Option<Box<Block>>) {
+        self.0.with(|pending| {
+            // A peer may have supplied capacity, or the checkpoint may
+            // already have taken the previous list. Publish into the live one.
+            if pending.append(base) {
+                return;
+            }
+            if let Some(mut block) = fresh.take() {
+                block.bases[0] = base;
+                block.len = 1;
+                block.previous = pending.head.take();
+                pending.head = Some(block);
+            } else {
+                pending.scan = true;
+            }
+        });
+        // Drop an unused allocation outside the short object gate.
+    }
+    fn take(&self) -> Option<Pending> {
+        let pending = self.0.replace(Pending::default());
+        (!pending.scan).then_some(pending)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Requests(Catalog<State>);
 #[derive(Clone, Default)]
@@ -154,7 +260,9 @@ impl Memory {
         {
             return false;
         }
-        self.scan_pressure_pages();
+        let _stall = CgroupMemoryTarget::pressure_task().map(|task| task.stall());
+        let candidates = self.account.targets.take();
+        let mut inspected = 0;
         // The provider already selected how many physical pages to evict.
         // Retire every stale alias, even when several map the same allocation.
         // The requested byte count is not a count of virtual addresses.
@@ -164,13 +272,14 @@ impl Memory {
                 state.release_joined_mappings(range);
             }
         };
-        for (&base, &index) in &self.pages {
+        let mut retire = |base: u64, index: usize| {
+            inspected += 1;
             let page = self.frames[index].as_mut().unwrap();
             let Some(backing) = &page.backing else {
-                continue;
+                return;
             };
             if backing.private_copy {
-                continue;
+                return;
             }
             // Provider writeback/layout admission discarded reconstructible
             // canonical bytes first. This retires only the original mm's old
@@ -178,10 +287,14 @@ impl Memory {
             // A different mm may already have reloaded and dirtied the current
             // canonical page. Retiring this PTE does not evict that provider's
             // new bytes; provider custody and dirty writeback remain intact.
-            if (!page.charge.evicted() && backing.object.mapped_residents().is_some())
-                || !backing.object.reclaimed(group)
-            {
-                continue;
+            if !page.charge.evicted() && backing.object.mapped_residents().is_some() {
+                return;
+            }
+            if !backing.object.reclaimed(group) {
+                // Another controller may own this eviction. Its checkpoint
+                // needs the same address even if no further discard occurs.
+                self.account.targets.push(base);
+                return;
             }
             page.charge.retire_mapping();
             let charge = page.charge.fresh();
@@ -198,7 +311,19 @@ impl Memory {
             } else if let Some(previous) = run.replace(base..base + PAGE_SIZE) {
                 release(previous);
             }
+        };
+        if let Some(pages) = candidates {
+            pages.visit(|base| {
+                if let Some(&index) = self.pages.get(&base) {
+                    retire(base, index);
+                }
+            });
+        } else {
+            for (&base, &index) in &self.pages {
+                retire(base, index);
+            }
         }
+        self.record_pressure_scan(inspected);
         if let Some(last) = run {
             release(last);
             self.invalidate_translations();
@@ -215,6 +340,46 @@ impl Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn concurrent_publishers_extend_without_losing_an_eviction_or_forcing_a_scan() {
+        let targets = Targets::default();
+        let spare = Block::allocate();
+        targets.push(PAGE_SIZE);
+        targets.extend(0, spare);
+        targets.push(PAGE_SIZE);
+        let mut first = Vec::new();
+        targets.take().unwrap().visit(|base| first.push(base));
+        assert_eq!(first, [0, PAGE_SIZE]);
+
+        std::thread::scope(|scope| {
+            for lane in 0..4 {
+                let targets = &targets;
+                scope.spawn(move || {
+                    for i in 0..ENTRIES + 1 {
+                        targets.push(((i * 4 + lane) as u64) * PAGE_SIZE);
+                    }
+                });
+            }
+        });
+        let mut all = Vec::new();
+        targets.take().unwrap().visit(|base| all.push(base));
+        all.sort_unstable();
+        assert!(all
+            .into_iter()
+            .eq((0..4 * (ENTRIES as u64 + 1)).map(|i| i * PAGE_SIZE)));
+        // A failed allocation still uses capacity just published by a peer.
+        targets.push(0);
+        targets.extend(PAGE_SIZE, None);
+        let mut seen = Vec::new();
+        targets.take().unwrap().visit(|base| seen.push(base));
+        assert_eq!(seen, [0, PAGE_SIZE]);
+        targets.extend(PAGE_SIZE, None);
+        assert!(targets.take().is_none());
+        assert!(targets.take().unwrap().head.is_none());
+        targets.require_scan();
+        targets.push(PAGE_SIZE);
+        assert!(targets.take().is_none());
+    }
     fn register(memory: &Memory, group: &Arc<MemoryCgroup>) -> MemoryReport {
         let report = memory.memory_report();
         report.bind_read_waker(Arc::new(|_| {}));
