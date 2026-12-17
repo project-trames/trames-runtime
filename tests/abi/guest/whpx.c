@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Build with cl /O2 whpx.c WinHvPlatform.lib. Run with an external timeout.
 #define WIN32_LEAN_AND_MEAN
+#ifdef SESSION_STREAM
+#include <winsock2.h>
+#endif
 #include <windows.h>
 #include <WinHvPlatform.h>
 #include <stdio.h>
@@ -13,6 +16,9 @@
 
 #include "extent.h"
 #include "session.h"
+#ifdef SESSION_STREAM
+#include "session_stream.h"
+#endif
 
 struct processor {
     WHV_PARTITION_HANDLE vm;
@@ -66,15 +72,29 @@ static DWORD WINAPI execute(void *arg) {
     struct processor *p = arg;
     p->hr = WHvRunVirtualProcessor(p->vm, p->index, &p->stop, sizeof(p->stop));
     p->entries = 1;
-    while (SUCCEEDED(p->hr) && p->stop.ExitReason == WHvRunVpExitReasonX64IoPortAccess &&
-           (p->pause || p->stop.IoPortAccess.PortNumber == (p->provider && p->provider->session ? 0xf7 : 0xf6))) {
-        // Both protocols use OUT imm8, EAX. Resume after the two-byte instruction.
+    while (SUCCEEDED(p->hr) && p->stop.ExitReason == WHvRunVpExitReasonX64IoPortAccess) {
         const WHV_X64_IO_PORT_ACCESS_CONTEXT *io = &p->stop.IoPortAccess;
+        int session = p->provider && p->provider->session;
+        int length = p->stop.VpContext.InstructionLength;
+        int bell = 0;
+#ifdef SESSION_STREAM
+        bell = net_port && (io->PortNumber == 0xe0 || io->PortNumber == 0xe4);
+#endif
+        if (!bell && !p->pause && io->PortNumber != (session ? 0xf7 : 0xf6)) break;
+        // The NIC uses OUT DX,EAX. All other devices use OUT imm8,EAX.
         if (!io->AccessInfo.IsWrite || io->AccessInfo.AccessSize != 4 ||
-            p->stop.VpContext.InstructionLength != 2 ||
-            (p->pause ? io->PortNumber != 0xf5 || io->Rax != (0x4d355000u | p->index)
-                      : p->provider && p->provider->session ? io->Rax != 1 || !replenish(p->provider->ram, p->index)
-                      : !handle_extent(p->provider, (UINT32)io->Rax))) {
+            io->AccessInfo.StringOp || io->AccessInfo.RepPrefix || length != (bell ? 1 : 2)) {
+            p->hr = E_FAIL;
+            return 1;
+        }
+#ifdef SESSION_STREAM
+        if (bell) {
+            net_kick();
+        } else
+#endif
+        if (p->pause ? io->PortNumber != 0xf5 || io->Rax != (0x4d355000u | p->index)
+                     : session ? io->Rax != 1 || !replenish(p->provider->ram, p->index)
+                     : !handle_extent(p->provider, (UINT32)io->Rax)) {
             p->hr = E_FAIL;
             return 1;
         }
@@ -84,12 +104,19 @@ static DWORD WINAPI execute(void *arg) {
         }
         WHV_REGISTER_NAME name = WHvX64RegisterRip;
         WHV_REGISTER_VALUE rip = {0};
-        rip.Reg64 = p->stop.VpContext.Rip + 2;
+        rip.Reg64 = p->stop.VpContext.Rip + (UINT64)length;
         p->hr = WHvSetVirtualProcessorRegisters(p->vm, p->index, &name, 1, &rip);
         if (FAILED(p->hr)) return 1;
         p->hr = WHvRunVirtualProcessor(p->vm, p->index, &p->stop, sizeof(p->stop));
         ++p->entries;
     }
+    // A failed secondary may have left the boot CPU asleep. Report its
+    // terminal diagnostic immediately instead of hiding it behind a timeout.
+    if (p->index && p->provider && p->provider->session &&
+        p->stop.ExitReason == WHvRunVpExitReasonX64IoPortAccess &&
+        p->stop.IoPortAccess.PortNumber == 0xf4 &&
+        !session_stop(p->index, (UINT32)p->stop.IoPortAccess.Rax, p->provider->ram))
+        ExitProcess(1);
     return 0;
 }
 
@@ -134,6 +161,10 @@ static DWORD WINAPI watch_session(void *arg) {
 #endif
 
 int main(int argc, char **argv) {
+#ifdef SESSION_STREAM
+    argc = net_options(argc, argv);
+    if (argc < 0) return 2;
+#endif
     int session = (argc == 3 || argc == 4) && strcmp(argv[2], "--capture") == 0;
     unsigned seconds = argc == 4 ? session_seconds(argv[3]) : 0;
     if (argc == 4 && !seconds) return 2;
@@ -214,6 +245,12 @@ int main(int argc, char **argv) {
         if (!watcher) return 2;
     }
 #endif
+#ifdef SESSION_STREAM
+    if (net_port) {
+        net_vm = vm;
+        net_open(ram);
+    }
+#endif
     struct stamp start = sample();
     for (UINT32 i = 1; i < count; ++i) {
         peers[i] = CreateThread(NULL, 0, execute, &cpus[i], 0, NULL);
@@ -222,6 +259,14 @@ int main(int argc, char **argv) {
     // Match the ARM monitor interval. Include Session startup and
     // execution, exclude host thread creation and diagnostic formatting.
     if (session) start = sample();
+#ifdef SESSION_STREAM
+    if (net_port) {
+        peers[0] = CreateThread(NULL, 0, execute, &cpus[0], 0, NULL);
+        if (!peers[0]) return 2;
+        while (net_wait(peers[0])) net_service();
+        CloseHandle(peers[0]);
+    } else
+#endif
     execute(&cpus[0]);
     struct stamp end = sample();
 #ifdef SESSION_WATCHDOG_MS
@@ -242,6 +287,9 @@ int main(int argc, char **argv) {
         UINT32 code = result_of(&cpus[i]);
         if (session ? !session_stop(i, code, ram) : !report_smp(ram, code)) return 1;
     }
+#ifdef SESSION_STREAM
+    if (net_port) net_close();
+#endif
     free(peers);
     free(cpus);
     if (!join_injection(&provider)) return 2;

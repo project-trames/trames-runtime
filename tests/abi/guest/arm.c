@@ -251,11 +251,22 @@ static void *interrupt(void *unused) {
 
 #include "arm_tty.h"
 #include "arm_forward.h"
+#ifdef SESSION_STREAM
+#include "session_stream.h"
+static bool net_mmio(uint64_t address) {
+    if (!net_port || (address != ENDPOINT + 0x100 && address != ENDPOINT + 0x104)) return false;
+    net_kick();
+    return true;
+}
+#endif
 
 // Each CPU can refill its own page independently.
 // The provider only replaces it while that vCPU is stopped.
 static bool launch_device(unsigned char *ram, uint64_t address) {
 #ifdef SESSION_BOOT
+#ifdef SESSION_STREAM
+    if (net_mmio(address)) return true;
+#endif
     const size_t entropy = entropy_page(0);
 #else
     const size_t entropy = 0x132000;
@@ -368,38 +379,7 @@ static void affinity(hv_vcpu_t cpu, unsigned index) {
 #ifdef SESSION_BOOT
 #include "arm_session_smp.h"
 #endif
-static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
-#ifdef SESSION_BOOT
-    sys_icache_invalidate(ram, ((uint64_t *)(ram + 0x100000))[3]);
-#else
-    sys_icache_invalidate(ram, RAM);
-#endif
-    CHECK(hv_vm_create(NULL));
-    create_gic();
-#ifdef SESSION_BOOT
-    size_t low = low_bytes(ram_size);
-    CHECK(hv_vm_map(ram, 0, low, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
-    if (ram_size > low)
-        CHECK(hv_vm_map(ram + low, HIGH_IPA, ram_size - low,
-                        HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
-#else
-    CHECK(hv_vm_map(ram, 0, RAM, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
-    if (ram_size > RAM) {
-        CHECK(hv_vm_map(ram + RAM, VOLUME, volume_bytes, HV_MEMORY_READ));
-        CHECK(hv_vm_map(ram + RAM + volume_bytes, CHILD_BASE, CHILD_BYTES,
-                        HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
-        CHECK(hv_vm_map(ram + RAM + volume_bytes + CHILD_BYTES, USER_BASE, USER_BYTES,
-                        HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
-        CHECK(hv_vm_map(ram + RAM + volume_bytes + CHILD_BYTES + USER_BYTES,
-                        SPARSE_BASE, SPARSE_BYTES, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
-        CHECK(hv_vm_map(ram + RAM + volume_bytes + CHILD_BYTES + USER_BYTES + SPARSE_BYTES,
-                        INDEX_BASE, index_bytes, HV_MEMORY_READ | HV_MEMORY_WRITE));
-        if (writable_launch) {
-            CHECK(hv_vm_map(ram + ram_size - file_bytes, file_base, file_bytes,
-                            HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
-        }
-    }
-#endif
+static uint32_t run_primary(unsigned char *ram, uint64_t *elapsed) {
     hv_vcpu_t cpu;
     hv_vcpu_exit_t *stop;
     CHECK(hv_vcpu_create(&cpu, &stop, NULL));
@@ -463,8 +443,69 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
     join_peers(ram, (uint32_t)value);
 #endif
     CHECK(hv_vcpu_destroy(cpu));
-    CHECK(hv_vm_destroy());
     return (uint32_t)value;
+}
+#ifdef SESSION_STREAM
+struct primary_run {
+    unsigned char *ram;
+    uint64_t *elapsed;
+    uint32_t result;
+};
+static void *serve_primary(void *arg) {
+    struct primary_run *p = arg;
+    p->result = run_primary(p->ram, p->elapsed);
+    net_event(2);
+    return NULL;
+}
+#endif
+static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
+#ifdef SESSION_BOOT
+    sys_icache_invalidate(ram, ((uint64_t *)(ram + 0x100000))[3]);
+#else
+    sys_icache_invalidate(ram, RAM);
+#endif
+    CHECK(hv_vm_create(NULL));
+    create_gic();
+#ifdef SESSION_BOOT
+    size_t low = low_bytes(ram_size);
+    CHECK(hv_vm_map(ram, 0, low, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
+    if (ram_size > low)
+        CHECK(hv_vm_map(ram + low, HIGH_IPA, ram_size - low,
+                        HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
+#else
+    CHECK(hv_vm_map(ram, 0, RAM, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
+    if (ram_size > RAM) {
+        CHECK(hv_vm_map(ram + RAM, VOLUME, volume_bytes, HV_MEMORY_READ));
+        CHECK(hv_vm_map(ram + RAM + volume_bytes, CHILD_BASE, CHILD_BYTES,
+                        HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
+        CHECK(hv_vm_map(ram + RAM + volume_bytes + CHILD_BYTES, USER_BASE, USER_BYTES,
+                        HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
+        CHECK(hv_vm_map(ram + RAM + volume_bytes + CHILD_BYTES + USER_BYTES,
+                        SPARSE_BASE, SPARSE_BYTES, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
+        CHECK(hv_vm_map(ram + RAM + volume_bytes + CHILD_BYTES + USER_BYTES + SPARSE_BYTES,
+                        INDEX_BASE, index_bytes, HV_MEMORY_READ | HV_MEMORY_WRITE));
+        if (writable_launch) {
+            CHECK(hv_vm_map(ram + ram_size - file_bytes, file_base, file_bytes,
+                            HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
+        }
+    }
+#endif
+    uint32_t result;
+#ifdef SESSION_STREAM
+    if (net_port) {
+        struct primary_run p = {ram, elapsed, 0};
+        pthread_t primary;
+        net_open(ram);
+        if (pthread_create(&primary, NULL, serve_primary, &p)) exit(2);
+        while (net_wait()) net_service();
+        if (pthread_join(primary, NULL)) exit(2);
+        net_close();
+        result = p.result;
+    } else
+#endif
+    result = run_primary(ram, elapsed);
+    CHECK(hv_vm_destroy());
+    return result;
 }
 #else
 static int checked(int result, const char *name) {
@@ -742,7 +783,7 @@ static int session_boot(const char *path, unsigned scenario, bool capture, unsig
 #endif
 
 int main(int argc, char **argv) {
-#ifdef SESSION_VHOST
+#if defined(SESSION_VHOST) || defined(SESSION_STREAM)
     argc = net_options(argc, argv);
     if (argc < 0) return 2;
 #endif

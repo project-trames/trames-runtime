@@ -68,12 +68,19 @@ static void *serve_peer(void *arg) {
         address = p->stop->mmio.phys_addr;
 #endif
         if (address == ENDPOINT + 8) break;
-        if (address != ENDPOINT + 48) {
+        if (address == ENDPOINT + 48) {
+            refill(p);
+        }
+#ifdef SESSION_STREAM
+        else if (!net_mmio(address))
+#else
+        else
+#endif
+        {
             fprintf(stderr, "CPU %u failed at %#llx %.*s\n", p->index,
                     (unsigned long long)address, 3072, p->ram + 0x100400);
             exit(2);
         }
-        refill(p);
 #ifdef __APPLE__
         uint64_t pc;
         CHECK(hv_vcpu_get_reg(cpu, HV_REG_PC, &pc));

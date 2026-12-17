@@ -5,6 +5,7 @@
 #include <linux/if_tun.h>
 #include <linux/vhost.h>
 #include <sys/eventfd.h>
+#include "session_rings.h"
 
 static int net_tap = -1, net_irq = -1, net_kick[2];
 static unsigned net_count;
@@ -12,8 +13,7 @@ static int net_options(int argc, char **argv) {
     if (argc != 7 || strcmp(argv[2], "--capture") || strcmp(argv[4], "--tap-fd")) return argc;
     unsigned fd = session_seconds(argv[5]);
     net_count = session_seconds(argv[6]);
-    if (fd < 3 || fd > INT32_MAX || !net_count || net_count > 32768 ||
-        (net_count & (net_count - 1))) return -1;
+    if (fd < 3 || fd > INT32_MAX || !net_depth(net_count)) return -1;
     struct ifreq req = {0};
     net_tap = (int)fd;
     if (ioctl(net_tap, TUNGETIFF, &req) ||
@@ -26,24 +26,11 @@ static int net_check(int rc, const char *name) {
     return rc;
 }
 #define NET_IOCTL(fd, op, value) net_check(ioctl(fd, op, value), #op)
-static size_t net_align(size_t n) { return (n + 4095) & ~(size_t)4095; }
 
 static int net_start(int vm, void *ram) {
     if (net_tap < 0) return -1;
-    uint64_t *h = (uint64_t *)((unsigned char *)ram + 0x100000);
-    // One frame per descriptor at the original 1500-byte Ethernet MTU.
-    const size_t stride = 2048;
-    size_t avail = 16 * net_count;
-    size_t used = net_align(avail + 6 + 2 * net_count);
-    size_t data = net_align(used + 6 + 8 * net_count);
-    size_t span = net_align(data + stride * net_count);
-    size_t start = h[5];
-    if (start < LOW_RAM && 2 * span > LOW_RAM - start) start = LOW_RAM;
-    if (start > h[2] - 8192 || 2 * span > h[2] - 8192 - start) {
-        fprintf(stderr, "insufficient memory for net queues\n");
-        exit(2);
-    }
-    size_t base = (uintptr_t)ram + start;
+    struct net_layout layout = net_reserve(ram, net_count);
+    size_t base = (uintptr_t)layout.base;
     // Snapshot all offsets before any vCPU runs. Only these newly reserved
     // pages are exposed to vhost, excluding kernel, launch and user pages.
     int dev = net_check(open("/dev/vhost-net", O_RDWR | O_CLOEXEC), "open vhost-net");
@@ -58,9 +45,9 @@ static int net_start(int vm, void *ram) {
     struct vhost_memory *map = calloc(1, sizeof(*map) + sizeof(map->regions[0]));
     if (!map) exit(2);
     map->nregions = 1;
-    map->regions[0].guest_phys_addr = start < LOW_RAM ? start : start + HIGH_IPA - LOW_RAM;
+    map->regions[0].guest_phys_addr = layout.dma;
     map->regions[0].userspace_addr = base;
-    map->regions[0].memory_size = 2 * span;
+    map->regions[0].memory_size = 2 * layout.span;
     NET_IOCTL(dev, VHOST_SET_MEM_TABLE, map);
     free(map);
 
@@ -87,10 +74,10 @@ static int net_start(int vm, void *ram) {
         NET_IOCTL(dev, VHOST_SET_VRING_NUM, &state);
         state.num = 0;
         NET_IOCTL(dev, VHOST_SET_VRING_BASE, &state);
-        size_t ring = base + i * span;
+        size_t ring = base + i * layout.span;
         struct vhost_vring_addr addr = {
             .index = i, .desc_user_addr = ring,
-            .avail_user_addr = ring + avail, .used_user_addr = ring + used,
+            .avail_user_addr = ring + layout.avail, .used_user_addr = ring + layout.used,
         };
         NET_IOCTL(dev, VHOST_SET_VRING_ADDR, &addr);
         int kick = net_check(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), "net kick");
@@ -111,11 +98,6 @@ static int net_start(int vm, void *ram) {
         NET_IOCTL(dev, VHOST_NET_SET_BACKEND, &file);
     }
     net_irq = irq;
-    h[5] = start + 2 * span;
-    h[19] = UINT64_C(0x54524d534e455431);
-    h[20] = start;
-    h[21] = net_count;
-    h[22] = stride;
     return dev;
 }
 static void net_stop(int dev) {
