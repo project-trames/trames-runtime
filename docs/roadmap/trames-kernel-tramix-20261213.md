@@ -14,6 +14,8 @@
 
 [第 420 批低内存创建进程](../validation/common-kernel-session-fork-admission-20261218.md)。原 Session 在创建私有地址空间时按实际继承页和待建执行视图核算内存，失败可回滚并返回 ENOMEM。HVF、amd64 KVM、WHPX 单核与四核共 24 次探针通过。四核 HVF 下 1 GiB Firefox 两次均收到 SIGKILL，原连接均能响应且正常停机。2 GiB 全流程单轮通过。E2 的应用完成、回收开销和各分配点失败恢复仍待验证。
 
+[第 420 批自省与 421–440 批目标](../validation/common-kernel-review-420-20261218.md)。相同 245 项 ARM64 gVisor 用例中，当前 Hosted 通过 238 项，Guest 通过 237 项，均跳过 7 项。Guest 另有 1 项多核退出等待超时。先修退出停顿，再推进低内存回收、多线程换页和旧板清理。
+
 **第 290 批后的实施顺序**按[现有 Hosted 内核 no_std 移植计划](hosted-kernel-nostd-20261216.md)执行。先跨整个 Hosted 内核按依赖类别迁移，锁与等待单独审查，暂停在 Guest 独立扩展 Linux 语义。第 4 节的单一状态所有权和第 9、10 节的验收要求继续适用。
 
 **首批进度**见 [M0 测量与 M1 内核抽取记录](../validation/common-kernel-20261213.md)。`9e7d5f2e` 的 Hosted 构建已复用任务身份、CPU 分配、定时器计算和 futex 完成状态。关闭默认特性可单独构建这部分 `no_std` 库。Guest 特权入口与内核 SIMD 对照仍在后续阶段。

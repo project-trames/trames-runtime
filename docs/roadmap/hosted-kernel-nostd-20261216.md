@@ -26,6 +26,8 @@
 
 [第 420 批低内存创建进程](../validation/common-kernel-session-fork-admission-20261218.md)。原 Session 在创建私有地址空间时按实际继承页和待建执行视图核算内存，失败可回滚并返回 ENOMEM。HVF、amd64 KVM、WHPX 单核与四核共 24 次探针通过。四核 HVF 下 1 GiB Firefox 两次均收到 SIGKILL，原连接均能响应且正常停机。2 GiB 全流程单轮通过。E2 的应用完成、回收开销和各分配点失败恢复仍待验证。
 
+[第 420 批自省与 421–440 批目标](../validation/common-kernel-review-420-20261218.md)。相同 245 项 ARM64 gVisor 用例中，当前 Hosted 通过 238 项，Guest 通过 237 项，均跳过 7 项。Guest 另有 1 项多核退出等待超时。先修退出停顿，再推进低内存回收、多线程换页和旧板清理。
+
 ### 第 402–414 批的执行依据
 
 第 381–402 批已在四种虚拟化环境启动原 Session。以下是第 402 批自省时确定的任务。未完成的旧板清理、兼容性和产品验收继续纳入后续批次。
@@ -314,6 +316,8 @@
 [第 419 批多任务首次写入](../validation/common-kernel-session-cow-actors-20261218.md)复用通用页存储转换和原任务准入，保留有竞争换页的撤销边界。
 
 [第 420 批低内存创建进程](../validation/common-kernel-session-fork-admission-20261218.md)。原 Session 在创建私有地址空间时按实际继承页和待建执行视图核算内存，失败可回滚并返回 ENOMEM。HVF、amd64 KVM、WHPX 单核与四核共 24 次探针通过。四核 HVF 下 1 GiB Firefox 两次均收到 SIGKILL，原连接均能响应且正常停机。2 GiB 全流程单轮通过。E2 的应用完成、回收开销和各分配点失败恢复仍待验证。
+
+[第 420 批自省与 421–440 批目标](../validation/common-kernel-review-420-20261218.md)。相同 245 项 ARM64 gVisor 用例中，当前 Hosted 通过 238 项，Guest 通过 237 项，均跳过 7 项。Guest 另有 1 项多核退出等待超时。先修退出停顿，再推进低内存回收、多线程换页和旧板清理。
 
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
