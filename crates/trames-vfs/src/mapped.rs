@@ -1130,10 +1130,55 @@ impl MappingWriter {
         Some(self._lease.clone())
     }
 }
+#[derive(Clone)]
+enum MappingOpen {
+    Descriptor(Arc<SharedOpenDescription>),
+    Image(Arc<ExecutableFile>),
+}
+impl MappingOpen {
+    // Writeback only needs to pin the original open, never to exercise
+    // descriptor rights on behalf of an executable.
+    fn pin(&self) -> Arc<dyn Send + Sync> {
+        match self {
+            Self::Descriptor(open) => open.clone(),
+            Self::Image(file) => file.clone(),
+        }
+    }
+}
+pub(super) fn executable_page(
+    file: Arc<ExecutableFile>,
+    offset: u64,
+) -> Result<Option<Arc<dyn PageBacking>>> {
+    let node = overlay::mapping_node(file.node.clone());
+    {
+        let mut n = node.borrow_mut();
+        if n.volatile {
+            return Ok(None);
+        }
+        let length = node.length_for(&n);
+        let Content::File(data) = &mut n.content else {
+            return Ok(None);
+        };
+        MappedData::install(data, true, length)?;
+    }
+    let mount = file
+        .mount
+        .as_ref()
+        .map(|m| MappingMount(m.identity.clone()));
+    Ok(Some(FileMapping::resolve(
+        MappingOpen::Image(file),
+        node,
+        mount,
+        offset,
+        false,
+        true,
+        None,
+    )?))
+}
 struct FileMapping {
     // The VMA pins its original OFD even after private COW. Page bytes alone
     // cannot preserve flock, close notification or owner-control lifetime.
-    open: Arc<SharedOpenDescription>,
+    open: MappingOpen,
     // Retain the original mount identity/flags, not an owner topology projection.
     mount: Option<MappingMount>,
     node: NodeRef,
@@ -1190,10 +1235,18 @@ impl FileMapping {
         writable: bool,
         executable: bool,
     ) -> Result<Arc<Self>> {
-        Self::resolve(open, node, mount, offset, writable, executable, None)
+        Self::resolve(
+            MappingOpen::Descriptor(open.borrow().shared.clone()),
+            node,
+            mount,
+            offset,
+            writable,
+            executable,
+            None,
+        )
     }
     fn resolve(
-        open: OpenHandle,
+        open: MappingOpen,
         node: NodeRef,
         mount: Option<MappingMount>,
         offset: u64,
@@ -1201,13 +1254,12 @@ impl FileMapping {
         executable: bool,
         retained: Option<&MappingWriter>,
     ) -> Result<Arc<Self>> {
-        let open = open.borrow().shared.clone();
         let (page, state, writers, pressure) =
             if let Content::File(FileData::Mapped(data)) = &node.borrow().content {
                 let pressure = data
                     .pressure
                     .get_or_publish(|| pressure::Provider::new(data, &node));
-                pressure.observe(&open);
+                pressure.observe(open.pin());
                 (
                     data.page(offset)?,
                     data.state.clone(),
@@ -1223,9 +1275,18 @@ impl FileMapping {
         // Never repeat the mmap-time capability mutation on a page fault.
         let writer = match retained {
             Some(writer) => Some(writer.clone()),
-            None => writable
-                .then(|| MappingWriter::new(&open, &node, &writers, mount.as_ref()))
-                .transpose()?,
+            None if writable => {
+                let MappingOpen::Descriptor(description) = &open else {
+                    return Err(Errno(13));
+                };
+                Some(MappingWriter::new(
+                    description,
+                    &node,
+                    &writers,
+                    mount.as_ref(),
+                )?)
+            }
+            None => None,
         };
         Ok(Arc::new(Self {
             open,
@@ -1253,6 +1314,11 @@ impl PageBacking for FileMapping {
             history.code.push(observer);
         }
     }
+    fn refault_extent(&self) -> Option<(u64, u64)> {
+        self.state
+            .stable
+            .then_some((self.state.identity, self.offset))
+    }
     fn reclaimed(&self, group: &trames_memory::MemoryCgroup) -> bool {
         self.page
             .reclaimed_owner
@@ -1272,11 +1338,15 @@ impl PageBacking for FileMapping {
         self.page.dirty.load(Ordering::Relaxed)
     }
     fn proc_file(&self) -> Option<trames_memory::MappingFileInfo> {
-        let FdKind::Node(path) = &self.open.kind else {
+        // ELF records its resolved path, device and inode for the complete
+        // segment (including the zero-padded final page) in record_image_file.
+        let MappingOpen::Descriptor(open) = &self.open else {
             return None;
         };
-        let (path_mount, mut path) = self
-            .open
+        let FdKind::Node(path) = &open.kind else {
+            return None;
+        };
+        let (path_mount, mut path) = open
             .mount_resource
             .get()
             .and_then(|m| mounts::mapping_path(m, path))
@@ -1492,7 +1562,7 @@ impl PageBacking for FileMapping {
             )
             .ok_or(MemoryError::InvalidRange)?;
         Self::resolve(
-            OpenHandle::Shared(self.open.clone()),
+            self.open.clone(),
             self.node.clone(),
             self.mount.clone(),
             offset,
@@ -1661,8 +1731,9 @@ impl MappingFile {
         len: u64,
         shared: bool,
         writable: bool,
+        memory: &trames_memory::Memory,
     ) -> Result<Option<Arc<dyn PageBacking>>> {
-        if !trames_shared::memory::sparse_backing(len) {
+        if !memory.prefers_linear_source(len) {
             return Ok(None);
         }
         let o = self.0.open.borrow();
@@ -1820,7 +1891,7 @@ impl MappingFile {
                 .is_none_or(|m| m.identity().flags.get() & mounts::MS_NOEXEC == 0);
         let open = o.shared.clone();
         drop(o);
-        pressure.observe(&open);
+        pressure.observe(open.clone());
         let resource: Arc<dyn trames_memory::CgroupReclaim> = pressure;
         let writer = may_write
             .then(|| MappingWriter::new(&open, &node, &writers, mount.as_ref()))
@@ -1829,7 +1900,7 @@ impl MappingFile {
         for (i, page) in buffers.into_iter().enumerate() {
             page.owners.register_reclaimer(&resource);
             pages.push(Arc::new(FileMapping {
-                open: open.clone(),
+                open: MappingOpen::Descriptor(open.clone()),
                 mount: mount.clone(),
                 node: node.clone(),
                 page,

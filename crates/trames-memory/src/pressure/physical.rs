@@ -93,6 +93,43 @@ impl ForkView {
 }
 
 impl Memory {
+    pub(crate) fn shares_physical_heap(&self) -> bool {
+        self.account
+            .total
+            .as_ref()
+            .and_then(|t| t.pressure.get())
+            .is_some_and(|domain| domain.physical.is_some())
+    }
+
+    pub(crate) fn below_physical_low(&self) -> bool {
+        self.account
+            .total
+            .as_ref()
+            .and_then(|t| t.pressure.get())
+            .is_some_and(|domain| {
+                domain.physical.as_ref().is_some_and(|zone| {
+                    let memory = domain.memory();
+                    zone.available(memory.free) < MemoryPressure::watermarks_for(memory.total)[1]
+                })
+            })
+    }
+
+    /// When descriptors and application bytes compete for the same physical
+    /// pages, keep a linear provider for every range above the direct table.
+    /// This changes representation only, never mapping admission or geometry.
+    pub fn prefers_linear_source(&self, len: u64) -> bool {
+        if trames_shared::memory::sparse_backing(len) {
+            return true;
+        }
+        if len <= DIRECT_MAPPING_BYTES {
+            return false;
+        }
+        if let Some(shared) = &self.shared {
+            return shared.borrow().prefers_linear_source(len);
+        }
+        self.shares_physical_heap()
+    }
+
     /// Task creation still has to install CPU state, the initial execution
     /// view and scheduler membership. Preserve the low-to-min reserve for
     /// already admitted tasks (including a parent's next stack COW fault).
@@ -302,6 +339,57 @@ mod tests {
         let total = mm.account.total.as_ref().unwrap();
         assert!(total.pressure.set(domain.clone()).is_ok());
         mm
+    }
+
+    #[test]
+    fn physical_provider_clusters_follow_residency_in_both_directions() {
+        let (_, domain, _) = setup();
+        let mut mm = parent_in(&domain);
+        assert!(!mm.prefers_linear_source(DIRECT_MAPPING_BYTES));
+        assert!(mm.prefers_linear_source(DIRECT_MAPPING_BYTES + PAGE_SIZE));
+        assert!(!Memory::default().prefers_linear_source(DIRECT_MAPPING_BYTES + PAGE_SIZE));
+        assert!(Memory::default().prefers_linear_source(4 << 20));
+
+        let mut registry = parallel::Registry::default();
+        let start = 1 << 30;
+        let end = start + (4 << 20);
+        mm.map_shared_anonymous(start, end - start, Permissions::RW, false)
+            .unwrap();
+        let demand = |mm: &mut Memory, registry: &mut parallel::Registry, base| {
+            let view = mm.parallel_view(registry).unwrap();
+            let Err(MemoryError::Pending(fault)) = view.read_array::<1>(base) else {
+                panic!("expected a demand at {base:#x}")
+            };
+            drop(view);
+            mm.commit_parallel().unwrap();
+            assert!(mm.activate_proc_reads());
+            assert!(fault.wait.ready());
+        };
+        for (first, forward) in [(start, true), (end - PAGE_SIZE, false)] {
+            let at = |i| {
+                if forward {
+                    first + i * PAGE_SIZE
+                } else {
+                    first - i * PAGE_SIZE
+                }
+            };
+            let before = mm.pages.len();
+            demand(&mut mm, &mut registry, first);
+            // Queued adjacent demands did not read a single page yet.
+            demand(&mut mm, &mut registry, at(1u64));
+            assert_eq!(mm.pages.len(), before + 2);
+            let mut view = mm.parallel_view(&mut registry).unwrap();
+            view.write_array(first, [41]).unwrap();
+            view.write_array(at(1u64), [42]).unwrap();
+            drop(view);
+            mm.commit_parallel().unwrap();
+            demand(&mut mm, &mut registry, at(2u64));
+            assert_eq!(mm.pages.len(), before + 5);
+            demand(&mut mm, &mut registry, at(5u64));
+            assert_eq!(mm.pages.len(), before + 6);
+            assert_eq!(mm.read_array::<1>(at(1u64)).unwrap(), [42]);
+        }
+        assert_eq!(mm.resident_bytes(), 4 * PAGE_SIZE as usize);
     }
 
     #[test]

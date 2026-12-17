@@ -244,31 +244,7 @@ fn complete_structural_family_and_ring_controls_share_one_original_dispatch_cont
         }
     }
 }
-fn image(words: &[u32]) -> Vec<u8> {
-    let mut bytes = vec![0u8; 256 + words.len() * 4];
-    bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
-    for (at, n) in [(16, 2u16), (18, 183), (52, 64), (54, 56), (56, 1)] {
-        bytes[at..at + 2].copy_from_slice(&n.to_le_bytes());
-    }
-    for (at, n) in [(20, 1u32), (64, 1), (68, 5)] {
-        bytes[at..at + 4].copy_from_slice(&n.to_le_bytes());
-    }
-    let len = bytes.len() as u64;
-    for (at, n) in [
-        (24, 0x400100u64),
-        (32, 64),
-        (80, 0x400000),
-        (96, len),
-        (104, len),
-        (112, 4096),
-    ] {
-        bytes[at..at + 8].copy_from_slice(&n.to_le_bytes());
-    }
-    for (i, n) in words.iter().enumerate() {
-        bytes[256 + i * 4..260 + i * 4].copy_from_slice(&n.to_le_bytes());
-    }
-    bytes
-}
+use crate::executable_input::image;
 #[test]
 fn valid_clone_and_both_exec_forms_keep_the_original_structural_call_through_replacement() {
     for at in [false, true] {

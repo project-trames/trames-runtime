@@ -581,6 +581,17 @@ impl SnapshotCache {
             .then_some(&*self.snapshot.code_epoch)
     }
 
+    #[cfg(test)]
+    pub(super) fn anonymous_frame_cached(&self, address: u64) -> bool {
+        self.snapshot.anonymous.cached(address).is_some()
+    }
+    pub(super) fn shrink_joined_hardware_cache(&mut self) {
+        if let Some(snapshot) = Arc::get_mut(&mut self.snapshot).filter(|s| s.hardware) {
+            debug_assert!(!snapshot.dirty_pages.pending());
+            snapshot.invalidate_tlb_epoch();
+            snapshot.anonymous.shrink_hardware_cache();
+        }
+    }
     pub(super) fn has_uncommitted(&self) -> bool {
         self.snapshot.dirty_pages.pending()
     }

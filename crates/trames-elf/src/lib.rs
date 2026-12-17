@@ -129,11 +129,27 @@ impl ImageWork {
     ) -> Result<(), ElfError> {
         while let Some(s) = self.plan.loads.get(self.index) {
             if !self.mapped {
-                match memory.map(s.base, s.size, Permissions::RW) {
-                    Err(MemoryError::Overlap(_)) => {
-                        memory.map_fixed(s.base, s.size, Permissions::RW)?
+                // Only the prefix guaranteed to come entirely from the file
+                // may fault later. The final partial page can have BSS over
+                // nonzero file bytes and must remain a private zero-padded copy.
+                let full = (s.bytes as u64 & !(PAGE_SIZE - 1)).min(s.file_pages);
+                if full != 0 {
+                    if let Some(source) = bytes.mapping(s.offset as u64)? {
+                        memory.map_linear(s.base, full, source, false, s.file, true)?;
+                        self.written = full as usize;
                     }
-                    other => other?,
+                }
+                let tail = s.size - self.written as u64;
+                if tail != 0 {
+                    let start = s.base + self.written as u64;
+                    match memory.map(start, tail, Permissions::RW) {
+                        Err(MemoryError::Overlap(_)) => {
+                            memory.map_fixed(start, tail, Permissions::RW)?
+                        }
+                        other => other?,
+                    }
+                } else {
+                    self.protected = 2;
                 }
                 self.mapped = true;
             }

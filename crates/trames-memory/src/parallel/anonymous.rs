@@ -282,6 +282,31 @@ impl Anonymous {
         }
         visited
     }
+    // The joined hardware backend has dropped every root and the TLB
+    // epoch has advanced. Resident bytes and charges belong to Store.
+    // A subsequent fault republishes the wrapper against the same bytes.
+    pub(super) fn shrink_hardware_cache(&mut self) {
+        debug_assert!(self.hardware);
+        self.pending_frames = Catalog::default();
+        let mut cursor = 0;
+        loop {
+            let next = self
+                .live
+                .ranges
+                .read()
+                .range(cursor..)
+                .next()
+                .map(|(_, range)| range.clone());
+            let Some(range) = next else { break };
+            cursor = range.end;
+            if range.provider.is_some() {
+                continue;
+            }
+            for shard in range.pages.iter() {
+                drop(shard.edit(core::mem::take));
+            }
+        }
+    }
     fn for_each_cached_frame(&self, mut visit: impl FnMut(&Frame)) {
         // Splitting a mapping retains its shared cache in each surviving range.
         // Prepare each cache once, including caches shared with live additions.

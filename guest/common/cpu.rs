@@ -109,6 +109,18 @@ impl ExecutionState for Space {
             }
         });
     }
+    fn reclaim_joined_translations(&self) -> bool {
+        // Each CPU detached its root before releasing the mapping scope.
+        // Destruction performs the same ASID retirement as a failed sync.
+        // Drop outside the slot guard. Reentry starts with an empty root.
+        for slot in &self.0 {
+            if let Some(tables) = slot.take() {
+                assert!(!tables.pending);
+                drop(tables);
+            }
+        }
+        true
+    }
     fn release_joined_mappings(&self, range: Range<u64>) {
         self.joined(|tables| {
             // Sleeping CPUs may not reenter for a long time. Return their

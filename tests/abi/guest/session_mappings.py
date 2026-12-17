@@ -9,7 +9,7 @@ import struct
 import subprocess
 import tempfile
 
-from arm_session import pack
+from arm_session import launch, pack, sized
 from arm_session_check import capture, check
 from session_probes import build_probes
 
@@ -38,10 +38,18 @@ def verify_cow(data, *, tasks=False):
     return dict(header=header.decode().splitlines()[-1], cases=cow_rows(out, tasks=tasks))
 
 
+def executable_launch(elf):
+    # A raw ELF launch intentionally bypasses the filesystem.
+    root = sized(b'probe') + struct.pack('<QQQqQ', 0o755, 0, 0, 0, 1) + sized(elf)
+    return launch(root, ['/probe'], [], b'')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('kernel', type=Path)
     test = parser.add_mutually_exclusive_group()
+    test.add_argument('--executable', action='store_true',
+                      help='verify private ELF pages, partial BSS, fork and exec from an inode')
     test.add_argument('--pressure', action='store_true',
                       help='exhaust a 128 MiB guest and verify parent and fork recovery')
     test.add_argument('--fork-pressure', action='store_true',
@@ -63,10 +71,15 @@ def main():
             name = 'session_fork_pressure'
         if args.cow or args.cow_tasks:
             name = 'session_cow_tasks' if args.cow_tasks else 'session_cow'
+        if args.executable:
+            name = 'session_elf'
         probe, = build_probes(folder, amd64, (name,))
         image = args.image or folder / 'maps.ram'
         memory = None if name == 'session_mappings' else 128 << 20
-        image.write_bytes(pack(args.kernel, probe.read_bytes(), memory))
+        payload = probe.read_bytes()
+        if args.executable:
+            payload = executable_launch(payload)
+        image.write_bytes(pack(args.kernel, payload, memory))
         if args.monitor:
             if args.cow or args.cow_tasks:
                 run = subprocess.run([args.monitor.resolve(), image, '--capture', '20'],
@@ -75,7 +88,7 @@ def main():
                 return
             result = check(args.monitor.resolve(), image, (b'', b'', 0))
             print(result)
-            if args.pressure or args.fork_pressure:
+            if args.pressure or args.fork_pressure or args.executable:
                 return
             # A full refill on each of 32 edits would cost 32 * 512 faults.
             # Allow migration on four CPUs and cold COW, but reject that loop.

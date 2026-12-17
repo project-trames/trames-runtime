@@ -9,6 +9,14 @@ use trames_execution::elf::Metadata;
 /// Read exactly one requested range or retain its progress and return the
 /// original MemoryError::Pending. Requests never run concurrently.
 pub trait Source: Send {
+    /// Offer an inode-backed MAP_PRIVATE source for complete PT_LOAD pages.
+    /// Byte-only and streaming inputs keep the resumable copy path.
+    fn mapping(
+        &self,
+        _offset: u64,
+    ) -> Result<Option<alloc::sync::Arc<dyn trames_memory::PageBacking>>, ElfError> {
+        Ok(None)
+    }
     fn read(&mut self, range: Range<usize>) -> Result<Vec<u8>, ElfError>;
 }
 
@@ -90,6 +98,15 @@ impl<'a> Input<'a> {
             metadata: Metadata::default(),
             payload: None,
         })))
+    }
+    pub(super) fn mapping(
+        &self,
+        offset: u64,
+    ) -> Result<Option<alloc::sync::Arc<dyn trames_memory::PageBacking>>, ElfError> {
+        match &self.0 {
+            Backing::File(file) => file.source.mapping(offset),
+            Backing::Bytes(_) => Ok(None),
+        }
     }
     pub(super) fn len(&self) -> usize {
         match &self.0 {

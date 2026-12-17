@@ -360,7 +360,7 @@ impl DataSync {
 
 pub(super) struct Resource {
     node: NodeRef,
-    _open: Arc<SharedOpenDescription>,
+    _open: Arc<dyn Send + Sync>,
     layout: Option<Arc<trames_memory::layout::Layout>>,
     actor: Option<crate::FileActorSnapshot>,
     memory: CgroupMemoryContext,
@@ -382,7 +382,7 @@ impl Resource {
         let plan = DataSync::capture(data, false)?;
         Ok(Self {
             node: mapping.node.clone(),
-            _open: mapping.open.clone(),
+            _open: mapping.open.pin(),
             layout: mapping.layout(),
             actor: crate::FileActorScope::frozen(),
             memory: CgroupMemoryContext::capture(),
@@ -393,7 +393,7 @@ impl Resource {
     }
     pub(super) fn pressure(
         node: NodeRef,
-        open: Arc<SharedOpenDescription>,
+        open: Arc<dyn Send + Sync>,
         data: Arc<SharedCell<Box<FileData>>>,
         state: Arc<MappingState>,
         selected: PageQueue<(u64, Arc<FilePage>)>,

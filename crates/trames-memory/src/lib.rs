@@ -219,6 +219,9 @@ struct Page {
     parallel_dirty: bool,
 }
 
+// Small VMAs already receive direct descriptors at installation, even
+// when a linear file provider is available.
+const DIRECT_MAPPING_BYTES: u64 = 64 * 1024;
 const TRANSLATION_SLOTS: usize = 256;
 /// Single-level direct-mapped page TLB: guest tag, stable frame ID, and an
 /// optional hardware-protected CPU page address. Local mapping/COW mutations
@@ -315,6 +318,12 @@ pub trait ExecutionState: core::any::Any + Send + Sync {
     /// this mm have returned and committed. No live mapping edit or remote
     /// wait is permitted here. Other backends revalidate via the journal.
     fn release_joined_mappings(&self, _range: core::ops::Range<u64>) {}
+    /// Drop reconstructible translation caches under physical pressure.
+    /// Called after dirty harvesting with all workers joined. Return true
+    /// only when no cached translation can still pin a reclaimed mapping.
+    fn reclaim_joined_translations(&self) -> bool {
+        false
+    }
     /// Backends opt in only after implementing live PTE withdrawal and the
     /// mandatory reentry/flush handshake. Software engines opt in separately.
     fn concurrent_mappings(&self) -> bool {
@@ -1202,7 +1211,7 @@ impl Memory {
         self.note_anonymous_change(address, end);
         // Small mappings retain compact direct frame indexing and immediately
         // usable software CPU aliases. Large VMAs remain range-only until used.
-        if len <= 64 * 1024 {
+        if len <= DIRECT_MAPPING_BYTES {
             self.materialize_descriptors(address, len as usize);
             self.refresh_mapping_mmu(address, len);
         }

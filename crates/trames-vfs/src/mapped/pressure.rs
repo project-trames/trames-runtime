@@ -10,7 +10,7 @@ pub(super) struct Provider {
     data: Arc<SharedCell<Box<FileData>>>,
     state: Arc<MappingState>,
     pages: Arc<MetadataCell<BTreeMap<u64, Weak<FilePage>>>>,
-    originals: Catalog<Vec<Weak<SharedOpenDescription>>>,
+    originals: Catalog<Vec<Weak<dyn Send + Sync>>>,
     executor: Slot<Option<Weak<dyn SyncExecutor>>>,
     writeback: CgroupWriteback,
 }
@@ -26,14 +26,14 @@ impl Provider {
             writeback: CgroupWriteback::default(),
         })
     }
-    pub(super) fn observe(&self, open: &Arc<SharedOpenDescription>) {
+    pub(super) fn observe(&self, open: Arc<dyn Send + Sync>) {
         self.originals.edit(|originals| {
             originals.retain(|open| open.strong_count() != 0);
             if !originals
                 .iter()
-                .any(|old| old.as_ptr() == Arc::as_ptr(open))
+                .any(|old| core::ptr::addr_eq(old.as_ptr(), Arc::as_ptr(&open)))
             {
-                originals.push(Arc::downgrade(open));
+                originals.push(Arc::downgrade(&open));
             }
         });
         if let Some(executor) = crate::file_actor::sync_executor() {

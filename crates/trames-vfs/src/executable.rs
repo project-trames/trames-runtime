@@ -115,6 +115,16 @@ pub struct ExecutableRead {
     done: bool,
 }
 impl ExecutableRead {
+    /// Use the accepted inode, including after unlink. No descriptor lookup
+    /// or second open, and no new write or execute permission check.
+    pub fn mapping(&self, offset: u64) -> Result<Option<Arc<dyn trames_memory::PageBacking>>> {
+        #[cfg(all(feature = "hostfs", unix))]
+        if self.file._host_file.is_some() {
+            return Ok(None);
+        }
+        let _resources = self.resources.enter();
+        mapped::executable_page(self.file.clone(), offset)
+    }
     pub fn new(file: Arc<ExecutableFile>) -> Result<Self> {
         let length = match &file.node.borrow().content {
             Content::File(data) => data.len(),

@@ -200,6 +200,13 @@ pub trait PageBacking: Send + Sync {
     fn reclaimed(&self, _group: &MemoryCgroup) -> bool {
         false
     }
+    /// Opt in only if a retained page can reconstruct its neighbours with
+    /// next_page after clean eviction. The key identifies the stable original
+    /// owner and byte offset. No unmap or close is implied by dropping a
+    /// redundant descriptor. Device mappings and unknown providers opt out.
+    fn refault_extent(&self) -> Option<(u64, u64)> {
+        None
+    }
     /// Whole-page truncation invalidates private PTEs as well as shared cache
     /// aliases. Ordinary writes and cache storage replacement must keep COW.
     /// Changes also publish backing_invalidated() under original layout custody.
@@ -651,6 +658,11 @@ impl Backed {
                 may_write: self.object.writable(),
             });
         }
+    }
+    pub(super) fn into_template(mut self, base: u64) -> Self {
+        debug_assert!(!self.private_copy && !self.shared && self.base == base);
+        self.template = true;
+        self
     }
     pub(super) fn account_rebound(&mut self) {
         drop(self.refault.replace(None));

@@ -5,6 +5,40 @@
 
 enum { PAGE = 4096, HALF = 256, SIZE = 2 * HALF * PAGE, ROUNDS = 32 };
 
+// Exercise a file range smaller than the large-VMA cutoff, with a nonzero
+// origin and a split before either alias has resolved any file page.
+static int file_aliases(void) {
+    enum { N = 127, LEN = N * PAGE, SPLIT = 47 };
+    long fd = call(279, "mapped-range", 0, 0);
+    check(fd >= 0 && !call(46, fd, LEN + PAGE, 0));
+    long a = six(222, 0, LEN, 3, 1, fd, PAGE);
+    long b = six(222, 0, LEN, 3, 2, fd, PAGE);
+    check(a > 0 && b > 0 && a != b);
+    check(!call(226, a + SPLIT * PAGE, PAGE, 1));
+    check(!call(57, fd, 0, 0));
+    volatile unsigned char *shared = (void *)a, *private_map = (void *)b;
+    for (int i = N - 1; i >= 0; --i) {
+        if (i != SPLIT) shared[i * PAGE] = i + 1;
+    }
+    check(shared[SPLIT * PAGE] == 0);
+    check(!call(226, a + SPLIT * PAGE, PAGE, 3));
+    shared[SPLIT * PAGE] = SPLIT + 1;
+    for (int i = 0; i < N; ++i) check(private_map[i * PAGE] == i + 1);
+    private_map[PAGE] = 213;
+    long child = six(220, 17, 0, 0, 0, 0, 0);
+    check(child >= 0);
+    if (!child) {
+        check(private_map[PAGE] == 213 && shared[PAGE] == 2);
+        shared[PAGE] = 129;
+        private_map[PAGE] = 55;
+        call(93, 0, 0, 0);
+        __builtin_unreachable();
+    }
+    check(reap(child) && shared[PAGE] == 129 && private_map[PAGE] == 213);
+    check(!call(215, a, LEN, 0) && !call(215, b, LEN, 0));
+    return 0;
+}
+
 int main(void) {
     const long middle = 1L << 40;
     const long start = middle - HALF * PAGE;
@@ -62,5 +96,5 @@ int main(void) {
     check(six(222, at, PAGE, 3, 0x32, -1, 0) == at);
     check(!*shared);
     check(!call(215, start, SIZE, 0));
-    return 0;
+    return file_aliases();
 }

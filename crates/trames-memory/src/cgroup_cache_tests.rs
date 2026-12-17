@@ -474,3 +474,227 @@ fn one_eviction_inspects_only_its_alias_in_a_populated_address_space() {
         assert_eq!(memory.read_array::<1>(BASE + n * PAGE_SIZE).unwrap(), [37]);
     }
 }
+
+#[test]
+fn evicted_linear_extents_refault_with_original_offsets_and_isolate_cow() {
+    struct File(Arc<Vec<Arc<CachePage>>>, usize);
+    impl PageBacking for File {
+        fn refault_extent(&self) -> Option<(u64, u64)> {
+            Some((self.0[0].identity, self.1 as u64 * PAGE_SIZE))
+        }
+        fn linear_mapping(&self) -> bool {
+            true
+        }
+        fn reclaimed(&self, _: &MemoryCgroup) -> bool {
+            true
+        }
+        fn mapped_residents(&self) -> Option<&MappedResidents> {
+            Some(&self.0[self.1].owners)
+        }
+        fn shared_page(&self) -> Option<Arc<SharedPage>> {
+            self.0[self.1].shared_page()
+        }
+        fn parallel_key(&self) -> Option<(u64, u64)> {
+            self.0[self.1].parallel_key()
+        }
+        fn check(&self, _: u64) -> Result<(), MemoryError> {
+            Ok(())
+        }
+        fn read(&self, off: usize, out: &mut [u8]) -> Result<(), MemoryError> {
+            self.0[self.1].read(off, out)
+        }
+        fn write(&self, off: usize, bytes: &[u8]) -> Result<(), MemoryError> {
+            self.0[self.1].write(off, bytes)
+        }
+        fn version(&self) -> u64 {
+            0
+        }
+        fn writable(&self) -> bool {
+            true
+        }
+        fn sync(&self) -> Result<(), MemoryError> {
+            Ok(())
+        }
+        fn next_page(&self, n: u64) -> Result<Arc<dyn PageBacking>, MemoryError> {
+            let i = self.1 + n as usize;
+            if i >= self.0.len() {
+                return Err(MemoryError::InvalidRange);
+            }
+            Ok(Arc::new(Self(self.0.clone(), i)))
+        }
+    }
+    let group = MemoryCgroup::new(None);
+    let target = Arc::new(CgroupMemoryTarget::default());
+    let _scope = target.scope();
+    target.set(Some(group.clone()));
+    let mut mm = Memory::default();
+    mm.set_total_limit(128 << 20).unwrap();
+    let domain = MemoryPressure::physical(Arc::new(|| crate::PressureMemory {
+        total: 128 << 20,
+        free: 96 << 20,
+        available: 96 << 20,
+    }));
+    assert!(mm
+        .account
+        .total
+        .as_ref()
+        .unwrap()
+        .pressure
+        .set(domain)
+        .is_ok());
+    let raw = Arc::new(
+        (0..96)
+            .map(|i| {
+                let page = CachePage::new();
+                page.write(0, &[i as u8]).unwrap();
+                page
+            })
+            .collect::<Vec<_>>(),
+    );
+    let at = |i: u64| BASE + i * PAGE_SIZE;
+    // Two contiguous virtual runs point at disjoint original offsets.
+    let objects = (0..64)
+        .map(|i| {
+            Arc::new(File(raw.clone(), if i < 32 { i } else { i + 16 })) as Arc<dyn PageBacking>
+        })
+        .collect();
+    mm.map_backed(BASE, objects, false, Permissions::RW, false)
+        .unwrap();
+    mm.protect(at(16), 16 * PAGE_SIZE, Permissions::R).unwrap();
+    let report = mm.memory_report();
+    report.bind_read_waker(Arc::new(|_| {}));
+    let mut registry = crate::parallel::Registry::default();
+    let view = mm.parallel_view(&mut registry).unwrap();
+    for i in 0..64 {
+        assert_eq!(
+            view.read_array::<1>(at(i)).unwrap(),
+            [if i < 32 { i as u8 } else { i as u8 + 16 }]
+        );
+    }
+    drop(view);
+    mm.commit_parallel().unwrap();
+    mm.write_array(at(48), [237]).unwrap();
+    for page in raw.iter() {
+        if page.owners.mark_reclaimed() {
+            page.owners.invalidate_evicted_cache();
+        }
+    }
+    let wait = group.release_mappings(PAGE_SIZE as usize).unwrap();
+    assert!(mm.activate_proc_reads() && wait.ready());
+    assert_eq!(mm.pages.len(), 1);
+    assert_eq!(mm.resident_bytes(), PAGE_SIZE as usize);
+    assert_eq!(mm.read_array::<1>(at(48)).unwrap(), [237]);
+    let view = mm.parallel_view(&mut registry).unwrap();
+    let Err(MemoryError::Pending(miss)) = view.read_array::<1>(at(45)) else {
+        panic!("cold file page")
+    };
+    drop(view);
+    mm.commit_parallel().unwrap();
+    assert!(mm.activate_proc_reads() && miss.wait.ready());
+    let mut view = mm.parallel_view(&mut registry).unwrap();
+    assert_eq!(view.read_array::<1>(at(45)).unwrap(), [61]);
+    assert!(matches!(
+        view.write_array(at(19), [1]),
+        Err(MemoryError::Permission { .. })
+    ));
+    drop(view);
+    mm.commit_parallel().unwrap();
+    let child = mm.try_fork().unwrap();
+    for i in 0..64 {
+        let value = match i {
+            0..=31 => i,
+            48 => 237,
+            _ => i + 16,
+        };
+        assert_eq!(child.read_array::<1>(at(i)).unwrap(), [value as u8]);
+    }
+}
+
+#[test]
+fn physical_translation_reclaim_requires_low_watermark_and_complete_join() {
+    use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    #[derive(Default)]
+    struct Roots {
+        dropped: AtomicUsize,
+        targeted: AtomicUsize,
+    }
+    impl crate::ExecutionState for Roots {
+        fn invalidate_instructions(&self) {}
+        fn reclaim_joined_translations(&self) -> bool {
+            self.dropped.fetch_add(1, Relaxed);
+            true
+        }
+        fn release_joined_mappings(&self, _: core::ops::Range<u64>) {
+            self.targeted.fetch_add(1, Relaxed);
+        }
+    }
+    let group = MemoryCgroup::new(None);
+    let target = Arc::new(CgroupMemoryTarget::default());
+    let _scope = target.scope();
+    target.set(Some(group.clone()));
+    let free = Arc::new(AtomicUsize::new(64 << 20));
+    let source = free.clone();
+    let domain = MemoryPressure::physical(Arc::new(move || crate::PressureMemory {
+        total: 128 << 20,
+        free: source.load(Relaxed),
+        available: source.load(Relaxed),
+    }));
+    let low = domain.watermarks()[1];
+    let cache = CachePage::new();
+    let mut mm = mapped(&cache, true);
+    mm.set_total_limit(128 << 20).unwrap();
+    assert!(mm
+        .account
+        .total
+        .as_ref()
+        .unwrap()
+        .pressure
+        .set(domain)
+        .is_ok());
+    let anon = BASE * 4;
+    mm.map(anon, 128 * PAGE_SIZE, Permissions::RW).unwrap();
+    let roots = Arc::new(Roots::default());
+    mm.set_execution_state(roots.clone());
+    let mut registry = crate::parallel::Registry::default();
+    registry.use_hardware();
+    let report = mm.memory_report();
+    report.bind_read_waker(Arc::new(|_| {}));
+    let mut view = mm.parallel_view(&mut registry).unwrap();
+    for n in 0..128u64 {
+        view.write_array(anon + n * PAGE_SIZE, [n as u8]).unwrap();
+    }
+    drop(view);
+    mm.commit_parallel().unwrap();
+    let resident = mm.resident_bytes();
+    assert_eq!(resident, 128 * PAGE_SIZE as usize);
+    for (available, dropped, targeted) in [(low, 0, 1), (low - 1, 1, 1), (low, 1, 2)] {
+        free.store(available, Relaxed);
+        let view = mm.parallel_view(&mut registry).unwrap();
+        assert_eq!(view.read_array::<1>(BASE).unwrap(), [9]);
+        assert!(cache.owners.mark_reclaimed());
+        cache.owners.invalidate_evicted_cache();
+        for n in 0..128u64 {
+            assert_eq!(
+                view.read_array::<1>(anon + n * PAGE_SIZE).unwrap(),
+                [n as u8]
+            );
+        }
+        let wait = group.release_mappings(PAGE_SIZE as usize).unwrap();
+        let before = roots.dropped.load(Relaxed);
+        assert!(!mm.activate_proc_reads());
+        assert_eq!(roots.dropped.load(Relaxed), before);
+        drop(view);
+        mm.commit_parallel().unwrap();
+        assert!(mm.activate_proc_reads() && wait.ready());
+        assert_eq!(roots.dropped.load(Relaxed), dropped);
+        assert_eq!(roots.targeted.load(Relaxed), targeted);
+        assert_eq!(mm.resident_bytes(), resident);
+        assert_eq!(
+            mm.parallel_cache
+                .as_ref()
+                .unwrap()
+                .anonymous_frame_cached(anon),
+            available >= low
+        );
+    }
+}

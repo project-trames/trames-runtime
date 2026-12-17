@@ -250,6 +250,89 @@ impl MemoryReport {
     }
 }
 impl Memory {
+    // Joined, after the old translations have been withdrawn. Reuse the
+    // original sparse fault path instead of reconstructing every evicted
+    // worker frame immediately on the next dispatch.
+    fn fold_evicted_ranges(&mut self, range: core::ops::Range<u64>) {
+        let mut base = range.start;
+        while base < range.end {
+            let Some(&slot) = self.pages.get(&base) else {
+                base += PAGE_SIZE;
+                continue;
+            };
+            let first = self.frames[slot].as_ref().unwrap();
+            let key = |page: &Page| {
+                let b = page.backing.as_ref()?;
+                if b.shared || b.private_copy || !page.bytes.is_zero() || page.charge.resident() {
+                    return None;
+                }
+                let (owner, offset) = b.object.refault_extent()?;
+                Some((
+                    owner,
+                    offset,
+                    page.mapping,
+                    page.permissions,
+                    page.instruction_revision,
+                ))
+            };
+            let Some((owner, offset, mapping, permissions, code)) = key(first) else {
+                base += PAGE_SIZE;
+                continue;
+            };
+            let mut end = base + PAGE_SIZE;
+            while end < range.end {
+                let Some(&slot) = self.pages.get(&end) else {
+                    break;
+                };
+                let page = self.frames[slot].as_ref().unwrap();
+                let Some(next) = offset.checked_add(end - base) else {
+                    break;
+                };
+                if key(page) != Some((owner, next, mapping, permissions, code)) {
+                    break;
+                }
+                end += PAGE_SIZE;
+            }
+            // Amortize a sparse store over at least its own weight in
+            // discarded worker frame metadata, before counting other indexes.
+            let count = ((end - base) / PAGE_SIZE) as usize;
+            if count
+                >= core::mem::size_of::<anonymous::Store>()
+                    .div_ceil(core::mem::size_of::<parallel::Frame>())
+            {
+                let mut template = first.clone();
+                template.backing = Some(template.backing.take().unwrap().into_template(base));
+                let Ok(charge) = Charge::try_new(&self.account) else {
+                    return;
+                };
+                template.charge = charge;
+                template.parallel_dirty = false;
+                let Ok(template) = crate::fork::try_arc(template) else {
+                    return;
+                };
+                let Ok(store) = anonymous::Store::try_new(self.account.clone()) else {
+                    return;
+                };
+                let mut stop = base;
+                while stop < end {
+                    let index = self.pages[&stop];
+                    if self.free_frames.try_push(index).is_err() {
+                        break;
+                    }
+                    self.pages.remove(&stop);
+                    let old = self.frames[index].take().unwrap();
+                    old.backing.as_ref().unwrap().detach(&old.charge);
+                    stop += PAGE_SIZE;
+                }
+                if stop != base {
+                    self.anonymous.insert_store(base, stop, template, store);
+                    self.note_anonymous_change(base, stop);
+                }
+            }
+            base = end;
+        }
+    }
+
     fn reclaim_clean_mappings(&mut self, group: &MemoryCgroup) -> bool {
         // The source checkpoint already committed all returned workers. An
         // external View/byte pin keeps its real physical lease independently.
@@ -267,8 +350,24 @@ impl Memory {
         // Retire every stale alias, even when several map the same allocation.
         // The requested byte count is not a count of virtual addresses.
         let mut run: Option<core::ops::Range<u64>> = None;
-        let release = |range| {
-            if let Some(state) = &self.execution_state {
+        let mut cold = Slots::new();
+        let compact = self.shares_physical_heap();
+        let mut retained = self.execution_state.as_ref();
+        if !self.has_parallel_users()
+            && self.below_physical_low()
+            && retained.is_some_and(|state| state.reclaim_joined_translations())
+        {
+            retained = None;
+            if let Some(cache) = &mut self.parallel_cache {
+                cache.shrink_joined_hardware_cache();
+            }
+        }
+        let mut release = |range: core::ops::Range<u64>| {
+            if compact && range.end - range.start >= PAGE_SIZE * 2 {
+                // Failure to record optional compaction must not block eviction.
+                let _ = cold.try_push(range.clone());
+            }
+            if let Some(state) = retained {
                 state.release_joined_mappings(range);
             }
         };
@@ -328,6 +427,9 @@ impl Memory {
             release(last);
             self.invalidate_translations();
             self.revision = self.revision.wrapping_add(1);
+            for range in cold.iter() {
+                self.fold_evicted_ranges(range.clone());
+            }
             // Drop old frame owners through the joined TLB/MMU journal.
             // Keep all unrelated descriptors and their physical storage.
             self.reclaim_unused();

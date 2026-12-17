@@ -1466,7 +1466,7 @@ impl Linux {
                 // Binder maps kernel-owned pages even with MAP_PRIVATE.
                 memory.map_backed(address, pages?, true, permissions, fixed)
             } else if let Some(source) =
-                file.linear_source(offset, len, shared, permissions.write)?
+                file.linear_source(offset, len, shared, permissions.write, memory)?
             {
                 memory.map_linear(address, len, source, shared, permissions, fixed)
             } else {

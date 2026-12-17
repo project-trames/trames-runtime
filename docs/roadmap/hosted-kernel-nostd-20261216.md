@@ -36,6 +36,8 @@
 
 [第 424 批按失效地址回收](../validation/common-kernel-session-targeted-reclaim-20261218.md)。通用内核在原地址空间定向检查失效映射，分块登记并发撤销。2,049 个驻留页中一次撤销只查一个地址。四核 HVF 的 2 GiB 浏览器完成，1 GiB 仍因 SIGKILL 失败。
 
+[第 426 批文件驻留与 Firefox](../validation/common-kernel-session-file-residency-20261218.md)。通用 ELF 装入复用私有文件映射。HVF 四核 1 GiB 连续五次完成，2 GiB 完成但启动和解码耗时回退。三种硬件后端通过文件启动、映射和压力用例。保留 Hosted 默认部署。
+
 [第 425 批任务准入与回收](../validation/common-kernel-session-task-recovery-20261218.md)。修复内存耗尽后关闭会话时的集中分配崩溃和父进程写栈失败。HVF、KVM、WHPX 的两项回归均通过。512 MiB 首轮回收后的可用内存差额从约 41 MiB 降到 312 KiB。连续两轮创建数量仍差一个，1 GiB Firefox 仍被杀。
 
 ### 第 402–414 批的执行依据
@@ -336,6 +338,8 @@
 [第 423 批低内存追踪](../validation/common-kernel-session-pressure-trace-20261218.md)。四核 HVF 的 1 GiB Firefox 两次均因物理准入失败进入同步内存故障，第二轮与浏览器 PID 对应。每撤销一个映射别名检查约 30 和 48 个索引项，另有反复的干净缓存遍历。低内存应用仍未完成。
 
 [第 424 批按失效地址回收](../validation/common-kernel-session-targeted-reclaim-20261218.md)。通用内核在原地址空间定向检查失效映射，分块登记并发撤销。2,049 个驻留页中一次撤销只查一个地址。四核 HVF 的 2 GiB 浏览器完成，1 GiB 仍因 SIGKILL 失败。
+
+[第 426 批文件驻留与 Firefox](../validation/common-kernel-session-file-residency-20261218.md)。通用 ELF 装入复用私有文件映射。HVF 四核 1 GiB 连续五次完成，2 GiB 完成但启动和解码耗时回退。三种硬件后端通过文件启动、映射和压力用例。保留 Hosted 默认部署。
 
 [第 425 批任务准入与回收](../validation/common-kernel-session-task-recovery-20261218.md)。修复内存耗尽后关闭会话时的集中分配崩溃和父进程写栈失败。HVF、KVM、WHPX 的两项回归均通过。512 MiB 首轮回收后的可用内存差额从约 41 MiB 降到 312 KiB。连续两轮创建数量仍差一个，1 GiB Firefox 仍被杀。
 

@@ -161,7 +161,7 @@ impl Store {
     fn new(account: Arc<Account>) -> Arc<Self> {
         Self::try_new(account).expect("anonymous store exhausted")
     }
-    fn try_new(account: Arc<Account>) -> Result<Arc<Self>, MemoryError> {
+    pub(super) fn try_new(account: Arc<Account>) -> Result<Arc<Self>, MemoryError> {
         crate::fork::try_arc(Self {
             shards: core::array::from_fn(|_| ShardSlot::default()),
             native: account.native_allowed(),
@@ -907,13 +907,39 @@ impl Memory {
         };
         let forward = base.checked_sub(PAGE_SIZE).as_ref().is_some_and(adjacent);
         let backward = !forward && adjacent(&(base + PAGE_SIZE));
+        // Speculative descriptors occupy both the original and worker
+        // tables. On a shared physical heap, two adjacent faults alone do
+        // not justify resolving a whole run. Grow from *resident* pages
+        // traversed in this direction. A speculative neighbour cannot start
+        // another wave. Cap the lookback at one leaf of the page table.
+        let cluster = if (forward || backward) && self.shares_physical_heap() {
+            let leaf = PAGE_SIZE as usize / core::mem::size_of::<Page>();
+            let recent = (1..leaf)
+                .take_while(|&step| {
+                    let delta = step as u64 * PAGE_SIZE;
+                    let addr = if forward {
+                        base.checked_sub(delta)
+                    } else {
+                        base.checked_add(delta)
+                    };
+                    addr.and_then(|at| self.pages.get(&at))
+                        .and_then(|&i| self.frames[i].as_ref())
+                        .is_some_and(|p| {
+                            p.mapping == mapping && p.backing.is_some() && p.charge.resident()
+                        })
+                })
+                .count();
+            recent + 1
+        } else {
+            256
+        };
         let store = range.store.clone();
         let template = range.page.clone();
         let end = range.end;
         let mut lo = base;
         let mut hi = base + PAGE_SIZE;
         self.invalidate_translations();
-        for n in 0..256 {
+        for n in 0..cluster {
             let at = if n == 0 {
                 base
             } else if forward && hi < end {
