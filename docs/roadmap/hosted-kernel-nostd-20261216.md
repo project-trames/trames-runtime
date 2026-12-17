@@ -235,6 +235,8 @@
 
 [第 392 批](../validation/common-kernel-session-disk-20261217.md)。四核 HVF、ARM64 嵌套 KVM、amd64 KVM 和 WHPX 均完成 Alpine 安装和两次无归档重启，验证稀疏文件和日志恢复。HVF 联网写入、Hosted 读写、Guest 离线重开通过。新卷取消固定逻辑配额，显式配额继续生效。物理请求仍同步占用 vCPU，产品启动、旧终端和故障注入入口还要迁移。
 
+[第 393 批](../validation/common-kernel-session-tty-20261217.md)。HVF、ARM64 嵌套 KVM、amd64 KVM 和 WHPX 的单核与四核均通过 Alpine 交互、作业控制、原始字节和半关闭排空。修复设备就绪在嵌套等待中无法推进、PTY 竞争崩溃与单核空闲退出。HVF 另通过四进程并发输出和终端、持久卷、网关联合验证。旧 ARM 终端仍有 systemd、缓存故障注入和图形调用者，产品启动与桌面性能待验收。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
