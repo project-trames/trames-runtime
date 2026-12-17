@@ -24,6 +24,23 @@ CASES = {
 }
 
 
+def verify_cpus(header, count, all_cpus):
+    rows = [tuple(map(int, row)) for row in re.findall(
+        rb'^CPU (\d+) entries=(\d+) faults=(\d+) preempt=(\d+) idle=(\d+)$', header, re.M)]
+    if count < 2 or [r[0] for r in rows] != list(range(count)):
+        raise ValueError(('missing processor', header))
+    if all_cpus:
+        # After root migration a CPU can spend its entire slice executing
+        # already populated translations. Faults belong to the workload.
+        if not all(entries >= preempt > 0 for _, entries, _, preempt, _ in rows):
+            raise ValueError(('missing execution or preemption', rows))
+        totals, = re.findall(rb'^Session exit=\d+ faults=(\d+) preempt=(\d+) ', header, re.M)
+        faults = sum(r[2] for r in rows)
+        if not faults or tuple(map(int, totals)) != (faults, sum(r[3] for r in rows)):
+            raise ValueError(('incorrect fault or preemption accounting', totals, rows))
+    return rows
+
+
 def run_vm(monitor, ram, expected, all_cpus=False, entropy=False):
     result = subprocess.run([monitor, ram, '--capture'], timeout=25, capture_output=True)
     if result.returncode:
@@ -34,12 +51,7 @@ def run_vm(monitor, ram, expected, all_cpus=False, entropy=False):
     with ram.open('rb') as f:
         f.seek(0x100000 + 128)
         count, = struct.unpack('<Q', f.read(8))
-    rows = [tuple(map(int, row)) for row in re.findall(
-        rb'^CPU (\d+) entries=(\d+) faults=(\d+) preempt=(\d+) idle=(\d+)$', header, re.M)]
-    if count < 2 or [r[0] for r in rows] != list(range(count)):
-        raise ValueError(('missing processor', header))
-    if all_cpus and not all(r[1] and r[2] and r[3] for r in rows):
-        raise ValueError(('missing execution or preemption', rows))
+    rows = verify_cpus(header, count, all_cpus)
     if entropy:
         pages = {body[i:i+4096] for i in range(0, len(body), 4096)}
         if len(body) != 4 * 16384 or len(pages) != 16 or bytes(4096) in pages:

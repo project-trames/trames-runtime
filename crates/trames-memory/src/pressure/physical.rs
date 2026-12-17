@@ -205,6 +205,21 @@ impl PressureTask {
         self: &Arc<Self>,
         file: bool,
     ) -> Result<Option<Arc<MemoryCgroup>>, MemoryError> {
+        let Some(zone) = self.admit_growth()? else {
+            return Ok(None);
+        };
+        self.admitted();
+        Ok(file.then(|| zone.root.clone()))
+    }
+
+    /// Provider descriptors and file accounting nodes share the physical
+    /// heap. Check before deferring to the mm owner, while the faulting task
+    /// can still wait. Only the actual touch completes page admission.
+    pub(crate) fn admit_provider(self: &Arc<Self>) -> Result<(), MemoryError> {
+        self.admit_growth().map(|_| ())
+    }
+
+    fn admit_growth(self: &Arc<Self>) -> Result<Option<&Physical>, MemoryError> {
         let Some(zone) = &self.domain.physical else {
             return Ok(None);
         };
@@ -216,8 +231,7 @@ impl PressureTask {
         } else if zone.retry_below.load(Ordering::Relaxed) != usize::MAX {
             zone.retry_below.store(usize::MAX, Ordering::Relaxed);
         }
-        self.admitted();
-        Ok(file.then(|| zone.root.clone()))
+        Ok(Some(zone))
     }
 
     #[cold]
@@ -342,8 +356,41 @@ mod tests {
     }
 
     #[test]
+    fn physical_provider_waits_before_queueing_an_unserviceable_demand() {
+        let (free, domain, actor) = setup();
+        let mut mm = parent_in(&domain);
+        let mut registry = parallel::Registry::default();
+        let base = 1 << 30;
+        mm.map_shared_anonymous(base, 4 << 20, Permissions::RW, false)
+            .unwrap();
+        let view = mm.parallel_view(&mut registry).unwrap();
+        let _scope = actor.scope();
+        let [min, _, high] = domain.watermarks();
+        free.store(min - 1, Ordering::Relaxed);
+        let address = base + 37;
+        let Err(MemoryError::Pending(fault)) = view.read_array::<1>(address) else {
+            panic!("expected physical wait")
+        };
+        assert_eq!(fault.address, address);
+        assert!(fault.wait.deadline().is_some());
+        assert!(!fault.wait.ready());
+        assert!(!mm.memory_report().has_demands());
+        free.store(high, Ordering::Relaxed);
+        assert!(fault.wait.ready());
+        drop(fault);
+        let Err(MemoryError::Pending(next)) = view.read_array::<1>(address) else {
+            panic!("expected provider demand")
+        };
+        drop(view);
+        mm.commit_parallel().unwrap();
+        assert!(mm.activate_proc_reads());
+        assert!(next.wait.ready());
+        assert_eq!(mm.read_array::<1>(address).unwrap(), [0]);
+    }
+
+    #[test]
     fn physical_provider_clusters_follow_residency_in_both_directions() {
-        let (_, domain, _) = setup();
+        let (free, domain, _) = setup();
         let mut mm = parent_in(&domain);
         assert!(!mm.prefers_linear_source(DIRECT_MAPPING_BYTES));
         assert!(mm.prefers_linear_source(DIRECT_MAPPING_BYTES + PAGE_SIZE));
@@ -385,11 +432,17 @@ mod tests {
             mm.commit_parallel().unwrap();
             demand(&mut mm, &mut registry, at(2u64));
             assert_eq!(mm.pages.len(), before + 5);
+            let mut view = mm.parallel_view(&mut registry).unwrap();
+            view.write_array(at(4u64), [43]).unwrap();
+            drop(view);
+            mm.commit_parallel().unwrap();
+            free.store(domain.watermarks()[1] - 1, Ordering::Relaxed);
             demand(&mut mm, &mut registry, at(5u64));
             assert_eq!(mm.pages.len(), before + 6);
+            free.store(128 << 20, Ordering::Relaxed);
             assert_eq!(mm.read_array::<1>(at(1u64)).unwrap(), [42]);
         }
-        assert_eq!(mm.resident_bytes(), 4 * PAGE_SIZE as usize);
+        assert_eq!(mm.resident_bytes(), 6 * PAGE_SIZE as usize);
     }
 
     #[test]

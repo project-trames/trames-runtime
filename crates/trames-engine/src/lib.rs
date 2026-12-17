@@ -168,6 +168,15 @@ impl Default for ExecutionOptions {
 /// ```
 pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + 'static {
     type Engine: Default;
+    /// Stable resident slots can deliver an mm interrupt directly. The
+    /// worker's existing pending bit is authoritative, including requests
+    /// before CPU entry. Hosted engines bind per-assignment handles instead.
+    const MAPPING_IPI: Option<fn(usize)> = None;
+    fn bind_worker_pending(
+        _engine: &mut Self::Engine,
+        _pending: &alloc::sync::Arc<core::sync::atomic::AtomicBool>,
+    ) {
+    }
     /// Whether execution can alias retained native allocations without a file
     /// descriptor. Backends needing a second revocable file alias opt out at
     /// compile time; this never adds an ordinary memory-access check.

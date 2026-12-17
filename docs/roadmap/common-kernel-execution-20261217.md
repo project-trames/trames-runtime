@@ -30,6 +30,8 @@
 
 [第 424 批按失效地址回收](../validation/common-kernel-session-targeted-reclaim-20261218.md)。通用内核在原地址空间定向检查失效映射，分块登记并发撤销。2,049 个驻留页中一次撤销只查一个地址。四核 HVF 的 2 GiB 浏览器完成，1 GiB 仍因 SIGKILL 失败。
 
+[第 428 批跨核撤销与文件缺页](../validation/common-kernel-session-withdrawal-20261218.md)。HVF、KVM、WHPX 通过跨核撤销和共享内存耗尽恢复。低内存时在排队前检查文件缺页，停止预取。Firefox 仍有进程终止和退出超时，保留 Hosted 默认。
+
 [第 427 批迁核页表复用](../validation/common-kernel-session-migrating-tables-20261218.md)。同一地址空间可接手已脱离的页表及写入记录。HVF 十组迁核对照缺页中位数从 2,131 降到 567。并发活跃根与跨核撤销仍待完成，Firefox 性能门槛保留。
 
 [第 426 批文件驻留与 Firefox](../validation/common-kernel-session-file-residency-20261218.md)。通用 ELF 装入复用私有文件映射。HVF 四核 1 GiB 连续五次完成，2 GiB 完成但启动和解码耗时回退。三种硬件后端通过文件启动、映射和压力用例。保留 Hosted 默认部署。

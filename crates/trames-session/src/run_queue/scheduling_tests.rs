@@ -6,9 +6,9 @@ use trames_memory::{Memory, Permissions};
 type Abi = crate::profile::GuestAbi;
 type State = <Abi as ExecutionArchitecture>::State;
 #[derive(Default, Clone)]
-struct Fixture<const EXACT: bool>(State);
+struct Fixture<const EXACT: bool, const LOCAL: bool = false>(State);
 #[cfg(not(feature = "guest-amd64"))]
-impl<const E: bool> trames_execution::Registers for Fixture<E> {
+impl<const E: bool, const LOCAL: bool> trames_execution::Registers for Fixture<E, LOCAL> {
     fn x(&self, n: usize) -> u64 {
         self.0.x(n)
     }
@@ -20,7 +20,7 @@ impl<const E: bool> trames_execution::Registers for Fixture<E> {
     }
 }
 #[cfg(feature = "guest-amd64")]
-impl<const E: bool> trames_execution::X86_64RegisterFile for Fixture<E> {
+impl<const E: bool, const LOCAL: bool> trames_execution::X86_64RegisterFile for Fixture<E, LOCAL> {
     fn general_registers(&self) -> &trames_execution::X86_64Registers {
         &self.0.regs
     }
@@ -34,7 +34,7 @@ impl<const E: bool> trames_execution::X86_64RegisterFile for Fixture<E> {
         self.0.orig_rax = n;
     }
 }
-impl<const E: bool> trames_engine::Cpu<Abi> for Fixture<E> {
+impl<const E: bool, const LOCAL: bool> trames_engine::Cpu<Abi> for Fixture<E, LOCAL> {
     type Engine = ();
     #[cfg(not(feature = "guest-amd64"))]
     const FEATURES: trames_execution::Features = trames_execution::Features {
@@ -45,6 +45,7 @@ impl<const E: bool> trames_engine::Cpu<Abi> for Fixture<E> {
     const FEATURES: trames_execution::X86_64Features = trames_execution::X86_64Features;
     const FEATURE_NAMES: &'static str = "scheduler contract";
     const EXACT_INSTRUCTIONS: bool = E;
+    const MAPPING_IPI: Option<fn(usize)> = if LOCAL { Some(record_ipi) } else { None };
     fn new(pc: u64, sp: u64) -> Self {
         Self(Abi::initial_state(pc, sp))
     }
@@ -92,11 +93,11 @@ fn epoch<const E: bool>(active: u64) -> Arc<Epoch<Fixture<E>>> {
     epoch.active_slots.store(active, Ordering::Relaxed);
     epoch
 }
-fn job<const E: bool>(
+fn job<const E: bool, const LOCAL: bool>(
     pid: u32,
-    epoch: &Arc<Epoch<Fixture<E>>>,
+    epoch: &Arc<Epoch<Fixture<E, LOCAL>>>,
     memory: &mut Memory,
-) -> Box<Job<Fixture<E>>> {
+) -> Box<Job<Fixture<E, LOCAL>>> {
     Job::new(
         Work {
             task: None,
@@ -314,6 +315,49 @@ impl trames_engine::ExecutionInterrupt for Interrupt {
         self.0.fetch_add(1, Ordering::Relaxed);
     }
 }
+static IPI_SLOTS: AtomicU64 = AtomicU64::new(0);
+fn record_ipi(slot: usize) {
+    IPI_SLOTS.fetch_or(1 << slot, Ordering::Relaxed);
+}
+
+#[test]
+fn resident_mapping_kick_uses_the_original_lease_and_cannot_cancel_a_successor() {
+    let e = Epoch::<Fixture<false, true>>::configured(
+        Arc::new(Control::with_budget(u64::MAX, false)),
+        None,
+        true,
+    );
+    e.active_slots.store(3, Ordering::Relaxed);
+    let mut first = memory();
+    let mut other = memory();
+    e.add(job(1, &e, &mut first));
+    e.add(job(2, &e, &mut other));
+    let a = e.take_with_engine(0, &mut ()).unwrap();
+    let b = e.take_with_engine(1, &mut ()).unwrap();
+    let original = a.domain.as_ref().unwrap();
+    let foreign = b.domain.as_ref().unwrap();
+    let pending = Arc::default();
+    let lease = original.enter(0, Arc::clone(&pending)).unwrap();
+    let unrelated = foreign.enter(1, Arc::default()).unwrap();
+    let mut exits = ExitRequests::default();
+    {
+        let mut q = e.queues.lock();
+        assert!(q.domains.pause_mappings(original.id, &mut exits));
+        assert!(lease.pending());
+        assert!(!unrelated.pending());
+        assert!(original.enter(2, Arc::default()).is_none());
+        assert_eq!(IPI_SLOTS.load(Ordering::Relaxed), 0);
+    }
+    drop(lease);
+    let successor = foreign.enter(0, pending).unwrap();
+    dispatch_exits(exits);
+    assert_eq!(IPI_SLOTS.load(Ordering::Relaxed), 1);
+    assert!(!successor.pending() && !unrelated.pending());
+    drop((successor, unrelated));
+    e.park(b, None);
+    e.park(a, None);
+}
+
 fn maintenance(native_first: bool) {
     let e = epoch::<false>(15);
     let mut m = memory();

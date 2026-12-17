@@ -102,9 +102,12 @@ static int valid_output(const uint64_t *h, size_t size) {
     return 1;
 }
 static void report_memory(const uint64_t *h, size_t size) {
-    if (h[100] == UINT64_C(0x5452414d57525431))
+    if (h[100] == UINT64_C(0x5452414d57525431)) {
         printf("WRITES candidates=%llu marked=%llu\n",
                (unsigned long long)h[101], (unsigned long long)h[102]);
+        printf("MAPPINGS edits=%llu kicks=%llu\n",
+               (unsigned long long)h[103], (unsigned long long)h[104]);
+    }
     if (h[97] || h[99])
         printf("KMAP mapped=%llu unmapped=%llu tables=%llu\n",
                (unsigned long long)h[97], (unsigned long long)h[98], (unsigned long long)h[99]);

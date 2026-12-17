@@ -139,12 +139,17 @@ impl Domain {
     pub fn memory_pause_requested(&self) -> bool {
         self.memory_pause.load(Ordering::Relaxed)
     }
-    fn pause_mappings(&self, exits: &mut ExitRequests) {
+    fn pause_mappings<C: Cpu>(&self, exits: &mut ExitRequests) {
         self.memory_pause.store(true, Ordering::Relaxed);
         self.paused.store(true, Ordering::Relaxed);
-        for active in self.interrupts.lock().values() {
+        for (&slot, active) in self.interrupts.lock().iter() {
+            // Publish pending under the original admission lock. A
+            // resident slot needs only a wake after unlocking. The IPI
+            // carries no authority over a later assignment on this CPU.
             if let (Some(interrupt), _) = active.interrupt() {
                 exits.append(ExecutionRequest::Memory(interrupt.clone()));
+            } else if let Some(send) = C::MAPPING_IPI {
+                exits.append(ExecutionRequest::MappingIpi(send, slot));
             }
         }
     }
@@ -473,7 +478,7 @@ impl<C: Cpu> Domains<C> {
             entry.mm_only = true;
             entry.requested = Some(Instant::now());
             entry.quiescent = None;
-            entry.domain.pause_mappings(exits);
+            entry.domain.pause_mappings::<C>(exits);
         }
         true
     }

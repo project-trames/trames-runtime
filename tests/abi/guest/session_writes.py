@@ -22,6 +22,9 @@ def verify(data):
     # one in the child, one after mprotect, one after truncate and regrowth.
     if marked != 513 + 16 + 3 or candidates < marked:
         raise ValueError(('unexpected joined write count', candidates, marked))
+    edits, = re.findall(rb'^MAPPINGS edits=(\d+) kicks=\d+$', header, re.M)
+    if not int(edits):
+        raise ValueError('all anonymous edits fell back to a full mm join')
     # This single task visits every leaf again after affinity migration.
     # Exclude the initial fill. Later CPUs together must not need another
     # complete walk of the 513 data pages. Stack, code, COW and explicit

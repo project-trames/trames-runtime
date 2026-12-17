@@ -5,6 +5,42 @@
 
 enum { PAGE = 4096, HALF = 256, SIZE = 2 * HALF * PAGE, ROUNDS = 32 };
 
+// The child has no syscall between populating its writable translation
+// and checking the result of the parent's discard. It may be running,
+// preempted or migrating. Race the last withdrawal against its exit.
+static unsigned ready, released;
+static volatile unsigned *shared_page;
+__attribute__((noinline, noreturn)) static void peer(void) {
+    unsigned failed = 0;
+    for (unsigned i = 1; i <= ROUNDS; ++i) {
+        *shared_page = i;
+        __atomic_store_n(&ready, i, __ATOMIC_RELEASE);
+        if (i == ROUNDS) break;
+        while (__atomic_load_n(&released, __ATOMIC_ACQUIRE) != i) {}
+        failed |= *shared_page;
+    }
+    call(93, failed != 0, 0, 0);
+    __builtin_unreachable();
+}
+
+static int active_withdrawal(void) {
+    long region = six(222, 0, SIZE, 3, 0x22, -1, 0);
+    check(region > 0);
+    shared_page = (void *)region;
+    long child = six(220, 0x111, region + SIZE, 0, 0, 0, 0);
+    check(child >= 0);
+    if (!child) peer();
+    for (unsigned i = 1; i <= ROUNDS; ++i) {
+        while (__atomic_load_n(&ready, __ATOMIC_ACQUIRE) != i) {}
+        check(*shared_page == i && !call(233, region, PAGE, 4));
+        check(!*shared_page);
+        __atomic_store_n(&released, i, __ATOMIC_RELEASE);
+    }
+    check(reap(child) && !*shared_page);
+    check(!call(215, region, SIZE, 0));
+    return 0;
+}
+
 // Exercise a file range smaller than the large-VMA cutoff, with a nonzero
 // origin and a split before either alias has resolved any file page.
 static int file_aliases(void) {
@@ -96,5 +132,6 @@ int main(void) {
     check(six(222, at, PAGE, 3, 0x32, -1, 0) == at);
     check(!*shared);
     check(!call(215, start, SIZE, 0));
-    return file_aliases();
+    int result = active_withdrawal();
+    return result ? result : file_aliases();
 }

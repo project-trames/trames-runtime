@@ -611,6 +611,7 @@ impl<C: Cpu> Starter<C> {
                 let mut direct_scratch = Vec::new();
                 let mut file_cache = trames_vfs::DiskReadCache::default();
                 let barrier_pending = Arc::new(AtomicBool::new(false));
+                C::bind_worker_pending(&mut engine, &barrier_pending);
                 while let Some(command) = next() {
                     let (epoch, mut single) = match command {
                         #[cfg(all(test, trames_interpreter_conformance))]

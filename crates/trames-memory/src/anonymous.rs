@@ -12,6 +12,11 @@ const STACK: u64 = 1;
 const FORK_WRITE: u64 = 2;
 impl MemoryReport {
     pub(super) fn demand(&self, address: u64, mapping: u64) -> MemoryError {
+        if let Some(actor) = CgroupMemoryTarget::pressure_task() {
+            if let Err(error) = actor.admit_provider() {
+                return error.at_access(address);
+            }
+        }
         self.request_page(address, mapping, None)
     }
     pub(super) fn request_page(
@@ -940,6 +945,11 @@ impl Memory {
         let mut hi = base + PAGE_SIZE;
         self.invalidate_translations();
         for n in 0..cluster {
+            // The task already requested the first page. The mm owner
+            // cannot wait for reclaim here, so shed speculative work.
+            if n != 0 && self.below_physical_low() {
+                break;
+            }
             let at = if n == 0 {
                 base
             } else if forward && hi < end {

@@ -218,6 +218,9 @@ impl User {
                     // It is not a timer expiry. Preserve the current deadline.
                     time::acknowledge();
                     session::user_ipi();
+                    if timer.exit_requested() {
+                        return Ok(SliceOutcome::Yield { instructions: 0 });
+                    }
                     continue;
                 }
                 _ => (),

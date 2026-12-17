@@ -12,7 +12,10 @@ type State = <Abi as ExecutionArchitecture>::State;
 type CpuFault = trames_engine::CpuFault<Abi>;
 type SliceOutcome = trames_engine::SliceOutcome<Abi>;
 use alloc::{boxed::Box, collections::BTreeMap, sync::Arc};
-use core::ops::Range;
+use core::{
+    ops::Range,
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
+};
 use trames_engine::{Cpu, DecodeStats};
 use trames_memory::{
     parallel::{Registry, View},
@@ -33,12 +36,18 @@ const RESIDENCY: Duration = Duration::from_millis(16);
 #[derive(Default)]
 pub struct Timer {
     assigned: bool,
+    // The original execution lease owns this bit. Only the scheduler
+    // clears it when admitting the next job on this resident worker.
+    pending: Option<Arc<AtomicBool>>,
     quantum: Option<Instant>,
     deadline: Option<Instant>,
     end: Option<Instant>,
     expired: bool,
 }
 impl Timer {
+    pub(crate) fn exit_requested(&self) -> bool {
+        self.assigned && self.pending.as_ref().is_some_and(|bit| bit.load(Relaxed))
+    }
     fn arm(&mut self) {
         self.expired = false;
         let quantum = *self.quantum.get_or_insert_with(|| {
@@ -57,8 +66,11 @@ impl Timer {
     }
 
     fn renew(&mut self, pause: &dyn trames_engine::MemoryPause) -> bool {
+        // A latched interrupt can yield before the next arm(). Consume
+        // this expiry exactly once so that yield cannot renew it again.
         if !self.assigned
-            || !self.expired
+            || !core::mem::take(&mut self.expired)
+            || self.exit_requested()
             || self.deadline.is_some()
             || trames_shared::io_pending()
             || !pause.can_extend_slice()
@@ -82,7 +94,7 @@ pub struct User(pub(crate) State);
 // CLONE_VM reuses the original. Never carry a guard into user mode or allocation.
 // Each CPU returns to its own empty slot after detaching. A peer can
 // only withdraw a detached root. Concurrent users still have exclusive
-// page tables, and mapping changes still require joining this mm.
+// page tables. The mm mapping gate covers acquire through detach.
 struct Space([Slot<Option<Tables>>; CPUS]);
 impl Space {
     fn acquire(&self, cpu: usize) -> Option<Tables> {
@@ -108,6 +120,26 @@ impl Space {
     }
 }
 impl ExecutionState for Space {
+    fn concurrent_mappings(&self) -> bool {
+        true
+    }
+    fn invalidate_mappings(&self, range: Range<u64>) -> Result<u64, MemoryError> {
+        // edit_anonymous_live holds the exclusive mapping gate. Every
+        // reader returned its root *after* local TLB retirement. If a
+        // reader was still active, the nonblocking writer declined the
+        // edit and the scheduler requests exits from that mm instead.
+        // Only private anonymous leaves are eligible. Other ranges can
+        // still have unharvested file writes, so retain their journals.
+        #[cfg(session_write_probe)]
+        session::local().mapping_edits.fetch_add(1, Relaxed);
+        self.joined(|tables| tables.withdraw(core::iter::once(range.clone())));
+        Ok(0)
+    }
+    fn complete_mapping_edit(&self, generation: u64) -> Result<(), MemoryError> {
+        // Withdrawal is synchronous, including the single-CPU ASID flush.
+        debug_assert_eq!(generation, 0);
+        Ok(())
+    }
     fn invalidate_instructions(&self) {
         arch::sync_code();
     }
@@ -383,8 +415,21 @@ impl User {
         })
     }
 }
+fn mapping_ipi(cpu: usize) {
+    // Resident::dispatch uses the scheduler slot as the hardware CPU.
+    if cpu != session::trames_guest_cpu() {
+        #[cfg(session_write_probe)]
+        session::local().mapping_kicks.fetch_add(1, Relaxed);
+        time::interrupt(cpu);
+    }
+}
+
 impl Cpu<Abi> for User {
     type Engine = Timer;
+    const MAPPING_IPI: Option<fn(usize)> = if CPUS == 1 { None } else { Some(mapping_ipi) };
+    fn bind_worker_pending(engine: &mut Timer, pending: &Arc<AtomicBool>) {
+        engine.pending = Some(pending.clone());
+    }
     fn begin_execution(
         engine: &mut Timer,
     ) -> Result<Option<Arc<dyn trames_engine::ExecutionInterrupt>>, CpuFault> {
@@ -393,7 +438,10 @@ impl Cpu<Abi> for User {
     }
     fn finish_execution(engine: &mut Timer) {
         time::arm(0);
-        *engine = Timer::default();
+        *engine = Timer {
+            pending: engine.pending.take(),
+            ..Timer::default()
+        };
     }
     fn set_execution_deadline(engine: &mut Timer, at: Option<Instant>) {
         engine.deadline = at;
@@ -500,6 +548,12 @@ impl Cpu<Abi> for User {
         }
     }
     fn run_parallel(&mut self, engine: &mut Timer, view: &mut View, _: u64) -> SliceOutcome {
+        // IRQs remain masked until user entry. An earlier request is
+        // latched here. A later one either interrupts user mode or is
+        // observed by the worker on its ordinary return to the kernel.
+        if engine.exit_requested() {
+            return SliceOutcome::Yield { instructions: 0 };
+        }
         engine.arm();
         let result = view.try_with_mapping_read(|view| self.enter(view, engine));
         if !engine.assigned {

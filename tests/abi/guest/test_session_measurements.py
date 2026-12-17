@@ -12,9 +12,46 @@ from session_firefox_compare import observed
 from session_firefox_report import metrics, paired, profile, summarize
 from session_product_firefox import ExecChannel
 from session_mappings import cow_rows, verify_cow
+from arm_session_smp import verify_cpus
 
 
 class Measurements(unittest.TestCase):
+    def test_rotation_allows_warm_roots_but_requires_preemption_and_exact_totals(self):
+        header = (b'CPU 0 entries=10 faults=3 preempt=5 idle=1\n'
+                  b'CPU 1 entries=7 faults=0 preempt=6 idle=2\n'
+                  b'Session exit=37 faults=3 preempt=11 idle=3 bytes=0 ns=1\n')
+        self.assertEqual(len(verify_cpus(header, 2, True)), 2)
+        for before, after in [(b'preempt=6', b'preempt=0'), (b'preempt=11', b'preempt=9'),
+                              (b'faults=3', b'faults=0'), (b'CPU 1', b'CPU 2')]:
+            with self.assertRaises(ValueError):
+                verify_cpus(header.replace(before, after), 2, True)
+
+    def test_shutdown_timeout_preserves_numeric_exit_and_blockers(self):
+        trial = dict(mode='guest', pair=1, directory='.', complete=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            for details in ('[{"name":"XPIProvider shutdown"}] trailing text', '[{"name":'):
+                (folder / 'browser.log').write_text(
+                    'FATAL ERROR: AsyncShutdown timeout in quit-application Conditions: '
+                    + details + '\nFIREFOX_EXIT 11 null\n')
+                row, = summarize(folder, dict(trials=[trial]), False)
+                self.assertEqual(row['shutdown_timeout'], 'quit-application')
+                self.assertEqual(row['firefox_exit'], 11)
+                self.assertNotIn('firefox_signal', row)
+                self.assertEqual(row.get('shutdown_blockers'), ['XPIProvider shutdown']
+                                 if 'trailing' in details else None)
+
+    def test_child_exit_does_not_imply_parent_exit_or_oom(self):
+        trial = dict(mode='guest', pair=1, directory='.', complete=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / 'browser.log').write_text(
+                '[Parent 10, IPC] WARNING: process 172 exited on signal 9: file watcher.cc\n')
+            row, = summarize(folder, dict(trials=[trial]), False)
+            self.assertEqual(row['child_signals'], [dict(pid=172, signal=9)])
+            for field in ('firefox_signal', 'firefox_exit', 'oom_kill'):
+                self.assertNotIn(field, row)
+
     def test_failed_browser_retains_signal_and_only_original_session_deltas(self):
         trial = dict(mode='guest', pair=1, directory='.', complete=False,
                      application=False, survived=True, observer_exit=0)

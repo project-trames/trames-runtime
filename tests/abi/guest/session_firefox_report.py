@@ -9,6 +9,7 @@ import csv
 import json
 import math
 from pathlib import Path
+import re
 import statistics
 import subprocess
 import sys
@@ -79,6 +80,27 @@ def incomplete(folder, trial):
         if len(pids) == 1 and len(pids[0]) == 2 and pids[0][1].isdigit():
             row['firefox_pid'] = int(pids[0][1])
         exits = [line.split() for line in lines if line.startswith('FIREFOX_EXIT ')]
+        # A content process can die while the parent and observer still
+        # respond. Do not infer the parent's wait status or an OOM cause.
+        children = [dict(pid=int(match[1]), signal=int(match[2])) for line in lines
+                    if (match := re.search(r'\bprocess (\d+) exited on signal (\d+)\b', line))]
+        if children:
+            row['child_signals'] = children
+        # A timed-out shutdown can end in a numeric crash-reporter exit.
+        # Preserve Firefox's reason separately from the wait status.
+        marker = 'FATAL ERROR: AsyncShutdown timeout in '
+        for line in lines:
+            if line.startswith(marker):
+                phase, _, details = line[len(marker):].partition(' Conditions: ')
+                row['shutdown_timeout'] = phase
+                try:
+                    blockers, _ = json.JSONDecoder().raw_decode(details)
+                except ValueError:
+                    break  # The browser may have closed the stream mid-record.
+                if isinstance(blockers, list):
+                    row['shutdown_blockers'] = [b['name'] for b in blockers
+                                                if isinstance(b, dict) and isinstance(b.get('name'), str)]
+                break
         if len(exits) == 1 and len(exits[0]) == 3:
             _, code, signal = exits[0]
             if code == 'null' and signal.startswith('SIG'):

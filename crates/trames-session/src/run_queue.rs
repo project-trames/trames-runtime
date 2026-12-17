@@ -75,6 +75,7 @@ enum ExecutionRequest {
     Expand(Weak<dyn Activate>),
     Control(Arc<dyn trames_engine::ExecutionInterrupt>),
     Memory(Arc<dyn trames_engine::ExecutionInterrupt>),
+    MappingIpi(fn(usize), usize),
 }
 type ExitRequests = trames_kernel::sync::batch::Batch<ExecutionRequest>;
 // Publish pending bits under their original locks; invoke native cancellation
@@ -94,6 +95,7 @@ fn dispatch_exits(requests: ExitRequests) {
         }
         ExecutionRequest::Control(cpu) => cpu.request_exit(),
         ExecutionRequest::Memory(cpu) => cpu.request_memory_exit(),
+        ExecutionRequest::MappingIpi(send, slot) => send(slot),
     });
 }
 

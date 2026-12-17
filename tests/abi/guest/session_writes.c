@@ -36,12 +36,31 @@ int main(void) {
     const long start = (1L << 40) - PAGE;
     check(six(222, start, SIZE, 3, 0x11, fd, 0) == start);
     long other = six(222, 0, PAGE, 3, 1, fd, 0);
-    long target = six(222, 0, PAGE, 3, 0x22, -1, 0);
-    check(other > 0 && target > 0);
+    // A private anonymous mprotect can complete without an mm join.
+    // Use a separate file alias to force a real harvest between stores.
+    long target = six(222, 0, PAGE, 3, 1, fd, 0);
+    long region = six(222, 0, SIZE, 3, 0x22, -1, 0);
+    check(other > 0 && target > 0 && region > 0);
+    volatile unsigned char *private = (void *)region;
+    private[0] = 73;
+    private[PAGE] = 81;
     volatile unsigned char *bytes = (void *)start, *alias = (void *)other;
     check(!*alias && !*bytes);
     for (int i = 0; i < PAGES; ++i)
         bytes[i * PAGE] = i % 251 + 1;
+    // Withdraw populated anonymous pages while the shared file journal
+    // is dirty. Only the requested bytes may disappear. Reusing the VA
+    // must give us a fresh zero page, including after CPU migration.
+    check(!call(226, region, PAGE, 1) && private[0] == 73);
+    check(!call(226, region, PAGE, 3));
+    private[0] = 87;
+    check(!call(233, region, PAGE, 4));
+    check(!private[0] && private[PAGE] == 81);
+    private[0] = 97;
+    check(!call(215, region, PAGE, 0));
+    check(six(222, region, PAGE, 3, 0x32, -1, 0) == region);
+    check(migrate(size) && !private[0] && private[PAGE] == 81);
+    check(!call(215, region, SIZE, 0));
     check(join(target));
     for (int i = 0; i < ROUNDS; ++i) {
         check(*alias == 1 && bytes[(PAGES - 1) * PAGE] == (PAGES - 1) % 251 + 1);
