@@ -159,7 +159,10 @@ impl Drop for Store {
 }
 impl Store {
     fn new(account: Arc<Account>) -> Arc<Self> {
-        Arc::new(Self {
+        Self::try_new(account).expect("anonymous store exhausted")
+    }
+    fn try_new(account: Arc<Account>) -> Result<Arc<Self>, MemoryError> {
+        crate::fork::try_arc(Self {
             shards: core::array::from_fn(|_| ShardSlot::default()),
             native: account.native_allowed(),
             account,
@@ -270,35 +273,38 @@ impl Store {
             .filter_map(ShardSlot::get)
             .map(|s| s.inspect(Clone::clone))
     }
-    pub fn populated(&self, start: u64, end: u64) -> Vec<u64> {
-        let mut out = Vec::new();
-        for shard in self.snapshots(start, end) {
-            out.extend(
-                shard
-                    .pages
-                    .range(start..end)
-                    .filter_map(|(&base, p)| p.charge.present().then_some(base)),
-            );
-            for (&base, r) in shard
-                .ranges
-                .range((start & !(HARDWARE_MAPPING_CHUNK_SIZE - 1))..end)
-            {
-                out.extend(
-                    r.populated_pages()
-                        .into_iter()
-                        .filter(|&offset| {
-                            offset < r.len && offset.is_multiple_of(PAGE_SIZE as usize)
-                        })
-                        .map(|offset| base + offset as u64)
-                        .filter(|&at| at >= start && at < end),
-                );
+    fn collect_populated(&self, out: &mut Vec<u64>) -> Result<(), MemoryError> {
+        let first = out.len();
+        for shard in self.snapshots(0, ADDRESS_LIMIT) {
+            for (&base, page) in shard.pages.range(0..ADDRESS_LIMIT) {
+                if page.charge.present() {
+                    out.try_reserve(1).map_err(|_| MemoryError::Limit)?;
+                    out.push(base);
+                }
+            }
+            for (&base, r) in shard.ranges.range(0..ADDRESS_LIMIT) {
+                for offset in r.populated_pages() {
+                    if offset < r.len && offset.is_multiple_of(PAGE_SIZE as usize) {
+                        out.try_reserve(1).map_err(|_| MemoryError::Limit)?;
+                        out.push(base + offset as u64);
+                    }
+                }
             }
         }
         if self.native {
-            out.sort_unstable();
-            out.dedup();
+            out[first..].sort_unstable();
+            // The original address and its native wrapper can both be
+            // present. Other stores have already been filtered below.
+            let mut next = first;
+            for i in first..out.len() {
+                if next == first || out[next - 1] != out[i] {
+                    out[next] = out[i];
+                    next += 1;
+                }
+            }
+            out.truncate(next);
         }
-        out
+        Ok(())
     }
     /// Native storage owns physical residency even after creating a wrapper.
     pub(super) fn residency(&self, start: u64, pages: &mut [u8]) -> Result<(), MemoryError> {
@@ -657,23 +663,29 @@ impl Anonymous {
         count
     }
     pub fn populated(&self) -> Vec<u64> {
+        self.try_populated().expect("anonymous index exhausted")
+    }
+    pub(super) fn try_populated(&self) -> Result<Vec<u64>, MemoryError> {
         let mut seen = BTreeSet::new();
         let mut pages = Vec::new();
         for range in self.ranges.values() {
             if seen.insert(Arc::as_ptr(&range.store) as usize) {
-                pages.extend(
-                    range
-                        .store
-                        .populated(0, ADDRESS_LIMIT)
-                        .into_iter()
-                        .filter(|&base| {
-                            self.containing(base)
-                                .is_some_and(|(_, r)| Arc::ptr_eq(&r.store, &range.store))
-                        }),
-                );
+                let first = pages.len();
+                range.store.collect_populated(&mut pages)?;
+                let mut next = first;
+                for i in first..pages.len() {
+                    if self
+                        .containing(pages[i])
+                        .is_some_and(|(_, r)| Arc::ptr_eq(&r.store, &range.store))
+                    {
+                        pages[next] = pages[i];
+                        next += 1;
+                    }
+                }
+                pages.truncate(next);
             }
         }
-        pages
+        Ok(pages)
     }
     pub fn prune(&self, changes: &[Retirement]) {
         let mut sampled_account = None;
@@ -758,26 +770,32 @@ impl Anonymous {
         out.extend(self.ranges.range(start..end).map(|(&base, r)| (base, r)));
         out
     }
-    pub fn fork(&self, account: &alloc::sync::Arc<residency::Account>) -> Self {
-        Self {
-            live: Default::default(),
-            ranges: self
-                .ranges
-                .iter()
-                .map(|(&a, r)| {
-                    let mut page = (*r.page).clone();
-                    page.charge = Charge::new(account);
-                    (
-                        a,
-                        Range {
-                            end: r.end,
-                            page: Arc::new(page),
-                            store: Store::new(account.clone()),
-                        },
-                    )
-                })
-                .collect(),
+    pub fn fork(&self, account: &Arc<Account>) -> Self {
+        self.try_fork(account, None)
+            .expect("anonymous ranges exhausted")
+    }
+    pub(super) fn try_fork(
+        &self,
+        account: &Arc<Account>,
+        view: Option<&pressure::ForkView>,
+    ) -> Result<Self, MemoryError> {
+        let mut child = Self::default();
+        for (&a, range) in &self.ranges {
+            if let Some(view) = view {
+                view.check()?;
+            }
+            let mut page = (*range.page).clone();
+            page.charge = Charge::try_new(account)?;
+            child.ranges.insert(
+                a,
+                Range {
+                    end: range.end,
+                    page: crate::fork::try_arc(page)?,
+                    store: Store::try_new(account.clone())?,
+                },
+            );
         }
+        Ok(child)
     }
 }
 impl Memory {
@@ -976,9 +994,14 @@ impl Memory {
         }
     }
     pub(super) fn insert_owned_page(&mut self, base: u64, page: Page) {
-        if self.parallel_cache.is_some() {
-            self.parallel_mappings.insert(base);
-        }
+        self.try_insert_owned_page(base, page)
+            .expect("page table exhausted")
+    }
+    pub(super) fn try_insert_owned_page(
+        &mut self,
+        base: u64,
+        page: Page,
+    ) -> Result<(), MemoryError> {
         if let Some(&frame) = self.pages.get(&base) {
             self.frames[frame] = Some(page);
         } else {
@@ -986,36 +1009,54 @@ impl Memory {
                 self.frames[frame] = Some(page);
                 frame
             } else {
-                self.frames.push(Some(page));
+                self.frames.try_push(Some(page))?;
                 self.frames.len() - 1
             };
             self.pages.insert(base, frame);
         }
+        if self.parallel_cache.is_some() {
+            self.parallel_mappings.insert(base);
+        }
+        Ok(())
     }
     pub(super) fn sparse_page(&self, base: u64) -> &Page {
+        self.try_sparse_page(base, || Ok(()))
+            .expect("sparse descriptor exhausted")
+    }
+    pub(super) fn try_sparse_page(
+        &self,
+        base: u64,
+        before_insert: impl FnOnce() -> Result<(), MemoryError>,
+    ) -> Result<&Page, MemoryError> {
+        use alloc::collections::btree_map::Entry;
         let range = self
             .anonymous
             .containing(base)
             .expect("anonymous translation")
             .1;
         let mut pages = self.sparse_pages.borrow_mut();
-        let page = pages.entry(base).or_insert_with(|| {
-            let resident = range.store.get(base);
-            let mut page = (*range.page).clone();
-            page.charge = resident.charge.clone();
-            if let Some(backing) = &mut page.backing {
-                backing.resolve(base);
-                page.register_backing();
-            } else {
-                page.bytes = Arc::new(PageBytes::Concurrent(resident.bytes.clone()));
+        let page = match pages.entry(base) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                before_insert()?;
+                let resident = range.store.get(base);
+                let mut page = (*range.page).clone();
+                page.charge = resident.charge.clone();
+                if let Some(backing) = &mut page.backing {
+                    backing.resolve(base);
+                    page.register_backing();
+                } else {
+                    page.bytes =
+                        crate::fork::try_arc(PageBytes::Concurrent(resident.bytes.clone()))?;
+                }
+                entry.insert(crate::fork::try_arc(page)?)
             }
-            Arc::new(page)
-        });
+        };
         let pointer = Arc::as_ptr(page);
         drop(pages);
         // SAFETY: coordinator-local wrappers are retained until a VM mutation
         // invalidates translations. Insertion never moves an Arc allocation.
-        unsafe { &*pointer }
+        Ok(unsafe { &*pointer })
     }
     pub(super) fn retire_sparse(&mut self, start: u64, end: u64) {
         // Destructive generations do not reuse the append-only publication

@@ -789,6 +789,8 @@ impl Memory {
             source_fork_epoch: self.fork_epoch.get(),
             source_backing_revision: backing_revision,
         });
+        // The child's first table is now accounted by the physical heap.
+        self.fork_view = None;
         self.parallel_mappings.clear();
         self.reservation_changes = Default::default();
         self.parallel_anonymous_dirty = false;

@@ -68,23 +68,46 @@ impl<T, const PAGED: bool> Table<T, PAGED> {
         }
     }
     pub(super) fn push(&mut self, value: T) {
+        self.try_push(value).expect("slot storage exhausted");
+    }
+    /// Grow a complete leaf before publishing its directory entry. On
+    /// failure even pop() on the previous last leaf must still be valid.
+    pub(super) fn try_push(&mut self, value: T) -> Result<(), crate::MemoryError> {
         let (group, _, offset) = Self::at(self.len);
-        let dir = if group == 0 {
+        if offset == 0 {
+            self.try_leaf(group)?;
+        }
+        self.directory_mut(group).last_mut().unwrap().push(value);
+        self.len += 1;
+        Ok(())
+    }
+    fn try_leaf(&mut self, group: usize) -> Result<(), crate::MemoryError> {
+        let limit = |_| crate::MemoryError::Limit;
+        let mut leaf = Vec::new();
+        leaf.try_reserve_exact(Self::CHUNK).map_err(limit)?;
+        let mut next = Vec::new();
+        let fresh = group > self.more.len();
+        let dir = if fresh {
+            self.more.try_reserve(1).map_err(limit)?;
+            &mut next
+        } else if group == 0 {
             &mut self.first
         } else {
-            if group > self.more.len() {
-                self.more.push(Vec::new());
-            }
             &mut self.more[group - 1]
         };
-        if offset == 0 {
-            if PAGED && dir.len() == dir.capacity() {
-                dir.reserve_exact(dir.len().max(4).min(LEAVES - dir.len()));
+        if dir.len() == dir.capacity() {
+            if PAGED {
+                dir.try_reserve_exact(dir.len().max(4).min(LEAVES - dir.len()))
+                    .map_err(limit)?;
+            } else {
+                dir.try_reserve(1).map_err(limit)?;
             }
-            dir.push(Vec::with_capacity(Self::CHUNK));
         }
-        dir.last_mut().unwrap().push(value);
-        self.len += 1;
+        dir.push(leaf);
+        if fresh {
+            self.more.push(next);
+        }
+        Ok(())
     }
     pub(super) fn pop(&mut self) -> Option<T> {
         let dir = self.more.last_mut().unwrap_or(&mut self.first);

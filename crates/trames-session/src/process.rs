@@ -5551,7 +5551,7 @@ mod boundary_tests {
                 [17, 0, 0, 0, 0, 0],
                 &mut CapturedOutput::default()
             ),
-            Err(Errno(11))
+            Err(Errno(12))
         );
         let result = k
             .syscall(

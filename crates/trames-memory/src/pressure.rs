@@ -12,6 +12,7 @@ use trames_shared::time::Instant;
 
 pub use trames_shared::memory::{MemoryInfo as PressureMemory, MemorySource as PressureSource};
 mod physical;
+pub(super) use physical::ForkView;
 pub struct MemoryPressure {
     physical: Option<physical::Physical>,
     tracking: AtomicBool,
@@ -916,8 +917,8 @@ struct AllocationWait {
 impl trames_shared::ResourceWait for AllocationWait {
     fn ready(&self) -> bool {
         let m = self.domain.memory();
-        let admitted = if self.domain.physical.is_some() {
-            m.free >= self.bytes
+        let admitted = if let Some(zone) = &self.domain.physical {
+            zone.available(m.free) >= self.bytes
         } else {
             m.total == 0
                 || !self.domain.monitored()

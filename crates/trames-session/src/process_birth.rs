@@ -375,7 +375,11 @@ impl Birth {
         let memory = if shared_vm {
             p.memory.share()
         } else {
-            p.memory.try_fork_for(id).map_err(|_| Errno(11))?
+            p.memory.try_fork_for(id).map_err(|error| match error {
+                trames_memory::MemoryError::Pending(_) => Errno(11),
+                trames_memory::MemoryError::BackingIo(errno) => Errno(errno),
+                _ => Errno(12),
+            })?
         };
         if !shared_vm {
             if let Some(clock) = &p.linux.vdso_clock {

@@ -845,8 +845,8 @@ impl PhysicalCharge {
     }
     /// Fork needs an identity even for an uncharged root page. Ordinary root
     /// first touches still avoid a lease allocation.
-    pub(super) fn root() -> Arc<Self> {
-        Arc::new(Self(
+    pub(super) fn root() -> Result<Arc<Self>, MemoryError> {
+        crate::fork::try_arc(Self(
             None,
             CgroupMemoryKind::Anonymous,
             None,

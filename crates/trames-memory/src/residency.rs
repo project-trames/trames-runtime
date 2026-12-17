@@ -324,7 +324,10 @@ impl Charge {
         // snapshot/byte owner dies. RSS admission belongs to the replacement PTE.
     }
     pub(super) fn new(account: &Arc<Account>) -> Arc<Self> {
-        Arc::new(Self {
+        Self::try_new(account).expect("page charge exhausted")
+    }
+    pub(super) fn try_new(account: &Arc<Account>) -> Result<Arc<Self>, MemoryError> {
+        crate::fork::try_arc(Self {
             account: account.clone(),
             state: AtomicResidency::new(Residency::ABSENT),
             ownership: Default::default(),
@@ -363,7 +366,9 @@ impl Charge {
                 .resident()
                 .then(|| Ticket::reserve(account))
                 .transpose()?;
-            let mut root = needs_root.then(crate::cgroup_memory::PhysicalCharge::root);
+            let mut root = needs_root
+                .then(crate::cgroup_memory::PhysicalCharge::root)
+                .transpose()?;
             let Some(owner) = permit.commit(|owner| {
                 if needs_root {
                     owner.physical = root.take();
@@ -377,16 +382,18 @@ impl Charge {
             } else {
                 state
             };
-            let page = Arc::new(Self {
+            let page = Self {
                 account: account.clone(),
                 state: AtomicResidency::new(state),
                 ownership: Cell::new(owner),
                 major: AtomicBool::new(fork.is_none() && old.major.load(Ordering::Relaxed)),
-            });
+            };
+            // From here Charge::drop owns the RSS refund, including when
+            // allocating the Arc fails and drops the unboxed charge.
             if let Some(ticket) = ticket {
                 ticket.commit();
             }
-            return Ok(page);
+            return crate::fork::try_arc(page);
         }
     }
     pub(super) fn fork_pending(&self) -> bool {

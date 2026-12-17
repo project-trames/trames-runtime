@@ -2,6 +2,7 @@
 //! Sparse, bounded guest address spaces. Guest addresses are never host pointers.
 #![recursion_limit = "512"]
 #![no_std]
+#![cfg_attr(target_os = "none", feature(allocator_api))]
 extern crate alloc;
 // Hosted adapters still depend on std explicitly. No implicit std prelude.
 #[cfg(not(target_os = "none"))]
@@ -22,6 +23,7 @@ mod cpu_memory;
 mod user_abi;
 pub use user_abi::{UserAbi, UserMemoryAccess, X86_64UserMemory};
 mod fault_accounting;
+mod fork;
 mod page_fault;
 pub use fault_accounting::{FaultCounts, FaultScope};
 #[cfg(test)]
@@ -389,6 +391,7 @@ pub struct Memory {
     pinned: BTreeMap<u64, alloc::sync::Weak<pinned::PinnedPage>>,
     next_pin_sweep: usize,
     fork_epoch: Cell<u64>,
+    fork_view: Option<pressure::ForkView>,
     parallel_users: alloc::sync::Arc<parallel::Users>,
     parallel_dirty: Vec<usize>,
     parallel_mappings: BTreeSet<u64>,
@@ -400,217 +403,6 @@ impl Clone for Memory {
             .expect("Memory::clone exhausted resident budget; use try_fork for guest forks")
     }
 }
-impl Memory {
-    /// Take a COW snapshot with transactional resident accounting. The caller
-    /// holds this mm's structural custody; independent mms may still allocate
-    /// from the shared total. A failed charge drops all tentative child owners
-    /// and leaves the parent's translation/epoch state intact.
-    pub fn try_fork(&self) -> Result<Self, MemoryError> {
-        self.try_fork_for(0)
-    }
-    pub fn try_fork_for(&self, pid: u32) -> Result<Self, MemoryError> {
-        // fork always takes a COW snapshot, including when its parent has threads.
-        if let Some(shared) = &self.shared {
-            return shared.borrow().try_fork_for(pid);
-        }
-        // Retained guarded Views require an isolated child copy, not parent
-        // COW aliases. Keep the parent's unchanged snapshot/dirty journal and
-        // hardware tables. Capture this once: a borrower may finish mid-copy.
-        let retained = self.has_parallel_users();
-        let account = self.fork_account();
-        let identity = NEXT_SPACE.fetch_add(1, Ordering::Relaxed);
-        let mut frames = Slots::new();
-        let mut cow_parents = Slots::new();
-        let mut excluded = BTreeSet::new();
-        if !self.vma_policy.nofork.is_empty() {
-            excluded.extend(
-                self.pages
-                    .iter()
-                    .filter(|(base, _)| self.vma_policy.nofork.contains(**base))
-                    .map(|(_, frame)| *frame),
-            );
-        }
-        let mut wiped = BTreeSet::new();
-        if !self.vma_policy.wipe.is_empty() {
-            wiped.extend(
-                self.pages
-                    .iter()
-                    .filter(|(base, _)| self.vma_policy.wipe.contains(**base))
-                    .map(|(_, frame)| *frame),
-            );
-        }
-        for source in self.frames.iter() {
-            let Some(source) = source else {
-                frames.push(None);
-                continue;
-            };
-            if excluded.contains(&frames.len())
-                || source
-                    .backing
-                    .as_ref()
-                    .is_some_and(|b| !b.object.inherit_on_fork())
-            {
-                excluded.insert(frames.len());
-                frames.push(None);
-                continue;
-            }
-            let pinned = !self.pinned.is_empty() && self.page_pinned(source);
-            let resident = source.charge.resident();
-            let mut page = source.clone();
-            if wiped.contains(&frames.len()) {
-                page.bytes = Arc::new(PageBytes::Zero);
-                page.charge = Charge::new(&account);
-                page.parallel_dirty = false;
-                frames.push(Some(page));
-                continue;
-            }
-            if (retained || pinned) && page.bytes.shared().is_some() {
-                page.bytes = Arc::new(if resident {
-                    (*page.bytes).clone()
-                } else {
-                    PageBytes::Zero
-                });
-            }
-            page.charge = Charge::fork(
-                &account,
-                &source.charge,
-                source
-                    .backing
-                    .as_ref()
-                    .is_none_or(|b| !b.shared && b.private_copy),
-            )?;
-            if page.charge.fork_pending() {
-                cow_parents.push(source.charge.clone());
-            }
-            page.register_backing();
-            page.parallel_dirty = false;
-            frames.push(Some(page));
-        }
-        let mut cloned = Self {
-            execution_state: None,
-            ic_epoch: Arc::default(),
-            va_limit: self.va_limit,
-            max_map_count: self.max_map_count.clone(),
-            userfaults: None,
-            mmu: self.mmu.empty_like(),
-            pages: if excluded.is_empty() {
-                self.pages.clone()
-            } else {
-                self.pages
-                    .iter()
-                    .filter(|(_, frame)| !excluded.contains(frame))
-                    .map(|(base, frame)| (*base, *frame))
-                    .collect()
-            },
-            anonymous: self.anonymous.fork(&account),
-            sparse_pages: RefCell::new(BTreeMap::new()),
-            parallel_anonymous_dirty: false,
-            parallel_anonymous_changes: Vec::new(),
-            anonymous_retired: Vec::new(),
-            reservations: self.reservations.clone(),
-            attachments: Default::default(),
-            vma_policy: self.vma_policy.clone(),
-            locks: Default::default(),
-            future_lock: None,
-            frames,
-            free_frames: self.free_frames.clone(),
-            translations: core::array::from_fn(|_| Cell::new(Translation::EMPTY)),
-            limit: self.limit,
-            account,
-            report_cache: RefCell::new(None),
-            region_layout: Arc::new(trames_shared::state::SingleWriter::new(
-                self.region_layout.read().clone(),
-            )),
-            image_ranges: self.image_ranges,
-            revision: self.revision,
-            code_revision: self.code_revision,
-            layout_revision: self.layout_revision,
-            identity,
-            original_identity: identity,
-            shared: None,
-            has_backings: self.has_backings,
-            private_invalidation_revision: self.private_invalidation_revision,
-            has_external_code: self.has_external_code,
-            has_async_sources: self.has_async_sources,
-            closed_resources: BTreeMap::new(),
-            mm_close_resources: BTreeMap::new(),
-            mapping_cleanup: None,
-            cpu_borrow_safe: self.cpu_borrow_safe,
-            parallel_cache: None,
-            layout_publication: None,
-            layout_cold_revision: None,
-            layout_wait: Vec::new(),
-            pinned: BTreeMap::new(),
-            next_pin_sweep: trames_shared::memory::next_weak_sweep(0),
-            fork_epoch: Cell::new(0),
-            parallel_users: Default::default(),
-            parallel_dirty: Vec::new(),
-            parallel_mappings: BTreeSet::new(),
-            reservation_changes: Default::default(),
-        };
-        if !excluded.is_empty() {
-            cloned.region_layout.edit(|layout| {
-                for (&base, frame) in &self.pages {
-                    if excluded.contains(frame) {
-                        layout.replace(base, base + PAGE_SIZE, None);
-                    }
-                }
-            });
-            for frame in excluded {
-                cloned.free_frames.push(frame);
-            }
-        }
-        // A retained worker can have reached pages absent from the coordinator's
-        // descriptor table. Fork them through the same COW boundary as pages.
-        for base in self.anonymous.populated() {
-            if self.vma_policy.nofork.contains(base) || self.vma_policy.wipe.contains(base) {
-                continue;
-            }
-            let source = self.sparse_page(base);
-            let resident = source.charge.resident();
-            let mut page = source.clone();
-            if retained {
-                page.bytes = Arc::new(if resident {
-                    (*page.bytes).clone()
-                } else {
-                    PageBytes::Zero
-                });
-            }
-            page.charge = Charge::fork(
-                &cloned.account,
-                &source.charge,
-                source
-                    .backing
-                    .as_ref()
-                    .is_none_or(|b| !b.shared && b.private_copy),
-            )?;
-            if page.charge.fork_pending() {
-                cow_parents.push(source.charge.clone());
-            }
-            page.parallel_dirty = false;
-            cloned.anonymous.remove(base, base + PAGE_SIZE);
-            page.register_backing();
-            cloned.insert_owned_page(base, page);
-        }
-        cloned.apply_fork_policy(&self.vma_policy)?;
-        cloned.attachments = self.attachments.fork(&self.vma_policy.nofork, pid);
-        // Commit only after every child charge succeeded. No tentative child
-        // can execute while it shares a still-writable parent CPU alias.
-        if !cow_parents.is_empty() {
-            for charge in cow_parents {
-                charge.commit_fork();
-            }
-            self.account.publish_cow();
-        }
-        self.invalidate_translations();
-        if !retained {
-            self.mmu.retire();
-            self.fork_epoch.set(self.fork_epoch.get().wrapping_add(1));
-        }
-        Ok(cloned)
-    }
-}
-
 impl Default for Memory {
     fn default() -> Self {
         Self::new(DEFAULT_MEMORY_LIMIT)
@@ -779,6 +571,7 @@ impl Memory {
             pinned: BTreeMap::new(),
             next_pin_sweep: trames_shared::memory::next_weak_sweep(0),
             fork_epoch: Cell::new(0),
+            fork_view: None,
             parallel_users: Default::default(),
             parallel_dirty: Vec::new(),
             parallel_mappings: BTreeSet::new(),

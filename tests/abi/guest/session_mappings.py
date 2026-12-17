@@ -44,6 +44,8 @@ def main():
     test = parser.add_mutually_exclusive_group()
     test.add_argument('--pressure', action='store_true',
                       help='exhaust a 128 MiB guest and verify parent and fork recovery')
+    test.add_argument('--fork-pressure', action='store_true',
+                      help='exhaust fork metadata, check rollback and retry clone and clone3')
     test.add_argument('--cow', action='store_true',
                       help='verify parent and child isolation and time sparse and dense writes')
     test.add_argument('--cow-tasks', action='store_true',
@@ -57,11 +59,13 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         name = 'session_pressure' if args.pressure else 'session_mappings'
+        if args.fork_pressure:
+            name = 'session_fork_pressure'
         if args.cow or args.cow_tasks:
             name = 'session_cow_tasks' if args.cow_tasks else 'session_cow'
         probe, = build_probes(folder, amd64, (name,))
         image = args.image or folder / 'maps.ram'
-        memory = 128 << 20 if args.pressure or args.cow or args.cow_tasks else None
+        memory = None if name == 'session_mappings' else 128 << 20
         image.write_bytes(pack(args.kernel, probe.read_bytes(), memory))
         if args.monitor:
             if args.cow or args.cow_tasks:
@@ -71,7 +75,7 @@ def main():
                 return
             result = check(args.monitor.resolve(), image, (b'', b'', 0))
             print(result)
-            if args.pressure:
+            if args.pressure or args.fork_pressure:
                 return
             # A full refill on each of 32 edits would cost 32 * 512 faults.
             # Allow migration on four CPUs and cold COW, but reject that loop.

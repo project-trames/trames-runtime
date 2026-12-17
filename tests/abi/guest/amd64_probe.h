@@ -17,7 +17,7 @@ enum {
     nr_211 = 46, nr_212 = 47, // sendmsg, recvmsg
     nr_215 = 11, nr_220 = 56, nr_222 = 9, nr_226 = 10, nr_233 = 28,
     nr_260 = 61, nr_261 = 302, nr_279 = 319, // wait4, prlimit64, memfd_create
-    nr_425 = 425, nr_426 = 426, nr_427 = 427, nr_437 = 437,
+    nr_425 = 425, nr_426 = 426, nr_427 = 427, nr_435 = 435, nr_437 = 437,
 };
 static inline long amd64_call(long n, word a, word b, word c, word d, word e, word f) {
     register word r10 asm("r10") = d, r8 asm("r8") = e, r9 asm("r9") = f;
