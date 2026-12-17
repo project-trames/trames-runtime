@@ -95,7 +95,7 @@ pub fn sleep(at: u64) {
     unsafe { asm!("sti", "hlt", "cli", options(nostack)) }
     // An IPI can beat a deadline. Cancel the outstanding timer so the
     // next task cannot inherit it after the software cache is cleared.
-    if CPUS > 1 {
+    if CPUS > 1 || session::devices_enabled() {
         arm(0);
     }
     // CPL0 resumes directly from the idle gate. Read the in-service

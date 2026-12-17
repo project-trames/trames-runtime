@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! CPL3 execution with the original amd64 Session ABI and signal classifier.
 use super::{
-    cpu::{Tables, User},
+    cpu::{Tables, Timer, User},
     session::{self, Page},
     time, DIRECT,
 };
@@ -143,6 +143,7 @@ impl User {
         &mut self,
         view: &View,
         tables: &mut Tables,
+        timer: &mut Timer,
     ) -> Result<SliceOutcome<X86_64Abi>, MemoryError> {
         let state = &mut self.0;
         let saved = (
@@ -169,7 +170,7 @@ impl User {
             })));
         }
         load_tls(state);
-        let outcome = self.resume(view, tables, saved);
+        let outcome = self.resume(view, tables, timer, saved);
         // A segment load by the task can reset the hidden base even
         // when the selector value appears unchanged. Capture once on
         // return to Session, never for internal hardware page repairs.
@@ -183,6 +184,7 @@ impl User {
         &mut self,
         view: &View,
         tables: &mut Tables,
+        timer: &mut Timer,
         saved: (u64, u64, u64, u64),
     ) -> Result<SliceOutcome<X86_64Abi>, MemoryError> {
         let state = &mut self.0;
@@ -198,11 +200,12 @@ impl User {
                 }
                 64 => {
                     time::wake();
-                    session::preempted();
+                    timer.expired();
                     return Ok(SliceOutcome::Yield { instructions: 0 });
                 }
                 66 => {
                     time::acknowledge();
+                    session::user_device();
                     session::device_interrupt();
                     return Ok(SliceOutcome::Yield { instructions: 0 });
                 }
@@ -210,6 +213,7 @@ impl User {
                     // A wake racing the end of HLT can arrive in user mode.
                     // It is not a timer expiry. Preserve the current deadline.
                     time::acknowledge();
+                    session::user_ipi();
                     continue;
                 }
                 _ => (),

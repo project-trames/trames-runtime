@@ -8,6 +8,17 @@ use core::cell::RefCell;
 mod resident;
 pub use resident::{CpuEvents, Resident};
 
+/// A CPU may only renew its current task while its own device lane and
+/// protocol timers have no work. Never dispatch I/O from a CPU entry.
+pub fn io_pending() -> bool {
+    CURRENT.with(|state| {
+        state
+            .borrow()
+            .as_ref()
+            .is_some_and(|driver| driver.io_pending())
+    })
+}
+
 /// At a job boundary the current CPU can service one cold request before
 /// selecting another user task. Never enter with a job or queue guard.
 pub fn service_io() -> io::Result<()> {

@@ -41,6 +41,11 @@ static size_t stack_base, stack_stride;
 static size_t cpu_top(unsigned cpu) { return stack_base + cpu * stack_stride; }
 static size_t entropy_page(unsigned cpu) { return session_cpus == 1 ? 0x101000 : cpu_top(cpu) + 4096; }
 static int report_cpus(const unsigned char *ram) {
+    const uint64_t *s = (const uint64_t *)(ram + 0x100000) + 72;
+    if (s[0] == UINT64_C(0x5452414d53434831))
+        printf("SCHEDULE renew=%llu cap=%llu user_ipi=%llu user_device=%llu\n",
+               (unsigned long long)s[1], (unsigned long long)s[2],
+               (unsigned long long)s[3], (unsigned long long)s[4]);
     if (session_cpus == 1) return 1;
     for (unsigned i = 0; i < session_cpus; ++i) {
         const uint64_t *r = (const uint64_t *)(ram + cpu_top(i) + 8192);

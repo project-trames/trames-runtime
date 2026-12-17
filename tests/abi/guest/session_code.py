@@ -97,6 +97,9 @@ def verify(name, data, expected, committed):
         if reopen and count != committed:
             raise ValueError((name, 'extension count changed', committed, count))
         committed = count
+    for line in header.splitlines():
+        if line.startswith(b'SCHEDULE '):
+            print(name, line.decode(), flush=True)
     print(name, header.decode().splitlines()[-1], text.strip(), flush=True)
     return committed
 

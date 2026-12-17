@@ -103,23 +103,36 @@ mod time {
             programmed.store(next, Relaxed);
         }
     }
-    pub fn wake() {
+    pub fn user_timer() -> bool {
+        wake(true)
+    }
+    fn wake(user: bool) -> bool {
         let id = gic::acknowledge();
         arm(0);
         match id {
-            gic::TIMER | gic::SGI => gic::complete(id),
+            gic::TIMER => gic::complete(id),
+            gic::SGI => {
+                gic::complete(id);
+                if user {
+                    session::user_ipi();
+                }
+            }
             32 if session::devices_enabled() => {
                 gic::complete(id);
+                if user {
+                    session::user_device();
+                }
                 session::device_interrupt();
             }
             1020..=1023 => (),
             _ => finish(0xbada),
         }
+        id == gic::TIMER
     }
     pub fn sleep(at: u64) {
         arm(at);
         gic::idle();
-        wake();
+        wake(false);
     }
     pub fn frequency() -> u64 {
         let hz;

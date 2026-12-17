@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! ARM64 register transfers, exception syndrome and TTBR0 descriptors.
 use super::{
-    cpu::{Tables, User},
+    cpu::{Tables, Timer, User},
     session::{faulted, CPUS},
     time,
 };
@@ -144,6 +144,7 @@ impl User {
         &mut self,
         view: &View,
         tables: &mut Tables,
+        timer: &mut Timer,
     ) -> Result<SliceOutcome, MemoryError> {
         let mut fp = Fp {
             q: self.0.vectors,
@@ -157,8 +158,9 @@ impl User {
             unsafe { enter_el0(&mut self.0, &mut fp, &mut trap) }
             let [esr, far] = trap;
             if esr == u64::MAX {
-                time::wake();
-                super::session::preempted();
+                if time::user_timer() {
+                    timer.expired();
+                }
                 self.save(&fp);
                 return Ok(SliceOutcome::Yield { instructions: 0 });
             }

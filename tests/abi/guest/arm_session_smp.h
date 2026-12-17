@@ -130,7 +130,7 @@ static void start_peers(unsigned char *ram, int vm, int size) {
 #endif
 }
 static void join_peers(unsigned char *ram, uint32_t code) {
-    if (session_cpus == 1) return;
+    if (session_cpus == 1) { (void)report_cpus(ram); return; }
     if (code > 255) {
         if (code == 0xbad1) {
             const uint64_t *trap = (const uint64_t *)(ram + 0x100200);

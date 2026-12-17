@@ -79,6 +79,10 @@ pub(super) struct Local {
     enters: AtomicUsize,
     faults: AtomicUsize,
     preemptions: AtomicUsize,
+    renewals: AtomicUsize,
+    residency_ends: AtomicUsize,
+    user_ipis: AtomicUsize,
+    user_devices: AtomicUsize,
     waits: AtomicUsize,
 }
 static LOCAL: [Local; CPUS] = [const {
@@ -89,6 +93,10 @@ static LOCAL: [Local; CPUS] = [const {
         enters: AtomicUsize::new(0),
         faults: AtomicUsize::new(0),
         preemptions: AtomicUsize::new(0),
+        renewals: AtomicUsize::new(0),
+        residency_ends: AtomicUsize::new(0),
+        user_ipis: AtomicUsize::new(0),
+        user_devices: AtomicUsize::new(0),
         waits: AtomicUsize::new(0),
     }
 }; CPUS];
@@ -130,6 +138,18 @@ pub(super) fn entered() {
 }
 pub(super) fn preempted() {
     local().preemptions.fetch_add(1, Relaxed);
+}
+pub(super) fn renewed() {
+    local().renewals.fetch_add(1, Relaxed);
+}
+pub(super) fn residency_ended() {
+    local().residency_ends.fetch_add(1, Relaxed);
+}
+pub(super) fn user_ipi() {
+    local().user_ipis.fetch_add(1, Relaxed);
+}
+pub(super) fn user_device() {
+    local().user_devices.fetch_add(1, Relaxed);
 }
 pub(super) fn faulted() {
     local().faults.fetch_add(1, Relaxed);
@@ -472,6 +492,15 @@ extern "C" fn start_session() -> ! {
         (HEADER as *mut u64).add(13).write(capacity as u64);
         (HEADER as *mut u64).add(14).write(reserved as u64);
         (HEADER as *mut u64).add(15).write(arena::peak() as u64);
+        // Versioned extension after the terminal register image. Unlike
+        // per-CPU report pages this works on a one-CPU board too.
+        (HEADER as *mut u64).add(72).cast::<[u64; 5]>().write([
+            0x5452414d53434831,
+            total(|cpu| &cpu.renewals),
+            total(|cpu| &cpu.residency_ends),
+            total(|cpu| &cpu.user_ipis),
+            total(|cpu| &cpu.user_devices),
+        ]);
     }
     if CPUS > 1 {
         report_cpu();

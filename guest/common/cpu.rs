@@ -11,7 +11,7 @@ use trames_kernel::GuestAbi as Abi;
 type State = <Abi as ExecutionArchitecture>::State;
 type CpuFault = trames_engine::CpuFault<Abi>;
 type SliceOutcome = trames_engine::SliceOutcome<Abi>;
-use alloc::{collections::BTreeMap, sync::Arc};
+use alloc::{boxed::Box, collections::BTreeMap, sync::Arc};
 use core::ops::Range;
 use trames_engine::{Cpu, DecodeStats};
 use trames_memory::{
@@ -22,22 +22,58 @@ use trames_memory::{
 use trames_shared::state::Slot;
 
 use super::{session::deadline_ticks, time};
+use core::time::Duration;
 use trames_shared::time::Instant;
+
+const QUANTUM: Duration = Duration::from_nanos(trames_kernel::placement::FAIR_QUANTUM_NS);
+// As in Hosted WHPX, return to the full worker for accounting at least
+// every 16 ms even if all local scheduling checks permit continuation.
+const RESIDENCY: Duration = Duration::from_millis(16);
+
 #[derive(Default)]
 pub struct Timer {
     assigned: bool,
     quantum: Option<Instant>,
     deadline: Option<Instant>,
+    end: Option<Instant>,
+    expired: bool,
 }
 impl Timer {
     fn arm(&mut self) {
+        self.expired = false;
         let quantum = *self.quantum.get_or_insert_with(|| {
-            Instant::now()
-                + core::time::Duration::from_nanos(trames_kernel::placement::FAIR_QUANTUM_NS)
+            let now = Instant::now();
+            self.end = Some(now + RESIDENCY);
+            now + QUANTUM
         });
         time::arm(deadline_ticks(
             self.deadline.map_or(quantum, |at| at.min(quantum)),
         ));
+    }
+
+    pub(crate) fn expired(&mut self) {
+        self.expired = true;
+        session::preempted();
+    }
+
+    fn renew(&mut self, pause: &dyn trames_engine::MemoryPause) -> bool {
+        if !self.assigned
+            || !self.expired
+            || self.deadline.is_some()
+            || trames_shared::io_pending()
+            || !pause.can_extend_slice()
+        {
+            return false;
+        }
+        let now = Instant::now();
+        let end = self.end.expect("armed execution timer");
+        if now >= end {
+            session::residency_ended();
+            return false;
+        }
+        self.quantum = Some((now + QUANTUM).min(end));
+        session::renewed();
+        true
     }
 }
 #[derive(Default, Clone)]
@@ -195,7 +231,7 @@ impl Tables {
     }
 }
 impl User {
-    fn enter(&mut self, view: &View) -> Result<SliceOutcome, MemoryError> {
+    fn enter(&mut self, view: &View, engine: &mut Timer) -> Result<SliceOutcome, MemoryError> {
         let space = view
             .execution_state::<Space>()
             .ok_or(MemoryError::InvalidRange)?;
@@ -211,7 +247,7 @@ impl User {
         tables.writes.publish(view)?;
         tables.activate();
         session::entered();
-        let result = self.execute(view, &mut tables);
+        let result = self.execute(view, &mut tables, engine);
         arch::detach();
         assert!(cache.replace(Some(tables)).is_none());
         result
@@ -317,9 +353,31 @@ impl Cpu<Abi> for User {
             Err(e) => self.failed(e),
         }
     }
+    fn run_scheduled_memory_pause(
+        &mut self,
+        engine: &mut Timer,
+        memory: &mut Option<Box<View>>,
+        budget: u64,
+        precise: bool,
+        pause: &mut dyn trames_engine::MemoryPause,
+    ) -> SliceOutcome {
+        loop {
+            let outcome =
+                self.run_parallel(engine, memory.as_deref_mut().expect("active view"), budget);
+            // The root, hardware loans and register state are back in the
+            // original execution bank. No mapping read scope or borrowed
+            // page may cross the scheduler's signal/affinity checks.
+            if precise
+                || !matches!(outcome, SliceOutcome::Yield { instructions: 0 })
+                || !engine.renew(pause)
+            {
+                return outcome;
+            }
+        }
+    }
     fn run_parallel(&mut self, engine: &mut Timer, view: &mut View, _: u64) -> SliceOutcome {
         engine.arm();
-        let result = view.try_with_mapping_read(|view| self.enter(view));
+        let result = view.try_with_mapping_read(|view| self.enter(view, engine));
         if !engine.assigned {
             Self::finish_execution(engine);
         }

@@ -125,7 +125,9 @@ fn nested_wait_services_devices_but_never_starts_a_second_epoch() {
                                 signal.notify();
                             }))
                             .unwrap();
+                        assert!(crate::io_pending());
                         inner.wait().unwrap();
+                        assert!(!crate::io_pending());
                         first.with(|v| v.push(3));
                     }),
                 )
