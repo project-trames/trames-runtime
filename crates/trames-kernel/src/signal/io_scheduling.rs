@@ -71,7 +71,8 @@ impl IoRoutes {
         // get/setpriority address unreaped zombies too. CPU eligibility is a
         // different lifetime from original PID/credential/priority ownership.
         tasks.retain(|t| t.identifies(0, t.tid()) && self.namespace.local(t.tid()) != 0);
-        tasks.sort_by_key(|t| t.pid.load(Ordering::Relaxed));
+        // A concurrent exec can rekey a thread during this sort.
+        tasks.sort_by_cached_key(|t| t.tid());
         // Preserve the existing partial-application order, with the caller last.
         if let Some(i) = tasks.iter().position(|t| Arc::ptr_eq(t, source)) {
             let caller = tasks.remove(i);

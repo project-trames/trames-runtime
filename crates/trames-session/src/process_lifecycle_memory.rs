@@ -18,9 +18,7 @@ impl<C: Cpu> Lifecycle<C> {
             if !report.alive() || !report.has_requested_reads() {
                 continue;
             }
-            let mut candidates = self.tasks.memory(&report);
-            candidates.sort_by_key(|(pid, _)| !epoch.contains(*pid));
-            for (pid, task) in candidates {
+            for (pid, task) in self.tasks.memory(&report, Some(epoch)) {
                 let _custody = match tasks::admit_one(&task, pid, &target) {
                     Ok(Some(custody)) => custody,
                     Ok(None) => continue,

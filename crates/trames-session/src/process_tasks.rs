@@ -271,6 +271,36 @@ impl<C: Cpu> Clone for Directory<C> {
         Self(self.0.clone(), self.1.clone())
     }
 }
+// Membership can change while the directory snapshot is in use. It is only
+// an admission hint. Sample each PID once and preserve directory order in
+// both groups, without comparing live keys or holding the queue across a scan.
+type Candidates<T> = alloc::vec::IntoIter<(u32, T)>;
+fn members_first<T>(
+    candidates: impl Iterator<Item = (u32, T)>,
+    mut member: impl FnMut(u32) -> bool,
+) -> core::iter::Chain<Candidates<T>, Candidates<T>> {
+    let (active, other): (Vec<_>, Vec<_>) = candidates.partition(|(pid, _)| member(*pid));
+    active.into_iter().chain(other)
+}
+
+#[test]
+fn memory_candidates_sample_changing_membership_once_in_directory_order() {
+    let mut seen = [false; 128];
+    let candidates = (0..128).map(|pid| (pid, pid + 1));
+    let ordered: Vec<_> = members_first(candidates, |pid| {
+        assert!(!core::mem::replace(&mut seen[pid as usize], true));
+        pid % 3 == 1
+    })
+    .collect();
+    let expected: Vec<_> = (0..128)
+        .filter(|pid| pid % 3 == 1)
+        .chain((0..128).filter(|pid| pid % 3 != 1))
+        .map(|pid| (pid, pid + 1))
+        .collect();
+    assert_eq!(ordered, expected);
+    assert!(seen.into_iter().all(|sampled| sampled));
+}
+
 impl<C: Cpu> Directory<C> {
     pub fn exits(&self) -> Arc<crate::exit_groups::ExitGroups> {
         self.1.clone()
@@ -297,12 +327,17 @@ impl<C: Cpu> Directory<C> {
     }
     /// Cold lookup uses original mm identity without taking unrelated task or
     /// memory custody. The selected body is revalidated after its admission.
-    pub fn memory(&self, memory: &trames_memory::MemoryReport) -> Vec<(u32, Handle<C>)> {
-        self.entries()
+    pub fn memory(
+        &self,
+        memory: &trames_memory::MemoryReport,
+        epoch: Option<&crate::run_queue::Epoch<C>>,
+    ) -> impl Iterator<Item = (u32, Handle<C>)> {
+        let entries = self.entries();
+        let candidates = entries
             .iter()
             .filter(|(_, task)| task.2.same_resource(memory))
-            .cloned()
-            .collect()
+            .cloned();
+        members_first(candidates, |pid| epoch.is_some_and(|e| e.contains(pid)))
     }
     /// Original group membership includes cold/retiring tasks until their
     /// identity is actually removed. No unrelated task bodies are inspected.

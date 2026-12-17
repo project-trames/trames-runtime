@@ -211,9 +211,7 @@ pub(in crate::process) fn join_layout<C: Cpu>(
         return Ok(());
     }
     for report in request.layout().readers() {
-        let mut candidates = tasks.memory(&report);
-        candidates.sort_by_key(|(pid, _)| !epoch.is_some_and(|e| e.contains(*pid)));
-        for (_, task) in candidates {
+        for (_, task) in tasks.memory(&report, epoch) {
             let _custody = match tasks::admit_on(&task, &request.signal) {
                 Ok(Some(permit)) => permit,
                 Ok(None) => continue,

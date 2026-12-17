@@ -1902,6 +1902,17 @@ fn execute_user<C: Cpu>(
                     }
                 }
             }
+            // Both concurrent edits and additive updates can mutate the
+            // original mm before returning to this worker. Release the
+            // installer's read permit before attempting either operation.
+            if epoch.as_ref().is_some_and(|epoch| epoch.local_vm)
+                && snapshot.seccomp.mode() == 0
+                && matches!(crate::profile::number(&work.cpu), 215 | 222 | 226 | 233)
+            {
+                if let Some(engine) = engine.as_deref_mut() {
+                    C::detach_user_mappings(engine);
+                }
+            }
             if epoch.as_ref().is_some_and(|epoch| epoch.local_vm)
                 && snapshot.seccomp.mode() == 0
                 && matches!(crate::profile::number(&work.cpu), 215 | 226 | 233)

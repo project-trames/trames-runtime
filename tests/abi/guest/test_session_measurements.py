@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from session_execution import decode
+from session_returns import verify as verify_returns
 from session_firefox_compare import observed
 from session_firefox_report import metrics, paired, profile, summarize
 from session_product_firefox import ExecChannel
@@ -16,6 +17,19 @@ from arm_session_smp import verify_cpus
 
 
 class Measurements(unittest.TestCase):
+    def test_return_series_requires_complete_traps_and_consistent_root_counts(self):
+        times = struct.pack('<6Q', 4096, 8192, 4096, 4096, 1024, 3072)
+        raw = b'CPU 0 entries=10540 faults=5 preempt=10 idle=0\nCAPTURE 0 48 0\n' + times
+        roots = b'ROOTS installs=40 returns=10500\n'
+        self.assertEqual(verify_returns(raw)['ns_per_op']['eventfd_pair'], 3)
+        self.assertEqual(verify_returns(roots + raw, require_reuse=True)['returns'], 10500)
+        for sample in (raw, roots + roots + raw, roots + raw[:-1],
+                       roots + raw.replace(b'10540', b'10541'),
+                       b'ROOTS installs=10540 returns=0\n' + raw,
+                       roots + raw[:-8] + bytes(8)):
+            with self.assertRaises(ValueError):
+                verify_returns(sample, require_reuse=True)
+
     def test_rotation_allows_warm_roots_but_requires_preemption_and_exact_totals(self):
         header = (b'CPU 0 entries=10 faults=3 preempt=5 idle=1\n'
                   b'CPU 1 entries=7 faults=0 preempt=6 idle=2\n'

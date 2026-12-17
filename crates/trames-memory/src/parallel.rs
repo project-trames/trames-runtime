@@ -7,6 +7,8 @@ pub(super) mod anonymous;
 mod commit;
 mod edit;
 use commit::prepare_frame;
+#[cfg(target_os = "none")]
+pub use edit::MappingLease;
 pub use edit::MappingRead;
 pub use trames_execution::memory::mapping::AnonymousEdit;
 #[cfg(test)]

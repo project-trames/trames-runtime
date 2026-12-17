@@ -24,6 +24,8 @@
 
 [第 424 批按失效地址回收](../validation/common-kernel-session-targeted-reclaim-20261218.md)。通用内核在原地址空间定向检查失效映射，分块登记并发撤销。2,049 个驻留页中一次撤销只查一个地址。四核 HVF 的 2 GiB 浏览器完成，1 GiB 仍因 SIGKILL 失败。
 
+[第 430 批同任务返回](../validation/common-kernel-session-returns-20261218.md)。统一分派继续处理系统调用，同任务在映射许可有效时复用已安装的用户页表。HVF、KVM 和 WHPX 四核各八对，getpid、gettid 和 eventfd 写读均加快。修复并发调试和读取 /proc 时任务退出引发的两处内核崩溃。Firefox 扩展关闭超时与跨部署性能仍待验证。
+
 [第 429 批多任务写时复制](../validation/common-kernel-session-cow-readers-20261218.md)。已休眠的同地址空间任务无需逐页会合。覆盖并发读者、休眠重入、分配失败、独立进程隔离和恢复写权。
 
 [第 428 批跨核撤销与文件缺页](../validation/common-kernel-session-withdrawal-20261218.md)。HVF、KVM、WHPX 通过跨核撤销和共享内存耗尽恢复。低内存时在排队前检查文件缺页，停止预取。Firefox 仍有进程终止和退出超时，保留 Hosted 默认。

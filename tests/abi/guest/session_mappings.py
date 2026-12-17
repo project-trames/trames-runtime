@@ -66,6 +66,8 @@ def main():
                       help='verify parent and child isolation and time sparse and dense writes')
     test.add_argument('--cow-tasks', action='store_true',
                       help='measure first stores across process and shared-mm lifetimes')
+    test.add_argument('--proc-retire', action='store_true',
+                      help='read smaps_rollup while shared-mm tasks retire')
     output = parser.add_mutually_exclusive_group(required=True)
     output.add_argument('--monitor', type=Path)
     output.add_argument('--image', type=Path)
@@ -81,11 +83,13 @@ def main():
             name = 'session_cow_tasks' if args.cow_tasks else 'session_cow'
         if args.executable:
             name = 'session_elf'
+        if args.proc_retire:
+            name = 'session_proc_retire'
         probe, = build_probes(folder, amd64, (name,))
         image = args.image or folder / 'maps.ram'
         memory = None if name == 'session_mappings' else 128 << 20
         payload = probe.read_bytes()
-        if args.executable:
+        if args.executable or args.proc_retire:
             payload = executable_launch(payload)
         image.write_bytes(pack(args.kernel, payload, memory))
         if args.monitor:
@@ -96,7 +100,7 @@ def main():
                 return
             result = check(args.monitor.resolve(), image, (b'', b'', 0))
             print(result)
-            if args.pressure or args.fork_pressure or args.executable:
+            if args.pressure or args.fork_pressure or args.executable or args.proc_retire:
                 return
             # A full refill on each of 32 edits would cost 32 * 512 faults.
             # Allow migration on four CPUs and cold COW, but reject that loop.

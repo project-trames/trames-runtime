@@ -433,8 +433,7 @@ pub(super) fn prepare_views<C: Cpu>(
                 .is_some_and(trames_vfs::CgroupTask::memory_controlled)
                 || p.memory.cgroup_controlled()
                     && tasks
-                        .memory(&p.memory.memory_report())
-                        .into_iter()
+                        .memory(&p.memory.memory_report(), None)
                         .any(|(_, peer)| {
                             peer.read()
                                 .signals

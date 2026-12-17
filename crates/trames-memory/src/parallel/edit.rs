@@ -6,12 +6,48 @@ use super::*;
 /// Only this mapping reader can request a nonblocking upgrade on a fault.
 pub struct MappingRead<'a> {
     view: &'a View,
-    pub(super) permit: trames_shared::access::Reader<'a, false>,
+    pub(super) permit: &'a trames_shared::access::Reader<'a, false>,
 }
 impl core::ops::Deref for MappingRead<'_> {
     type Target = View;
     fn deref(&self) -> &View {
         self.view
+    }
+}
+
+/// A worker owns this admission only until it detaches the hardware root.
+/// Each entry borrows the actual View afresh. Pinning the snapshot prevents
+/// identity reuse even when the original task leaves through an error.
+#[cfg(target_os = "none")]
+pub struct MappingLease {
+    snapshot: Arc<Snapshot>,
+    permit: trames_shared::access::Reader<'static, false>,
+}
+
+#[cfg(target_os = "none")]
+impl MappingLease {
+    pub fn acquire(view: &View) -> Result<Self, Arc<PageWait>> {
+        let gate = &view.snapshot.anonymous.index().gate;
+        let permit = gate
+            .try_read_owned()
+            .ok_or_else(|| PageWait::resource(gate.clone()))?;
+        Ok(Self {
+            snapshot: view.snapshot.clone(),
+            permit,
+        })
+    }
+
+    pub fn covers(&self, view: &View) -> bool {
+        Arc::ptr_eq(&self.snapshot, &view.snapshot)
+    }
+
+    pub fn read<'a>(&'a self, view: &'a mut View) -> MappingRead<'a> {
+        assert!(self.covers(view));
+        view.refresh_mappings();
+        MappingRead {
+            view,
+            permit: &self.permit,
+        }
     }
 }
 
@@ -37,7 +73,10 @@ impl View {
             return Err(PageWait::resource(gate.clone()));
         };
         self.refresh_mappings();
-        let read = MappingRead { view: self, permit };
+        let read = MappingRead {
+            view: self,
+            permit: &permit,
+        };
         Ok(run(&read))
     }
 }

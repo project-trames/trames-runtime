@@ -18,7 +18,7 @@ use core::{
 };
 use trames_engine::{Cpu, DecodeStats};
 use trames_memory::{
-    parallel::{MappingRead, Registry, View},
+    parallel::{MappingLease, MappingRead, Registry, View},
     Access, ExecutionState, HardwarePublication, HardwareStorage, HardwareWrites, Memory,
     MemoryError,
 };
@@ -354,7 +354,7 @@ impl Tables {
             session::local().cow_splits.fetch_add(1, Relaxed);
             grant
         } else {
-            // SAFETY: try_with_mapping_read covers installation and execution.
+            // SAFETY: the active mapping lease covers installation and execution.
             // Imported leases retain the same resident bytes and byte domain.
             unsafe { view.admit_hardware_page(va, access, Page::export, Page::import) }?
         };
@@ -385,12 +385,45 @@ impl Tables {
         Ok(())
     }
 }
-impl User {
-    fn enter(
-        &mut self,
-        view: &MappingRead<'_>,
-        engine: &mut Timer,
-    ) -> Result<SliceOutcome, MemoryError> {
+// The worker owns an installed root only between immediate returns of
+// the same assignment. No reference into the job, View or stack survives
+// an entry. The ordinary dispatcher still sees the complete user state.
+#[derive(Default)]
+pub struct Engine {
+    timer: Timer,
+    active: Option<Active>,
+}
+
+struct Active {
+    cpu: usize,
+    space: Arc<Space>,
+    tables: Option<Tables>,
+    lease: MappingLease,
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        // Detach before publishing the root to another CPU. The mapping
+        // permit is released only after both TLB retirement and publication.
+        debug_assert_eq!(self.cpu, session::trames_guest_cpu());
+        arch::detach();
+        let tables = self.tables.take().expect("installed tables");
+        assert!(self.space.0[self.cpu].replace(Some(tables)).is_none());
+    }
+}
+
+impl Active {
+    fn matches(&self, view: &View) -> bool {
+        let tables = self.tables.as_ref().unwrap();
+        self.lease.covers(view)
+            && tables.version == view.hardware_view_version().0
+            && view.hardware_publication_matches(&tables.publication)
+    }
+
+    fn install(view: &mut View, pc: u64) -> Result<Self, MemoryError> {
+        let lease = MappingLease::acquire(view)
+            .map_err(|wait| MemoryError::Pending(trames_memory::PageFault { address: pc, wait }))?;
+        view.refresh_mappings();
         let space = view
             .execution_state::<Space>()
             .ok_or(MemoryError::InvalidRange)?;
@@ -403,19 +436,37 @@ impl User {
                 Tables::new(view)?
             }
         };
-        tables.writes.publish(view)?;
         // A retained writable x86 PTE can change without faulting. On
         // write-fault backends only a new grant can create a dirty leaf.
         tables.pending |= arch::HARDWARE_DIRTY;
         tables.activate();
+        #[cfg(session_write_probe)]
+        session::local().installs.fetch_add(1, Relaxed);
+        Ok(Self {
+            cpu,
+            space,
+            tables: Some(tables),
+            lease,
+        })
+    }
+}
+impl User {
+    fn enter(&mut self, view: &mut View, engine: &mut Engine) -> Result<SliceOutcome, MemoryError> {
+        if !engine.active.as_ref().is_some_and(|a| a.matches(view)) {
+            engine.active = None;
+            engine.active = Some(Active::install(view, self.0.program_counter())?);
+        } else {
+            #[cfg(session_write_probe)]
+            session::local().returns.fetch_add(1, Relaxed);
+        }
+        let active = engine.active.as_mut().unwrap();
+        let view = active.lease.read(view);
+        let tables = active.tables.as_mut().unwrap();
+        // Cross-mm observers and executable aliases still require their
+        // ordinary entry publication even with an unchanged local root.
+        tables.writes.publish(&view)?;
         session::entered();
-        let result = self.execute(view, &mut tables, engine);
-        // Multi-CPU ARM invalidates the user ASID on detach. On amd64
-        // switching away from this CR3 discards non-global user entries.
-        // Publish only after that invalidation, carrying pending writes.
-        arch::detach();
-        assert!(space.0[cpu].replace(Some(tables)).is_none());
-        result
+        self.execute(&view, tables, &mut engine.timer)
     }
     fn failed(&self, error: MemoryError) -> SliceOutcome {
         SliceOutcome::Fault(CpuFault::Memory {
@@ -434,26 +485,30 @@ fn mapping_ipi(cpu: usize) {
 }
 
 impl Cpu<Abi> for User {
-    type Engine = Timer;
+    type Engine = Engine;
     const MAPPING_IPI: Option<fn(usize)> = if CPUS == 1 { None } else { Some(mapping_ipi) };
-    fn bind_worker_pending(engine: &mut Timer, pending: &Arc<AtomicBool>) {
-        engine.pending = Some(pending.clone());
+    fn bind_worker_pending(engine: &mut Engine, pending: &Arc<AtomicBool>) {
+        engine.timer.pending = Some(pending.clone());
     }
     fn begin_execution(
-        engine: &mut Timer,
+        engine: &mut Engine,
     ) -> Result<Option<Arc<dyn trames_engine::ExecutionInterrupt>>, CpuFault> {
-        engine.assigned = true;
+        engine.timer.assigned = true;
         Ok(None)
     }
-    fn finish_execution(engine: &mut Timer) {
+    fn finish_execution(engine: &mut Engine) {
         time::arm(0);
-        *engine = Timer {
-            pending: engine.pending.take(),
+        engine.active = None;
+        engine.timer = Timer {
+            pending: engine.timer.pending.take(),
             ..Timer::default()
         };
     }
-    fn set_execution_deadline(engine: &mut Timer, at: Option<Instant>) {
-        engine.deadline = at;
+    fn detach_user_mappings(engine: &mut Engine) {
+        engine.active = None;
+    }
+    fn set_execution_deadline(engine: &mut Engine, at: Option<Instant>) {
+        engine.timer.deadline = at;
     }
     fn clock_sample() -> Option<trames_engine::ClockSample> {
         // Session's wall, monotonic and boot samples use this same hardware counter
@@ -518,7 +573,7 @@ impl Cpu<Abi> for User {
     fn prepare_hardware_view(view: &mut View) {
         view.enable_hardware()
     }
-    fn run(&mut self, engine: &mut Timer, memory: &mut Memory, budget: u64) -> SliceOutcome {
+    fn run(&mut self, engine: &mut Engine, memory: &mut Memory, budget: u64) -> SliceOutcome {
         let mut registry = Registry::default();
         if let Err(error) = Self::prepare_hardware_memory(memory, &mut registry) {
             return self.failed(error);
@@ -536,7 +591,7 @@ impl Cpu<Abi> for User {
     }
     fn run_scheduled_memory_pause(
         &mut self,
-        engine: &mut Timer,
+        engine: &mut Engine,
         memory: &mut Option<Box<View>>,
         budget: u64,
         precise: bool,
@@ -545,36 +600,35 @@ impl Cpu<Abi> for User {
         loop {
             let outcome =
                 self.run_parallel(engine, memory.as_deref_mut().expect("active view"), budget);
-            // The root, hardware loans and register state are back in the
-            // original execution bank. No mapping read scope or borrowed
-            // page may cross the scheduler's signal/affinity checks.
+            // A timer yield has already detached the root before renew()
+            // consults the scheduler. A syscall instead returns to the
+            // regular worker with complete registers and no View borrow.
             if precise
                 || !matches!(outcome, SliceOutcome::Yield { instructions: 0 })
-                || !engine.renew(pause)
+                || !engine.timer.renew(pause)
             {
                 return outcome;
             }
         }
     }
-    fn run_parallel(&mut self, engine: &mut Timer, view: &mut View, _: u64) -> SliceOutcome {
+    fn run_parallel(&mut self, engine: &mut Engine, view: &mut View, _: u64) -> SliceOutcome {
         // IRQs remain masked until user entry. An earlier request is
         // latched here. A later one either interrupts user mode or is
         // observed by the worker on its ordinary return to the kernel.
-        if engine.exit_requested() {
+        if engine.timer.exit_requested() {
+            engine.active = None;
             return SliceOutcome::Yield { instructions: 0 };
         }
-        engine.arm();
-        let result = view.try_with_mapping_read(|view| self.enter(view, engine));
-        if !engine.assigned {
+        engine.timer.arm();
+        let result = self.enter(view, engine);
+        // Only a synchronous syscall may reuse the root. The worker
+        // always calls finish_execution before a checkpoint, blocked IO,
+        // exit or migration, including failed or interrupted dispatch.
+        if !engine.timer.assigned {
             Self::finish_execution(engine);
+        } else if !matches!(result, Ok(SliceOutcome::Syscall { .. })) {
+            engine.active = None;
         }
-        match result {
-            Ok(Ok(outcome)) => outcome,
-            Ok(Err(error)) => self.failed(error),
-            Err(wait) => self.failed(MemoryError::Pending(trames_memory::PageFault {
-                address: self.0.program_counter(),
-                wait,
-            })),
-        }
+        result.unwrap_or_else(|error| self.failed(error))
     }
 }

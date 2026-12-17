@@ -219,6 +219,9 @@ pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + '
     /// parking, switching tasks, returning a fault, or completing a caught panic.
     /// Called even when entry/binding failed; default backends compile to a no-op.
     fn finish_execution(_: &mut Self::Engine) {}
+    /// End any installed user mapping scope before an in-place mm edit.
+    /// The current worker and its execution budget remain assigned.
+    fn detach_user_mappings(_: &mut Self::Engine) {}
     /// Complete any worker-local deferred register state before observing or
     /// replacing architectural state, cloning/migrating this task, or leaving
     /// the assignment (including a caught panic). Ordinary execution methods

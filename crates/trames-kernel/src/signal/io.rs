@@ -7,7 +7,7 @@ use core::{
     sync::atomic::AtomicBool, sync::atomic::AtomicU32, sync::atomic::AtomicU64,
     sync::atomic::AtomicU8, sync::atomic::Ordering,
 };
-use trames_shared::sync::{ControlMutex, ControlRwLock as RwLock, Mutex};
+use trames_shared::sync::{ControlMutex, ControlRwLock as RwLock};
 use trames_vfs::{AsyncOwner, AsyncOwners, IoSignal, PidNamespace};
 #[path = "io_guest.rs"]
 mod guest;
@@ -134,15 +134,19 @@ impl Inbox {
 }
 pub struct IoTask {
     pub(crate) posix_timers: trames_shared::Published<Arc<crate::timers::CpuSchedule>>,
-    trace: trames_shared::Published<Mutex<ptrace::TraceSlot>>,
-    thread_wait: Mutex<ThreadWait>,
-    tracees: Mutex<ptrace::Tracees>,
+    // Synchronous task control, including exec rebind and tracer exit.
+    // A competing vCPU must observe the completed transition. No tracee
+    // runs or waits for a debugger while holding these object locks.
+    // When nested, the tracer list precedes the tracee's slot.
+    trace: trames_shared::Published<ControlMutex<ptrace::TraceSlot>>,
+    thread_wait: ControlMutex<ThreadWait>,
+    tracees: ControlMutex<ptrace::Tracees>,
     trace_stop: AtomicU8,
     trace_control: AtomicBool,
     trace_update: AtomicBool,
     trace_step: AtomicBool,
     trace_run_generation: AtomicU64,
-    ptracer: trames_shared::Published<Mutex<Option<ptrace::Exception>>>,
+    ptracer: trames_shared::Published<ControlMutex<Option<ptrace::Exception>>>,
     parents: trames_shared::Published<Weak<crate::task_parent::Parents>>,
     pub io: crate::usage::TaskIo,
     pub proc_view: trames_vfs::ProcessView,

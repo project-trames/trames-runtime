@@ -30,9 +30,28 @@ pub struct Gate<const WAIT_WRITERS: bool = true> {
     changed: Arc<Readiness>,
 }
 
+// Most readers borrow the gate. A resident execution engine may need
+// to keep a mapping admission while its View is lent to the dispatcher.
+// Only the gate is owned, never the View or the current task's stack.
+enum Source<'a, const W: bool> {
+    Borrowed(&'a Gate<W>),
+    #[cfg(not(feature = "hosted"))]
+    Owned(Arc<Gate<W>>),
+}
+impl<const W: bool> core::ops::Deref for Source<'_, W> {
+    type Target = Gate<W>;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(gate) => gate,
+            #[cfg(not(feature = "hosted"))]
+            Self::Owned(gate) => gate,
+        }
+    }
+}
+
 #[must_use]
 pub struct Reader<'a, const W: bool> {
-    gate: &'a Gate<W>,
+    gate: Source<'a, W>,
     #[cfg(feature = "hosted")]
     guard: Option<parking_lot::RwLockReadGuard<'a, ()>>,
     local: PhantomData<*mut ()>,
@@ -92,7 +111,7 @@ impl Reader<'_, false> {
                 *phase = Phase::Writing;
                 Some(())
             })?;
-            let _restore = Restore(self.gate);
+            let _restore = Restore(&self.gate);
             Some(run())
         }
     }
@@ -119,13 +138,13 @@ impl<const W: bool> Gate<W> {
     #[cfg(feature = "hosted")]
     pub fn read(&self) -> Reader<'_, W> {
         Reader {
-            gate: self,
+            gate: Source::Borrowed(self),
             guard: Some(self.scopes.read_recursive()),
             local: PhantomData,
         }
     }
-    pub fn try_read(&self) -> Option<Reader<'_, W>> {
-        #[cfg(not(feature = "hosted"))]
+    #[cfg(not(feature = "hosted"))]
+    fn admit_reader(&self) -> Option<()> {
         self.scopes.with(|phase| {
             *phase = Phase::Reading(match phase {
                 Phase::Idle => 1,
@@ -133,9 +152,13 @@ impl<const W: bool> Gate<W> {
                 Phase::Writing => return None,
             });
             Some(())
-        })?;
+        })
+    }
+    pub fn try_read(&self) -> Option<Reader<'_, W>> {
+        #[cfg(not(feature = "hosted"))]
+        self.admit_reader()?;
         Some(Reader {
-            gate: self,
+            gate: Source::Borrowed(self),
             #[cfg(feature = "hosted")]
             guard: Some(self.scopes.try_read_recursive()?),
             local: PhantomData,
@@ -183,6 +206,18 @@ impl<const W: bool> Gate<W> {
     }
     pub fn read_on(&self, signal: &Arc<IoSignal>) -> Result<Reader<'_, W>, IoSubscription> {
         try_or_wait(|| self.try_read(), || self.changed.subscribe_mutex(signal))
+    }
+}
+#[cfg(not(feature = "hosted"))]
+impl Gate<false> {
+    /// Non-transferable and nonblocking. Drop on the admitting worker
+    /// before any park, task handoff or mutation of the original mappings.
+    pub fn try_read_owned(self: &Arc<Self>) -> Option<Reader<'static, false>> {
+        self.admit_reader()?;
+        Some(Reader {
+            gate: Source::Owned(self.clone()),
+            local: PhantomData,
+        })
     }
 }
 impl Gate<true> {
@@ -325,6 +360,25 @@ mod tests {
         assert!(gate.try_write().is_none());
         drop(first);
         assert!(gate.try_write().is_some());
+    }
+
+    #[cfg(not(feature = "hosted"))]
+    #[test]
+    fn owned_mapping_read_shares_admission_and_releases_before_handoff() {
+        let gate = Arc::new(Gate::<false>::default());
+        let weak = Arc::downgrade(&gate);
+        let writer = gate.try_write().unwrap();
+        assert!(gate.try_read_owned().is_none());
+        drop(writer);
+        let resident = gate.try_read_owned().unwrap();
+        let peer = gate.try_read().unwrap();
+        assert!(resident.try_exclusive(|| unreachable!()).is_none());
+        drop(peer);
+        assert!(gate.try_write().is_none());
+        drop(gate);
+        assert_eq!(resident.try_exclusive(|| 7), Some(7));
+        drop(resident);
+        assert!(weak.upgrade().is_none());
     }
 
     use super::*;
