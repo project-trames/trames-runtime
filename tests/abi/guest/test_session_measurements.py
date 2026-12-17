@@ -5,15 +5,50 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from session_execution import decode
 from session_firefox_compare import observed
-from session_firefox_report import metrics, paired, profile
+from session_firefox_report import metrics, paired, profile, summarize
+from session_product_firefox import ExecChannel
 from session_mappings import cow_rows, verify_cow
 
 
 class Measurements(unittest.TestCase):
+    def test_failed_browser_retains_signal_and_only_original_session_deltas(self):
+        trial = dict(mode='guest', pair=1, directory='.', complete=False,
+                     application=False, survived=True, observer_exit=0)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / 'browser.log').write_text('FIREFOX_PID 10\nFIREFOX_EXIT null SIGKILL\n')
+            for name, n in [('before', 3), ('after', 16)]:
+                (folder / (name + '.txt')).write_text(
+                    f'/proc/vmstat\npgscan_direct {n}\npgsteal_direct 2\n'
+                    f'/proc/pressure/memory\nsome avg10=0.00 total={2*n}\nfull total={n}\n')
+            row, = summarize(folder, dict(trials=[trial]), False)
+            self.assertEqual((row['firefox_pid'], row['firefox_signal']), (10, 'SIGKILL'))
+            self.assertNotIn('oom_kill', row)
+            self.assertEqual((row['pgscan_direct'], row['pgsteal_direct']), (13, 0))
+            self.assertEqual((row['psi_memory_some_us'], row['psi_memory_full_us']), (26, 13))
+            self.assertIsNone(paired([row], 1, ['guest']))
+            (folder / 'after.txt').write_text('pgscan_direct 0\n')
+            with self.assertRaises(ValueError):
+                summarize(folder, dict(trials=[trial]), False)
+            trial['survived'] = False
+            (folder / 'browser.log').write_text('FIREFOX_EXIT 1 null\n')
+            row, = summarize(folder, dict(trials=[trial]), False)
+            self.assertEqual(row['firefox_exit'], 1)
+            self.assertNotIn('pgscan_direct', row)
+            self.assertNotIn('firefox_signal', row)
+
+    def test_no_secondary_flush_error_hides_browser_failure(self):
+        proc = Mock()
+        proc.stdin.close.side_effect = BrokenPipeError
+        with self.assertRaises(EOFError), ExecChannel(proc):
+            raise EOFError('Marionette disconnected')
+        with self.assertRaises(BrokenPipeError), ExecChannel(proc):
+            pass
+
     def test_cow_measurements_require_all_cases_and_a_clean_exit(self):
         for tasks, cases in (
             (False, [(n, n // stride, 11, 12, 13, 14)

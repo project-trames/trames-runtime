@@ -47,11 +47,45 @@ def metrics(result):
 
 def memory(directory):
     def counters(filename):
-        return {key: int(value) for line in (directory / filename).read_text().splitlines()
-                if line.startswith(('pgscan_direct ', 'pgsteal_direct '))
-                for key, value in [line.split()]}
+        result = {}
+        section = None
+        for line in (directory / filename).read_text().splitlines():
+            if line.startswith('/proc/'):
+                section = line
+            elif line.startswith(('pgscan_direct ', 'pgsteal_direct ', 'oom_kill ')):
+                key, value = line.split()
+                result[key] = int(value)
+            elif section == '/proc/pressure/memory' and line.startswith(('some ', 'full ')):
+                kind, *items = line.split()
+                fields = dict(item.split('=', 1) for item in items)
+                result[f'psi_memory_{kind}_us'] = int(fields['total'])
+        return result
     before, after = counters('before.txt'), counters('after.txt')
-    return {k: after[k] - before[k] for k in before.keys() & after.keys()}
+    delta = {k: after[k] - before[k] for k in before if k in after}
+    if any(value < 0 for value in delta.values()):
+        raise ValueError('memory counters reset during the trial')
+    return delta
+
+
+def incomplete(folder, trial):
+    row = {k: trial[k] for k in ('application', 'survived', 'observer_exit') if k in trial}
+    # An interrupted snapshot or a replacement session cannot prove a delta.
+    if trial.get('survived') and trial.get('observer_exit') == 0:
+        row.update(memory(folder))
+    log = folder / 'browser.log'
+    if log.is_file():
+        lines = log.read_text(errors='replace').splitlines()
+        pids = [line.split() for line in lines if line.startswith('FIREFOX_PID ')]
+        if len(pids) == 1 and len(pids[0]) == 2 and pids[0][1].isdigit():
+            row['firefox_pid'] = int(pids[0][1])
+        exits = [line.split() for line in lines if line.startswith('FIREFOX_EXIT ')]
+        if len(exits) == 1 and len(exits[0]) == 3:
+            _, code, signal = exits[0]
+            if code == 'null' and signal.startswith('SIG'):
+                row['firefox_signal'] = signal
+            elif code.isdigit() and signal == 'null':
+                row['firefox_exit'] = int(code)
+    return row
 
 
 def summarize(directory, runs, sampled):
@@ -59,13 +93,12 @@ def summarize(directory, runs, sampled):
     rows = []
     for trial in runs['trials']:
         row = {k: trial[k] for k in ('mode', 'pair', 'complete')}
+        folder = directory / trial['directory']
         if not row['complete']:
-            row.update({k: trial[k] for k in ('application', 'survived', 'observer_exit')
-                        if k in trial})
-        if row['complete']:
+            row.update(incomplete(folder, trial))
+        else:
             if not trial['application'] or not trial['survived'] or trial['observer_exit']:
                 raise ValueError('invalid completion')
-            folder = directory / trial['directory']
             result = json.loads((folder / 'result.json').read_text())
             if ('host_clock_us' in result['burst']) != sampled:
                 raise ValueError('provide --kernel and --trace only for a sampled Guest run')

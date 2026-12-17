@@ -100,8 +100,14 @@ class ExecChannel:
     def __enter__(self):
         return self
 
-    def __exit__(self, *exc):
-        self.process.stdin.close()
+    def __exit__(self, exc_type, exc, traceback):
+        try:
+            self.process.stdin.close()
+        except BrokenPipeError:
+            # A write during close can fail after the original Marionette
+            # disconnect. Preserve that failure, but never hide a failed flush.
+            if exc_type is None:
+                raise
 
     def recv(self, size):
         return self.process.stdout.read1(size)

@@ -50,6 +50,7 @@ server.listen(8080, '127.0.0.1', () => {
             }
         });
     }
+    if (stdio) report('FIREFOX_PID', child.pid);
     if (stdio) connect();
     child.on('exit', (code, signal) => {
         if (stdio) {
