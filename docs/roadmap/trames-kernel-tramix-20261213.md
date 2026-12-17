@@ -718,6 +718,8 @@
 
 **第三百九十九批进度**见 [通用内核运行完整 code-server](../validation/common-kernel-session-code-20261217.md)。原 Session 在 HVF、amd64 KVM 和 WHPX 上运行完整 code-server 4.141.0 发行包，通过服务、终端、SQLite 和重启读回。共用 io_uring 的 epoll 控制和 VFS 句柄复用。WHPX 最终安装及版本查询 10.531 秒，IPv4 服务全程 8.420 秒。ARM64 嵌套 KVM 性能异常，桌面交互与 Hosted 对照仍待验收。
 
+**第四百批进度**见 [Guest 页表按范围撤销与共享 VFS 连续读取](../validation/common-kernel-session-mapping-delta-20261217.md)。两种架构的 Guest 根复用生产 Memory 的映射变更记录，VFS 合并连续冷页。WHPX 同盘交错测量中，code-server IPv4 全程中位数从 7.919 降到 5.932 秒。amd64 KVM 最终版通过，单独替换页表的中间版本有一次服务停顿待查。浏览器和 Hosted 性能仍待验证。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。

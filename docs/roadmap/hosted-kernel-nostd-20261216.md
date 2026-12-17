@@ -249,6 +249,8 @@
 
 [第 399 批](../validation/common-kernel-session-code-20261217.md)。原 Session 在 HVF、amd64 KVM 和 WHPX 上运行完整 code-server 4.141.0 发行包，通过服务、终端、SQLite 和重启读回。共用 io_uring 的 epoll 控制和 VFS 句柄复用。WHPX 最终安装及版本查询 10.531 秒，IPv4 服务全程 8.420 秒。ARM64 嵌套 KVM 性能异常，桌面交互与 Hosted 对照仍待验收。
 
+[第 400 批](../validation/common-kernel-session-mapping-delta-20261217.md)。两种架构的 Guest 根复用生产 Memory 的映射变更记录，VFS 合并连续冷页。WHPX 同盘交错测量中，code-server IPv4 全程中位数从 7.919 降到 5.932 秒。amd64 KVM 最终版通过，单独替换页表的中间版本有一次服务停顿待查。浏览器和 Hosted 性能仍待验证。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
