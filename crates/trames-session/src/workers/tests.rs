@@ -4063,6 +4063,48 @@ fn unshare_worker_distinguishes_sighand_subsets_and_pid_for_children() {
 }
 
 #[test]
+fn page_completion_survives_preemption_before_the_worker_can_review_it() {
+    use crate::run_queue::{Epoch, Job, PageWait, WaitState};
+
+    let control = Arc::new(Control::new(100));
+    let epoch = Epoch::unpreempted(control.clone());
+    let mut item = work(1, &[0xd4000001], 0, control.clone());
+    item.syscalls = Some(syscall_snapshot());
+    let mut peer = work(2, &[0xd4000001], 0, control);
+    peer.memory = item.memory.clone();
+    epoch.add(Job::new(item, 3, 0, None));
+    epoch.add(Job::new(peer, 3, 0, None));
+    let task = epoch.take(0).unwrap();
+    let peer = epoch.take(1).unwrap();
+    assert_eq!(task.work.pid, 1);
+
+    let pending = Arc::new(trames_memory::PageWait::default());
+    let wait = PageWait::new(pending.clone());
+    epoch.park(task, Some(WaitState::page(wait.clone())));
+    pending.finish();
+    let task = epoch.take(0).unwrap();
+    // A sibling pauses this mm after dispatch, before the worker's first
+    // wait.ready(). There will be no second completion from this provider.
+    epoch.checkpoint(peer, SliceOutcome::Yield { instructions: 0 });
+    epoch.park(task, None);
+    let mut checkpoint = epoch.take_checkpoint().unwrap();
+    assert_eq!(checkpoint.jobs.len(), 2);
+    for job in &mut checkpoint.jobs {
+        job.checkpoint = None;
+    }
+    epoch.restore_checkpoint(checkpoint, true);
+    let mut task = epoch.take(0).unwrap();
+    assert_eq!(task.work.pid, 1, "lost the preempted page waiter");
+    assert!(
+        matches!(task.waiting.take(), Some(WaitState::Page(original, _))
+        if Arc::ptr_eq(&original, &wait) && original.ready())
+    );
+    epoch.park(task, None);
+    epoch.stop();
+    assert_eq!(epoch.drain().len(), 2);
+}
+
+#[test]
 fn page_notification_during_deadline_sampling_survives_park_publication() {
     use crate::run_queue::{Epoch, Job, PageWait, WaitState};
     use trames_shared::{IoSignal, IoSubscription, ResourceWait};

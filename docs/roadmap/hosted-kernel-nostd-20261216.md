@@ -277,6 +277,8 @@
 
 [第 408 批](../validation/common-kernel-session-rights-20261217.md)。原 VFS 的 Unix 套接字与 io_uring 共用所有权图，Guest 内存竞争复用原系统调用的挂起与恢复。四核 HVF、ARM64 KVM 和 WHPX 通过描述符传递、MSG_PEEK 与最后关闭。HVF 单字节往返样本出现约 10.5% 开销，Firefox 本地截图仍超时。后续继续核对多进程等待和无竞争时的复制开销。
 
+[第 409 批](../validation/common-kernel-session-page-wake-20261217.md)。原 Session 调度队列保留任务在检查页面前被抢占时的唤醒。HVF、ARM64 KVM 和 WHPX 多核回归通过。四核 HVF 新卷上 Debian Firefox 首次和连续五次重启通过本地截图与主命令退出校验。反复强停的旧配置仍超时，部分子进程有 seccomp 告警。交互窗口、WHPX 浏览器表现和单字节开销仍待验证。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则

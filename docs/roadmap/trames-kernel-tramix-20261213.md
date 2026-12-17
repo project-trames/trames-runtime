@@ -736,6 +736,8 @@
 
 **第四百零八批进度**见 [多核 Unix 描述符传递和用户内存等待](../validation/common-kernel-session-rights-20261217.md)。原 VFS 的 Unix 套接字与 io_uring 共用所有权图，Guest 内存竞争复用原系统调用的挂起与恢复。四核 HVF、ARM64 KVM 和 WHPX 通过描述符传递、MSG_PEEK 与最后关闭。HVF 单字节往返样本出现约 10.5% 开销，Firefox 本地截图仍超时。后续继续核对多进程等待和无竞争时的复制开销。
 
+**第四百零九批进度**见 [地址空间暂停期间的缺页唤醒](../validation/common-kernel-session-page-wake-20261217.md)。原 Session 调度队列保留任务在检查页面前被抢占时的唤醒。HVF、ARM64 KVM 和 WHPX 多核回归通过。四核 HVF 新卷上 Debian Firefox 首次和连续五次重启通过本地截图与主命令退出校验。反复强停的旧配置仍超时，部分子进程有 seccomp 告警。交互窗口、WHPX 浏览器表现和单字节开销仍待验证。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。

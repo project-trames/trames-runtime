@@ -697,7 +697,16 @@ impl<C: Cpu> Job<C> {
     /// Rearm the original task notification before the final level-state
     /// check under the run-queue lock. A previous STOP wake may remain fired
     /// while the stopped job parks; CONT must be able to notify it again.
-    fn rearm_signals(&self) {
+    fn rearm_signals(&self, incoming: Option<&WaitState>) {
+        // A worker may yield to an mm pause before reviewing an existing
+        // page wake. Only prepare_page may clear it and resample the provider
+        // outside the queue lock. A completed page need never notify again.
+        if matches!(
+            incoming.or(self.waiting.as_ref()),
+            Some(WaitState::Page(..))
+        ) {
+            return;
+        }
         if let Some(wake) = self
             .work
             .syscalls
@@ -2291,9 +2300,7 @@ impl<C: Cpu> Epoch<C> {
                 memory.park_mappings();
             }
             // A page may have become ready while this scope was paused.
-            if !matches!(job.waiting, Some(WaitState::Page(..))) {
-                job.rearm_signals();
-            }
+            job.rearm_signals(None);
             if job.waiting.as_ref().is_some_and(|w| w.woken()) {
                 job.finish_wake(&mut exits);
                 job.stats.resumes += 1;
@@ -2744,9 +2751,7 @@ impl<C: Cpu> Epoch<C> {
             true,
         );
         let mut q = self.queues.lock();
-        if !matches!(waiting, Some(WaitState::Page(..))) {
-            job.rearm_signals();
-        }
+        job.rearm_signals(waiting.as_ref());
         self.returned_slot(&mut q, job.stats.worker);
         if let Some(view) = q.domains.returned(job.work.pid) {
             assert!(job.work.memory.is_none());
@@ -2801,9 +2806,7 @@ impl<C: Cpu> Epoch<C> {
             false,
         );
         let mut q = self.queues.lock();
-        if !matches!(job.waiting, Some(WaitState::Page(..))) {
-            job.rearm_signals();
-        }
+        job.rearm_signals(None);
         self.returned_slot(&mut q, job.stats.worker);
         if let Some(view) = q.domains.returned(job.work.pid) {
             assert!(job.work.memory.is_none());
@@ -2861,7 +2864,7 @@ impl<C: Cpu> Epoch<C> {
             }
         });
         let mut q = self.queues.lock();
-        job.rearm_signals();
+        job.rearm_signals(None);
         self.returned_slot(&mut q, job.stats.worker);
         if let Some(view) = q.domains.returned(pid) {
             assert!(job.work.memory.is_none());
@@ -2891,7 +2894,7 @@ impl<C: Cpu> Epoch<C> {
             snapshot.io_signals.proc_view.waiting(true);
         }
         let mut q = self.queues.lock();
-        job.rearm_signals();
+        job.rearm_signals(None);
         self.returned_slot(&mut q, job.stats.worker);
         if let Some(view) = q.domains.returned(job.work.pid) {
             assert!(job.work.memory.is_none());
@@ -2923,7 +2926,7 @@ impl<C: Cpu> Epoch<C> {
             snapshot.io_signals.proc_view.waiting(true);
         }
         let mut q = self.queues.lock();
-        job.rearm_signals();
+        job.rearm_signals(None);
         self.returned_slot(&mut q, job.stats.worker);
         if let Some(view) = q.domains.returned(job.work.pid) {
             assert!(job.work.memory.is_none());
