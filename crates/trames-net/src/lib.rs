@@ -144,9 +144,7 @@ impl Network {
     }
     pub fn set_stable_secret(&self, scope: u32, secret: core::net::Ipv6Addr) -> Result<()> {
         self.1
-            .graph
-            .write()
-            .unwrap()
+            .edit_topology()
             .set_stable_secret(self.namespace_id(), scope, secret)
     }
     pub fn ipv6_knob(&self, scope: u32, knob: usize) -> Result<i32> {
@@ -159,9 +157,7 @@ impl Network {
     pub fn set_ipv6_knob(&self, scope: u32, knob: usize, value: i32) -> Result<()> {
         let changes =
             self.1
-                .graph
-                .write()
-                .unwrap()
+                .edit_topology()
                 .set_ipv6_knob(self.namespace_id(), scope, knob, value)?;
         self.1.notify(changes);
         Ok(())
@@ -325,7 +321,7 @@ impl Network {
         }
         let changes = {
             let ns = self.namespace_id();
-            let mut graph = self.1.graph.write().unwrap();
+            let mut graph = self.1.edit_topology();
             let before = lookup(&graph, ns)?;
             let index = before.index;
             let length = queue
@@ -393,7 +389,7 @@ impl Network {
         prefix: Option<u8>,
     ) -> Result<()> {
         let changes = {
-            let mut graph = self.1.graph.write().unwrap();
+            let mut graph = self.1.edit_topology();
             let before = graph.device(self.namespace_id(), index)?;
             graph.ioctl_ipv4(self.namespace_id(), index, address, prefix)?;
             let after = graph.device(self.namespace_id(), index)?;
@@ -415,7 +411,7 @@ impl Network {
         namespace.graph.write().unwrap().add_space(
             namespace.id(),
             namespace.loopback.clone(),
-            Some(stack.info()),
+            (!stack.is_isolated()).then(|| stack.info()),
             namespace.ip_settings.clone(),
         );
         namespace
@@ -440,9 +436,7 @@ impl Network {
     }
     pub fn set_ipv4_ingress(&self, scope: u32, flag: Ipv4Ingress, enabled: bool) -> Result<()> {
         self.1
-            .graph
-            .write()
-            .unwrap()
+            .edit_topology()
             .set_ipv4_ingress(self.namespace_id(), scope, flag, enabled)
     }
     pub fn forwarding(&self, ipv6: bool) -> bool {
@@ -454,9 +448,7 @@ impl Network {
     }
     pub fn set_forwarding(&self, ipv6: bool, enabled: bool) {
         self.1
-            .graph
-            .write()
-            .unwrap()
+            .edit_topology()
             .set_forwarding(self.namespace_id(), ipv6, enabled);
     }
     pub fn bridge_filter(&self, ipv6: bool) -> bool {
@@ -468,9 +460,7 @@ impl Network {
     }
     pub fn set_bridge_filter(&self, ipv6: bool, enabled: bool) {
         self.1
-            .graph
-            .write()
-            .unwrap()
+            .edit_topology()
             .set_bridge_filter(self.namespace_id(), ipv6, enabled);
     }
     pub fn routes(&self) -> Vec<DeviceRoute> {

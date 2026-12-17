@@ -8,7 +8,7 @@ use core::{
     sync::atomic::Ordering::Relaxed,
 };
 use trames_shared::prelude::*;
-use trames_shared::sync::{Mutex, RwLock};
+use trames_shared::sync::{ControlRwLock as RwLock, Mutex};
 /// The same loopback flag is shared by topology and its packet-stack view.
 /// This metadata does not publish packet/guest bytes.
 pub(crate) struct Loopback(AtomicBool);

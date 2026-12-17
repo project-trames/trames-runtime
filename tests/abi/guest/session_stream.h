@@ -15,12 +15,19 @@ static int net_fd, net_events;
 #endif
 static unsigned net_port, net_count;
 static struct net_queue net_rx, net_tx;
+#ifdef SESSION_DISK
+#include "session_gateway.h"
+#else
+#define net_outbound 0
+#endif
+
+static int net_enabled(void) { return net_outbound || net_port; }
 
 static int stream_active(void) {
 #ifdef SESSION_CONSOLE
     if (screen_port) return 1;
 #endif
-    return net_port != 0;
+    return net_enabled();
 }
 
 static int net_options(int argc, char **argv) {
@@ -59,6 +66,23 @@ static void net_irq(void) {
     }
 }
 static int net_wait(HANDLE cpu) {
+#ifdef SESSION_DISK
+    if (net_outbound) {
+        HANDLE screen = NULL;
+#ifdef SESSION_CONSOLE
+        if (screen_port && !screen_closed) screen = screen_socket_event;
+#endif
+        int active = session_net_wait(net_owner, (intptr_t)net_bell, (intptr_t)screen, (intptr_t)cpu);
+        if (active < 0) net_error("gateway wait");
+#ifdef SESSION_CONSOLE
+        if (active && screen) {
+            WSANETWORKEVENTS pending;
+            if (WSAEnumNetworkEvents(screen_fd, screen, &pending)) net_error("screen event");
+        }
+#endif
+        return active;
+    }
+#endif
     HANDLE waiters[4] = {cpu, net_bell};
     DWORD count = 2;
     if (net_port) waiters[count++] = net_socket_event;
@@ -92,7 +116,17 @@ static void net_irq(void) {
 static int net_wait(void) {
     struct kevent events[4];
     int n;
-    do { n = kevent(net_events, NULL, 0, events, 4, NULL); } while (n < 0 && errno == EINTR);
+    const struct timespec *timeout = NULL;
+#ifdef SESSION_DISK
+    const struct timespec drain = {0, 0};
+    if (net_outbound) {
+        // kqueue itself is readable for a kick, CPU exit or console event.
+        // If only DNS or a native socket woke us, do not sleep a second time.
+        if (session_net_wait(net_owner, net_events, 0, 0) < 0) net_error("gateway wait");
+        timeout = &drain;
+    }
+#endif
+    do { n = kevent(net_events, NULL, 0, events, 4, timeout); } while (n < 0 && errno == EINTR);
     if (n < 0) net_error("wait");
     for (int i = 0; i < n; ++i)
         if (events[i].filter == EVFILT_USER && events[i].ident == 2) return 0;
@@ -122,10 +156,18 @@ static void net_open(void *ram) {
 #endif
     }
 #endif
-    if (!net_port) return;
+    if (!net_enabled()) return;
+#ifdef SESSION_DISK
+    if (net_outbound) {
+        net_owner = session_net_open();
+        if (!net_owner) net_invalid("gateway initialization");
+        net_count = 256; // virtqueue depth, independent of flow and packet counts
+    }
+#endif
     struct net_layout r = net_reserve(ram, net_count);
     net_rx = net_queue_at(r, 0);
     net_tx = net_queue_at(r, 1);
+    if (net_outbound) return;
     net_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     struct sockaddr_in addr = {0};
     addr.sin_family = AF_INET;
@@ -223,6 +265,12 @@ static void net_service(void) {
     int rd = 0, wr = 0;
     if (screen_port && screen_pump(&rd, &wr)) net_irq();
 #endif
+#ifdef SESSION_DISK
+    if (net_outbound) {
+        if (gateway_turn()) net_irq();
+        return;
+    }
+#endif
     if (!net_port) return;
     int rx, tx;
     do {
@@ -234,6 +282,9 @@ static void net_service(void) {
 static void net_close(void) {
 #ifdef SESSION_CONSOLE
     if (screen_port) screen_close();
+#endif
+#ifdef SESSION_DISK
+    if (net_owner) session_net_close(net_owner);
 #endif
     if (net_port) fprintf(stderr, "Ethernet rx=%llu tx=%llu\n", net_rx.frames, net_tx.frames);
 #ifdef _WIN32

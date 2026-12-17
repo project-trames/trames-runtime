@@ -167,6 +167,25 @@ impl EthernetGateway {
         writing: bool,
         shutdown: Option<BorrowedFd<'_>>,
     ) -> io::Result<bool> {
+        self.wait_for(Some((link, writing)), &[], shutdown)
+    }
+
+    /// The monitor owns the Ethernet queues. Its doorbell, CPU exit and
+    /// optional console share one native wait with DNS and network flows.
+    pub fn wait_device(
+        &self,
+        events: &[BorrowedFd<'_>],
+        shutdown: Option<BorrowedFd<'_>>,
+    ) -> io::Result<bool> {
+        self.wait_for(None, events, shutdown)
+    }
+
+    fn wait_for(
+        &self,
+        link: Option<(BorrowedFd<'_>, bool)>,
+        events: &[BorrowedFd<'_>],
+        shutdown: Option<BorrowedFd<'_>>,
+    ) -> io::Result<bool> {
         let fabric = &self.network.0.fabric;
         let (native, dns, delay) = {
             let mut inner = fabric.0.borrow_mut();
@@ -174,7 +193,7 @@ impl EthernetGateway {
             (inner.gateway.waiters(), inner.gateway.dns_wait(), delay)
         };
         let mut timeout = delay.unwrap_or(Duration::MAX);
-        let mut extra = Vec::new();
+        let mut extra = events.to_vec();
         if let Some((signal, expiry)) = &dns {
             timeout = timeout.min(expiry.saturating_duration_since(Instant::now()));
             extra.push(signal.receiver()?.as_fd());
@@ -184,7 +203,7 @@ impl EthernetGateway {
         native::wait_with_link(
             &native,
             &extra,
-            Some((link, writing)),
+            link,
             shutdown,
             Duration::from_millis(millis as u64),
         )

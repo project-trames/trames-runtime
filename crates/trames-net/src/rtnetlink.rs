@@ -214,7 +214,7 @@ pub(crate) fn request(
     }
     let resolve = |fd| namespaces.get(&fd).cloned().unwrap_or(Err(NetError(9)));
     let ns = namespace.id();
-    let mut graph = namespace.graph.write().unwrap();
+    let mut graph = namespace.edit_topology();
     let mut changes = vec![];
     let mut out = vec![];
     let mut route_flags = 0;

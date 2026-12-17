@@ -184,3 +184,20 @@ fn published_tcp_reset_reaps_native_half_open_before_sleep() {
     assert_eq!(g.stats().native_flows, 0);
     g.unpublish(addr, 1).unwrap();
 }
+
+#[test]
+fn device_wait_distinguishes_ordinary_kicks_from_cpu_exit() {
+    let gateway = EthernetGateway::new(2, NetworkMode::Outbound).unwrap();
+    let bell = client();
+    let console = client();
+    let cpu = client();
+    let sender = client();
+    let events = [bell.as_fd(), console.as_fd()];
+    for target in [&bell, &console] {
+        sender.send_to(&[1], target.local_addr().unwrap()).unwrap();
+        assert!(!gateway.wait_device(&events, Some(cpu.as_fd())).unwrap());
+        assert_eq!(target.recv(&mut [0]).unwrap(), 1);
+    }
+    sender.send_to(&[1], cpu.local_addr().unwrap()).unwrap();
+    assert!(gateway.wait_device(&events, Some(cpu.as_fd())).unwrap());
+}

@@ -24,6 +24,9 @@ static struct disk_sample (*disk_stats)[DISK_OPS];
 // input arrives on an anonymous pipe, never in a process argument or a file.
 // Append it in already mapped heap pages before attaching any devices.
 static int disk_command;
+#ifdef SESSION_STREAM
+static int net_outbound;
+#endif
 #ifdef SESSION_CONSOLE
 static int screen_grant(void);
 #endif
@@ -43,6 +46,14 @@ static int disk_launch(void *ram, uint64_t *h) {
 #ifdef SESSION_CONSOLE
     if (tag == 'T') {
         if (!screen_grant()) return 0;
+        tag = fgetc(stdin);
+    }
+#endif
+#ifdef SESSION_STREAM
+    // Only the private control pipe grants an outbound gateway. The launch
+    // payload (including argv, environment and stdin) cannot select it.
+    if (tag == 'N') {
+        net_outbound = 1;
         tag = fgetc(stdin);
     }
 #endif

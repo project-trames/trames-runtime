@@ -254,7 +254,7 @@ static void *interrupt(void *unused) {
 #ifdef SESSION_STREAM
 #include "session_stream.h"
 static bool net_mmio(uint64_t address) {
-    if (!net_port || (address != ENDPOINT + 0x100 && address != ENDPOINT + 0x104)) return false;
+    if (!net_enabled() || (address != ENDPOINT + 0x100 && address != ENDPOINT + 0x104)) return false;
     net_kick();
     return true;
 }

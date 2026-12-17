@@ -81,7 +81,7 @@ static DWORD WINAPI execute(void *arg) {
         screen = session && screen_port && io->PortNumber == 0xf9;
 #endif
 #ifdef SESSION_STREAM
-        bell = net_port && (io->PortNumber == 0xe0 || io->PortNumber == 0xe4);
+        bell = net_enabled() && (io->PortNumber == 0xe0 || io->PortNumber == 0xe4);
 #endif
 #ifdef SESSION_DISK
         int disk = session && io->PortNumber == 0xf8;

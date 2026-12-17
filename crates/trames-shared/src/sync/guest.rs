@@ -373,6 +373,17 @@ impl<T> ControlRwLock<T> {
     pub fn new(value: T) -> Self {
         Self(RwLock::new(value))
     }
+    /// Retain normal scheduler admission on resumable paths. Only the
+    /// synchronous metadata callers use the control wait below.
+    pub fn reserve_on(&self, signal: &Arc<IoSignal>) -> Result<Reservation<'_>, IoSubscription> {
+        self.0.reserve_on(signal)
+    }
+    pub fn read_on(
+        &self,
+        signal: &Arc<IoSignal>,
+    ) -> Result<RwLockReadGuard<'_, T>, IoSubscription> {
+        self.0.read_on(signal)
+    }
     pub fn try_read(&self) -> LockResult<RwLockReadGuard<'_, T>> {
         self.0.try_read()
     }

@@ -66,7 +66,7 @@ impl Connection {
             return Err(NetError(22));
         }
         self.namespace.root_stack()?;
-        let mut graph = self.namespace.graph.write().unwrap();
+        let mut graph = self.namespace.edit_topology();
         // One graph writer serializes attach, move and detach. Publish the
         // descriptor before releasing the writer so racing attach cannot win.
         if self.port.get().is_some() {
@@ -136,7 +136,7 @@ impl Connection {
     }
     pub fn set_persist(&self, enabled: bool) -> Result<()> {
         let p = self.port.get().ok_or(NetError(77))?;
-        let mut graph = self.namespace.graph.write().unwrap();
+        let mut graph = self.namespace.edit_topology();
         let ns = p.namespace_id();
         if graph.set_tun_persist(ns, p.index, enabled)? {
             let data = crate::rtnetlink::link_data(&graph, &graph.device(ns, p.index)?);
@@ -300,7 +300,7 @@ impl Drop for Connection {
         let Some(port) = self.port.take() else {
             return;
         };
-        let mut g = self.namespace.graph.write().unwrap();
+        let mut g = self.namespace.edit_topology();
         let ns = port.namespace_id();
         let remove = g.detach_tun(ns, port.index);
         if let Ok(d) = g.device(ns, port.index) {

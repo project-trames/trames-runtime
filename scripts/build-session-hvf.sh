@@ -20,7 +20,7 @@ done
 cargo build --locked --target-dir target -p trames-vfs --example session_disk
 cc -O2 -pthread -DSESSION_BOOT -DSESSION_DISK -DSESSION_STREAM -DSESSION_CONSOLE -Wl,-dead_strip \
     -framework Hypervisor -framework Foundation -framework CoreFoundation -framework CoreVideo \
-    tests/abi/guest/arm.c target/debug/examples/libsession_disk.a -o "$out/trames-monitor"
+    tests/abi/guest/arm.c target/debug/examples/libsession_disk.a -lresolv -o "$out/trames-monitor"
 identity="${TRAMES_SIGN_IDENTITY:--}"
 sign=(--force --sign "$identity" --entitlements tests/abi/guest/hvf.plist)
 if [[ "$identity" != "-" ]]; then sign+=(--options runtime --timestamp); fi

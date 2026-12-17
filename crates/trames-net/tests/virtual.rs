@@ -681,3 +681,37 @@ fn named_dns_tracks_remote_endpoint_leases_over_udp_tcp_and_both_address_familie
     drop((replacement, stream, n, f));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn unattached_fabric_has_no_external_addresses_and_loopback_stays_local() {
+    let f = Fabric::new().unwrap();
+    for mode in [NetworkMode::Off, NetworkMode::Loopback] {
+        let n = Network::virtual_network(&f, 2, mode).unwrap();
+        assert!(n.info().is_none());
+        let devices = n.devices();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].name, b"lo");
+        if mode == NetworkMode::Loopback {
+            for v6 in [false, true] {
+                let addr = parse(if v6 { "[::1]:8012" } else { "127.0.0.1:8012" });
+                let other = parse(if v6 {
+                    "[fd00::2]:8012"
+                } else {
+                    "10.0.0.2:8012"
+                });
+                let listener = socket(&n, v6, true);
+                assert_eq!(listener.bind(other), Err(NetError(99)));
+                listener.bind(addr).unwrap();
+                listener.listen(1).unwrap();
+                let client = socket(&n, v6, true);
+                connect(&client, addr);
+                let _ = until(&listener, || listener.accept());
+                assert_eq!(socket(&n, v6, false).connect(other), Err(NetError(13)));
+            }
+        }
+        n.finish();
+    }
+    let connected = net(&f, 2);
+    assert!(connected.info().is_some());
+    assert!(connected.devices().iter().any(|d| d.name == b"eth0"));
+}

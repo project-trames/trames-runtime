@@ -273,6 +273,8 @@
 
 [第 406 批](../validation/common-kernel-session-product-systemd-20261217.md)。macOS HVF 与 Windows Dev WHPX 通过精简 Debian 的常驻 systemd、系统总线、重载、重启、停机与 Hosted 同卷读回。原 Session 管理 PID 1 和登录命令。默认保持 Hosted。下一步接入已有网络设备并继续按调用者清理旧板。
 
+[第 407 批](../validation/common-kernel-session-product-network-20261217.md)。HVF 和 Windows Dev WHPX 复用原网络栈与以太网网关，通过 DNS、HTTPS、APK 签名验证、并发路由查询和重启后的离线隔离。默认保持 Hosted。继续检查原 VFS 的 Unix 文件描述符传递和 Firefox 多进程启动，按实际接管情况清理旧板。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则

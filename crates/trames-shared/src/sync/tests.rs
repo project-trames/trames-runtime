@@ -172,3 +172,29 @@ fn resource_wait_subscribe_races_release_without_a_lost_notification() {
         assert_eq!(*lock.read().unwrap(), 13);
     }
 }
+
+#[test]
+fn control_metadata_and_resumable_operations_share_admission_and_release() {
+    let graph = ControlRwLock::new(1);
+    let (_reader, read) = waiter();
+    let (_editor, edit) = waiter();
+    let snapshot = graph.read().unwrap();
+    let blocked = graph.reserve_on(&edit).err().unwrap();
+    assert!(!edit.ready());
+    drop(snapshot);
+    assert!(edit.ready());
+    drop(blocked);
+    let turn = graph.reserve_on(&edit).ok().unwrap();
+    let pending = thread::scope(|scope| {
+        scope
+            .spawn(|| graph.read_on(&read).err().unwrap())
+            .join()
+            .unwrap()
+    });
+    *graph.write().unwrap() = 2;
+    assert!(!read.ready());
+    drop(turn);
+    assert!(read.ready());
+    drop(pending);
+    assert_eq!(*graph.read_on(&read).ok().unwrap(), 2);
+}

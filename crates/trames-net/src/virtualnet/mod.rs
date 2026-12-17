@@ -762,6 +762,10 @@ impl Fabric {
     ) -> core::result::Result<R, trames_shared::IoSubscription> {
         self.0.with_admission(signal, f)
     }
+    #[cfg(target_os = "none")]
+    pub(crate) fn topology_turn(&self) -> impl Drop + '_ {
+        self.0.transaction()
+    }
     pub(crate) fn protocol_turn(
         &self,
         signal: &Arc<trames_shared::IoSignal>,
@@ -944,6 +948,9 @@ impl Fabric {
             prefix4: 24,
             prefix6: 64,
         };
+        // A fabric node still owns its id and transport state without
+        // an uplink. Only attached nodes receive the fabric routes and IPs.
+        let uplink = matches!(mode, NetworkMode::Full | NetworkMode::Outbound);
         let mut node = make_node(id, i.now())?;
         let ns = Arc::new(Namespace {
             data: Arc::new(NamespaceData {
@@ -955,10 +962,10 @@ impl Fabric {
                 ephemeral_port: Cell::new(0),
                 standalone_ports: Default::default(),
                 finished: Cell::new(false),
-                isolated: Cell::new(false),
+                isolated: Cell::new(!uplink),
                 loopback_up: alloc::sync::Arc::new(crate::netdev::Loopback::new(true)),
                 routing: trames_shared::Published::new(),
-                managed_uplink: true,
+                managed_uplink: uplink,
             }),
         });
         node.owner = Arc::downgrade(&ns.data);
@@ -1959,11 +1966,11 @@ impl Network {
         let settings = view.ip_settings.clone();
         self.0.routing.set(view).map_err(|_| NetError(16))?;
         let mut fabric = self.0.fabric.0.borrow_mut();
-        fabric
-            .nodes
-            .get_mut(&self.0.key)
-            .ok_or(NetError(100))?
-            .set_ip_settings(&settings);
+        let node = fabric.nodes.get_mut(&self.0.key).ok_or(NetError(100))?;
+        node.set_ip_settings(&settings);
+        if self.is_isolated() {
+            node.configure_dynamic()?;
+        }
         Ok(())
     }
     pub(crate) fn inject_frame(

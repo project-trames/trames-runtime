@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Thin FFI for the trusted ABI monitors. The normal Rust embedding can
 //! own Device directly. Only the host command line can authorize a store.
+#[path = "session_disk/ethernet.rs"]
+mod ethernet;
+
 use std::{
     ffi::{c_char, CStr},
     path::Path,

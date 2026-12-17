@@ -2,10 +2,18 @@
 //! Guest route/netfilter sockets, bounded subscriptions and namespace-owned control.
 //! The logical host eth0 is a read-only view; dynamic links never configure the host.
 use super::*;
-use crate::shared_state::{Cell, State as SharedState};
+use crate::shared_state::Cell;
+use trames_shared::sync::{ControlMutex, ControlRwLock};
+
 use alloc::sync::Weak;
 use alloc::{collections::BTreeSet, collections::VecDeque};
 use core::{sync::atomic::AtomicU64, sync::atomic::Ordering};
+
+// Port and listener registries span unrelated sockets and their final
+// closes. Socket admission alone cannot protect them. Hold one registry
+// only for its own bookkeeping, never for delivery or wake callbacks.
+type Listeners = ControlMutex<Vec<Weak<Socket>>>;
+
 static NEXT_NAMESPACE: AtomicU64 = AtomicU64::new(1);
 type InetInodes = trames_shared::collections::CatalogMap<(u64, usize), Weak<super::Socket>>;
 pub(super) struct Namespace {
@@ -16,10 +24,10 @@ pub(super) struct Namespace {
     pub(crate) nft_packet_hooks: Cell<bool>,
     // Netlink sockets also pin the complete stack, not just link metadata.
     pub(crate) stack: trames_shared::Published<virtualnet::Network>,
-    pub(crate) graph: alloc::sync::Arc<trames_shared::sync::RwLock<crate::netdev::Topology>>,
+    pub(crate) graph: alloc::sync::Arc<ControlRwLock<crate::netdev::Topology>>,
     pub(crate) fabric: Arc<crate::protocol::Group>,
     pub(crate) driver: Arc<crate::protocol::Driver>,
-    listeners: Arc<SharedState<Vec<Weak<Socket>>>>,
+    listeners: Arc<Listeners>,
     pub(super) loopback: Option<alloc::sync::Arc<crate::netdev::Loopback>>,
     pub(super) ping_range: Cell<[u32; 2]>,
     pub(super) ip_settings: Arc<crate::IpSettings>,
@@ -28,14 +36,12 @@ pub(super) struct Namespace {
     _owner: Option<Arc<dyn Send + Sync>>,
     live: Cell<usize>,
     next: Cell<u32>,
-    ports: SharedState<BTreeSet<(u32, u32)>>,
+    ports: ControlMutex<BTreeSet<(u32, u32)>>,
 }
 impl Default for Namespace {
     fn default() -> Self {
         let id = NEXT_NAMESPACE.fetch_add(1, Ordering::Relaxed);
-        let graph = alloc::sync::Arc::new(trames_shared::sync::RwLock::new(
-            crate::netdev::Topology::default(),
-        ));
+        let graph = alloc::sync::Arc::new(ControlRwLock::new(crate::netdev::Topology::default()));
         let ip_settings = Arc::default();
         graph
             .write()
@@ -60,11 +66,45 @@ impl Default for Namespace {
             _owner: None,
             live: Cell::new(0),
             next: Cell::new(0),
-            ports: SharedState::default(),
+            ports: ControlMutex::default(),
         }
     }
 }
 impl Namespace {
+    /// Synchronous callers (route messages, sysctls, TUN teardown and
+    /// namespace lifetime) may arrive outside a retained socket turn.
+    /// Acquire the same fabric as the driver before changing the topology.
+    /// Release the graph before draining any deferred fabric notifications.
+    pub(crate) fn edit_topology(
+        &self,
+    ) -> impl core::ops::DerefMut<Target = crate::netdev::Topology> + '_ {
+        #[cfg(target_os = "none")]
+        {
+            struct Edit<'a, T> {
+                graph: trames_shared::sync::RwLockWriteGuard<'a, crate::netdev::Topology>,
+                _turn: T,
+            }
+            impl<T> core::ops::Deref for Edit<'_, T> {
+                type Target = crate::netdev::Topology;
+                fn deref(&self) -> &Self::Target {
+                    &self.graph
+                }
+            }
+            impl<T> core::ops::DerefMut for Edit<'_, T> {
+                fn deref_mut(&mut self) -> &mut Self::Target {
+                    &mut self.graph
+                }
+            }
+            let turn = self.fabric.installed().map(Fabric::topology_turn);
+            Edit {
+                graph: self.graph.write().unwrap(),
+                _turn: turn,
+            }
+        }
+        #[cfg(not(target_os = "none"))]
+        self.graph.write().unwrap()
+    }
+
     pub fn notify(&self, changes: Vec<(u64, u16, u32, Vec<u8>)>) {
         let mut wakes = Notifications::default();
         self.link_wakes(&changes, &mut wakes);
@@ -94,7 +134,7 @@ impl Namespace {
         namespace.driver = self.driver.clone();
         namespace.listeners = self.listeners.clone();
         {
-            let mut graph = self.graph.write().unwrap();
+            let mut graph = self.edit_topology();
             graph.add_space(
                 namespace.id(),
                 Some(loopback.clone()),
@@ -144,7 +184,7 @@ impl Drop for Namespace {
         }
         let mut wakes = Notifications::default();
         let changes: Vec<_> = {
-            let mut graph = self.graph.write().unwrap();
+            let mut graph = self.edit_topology();
             let removed = graph.removed_with_space(self.id());
             for d in &removed {
                 if let Some(port) = graph.tunnel(d.namespace, d.index) {
@@ -171,12 +211,14 @@ pub(super) struct Socket {
     groups: Cell<u32>,
     membership_allocated: Cell<bool>,
     overrun: Cell<bool>,
-    replies: SharedState<Replies>,
+    // Multicast and final teardown can deliver outside this socket's
+    // operation. Resumable reads still reserve this exact queue first.
+    replies: ControlRwLock<Replies>,
     read_epoch: Cell<u64>,
     readiness: Arc<trames_shared::Readiness>,
     send_buffer: Cell<i32>,
     receive_buffer: Cell<i32>,
-    filter: trames_shared::Published<SharedState<Option<crate::socket_filter::Program>>>,
+    filter: trames_shared::Published<ControlRwLock<Option<crate::socket_filter::Program>>>,
     ext_ack: Cell<bool>,
     cap_ack: Cell<bool>,
     strict: Cell<bool>,
@@ -238,7 +280,7 @@ fn enqueue(
     };
     let data = &data[..len];
     wakes.0.push(listener.readiness.clone());
-    let mut q = listener.replies.borrow_mut();
+    let mut q = listener.replies.write().unwrap();
     if data.len() > q.available(listener.receive_buffer.get() as usize)
         || q.ready.try_reserve(1).is_err()
     {
@@ -253,8 +295,8 @@ fn enqueue(
     }
 }
 // Drop upgraded owners outside the registry: final close may notify again.
-fn live_listeners(registry: &SharedState<Vec<Weak<Socket>>>) -> Vec<Arc<Socket>> {
-    let mut registry = registry.borrow_mut();
+fn live_listeners(registry: &Listeners) -> Vec<Arc<Socket>> {
+    let mut registry = registry.lock().unwrap();
     registry.retain(|s| s.strong_count() != 0);
     registry.iter().filter_map(Weak::upgrade).collect()
 }
@@ -274,20 +316,20 @@ impl Notifications {
     }
 }
 #[cfg(test)]
-fn notify(listeners: &Arc<SharedState<Vec<Weak<Socket>>>>, changes: Vec<(u64, u16, u32, Vec<u8>)>) {
+fn notify(listeners: &Arc<Listeners>, changes: Vec<(u64, u16, u32, Vec<u8>)>) {
     let mut wakes = Notifications::default();
     notify_deferred(listeners, changes, &mut wakes);
     wakes.flush();
 }
 fn notify_deferred(
-    listeners: &Arc<SharedState<Vec<Weak<Socket>>>>,
+    listeners: &Arc<Listeners>,
     changes: Vec<(u64, u16, u32, Vec<u8>)>,
     wakes: &mut Notifications,
 ) {
     notify_request(listeners, changes, wakes, None);
 }
 fn notify_request(
-    listeners: &Arc<SharedState<Vec<Weak<Socket>>>>,
+    listeners: &Arc<Listeners>,
     changes: Vec<(u64, u16, u32, Vec<u8>)>,
     wakes: &mut Notifications,
     request: Option<(u16, u32, u32, u16)>,
@@ -346,7 +388,7 @@ impl Socket {
             groups: Cell::new(0),
             membership_allocated: Cell::new(false),
             overrun: Cell::new(false),
-            replies: SharedState::default(),
+            replies: ControlRwLock::default(),
             read_epoch: Cell::new(0),
             readiness: Arc::default(),
             send_buffer: Cell::new(trames_kernel_net::DEFAULT_SOCKET_BUFFER),
@@ -358,21 +400,23 @@ impl Socket {
             pass_credentials: Cell::new(false),
             timestamp: Cell::new(0),
         });
-        namespace
-            .listeners
-            .borrow_mut()
-            .retain(|s| s.strong_count() != 0);
-        namespace.listeners.borrow_mut().push(Arc::downgrade(&s));
+        let mut listeners = namespace.listeners.lock().unwrap();
+        listeners.retain(|s| s.strong_count() != 0);
+        listeners.push(Arc::downgrade(&s));
         Ok(s)
     }
     pub(super) fn set_filter(&self, instructions: Option<&[u8]>) -> Result<()> {
         if let Some(bytes) = instructions {
             let program = crate::socket_filter::Program::new(bytes)?;
-            *self.filter.get_or_publish(Default::default).borrow_mut() = Some(program);
+            *self
+                .filter
+                .get_or_publish(Default::default)
+                .write()
+                .unwrap() = Some(program);
         } else if self
             .filter
             .get()
-            .and_then(|slot| slot.borrow_mut().take())
+            .and_then(|slot| slot.write().unwrap().take())
             .is_none()
         {
             return Err(NetError(2));
@@ -384,7 +428,8 @@ impl Socket {
             return Some(data.len());
         };
         let len = slot
-            .borrow()
+            .read()
+            .unwrap()
             .as_ref()
             .map_or(data.len(), |program| program.run(data));
         (len != 0).then_some(len.min(data.len()))
@@ -415,7 +460,7 @@ impl Socket {
         if self.port.get() != 0 {
             return Ok(());
         }
-        let mut ports = self.namespace.ports.borrow_mut();
+        let mut ports = self.namespace.ports.lock().unwrap();
         // Allocation and publication share the actual port registry transaction.
         if self.port.get() != 0 {
             return Ok(());
@@ -453,7 +498,8 @@ impl Socket {
             if !self
                 .namespace
                 .ports
-                .borrow_mut()
+                .lock()
+                .unwrap()
                 .insert((self.protocol, port))
             {
                 return Err(NetError(98));
@@ -598,7 +644,7 @@ impl Socket {
             self.autobind(process)?;
             // Admission and commit share this reply-queue transaction. Never commit
             // a batch whose replies cannot fit, even when the reader stalls.
-            let mut queue = self.replies.borrow_mut();
+            let mut queue = self.replies.write().unwrap();
             let available = queue.available(self.receive_buffer.get() as usize);
             let generated = crate::nftables::request(
                 &self.namespace,
@@ -658,7 +704,7 @@ impl Socket {
             let flags = u16::from_le_bytes(request[6..8].try_into().unwrap());
             kind >= 16 && kind & 3 == 2 && flags & 1 != 0 && flags & 0x300 != 0
         };
-        if dump && !self.replies.borrow().dump.is_empty() {
+        if dump && !self.replies.read().unwrap().dump.is_empty() {
             return Err(NetError(16));
         }
         let mut replies = Vec::new();
@@ -672,7 +718,8 @@ impl Socket {
                 && flags & 4 != 0
                 && self
                     .replies
-                    .borrow()
+                    .read()
+                    .unwrap()
                     .available(self.receive_buffer.get() as usize)
                     .saturating_sub(bytes_pending)
                     < 36
@@ -719,7 +766,7 @@ impl Socket {
         if replies.is_empty() {
             return Ok(bytes.len());
         }
-        let mut queued = self.replies.borrow_mut();
+        let mut queued = self.replies.write().unwrap();
         let capacity = self.receive_buffer.get() as usize;
         if dump && !queued.dump.is_empty() {
             return Err(NetError(16));
@@ -783,7 +830,7 @@ impl Socket {
         if self.overrun.replace(false) {
             return Err(NetError(105));
         }
-        let mut queue = self.replies.borrow_mut();
+        let mut queue = self.replies.write().unwrap();
         let packet = queue.ready.front().ok_or(NetError(11))?;
         let bytes = &packet.data;
         let result = Received {
@@ -808,7 +855,7 @@ impl Socket {
     }
     pub fn poll(&self, events: u16) -> Result<u16> {
         Ok((if self.overrun.get() { 8 } else { 0 })
-            | (if self.replies.borrow().ready.is_empty() {
+            | (if self.replies.read().unwrap().ready.is_empty() {
                 0
             } else {
                 events & 1
@@ -876,7 +923,8 @@ impl Drop for Socket {
         }
         self.namespace
             .ports
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .remove(&(self.protocol, self.port.get()));
     }
 }
@@ -884,6 +932,42 @@ impl Drop for Socket {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn concurrent_ports_multicast_and_final_close_share_the_namespace() {
+        let ns = Arc::new(Namespace::default());
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let socket = Socket::new(ns.clone(), None, 3, 0).unwrap();
+                    socket.bind_bytes(&source(0, 1), 17).unwrap();
+                    barrier.wait();
+                    let listeners = live_listeners(&ns.listeners);
+                    let ports = listeners
+                        .iter()
+                        .map(|s| s.port.get())
+                        .collect::<BTreeSet<_>>();
+                    let mut wakes = Notifications::default();
+                    for listener in &listeners {
+                        enqueue(listener, &[1], source(0, 1), [0; 3], &mut wakes);
+                    }
+                    wakes.flush();
+                    barrier.wait();
+                    assert_eq!(ports.len(), 8);
+                    assert!(ports.contains(&17));
+                    for _ in 0..8 {
+                        assert_eq!(socket.recv(1, 0).unwrap().data, [1]);
+                    }
+                });
+            }
+        });
+        assert!(live_listeners(&ns.listeners).is_empty());
+        assert_eq!(ns.live.get(), 0);
+        let reuse = Socket::new(ns, None, 3, 0).unwrap();
+        reuse.bind_bytes(&source(0, 1), 17).unwrap();
+        assert_eq!(reuse.port.get(), 17);
+    }
+
     #[test]
     fn socket_port_ids_and_filtered_delivery_follow_the_calling_process() {
         let ns = Arc::new(Namespace::default());
@@ -1143,8 +1227,8 @@ mod tests {
         let request = message(1, 5, 77, 0, &[]);
         let packed = request.repeat(257);
         assert_eq!(s.send_bytes(&packed, 0, None), Ok(packed.len()));
-        assert_eq!(s.replies.borrow().ready.len(), 257);
-        assert_eq!(s.replies.borrow().bytes, 257 * 36);
+        assert_eq!(s.replies.read().unwrap().ready.len(), 257);
+        assert_eq!(s.replies.read().unwrap().bytes, 257 * 36);
         s.set_option(1, 8, 1024).unwrap();
         assert_eq!(s.get_option(1, 8), Ok(2304));
         assert_eq!(s.send_bytes(&request, 0, None), Err(NetError(105)));
@@ -1152,14 +1236,14 @@ mod tests {
             assert_eq!(s.recv(0, MSG_PEEK).unwrap().length, 36);
             assert_eq!(s.recv(4, 0).unwrap().length, 36);
         }
-        assert_eq!(s.replies.borrow().bytes, 0);
+        assert_eq!(s.replies.read().unwrap().bytes, 0);
         assert_eq!(
             s.send_bytes(&request.repeat(65), 0, None),
             Err(NetError(105))
         );
         assert_eq!(s.poll(1), Ok(0));
         s.send_bytes(&request.repeat(64), 0, None).unwrap();
-        assert_eq!(s.replies.borrow().bytes, 2304);
+        assert_eq!(s.replies.read().unwrap().bytes, 2304);
         s.set_option(1, 7, 1).unwrap();
         assert_eq!(
             s.send_bytes(&request.repeat(287), 0, None),
@@ -1198,14 +1282,14 @@ mod tests {
         for _ in 0..151 {
             enqueue(&s, &[0; 16], source(0, 1), [0; 3], &mut wakes);
         }
-        assert_eq!(s.replies.borrow().ready.len(), 150);
+        assert_eq!(s.replies.read().unwrap().ready.len(), 150);
         assert_eq!(s.poll(1), Ok(9));
         assert_eq!(s.get_option(1, 4), Ok(105));
         s.recv(10, MSG_PEEK).unwrap();
-        assert_eq!(s.replies.borrow().bytes, 2400);
+        assert_eq!(s.replies.read().unwrap().bytes, 2400);
         s.recv(0, 0).unwrap();
         enqueue(&s, &[0; 16], source(0, 1), [0; 3], &mut wakes);
-        assert_eq!(s.replies.borrow().bytes, 2400);
+        assert_eq!(s.replies.read().unwrap().bytes, 2400);
         assert_eq!(s.get_option(1, 4), Ok(0));
     }
 }

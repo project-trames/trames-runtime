@@ -110,13 +110,6 @@ impl<T> State<T> {
     pub fn new(value: T) -> Self {
         Self(RwLock::new(value))
     }
-    #[cfg(target_os = "none")]
-    pub fn reserve_on(
-        &self,
-        signal: &Arc<IoSignal>,
-    ) -> Result<trames_shared::sync::Reservation<'_>, IoSubscription> {
-        self.0.reserve_on(signal)
-    }
     pub fn try_borrow(&self) -> Option<RwLockReadGuard<'_, T>> {
         #[cfg(not(target_os = "none"))]
         {

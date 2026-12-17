@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Explicit, offline foreground or resident deployment of an existing Linux environment.
+//! Explicit foreground or resident deployment of an existing Linux environment.
 //! The product holds the registry owner lock through final monitor retirement.
 //! Only the installed executable's directory may supply executable assets.
-use crate::environment::{memory_mib, Init, Manifest, ResolvedLogin, Result};
+use crate::environment::{memory_mib, Init, Manifest, NetworkMode, ResolvedLogin, Result};
 use std::{
     io::{self, IsTerminal, Read, Write},
     path::Path,
@@ -11,10 +11,11 @@ use std::{
 use trames_vfs::Vfs;
 mod terminal;
 
-pub const USAGE: &str = "env run NAME --kernel guest --offline [--pty] [--cpus N] [--memory-mib N] -- /absolute/command [ARG...] or env start|restart NAME --kernel guest --offline [--cpus N] [--memory-mib N]";
+pub const USAGE: &str = "env run NAME --kernel guest (--offline|--outbound) [--pty] [--cpus N] [--memory-mib N] -- /absolute/command [ARG...] or env start|restart NAME --kernel guest (--offline|--outbound) [--cpus N] [--memory-mib N]";
 
 pub struct Foreground<'a> {
     service: bool,
+    outbound: bool,
     pty: bool,
     cpus: Option<usize>,
     memory: Option<u64>,
@@ -31,7 +32,7 @@ impl<'a> Foreground<'a> {
     fn options(mut args: &'a [String], service: bool) -> Result<Self> {
         let mut cpus = None;
         let mut memory = None;
-        let mut offline = false;
+        let mut network = None;
         let mut pty = false;
         loop {
             match args {
@@ -39,8 +40,10 @@ impl<'a> Foreground<'a> {
                     pty = true;
                     args = rest;
                 }
-                [flag, rest @ ..] if flag == "--offline" && !offline => {
-                    offline = true;
+                [flag, rest @ ..]
+                    if matches!(flag.as_str(), "--offline" | "--outbound") && network.is_none() =>
+                {
+                    network = Some(flag == "--outbound");
                     args = rest;
                 }
                 [flag, n, rest @ ..] if flag == "--cpus" && cpus.is_none() => {
@@ -51,9 +54,10 @@ impl<'a> Foreground<'a> {
                     memory = Some(n.parse()?);
                     args = rest;
                 }
-                [] if service && offline && cpus != Some(0) && memory != Some(0) => {
+                [] if service && network.is_some() && cpus != Some(0) && memory != Some(0) => {
                     return Ok(Self {
                         service,
+                        outbound: network.ok_or(USAGE)?,
                         pty: false,
                         cpus,
                         memory,
@@ -61,7 +65,7 @@ impl<'a> Foreground<'a> {
                     });
                 }
                 [end, command, ..]
-                    if !service && end == "--" && offline && command.starts_with('/') =>
+                    if !service && end == "--" && network.is_some() && command.starts_with('/') =>
                 {
                     if cpus == Some(0)
                         || memory == Some(0)
@@ -71,6 +75,7 @@ impl<'a> Foreground<'a> {
                     }
                     return Ok(Self {
                         service,
+                        outbound: network.ok_or(USAGE)?,
                         pty,
                         cpus,
                         memory,
@@ -83,6 +88,12 @@ impl<'a> Foreground<'a> {
     }
 
     fn profile(&self, config: &Manifest, available: usize) -> Result<(usize, u64)> {
+        if self.outbound && config.network.mode != NetworkMode::Host {
+            return Err(
+                "Guest outbound access requires host networking in the instance configuration"
+                    .into(),
+            );
+        }
         let limit = config.resources.cpus.resolve(available)?;
         let cpus = self.cpus.unwrap_or(limit);
         if cpus > limit {
@@ -206,6 +217,9 @@ impl<'a> Foreground<'a> {
             &input,
         )?;
         drop(input);
+        if self.outbound {
+            crate::install_resolver(&mut vfs, b"nameserver 169.254.0.53\n")?;
+        }
         vfs.sync()?;
         drop(vfs);
         // The monitor consumes the entire record before attaching the store
@@ -231,6 +245,10 @@ impl<'a> Foreground<'a> {
             pipe.write_all(&record)?;
             if let Some(link) = &link {
                 link.grant(&mut pipe, child.id())?;
+            }
+            if self.outbound {
+                // Private pipe, separate from the user-controlled launch record.
+                pipe.write_all(b"N")?;
             }
             Ok(())
         })();
@@ -349,11 +367,14 @@ mod tests {
     }
 
     #[test]
-    fn only_explicit_offline_commands_cross_the_boundary() {
+    fn only_explicit_network_choices_cross_the_boundary() {
         for bad in [
             "-- /bin/true",
             "--offline -- /bin/true\0",
             "--offline --offline -- /bin/true",
+            "--offline --outbound -- /bin/true",
+            "--outbound --offline -- /bin/true",
+            "--outbound --outbound -- /bin/true",
             "--offline --cpus 1 --cpus 2 -- /bin/true",
             "--offline --memory-mib 0 -- /bin/true",
             "--offline --cpus 0 -- /bin/true",
@@ -367,6 +388,28 @@ mod tests {
         }
         let args = strings(&["--offline", "--", "/bin/echo", "--cpus", "3", "", "a b"]);
         assert_eq!(Foreground::parse(&args).unwrap().argv, &args[2..]);
+    }
+
+    #[test]
+    fn outbound_requires_an_explicit_grant_and_a_permitting_environment() {
+        let mut c = Manifest::new("alpine");
+        let online = strings(&["--outbound", "--memory-mib", "512"]);
+        let offline = strings(&["--offline", "--memory-mib", "512"]);
+        let foreground = strings(&["--outbound", "--memory-mib", "512", "--", "/bin/sh"]);
+        assert!(Foreground::service(&[]).is_err());
+        for mode in [NetworkMode::Host, NetworkMode::Bridge, NetworkMode::None] {
+            c.network.mode = mode;
+            for request in [Foreground::service(&online), Foreground::parse(&foreground)] {
+                assert_eq!(
+                    request.unwrap().profile(&c, 4).is_ok(),
+                    mode == NetworkMode::Host
+                );
+            }
+            assert!(Foreground::service(&offline)
+                .unwrap()
+                .profile(&c, 4)
+                .is_ok());
+        }
     }
 
     #[test]
