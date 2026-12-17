@@ -16,6 +16,8 @@
 
 从 `9a7d24e8` 起按[通用内核执行架构与性能计划](common-kernel-execution-20261217.md)推进。先在 Windows Dev 重建同版本 Hosted 与 Guest 的性能对照，同时追踪低内存时原会话的存活。集中处理共享页表、脏写、常驻执行、用户态 CPU 能力、内存生命周期、调度与外部设备。每项回到实际产品负载验证，同批清理已接管的重复实现。继续执行下文 P0–P7 的退出条件，保留 Hosted 默认部署。
 
+[第 415 批同机执行与 Firefox 基线](../validation/common-kernel-session-execution-20261217.md)已复现共享页登记开销与低内存整机退出。E0 部分完成，下一步验证 E1 的脏页采集与 E2 的进程创建回滚。
+
 ### 第 402–414 批的执行依据
 
 第 381–402 批已在四种虚拟化环境启动原 Session。以下是第 402 批自省时确定的任务。未完成的旧板清理、兼容性和产品验收继续纳入后续批次。
@@ -292,6 +294,8 @@
 [第 413 批](../validation/common-kernel-session-pressure-20261217.md)。常驻物理堆接入原内存回收、异步写回和任务等待，按订阅保留 PSI 明细。四核 HVF、KVM、WHPX 均通过 128 MiB 缺页耗尽后的父进程恢复。2 GiB 通过 HVF Firefox 交互及 x86 双后端截图。1 GiB HVF 仍在匿名映射变更整理时整机退出。后续集中处理映射批量变更与连续内核虚拟分配，保留 WHPX 交互性能和 Hosted 全量回归验收。
 
 [第 414 批](../validation/common-kernel-session-scatter-20261217.md)。常驻内核多页分配在连续物理段不足时用离散页提供连续虚拟地址。四核 HVF、KVM、WHPX 共 11 轮强制碎片、跨核回收与同地址复用通过。2 GiB 通过 HVF Firefox 交互和 x86 双后端截图。1 GiB 最终仍因 fork 克隆页索引时分配失败整机退出。优先处理进程创建的资源与失败回滚、映射回收和快照重建成本，保留 WHPX 窗口和 Hosted 全量验收。
+
+[第 415 批同机执行与 Firefox 基线](../validation/common-kernel-session-execution-20261217.md)。五对 WHPX 测量中 Guest 的 getpid 更快，保留 4,096 个可写共享页时，无关匿名页的保护往返却约为 Hosted 的 26 倍。Firefox 收齐图片响应后仍有明显延迟，优先对照真实脏页登记。1 GiB HVF 的 fork 仍会因分配失败整机退出。
 
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 

@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Measurement invariants independent of the VM backend."""
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from session_execution import decode
+from session_firefox_compare import observed
+from session_firefox_report import metrics, paired, profile
+
+
+class Measurements(unittest.TestCase):
+    def test_observer_distinguishes_application_failure_from_disconnection(self):
+        class Failed(Exception):
+            pass
+
+        def fail():
+            raise Failed()
+
+        stub = ('import sys; print("begin", sys.argv[-1], 3); '
+                'print("ready", sys.argv[-1], 3, flush=True); ')
+        with tempfile.TemporaryDirectory() as tmp:
+            state = {}
+            with self.assertRaises(Failed):
+                observed([sys.executable, '-c', stub + 'print("end", input(), 3)'],
+                         Path(tmp), fail, state)
+            self.assertTrue(state['survived'])
+            self.assertFalse(state['application'])
+            with self.assertRaises(RuntimeError):
+                observed([sys.executable, '-c', stub], Path(tmp), lambda: None, state)
+            self.assertFalse(state['survived'])
+            self.assertTrue(state['application'])
+
+    def test_no_aggregate_after_partial_or_duplicate_pair(self):
+        rows = [dict(mode=m, pair=i, complete=True, ms=t)
+                for i, m, t in [(1, 'guest', 4), (1, 'hosted', 2),
+                                (2, 'hosted', 7), (2, 'guest', 8)]]
+        order = ['guest', 'hosted']
+        self.assertEqual(paired(rows, 2, order)['ms']['guest_minus_hosted'], [2, 1])
+        self.assertIsNone(paired(rows[:-1], 2, order))
+        self.assertIsNone(paired(rows[:2] * 2, 2, order))
+        rows[-1]['complete'] = False
+        self.assertIsNone(paired(rows, 2, order))
+
+    def test_pair_image_ids_and_exclude_first_delay_from_max_gap(self):
+        result = dict(burst=dict(start=3, finish=1610,
+                                requests=[[f'{i}.png', i+3] for i in range(112)],
+                                decoded=[[i, 1499+i] for i in reversed(range(112))]),
+                      milestones_s={'ready': 1}, keys_ms=1, wheel_command_ms=[2],
+                      scroll=dict(passes=[dict(frames=[0, 5], hz=1)]*2))
+        sample = metrics(result)
+        self.assertEqual(sample['gap_ms'], 1)
+        self.assertEqual(sample['response_to_callback_p95_ms'], 1496)
+        self.assertEqual(sample['decoded_at_1s'], 0)
+        result['burst']['decoded'][0][1] = 100
+        with self.assertRaises(ValueError):
+            metrics(result)
+
+    def test_no_silent_missing_probe_rows(self):
+        with self.assertRaises(ValueError):
+            decode('scalar 0 64000000 1100')
+        with self.assertRaises(ValueError):
+            decode('scalar 0 64000000 1100\nscalar 0 64000000 1200')
+
+    def test_sample_clock_and_symbol_boundaries(self):
+        result = dict(burst=dict(host_clock_us=[[20000, 10, 20020], [1, 10, 40000]],
+                                start=2, finish=8, requests=[['1.png', 5]]))
+        records = '11000,0,0,0,1\n13000,0,0,0,2\n16000,0,ff02,0,3\n17000,0,ff04,0,4\n'
+        with tempfile.TemporaryDirectory() as tmp, patch(
+                'subprocess.check_output', return_value='ff00 04 t test_fn'):
+            path = Path(tmp) / 'trace.csv'
+            path.write_text(records)
+            data = profile('kernel', path, result, 'nm', 1)
+            self.assertEqual(data['samples_by_cpu'], {0: 3})
+            self.assertEqual(data['activity']['after_last_response'], {0: 2})
+            self.assertEqual(data['phases']['after_last_response'], {'test_fn': 1, '[unknown]': 1})
+            with self.assertRaises(ValueError):
+                profile('kernel', path, result, 'nm', 2)
+            path.write_text(records + '17001,0,0,0,4\n')
+            with self.assertRaises(ValueError):
+                profile('kernel', path, result, 'nm', 1)
+
+
+if __name__ == '__main__':
+    unittest.main()

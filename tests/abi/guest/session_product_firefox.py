@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Desktop Session regression for the Firefox workload used by arm_render.py."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import io
 import json
@@ -126,7 +127,8 @@ def interactive(args, live):
         watchdog.start()
         try:
             client = marionette(None, connection=ExecChannel(proc))
-            result = exercise(None, start, output, client=client, timeout=args.timeout)
+            result = exercise(None, start, output, client=client, timeout=args.timeout,
+                              correlate=bool(os.getenv('TRAMES_WHPX_SAMPLE_FILE')))
             if proc.wait():
                 raise RuntimeError(('interactive Firefox', proc.returncode))
         finally:
@@ -138,7 +140,9 @@ def interactive(args, live):
     print('verified keyboard, wheel, both scroll passes, image burst and exit')
 
 
-def test(args):
+@contextmanager
+def running(args):
+    """Own the lifetime of an already imported, stopped test environment."""
     cli = str(args.runner.resolve())
     name = args.environment
     options = [] if args.hosted else [
@@ -148,16 +152,23 @@ def test(args):
     ]
     live = ([cli, 'env', 'exec', name, '-T', '--cwd', '/tmp'] if os.name == 'nt'
             else [cli, '-e', name, 'exec']) + ['--']
-    path = '/tmp/render-' + os.urandom(12).hex() + '.png'
-    cmd = live + ['/usr/bin/env', '-i'] + ENV + render(path)
 
     def control(op, *options):
         subprocess.run([cli, 'env', op, name, *options], input=b'', check=True, timeout=45)
 
     control('start', *options)
     try:
+        yield live
+    finally:
+        control('stop')
+
+
+def test(args):
+    with running(args) as live:
         if args.interactive:
             return interactive(args, live)
+        path = '/tmp/render-' + os.urandom(12).hex() + '.png'
+        cmd = live + ['/usr/bin/env', '-i'] + ENV + render(path)
         version(subprocess.check_output(live + [BROWSER, '--version'], input=b'', timeout=25))
         start = time.monotonic()
         deadline = start + args.timeout
@@ -194,8 +205,6 @@ def test(args):
             finally:
                 if proc.poll() is None:
                     proc.kill()
-    finally:
-        control('stop')
 
 
 if __name__ == '__main__':

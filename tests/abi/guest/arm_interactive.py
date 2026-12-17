@@ -57,7 +57,7 @@ def archive(args):
     return data.getvalue()
 
 
-def exercise(address, start, output, *, client=None, timeout=78):
+def exercise(address, start, output, *, client=None, timeout=78, correlate=False):
     milestones = {}
     snapshots = {}
 
@@ -149,6 +149,17 @@ def exercise(address, start, output, *, client=None, timeout=78):
         navigate('burst')
         burst = collect('burst')
         mark('burst')
+        if correlate:
+            # Calibrate only after the timed region. The browser timestamp
+            # occurred somewhere between the two host observations. Preserve
+            # the whole bracket rather than assuming symmetric RPC latency.
+            brackets = []
+            for _ in range(5):
+                before = time.time_ns() // 1000
+                page_ms = js('performance.now()')
+                after = time.time_ns() // 1000
+                brackets.append([before, page_ms, after])
+            burst['host_clock_us'] = brackets
         print('burst decoded', len(burst['decoded']), 'in', burst['finish'] - burst['start'], 'ms', flush=True)
         if 'failed' in burst:
             print('failure', burst['failed'][:4], 'count', len(burst['failed']), flush=True)

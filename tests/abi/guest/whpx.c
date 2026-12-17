@@ -19,6 +19,9 @@
 #ifdef SESSION_STREAM
 #include "session_stream.h"
 #endif
+#ifdef SESSION_SAMPLE
+#include "session_sample.h"
+#endif
 
 struct processor {
     WHV_PARTITION_HANDLE vm;
@@ -28,6 +31,9 @@ struct processor {
     unsigned entries;
     int pause;
     struct provider *provider;
+#ifdef SESSION_SAMPLE
+    struct sample_buffer samples;
+#endif
 };
 
 static int create_cpu(WHV_PARTITION_HANDLE vm, UINT32 index, int avx) {
@@ -68,10 +74,23 @@ static int create_cpu(WHV_PARTITION_HANDLE vm, UINT32 index, int avx) {
     return 0;
 }
 
+static HRESULT enter_processor(struct processor *p) {
+    for (;;) {
+        ++p->entries;
+        HRESULT hr = WHvRunVirtualProcessor(p->vm, p->index, &p->stop, sizeof(p->stop));
+#ifdef SESSION_SAMPLE
+        if (SUCCEEDED(hr) && p->stop.ExitReason == WHvRunVpExitReasonCanceled && sampler.file) {
+            hr = record_sample(&p->samples, p->vm, p->index, p->entries);
+            if (SUCCEEDED(hr)) continue;
+        }
+#endif
+        return hr;
+    }
+}
+
 static DWORD WINAPI execute(void *arg) {
     struct processor *p = arg;
-    p->hr = WHvRunVirtualProcessor(p->vm, p->index, &p->stop, sizeof(p->stop));
-    p->entries = 1;
+    p->hr = enter_processor(p);
     while (SUCCEEDED(p->hr) && p->stop.ExitReason == WHvRunVpExitReasonX64IoPortAccess) {
         const WHV_X64_IO_PORT_ACCESS_CONTEXT *io = &p->stop.IoPortAccess;
         int session = p->provider && p->provider->session;
@@ -119,8 +138,7 @@ static DWORD WINAPI execute(void *arg) {
         rip.Reg64 = p->stop.VpContext.Rip + (UINT64)length;
         p->hr = WHvSetVirtualProcessorRegisters(p->vm, p->index, &name, 1, &rip);
         if (FAILED(p->hr)) return 1;
-        p->hr = WHvRunVirtualProcessor(p->vm, p->index, &p->stop, sizeof(p->stop));
-        ++p->entries;
+        p->hr = enter_processor(p);
     }
     // A failed secondary may have left the boot CPU asleep. Report its
     // terminal diagnostic immediately instead of hiding it behind a timeout.
@@ -294,6 +312,9 @@ int main(int argc, char **argv) {
         net_open(ram);
     }
 #endif
+#ifdef SESSION_SAMPLE
+    if (session && !start_sampling(vm, count)) return 2;
+#endif
     struct stamp start = sample();
     for (UINT32 i = 1; i < count; ++i) {
         peers[i] = CreateThread(NULL, 0, execute, &cpus[i], 0, NULL);
@@ -312,6 +333,9 @@ int main(int argc, char **argv) {
 #endif
     execute(&cpus[0]);
     struct stamp end = sample();
+#ifdef SESSION_SAMPLE
+    if (sampler.file && !stop_sampling()) return 2;
+#endif
 #ifdef SESSION_WATCHDOG_MS
     if (watcher) {
         SetEvent(watch.done);
@@ -332,6 +356,12 @@ int main(int argc, char **argv) {
     }
 #ifdef SESSION_STREAM
     if (stream_active()) net_close();
+#endif
+#ifdef SESSION_SAMPLE
+    if (sampler.file) {
+        for (UINT32 i = 0; i < count; i++) dump_samples(&cpus[i].samples, i);
+        if (ferror(sampler.file) || fclose(sampler.file)) return 2;
+    }
 #endif
     free(peers);
     free(cpus);
