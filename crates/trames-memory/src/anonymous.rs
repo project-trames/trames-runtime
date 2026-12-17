@@ -26,14 +26,7 @@ impl MemoryReport {
         // request namespace. The wait retains the policy, never a task or mm.
         let page = address & !(PAGE_SIZE - 1);
         let key = (u128::from(page | u64::from(policy.is_some())) << 64) | u128::from(identity);
-        let (wait, created) = requests.intern(
-            key,
-            |_| true,
-            || match policy {
-                Some(policy) => PageWait::stack(policy.clone()),
-                None => Arc::default(),
-            },
-        );
+        let (wait, created) = requests.intern(key, |_| true, || PageWait::demand(policy.cloned()));
         // Retirement may have detached its batch just before installation.
         // A second actor can already hold the same wait.
         if !self.alive() {

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! An accepted asynchronous page resource, independent of its virtual aliases.
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use core::{fmt, sync::atomic::AtomicBool, sync::atomic::Ordering};
 use trames_shared::prelude::*;
 use trames_shared::{IoSignal, IoSubscription, Readiness};
@@ -10,14 +10,19 @@ use trames_shared::{IoSignal, IoSubscription, Readiness};
 #[derive(Default)]
 pub struct PageWait {
     pub(super) stack: Option<Arc<crate::regions::MemoryPolicy>>,
+    // Demand queues are weak so the last cancelled actor can abandon a
+    // request. A parked actor may keep only the subscription (e.g. file
+    // input), not the PageFault that originally described the request.
+    demand: Weak<Self>,
     complete: AtomicBool,
     changed: Arc<Readiness>,
     resource: Option<Arc<dyn trames_shared::ResourceWait>>,
 }
 impl PageWait {
-    pub(super) fn stack(limits: Arc<crate::regions::MemoryPolicy>) -> Arc<Self> {
-        Arc::new(Self {
-            stack: Some(limits),
+    pub(super) fn demand(stack: Option<Arc<crate::regions::MemoryPolicy>>) -> Arc<Self> {
+        Arc::new_cyclic(|weak| Self {
+            stack,
+            demand: weak.clone(),
             ..Default::default()
         })
     }
@@ -45,14 +50,21 @@ impl PageWait {
     /// Fault consumers subscribe to every resource source with subscribe().
     pub fn subscribe_completion(&self, signal: &Arc<IoSignal>) -> IoSubscription {
         assert!(self.resource.is_none());
-        self.changed.subscribe(signal)
+        self.completion(signal)
+    }
+    fn completion(&self, signal: &Arc<IoSignal>) -> IoSubscription {
+        let registration = self.changed.subscribe(signal);
+        match self.demand.upgrade() {
+            Some(request) => registration.with_resource_wait(request),
+            None => registration,
+        }
     }
     pub fn subscribe(&self, signal: &Arc<IoSignal>) -> Vec<IoSubscription> {
         let mut subscriptions = self
             .resource
             .as_ref()
             .map_or_else(Vec::new, |resource| resource.subscribe(signal));
-        let mut completion = self.changed.subscribe(signal);
+        let mut completion = self.completion(signal);
         if let Some(resource) = &self.resource {
             completion = completion.with_resource_wait(resource.clone());
         }
@@ -67,7 +79,7 @@ impl PageWait {
             .resource
             .as_ref()
             .map_or_else(Vec::new, |resource| resource.subscribe(signal));
-        subscriptions.push(self.changed.subscribe(signal));
+        subscriptions.push(self.completion(signal));
         subscriptions
     }
     pub fn deadline(&self) -> Option<trames_shared::time::Instant> {

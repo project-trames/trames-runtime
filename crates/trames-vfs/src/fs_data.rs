@@ -14,7 +14,10 @@ pub(super) struct FsResources {
     pub super_namespace: Option<linux_namespace::SharedNamespace>,
     pseudo_super: Option<Arc<PseudoSuper>>,
     pub fuse: Option<Arc<fuse::Mounted>>,
-    pub shared: Arc<SharedCell<Filesystem>>,
+    // Path lookups, statfs and inode publication share the volume index.
+    // Readers outside namespace mutation admission can meet a writer on
+    // another CPU. A synchronous metadata guard must tolerate that race.
+    pub shared: Arc<MetadataCell<Filesystem>>,
     pub super_readonly: Option<Arc<core::sync::atomic::AtomicBool>>,
     pub write_admission: Arc<operation::Gate>,
     pub writers: Arc<mapped::Writers>,
@@ -175,7 +178,7 @@ impl FsHandle {
             super_readonly: Some(Arc::new(false.into())),
             write_admission: Arc::default(),
             writers: Arc::default(),
-            shared: Arc::new(SharedCell::new(data)),
+            shared: Arc::new(MetadataCell::new(data)),
             quota,
             namespace: Arc::default(),
             overlay: None,
@@ -197,7 +200,7 @@ impl FsHandle {
             super_readonly: Some(Arc::new(false.into())),
             write_admission: Arc::default(),
             writers: Arc::default(),
-            shared: Arc::new(SharedCell::new(data)),
+            shared: Arc::new(MetadataCell::new(data)),
             quota,
             namespace: Arc::default(),
             overlay: Some(overlay),
@@ -320,7 +323,7 @@ mod tests {
     fn shared_filesystem_retains_live_inode_and_releases_it_on_last_worker_drop() {
         fn send_sync<T: Send + Sync>() {}
         send_sync::<Filesystem>();
-        send_sync::<SharedCell<Filesystem>>();
+        send_sync::<MetadataCell<Filesystem>>();
         let mut vfs = Vfs::default();
         vfs.import_file(b"/retained", b"bytes".to_vec()).unwrap();
         let fs = vfs.fs.shared.clone();

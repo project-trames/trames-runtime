@@ -2,7 +2,7 @@
 //! Immutable boot transport for an indexed filesystem, argv, envp and stdin.
 //! Archive decoding stays outside the VM. Namespace policy and all file
 //! creation are shared with the Hosted distributor in trames_vfs::rootfs.
-use super::{cpu, disk};
+use super::{cpu, disk, init};
 use alloc::{boxed::Box, string::String, vec::Vec};
 use trames_session::{Runtime, RuntimeOptions};
 use trames_shared::io::Cursor;
@@ -71,13 +71,29 @@ pub(super) fn load(
     transport: super::arena::BootInput<'_>,
     options: RuntimeOptions,
     output: &trames_linux::CapturedOutput,
-) -> Result<Runtime<cpu::User>> {
+) -> Result<(Runtime<cpu::User>, Option<alloc::sync::Arc<init::Driver>>)> {
     let image = transport.bytes();
     let existing = disk::present() && !disk::initialize();
-    let mut vfs = if disk::present() {
-        if !image.starts_with(if existing { b"TRAMESD1" } else { b"TRAMESR1" }) {
-            return Err("disk grant does not match launch".into());
+    // V2 carries the deployment policy separately from the executable.
+    // A binary name or environment variable alone cannot request a boot.
+    let mut input = Input(image);
+    let systemd = match image.get(..8) {
+        Some(magic) if magic == if existing { b"TRAMESD1" } else { b"TRAMESR1" } => {
+            input.take(8)?;
+            false
         }
+        Some(magic) if magic == if existing { b"TRAMESD2" } else { b"TRAMESR2" } => {
+            input.take(8)?;
+            match input.word()? {
+                0 => false,
+                1 => true,
+                _ => return Err("unknown init policy".into()),
+            }
+        }
+        _ if !disk::present() && image.starts_with(b"\x7fELF") => false,
+        _ => return Err("invalid launch or mismatched disk grant".into()),
+    };
+    let mut vfs = if disk::present() {
         disk::root()?
     } else {
         let mut vfs = Vfs::default();
@@ -87,21 +103,13 @@ pub(super) fn load(
     };
     super::nic::configure(&mut vfs)?;
     if image.starts_with(b"\x7fELF") {
-        return Ok(Runtime::load_with_options(
-            image,
-            &["init".into()],
-            &[],
-            vfs,
-            options,
-        )?);
+        return Ok((
+            Runtime::load_with_options(image, &["init".into()], &[], vfs, options)?,
+            None,
+        ));
     }
-    let mut input = Input(
-        image
-            .strip_prefix(if existing { b"TRAMESD1" } else { b"TRAMESR1" })
-            .ok_or("unknown launch format")?,
-    );
     let argv = input.strings()?;
-    let envp = input.strings()?;
+    let mut envp = input.strings()?;
     output.stdin.append(input.bytes()?);
     if existing {
         if !input.0.is_empty() {
@@ -124,8 +132,14 @@ pub(super) fn load(
     // owned as well. Return the transport before loading the interpreter.
     drop(transport);
     let command = argv.first().ok_or("missing executable")?;
+    let monitor = if systemd {
+        Some(init::Driver::prepare(&mut vfs, &mut envp)?)
+    } else {
+        None
+    };
     let file = vfs.executable_file_at(AT_FDCWD, command.as_bytes(), 0)?;
-    Ok(Runtime::load_file_with_options(
-        file, &argv, &envp, vfs, options,
-    )?)
+    Ok((
+        Runtime::load_file_with_options(file, &argv, &envp, vfs, options)?,
+        monitor,
+    ))
 }

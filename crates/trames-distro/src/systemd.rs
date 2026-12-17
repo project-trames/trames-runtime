@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Shared userspace-container boot policy; no host kernel or hot-path proxy.
-use std::rc::Rc;
+extern crate alloc;
+use self::alloc::{boxed::Box, format, rc::Rc, string::String, sync::Arc};
 use trames_vfs::{LocalSocket, Vfs, AT_FDCWD};
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+type Result<T> = core::result::Result<T, Box<dyn core::error::Error>>;
 fn directory(vfs: &mut Vfs, path: &[u8], mode: u32) -> Result<()> {
     vfs.mkdir_at(AT_FDCWD, path, mode)?;
     Ok(())
@@ -26,7 +27,18 @@ fn bind(vfs: &mut Vfs, source: &[u8], destination: &[u8]) -> Result<()> {
 
 /// Match systemd's container interface using only guest VFS objects. /run and
 /// /dev are per boot; no host mount, device or shutdown operation is involved.
+#[cfg(not(target_os = "none"))]
 pub fn prepare(vfs: &mut Vfs) -> Result<Monitor> {
+    // Use the same cached physical RAM capacity as the in-memory VFS,
+    // even when the persistent root has a separate disk quota.
+    let bytes = trames_vfs::StorageLimits::memory().file_bytes as usize;
+    prepare_with_memory(vfs, bytes)
+}
+
+/// Seed the same physical capacity that Session will expose to PID 1.
+/// Linux reports zero blocks for explicitly unlimited tmpfs. Use the
+/// normal memory-derived defaults for the boot mounts, including /run.
+pub fn prepare_with_memory(vfs: &mut Vfs, memory_limit: usize) -> Result<Monitor> {
     if vfs.open_executable(b"/usr/lib/systemd/systemd").is_err() {
         return Err(
             "systemd executable is missing; prepare the image or use env configure NAME --init systemd"
@@ -35,14 +47,20 @@ pub fn prepare(vfs: &mut Vfs) -> Result<Monitor> {
     }
     // Seed pseudo mounts before loading PID 1; the scheduler publishes live
     // process and memory metadata on entry.
-    vfs.set_runtime_info(1, Default::default());
+    vfs.set_runtime_info(
+        1,
+        trames_vfs::RuntimeInfo {
+            memory_limit,
+            ..Default::default()
+        },
+    );
     vfs.enable_terminal()?;
     vfs.mount(
         Some(b"tmpfs"),
         b"/run",
         Some(b"tmpfs"),
         2 | 4,
-        Some(b"mode=755,size=0,nr_inodes=0"),
+        Some(b"mode=755"),
     )?;
     bind(vfs, b"/dev/pts/0", b"/run/console")?;
     vfs.mount(
@@ -50,7 +68,7 @@ pub fn prepare(vfs: &mut Vfs) -> Result<Monitor> {
         b"/dev",
         Some(b"tmpfs"),
         2,
-        Some(b"mode=755,size=0,nr_inodes=0"),
+        Some(b"mode=755"),
     )?;
     // The boot tmpfs hides the shell-mode pseudo nodes. Recreate the same
     // guest-only device providers before PID 1 starts.
@@ -75,6 +93,10 @@ pub fn prepare(vfs: &mut Vfs) -> Result<Monitor> {
     }
     vfs.set_umask(umask);
     bind(vfs, b"/run/console", b"/dev/console")?;
+    // The final bind has its own mount reference. Retire the staging
+    // alias before PID 1 enumerates mounts and creates shutdown jobs.
+    vfs.umount(b"/run/console", 0)?;
+    vfs.unlink_at(AT_FDCWD, b"/run/console", false)?;
     directory(vfs, b"/dev/pts", 0o755)?;
     directory(vfs, b"/dev/shm", 0o1777)?;
     vfs.mount(
@@ -91,7 +113,7 @@ pub fn prepare(vfs: &mut Vfs) -> Result<Monitor> {
         b"/dev/shm",
         Some(b"tmpfs"),
         2 | 4,
-        Some(b"mode=1777,size=0,nr_inodes=0"),
+        Some(b"mode=1777"),
     )?;
     vfs.mount(None, b"/sys", None, 32 | 1 | 2 | 4 | 8, None)?;
     // No module loader exists in this userspace container. Stock units observe
@@ -127,8 +149,10 @@ pub fn prepare(vfs: &mut Vfs) -> Result<Monitor> {
     vfs.local_bind(&socket, b"\x01\x00/run/host/notify\x00")?;
     // Retain the endpoint itself. PID 1 closes extra numeric FDs at startup.
     vfs.close(fd)?;
+    // local_socket returns a fresh projection over the original shared
+    // resource. Move that projection into the executor without an Rc.
     Ok(Monitor {
-        socket,
+        socket: Rc::try_unwrap(socket).map_err(|_| trames_vfs::Errno(16))?,
         signals_ready: false,
         ready: false,
         shutdown_sent: false,
@@ -136,7 +160,7 @@ pub fn prepare(vfs: &mut Vfs) -> Result<Monitor> {
 }
 
 pub struct Monitor {
-    socket: Rc<LocalSocket>,
+    socket: LocalSocket,
     signals_ready: bool,
     ready: bool,
     shutdown_sent: bool,
@@ -145,10 +169,7 @@ impl Monitor {
     pub fn ready(&self) -> bool {
         self.ready
     }
-    pub fn subscribe(
-        &self,
-        signal: &std::sync::Arc<trames_vfs::IoSignal>,
-    ) -> trames_vfs::IoSubscription {
+    pub fn subscribe(&self, signal: &Arc<trames_vfs::IoSignal>) -> trames_vfs::IoSubscription {
         self.socket.subscribe(signal)
     }
     /// Drain the original nonblocking endpoint while guest executors continue.
@@ -165,15 +186,18 @@ impl Monitor {
                 }
                 if field == b"READY=1" && !self.ready {
                     self.ready = true;
-                    use std::io::IsTerminal;
-                    eprintln!(
-                        "trames: systemd ready{}",
-                        if std::io::stdin().is_terminal() {
-                            "\r"
-                        } else {
-                            ""
-                        }
-                    );
+                    #[cfg(not(target_os = "none"))]
+                    {
+                        use std::io::IsTerminal;
+                        eprintln!(
+                            "trames: systemd ready{}",
+                            if std::io::stdin().is_terminal() {
+                                "\r"
+                            } else {
+                                ""
+                            }
+                        );
+                    }
                 }
             }
         }
@@ -188,6 +212,7 @@ impl Monitor {
 
 /// A new registry entry is a clone, even when restored from a backup. Give it
 /// an independent machine identity without touching the source environment.
+#[cfg(not(target_os = "none"))]
 pub fn renew_identity(vfs: &mut Vfs) -> Result<()> {
     if vfs.stat_at(AT_FDCWD, b"/etc/machine-id").is_err() {
         return Ok(());
@@ -219,6 +244,9 @@ pub fn ensure_machine_identity(vfs: &mut Vfs) -> Result<()> {
         Err(error) => return Err(error.into()),
     }
     let mut random = [0u8; 16];
+    #[cfg(target_os = "none")]
+    trames_shared::entropy::fill(&mut random).map_err(|_| trames_vfs::Errno(5))?;
+    #[cfg(not(target_os = "none"))]
     crate::host_fs::random_bytes(&mut random)?;
     let identity = random
         .iter()
@@ -251,7 +279,19 @@ mod tests {
         }
         vfs.import_executable(b"/usr/lib/systemd/systemd", vec![1])
             .unwrap();
-        let _monitor = prepare(&mut vfs).unwrap();
+        let memory = (768 << 20) + 4096;
+        let _monitor = prepare_with_memory(&mut vfs, memory).unwrap();
+        assert!(vfs.stat_at(AT_FDCWD, b"/run/console").is_err());
+        let console = vfs.open_at(AT_FDCWD, b"/dev/console", 2, 0).unwrap();
+        vfs.close(console).unwrap();
+        for path in [b"/run/systemd".as_slice(), b"/dev", b"/dev/shm"] {
+            let data = vfs.statfs_at(path).unwrap();
+            let field = |offset| u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap());
+            let pages = (memory / 4096 / 2) as u64;
+            assert_eq!(field(16), pages);
+            assert_eq!(field(40), pages);
+            assert!((1..=pages).contains(&field(32)));
+        }
         let fuse = vfs.open_at(AT_FDCWD, b"/dev/fuse", 2, 0).unwrap();
         assert!(vfs.fuse_device(fuse).unwrap().is_some());
         vfs.close(fuse).unwrap();
@@ -271,7 +311,7 @@ mod tests {
         let sender = vfs.local_create(2, 0).unwrap();
         let sender = vfs.local_socket(sender).unwrap().unwrap();
         let mut monitor = Monitor {
-            socket,
+            socket: Rc::try_unwrap(socket).ok().unwrap(),
             signals_ready: false,
             ready: false,
             shutdown_sent: false,

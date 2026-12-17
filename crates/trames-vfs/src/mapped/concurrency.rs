@@ -34,6 +34,49 @@ fn first_fault_revalidates_after_a_write_or_replacement_even_on_error() {
 }
 
 #[test]
+fn executable_aliases_share_each_instruction_observer_once() {
+    let (mut vfs, fd) = truncation_file(0);
+    vfs.truncate_fd(fd, PAGE_SIZE * 2).unwrap();
+    let mapping = vfs
+        .mapping_pages(fd, 0, PAGE_SIZE, false, false)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let node = vfs
+        .descriptor(fd)
+        .unwrap()
+        .open
+        .borrow()
+        .data_node()
+        .unwrap();
+    let state = match &node.borrow().content {
+        Content::File(FileData::Mapped(data)) => data.state.clone(),
+        _ => panic!("expected a mapped file"),
+    };
+    let epochs = [Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0))];
+    let barrier = Barrier::new(8);
+    std::thread::scope(|scope| {
+        for epoch in epochs.iter().cycle().take(8) {
+            scope.spawn(|| {
+                barrier.wait();
+                let alias = mapping.next_page(1).unwrap();
+                mapping.watch_instruction_epoch(epoch);
+                alias.watch_instruction_epoch(epoch);
+                state.changed(Some(0..PAGE_SIZE));
+            });
+        }
+    });
+    let before = epochs.each_ref().map(|e| e.load(Ordering::Relaxed));
+    state.changed(None);
+    for (epoch, previous) in epochs.iter().zip(before) {
+        assert_eq!(epoch.load(Ordering::Relaxed), previous + 1);
+    }
+    drop(epochs);
+    state.changed(None);
+    assert!(state.changes.borrow().code.is_empty());
+}
+
+#[test]
 fn concurrent_first_fault_uses_one_physical_publication() {
     let data = MappedData::new(FileData::memory(vec![19; PAGE_SIZE as usize]), true);
     let page = data.page(0).unwrap();

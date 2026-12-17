@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Drive the distribution's original, credential-checked init endpoint on
+//! the boot executor. No task, descriptor table or VFS borrow survives boot.
+use super::systemd;
+use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
+use trames_shared::{
+    io, state::Slot, EmbeddingWait, IoSignal, IoSubscription, IoWake, Protocol, ProtocolTurn,
+    Readiness,
+};
+
+pub(super) struct Driver {
+    state: Slot<Option<(systemd::Monitor, Option<IoSubscription>)>>,
+    change: Arc<Readiness>,
+}
+impl Driver {
+    pub(super) fn prepare(
+        vfs: &mut trames_vfs::Vfs,
+        env: &mut Vec<String>,
+    ) -> Result<Arc<Self>, Box<dyn core::error::Error>> {
+        systemd::ensure_machine_identity(vfs)?;
+        let monitor = systemd::prepare_with_memory(vfs, super::arena::usage().0)?;
+        env.retain(|s| !s.starts_with("container=") && !s.starts_with("NOTIFY_SOCKET="));
+        env.extend([
+            "container=trames".into(),
+            "NOTIFY_SOCKET=/run/host/notify".into(),
+        ]);
+        let driver = Arc::new(Self {
+            state: Slot::new(Some((monitor, None))),
+            change: Arc::default(),
+        });
+        EmbeddingWait::new()?
+            .wake()
+            .register_protocol(driver.clone())?;
+        Ok(driver)
+    }
+    pub(super) fn finish(&self) -> bool {
+        let (mut monitor, _) = self.state.take().expect("init owner");
+        self.change.notify_atomic();
+        monitor.control(false).unwrap();
+        monitor.ready()
+    }
+}
+impl Protocol for Driver {
+    fn identity(&self) -> usize {
+        self as *const Self as usize
+    }
+    fn alive(&self) -> bool {
+        self.state.with(|s| s.is_some())
+    }
+    fn changed(&self) -> Arc<Readiness> {
+        self.change.clone()
+    }
+    fn progress(&self, signal: &Arc<IoSignal>) -> io::Result<ProtocolTurn> {
+        let (mut monitor, mut binding) = self.state.take().expect("single init owner");
+        binding.get_or_insert_with(|| monitor.subscribe(signal));
+        let result = monitor.control(false);
+        drop(self.state.replace(Some((monitor, binding))));
+        result.map_err(|_| io::Error::other("init notification failed"))?;
+        Ok(ProtocolTurn::Observed((Vec::new(), None)))
+    }
+}

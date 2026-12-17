@@ -307,7 +307,7 @@ impl Vfs {
         struct Restore<'a> {
             view: &'a mut Vfs,
             files: DescriptorTable,
-            pseudo: Arc<SharedCell<pseudo::PseudoFs>>,
+            pseudo: Arc<MetadataCell<pseudo::PseudoFs>>,
             reader: Option<Arc<dyn SignalReader>>,
             observed: Option<proc_source::Observation>,
             original: bool,
@@ -327,7 +327,7 @@ impl Vfs {
         let publication = view.pseudo.borrow().publication.clone().unwrap();
         let pseudo = {
             let root = publication.borrow();
-            Arc::new(SharedCell::new(pseudo::PseudoFs {
+            Arc::new(MetadataCell::new(pseudo::PseudoFs {
                 memory_pressure: root.memory_pressure.clone(),
                 debug_fs: root.debug_fs.clone(),
                 special_supers: root.special_supers.clone(),

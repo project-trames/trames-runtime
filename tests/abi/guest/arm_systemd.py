@@ -221,8 +221,24 @@ def check_teardown(output):
             raise ValueError(failure)
 
 
-def check_shutdown(output):
+def check_shutdown(output, *, container=False):
     check_teardown(output)
+    if container:
+        # The production distributor explicitly sets container=trames.
+        # PID 1 leaves final storage sync to the enclosing Session.
+        if 'Detected virtualization container-other.' not in output or 'run-console.mount:' in output:
+            raise ValueError('unexpected container or leaked staging mount')
+        if re.search(r'\.mount: Job \d+ .*?/stop finished, result=(?!done)', output):
+            raise ValueError('failed shutdown mount job')
+        teardown = (r'Sending SIGTERM to remaining processes', r'Sending SIGKILL to remaining processes',
+                    r'All filesystems, swaps, loop devices, MD devices and DM devices detached\.',
+                    r'''Notify message sent to '/run/host/notify': "EXIT_STATUS=0\nX_SYSTEMD_SHUTDOWN=poweroff"''',
+                    r'Powering off\.')
+    else:
+        teardown = (r'Syncing filesystems and block devices\.',
+                    r'Sending SIGTERM to remaining processes', r'Sending SIGKILL to remaining processes',
+                    r'Unmounting file systems\.', r"Remounting '/tmp' read-only", r"Unmounting '/tmp'\.",
+                    r'All filesystems unmounted\.', r'Syncing filesystems and block devices\.', r'Powering off\.')
     ordered(output, (r'Powering off: unit observer\.service succeeded',
                      r'trames\.service: Job \d+ trames\.service/stop finished, result=done',
                      r'dbus\.service: Got notification message from PID \d+: STOPPING=1',
@@ -233,10 +249,7 @@ def check_shutdown(output):
                      r'final\.target: Job \d+ final\.target/start finished, result=done',
                      r'systemd-poweroff\.service: Job \d+ systemd-poweroff\.service/start finished, result=done',
                      r'poweroff\.target: Job \d+ poweroff\.target/start finished, result=done',
-                     r'Shutting down\.', r'Syncing filesystems and block devices\.',
-                     r'Sending SIGTERM to remaining processes', r'Sending SIGKILL to remaining processes',
-                     r'Unmounting file systems\.', r"Remounting '/tmp' read-only", r"Unmounting '/tmp'\.",
-                     r'All filesystems unmounted\.', r'Syncing filesystems and block devices\.', r'Powering off\.'))
+                     r'Shutting down\.', *teardown))
 
 
 def check_manager(output, observer=False, shutdown=False):
@@ -296,9 +309,9 @@ SHUTDOWN_UNITS = ('poweroff.target', 'shutdown.target', 'umount.target', 'final.
 
 
 def volume(root, unit=SERVICE, keys=None, sysctl=None, propagation=None, tmpfile=None,
-           manager=False, observer=None, system_bus=False, shutdown=False):
+           manager=False, observer=None, system_bus=False, shutdown=False, *, amd64=False):
     extra = {}
-    directories = DIRECTORIES
+    directories = tuple(d.replace(LIB, 'usr/lib/x86_64-linux-gnu') for d in DIRECTORIES) if amd64 else DIRECTORIES
     programs = PROGRAMS
     if manager:
         programs += ('sleep', 'false', 'cat', 'systemd-notify')
@@ -364,7 +377,7 @@ def volume(root, unit=SERVICE, keys=None, sysctl=None, propagation=None, tmpfile
         'etc/group': b'root:x:0:\n',
         'etc/machine-id': b'd40458e667e24553be822dbf27801e42\n',
         UNIT: unit, **extra,
-    }, directories=directories, executables=executables)
+    }, directories=directories, executables=executables, amd64=amd64)
 
 
 def check_output(output, expected, version):

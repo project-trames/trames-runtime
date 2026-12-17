@@ -22,7 +22,7 @@ pub(super) struct ProcFile {
 // The type-erased source preserves the existing ProcFile capability boundary;
 // its original publication has no Files root. PID bindings and fdinfo retain
 // only their existing weak task/open capabilities.
-pub(super) struct PublishedGlobal(pub(super) Arc<SharedCell<pseudo::PseudoFs>>);
+pub(super) struct PublishedGlobal(pub(super) Arc<MetadataCell<pseudo::PseudoFs>>);
 impl ProcSource for PublishedGlobal {
     fn observe(&self, query: ProcQuery<'_>) -> RuntimeInfo {
         // Do not hold the original publication lock across provider callbacks.
@@ -412,7 +412,7 @@ impl Vfs {
     pub(super) fn published_global(
         &self,
         path: &[u8],
-    ) -> Option<Arc<SharedCell<pseudo::PseudoFs>>> {
+    ) -> Option<Arc<MetadataCell<pseudo::PseudoFs>>> {
         if path != b"/sys" && !path.starts_with(b"/sys/") {
             let tail = path.strip_prefix(b"/proc")?;
             if !tail.is_empty() && !tail.starts_with(b"/") {
@@ -780,7 +780,7 @@ mod published_tests {
     }
     #[test]
     fn retained_global_file_observes_publication_and_live_provider_without_files_cycle() {
-        struct Live(alloc::sync::Weak<SharedCell<pseudo::PseudoFs>>);
+        struct Live(alloc::sync::Weak<MetadataCell<pseudo::PseudoFs>>);
         impl ProcSource for Live {
             fn observe(&self, _: ProcQuery<'_>) -> RuntimeInfo {
                 // Provider callbacks can reenter the original publication.

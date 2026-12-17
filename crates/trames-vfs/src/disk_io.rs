@@ -65,7 +65,7 @@ pub struct DiskSync {
 pub struct DiskSyncJob {
     backing: Arc<storage::DiskBacking>,
     node: NodeRef,
-    filesystem: Option<Arc<SharedCell<Filesystem>>>,
+    filesystem: Option<Arc<MetadataCell<Filesystem>>>,
     data_only: bool,
 }
 impl DiskSyncJob {

@@ -9,7 +9,7 @@ pub(super) struct Provider {
     node: Weak<Inode>,
     data: Arc<SharedCell<Box<FileData>>>,
     state: Arc<MappingState>,
-    pages: Arc<SharedCell<BTreeMap<u64, Weak<FilePage>>>>,
+    pages: Arc<MetadataCell<BTreeMap<u64, Weak<FilePage>>>>,
     originals: Catalog<Vec<Weak<SharedOpenDescription>>>,
     executor: Slot<Option<Weak<dyn SyncExecutor>>>,
     writeback: CgroupWriteback,

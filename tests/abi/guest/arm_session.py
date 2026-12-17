@@ -75,10 +75,14 @@ def filesystem(rootfs, memory=None):
     return bytes(image)
 
 
-def launch(root, argv, environment, stdin):
+def launch(root, argv, environment, stdin, *, systemd=False, reopen=False):
     def strings(items):
         return struct.pack('<Q', len(items)) + b''.join(sized(item.encode()) for item in items)
-    return b'TRAMESR1' + strings(argv) + strings(environment) + sized(stdin) + root
+    if reopen and root:
+        raise ValueError('a persistent disk reopen has no archive')
+    header = b'TRAMESD' if reopen else b'TRAMESR'
+    header += b'2' + struct.pack('<Q', 1) if systemd else b'1'
+    return header + strings(argv) + strings(environment) + sized(stdin) + root
 
 
 def pack(kernel, user, memory=None):

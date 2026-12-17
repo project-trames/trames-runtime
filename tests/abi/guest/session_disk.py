@@ -77,9 +77,8 @@ def prepare(kernel, rootfs, directory):
     for name, script in CASES:
         seed = name == 'seeded'
         root = filesystem(rootfs) if seed else b''
-        image = launch(root, ['/bin/sh', '-c', script], ['PATH=/bin:/usr/bin:/sbin:/usr/sbin'], b'')
-        if not seed:
-            image = b'TRAMESD1' + image[8:]
+        image = launch(root, ['/bin/sh', '-c', script], ['PATH=/bin:/usr/bin:/sbin:/usr/sbin'],
+                       b'', reopen=not seed)
         (directory / (name + '.ram')).write_bytes(pack(kernel, image, 512 << 20))
 
 
@@ -121,13 +120,13 @@ def controls(args, directory):
 
     command = ['/bin/sh', '-c', 'echo memory-root']
     env = ['PATH=/bin:/usr/bin:/sbin:/usr/sbin']
-    image = launch(b'', command, env, b'')
-    probe.write_bytes(pack(args.kernel, b'TRAMESD1' + image[8:], 512 << 20))
+    image = launch(b'', command, env, b'', reopen=True)
+    probe.write_bytes(pack(args.kernel, image, 512 << 20))
     if not boot().returncode:
         raise RuntimeError('disk launch accepted without grant')
     if boot('--disk', disk).returncode != 2 or disk.exists():
         raise RuntimeError('reopen created a missing disk')
-    for word in (19, 23, 24, 25, 26):
+    for word in (19, 23, 24, 25, 26, 31):
         with probe.open('r+b') as f:
             f.seek(0x100000 + word * 8)
             f.write(struct.pack('<Q', 1))
@@ -157,8 +156,8 @@ def exchange(args, directory):
     session_wan.stream(args, ram, '--init-disk', disk)
     subprocess.run([args.hosted, disk, args.reference], check=True, timeout=60)
     command = 'set -e; cd /persist; sha256sum index.gz hosted.gz; echo exchanged'
-    image = launch(b'', ['/bin/sh', '-c', command], env, b'')
-    ram.write_bytes(pack(args.kernel, b'TRAMESD1' + image[8:], 512 << 20))
+    image = launch(b'', ['/bin/sh', '-c', command], env, b'', reopen=True)
+    ram.write_bytes(pack(args.kernel, image, 512 << 20))
     result = subprocess.run([args.monitor, ram, '--capture', '60', '--disk', disk],
                             stdout=subprocess.PIPE, check=True, timeout=65)
     header, code, out, err = capture(result.stdout)

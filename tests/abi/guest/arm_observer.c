@@ -1,7 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Link against the same Debian libsystemd as the guest tools. The
 // extracted runtime image does not include development headers.
+#ifdef __aarch64__
 #include "arm_probe.h"
+#else
+// Link the distribution's Scrt1.o for the native libc entry.
+typedef unsigned long word;
+#define check(c) do { if (!(c)) return (__LINE__%250)+1; } while (0)
+#endif
+extern int open(const char *, int, ...);
+extern int close(int);
 typedef struct sd_bus sd_bus;
 typedef struct sd_bus_slot sd_bus_slot;
 typedef struct sd_bus_message sd_bus_message;
@@ -83,10 +91,12 @@ static int subscription(sd_bus *bus, const char *method) {
 }
 
 int main(int argc, char **argv) {
+#ifdef __aarch64__
     (void)later;
     (void)reap;
+#endif
     sd_bus *bus;
-    logfd = four(56, -100, "/tmp/events", CE | 0xc1, 0600);
+    logfd = open("/tmp/events", 0x800c1, 0600);
     check(logfd >= 0);
     if (argc == 2 && !strcmp(argv[1], "system")) {
         check(sd_bus_open_system(&bus) >= 0);
@@ -109,6 +119,6 @@ int main(int argc, char **argv) {
     }
     check(subscription(bus, "Unsubscribe") >= 0);
     sd_bus_flush_close_unref(bus);
-    closefd(logfd);
+    check(close(logfd) == 0);
     return 0;
 }

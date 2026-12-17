@@ -160,6 +160,47 @@ fn a_pending_hardware_export_never_allocates_or_imports_a_shadow_page() {
     assert_eq!(memory.resident_bytes(), 0);
 }
 #[test]
+fn sparse_demand_lives_with_parked_subscriptions_and_retires_on_last_cancel() {
+    struct Wake;
+    impl IoWake for Wake {
+        fn wake_io(&self, _: &Arc<IoSignal>) {}
+    }
+    let target: Arc<dyn IoWake> = Arc::new(Wake);
+    let first = IoSignal::new(1, Arc::downgrade(&target));
+    let peer = IoSignal::new(2, Arc::downgrade(&target));
+    let mut mm = Memory::default();
+    let base = 1 << 34;
+    let len = 1 << 36;
+    mm.map_shared_anonymous(base, len, Permissions::RW, false)
+        .unwrap();
+    let report = mm.memory_report();
+    let view = mm.parallel_view(&mut Default::default()).unwrap();
+    let subscribe = |at, signal: &Arc<IoSignal>| {
+        let Err(MemoryError::Pending(fault)) = view.read_array::<1>(at) else {
+            panic!("expected a cold provider")
+        };
+        // Like a suspended syscall, retain only the readiness registration.
+        (Arc::downgrade(&fault.wait), fault.wait.subscribe(signal))
+    };
+    let (original, a) = subscribe(base, &first);
+    let (same, b) = subscribe(base + 1, &peer);
+    let (abandoned, c) = subscribe(base + len - PAGE_SIZE, &first);
+    assert!(original.ptr_eq(&same));
+    drop((a, c));
+    assert!(abandoned.upgrade().is_none());
+    assert!(original.upgrade().is_some());
+    drop(view);
+    mm.commit_parallel().unwrap();
+    assert!(mm.activate_proc_reads());
+    assert!(!report.has_requested_reads());
+    assert!(!first.ready() && peer.ready());
+    assert!(original.upgrade().unwrap().ready());
+    assert_eq!(mm.pages.len(), 1);
+    drop(b);
+    assert!(original.upgrade().is_none());
+}
+
+#[test]
 fn independent_waiters_and_cancellation_cannot_steal_another_actors_notification() {
     struct Wake(AtomicUsize);
     impl IoWake for Wake {

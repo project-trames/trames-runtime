@@ -12,10 +12,14 @@ use trames_session::RuntimeOptions;
 mod console;
 #[path = "disk.rs"]
 mod disk;
+#[path = "init.rs"]
+mod init;
 #[path = "launch.rs"]
 mod launch;
 #[path = "nic.rs"]
 mod nic;
+#[path = "../../crates/trames-distro/src/systemd.rs"]
+mod systemd;
 pub(crate) fn devices_enabled() -> bool {
     nic::enabled() || console::enabled()
 }
@@ -284,7 +288,18 @@ impl trames_linux::GuestOutput for Console {
         alloc::boxed::Box<dyn trames_linux::GuestOutput + Send>,
         Arc<trames_shared::Readiness>,
     )> {
-        let dev = self.tty.as_ref()?;
+        let Some(dev) = &self.tty else {
+            // A headless init still owns /dev/console. Share its capture
+            // endpoints with the resident PTY pump, including the input EOF.
+            return Some((
+                alloc::boxed::Box::new(trames_linux::CapturedOutput {
+                    stdin: self.capture.stdin.clone(),
+                    stdout: self.capture.stdout.clone(),
+                    stderr: self.capture.stderr.clone(),
+                }),
+                Arc::default(),
+            ));
+        };
         Some((
             alloc::boxed::Box::new(Self {
                 tty: Some(dev.clone()),
@@ -386,20 +401,31 @@ extern "C" fn start_session() -> ! {
         .boot(|| {
             let options = RuntimeOptions::default();
             let mut output = Console::default();
-            let mut session = launch::load(image, options, &output.capture).unwrap_or_else(|err| {
-                diagnostic(format_args!("{err}"));
-                finish(0xbad6)
-            });
+            let (mut session, init) =
+                launch::load(image, options, &output.capture).unwrap_or_else(|err| {
+                    diagnostic(format_args!("{err}"));
+                    finish(0xbad6)
+                });
             output.tty = console::Device::attach(output.capture.stdin.clone());
-            if output.tty.is_some() {
+            if output.tty.is_some() || init.is_some() {
                 let mut terminal = trames_session::Terminal::default();
-                terminal.resize((word(30) >> 16) as u16, word(30) as u16);
+                if output.tty.is_some() {
+                    terminal.resize((word(30) >> 16) as u16, word(30) as u16);
+                }
                 session.enable_terminal(terminal).unwrap();
             }
             let exit = session.run(&mut output, u64::MAX).unwrap_or_else(|err| {
                 diagnostic(format_args!("{err}"));
                 finish(0xbad7)
             });
+            if let Some(driver) = init {
+                // SAFETY: the monitor reads the result page after CPU retirement.
+                unsafe {
+                    (HEADER as *mut u64)
+                        .add(31)
+                        .write(1 + u64::from(driver.finish()));
+                }
+            }
             if disk::present() {
                 session.linux.vfs.sync().unwrap_or_else(|err| {
                     diagnostic(format_args!("disk sync {err}"));

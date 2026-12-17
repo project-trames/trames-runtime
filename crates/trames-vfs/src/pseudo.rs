@@ -1122,7 +1122,7 @@ pub(super) struct PseudoFs {
     pub(super) source: Option<Arc<dyn proc_source::ProcSource>>,
     /// Private query views retain their original publication.
     /// The original root has None; a projection never points back to itself.
-    pub(super) publication: Option<Arc<SharedCell<PseudoFs>>>,
+    pub(super) publication: Option<Arc<MetadataCell<PseudoFs>>>,
     pub(super) nodes: Arc<MetadataCell<PseudoNodes>>,
 }
 #[derive(Default)]

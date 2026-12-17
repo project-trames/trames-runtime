@@ -416,7 +416,9 @@ pub(super) struct MappingState {
     metadata_length: trames_shared::LogicalSize,
     length: LiveLength,
     stable: bool,
-    changes: SharedCell<MappingHistory>,
+    // Independent mms register executable epochs and publish changes on
+    // different CPUs. Both the range log and observers belong to this inode.
+    changes: MetadataCell<MappingHistory>,
 }
 impl trames_memory::WriteDomain for MappingState {
     fn changed_range(&self, bytes: Range<u64>) {
@@ -434,7 +436,7 @@ impl MappingState {
             metadata_generation: AtomicU64::new(0),
             metadata_length,
             stable,
-            changes: SharedCell::default(),
+            changes: MetadataCell::default(),
             length: match data {
                 _ if !stable => {
                     LiveLength::Inode(inode.clone().unwrap_or_else(|| data.logical_size()))
@@ -545,7 +547,7 @@ impl MappingState {
 pub(super) struct MappedData {
     state: Arc<MappingState>,
     data: Arc<SharedCell<Box<FileData>>>,
-    pages: Arc<SharedCell<BTreeMap<u64, alloc::sync::Weak<FilePage>>>>,
+    pages: Arc<MetadataCell<BTreeMap<u64, alloc::sync::Weak<FilePage>>>>,
     pressure: trames_shared::Published<Arc<pressure::Provider>>,
     writers: Arc<Writers>,
 }
@@ -574,7 +576,7 @@ impl MappedData {
         Self {
             state: MappingState::new(&data, stable, inode),
             data: Arc::new(SharedCell::new(Box::new(data))),
-            pages: Arc::new(SharedCell::new(BTreeMap::new())),
+            pages: Arc::new(MetadataCell::new(BTreeMap::new())),
             pressure: trames_shared::Published::new(),
             writers: Arc::default(),
         }
@@ -709,6 +711,15 @@ impl MappedData {
     pub(super) fn shared_file(&self) -> Option<trames_shared::SharedFile> {
         self.data.borrow().shared_file()
     }
+    // Pin the affected pages before mapping, writeback or invalidation.
+    // Never hold the weak index across provider calls.
+    fn live_pages(&self, start: u64, end: u64) -> Vec<(u64, Arc<FilePage>)> {
+        self.pages
+            .borrow()
+            .range(start..=end)
+            .filter_map(|(&at, weak)| Some((at, weak.upgrade()?)))
+            .collect()
+    }
     fn refresh_shared_pages(&self) -> bool {
         let Some(file) = self.shared_file() else {
             return false;
@@ -719,8 +730,7 @@ impl MappedData {
             return false;
         }
         let mut replaced = false;
-        for (&offset, page) in self.pages.borrow().iter() {
-            let Some(page) = page.upgrade() else { continue };
+        for (offset, page) in self.live_pages(0, u64::MAX) {
             if !page.dirty.load(Ordering::Relaxed) && !page.bytes.load().is_shared() {
                 // This optional upgrade must not displace a newer dirty prefix
                 // or leak a failed mapping's wait into the enclosing mutation.
@@ -998,13 +1008,11 @@ impl MappedData {
         Ok(())
     }
     fn flush_range(&self, start: u64, end: u64) -> Result<()> {
-        for (&base, page) in self.pages.borrow().range((start & !(PAGE_SIZE - 1))..=end) {
-            if let Some(page) = page.upgrade() {
-                if self.has_writers() && !page.deferred() {
-                    page.dirty.store(true, Ordering::Relaxed);
-                }
-                self.flush(base, &page)?;
+        for (base, page) in self.live_pages(start & !(PAGE_SIZE - 1), end) {
+            if self.has_writers() && !page.deferred() {
+                page.dirty.store(true, Ordering::Relaxed);
             }
+            self.flush(base, &page)?;
         }
         Ok(())
     }
@@ -1029,36 +1037,34 @@ impl MappedData {
         self.changed();
         self.refresh_shared_pages();
         let source = self.plain_file();
-        for (&base, page) in self.pages.borrow().iter() {
-            if let Some(page) = page.upgrade() {
-                if length < previous_length && base / PAGE_SIZE >= length.div_ceil(PAGE_SIZE) {
-                    page.owners.invalidate_cache();
-                    page.invalidation_generation.fetch_add(1, Ordering::Relaxed);
-                }
-                if let Some(source) = source.as_ref().filter(|_| base >= length) {
-                    page.owners.invalidate_cache();
-                    page.replace(PageStorage::Deferred {
-                        source: source.clone(),
-                        offset: base,
-                        state: Arc::downgrade(&self.state),
-                    });
-                    page.dirty.store(false, Ordering::Relaxed);
-                } else if let Some(content) = page.resident().filter(|bytes| !bytes.is_shared()) {
-                    if base >= length {
-                        page.replace(PageStorage::zero());
-                    } else if length - base < PAGE_SIZE {
-                        let keep = (length - base) as usize;
-                        content.with_write(keep, PAGE_SIZE as usize - keep, |out| out.fill(0));
-                    }
-                    // A store while the accepted writeback was parked still
-                    // owns its dirty prefix. Only pages wholly beyond EOF may
-                    // discard that publication after layout is reacquired.
-                    if base >= length {
-                        page.dirty.store(false, Ordering::Relaxed);
-                    }
-                }
-                page.changed();
+        for (base, page) in self.live_pages(0, u64::MAX) {
+            if length < previous_length && base / PAGE_SIZE >= length.div_ceil(PAGE_SIZE) {
+                page.owners.invalidate_cache();
+                page.invalidation_generation.fetch_add(1, Ordering::Relaxed);
             }
+            if let Some(source) = source.as_ref().filter(|_| base >= length) {
+                page.owners.invalidate_cache();
+                page.replace(PageStorage::Deferred {
+                    source: source.clone(),
+                    offset: base,
+                    state: Arc::downgrade(&self.state),
+                });
+                page.dirty.store(false, Ordering::Relaxed);
+            } else if let Some(content) = page.resident().filter(|bytes| !bytes.is_shared()) {
+                if base >= length {
+                    page.replace(PageStorage::zero());
+                } else if length - base < PAGE_SIZE {
+                    let keep = (length - base) as usize;
+                    content.with_write(keep, PAGE_SIZE as usize - keep, |out| out.fill(0));
+                }
+                // A store while the accepted writeback was parked still
+                // owns its dirty prefix. Only pages wholly beyond EOF may
+                // discard that publication after layout is reacquired.
+                if base >= length {
+                    page.dirty.store(false, Ordering::Relaxed);
+                }
+            }
+            page.changed();
         }
         Ok(())
     }
