@@ -13,6 +13,7 @@ enum {
     nr_122 = 203, nr_123 = 204, // sched_setaffinity, sched_getaffinity
     nr_129 = 62, nr_134 = 13, nr_135 = 14, nr_172 = 39, // kill, rt_sigaction, rt_sigprocmask, getpid
     nr_198 = 41, nr_199 = 53, nr_200 = 49, nr_201 = 50, nr_202 = 43, nr_203 = 42, nr_204 = 51,
+    nr_211 = 46, nr_212 = 47, // sendmsg, recvmsg
     nr_215 = 11, nr_220 = 56, nr_222 = 9, nr_226 = 10, nr_233 = 28,
     nr_260 = 61, nr_261 = 302, nr_279 = 319, // wait4, prlimit64, memfd_create
     nr_425 = 425, nr_426 = 426, nr_427 = 427, nr_437 = 437,

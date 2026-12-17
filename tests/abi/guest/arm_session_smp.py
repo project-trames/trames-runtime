@@ -10,6 +10,7 @@ import tempfile
 
 from arm_session import pack, payload, launch, filesystem
 from arm_session_check import capture, check
+from session_probes import build_probes
 
 # mode, waves, rounds, expected Linux exit (139 denotes SIGSEGV)
 CASES = {
@@ -65,7 +66,8 @@ def main():
     parser.add_argument('--amd64', action='store_true')
     parser.add_argument('--threads', type=Path, help='prebuilt native thread ELF')
     parser.add_argument('--rootfs', type=Path, help='also test Alpine device reads and pipelines')
-    parser.add_argument('--case', action='append', choices=list(CASES) + ['entropy', 'pipeline'])
+    parser.add_argument('--rights', type=Path, help='prebuilt native Unix descriptor transfer ELF')
+    parser.add_argument('--case', action='append', choices=list(CASES) + ['rights', 'entropy', 'pipeline'])
     args = parser.parse_args()
     if not args.native and not (args.kernel and args.monitor):
         parser.error('provide --native or both --kernel and --monitor')
@@ -73,26 +75,34 @@ def main():
         parser.error('Alpine cases need a VM and --rootfs')
     with tempfile.TemporaryDirectory() as tmp:
         temp = Path(tmp)
-        user = bytearray((args.threads or payload(temp, args.amd64, threads=True)).read_bytes())
-        offset = user.index(b'M5thread') + 8
         ram = temp / 'session.ram'
         failures = []
-        for name, (mode, waves, rounds, code) in CASES.items():
+        user = None
+        for name in [*CASES, 'rights']:
             if args.case and name not in args.case:
                 continue
-            struct.pack_into('<III', user, offset, waves, rounds, mode)
+            if name == 'rights':
+                probe = args.rights or build_probes(temp, args.amd64, ('session_rights',))[0]
+                program, code = probe.read_bytes(), 0
+            else:
+                if user is None:
+                    user = bytearray((args.threads or payload(temp, args.amd64, threads=True)).read_bytes())
+                    offset = user.index(b'M5thread') + 8
+                mode, waves, rounds, code = CASES[name]
+                struct.pack_into('<III', user, offset, waves, rounds, mode)
+                program = bytes(user)
             print(name, end=' ', flush=True)
             try:
                 if args.native:
                     tool = temp / name
-                    tool.write_bytes(user)
+                    tool.write_bytes(program)
                     tool.chmod(0o700)
                     result = subprocess.run([tool], cwd=temp, timeout=25, capture_output=True)
                     if result.returncode != (-11 if code == 139 else code) or result.stdout or result.stderr:
                         raise ValueError((result.returncode, result.stderr[:240]))
                     print(result.returncode)
                 else:
-                    ram.write_bytes(pack(args.kernel, bytes(user)))
+                    ram.write_bytes(pack(args.kernel, program))
                     run_vm(args.monitor.resolve(), ram, code, name == 'rotate')
             except (ValueError, subprocess.TimeoutExpired) as error:
                 print('FAIL', error, flush=True)

@@ -2,7 +2,7 @@
 //! Shared owning Unix rights. Queue links never own this graph or an OFD.
 use super::*;
 use alloc::sync::Weak;
-use trames_shared::sync::Mutex;
+use trames_shared::sync::ControlMutex;
 
 type NodeKey = (u8, usize);
 #[derive(Clone)]
@@ -40,8 +40,12 @@ impl Retirement {
         self.0.is_empty()
     }
 }
+// Independent socket queues and registered files can change the same graph,
+// including from a final close outside the original task's admission. Keep
+// cycle detection and insertion atomic. Traversal only takes snapshots of
+// listeners. Never dispatch, deliver a message or drop a final owner here.
 #[derive(Default)]
-pub(crate) struct Ownership(Mutex<State>);
+pub(crate) struct Ownership(ControlMutex<State>);
 #[derive(Default)]
 struct State {
     next: u64,

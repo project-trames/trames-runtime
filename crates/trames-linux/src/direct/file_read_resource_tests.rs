@@ -52,6 +52,14 @@ fn run_one(queue: &std::sync::mpsc::Receiver<(trames_vfs::FileWork, Arc<FileResu
 }
 #[test]
 fn read_and_readv_resume_after_io_wait_then_commit_only_successful_guest_copyout() {
+    // The first throttled page completed before the wait. Lifting the limit
+    // allows the cache to fetch the two remaining pages in a single request.
+    check_resumed_read(b"253:1 riops=max", "rios=2");
+    // Keep admission enabled but give both pages enough byte credit. Each
+    // must still be admitted separately, without re-reading the prefix.
+    check_resumed_read(b"253:1 riops=max rbps=1048576", "rios=3");
+}
+fn check_resumed_read(resume_policy: &[u8], operations: &str) {
     for owned in [false, true] {
         for vectors in [false, true] {
             let store = Store::new();
@@ -148,7 +156,7 @@ fn read_and_readv_resume_after_io_wait_then_commit_only_successful_guest_copyout
             }
             drop(direct);
             epoch.finish();
-            write(&mut v, b"/sys/fs/cgroup/a/io.max", b"253:1 riops=max");
+            write(&mut v, b"/sys/fs/cgroup/a/io.max", resume_policy);
             let resumed = DirectSyscalls::default().with_file_executor(executor);
             let original = pending(resumed.start_retained_file(
                 original,
@@ -183,8 +191,14 @@ fn read_and_readv_resume_after_io_wait_then_commit_only_successful_guest_copyout
             assert_eq!(v.seek(fd, 0, 1), Ok(0));
             let stats = v.open_at(-100, b"/sys/fs/cgroup/a/io.stat", 0, 0).unwrap();
             let stats = String::from_utf8(v.pread(stats, 4096, 0).unwrap()).unwrap();
-            assert!(stats.split_whitespace().any(|word| word == "rios=3"));
-            assert!(stats.split_whitespace().any(|word| word == "rbytes=12288"));
+            assert!(
+                stats.split_whitespace().any(|word| word == operations),
+                "{stats}"
+            );
+            assert!(
+                stats.split_whitespace().any(|word| word == "rbytes=12288"),
+                "{stats}"
+            );
         }
     }
 }

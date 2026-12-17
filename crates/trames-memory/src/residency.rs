@@ -63,6 +63,15 @@ pub(super) struct Account {
     reclaim_epoch: AtomicU64,
 }
 impl Account {
+    // Guest region ownership and first-touch accounting can both return a
+    // PageWait, even for an ordinary read of a resident, fork-shared page.
+    // Select a resumable user copy before the syscall has any effects.
+    // Hosted acquires these same resources synchronously.
+    #[inline]
+    pub(super) fn copy_may_wait(&self) -> bool {
+        cfg!(target_os = "none") || self.pressure_possible() || crate::CgroupMemoryTarget::active()
+    }
+
     // HostManaged has no extra allocation admission. Its native pager already
     // retains its own waits; a PSI monitor alone must not stage every syscall.
     pub(super) fn pressure_possible(&self) -> bool {

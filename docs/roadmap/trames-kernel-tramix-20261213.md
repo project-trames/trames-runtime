@@ -734,6 +734,8 @@
 
 **第四百零七批进度**见 [桌面 Guest 的出站网络与离线隔离](../validation/common-kernel-session-product-network-20261217.md)。HVF 和 Windows Dev WHPX 复用原网络栈与以太网网关，通过 DNS、HTTPS、APK 签名验证、并发路由查询和重启后的离线隔离。默认保持 Hosted。继续检查原 VFS 的 Unix 文件描述符传递和 Firefox 多进程启动，按实际接管情况清理旧板。
 
+**第四百零八批进度**见 [多核 Unix 描述符传递和用户内存等待](../validation/common-kernel-session-rights-20261217.md)。原 VFS 的 Unix 套接字与 io_uring 共用所有权图，Guest 内存竞争复用原系统调用的挂起与恢复。四核 HVF、ARM64 KVM 和 WHPX 通过描述符传递、MSG_PEEK 与最后关闭。HVF 单字节往返样本出现约 10.5% 开销，Firefox 本地截图仍超时。后续继续核对多进程等待和无竞争时的复制开销。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。

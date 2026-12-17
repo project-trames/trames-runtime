@@ -1205,9 +1205,7 @@ impl CpuMemory for View {
             || self.snapshot.anonymous.mapped_at_or_after(address)
     }
     fn async_faults_possible(&self) -> bool {
-        self.snapshot.async_sources
-            || self.snapshot.account.pressure_possible()
-            || crate::CgroupMemoryTarget::active()
+        self.snapshot.async_sources || self.snapshot.account.copy_may_wait()
     }
     fn numa_mode_at(&self, address: u64) -> u32 {
         self.nodes.at(address)

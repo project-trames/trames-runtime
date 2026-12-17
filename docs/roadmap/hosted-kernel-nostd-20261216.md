@@ -275,6 +275,8 @@
 
 [第 407 批](../validation/common-kernel-session-product-network-20261217.md)。HVF 和 Windows Dev WHPX 复用原网络栈与以太网网关，通过 DNS、HTTPS、APK 签名验证、并发路由查询和重启后的离线隔离。默认保持 Hosted。继续检查原 VFS 的 Unix 文件描述符传递和 Firefox 多进程启动，按实际接管情况清理旧板。
 
+[第 408 批](../validation/common-kernel-session-rights-20261217.md)。原 VFS 的 Unix 套接字与 io_uring 共用所有权图，Guest 内存竞争复用原系统调用的挂起与恢复。四核 HVF、ARM64 KVM 和 WHPX 通过描述符传递、MSG_PEEK 与最后关闭。HVF 单字节往返样本出现约 10.5% 开销，Firefox 本地截图仍超时。后续继续核对多进程等待和无竞争时的复制开销。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则

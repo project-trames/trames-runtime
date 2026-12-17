@@ -545,8 +545,8 @@ pub trait CpuMemory {
     /// covers or follows this address, irrespective of permissions/residency.
     /// It must not fault in bytes, allocate pages or edit mapping ownership.
     fn mapped_at_or_after(&self, address: u64) -> bool;
-    /// Cold syscall import capability. Memory/View keep a monotonic summary so
-    /// ordinary address spaces do not allocate asynchronous import journals.
+    /// A user copy can suspend for a backing source, page admission or
+    /// contention. False guarantees that no copy will return Pending.
     fn async_faults_possible(&self) -> bool {
         true
     }
@@ -1253,8 +1253,7 @@ impl CpuMemory for Memory {
             .is_some_and(|(_, end)| address < end)
     }
     fn async_faults_possible(&self) -> bool {
-        self.account.pressure_possible()
-            || crate::CgroupMemoryTarget::active()
+        self.account.copy_may_wait()
             || self
                 .shared
                 .as_ref()
