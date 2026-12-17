@@ -14,6 +14,9 @@
 
 #include "extent.h"
 #include "session.h"
+#ifdef SESSION_VHOST
+#include "session_vhost.h"
+#endif
 
 static int check(int result, const char *name) {
     if (result < 0) {
@@ -119,6 +122,10 @@ static void *execute(void *arg) {
 static uint32_t result_of(struct processor *p);
 
 int main(int argc, char **argv) {
+#ifdef SESSION_VHOST
+    argc = net_options(argc, argv);
+    if (argc < 0) return 2;
+#endif
     int session = (argc == 3 || argc == 4) && strcmp(argv[2], "--capture") == 0;
     unsigned seconds = argc == 4 ? session_seconds(argv[3]) : 0;
     if (argc == 4 && !seconds) return 2;
@@ -164,6 +171,9 @@ int main(int argc, char **argv) {
         cpus[i] = create_cpu(kvm, vm, ram, i, session);
         if (!i || session) cpus[i].provider = &provider;
     }
+#ifdef SESSION_VHOST
+    int net = net_start(vm, ram);
+#endif
     set_epoch(ram);
     if (session) session_epoch(ram);
     struct stamp start = sample();
@@ -181,6 +191,9 @@ int main(int argc, char **argv) {
         uint32_t code = result_of(&cpus[i]);
         if (session ? !session_stop(i, code, ram) : !report_smp(ram, code)) return 1;
     }
+#ifdef SESSION_VHOST
+    net_stop(net);
+#endif
     free(threads);
     free(cpus);
     if (!join_injection(&provider)) return 2;

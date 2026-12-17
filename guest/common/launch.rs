@@ -76,10 +76,7 @@ pub(super) fn load(
     let mut vfs = Vfs::default();
     let (total, _) = super::arena::usage();
     vfs.set_storage_limits(trames_vfs::StorageLimits::memory_capacity(total))?;
-    // One isolated network namespace per Session. Route IP through the
-    // original packet stack, without an uplink or a host socket backend.
-    // Install it before exec so all descendants see the same namespace.
-    vfs.configure_local_fabric(trames_vfs::NetworkMode::Loopback)?;
+    super::nic::configure(&mut vfs)?;
     if image.starts_with(b"\x7fELF") {
         return Ok(Runtime::load_with_options(
             image,

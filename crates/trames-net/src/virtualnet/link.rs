@@ -24,6 +24,11 @@ impl LinkWait {
 /// workers. `has_pending` means runnable work, not a blocked transmit queue.
 pub trait ExternalLink: Send {
     fn local_id(&self) -> u8;
+    /// A physical Ethernet segment owns the router and neighbor replies.
+    /// Peer-only fabric links retain the built-in virtual gateway.
+    fn owns_gateway(&self) -> bool {
+        false
+    }
     fn send(&mut self, peer: Option<u8>, frame: Frame) -> usize;
     fn receive(&mut self, limit: usize, out: &mut Vec<(u8, Frame)>);
     fn flush(&mut self) -> usize;

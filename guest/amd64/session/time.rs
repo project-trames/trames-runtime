@@ -25,6 +25,10 @@ pub fn interrupt(cpu: usize) {
     write(0x310, DESTINATION[cpu].load(Relaxed));
     write(0x300, 0x4000 | 65);
 }
+pub fn notify_net(queue: u16) {
+    // SAFETY: board-owned 32-bit queue doorbells, outside user I/O access.
+    unsafe { asm!("out dx, eax",in("dx") 0xe0u16+4*queue, in("eax") 0u32, options(nostack)) }
+}
 pub fn offline() -> ! {
     let result = 0x41500000 | session::trames_guest_cpu() as u32;
     // SAFETY: terminal peer acknowledgement after retiring the local bank.
@@ -86,5 +90,13 @@ pub fn sleep(at: u64) {
     if CPUS > 1 {
         arm(0);
     }
+    // CPL0 resumes directly from the idle gate. Read the in-service
+    // bit before EOI, while maskable interrupts are still disabled.
+    // SAFETY: local xAPIC read-only ISR for vectors 64..95.
+    let net = session::nic::enabled()
+        && unsafe { ((APIC + 0x120) as *const u32).read_volatile() } & 4 != 0;
     wake();
+    if net {
+        session::nic::interrupt();
+    }
 }

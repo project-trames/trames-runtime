@@ -183,7 +183,9 @@ def pack(kernel, user, memory=None):
         mapping(direct + 0x110000, 0xfee00000, rw | 0x18)
     else:
         redist = 0x120000 if cpus == 1 else 1 << 46
-        for offset, ipa in [(0x110000, 0xc8000000), (0x140000, 0xd0000000)]:
+        # GICD control and the SPI routing registers occupy separate pages.
+        for offset, ipa in [(0x110000, 0xc8000000), (0x116000, 0xc8006000),
+                            (0x140000, 0xd0000000)]:
             mapping(direct + offset, ipa, PXN | UXN | 0x407)
         for i in range(2 * cpus):
             mapping(direct + redist + i * 0x10000, 0xca000000 + i * 0x10000, PXN | UXN | 0x407)

@@ -99,6 +99,10 @@ def layout(kernel):
         assert lookup(direct + 0x2000) == 0x2000
         assert lookup(direct + 0x110000) == 0xfee00000
         assert lookup(direct + BLOCK) is None
+    else:
+        assert lookup(direct + 0x110000) == 0xc8000000
+        assert lookup(direct + 0x116100) == 0xc8006100
+        assert lookup(direct + 0x140100) == 0xd0000100
     for offset in (start, heap, LOW - PAGE, LOW, LOW + PAGE, size - PAGE):
         assert lookup(direct + offset) == offset + (GAP if offset >= LOW else 0)
     assert lookup(direct + size) is None
@@ -116,6 +120,8 @@ def rejected(kernel, monitor, ram):
     # Corrupt the marker, grant alignment, input extent or heap boundary.
     # The monitor must reject each image before starting a CPU.
     corrupt = [(6, 0), (2, (48 << 20) + 1), (4, 2**64 - 1), (5, 4096), (18, 2), (3, 0x200001)]
+    # A packed launch image is never a grant of a physical NIC.
+    corrupt.append((19, 0x54524d534e455431))
     if struct.unpack_from('<Q', image, 0x100000 + 128)[0] > 1:
         corrupt += [(0, 0), (6, 0x54524d534d454d32), (16, 1), (16, 2**64 - 1), (17, 0)]
     for index, value in corrupt:

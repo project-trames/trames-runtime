@@ -719,7 +719,7 @@ impl Fabric {
     /// NAT policy belongs to the attachment, independent of L2 transport.
     pub fn attach_link(&self, uplink: Box<dyn ExternalLink>, nat: bool) -> Result<()> {
         let uplink = link::External { link: uplink, nat };
-        if !(2..=254).contains(&uplink.local_id()) {
+        if !(2..=254).contains(&uplink.local_id()) || nat && uplink.owns_gateway() {
             return Err(NetError(22));
         }
         let mut inner = self.0.borrow_mut();

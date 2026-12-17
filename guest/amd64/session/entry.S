@@ -64,7 +64,7 @@ high:
     lea rdi, [rbx + 4096]
     mov word ptr [rbx + idtr], 4095
     mov [rbx + idtr + 2], rdi
-    .irp n,0,1,5,6,7,10,11,12,13,14,16,17,19,64,65,255
+    .irp n,0,1,5,6,7,10,11,12,13,14,16,17,19,64,65,66,255
         gate \n
     .endr
     gate 3,3
@@ -163,6 +163,12 @@ syscall_entry:
     jmp save_user
 vector255:
     iretq
+vector66:
+    test byte ptr [rsp+8], 3
+    jz vector255
+    push 0
+    push 66
+    jmp stopped
 vector65:
     test byte ptr [rsp+8], 3
     jz vector255

@@ -119,6 +119,18 @@ impl Inner {
         let Some(source) = self.node_key(&view, ns) else {
             return;
         };
+        if let Some(link) = self.external.as_mut().filter(|link| link.owns_gateway()) {
+            if self.nodes[&source]
+                .owner
+                .upgrade()
+                .is_some_and(|o| matches!(o.mode, NetworkMode::Full | NetworkMode::Outbound))
+            {
+                self.stats.dropped += link.send(None, frame) as u64;
+            } else {
+                self.stats.dropped += 1;
+            }
+            return;
+        }
         let gateway_mac = [2, 0x54, 0x72, 0x61, 0, 1];
         if let Some(reply) = crate::netdev::ethernet_gateway(&frame, gateway_mac, v4(1), v6(1)) {
             self.queue_frames(&view, [Action::Receive(ns, index, reply)]);

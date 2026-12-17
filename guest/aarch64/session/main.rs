@@ -42,7 +42,18 @@ mod time {
         gic::enable();
         let cpu = session::trames_guest_cpu();
         if cpu == 0 {
-            gic::distributor((DIRECT + 0x110000) as usize);
+            let dist = (DIRECT + 0x110000) as usize;
+            gic::distributor(dist);
+            if session::nic::enabled() {
+                // SPI 32, Group 1, edge triggered, target affinity 0.
+                gic::write(dist + 0x84, 1);
+                gic::write(dist + 0x420, 0x80808080);
+                gic::write(dist + 0xc08, 2);
+                // SAFETY: aligned GICD_IROUTER32, CPU 0 alone sets up the distributor.
+                unsafe { ((dist + 0x6100) as *mut u64).write_volatile(0) };
+                gic::write(dist + 0x104, 1);
+                gic::wait_clear(dist, 1 << 31);
+            }
         }
         // The isolated redistributor window can grow independently
         // of RAM, the kernel stacks and the monitor endpoint.
@@ -59,6 +70,11 @@ mod time {
         unsafe {
             core::arch::asm!("dsb ishst", "msr ICC_SGI1R_EL1, {}", "isb", in(reg) command, options(nostack))
         }
+    }
+    pub fn notify_net(queue: u16) {
+        let port = super::ENDPOINT + 0x100 + 4 * u64::from(queue);
+        // SAFETY: the board maps these two write-only doorbells as device memory.
+        unsafe { core::arch::asm!("dsb oshst","str wzr, [{}]", in(reg) port,options(nostack)) }
     }
     pub fn offline() -> ! {
         // SAFETY: terminal device write after retiring this execution slot.
@@ -80,6 +96,10 @@ mod time {
         arm(0);
         match id {
             gic::TIMER | gic::SGI => gic::complete(id),
+            32 if session::nic::enabled() => {
+                gic::complete(id);
+                session::nic::interrupt();
+            }
             1020..=1023 => (),
             _ => finish(0xbada),
         }

@@ -117,6 +117,12 @@ static void start_peers(unsigned char *ram, int vm, int size) {
 static void join_peers(unsigned char *ram, uint32_t code) {
     if (session_cpus == 1) return;
     if (code > 255) {
+        if (code == 0xbad1) {
+            const uint64_t *trap = (const uint64_t *)(ram + 0x100200);
+            fprintf(stderr, "EL1 exception esr=%#llx pc=%#llx far=%#llx\n",
+                    (unsigned long long)trap[0], (unsigned long long)trap[1],
+                    (unsigned long long)trap[2]);
+        }
         fprintf(stderr, "CPU0 failed %#x %.*s\n", code, 3072, ram + 0x100400);
         exit(2);
     }

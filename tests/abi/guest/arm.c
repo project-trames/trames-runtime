@@ -218,6 +218,9 @@ static const char *save_path;
 static bool restoring, damage;
 #ifdef SESSION_BOOT
 #include "session_memory.h"
+#ifdef SESSION_VHOST
+#include "session_vhost.h"
+#endif
 enum { DIST = 0xc8000000u, REDIST = 0xca000000u };
 #else
 enum { DIST = 0x8000000, REDIST = 0xa000000 };
@@ -587,6 +590,9 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
     start_peers(ram, vm, CALL(kvm, KVM_GET_VCPU_MMAP_SIZE, 0));
 #endif
     create_gic(vm);
+#ifdef SESSION_VHOST
+    int net = net_start(vm, ram);
+#endif
     provider = vm;
 #ifdef SESSION_BOOT
     release_peers();
@@ -631,6 +637,9 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
 #endif
 #ifdef SESSION_BOOT
     join_peers(ram, value);
+#endif
+#ifdef SESSION_VHOST
+    net_stop(net);
 #endif
     munmap(stop, size);
     close(cpu);
@@ -733,6 +742,10 @@ static int session_boot(const char *path, unsigned scenario, bool capture, unsig
 #endif
 
 int main(int argc, char **argv) {
+#ifdef SESSION_VHOST
+    argc = net_options(argc, argv);
+    if (argc < 0) return 2;
+#endif
 #ifdef SESSION_BOOT
     if (argc == 2) return session_boot(argv[1], 0, false, 20);
     if ((argc == 3 || argc == 4) && !strcmp(argv[2], "--capture")) {

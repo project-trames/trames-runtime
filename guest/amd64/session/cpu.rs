@@ -199,6 +199,11 @@ impl User {
                     session::preempted();
                     return Ok(SliceOutcome::Yield { instructions: 0 });
                 }
+                66 => {
+                    time::acknowledge();
+                    session::nic::interrupt();
+                    return Ok(SliceOutcome::Yield { instructions: 0 });
+                }
                 65 => {
                     // A wake racing the end of HLT can arrive in user mode.
                     // It is not a timer expiry. Preserve the current deadline.

@@ -19,6 +19,7 @@ pub use dns::{
 mod ethernet;
 #[cfg(not(target_os = "none"))]
 mod host_wait;
+pub mod virtio;
 #[cfg(not(target_os = "none"))]
 pub use host_wait::{wait, wait_with_fds};
 mod wait;

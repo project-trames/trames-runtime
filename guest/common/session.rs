@@ -10,6 +10,8 @@ use core::{
 use trames_session::RuntimeOptions;
 #[path = "launch.rs"]
 mod launch;
+#[path = "nic.rs"]
+pub(crate) mod nic;
 use trames_shared::{spin::Preemption, time::Instant, CpuEvents, Resident};
 #[path = "arena.rs"]
 #[allow(dead_code)]
@@ -204,7 +206,7 @@ impl CpuEvents for Events {
         interrupt(cpu)
     }
     fn sleep(&self, deadline: Option<Instant>) {
-        if CPUS == 1 && deadline.is_none() {
+        if CPUS == 1 && deadline.is_none() && !nic::enabled() {
             finish(0xbad5)
         }
         local().waits.fetch_add(1, Relaxed);

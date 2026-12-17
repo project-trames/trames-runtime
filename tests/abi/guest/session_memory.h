@@ -55,6 +55,8 @@ static int read_session(void *ram, FILE *image, size_t size, uint64_t direct) {
     const uint64_t *h = (const uint64_t *)ram + 0x100000 / 8;
     size_t bytes = fread(ram, 1, 0x200000, image);
     if (bytes != 0x200000 || !valid_prefix(h, size)) return 0;
+    // Devices are granted by the monitor only, never by a packed image.
+    if (h[19]) return 0;
     // Word 18 transfers the launch pages to the kernel after import.
     if (h[18] > 1 || (h[18] && (h[3] & 4095))) return 0;
     uint64_t linked;
