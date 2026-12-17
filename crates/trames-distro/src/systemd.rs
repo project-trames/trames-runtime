@@ -25,6 +25,18 @@ fn bind(vfs: &mut Vfs, source: &[u8], destination: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// The same distribution target for all product-managed container boots.
+#[cfg(not(target_os = "none"))]
+pub fn manager_argv() -> Vec<String> {
+    [
+        "/usr/lib/systemd/systemd",
+        "--system",
+        "--unit=multi-user.target",
+    ]
+    .map(String::from)
+    .into()
+}
+
 /// PID 1 can manage either the entire virtual machine or a container
 /// whose parent owns the login session. Both use the same kernel objects.
 #[derive(Clone, Copy, PartialEq, Eq)]

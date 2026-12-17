@@ -370,9 +370,12 @@ impl trames_linux::GuestOutput for Console {
         &mut self,
         control: alloc::sync::Weak<dyn trames_linux::ResidentControl>,
         root: &trames_vfs::Vfs,
+        pid1: Arc<trames_kernel::signal::IoTask>,
     ) -> io::Result<()> {
         if let Some((device, launch)) = self.commands.take() {
-            self.service = Some(commands::Service::start(device, launch, root, control)?);
+            self.service = Some(commands::Service::start(
+                device, launch, root, control, pid1,
+            )?);
         }
         Ok(())
     }
@@ -533,7 +536,7 @@ extern "C" fn start_session() -> ! {
             }
             let status = match session.run(&mut output, u64::MAX) {
                 Ok(exit) => exit.code,
-                Err(trames_session::RuntimeError::Cancelled) if resident => 0,
+                Err(trames_session::RuntimeError::Cancelled) if resident && init.is_none() => 0,
                 Err(err) => {
                     diagnostic(format_args!("{err}"));
                     finish(0xbad7)

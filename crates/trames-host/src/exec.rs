@@ -429,6 +429,19 @@ impl<S: Stream> Peer<S> {
         None
     }
 }
+/// Apply the resolved login to an independent command view. Retain its
+/// namespace, access restrictions and the permitted root capability set.
+pub fn set_identity(child: &mut Vfs, uid: u32, gid: u32) {
+    if (uid, gid) != (child.credentials.euid, child.credentials.egid) {
+        let mut credentials = trames_vfs::Credentials::user(uid, gid);
+        credentials.user_namespace = child.credentials.user_namespace.clone();
+        credentials.landlock = child.credentials.landlock.clone();
+        if uid == 0 {
+            credentials.caps = child.credentials.caps.clone();
+        }
+        child.credentials = credentials;
+    }
+}
 fn prepare(
     root: &Vfs,
     r: &Request,
@@ -490,15 +503,7 @@ fn prepare(
         if !login.user_found && user != "root" {
             return Err(format!("unknown exec user: {user}").into());
         }
-        if (login.uid, login.gid) != (child.credentials.euid, child.credentials.egid) {
-            let mut credentials = trames_vfs::Credentials::user(login.uid, login.gid);
-            credentials.user_namespace = child.credentials.user_namespace.clone();
-            credentials.landlock = child.credentials.landlock.clone();
-            if login.uid == 0 {
-                credentials.caps = child.credentials.caps.clone();
-            }
-            child.credentials = credentials;
-        }
+        set_identity(&mut child, login.uid, login.gid);
     }
     if let Some(cwd) = &r.cwd {
         child.chdir(cwd.as_bytes())?;

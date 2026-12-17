@@ -271,6 +271,8 @@
 
 [第 405 批](../validation/common-kernel-session-product-resident-20261217.md)。macOS HVF 和 Windows Dev WHPX 通过显式离线常驻启动、并发命令、带任务重启、停止和同卷 Hosted 读回。原命令服务复用于裸目标。命令连接和原生终端取消固定数量限制。下一步接入常驻系统服务和已有网络设备，继续按调用者清理旧板。默认部署仍为 Hosted。
 
+[第 406 批](../validation/common-kernel-session-product-systemd-20261217.md)。macOS HVF 与 Windows Dev WHPX 通过精简 Debian 的常驻 systemd、系统总线、重载、重启、停机与 Hosted 同卷读回。原 Session 管理 PID 1 和登录命令。默认保持 Hosted。下一步接入已有网络设备并继续按调用者清理旧板。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则

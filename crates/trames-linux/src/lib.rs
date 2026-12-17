@@ -268,6 +268,7 @@ pub trait GuestOutput {
         &mut self,
         _control: alloc::sync::Weak<dyn ResidentControl>,
         _root: &trames_vfs::Vfs,
+        _pid1: alloc::sync::Arc<trames_kernel::signal::IoTask>,
     ) -> io::Result<()> {
         Ok(())
     }
@@ -396,6 +397,7 @@ pub mod execution_io {
             &mut self,
             _control: alloc::sync::Weak<dyn super::ResidentControl>,
             _root: &trames_vfs::Vfs,
+            _pid1: alloc::sync::Arc<trames_kernel::signal::IoTask>,
         ) -> io::Result<()> {
             Ok(())
         }
@@ -521,8 +523,9 @@ pub mod execution_io {
             &mut self,
             control: alloc::sync::Weak<dyn super::ResidentControl>,
             root: &trames_vfs::Vfs,
+            pid1: alloc::sync::Arc<trames_kernel::signal::IoTask>,
         ) -> io::Result<()> {
-            super::GuestOutput::bind_resident(self, control, root)
+            super::GuestOutput::bind_resident(self, control, root, pid1)
         }
         fn bind_host_wake(&mut self, wake: alloc::sync::Arc<HostWake>) {
             super::GuestOutput::bind_host_wake(self, wake)

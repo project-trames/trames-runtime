@@ -90,7 +90,8 @@ pub(super) fn load(
     // Credentials are supplied by the owner of the environment, never by
     // argv or a variable inherited from the booted process.
     let mut login = None;
-    let resident = existing && image.starts_with(b"TRAMESD4");
+    let manager = existing && image.starts_with(b"TRAMESD5");
+    let resident = manager || (existing && image.starts_with(b"TRAMESD4"));
     if resident && !super::console::enabled() {
         return Err("resident launch requires private transport".into());
     }
@@ -108,7 +109,7 @@ pub(super) fn load(
                 _ => return Err("unknown init policy".into()),
             }
         }
-        Some(b"TRAMESD3" | b"TRAMESD4") if existing => {
+        Some(b"TRAMESD3" | b"TRAMESD4" | b"TRAMESD5") if existing => {
             input.take(8)?;
             let uid = u32::try_from(input.word()?)?;
             let gid = u32::try_from(input.word()?)?;
@@ -118,7 +119,7 @@ pub(super) fn load(
                 return Err("invalid login directory".into());
             }
             login = Some((uid, gid, threads, cwd));
-            None
+            manager.then_some(Deployment::Container)
         }
         _ if !disk::present() && image.starts_with(b"\x7fELF") => None,
         _ => return Err("invalid launch or mismatched disk grant".into()),
@@ -164,25 +165,56 @@ pub(super) fn load(
         if threads != 0 {
             vfs.task_limit_control().set(threads)?;
         }
-        shell::prepare_runtime_mounts(&mut vfs)?;
+        if !manager {
+            shell::prepare_runtime_mounts(&mut vfs)?;
+        }
         shell::prepare_hostname(&mut vfs)?;
-        vfs.credentials = trames_vfs::Credentials::user(uid, gid);
-        vfs.chdir(cwd)?;
+        if !manager {
+            vfs.credentials = trames_vfs::Credentials::user(uid, gid);
+            vfs.chdir(cwd)?;
+        }
     }
+    let client = login
+        .filter(|_| manager)
+        .map(|(uid, gid, _, cwd)| (uid, gid, cwd.to_vec()));
     // Index::install copied the file bytes. argv, envp and stdin are
     // owned as well. Return the transport before loading the interpreter.
     drop(transport);
     let command = argv.first().ok_or("missing executable")?;
+    // An exec client must not inherit PID 1's notification socket or
+    // container variables. Conversely PID 1 must not run as the login user.
+    let client_env = resident.then(|| envp.clone());
+    if manager {
+        envp.retain(|s| {
+            !matches!(
+                s.split('=').next(),
+                Some("HOME" | "USER" | "LOGNAME" | "SHELL")
+            )
+        });
+        envp.extend(["HOME=/root", "USER=root", "LOGNAME=root", "SHELL=/bin/sh"].map(String::from));
+    }
     let monitor = if let Some(deployment) = deployment {
-        Some(init::Driver::prepare(&mut vfs, &mut envp, deployment)?)
+        Some(init::Driver::prepare(
+            &mut vfs, &mut envp, deployment, resident,
+        )?)
     } else {
         None
     };
-    let commands = if resident {
-        Some(super::commands::Launch {
-            environment: envp.clone(),
-            _launcher: shell::launcher_pipe(&mut vfs)?,
-        })
+    let commands = if let Some(environment) = client_env {
+        let owner = if let Some(driver) = &monitor {
+            let (uid, gid, cwd) = client.expect("resident login");
+            super::commands::Owner::Systemd {
+                driver: driver.clone(),
+                uid,
+                gid,
+                cwd,
+            }
+        } else {
+            super::commands::Owner::Shell {
+                _launcher: shell::launcher_pipe(&mut vfs)?,
+            }
+        };
+        Some(super::commands::Launch { environment, owner })
     } else {
         None
     };

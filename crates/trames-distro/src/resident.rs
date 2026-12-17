@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Explicit, offline foreground deployment of an existing Linux environment.
+//! Explicit, offline foreground or resident deployment of an existing Linux environment.
 //! The product holds the registry owner lock through final monitor retirement.
 //! Only the installed executable's directory may supply executable assets.
 use crate::environment::{memory_mib, Init, Manifest, ResolvedLogin, Result};
@@ -144,9 +144,11 @@ impl<'a> Foreground<'a> {
         forward: impl FnOnce(trames_platform::local_net::UnixStream) -> io::Result<()>,
     ) -> Result<u8> {
         config.validate()?;
-        if config.environment.kind != crate::boot::Target::Linux || config.boot.mode != Init::Shell
+        let systemd = self.service && config.boot.mode == Init::Systemd;
+        if config.environment.kind != crate::boot::Target::Linux
+            || !(systemd || config.boot.mode == Init::Shell)
         {
-            return Err("Guest deployment requires a Linux shell environment".into());
+            return Err("Guest requires a Linux environment. Use env start for systemd".into());
         }
         let (cpus, memory) = self.profile(config, available)?;
         let root = std::env::current_exe()?
@@ -182,8 +184,12 @@ impl<'a> Foreground<'a> {
             io::stdin().lock().read_to_end(&mut input)?;
         }
         let launcher;
-        let argv = if self.service {
-            launcher = [
+        let argv = if systemd {
+            launcher = crate::systemd::manager_argv();
+            vfs.open_executable(launcher[0].as_bytes())?;
+            &launcher[..]
+        } else if self.service {
+            launcher = vec![
                 String::from("/bin/sh"),
                 String::from("-c"),
                 crate::terminals::launcher_for_session(&config.session),
@@ -193,6 +199,7 @@ impl<'a> Foreground<'a> {
             self.argv
         };
         let record = self.record(
+            systemd,
             argv,
             &login,
             config.kernel.sysctl.get("kernel.threads-max").copied(),
@@ -255,12 +262,17 @@ impl<'a> Foreground<'a> {
 
     fn record(
         &self,
+        systemd: bool,
         argv: &[String],
         login: &ResolvedLogin,
         threads: Option<u32>,
         input: &[u8],
     ) -> Result<Vec<u8>> {
-        let mut buf = if self.service {
+        // D5 carries the login profile for exec clients. PID 1 retains its
+        // own root identity and uses the distribution's container policy.
+        let mut buf = if systemd {
+            b"TRAMESD5"
+        } else if self.service {
             b"TRAMESD4"
         } else {
             b"TRAMESD3"

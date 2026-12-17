@@ -256,8 +256,9 @@ impl<T: GuestOutput> GuestOutput for Adapter<'_, T> {
         &mut self,
         control: alloc::sync::Weak<dyn trames_linux::ResidentControl>,
         root: &Vfs,
+        pid1: Arc<trames_kernel::signal::IoTask>,
     ) -> io::Result<()> {
-        self.inner.bind_resident(control, root)
+        self.inner.bind_resident(control, root, pid1)
     }
     fn bind_host_wake(&mut self, wake: Arc<trames_linux::HostWake>) {
         self.wake = Some(wake.clone());

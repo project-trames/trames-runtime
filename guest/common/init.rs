@@ -17,6 +17,7 @@ impl Driver {
         vfs: &mut trames_vfs::Vfs,
         env: &mut Vec<String>,
         deployment: systemd::Deployment,
+        resident: bool,
     ) -> Result<Arc<Self>, Box<dyn core::error::Error>> {
         systemd::ensure_machine_identity(vfs)?;
         let monitor = systemd::prepare_for(vfs, super::arena::usage().0, deployment)?;
@@ -29,10 +30,27 @@ impl Driver {
             state: Slot::new(Some((monitor, None))),
             change: Arc::default(),
         });
-        EmbeddingWait::new()?
-            .wake()
-            .register_protocol(driver.clone())?;
+        // A resident service already owns a protocol turn. Only that
+        // owner may drain the notification socket and advance shutdown.
+        if !resident {
+            EmbeddingWait::new()?
+                .wake()
+                .register_protocol(driver.clone())?;
+        }
         Ok(driver)
+    }
+    pub(super) fn control(
+        &self,
+        signal: &Arc<IoSignal>,
+        stopping: bool,
+    ) -> io::Result<(bool, Option<u32>)> {
+        let (mut monitor, mut binding) = self.state.take().expect("single init owner");
+        binding.get_or_insert_with(|| monitor.subscribe(signal));
+        let result = monitor
+            .control(stopping)
+            .map(|request| (monitor.ready(), request));
+        drop(self.state.replace(Some((monitor, binding))));
+        result.map_err(|_| io::Error::other("init notification failed"))
     }
     pub(super) fn finish(&self) -> bool {
         let (mut monitor, _) = self.state.take().expect("init owner");
@@ -52,11 +70,7 @@ impl Protocol for Driver {
         self.change.clone()
     }
     fn progress(&self, signal: &Arc<IoSignal>) -> io::Result<ProtocolTurn> {
-        let (mut monitor, mut binding) = self.state.take().expect("single init owner");
-        binding.get_or_insert_with(|| monitor.subscribe(signal));
-        let result = monitor.control(false);
-        drop(self.state.replace(Some((monitor, binding))));
-        result.map_err(|_| io::Error::other("init notification failed"))?;
+        self.control(signal, false)?;
         Ok(ProtocolTurn::Observed((Vec::new(), None)))
     }
 }

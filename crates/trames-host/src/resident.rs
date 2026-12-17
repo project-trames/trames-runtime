@@ -89,8 +89,10 @@ pub fn serve(
         )?;
         let mut buf = [0; 16384];
         match device.read(&mut buf) {
-            Ok(0) if closing => return Ok(()),
-            Ok(0) => return Err(io::Error::other("resident monitor closed before stop")),
+            // A guest may also power off via its own service manager.
+            // The owner still validates the monitor and Session exit record.
+            Ok(0) if closing || server.is_some() => return Ok(()),
+            Ok(0) => return Err(io::Error::other("resident monitor closed before readiness")),
             Ok(n) => {
                 bus.incoming.extend_from_slice(&buf[..n]);
                 progress = true;

@@ -21,7 +21,18 @@ use trames_vfs::Vfs;
 
 pub(super) struct Launch {
     pub environment: Vec<String>,
-    pub _launcher: (Vfs, u32),
+    pub owner: Owner,
+}
+pub(super) enum Owner {
+    Shell {
+        _launcher: (Vfs, u32),
+    },
+    Systemd {
+        driver: Arc<super::init::Driver>,
+        uid: u32,
+        gid: u32,
+        cwd: Vec<u8>,
+    },
 }
 
 pub(super) struct Service {
@@ -32,6 +43,9 @@ pub(super) struct Service {
 struct State {
     launch: Launch,
     root: Vfs,
+    pid1: Arc<trames_kernel::signal::IoTask>,
+    announced: bool,
+    stopping: bool,
     bus: Bus,
     peers: BTreeMap<u64, Peer<Channel>>,
     bindings: Vec<IoSubscription>,
@@ -42,16 +56,24 @@ impl Service {
         launch: Launch,
         root: &Vfs,
         control: Weak<dyn ResidentControl>,
+        pid1: Arc<trames_kernel::signal::IoTask>,
     ) -> io::Result<Arc<Self>> {
-        let mut bus = Bus::default();
-        bus.command(READY, 0);
+        let mut root = root.host_control_view();
+        if let Owner::Systemd { uid, gid, cwd, .. } = &launch.owner {
+            trames_host::exec::set_identity(&mut root, *uid, *gid);
+            root.chdir(cwd)
+                .map_err(|e| io::Error::from_raw_os_error(e.0 as i32))?;
+        }
         let service = Arc::new(Self {
             device,
             control,
             state: Slot::new(Some(State {
                 launch,
-                root: root.host_control_view(),
-                bus,
+                root,
+                pid1,
+                announced: false,
+                stopping: false,
+                bus: Bus::default(),
                 peers: BTreeMap::new(),
                 bindings: Vec::new(),
             })),
@@ -128,9 +150,32 @@ impl State {
                 DROP => {
                     self.peers.remove(&frame.id);
                 }
-                STOP => return Ok(false),
+                STOP => {
+                    if matches!(self.launch.owner, Owner::Shell { .. }) {
+                        return Ok(false);
+                    }
+                    self.stopping = true;
+                    self.peers.clear();
+                }
                 _ => return Ok(false),
             }
+        }
+        // Keep the original init endpoint subscribed even after readiness.
+        // Shutdown is a request to PID 1. It may receive signals only after
+        // announcing its signal protocol. Monitor emits at most one request.
+        let ready = match &self.launch.owner {
+            Owner::Shell { .. } => true,
+            Owner::Systemd { driver, .. } => {
+                let (ready, request) = driver.control(signal, self.stopping)?;
+                if let Some(sig) = request {
+                    self.pid1.host_signal(sig);
+                }
+                ready
+            }
+        };
+        if ready && !self.announced && !self.stopping {
+            self.announced = true;
+            self.bus.command(READY, 0);
         }
         self.bindings.clear();
         self.peers.retain(|&id, peer| {

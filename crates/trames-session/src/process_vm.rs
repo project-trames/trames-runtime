@@ -321,7 +321,7 @@ impl<C: Cpu> Kernel<C> {
         #[cfg(target_os = "none")]
         if let Some(host) = &self.host_context {
             let control = Arc::downgrade(epoch);
-            io.bind_resident(control, &host.vfs)
+            io.bind_resident(control, &host.vfs, host.root.clone())
                 .map_err(|e| RuntimeError::HostIo(Arc::new(e)))?;
         }
         while !epoch.control.closing() {
