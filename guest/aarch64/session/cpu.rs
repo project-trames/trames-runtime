@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! ARM64 register transfers, exception syndrome and TTBR0 descriptors.
+#[path = "kernel_map.rs"]
+pub(crate) mod kernel_map;
 use super::{
     cpu::{Tables, Timer, User},
     session::{faulted, CPUS},

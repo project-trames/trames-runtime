@@ -38,6 +38,7 @@ pub fn notify_net(queue: u16) {
     unsafe { asm!("out dx, eax",in("dx") 0xe0u16+4*queue, in("eax") 0u32, options(nostack)) }
 }
 pub fn offline() -> ! {
+    crate::arch::kernel_map::park();
     let result = 0x41500000 | session::trames_guest_cpu() as u32;
     // SAFETY: terminal peer acknowledgement after retiring the local bank.
     unsafe { asm!("out 0xf4, eax", "ud2", in("eax") result, options(noreturn)) }
@@ -90,9 +91,11 @@ pub fn acknowledge() {
 }
 pub fn sleep(at: u64) {
     arm(at);
+    let previous = crate::arch::kernel_map::park();
     // SAFETY: STI's interrupt shadow covers HLT. Timer entry returns
     // to CLI when the interrupted context was already CPL0.
     unsafe { asm!("sti", "hlt", "cli", options(nostack)) }
+    crate::arch::kernel_map::resume(previous);
     // An IPI can beat a deadline. Cancel the outstanding timer so the
     // next task cannot inherit it after the software cache is cleared.
     if CPUS > 1 || session::devices_enabled() {

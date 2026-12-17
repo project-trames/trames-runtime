@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Build a fragmentation test Session, then check normal Linux fault recovery."""
+import argparse
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+from arm_session import build, pack
+from arm_session_check import capture
+from session_probes import build_probes
+
+
+def verify(data):
+    header, code, out, err = capture(data)
+    if (code, out, err) != (0, b'', b''):
+        raise ValueError(('user recovery', code, out[:160], err[:160]))
+    row = re.search(rb'^KMAP mapped=(\d+) unmapped=(\d+) tables=(\d+)$', header, re.M)
+    if not row:
+        raise ValueError('missing kernel mappings')
+    mapped, unmapped, tables = map(int, row.groups())
+    if mapped != unmapped or mapped < 2 * 513 * (8 * 4 + 1) or not tables:
+        raise ValueError(('incomplete fragmentation test', row.groups()))
+    # Even if every successful request uses fresh VA, it needs at most
+    # two new leaf tables. Allow the failed full-grant request and parent
+    # directories as well. Repeatedly losing a race must not populate
+    # gigabytes of empty tables for this small workload.
+    if tables > 2 * (mapped // 513) + 128 // 2 + 2:
+        raise ValueError(('excessive page-table growth', row.groups()))
+    print(header.decode().strip())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--amd64', action='store_true')
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument('--image', type=Path)
+    action.add_argument('--monitor', type=Path)
+    action.add_argument('--verify', type=Path)
+    args = parser.parse_args()
+    if args.verify:
+        return verify(args.verify.read_bytes())
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        kernel = build(folder, args.amd64, 4, scatter_probe=True)
+        probe, = build_probes(folder, args.amd64, ('session_pressure',))
+        image = args.image or folder / 'scatter.ram'
+        image.write_bytes(pack(kernel, probe.read_bytes(), 128 << 20))
+        if args.monitor:
+            run = subprocess.run([args.monitor.resolve(), image, '--capture', '30'],
+                                 capture_output=True, timeout=35)
+            if run.returncode:
+                raise ValueError((run.returncode, run.stdout[:600], run.stderr[:600]))
+            verify(run.stdout)
+
+
+if __name__ == '__main__':
+    main()

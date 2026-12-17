@@ -538,6 +538,10 @@ impl Pool {
     }
 }
 
+#[cfg(session_boot)]
+#[path = "scatter.rs"]
+mod scatter;
+
 struct Arena {
     first: AtomicPtr<Pool>,
     used: AtomicUsize,
@@ -695,25 +699,33 @@ unsafe impl GlobalAlloc for Arena {
         self.prepare();
         let block = charge(layout);
         let bytes = block.bytes;
-        for pool in self.pools() {
-            let addr = if bytes < PAGE {
+        let addr = self.pools().find_map(|pool| {
+            if bytes < PAGE {
                 pool.slab(block)
             } else {
                 pool.run(bytes / PAGE, layout.align())
                     .map(|page| pool.base + page * PAGE)
-            };
-            if let Some(addr) = addr {
-                if PARALLEL_HEAP {
-                    self.requests.fetch_add(1, Relaxed);
-                } else {
-                    self.requests
-                        .store(self.requests.load(Relaxed).wrapping_add(1), Relaxed);
-                }
-                self.increase(bytes);
-                return addr as *mut u8;
             }
+        });
+        // Preserve the direct fast path, especially for all single-page
+        // hardware exports. Only a failed multi-page run needs new PTEs.
+        #[cfg(session_boot)]
+        let addr = addr.or_else(|| {
+            if bytes > PAGE {
+                self.scatter(bytes, layout.align())
+            } else {
+                None
+            }
+        });
+        let Some(addr) = addr else { return null_mut() };
+        if PARALLEL_HEAP {
+            self.requests.fetch_add(1, Relaxed);
+        } else {
+            self.requests
+                .store(self.requests.load(Relaxed).wrapping_add(1), Relaxed);
         }
-        null_mut()
+        self.increase(bytes);
+        addr as *mut u8
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         self.prepare();
@@ -726,6 +738,11 @@ unsafe impl GlobalAlloc for Arena {
             self.releases
                 .store(self.releases.load(Relaxed).wrapping_add(1), Relaxed);
         }
+        #[cfg(session_boot)]
+        if bytes > PAGE && scatter::contains(ptr as usize) {
+            self.unmap(ptr as usize, bytes);
+            return;
+        }
         self.find(ptr as usize).free(ptr as usize, block);
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
@@ -733,7 +750,19 @@ unsafe impl GlobalAlloc for Arena {
         // SAFETY: GlobalAlloc requires a valid replacement layout.
         let next = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
         let (old, new) = (charge(layout).bytes, charge(next).bytes);
-        if self.find(ptr as usize).resize(ptr as usize, old, new) {
+        #[cfg(session_boot)]
+        let mapped = old > PAGE && scatter::contains(ptr as usize);
+        #[cfg(not(session_boot))]
+        let mapped = false;
+        if mapped && new > PAGE && new <= old {
+            #[cfg(session_boot)]
+            if new < old {
+                self.unmap(ptr as usize + new, old - new);
+                account(&self.used, new.wrapping_sub(old));
+            }
+            return ptr;
+        }
+        if !mapped && self.find(ptr as usize).resize(ptr as usize, old, new) {
             if new > old {
                 self.increase(new - old);
             } else if old > new {
@@ -802,3 +831,35 @@ pub(crate) mod probe;
 #[cfg(test)]
 #[path = "arena_tests.rs"]
 mod tests;
+
+#[cfg(session_boot)]
+pub(super) fn direct_page(addr: usize) -> usize {
+    scatter::backing(addr).unwrap_or(addr)
+}
+
+#[cfg(session_boot)]
+pub(super) fn mapping_stats() -> [usize; 3] {
+    scatter::stats()
+}
+
+// A terminal capture uses the monitor's contiguous RAM-offset ABI. Preserve
+// direct outputs without copying. For a mapped result only, claim a physical
+// run after the Session drops its workers and keep it until board shutdown.
+#[cfg(session_boot)]
+pub(super) fn terminal(bytes: &[u8]) -> Option<usize> {
+    let address = bytes.as_ptr() as usize;
+    if !scatter::contains(address) {
+        return Some(address);
+    }
+    let n = bytes.len().div_ceil(PAGE);
+    let dst = HEAP
+        .pools()
+        .find_map(|pool| pool.run(n, PAGE).map(|page| pool.base + page * PAGE))?;
+    // SAFETY: the run is exclusive and still reserved at terminal exit.
+    unsafe { (dst as *mut u8).copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
+    Some(dst)
+}
+
+#[cfg(session_scatter_probe)]
+#[path = "scatter_probe.rs"]
+pub(super) mod scatter_probe;

@@ -102,6 +102,9 @@ static int valid_output(const uint64_t *h, size_t size) {
     return 1;
 }
 static void report_memory(const uint64_t *h, size_t size) {
+    if (h[97] || h[99])
+        printf("KMAP mapped=%llu unmapped=%llu tables=%llu\n",
+               (unsigned long long)h[97], (unsigned long long)h[98], (unsigned long long)h[99]);
     if (h[31]) printf("INIT systemd ready=%u\n", h[31] == 2 ? 1u : 0u);
     printf("RAM bytes=%llu heap=%llu reserved=%llu peak=%llu\n",
            (unsigned long long)size, (unsigned long long)h[13],

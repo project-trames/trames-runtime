@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! CPL3 execution with the original amd64 Session ABI and signal classifier.
+#[path = "kernel_map.rs"]
+pub(crate) mod kernel_map;
 use super::{
     cpu::{Tables, Timer, User},
     session::{self, Page},
@@ -40,7 +42,7 @@ pub fn init_root(page: &Page) {
 fn activate(pa: u64) {
     // SAFETY: PCID disabled, no global user entries. CR3 switching
     // invalidates all user translations before we can release leases.
-    unsafe { asm!("mov cr3, {}",in(reg) pa,options(nostack)) }
+    kernel_map::switch(pa)
 }
 pub fn detach() {
     activate(BOOT)

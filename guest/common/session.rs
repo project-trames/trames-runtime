@@ -330,6 +330,8 @@ fn report_cpu() {
     };
 }
 fn secondary() -> ! {
+    #[cfg(session_scatter_probe)]
+    arena::scatter_probe::run(trames_guest_cpu());
     use core::sync::atomic::Ordering::AcqRel;
     if ONLINE.fetch_add(1, AcqRel) + 1 == CPUS && ARRIVAL.notify() {
         interrupt(0);
@@ -480,6 +482,8 @@ extern "C" fn start_session() -> ! {
     }) else {
         finish(0xbad0)
     };
+    #[cfg(session_scatter_probe)]
+    arena::scatter_probe::run(0);
     let mut key = [0; 16];
     trames_shared::entropy::fill(&mut key).unwrap();
     assert!(trames_kernel::hash::initialize(key));
@@ -573,7 +577,7 @@ extern "C" fn start_session() -> ! {
         let address = if bytes.is_empty() {
             0
         } else {
-            bytes.as_ptr() as u64 - DIRECT
+            arena::terminal(bytes).unwrap_or_else(|| finish(0xbad7)) as u64 - DIRECT
         };
         unsafe {
             (HEADER as *mut u64).add(slot).write(bytes.len() as u64);
@@ -586,6 +590,10 @@ extern "C" fn start_session() -> ! {
         (HEADER as *mut u64).add(13).write(capacity as u64);
         (HEADER as *mut u64).add(14).write(reserved as u64);
         (HEADER as *mut u64).add(15).write(arena::peak() as u64);
+        (HEADER as *mut usize)
+            .add(97)
+            .cast::<[usize; 3]>()
+            .write(arena::mapping_stats());
         // Versioned extension after the terminal register image. Unlike
         // per-CPU report pages this works on a one-CPU board too.
         (HEADER as *mut u64).add(72).cast::<[u64; 5]>().write([
@@ -628,6 +636,9 @@ impl Page {
         {
             return Err(MemoryError::InvalidRange);
         }
+        // The SharedMapping pins the whole allocation. Resolve precisely
+        // this page even if consecutive aliases have unrelated PFNs.
+        let ptr = arena::direct_page(ptr);
         let pool = boot_memory();
         // A reclaimed input page can now back an ordinary shared file.
         // Never admit the overflow page tables between input and tail.
@@ -639,7 +650,7 @@ impl Page {
         {
             return Err(MemoryError::BackingIo(95));
         }
-        Ok(Arc::new(Imported(mapping)))
+        Ok(Arc::new(Imported(mapping, physical(ptr as *mut u8))))
     }
     pub(super) fn export(data: Option<&[u8]>) -> Result<Arc<dyn HardwareStorage>, MemoryError> {
         let page = Self::new()?;
@@ -680,7 +691,7 @@ unsafe impl HardwareStorage for Page {
 
 /// Keep the original resident page (including its quota and any external
 /// publication token) for as long as a hardware entry can refer to it.
-struct Imported(SharedMapping);
+struct Imported(SharedMapping, u64);
 // SAFETY: same View byte domain and pins as Page. Import accepts only complete
 // aligned resident pages from our RAM pools. Permissions remain with the
 // original SharedPage and the fault admission, including read-only storage.
@@ -689,7 +700,7 @@ unsafe impl HardwareStorage for Imported {
         self.0.pointer()
     }
     fn physical_address(&self) -> u64 {
-        physical(self.pointer())
+        self.1
     }
     fn shared_mapping(&self) -> Option<SharedMapping> {
         Some(self.0.clone())

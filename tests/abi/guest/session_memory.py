@@ -7,7 +7,7 @@ import struct
 import subprocess
 import tempfile
 
-from arm_session import (AMD64_BASE, AMD64_DIRECT, ARM_BASE, BLOCK, GAP, LOW,
+from arm_session import (AMD64_BASE, AMD64_DIRECT, ARM_BASE, BLOCK, GAP, KERNEL_DIRS, LOW,
                          PAGE, filesystem, launch, pack, sized)
 from arm_session_check import check
 
@@ -70,13 +70,21 @@ def layout(kernel):
             assert not value & (4 if x86 else 64)  # supervisor only
             address = value & 0x000ffffffffff000
             if shift == 12 or (shift == 21 and (value & 128 if x86 else not value & 2)):
-                if va == direct + start:
+                if va == direct + start or KERNEL_DIRS <= va < KERNEL_DIRS + BLOCK:
                     assert value & (1 << 63 if x86 else 1 << 53)  # NX
                     assert (value & 2 if x86 else not value & 128)  # writable by kernel
                 return address + (va & ((1 << shift) - 1))
             table = address if address < LOW else address - GAP
 
     assert heap == len(image) < LOW
+    first, = struct.unpack_from('<Q', image, 0x100000 + 96 * 8)
+    assert first % (1 << 39) == 0 and direct + size <= first < KERNEL_DIRS
+    assert KERNEL_DIRS - first >= 4 * size
+    for i, va in enumerate(range(first, KERNEL_DIRS, 1 << 39)):
+        parent, = struct.unpack_from('<Q', image, 0x2000 + ((va >> 39) & 511) * 8)
+        assert parent & 0xfff == 3 and lookup(va) is None
+        assert lookup(KERNEL_DIRS + i * PAGE) == parent & -PAGE
+    assert lookup(KERNEL_DIRS - PAGE) is None
     assert struct.unpack_from("<Q", image, 0x100000 + 18 * 8)[0] == 1
     cpus, stride = struct.unpack_from('<2Q', image, 0x100000 + 128)
     assert cpus >= 1

@@ -24,6 +24,9 @@ MULTI = 0x54524d534d454d33
 STRIDE = BLOCK + 4 * 4096
 ARM_BASE = 0xffff000000000000
 AMD64_BASE = 0xffffffff80000000
+# Supervisor aliases of the shared second-level directories. The linked
+# x86 image occupies the final two GiB. ARM uses the same upper window.
+KERNEL_DIRS = 0xffffffff40000000
 PAGE = 4096
 UXN, PXN = 1 << 54, 1 << 53
 RW = UXN | PXN | 0x703
@@ -145,7 +148,14 @@ def pack(kernel, user, memory=None):
     scratch = [i for i in range(0x3000, 0x100000, PAGE) if i != entry]
     directories = sum((memory + (1 << shift) - 1) >> shift for shift in (30, 39))
     intervals = len(segments) + 3 * cpus + 4  # stacks, entropy, reports, GIC and data
-    extra = max(0, directories + 2 * intervals + 3 * 3 - len(scratch))
+    # Leave room for holes and delayed VA reuse. Never reduce the direct
+    # grant. Even on the largest amd64 board the last slot is available.
+    first = max((direct + memory + (1 << 39) - 1) >> 39,
+                (KERNEL_DIRS - 4 * memory) >> 39)
+    if not x86:
+        first = max(first, (direct + (1 << 47)) >> 39)  # above the GIC
+    roots = (1 << 25) - first
+    extra = max(0, directories + roots + 2 + 2 * intervals + 3 * 3 - len(scratch))
     heap = prefix + extra * PAGE
     if heap + 2 * PAGE > memory:
         raise ValueError('RAM grant cannot hold the boot image and heap metadata')
@@ -210,6 +220,16 @@ def pack(kernel, user, memory=None):
     # retires. Never donate the extra table pages in [prefix, heap).
     interval(image, prefix, rw)
     interval(heap, memory, rw)
+    # User CR3 roots inherit the same supervisor branches. Give the guest
+    # access to these directories alone, never a writable alias of CR3.
+    root = 0x1000 if x86 else 0x2000
+    for index in range(roots):
+        slot = root + ((first + index) & 511) * 8
+        entry, = struct.unpack_from('<Q', ram, slot)
+        if not entry:
+            entry = physical(next(tables)) | 3
+            struct.pack_into('<Q', ram, slot, entry)
+        mapping(KERNEL_DIRS + index * PAGE, entry & -PAGE, rw)
     if x86:
         # The shared initial root retains the trampoline for late CPUs.
         # All other CR3s copy only its upper half, with no low alias.
@@ -218,10 +238,11 @@ def pack(kernel, user, memory=None):
     struct.pack_into('<7Q', ram, 0x100000, direct + top, 0, memory, image, len(payload), heap,
                      BOARD if cpus == 1 else MULTI)
     struct.pack_into('<3Q', ram, 0x100000 + 16 * 8, cpus, STRIDE, 1)
+    struct.pack_into('<Q', ram, 0x100000 + 96 * 8, first << 39)
     return memoryview(ram)
 
 
-def build(directory, amd64=False, cpus=1):
+def build(directory, amd64=False, cpus=1, *, scatter_probe=False):
     if cpus < 1:
         raise ValueError("unsupported CPU topology")
     # The original Session affinity and CPU-time arrays still support 32.
@@ -232,6 +253,8 @@ def build(directory, amd64=False, cpus=1):
     isa = "x86_64" if amd64 else "aarch64"
     args, _ = kernel_inputs('x86_64-unknown-none' if amd64 else 'aarch64-unknown-none-softfloat',
                             ['--features', 'guest-amd64,guest-entropy' if amd64 else 'guest-entropy'], full=True)
+    if scatter_probe:
+        args.extend(['--cfg', 'session_scatter_probe'])
     kernel = directory / 'kernel'
     base = AMD64_BASE if amd64 else ARM_BASE
     subprocess.run([*args, '-Cno-redzone=yes', '--cfg', 'session_boot', f'-Clink-arg=--defsym=trames_boot_cpus={cpus}',
