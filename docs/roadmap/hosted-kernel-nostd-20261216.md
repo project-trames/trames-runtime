@@ -227,6 +227,8 @@
 
 [第 388 批](../validation/common-kernel-session-network-20261217.md)原 Session 接入原有 TCP/IP 回环协议栈，四核 HVF、ARM64 嵌套 KVM、amd64 KVM 和 WHPX 各通过相同的 434 项测试。HVF 本批 2,099 项中通过 2,052 项，跳过 46 项，1 项无结果。两批累计覆盖 2,507 项。外部联网和桌面性能仍待验证。
 
+[第 389 批](../validation/common-kernel-session-virtio-net-20261217.md)原协议栈通过虚拟网卡在 ARM64、amd64 KVM 的单核和四核完成跨 VM 双栈通信、DNS 解析、断连重连、双向文件校验和入站回连。验证使用独立测试网络。HVF 与 WHPX 的网卡后端、产品接入及公网验收仍待完成。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则

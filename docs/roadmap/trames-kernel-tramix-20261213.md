@@ -696,6 +696,8 @@
 
 **第三百八十八批进度**见 [原 Session 的多核回环网络与第二轮 Guest gVisor 对照](../validation/common-kernel-session-network-20261217.md)。原 Session 接入原有 TCP/IP 回环协议栈，四核 HVF、ARM64 嵌套 KVM、amd64 KVM 和 WHPX 各通过相同的 434 项测试。HVF 本批 2,099 项中通过 2,052 项，跳过 46 项，1 项无结果。两批累计覆盖 2,507 项。外部联网和桌面性能仍待验证。
 
+**第三百八十九批进度**见 [原 Session 通过 virtio-net 与 Linux TAP 双向通信](../validation/common-kernel-session-virtio-net-20261217.md)。原协议栈通过虚拟网卡在 ARM64、amd64 KVM 的单核和四核完成跨 VM 双栈通信、DNS 解析、断连重连、双向文件校验和入站回连。验证使用独立测试网络。HVF 与 WHPX 的网卡后端、产品接入及公网验收仍待完成。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。
