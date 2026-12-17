@@ -35,7 +35,15 @@ def verify_cow(data, *, tasks=False):
     header, code, out, err = capture(data)
     if code or err:
         raise ValueError(('fork probe', code, err[:160]))
-    return dict(header=header.decode().splitlines()[-1], cases=cow_rows(out, tasks=tasks))
+    result = dict(header=header.decode().splitlines()[-1], cases=cow_rows(out, tasks=tasks))
+    # The optional counters include startup, cooperation and teardown.
+    # They cannot be attributed to any one of the timed loops.
+    splits = re.findall(rb'^COW local_splits=(\d+)$', header, re.M)
+    if splits:
+        if len(splits) != 1:
+            raise ValueError('duplicate COW statistics')
+        result['local_splits'] = int(splits[0])
+    return result
 
 
 def executable_launch(elf):

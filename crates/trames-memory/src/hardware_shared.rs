@@ -1164,9 +1164,16 @@ mod tests {
             drop(all);
             let promoted = unsafe {
                 assert!(view
-                    .split_hardware_fork(base, |_| panic!("unnecessary page copy"))
+                    .try_with_mapping_read(|read| read.split_hardware_fork(
+                        base,
+                        |_| panic!("unnecessary page copy"),
+                        |_| unreachable!()
+                    ))
+                    .ok()
+                    .unwrap()
                     .unwrap()
                     .is_none());
+                assert!(view.hardware_page_info(base).unwrap().writable);
                 view.admit_hardware_page(
                     base,
                     Access::Write,
@@ -1224,24 +1231,42 @@ mod tests {
         // SAFETY: no actors enter this mm while we hold its only view.
         unsafe { crate::parallel::View::admit_hardware_epoch(&mut [&mut view]) };
         // SAFETY: no CPU has installed an alias in this simulated root.
-        let failure = unsafe { view.split_hardware_fork(base, |_| Err(MemoryError::Limit)) };
+        let failure = unsafe {
+            view.try_with_mapping_read(|read| {
+                read.split_hardware_fork(base, |_| Err(MemoryError::Limit), |_| unreachable!())
+            })
+            .ok()
+            .unwrap()
+        };
         assert!(matches!(failure, Err(MemoryError::Limit)));
         assert_eq!(group.current(), PAGE_SIZE as usize);
         assert_eq!(view.read_array::<1>(base).unwrap(), [8]);
         assert!(!view.hardware_page_info(base).unwrap().writable);
         // SAFETY: the allocation is fresh, initialized and private. The
         // simulated CPU has no other roots, users, or outstanding pointers.
+        let mut withdrawn = None;
         let grant = unsafe {
-            view.split_hardware_fork(base, |bytes| {
-                let page = Storage {
-                    bytes: Box::new(UnsafeCell::new(bytes.unwrap().try_into().unwrap())),
-                    borrows: AtomicUsize::new(0),
-                };
-                Ok(Arc::new(page))
+            view.try_with_mapping_read(|read| {
+                read.split_hardware_fork(
+                    base,
+                    |bytes| {
+                        let page = Storage {
+                            bytes: Box::new(UnsafeCell::new(bytes.unwrap().try_into().unwrap())),
+                            borrows: AtomicUsize::new(0),
+                        };
+                        Ok(Arc::new(page))
+                    },
+                    |at| {
+                        assert_eq!(withdrawn.replace(at), None);
+                    },
+                )
             })
+            .ok()
+            .unwrap()
         }
         .unwrap()
         .unwrap();
+        assert_eq!(withdrawn, Some(base));
         assert!(grant.info.writable);
         assert_eq!(group.current(), 2 * PAGE_SIZE as usize);
         assert_ne!(original, grant.info.storage_id);
@@ -1255,11 +1280,19 @@ mod tests {
         assert_eq!(view.read_array::<1>(base).unwrap(), [9]);
         view.write_array(base + 1, [4]).unwrap();
         // SAFETY: still the same sole actor. Already split pages use the normal leaf path.
-        assert!(
-            unsafe { view.split_hardware_fork(base, |_| panic!("duplicate allocation")) }
-                .unwrap()
-                .is_none()
-        );
+        assert!(unsafe {
+            view.try_with_mapping_read(|read| {
+                read.split_hardware_fork(
+                    base,
+                    |_| panic!("duplicate allocation"),
+                    |_| unreachable!(),
+                )
+            })
+            .ok()
+            .unwrap()
+        }
+        .unwrap()
+        .is_none());
         assert!(!report.has_requested_reads());
         drop(view);
         child.commit_parallel().unwrap();

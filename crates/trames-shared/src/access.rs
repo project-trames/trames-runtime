@@ -61,6 +61,43 @@ impl<const W: bool> Drop for Reader<'_, W> {
         }
     }
 }
+// A mapping fault may replace physical storage only when every other
+// walker has detached. Do not drop and reacquire the read permit: even
+// a brief gap admits a VMA change behind the current CPU's page tables.
+impl Reader<'_, false> {
+    pub fn try_exclusive<R>(&self, run: impl FnOnce() -> R) -> Option<R> {
+        #[cfg(feature = "hosted")]
+        {
+            // Hosted recursive readers have no atomic upgrade. Keep the
+            // existing joined fallback rather than releasing a live permit.
+            let _ = run;
+            None
+        }
+        #[cfg(not(feature = "hosted"))]
+        {
+            struct Restore<'a>(&'a Gate<false>);
+            impl Drop for Restore<'_> {
+                fn drop(&mut self) {
+                    self.0.scopes.with(|phase| {
+                        debug_assert!(matches!(phase, Phase::Writing));
+                        *phase = Phase::Reading(1);
+                    });
+                    self.0.changed.notify_mutex_unlock();
+                }
+            }
+            self.gate.scopes.with(|phase| {
+                if !matches!(phase, Phase::Reading(1)) {
+                    return None;
+                }
+                *phase = Phase::Writing;
+                Some(())
+            })?;
+            let _restore = Restore(self.gate);
+            Some(run())
+        }
+    }
+}
+
 #[must_use]
 pub struct Writer<'a, const W: bool> {
     gate: &'a Gate<W>,
@@ -259,6 +296,37 @@ impl Operations {
 #[cfg(test)]
 mod tests {
     extern crate std;
+
+    #[cfg(not(feature = "hosted"))]
+    #[test]
+    fn promotion_never_releases_the_current_read_or_waits_for_another() {
+        let gate = Gate::<false>::default();
+        let first = gate.try_read().unwrap();
+        let peer = gate.try_read().unwrap();
+        assert!(first.try_exclusive(|| unreachable!()).is_none());
+        drop(peer);
+        let (_owner, signal) = waiter();
+        let wait = first
+            .try_exclusive(|| {
+                assert!(gate.try_write().is_none());
+                assert!(gate.try_read().is_none());
+                gate.read_on(&signal).err().unwrap()
+            })
+            .unwrap();
+        assert!(signal.ready());
+        drop(wait);
+        assert!(gate.try_read().is_some());
+        assert!(gate.try_write().is_none());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            first.try_exclusive(|| panic!("unwind a mapping edit"));
+        }))
+        .is_err());
+        assert!(gate.try_read().is_some());
+        assert!(gate.try_write().is_none());
+        drop(first);
+        assert!(gate.try_write().is_some());
+    }
+
     use super::*;
     use crate::IoWake;
     struct Wake;

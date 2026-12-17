@@ -94,6 +94,8 @@ pub(super) struct Local {
     pub(super) mapping_edits: AtomicUsize,
     #[cfg(session_write_probe)]
     pub(super) mapping_kicks: AtomicUsize,
+    #[cfg(session_write_probe)]
+    pub(super) cow_splits: AtomicUsize,
 }
 static LOCAL: [Local; CPUS] = [const {
     Local {
@@ -116,6 +118,8 @@ static LOCAL: [Local; CPUS] = [const {
         mapping_edits: AtomicUsize::new(0),
         #[cfg(session_write_probe)]
         mapping_kicks: AtomicUsize::new(0),
+        #[cfg(session_write_probe)]
+        cow_splits: AtomicUsize::new(0),
     }
 }; CPUS];
 
@@ -611,12 +615,13 @@ extern "C" fn start_session() -> ! {
             .cast::<[usize; 3]>()
             .write(arena::mapping_stats());
         #[cfg(session_write_probe)]
-        (HEADER as *mut u64).add(100).cast::<[u64; 5]>().write([
+        (HEADER as *mut u64).add(100).cast::<[u64; 6]>().write([
             0x5452414d57525431,
             total(|cpu| &cpu.write_candidates),
             total(|cpu| &cpu.write_marks),
             total(|cpu| &cpu.mapping_edits),
             total(|cpu| &cpu.mapping_kicks),
+            total(|cpu| &cpu.cow_splits),
         ]);
         // Versioned extension after the terminal register image. Unlike
         // per-CPU report pages this works on a one-CPU board too.

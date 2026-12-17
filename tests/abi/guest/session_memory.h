@@ -107,6 +107,7 @@ static void report_memory(const uint64_t *h, size_t size) {
                (unsigned long long)h[101], (unsigned long long)h[102]);
         printf("MAPPINGS edits=%llu kicks=%llu\n",
                (unsigned long long)h[103], (unsigned long long)h[104]);
+        printf("COW local_splits=%llu\n", (unsigned long long)h[105]);
     }
     if (h[97] || h[99])
         printf("KMAP mapped=%llu unmapped=%llu tables=%llu\n",

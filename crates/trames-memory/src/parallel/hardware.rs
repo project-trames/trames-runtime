@@ -783,66 +783,92 @@ impl View {
         let admission = unsafe { self.admit_hardware_page(address, access, allocate, import) }?;
         Ok((admission.owner, admission.info))
     }
+}
 
-    /// Split a resident private page directly on a sole hardware actor.
-    /// Replacing a shared root's storage requires a joined mapping request.
+impl MappingRead<'_> {
+    /// Split only when this is the sole active walker of the admitted mm.
+    /// A sleeping task retains a View but cannot enter until withdrawal.
     /// Same-storage upgrades go through ordinary write admission instead.
     ///
     /// # Safety
-    /// The caller owns the faulting CPU's tables. Revoke any dormant
-    /// aliases and replace the faulting leaf before resuming user code.
+    /// Every CPU must hold a mapping reader until it has detached its root.
+    /// The caller owns the faulting CPU's tables. The callback must revoke
+    /// dormant aliases synchronously. Replace the faulting leaf before
+    /// resuming user code.
     /// allocate must return fresh, writable RAM initialized from its input.
     pub unsafe fn split_hardware_fork(
         &self,
         address: u64,
         allocate: impl FnOnce(Option<&[u8]>) -> Result<Arc<dyn crate::HardwareStorage>, MemoryError>,
+        withdraw: impl FnOnce(u64),
     ) -> Result<Option<HardwareAdmission>, MemoryError> {
-        if self.hardware_actors != HardwareActors::One || self.snapshot.userfaults.is_some() {
+        if self.hardware_actors == HardwareActors::Unverified {
             return Ok(None);
         }
         let base = address & !(PAGE_SIZE - 1);
-        let Some(&index) = self.snapshot.pages.get(&base) else {
+        let Some(frame) = self.cached_hardware_frame(base).or_else(|| {
+            self.snapshot
+                .pages
+                .get(&base)
+                .map(|&i| &self.snapshot.frames[i])
+        }) else {
             return Ok(None);
         };
-        let frame = &self.snapshot.frames[index];
         if !frame.pending_fork()
             || frame.error.is_some()
             || frame.write_error.is_some()
             || !frame.permissions.write
-            || frame.permissions.execute
-            || frame.hardware_track_writes
-            || frame.hardware_write_epoch.is_some()
         {
             return Ok(None);
         }
-        let Some(source) = frame
-            .bytes
-            .hardware_constant
-            .get()
-            .filter(|_| frame.bytes.constant.is_none())
-        else {
+        let Some(source) = self.fork_write_source(frame) else {
             return Ok(None);
         };
-        // The ordinary access path can upgrade the same physical page.
-        // Returning None keeps all dormant read-only leaves intact.
+        // Keep dormant RO leaves intact. Publish the same bytes here so
+        // ordinary export can use this translation without resolving the
+        // same fault, permission and original ownership a second time.
         if frame.fork_source.as_ref().unwrap().strong_count() == 1 {
+            frame
+                .charge
+                .ensure_write()
+                .map_err(|error| error.at_access(address))?;
+            frame.bytes.loaded.get_or_publish(|| source.clone());
+            self.remember_hardware_frame(base, frame);
             return Ok(None);
         }
-        let owner = frame
-            .charge
-            .prepare_fork_storage(|| allocate(Some(&source.snapshot())))?;
-        let split = Arc::new(SharedPage::from_hardware(owner.clone()));
-        assert!(frame.bytes.loaded.set(split).is_ok());
-        frame.bytes.dirty.store(u64::MAX, Ordering::Relaxed);
-        self.snapshot.dirty_pages.mark(frame.root_frame, false);
-        self.remember_hardware_frame(base, frame);
-        Ok(Some(HardwareAdmission {
-            owner,
-            info: Self::describe_hardware(frame, true),
-            write: Some(self.write_token(frame)),
-        }))
+        let copy = || {
+            let owner = frame
+                .charge
+                .prepare_fork_storage(|| allocate(Some(&source.snapshot())))
+                .map_err(|error| error.at_access(address))?;
+            let split = Arc::new(SharedPage::from_hardware(owner.clone()));
+            // A software write may have promoted the original storage if
+            // the other mm exited while we acquired the physical charge.
+            // Never replace that publication or expose the losing copy.
+            if frame.bytes.loaded.set(split).is_err() {
+                return Ok(None);
+            }
+            frame.bytes.dirty.store(u64::MAX, Ordering::Relaxed);
+            self.snapshot.dirty_pages.mark(frame.root_frame, false);
+            self.remember_hardware_frame(base, frame);
+            withdraw(base);
+            Ok(Some(HardwareAdmission {
+                owner,
+                info: View::describe_hardware(frame, true),
+                write: Some(self.write_token(frame)),
+            }))
+        };
+        if self.hardware_actors == HardwareActors::One {
+            return copy();
+        }
+        // No other CPU can install an old leaf or reenter a dormant root
+        // between publication and withdrawal. A busy reader falls back to
+        // the normal mm request before either accounting or allocation.
+        self.permit.try_exclusive(copy).unwrap_or(Ok(None))
     }
+}
 
+impl View {
     /// Resolve the actual fault byte once. The caller already normalized the
     /// ISA address. Keep the original offset for permission and source faults.
     ///

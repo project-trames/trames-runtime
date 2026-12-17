@@ -14,7 +14,7 @@ use core::{
 };
 use trames_engine::{CpuFault, SliceOutcome};
 use trames_execution::{Aarch64State as State, Features, Registers};
-use trames_memory::{parallel::View, Access, MemoryError};
+use trames_memory::{parallel::MappingRead, Access, MemoryError};
 pub const FEATURES: Features = Features {
     hwcap: 3,
     hwcap2: 0,
@@ -161,7 +161,7 @@ impl Drop for Tables {
 impl User {
     pub(crate) fn execute(
         &mut self,
-        view: &View,
+        view: &MappingRead<'_>,
         tables: &mut Tables,
         timer: &mut Timer,
     ) -> Result<SliceOutcome, MemoryError> {

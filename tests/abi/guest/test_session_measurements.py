@@ -95,7 +95,15 @@ class Measurements(unittest.TestCase):
             record = struct.Struct(f'<{len(cases[0])}Q')
             data = b''.join(record.pack(*case) for case in cases)
             header = f'Session exit=0\nCAPTURE 0 {len(data)} 0\n'.encode()
-            rows = verify_cow(header + data, tasks=tasks)['cases']
+            plain = verify_cow(header + data, tasks=tasks)
+            self.assertNotIn('local_splits', plain)
+            rows = plain['cases']
+            counter = b'COW local_splits=1030\n'
+            measured = verify_cow(counter + header + data, tasks=tasks)
+            self.assertEqual(measured['local_splits'], 1030)
+            self.assertEqual(measured['cases'], rows)
+            with self.assertRaises(ValueError):
+                verify_cow(counter * 2 + header + data, tasks=tasks)
             self.assertEqual(rows, cow_rows(data, tasks=tasks))
             self.assertEqual(len(rows), len(cases))
             self.assertEqual(rows[-1]['write_ns'], 13)

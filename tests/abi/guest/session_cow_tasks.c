@@ -7,6 +7,68 @@
 enum { PAGE = 4096, PAGES = 512 };
 static unsigned char token = 1, reply[3];
 static volatile int receive, announce;
+static volatile unsigned char *shared;
+static unsigned ready_page, written_page;
+
+// Use only the new stack and the shared address space after CLONE_VM.
+__attribute__((noinline, noreturn)) static void sleeping_reader(void) {
+    unsigned failed = 0;
+    for (int i = 0; i < PAGES; ++i)
+        failed |= shared[i * PAGE] != i % 251 + 1;
+    long sent = call(64, announce, &token, 1);
+    long got = call(63, receive, reply + 1, 1);
+    for (int i = 0; i < PAGES; ++i)
+        failed |= shared[i * PAGE] != 0;
+    call(93, failed || sent != 1 || got != 1, 0, 0);
+    __builtin_unreachable();
+}
+
+// Keep a second walker in user mode with a read-only translation. Each
+// release orders its next load after the writer changed physical storage.
+enum { ACTIVE = 32 };
+__attribute__((noinline, noreturn)) static void active_reader(void) {
+    unsigned failed = 0;
+    for (unsigned i = 1; i <= ACTIVE; ++i) {
+        failed |= shared[i * PAGE] != 17;
+        __atomic_store_n(&ready_page, i, __ATOMIC_RELEASE);
+        while (__atomic_load_n(&written_page, __ATOMIC_ACQUIRE) != i) {}
+        failed |= shared[i * PAGE] != 42;
+    }
+    call(93, failed != 0, 0, 0);
+    __builtin_unreachable();
+}
+
+static int race(void) {
+    int holder[2];
+    check(!call(59, holder, 0, 0));
+    long size = (ACTIVE + 9) * PAGE;
+    long base = six(222, 0, size, 3, 0x22, -1, 0);
+    check(base > 0);
+    shared = (void *)base;
+    for (unsigned i = 1; i <= ACTIVE; ++i) shared[i * PAGE] = 17;
+    long owner = six(220, 17, 0, 0, 0, 0, 0);
+    check(owner >= 0);
+    if (!owner) {
+        check(call(63, holder[0], reply, 1) == 1);
+        for (unsigned i = 1; i <= ACTIVE; ++i) check(shared[i * PAGE] == 17);
+        call(93, 0, 0, 0);
+        __builtin_unreachable();
+    }
+    long reader = six(220, 0x111, base + size, 0, 0, 0, 0);
+    check(reader >= 0);
+    if (!reader) active_reader();
+    for (unsigned i = 1; i <= ACTIVE; ++i) {
+        while (__atomic_load_n(&ready_page, __ATOMIC_ACQUIRE) != i) {}
+        shared[i * PAGE] = 42;
+        __atomic_store_n(&written_page, i, __ATOMIC_RELEASE);
+    }
+    check(reap(reader));
+    check(call(64, holder[1], &token, 1) == 1 && reap(owner));
+    closefd(holder[0]);
+    closefd(holder[1]);
+    check(!call(215, base, size, 0));
+    return 0;
+}
 
 static word time_ns(void) {
     struct duration t;
@@ -34,17 +96,12 @@ static int measure(int peer, int last) {
     }
     long task = 0;
     if (peer) {
+        shared = p;
         receive = block[0];
         announce = ready[1];
         task = six(220, 0x111, stack + 8 * PAGE, 0, 0, 0, 0);
         check(task >= 0);
-        if (!task) {
-            // CLONE_VM with a fresh stack. Use no parent stack locals.
-            long sent = call(64, announce, &token, 1);
-            long got = call(63, receive, reply + 1, 1);
-            call(93, sent != 1 || got != 1, 0, 0);
-            __builtin_unreachable();
-        }
+        if (!task) sleeping_reader();
         check(call(63, ready[0], reply + 2, 1) == 1);
     }
     // Establish read mappings while the other process still owns its copy.
@@ -74,5 +131,5 @@ int main(void) {
         int status = measure(i / 2, i % 2);
         if (status) return status;
     }
-    return 0;
+    return race();
 }

@@ -14,7 +14,7 @@ use trames_execution::{
     X86_64UserState,
 };
 use trames_kernel::signal::x86_64::{classify_exception, Exception};
-use trames_memory::{parallel::View, HardwareStorage, MemoryError};
+use trames_memory::{parallel::MappingRead, HardwareStorage, MemoryError};
 pub const FEATURES: X86_64Features = X86_64Features;
 pub const NAMES: &str = "fpu tsc msr pae cx8 cmov mmx fxsr sse sse2 syscall nx lm";
 pub const POINTER_IMPORTS: bool = false;
@@ -145,7 +145,7 @@ fn canonical(address: u64) -> bool {
 impl User {
     pub(crate) fn execute(
         &mut self,
-        view: &View,
+        view: &MappingRead<'_>,
         tables: &mut Tables,
         timer: &mut Timer,
     ) -> Result<SliceOutcome<X86_64Abi>, MemoryError> {
@@ -186,7 +186,7 @@ impl User {
     }
     fn resume(
         &mut self,
-        view: &View,
+        view: &MappingRead<'_>,
         tables: &mut Tables,
         timer: &mut Timer,
         saved: (u64, u64, u64, u64),

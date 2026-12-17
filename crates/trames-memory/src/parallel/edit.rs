@@ -2,6 +2,19 @@
 //! Original-mm anonymous edits; complex mappings keep joined custody.
 use super::*;
 
+/// An installed root remains covered from acquisition through TLB retirement.
+/// Only this mapping reader can request a nonblocking upgrade on a fault.
+pub struct MappingRead<'a> {
+    view: &'a View,
+    pub(super) permit: trames_shared::access::Reader<'a, false>,
+}
+impl core::ops::Deref for MappingRead<'_> {
+    type Target = View;
+    fn deref(&self) -> &View {
+        self.view
+    }
+}
+
 impl View {
     /// Covers cold metadata lookup and PTE installation. End the closure
     /// before waiting for any TLB acknowledgement.
@@ -16,15 +29,16 @@ impl View {
     /// the entire installation once the original domain is readable.
     pub fn try_with_mapping_read<R>(
         &mut self,
-        run: impl FnOnce(&Self) -> R,
+        run: impl FnOnce(&MappingRead<'_>) -> R,
     ) -> Result<R, Arc<PageWait>> {
         let snapshot = self.snapshot.clone();
         let gate = &snapshot.anonymous.index().gate;
-        let Some(_guard) = gate.try_read() else {
+        let Some(permit) = gate.try_read() else {
             return Err(PageWait::resource(gate.clone()));
         };
         self.refresh_mappings();
-        Ok(run(self))
+        let read = MappingRead { view: self, permit };
+        Ok(run(&read))
     }
 }
 

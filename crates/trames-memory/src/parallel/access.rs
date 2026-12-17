@@ -306,6 +306,18 @@ impl View {
         self.page_guard(&frame.bytes, frame.private_access, offset, len)
     }
     #[inline]
+    pub(super) fn fork_write_source<'a>(&self, frame: &'a Frame) -> Option<&'a Arc<SharedPage>> {
+        frame.bytes.hardware_constant.get().filter(|_| {
+            self.hardware_actors != HardwareActors::Unverified
+                && self.snapshot.userfaults.is_none()
+                && !frame.permissions.execute
+                && !frame.hardware_track_writes
+                && frame.hardware_write_epoch.is_none()
+                && frame.bytes.constant.is_none()
+        })
+    }
+
+    #[inline]
     pub(super) fn frame(&self, address: u64, access: Access) -> Result<&Frame, MemoryError> {
         let base = address & !(PAGE_SIZE - 1);
         let cached = self.translations.entry(base).get();
@@ -385,15 +397,10 @@ impl View {
             // Another actor can win publication, but all actors publish
             // the very same mutable storage. Old RO translations therefore
             // keep reading the right bytes and upgrade on their own fault.
-            if let Some(page) = frame.bytes.hardware_constant.get().filter(|_| {
-                self.hardware_actors != HardwareActors::Unverified
-                    && self.snapshot.userfaults.is_none()
-                    && !frame.permissions.execute
-                    && !frame.hardware_track_writes
-                    && frame.hardware_write_epoch.is_none()
-                    && frame.bytes.constant.is_none()
-                    && frame.fork_source.as_ref().unwrap().strong_count() == 1
-            }) {
+            if let Some(page) = self
+                .fork_write_source(frame)
+                .filter(|_| frame.fork_source.as_ref().unwrap().strong_count() == 1)
+            {
                 frame.bytes.loaded.get_or_publish(|| page.clone());
             } else {
                 return Err(self

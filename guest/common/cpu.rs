@@ -18,7 +18,7 @@ use core::{
 };
 use trames_engine::{Cpu, DecodeStats};
 use trames_memory::{
-    parallel::{Registry, View},
+    parallel::{MappingRead, Registry, View},
     Access, ExecutionState, HardwarePublication, HardwareStorage, HardwareWrites, Memory,
     MemoryError,
 };
@@ -330,23 +330,28 @@ impl Tables {
     }
     pub(crate) fn fault(
         &mut self,
-        view: &View,
+        view: &MappingRead<'_>,
         va: u64,
         access: Access,
     ) -> Result<(), MemoryError> {
         let split = if access == Access::Write {
-            // SAFETY: the scheduler proved sole custody. Our root was taken
-            // out of Space on entry. All other roots are detached.
-            unsafe { view.split_hardware_fork(va, Page::export) }?
+            // SAFETY: all roots are held under mapping readers through
+            // detach. This CPU has the faulting root, all others must be
+            // quiescent before the callback can run.
+            unsafe {
+                view.split_hardware_fork(va, Page::export, |base| {
+                    let space = view
+                        .execution_state::<Space>()
+                        .expect("resident address space");
+                    space.joined(|tables| tables.withdraw(core::iter::once(base..base + 4096)));
+                })
+            }?
         } else {
             None
         };
         let grant = if let Some(grant) = split {
-            let base = va & !4095;
-            let space = view
-                .execution_state::<Space>()
-                .expect("resident address space");
-            space.joined(|tables| tables.withdraw(core::iter::once(base..base + 4096)));
+            #[cfg(session_write_probe)]
+            session::local().cow_splits.fetch_add(1, Relaxed);
             grant
         } else {
             // SAFETY: try_with_mapping_read covers installation and execution.
@@ -381,7 +386,11 @@ impl Tables {
     }
 }
 impl User {
-    fn enter(&mut self, view: &View, engine: &mut Timer) -> Result<SliceOutcome, MemoryError> {
+    fn enter(
+        &mut self,
+        view: &MappingRead<'_>,
+        engine: &mut Timer,
+    ) -> Result<SliceOutcome, MemoryError> {
         let space = view
             .execution_state::<Space>()
             .ok_or(MemoryError::InvalidRange)?;
