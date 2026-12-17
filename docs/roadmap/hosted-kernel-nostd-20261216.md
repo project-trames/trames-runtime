@@ -279,6 +279,8 @@
 
 [第 409 批](../validation/common-kernel-session-page-wake-20261217.md)。原 Session 调度队列保留任务在检查页面前被抢占时的唤醒。HVF、ARM64 KVM 和 WHPX 多核回归通过。四核 HVF 新卷上 Debian Firefox 首次和连续五次重启通过本地截图与主命令退出校验。反复强停的旧配置仍超时，部分子进程有 seccomp 告警。交互窗口、WHPX 浏览器表现和单字节开销仍待验证。
 
+[第 410 批](../validation/common-kernel-session-firefox-20261217.md)。原 Session 在 x86-64 KVM 和 WHPX 的 Firefox 静态截图与 HVF 一致。四核 HVF、WHPX Guest 和 WHPX Hosted 跑通键盘、滚轮、两轮滚动与 216 张图片。WHPX Guest 的突发图片加载明显落后于 Hosted，主要差距在最后响应到解码完成之间。HVF 1 GiB 交互负载仍有分配失败导致整机停止。优先排查内存压力与任务等待，继续保留 Hosted 默认路径，实际窗口与 GPU 待验。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则

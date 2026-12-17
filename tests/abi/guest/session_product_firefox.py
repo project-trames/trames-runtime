@@ -2,18 +2,72 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Desktop Session regression for the Firefox workload used by arm_render.py."""
 import argparse
+import hashlib
 import io
+import json
 import os
 from pathlib import Path
+import runpy
+import shlex
 import subprocess
 import tarfile
+import threading
 import time
 
+from arm_debian import executable_arch
 from arm_firefox import APP, volume
 from arm_render import verify
 
+BROWSER = '/' + APP + '/firefox-esr'
+ENV = ['HOME=/tmp', 'TMPDIR=/tmp', 'PATH=/bin:/usr/bin', 'MOZ_HEADLESS=1', 'PWD=/tmp']
 
-def fixture(root, fonts, tools, output):
+
+def render(path):
+    return [BROWSER, '--headless', '--no-remote', '--window-size', '960,540',
+            '--screenshot', path, 'file:///render.html']
+
+
+def version(line):
+    if not line.startswith(b'Mozilla Firefox ') or not line.strip().endswith(b'esr'):
+        raise RuntimeError(line)
+    print(line.decode().strip(), flush=True)
+
+
+def save(png, output):
+    verify(png)
+    output.write_bytes(png)
+    print('SHA256', hashlib.sha256(png).hexdigest(), flush=True)
+
+
+def image(args):
+    """Use the same browser and page on monitors without a resident launcher."""
+    from arm_session import filesystem, launch, pack
+    memory = args.memory_mib << 20
+    path = '/tmp/render.png'
+    script = (f'cd /tmp && {BROWSER} --version >&2 && '
+              f'{shlex.join(render(path))} && exec /bin/cat {path}')
+    user = launch(filesystem(args.rootfs, memory), ['/bin/sh', '-ec', script], ENV, b'')
+    args.output.write_bytes(pack(args.kernel, user, memory))
+
+
+def read_capture(args):
+    from arm_session_check import capture
+    header, code, png, err = capture(args.capture.read_bytes())
+    print(header.decode().strip())
+    if code:
+        raise RuntimeError(('Firefox guest command', code, err[-1024:]))
+    first, _, diagnostics = err.partition(b'\n')
+    version(first)
+    print(diagnostics.decode(errors='replace').strip())
+    save(png, args.output)
+
+
+def fixture(root, fonts, tools, output, package=None):
+    arch = executable_arch(root / APP / 'firefox-esr')
+    programs = ('dash', 'base64', 'cat', 'env')
+    for name in programs:
+        if executable_arch(tools / 'usr/bin' / name) != arch:
+            raise ValueError(f'{name} does not match {arch} Firefox')
     with tarfile.open(fileobj=io.BytesIO(volume(root))) as src, \
             tarfile.open(output, 'w:gz', compresslevel=1) as dst:
         for f in src:
@@ -21,7 +75,10 @@ def fixture(root, fonts, tools, output):
         dst.add(fonts / 'etc/fonts', './etc/fonts')
         dst.add(root / 'usr/share/fontconfig', './usr/share/fontconfig')
         dst.add(Path(__file__).with_name('arm_render.html'), './render.html')
-        for name in ('dash', 'base64', 'cat', 'env'):
+        if package:
+            from arm_interactive import add_workload
+            add_workload(dst, package, arch)
+        for name in programs:
             dst.add(tools / 'usr/bin' / name, './usr/bin/' + name)
         link = tarfile.TarInfo('./usr/bin/sh')
         link.type = tarfile.SYMTYPE
@@ -34,29 +91,74 @@ def fixture(root, fonts, tools, output):
             dst.addfile(item, io.BytesIO(contents))
 
 
+class ExecChannel:
+    """Transport Marionette frames over the existing desktop binary exec pipes."""
+    def __init__(self, process):
+        self.process = process
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.process.stdin.close()
+
+    def recv(self, size):
+        return self.process.stdout.read1(size)
+
+    def sendall(self, data):
+        self.process.stdin.write(data)
+        self.process.stdin.flush()
+
+
+def interactive(args, live):
+    from arm_interactive import exercise, verify_browser
+    tests = Path(__file__).resolve().parents[2]
+    marionette = runpy.run_path(str(tests / 'acceptance/release/guest.py'))['Marionette']
+    output = args.output
+    output.mkdir(parents=True, exist_ok=True)
+    log = output / 'browser.log'
+    command = live + ['/usr/bin/env', '-i'] + ENV + ['/usr/bin/node', '/server.js', '--stdio']
+    start = time.monotonic()
+    with log.open('wb') as console, subprocess.Popen(command, stdin=subprocess.PIPE,
+                                                    stdout=subprocess.PIPE, stderr=console) as proc:
+        # A single deadline covers startup, pipe I/O and graceful browser exit.
+        watchdog = threading.Timer(args.timeout, proc.kill)
+        watchdog.start()
+        try:
+            client = marionette(None, connection=ExecChannel(proc))
+            result = exercise(None, start, output, client=client, timeout=args.timeout)
+            if proc.wait():
+                raise RuntimeError(('interactive Firefox', proc.returncode))
+        finally:
+            watchdog.cancel()
+            if proc.poll() is None:
+                proc.kill()
+    (output / 'result.json').write_text(json.dumps(result))
+    verify_browser(result, output, log.read_text(errors='replace').splitlines())
+    print('verified keyboard, wheel, both scroll passes, image burst and exit')
+
+
 def test(args):
     cli = str(args.runner.resolve())
     name = args.environment
-    guest = ['--kernel', 'guest', '--offline', '--cpus', str(args.cpus),
-             '--memory-mib', str(args.memory_mib)]
-    live = ([cli, 'env', 'exec', name, '-T'] if os.name == 'nt'
+    options = [] if args.hosted else [
+        '--kernel', 'guest', '--offline',
+        '--cpus', str(args.cpus if args.cpus is not None else 4),
+        '--memory-mib', str(args.memory_mib if args.memory_mib is not None else 1024),
+    ]
+    live = ([cli, 'env', 'exec', name, '-T', '--cwd', '/tmp'] if os.name == 'nt'
             else [cli, '-e', name, 'exec']) + ['--']
     path = '/tmp/render-' + os.urandom(12).hex() + '.png'
-    browser = '/' + APP + '/firefox-esr'
-    env = ['/usr/bin/env', '-i', 'HOME=/tmp', 'TMPDIR=/tmp', 'MOZ_HEADLESS=1',
-           'PATH=/bin:/usr/bin', 'PWD=/tmp']
-    cmd = live + env + [browser, '--no-remote', '--headless', '--window-size', '960,540',
-                        '--screenshot', path, 'file:///render.html']
+    cmd = live + ['/usr/bin/env', '-i'] + ENV + render(path)
 
     def control(op, *options):
         subprocess.run([cli, 'env', op, name, *options], input=b'', check=True, timeout=45)
 
-    control('start', *guest)
+    control('start', *options)
     try:
-        version = subprocess.check_output(live + [browser, '--version'], input=b'', timeout=25)
-        if not version.startswith(b'Mozilla Firefox ') or not version.strip().endswith(b'esr'):
-            raise RuntimeError(version)
-        print(version.decode().strip(), flush=True)
+        if args.interactive:
+            return interactive(args, live)
+        version(subprocess.check_output(live + [BROWSER, '--version'], input=b'', timeout=25))
         start = time.monotonic()
         deadline = start + args.timeout
         with subprocess.Popen(cmd, stdin=subprocess.DEVNULL) as proc:
@@ -72,8 +174,7 @@ def test(args):
                                           'test -s "$1" && exec /bin/cat "$1"', 'read', path],
                                           input=b'', capture_output=True, timeout=left)
                     if data.returncode == 0 and data.stdout.endswith(b'IEND\xaeB`\x82'):
-                        verify(data.stdout)
-                        args.output.write_bytes(data.stdout)
+                        save(data.stdout, args.output)
                         print('verified PNG', len(data.stdout), 'observed after',
                               round(time.monotonic() - start, 3), 's', flush=True)
                         break
@@ -100,18 +201,37 @@ def test(args):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='mode', required=True)
-    build = commands.add_parser('fixture', help='use the ARM64 Debian trees from arm_render.py')
+    build = commands.add_parser('fixture', help='use matching Debian arm64 or amd64 trees')
     for option in ('root', 'fonts', 'tools', 'output'):
         build.add_argument(option, type=Path)
+    build.add_argument('--package', type=Path, help='include Node from a matching code-server release and the interactive pages')
+    packer = commands.add_parser('image', help='build a standalone monitor image from the fixture')
+    for option in ('kernel', 'rootfs', 'output'):
+        packer.add_argument(option, type=Path)
+    packer.add_argument('--memory-mib', type=int, default=2048)
+    reader = commands.add_parser('verify', help='check binary monitor --capture output')
+    reader.add_argument('capture', type=Path)
+    reader.add_argument('output', type=Path)
     check = commands.add_parser('test', help='use an imported and stopped test instance')
     check.add_argument('runner', type=Path)
     check.add_argument('environment')
     check.add_argument('output', type=Path)
-    check.add_argument('--cpus', type=int, default=4)
-    check.add_argument('--memory-mib', type=int, default=1024)
-    check.add_argument("--timeout", type=float, default=60)
+    check.add_argument('--hosted', action='store_true',
+                       help='use the default Hosted launch with the environment preconfigured offline')
+    check.add_argument('--cpus', type=int, help='Guest CPU count (default 4)')
+    check.add_argument('--memory-mib', type=int, help='Guest memory grant (default 1024 MiB)')
+    check.add_argument('--interactive', action='store_true', help='run the Node workload, output is a directory')
+    check.add_argument('--timeout', type=float)
     args = parser.parse_args()
     if args.mode == 'fixture':
-        fixture(args.root, args.fonts, args.tools, args.output)
+        fixture(args.root, args.fonts, args.tools, args.output, args.package)
+    elif args.mode == 'image':
+        image(args)
+    elif args.mode == 'verify':
+        read_capture(args)
     else:
+        if args.hosted and (args.cpus is not None or args.memory_mib is not None):
+            parser.error('configure Hosted resources on the test environment before starting')
+        if args.timeout is None:
+            args.timeout = 150 if args.interactive else 60
         test(args)

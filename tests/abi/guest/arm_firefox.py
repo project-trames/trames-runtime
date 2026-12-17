@@ -10,18 +10,19 @@ import tarfile
 import tempfile
 
 from arm_alpine import ENV, bundle, run
-from arm_debian import LIB, userspace
+from arm_debian import executable_arch, library_dir, userspace
 
 APP = 'usr/lib/firefox-esr'
 
 
 def volume(root):
-    data = io.BytesIO(userspace(root, (), (), {}, directories=('usr/share',)))
+    amd64 = executable_arch(root / APP / 'firefox-esr') == 'amd64'
+    data = io.BytesIO(userspace(root, (), (), {}, directories=('usr/share',), amd64=amd64))
     with tarfile.open(fileobj=data, mode='a', format=tarfile.USTAR_FORMAT) as archive:
         for name in (APP, 'usr/share/firefox-esr', 'usr/share/fonts'):
             if (root / name).is_dir():
                 archive.add(root / name, './' + name)
-        for path in sorted((root / LIB).glob('*.so*')):
+        for path in sorted((root / library_dir(amd64)).glob('*.so*')):
             if path.is_symlink() or path.is_file():
                 archive.add(path, './' + str(path.relative_to(root)), recursive=False)
     return data.getvalue()

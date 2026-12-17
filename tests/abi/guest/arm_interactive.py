@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Drive an unmodified ARM64 Guest Firefox against a Guest Node HTTP server."""
+"""Drive an unmodified Firefox against a Node server on the same Linux loopback."""
 import argparse
 import base64
 import hashlib
@@ -12,11 +12,9 @@ import tarfile
 import tempfile
 import time
 
-from arm_browser import Marionette
-from arm_debian import ENV, bundle
+from arm_debian import ENV, bundle, machine
 from arm_firefox import volume
 from arm_render import scanlines
-from arm_forward import ENVIRONMENT, launch
 
 SCROLL = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'perf/firefox-scroll.py'))
 INPUT = b"""<!doctype html><meta charset=utf-8><title>Input</title>
@@ -30,29 +28,36 @@ document.querySelector('button').onclick = e => {
 </script>"""
 
 
+def add_workload(tar, package_path, arch):
+    def add(path, payload, mode=0o644):
+        entry = tarfile.TarInfo('./' + path)
+        entry.mode, entry.size = mode, len(payload)
+        tar.addfile(entry, io.BytesIO(payload))
+    tar.add(Path(__file__).with_suffix('.js'), './server.js')
+    with tarfile.open(package_path) as package:
+        node, = [item for item in package if item.isfile() and item.name.endswith('/lib/node')]
+        with package.extractfile(node) as binary:
+            if machine(binary) != arch:
+                raise ValueError(f'Node does not match {arch} Firefox')
+        add('usr/bin/node', package.extractfile(node).read(), 0o755)
+    add('scroll.html', SCROLL['PAGE'])
+    add('wheel.html', SCROLL['WHEEL_PAGE'])
+    add('input.html', INPUT)
+    tar.add(Path(__file__).with_suffix('.html'), './burst.html')
+    for i in range(224):
+        add(f'{i}.png', SCROLL['image'](i))
+
+
 def archive(args):
     data = io.BytesIO(volume(args.root))
     with tarfile.open(fileobj=data, mode='a', format=tarfile.USTAR_FORMAT) as tar:
-        def add(path, payload, mode=0o644):
-            entry = tarfile.TarInfo('./' + path)
-            entry.mode, entry.size = mode, len(payload)
-            tar.addfile(entry, io.BytesIO(payload))
         tar.add(args.fonts / 'etc/fonts', './etc/fonts')
         tar.add(args.root / 'usr/share/fontconfig', './usr/share/fontconfig')
-        tar.add(Path(__file__).with_suffix('.js'), './server.js')
-        with tarfile.open(args.package) as package:
-            node, = [item for item in package if item.isfile() and item.name.endswith('/lib/node')]
-            add('usr/bin/node', package.extractfile(node).read(), 0o755)
-        add('scroll.html', SCROLL['PAGE'])
-        add('wheel.html', SCROLL['WHEEL_PAGE'])
-        add('input.html', INPUT)
-        tar.add(Path(__file__).with_suffix('.html'), './burst.html')
-        for i in range(224):
-            add(f'{i}.png', SCROLL['image'](i))
+        add_workload(tar, args.package, 'arm64')
     return data.getvalue()
 
 
-def exercise(address, start, output):
+def exercise(address, start, output, *, client=None, timeout=78):
     milestones = {}
     snapshots = {}
 
@@ -84,7 +89,7 @@ def exercise(address, start, output):
         mark('loaded ' + (path or 'scroll'))
 
     def collect(label):
-        while time.monotonic() < start + 74:
+        while time.monotonic() < start + timeout - 4:
             raw = js('document.body.dataset.result || null')
             if raw:
                 result = json.loads(raw)
@@ -94,7 +99,9 @@ def exercise(address, start, output):
             time.sleep(.25)
         raise TimeoutError(label)
 
-    client = Marionette(address[1], start + 78)
+    if client is None:
+        from arm_browser import Marionette
+        client = Marionette(address[1], start + timeout)
     mark('connected')
     command = client.command
     with client.socket:
@@ -159,10 +166,15 @@ def exercise(address, start, output):
 def verify(result, output):
     fields = result['fields']
     console = bytes.fromhex(fields['OUTPUT']).decode(errors='replace').splitlines()
+    if fields['FORWARD'].split()[:2] != ['1', '1'] or not all(map(int, fields['STORE'].split())) or 'CHILD_FAULT' in fields:
+        raise ValueError('unclean connection or store lifecycle')
+    verify_browser(result, output, console)
+
+
+def verify_browser(result, output, console):
     ids, = [json.loads(line.split(' ', 1)[1]) for line in console if line.startswith('HTTP_IMAGES ')]
-    if (console.count('FIREFOX_EXIT 0 null') != 1 or fields['FORWARD'].split()[:2] != ['1', '1']
-            or not all(map(int, fields['STORE'].split())) or 'CHILD_FAULT' in fields):
-        raise ValueError('unclean Firefox, connection or store lifecycle')
+    if console.count('FIREFOX_EXIT 0 null') != 1:
+        raise ValueError('unclean Firefox exit')
     # The scroll page asks for one extra row beyond the visible bottom.
     expected = list(range(104))
     batch = list(range(112, 224))
@@ -181,6 +193,9 @@ def verify(result, output):
         raise ValueError('incomplete HTTP responses')
     if burst['finish'] <= burst['start']:
         raise ValueError('invalid decode time')
+    last_response = max(entry[1] for entry in burst['requests'])
+    if not burst['start'] <= last_response <= burst['finish']:
+        raise ValueError('inconsistent HTTP and decode timestamps')
     if (scroll['failed'] or scroll['requested'] != len(expected)
             or scroll['viewport'] != [1280, 888, 1, 'visible'] or len(scroll['passes']) != 2):
         raise ValueError('unexpected scroll fixture')
@@ -200,9 +215,12 @@ def verify(result, output):
     for y, row, c in scanlines((output / 'card.png').read_bytes(), 308, 180):
         if len(set(row[::c])) < 32:
             raise ValueError(('missing grid texture', y))
+    print('burst last HTTP response after', last_response - burst['start'],
+          'ms, remaining time until all decodes completed', burst['finish'] - last_response, 'ms')
 
 
 def main():
+    from arm_forward import ENVIRONMENT, launch
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('runner', 'root', 'fonts', 'package', 'output'):
         parser.add_argument(name, type=Path)

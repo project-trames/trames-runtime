@@ -77,9 +77,10 @@ def cli(request, directory):
 
 class Marionette:
     """Sequential Mozilla length-prefixed protocol; no browser driver package."""
-    def __init__(self, port, deadline=None):
+    def __init__(self, port, deadline=None, *, connection=None):
         self.deadline = deadline
-        self.socket = socket.create_connection(('127.0.0.1', port), timeout=30)
+        self.socket = (socket.create_connection(('127.0.0.1', port), timeout=30)
+                       if connection is None else connection)
         self.counter = 0
         self.read()
 

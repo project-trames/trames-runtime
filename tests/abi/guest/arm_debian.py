@@ -40,8 +40,27 @@ CASES = [
 ]
 
 
+def machine(binary):
+    """Read e_machine from a little-endian ELF64 Debian executable."""
+    header = binary.read(20)
+    if len(header) == 20 and header[:6] == b'\x7fELF\x02\x01':
+        arch = {62: 'amd64', 183: 'arm64'}.get(int.from_bytes(header[18:20], 'little'))
+        if arch:
+            return arch
+    raise ValueError('expected an amd64 or arm64 Debian executable')
+
+
+def executable_arch(path):
+    with path.open('rb') as binary:
+        return machine(binary)
+
+
+def library_dir(amd64):
+    return 'usr/lib/x86_64-linux-gnu' if amd64 else LIB
+
+
 def userspace(root, programs, libs, files, *, directories=(), executables=(), amd64=False):
-    lib = 'usr/lib/x86_64-linux-gnu' if amd64 else LIB
+    lib = library_dir(amd64)
     loader = 'ld-linux-x86-64.so.2' if amd64 else LD
     data = io.BytesIO()
     with tarfile.open(fileobj=data, mode='w', format=tarfile.USTAR_FORMAT) as archive:
