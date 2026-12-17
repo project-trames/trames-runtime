@@ -3,7 +3,7 @@
 //! and retained query contexts. Metadata does not borrow another tty object.
 use super::*;
 use core::sync::atomic::AtomicU32;
-use trames_shared::sync::Mutex;
+use trames_shared::sync::ControlMutex;
 
 /// Trusted terminal events address the original live process resources. The
 /// route outlives any individual caller; a PTY never retains a task CPU.
@@ -40,13 +40,13 @@ type Binding = (u32, Option<Arc<Pty>>);
 type State = Option<Binding>;
 pub struct ControllingTerminal {
     id: AtomicU32,
-    state: Mutex<State>,
+    state: ControlMutex<State>,
 }
 impl Default for ControllingTerminal {
     fn default() -> Self {
         Self {
             id: AtomicU32::new(u32::MAX),
-            state: Mutex::default(),
+            state: ControlMutex::default(),
         }
     }
 }
@@ -96,7 +96,7 @@ impl ControllingTerminal {
         let state = self.state.lock().unwrap().clone();
         Self {
             id: AtomicU32::new(state.as_ref().map_or(u32::MAX, |s| s.0)),
-            state: Mutex::new(state),
+            state: ControlMutex::new(state),
         }
     }
     pub fn lock(&self) -> ControllingGuard<'_> {

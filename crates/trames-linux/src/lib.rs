@@ -276,6 +276,17 @@ pub trait GuestOutput {
         None
     }
 
+    /// Optional owned, nonblocking terminal transport for a resident execution
+    /// slot. Only PTY bytes and events are polled on this endpoint.
+    #[cfg(target_os = "none")]
+    fn resident_terminal(
+        &self,
+    ) -> Option<(
+        alloc::boxed::Box<dyn GuestOutput + Send>,
+        alloc::sync::Arc<trames_shared::Readiness>,
+    )> {
+        None
+    }
     /// A connected embedding can supply external events when guest actors park.
     fn waits_for_host(&self) -> bool {
         false

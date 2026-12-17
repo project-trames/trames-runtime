@@ -69,7 +69,13 @@ pub(super) fn initialize() -> bool {
 pub(super) fn root() -> Result<Vfs, Box<dyn core::error::Error>> {
     let start = word(24);
     let stride = word(25);
-    let limit = if word(19) != 0 { word(20) } else { word(5) };
+    let limit = if word(27) != 0 {
+        word(28)
+    } else if word(19) != 0 {
+        word(20)
+    } else {
+        word(5)
+    };
     if word(23) != VERSION
         || word(26) > 1
         || stride < 4096

@@ -171,7 +171,7 @@ fn shutdown_cancels_outside_the_gate_and_rejects_reentry() {
                     }))
                     .unwrap();
             }
-            service_io();
+            service_io().unwrap();
             assert_eq!(count.load(Relaxed), 1);
             let cancel = Cancel(handle.clone(), count.clone());
             handle
@@ -320,4 +320,63 @@ fn control_contention_waits_for_owner_without_recursive_dispatch() {
             })
             .unwrap();
     });
+}
+
+#[test]
+fn ready_protocol_runs_on_busy_turn_and_in_nested_wait() {
+    struct Device {
+        ready: Arc<crate::Readiness>,
+        calls: AtomicUsize,
+        release: Arc<crate::EmbeddingWake>,
+    }
+    impl Protocol for Device {
+        fn identity(&self) -> usize {
+            self as *const Self as usize
+        }
+        fn alive(&self) -> bool {
+            self.calls.load(Relaxed) < 3
+        }
+        fn changed(&self) -> Arc<crate::Readiness> {
+            self.ready.clone()
+        }
+        fn progress(&self, _: &Arc<IoSignal>) -> io::Result<crate::ProtocolTurn> {
+            assert!(!crate::spin::current().disabled());
+            if self.calls.fetch_add(1, Relaxed) == 2 {
+                self.release.notify();
+            }
+            Ok(crate::ProtocolTurn::Observed((Vec::new(), None)))
+        }
+    }
+    board(Arc::default())
+        .boot(|| {
+            let outer = EmbeddingWait::new().unwrap();
+            let done = outer.wake();
+            executors()
+                .unwrap()
+                .dispatch(
+                    0,
+                    Box::new(move || {
+                        let inner = EmbeddingWait::new().unwrap();
+                        let device = Arc::new(Device {
+                            ready: Arc::default(),
+                            calls: AtomicUsize::new(0),
+                            release: inner.wake(),
+                        });
+                        inner.wake().register_protocol(device.clone()).unwrap();
+                        service_io().unwrap();
+                        service_io().unwrap();
+                        assert_eq!(device.calls.load(Relaxed), 1);
+                        device.ready.notify_atomic();
+                        service_io().unwrap();
+                        assert_eq!(device.calls.load(Relaxed), 2);
+                        device.ready.notify_atomic();
+                        inner.wait().unwrap();
+                        assert_eq!(device.calls.load(Relaxed), 3);
+                        done.notify();
+                    }),
+                )
+                .unwrap();
+            outer.wait().unwrap();
+        })
+        .unwrap();
 }

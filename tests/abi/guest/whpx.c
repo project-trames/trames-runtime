@@ -76,7 +76,10 @@ static DWORD WINAPI execute(void *arg) {
         const WHV_X64_IO_PORT_ACCESS_CONTEXT *io = &p->stop.IoPortAccess;
         int session = p->provider && p->provider->session;
         int length = p->stop.VpContext.InstructionLength;
-        int bell = 0;
+        int screen = 0, bell = 0;
+#ifdef SESSION_CONSOLE
+        screen = session && screen_port && io->PortNumber == 0xf9;
+#endif
 #ifdef SESSION_STREAM
         bell = net_port && (io->PortNumber == 0xe0 || io->PortNumber == 0xe4);
 #endif
@@ -84,7 +87,7 @@ static DWORD WINAPI execute(void *arg) {
         int disk = session && io->PortNumber == 0xf8;
         if (!disk)
 #endif
-        if (!bell && !p->pause && io->PortNumber != (session ? 0xf7 : 0xf6)) break;
+        if (!screen && !bell && !p->pause && io->PortNumber != (session ? 0xf7 : 0xf6)) break;
         // The NIC uses OUT DX,EAX. All other devices use OUT imm8,EAX.
         if (!io->AccessInfo.IsWrite || io->AccessInfo.AccessSize != 4 ||
             io->AccessInfo.StringOp || io->AccessInfo.RepPrefix || length != (bell ? 1 : 2)) {
@@ -92,7 +95,7 @@ static DWORD WINAPI execute(void *arg) {
             return 1;
         }
 #ifdef SESSION_STREAM
-        if (bell) {
+        if (bell || screen) {
             net_kick();
         } else
 #endif
@@ -170,6 +173,10 @@ static DWORD WINAPI watch_session(void *arg) {
 #endif
 
 int main(int argc, char **argv) {
+#ifdef SESSION_CONSOLE
+    argc = screen_options(argc, argv);
+    if (argc < 0) return 2;
+#endif
 #ifdef SESSION_DISK
     argc = disk_options(argc, argv);
 #endif
@@ -258,7 +265,7 @@ int main(int argc, char **argv) {
     }
 #endif
 #ifdef SESSION_STREAM
-    if (net_port) {
+    if (stream_active()) {
         net_vm = vm;
         net_open(ram);
     }
@@ -272,7 +279,7 @@ int main(int argc, char **argv) {
     // execution, exclude host thread creation and diagnostic formatting.
     if (session) start = sample();
 #ifdef SESSION_STREAM
-    if (net_port) {
+    if (stream_active()) {
         peers[0] = CreateThread(NULL, 0, execute, &cpus[0], 0, NULL);
         if (!peers[0]) return 2;
         while (net_wait(peers[0])) net_service();
@@ -300,7 +307,7 @@ int main(int argc, char **argv) {
         if (session ? !session_stop(i, code, ram) : !report_smp(ram, code)) return 1;
     }
 #ifdef SESSION_STREAM
-    if (net_port) net_close();
+    if (stream_active()) net_close();
 #endif
     free(peers);
     free(cpus);

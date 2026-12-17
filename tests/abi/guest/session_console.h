@@ -1,0 +1,183 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Opt-in local screen transport. The trusted launcher supplies the address
+// and ring capacity. No Guest fd, pointer or command is interpreted here.
+#ifdef _WIN32
+static SOCKET screen_fd;
+static HANDLE screen_socket_event;
+#define SCREEN_ERROR SOCKET_ERROR
+#else
+#include <fcntl.h>
+#include <arpa/inet.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+static int screen_fd;
+#define SCREEN_ERROR (-1)
+#endif
+static unsigned screen_port, screen_bytes, screen_rows, screen_columns;
+static unsigned char *screen_area;
+static int screen_closed, screen_eof;
+static int screen_options(int argc, char **argv) {
+    if (argc < 9 || strcmp(argv[2], "--capture") || strcmp(argv[argc-5], "--console")) return argc;
+    screen_port = session_seconds(argv[argc-4]);
+    screen_rows = session_seconds(argv[argc-3]);
+    screen_columns = session_seconds(argv[argc-2]);
+    screen_bytes = session_seconds(argv[argc-1]);
+    if (!screen_port || screen_port > 65535 || screen_rows > 65535 || screen_columns > 65535 ||
+        !screen_rows || !screen_columns || screen_bytes < 4096 || screen_bytes > (1u << 30) ||
+        (screen_bytes & (screen_bytes-1))) return -1;
+    return argc-5;
+}
+static int screen_reserve(void *ram) {
+    if (!screen_port) return 1;
+    uint64_t *h = (uint64_t *)((unsigned char *)ram + 0x100000);
+    uint64_t size = 4096 + 3ull * screen_bytes;
+    if (size > h[2]-8192-h[5] || (h[5] < LOW_RAM && size > LOW_RAM-h[5])) return 0;
+    screen_area = (unsigned char *)ram + h[5];
+    h[27] = UINT64_C(0x54524d5354545931);
+    h[28] = h[5];
+    h[29] = screen_bytes;
+    h[30] = (screen_rows << 16) | screen_columns;
+    h[5] += size;
+    return 1;
+}
+static void screen_connect(void) {
+    screen_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)screen_port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int on = 1;
+    if (connect(screen_fd, (struct sockaddr *)&addr, sizeof addr) ||
+        setsockopt(screen_fd, IPPROTO_TCP, TCP_NODELAY, (const char *)&on, sizeof on)) exit(2);
+#ifdef _WIN32
+    screen_socket_event = WSACreateEvent();
+    if (!screen_socket_event ||
+        WSAEventSelect(screen_fd, screen_socket_event, FD_READ | FD_WRITE | FD_CLOSE)) exit(2);
+#else
+    if (fcntl(screen_fd, F_SETFL, O_NONBLOCK)) exit(2);
+#ifdef __APPLE__
+    if (setsockopt(screen_fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on)) exit(2);
+#endif
+#endif
+}
+static void screen_close(void) {
+#ifdef _WIN32
+    closesocket(screen_fd);
+    WSACloseEvent(screen_socket_event);
+#else
+    close(screen_fd);
+#endif
+}
+// Pairs with the acquire/release indices in guest/common/console.rs.
+#define SCREEN_FIELD(i) ((uint32_t *)(screen_area+64*(i)))
+#ifdef _MSC_VER
+static unsigned screen_load(unsigned i) {
+    uint32_t n = *(volatile uint32_t *)SCREEN_FIELD(i);
+    _ReadWriteBarrier();
+    return n;
+}
+static void screen_store(unsigned i, uint32_t n) {
+    _ReadWriteBarrier();
+    *(volatile uint32_t *)SCREEN_FIELD(i) = n;
+}
+#define screen_swap(i,v) ((unsigned)InterlockedExchange((LONG *)SCREEN_FIELD(i),(LONG)(v)))
+#else
+#define screen_load(i) __atomic_load_n(SCREEN_FIELD(i),__ATOMIC_ACQUIRE)
+#define screen_store(i,v) __atomic_store_n(SCREEN_FIELD(i),(v),__ATOMIC_RELEASE)
+#define screen_swap(i,v) __atomic_exchange_n(SCREEN_FIELD(i),(v),__ATOMIC_ACQ_REL)
+#endif
+static int screen_io(char *bytes, unsigned count, int send_bytes) {
+    int n;
+    for (;;) {
+#ifdef __linux__
+        int flags = MSG_NOSIGNAL;
+#else
+        int flags = 0;
+#endif
+        n = send_bytes ? (int)send(screen_fd, bytes, (int)count, flags)
+                       : (int)recv(screen_fd, bytes, (int)count, 0);
+        if (n != SCREEN_ERROR) break;
+#ifdef _WIN32
+        if (WSAGetLastError() == WSAEWOULDBLOCK) return 0;
+#else
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+#endif
+        break;
+    }
+    if (n > 0) return n;
+    screen_closed = 1;
+    screen_store(6, 2);
+    return 0;
+}
+static unsigned screen_span(unsigned index, uint32_t pos, char **where) {
+    unsigned used = screen_load(index|1u) - screen_load(index&~1u);
+    if (used > screen_bytes) exit(2);
+    unsigned room = index & 1 ? screen_bytes-used : used;
+    unsigned offset = pos & (screen_bytes-1);
+    *where = (char *)screen_area + 4096 + (index/2)*screen_bytes + offset;
+    return room < screen_bytes-offset ? room : screen_bytes-offset;
+}
+// Wire input uses a one-byte kind and a big-endian u32 (data length,
+// rows << 16 | columns, signal, or EOF). Output is an unframed byte stream.
+// Preserve a partial header, never allocate or wait for an entire payload.
+static int screen_input(int *readable) {
+    static unsigned char header[5];
+    static unsigned have, value;
+    int progress = 0;
+    while (!screen_closed) {
+        if (have < 5) {
+            int n = screen_io((char *)header+have, 5-have, 0);
+            if (!n) { *readable = 1; break; }
+            have += (unsigned)n;
+            if (have < 5) continue;
+            memcpy(&value, header+1, 4);
+            value = ntohl(value);
+        }
+        unsigned kind = header[0];
+        if (kind == 3 && !value && !screen_eof) {
+            screen_eof = 1;
+            screen_store(6, 1);
+        } else {
+            if (kind > 2 || (!kind && (screen_eof || !value)) ||
+                (kind == 2 && (!value || value > 64))) exit(2);
+            unsigned index = kind ? 5 : 1;
+            uint32_t tail = screen_load(index);
+            char *ptr;
+            unsigned size = screen_span(index, tail, &ptr);
+            if (!size) break;
+            if (!kind) {
+                int n = screen_io(ptr, size < value ? size : value, 0);
+                if (!n) { *readable = 1; break; }
+                screen_store(index, tail + (unsigned)n);
+                progress = 1;
+                value -= (unsigned)n;
+                if (value) continue;
+            } else {
+                if (size < 8) exit(2);
+                memcpy(ptr, &kind, 4);
+                memcpy(ptr+4, &value, 4);
+                screen_store(index, tail+8);
+            }
+        }
+        have = 0;
+        progress = 1;
+    }
+    return progress;
+}
+static int screen_pump(int *readable, int *writable) {
+    if (screen_closed) return 0;
+    (void)screen_swap(8, 0);
+    int changed = screen_input(readable);
+    while (!screen_closed) {
+        uint32_t head = screen_load(2);
+        char *ptr;
+        unsigned size = screen_span(2, head, &ptr);
+        if (!size) break;
+        int n = screen_io(ptr, size, 1);
+        if (!n) { *writable = 1; break; }
+        screen_store(2, head+(unsigned)n);
+        changed = 1;
+    }
+    return (changed || screen_closed) && !screen_swap(7, 1);
+}

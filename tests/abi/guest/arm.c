@@ -260,12 +260,29 @@ static bool net_mmio(uint64_t address) {
 }
 #endif
 
+#if defined(SESSION_CONSOLE) && defined(__linux__)
+#include "session_console_kvm.h"
+#endif
+#ifdef SESSION_CONSOLE
+static bool screen_mmio(uint64_t address) {
+    if (!screen_port || address != ENDPOINT + 0x10c) return false;
+#ifdef __APPLE__
+    net_kick();
+#else
+    screen_kick();
+#endif
+    return true;
+}
+#endif
 // Each CPU can refill its own page independently.
 // The provider only replaces it while that vCPU is stopped.
 static bool launch_device(unsigned char *ram, uint64_t address) {
 #ifdef SESSION_BOOT
 #ifdef SESSION_STREAM
     if (net_mmio(address)) return true;
+#endif
+#ifdef SESSION_CONSOLE
+    if (screen_mmio(address)) return true;
 #endif
 #ifdef SESSION_DISK
     if (address == ENDPOINT + 0x108) return disk_submit(0);
@@ -495,7 +512,7 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
 #endif
     uint32_t result;
 #ifdef SESSION_STREAM
-    if (net_port) {
+    if (stream_active()) {
         struct primary_run p = {ram, elapsed, 0};
         pthread_t primary;
         net_open(ram);
@@ -638,6 +655,9 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
     int net = net_start(vm, ram);
 #endif
     provider = vm;
+#ifdef SESSION_CONSOLE
+    if (screen_port) screen_start(vm);
+#endif
 #ifdef SESSION_BOOT
     release_peers();
 #endif
@@ -684,6 +704,9 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
 #endif
 #ifdef SESSION_VHOST
     net_stop(net);
+#endif
+#ifdef SESSION_CONSOLE
+    if (screen_port) screen_stop();
 #endif
     munmap(stop, size);
     close(cpu);
@@ -789,6 +812,10 @@ static int session_boot(const char *path, unsigned scenario, bool capture, unsig
 #endif
 
 int main(int argc, char **argv) {
+#ifdef SESSION_CONSOLE
+    argc = screen_options(argc, argv);
+    if (argc < 0) return 2;
+#endif
 #ifdef SESSION_DISK
     argc = disk_options(argc, argv);
 #endif

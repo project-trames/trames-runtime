@@ -44,7 +44,7 @@ mod time {
         if cpu == 0 {
             let dist = (DIRECT + 0x110000) as usize;
             gic::distributor(dist);
-            if session::nic::enabled() {
+            if session::devices_enabled() {
                 // SPI 32, Group 1, edge triggered, target affinity 0.
                 gic::write(dist + 0x84, 1);
                 gic::write(dist + 0x420, 0x80808080);
@@ -77,6 +77,12 @@ mod time {
             core::arch::asm!("dsb oshst","str wzr, [{}]", "dsb osh",in(reg) super::ENDPOINT+0x108,options(nostack))
         }
     }
+    pub fn notify_console() {
+        // SAFETY: write-only board doorbell for the shared console.
+        unsafe {
+            core::arch::asm!("dsb oshst","str wzr, [{}]", in(reg) super::ENDPOINT+0x10c,options(nostack))
+        }
+    }
     pub fn notify_net(queue: u16) {
         let port = super::ENDPOINT + 0x100 + 4 * u64::from(queue);
         // SAFETY: the board maps these two write-only doorbells as device memory.
@@ -102,9 +108,9 @@ mod time {
         arm(0);
         match id {
             gic::TIMER | gic::SGI => gic::complete(id),
-            32 if session::nic::enabled() => {
+            32 if session::devices_enabled() => {
                 gic::complete(id);
-                session::nic::interrupt();
+                session::device_interrupt();
             }
             1020..=1023 => (),
             _ => finish(0xbada),

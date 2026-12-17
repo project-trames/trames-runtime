@@ -249,10 +249,18 @@ impl EmbeddingDriver for Driver {
         self.me.upgrade().map(|owner| owner as Arc<dyn Executors>)
     }
     fn io_pending(&self) -> bool {
-        self.lane().pending.load(Relaxed)
+        self.lane().pending.load(Relaxed) || self.protocols.due()
     }
-    fn service_io(&self) {
-        self.run(true);
+    fn service_io(&self) -> io::Result<()> {
+        // A runnable CPU may never enter an idle wait. Service ready
+        // device protocols at the same guard-free boundary as file I/O.
+        if self.protocols.due() {
+            self.protocols.progress()?;
+        }
+        if self.lane().pending.load(Relaxed) {
+            self.run(true);
+        }
+        Ok(())
     }
     fn wait(&self, signal: &Arc<IoSignal>, deadline: Option<Instant>) -> io::Result<()> {
         loop {

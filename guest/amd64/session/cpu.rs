@@ -201,7 +201,7 @@ impl User {
                 }
                 66 => {
                     time::acknowledge();
-                    session::nic::interrupt();
+                    session::device_interrupt();
                     return Ok(SliceOutcome::Yield { instructions: 0 });
                 }
                 65 => {

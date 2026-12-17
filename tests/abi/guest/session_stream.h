@@ -16,6 +16,13 @@ static int net_fd, net_events;
 static unsigned net_port, net_count;
 static struct net_queue net_rx, net_tx;
 
+static int stream_active(void) {
+#ifdef SESSION_CONSOLE
+    if (screen_port) return 1;
+#endif
+    return net_port != 0;
+}
+
 static int net_options(int argc, char **argv) {
     if (argc != 7 || strcmp(argv[2], "--capture") || strcmp(argv[4], "--net-stream")) return argc;
     net_port = session_seconds(argv[5]);
@@ -52,17 +59,22 @@ static void net_irq(void) {
     }
 }
 static int net_wait(HANDLE cpu) {
-    HANDLE waiters[] = {cpu, net_bell, net_socket_event};
-    switch (WaitForMultipleObjects(3, waiters, FALSE, INFINITE)) {
-    case WAIT_OBJECT_0: return 0;
-    case WAIT_OBJECT_0 + 1: return 1;
-    case WAIT_OBJECT_0 + 2: {
-        WSANETWORKEVENTS events;
-        if (WSAEnumNetworkEvents(net_fd, net_socket_event, &events)) net_error("socket event");
-        return 1;
-    }
-    default: net_error("wait");
-    }
+    HANDLE waiters[4] = {cpu, net_bell};
+    DWORD count = 2;
+    if (net_port) waiters[count++] = net_socket_event;
+#ifdef SESSION_CONSOLE
+    if (screen_port && !screen_closed) waiters[count++] = screen_socket_event;
+#endif
+    DWORD index = WaitForMultipleObjects(count, waiters, FALSE, INFINITE) - WAIT_OBJECT_0;
+    if (index >= count) net_error("wait");
+    if (index < 2) return (int)index;
+    SOCKET fd = net_fd;
+#ifdef SESSION_CONSOLE
+    if (waiters[index] == screen_socket_event) fd = screen_fd;
+#endif
+    WSANETWORKEVENTS events;
+    if (WSAEnumNetworkEvents(fd, waiters[index], &events)) net_error("socket event");
+    return 1;
 }
 #else
 static void net_event(uintptr_t id) {
@@ -88,13 +100,32 @@ static int net_wait(void) {
 }
 #endif
 static void net_open(void *ram) {
-    struct net_layout r = net_reserve(ram, net_count);
-    net_rx = net_queue_at(r, 0);
-    net_tx = net_queue_at(r, 1);
 #ifdef _WIN32
     WSADATA data;
     if (WSAStartup(MAKEWORD(2, 2), &data)) net_error("WSAStartup");
+    net_bell = CreateEvent(NULL, FALSE, FALSE, NULL);
+    if (!net_bell) net_error("events");
+#else
+    net_events = kqueue();
+    struct kevent e[2];
+    EV_SET(&e[0], 1, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    EV_SET(&e[1], 2, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    if (kevent(net_events, e, 2, NULL, 0, NULL)) net_error("events");
 #endif
+#ifdef SESSION_CONSOLE
+    if (screen_port) {
+        screen_connect();
+#ifndef _WIN32
+        EV_SET(&e[0], screen_fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, NULL);
+        EV_SET(&e[1], screen_fd, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, NULL);
+        if (kevent(net_events, e, 2, NULL, 0, NULL)) net_error("screen events");
+#endif
+    }
+#endif
+    if (!net_port) return;
+    struct net_layout r = net_reserve(ram, net_count);
+    net_rx = net_queue_at(r, 0);
+    net_tx = net_queue_at(r, 1);
     net_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     struct sockaddr_in addr = {0};
     addr.sin_family = AF_INET;
@@ -105,20 +136,15 @@ static void net_open(void *ram) {
         setsockopt(net_fd, IPPROTO_TCP, TCP_NODELAY, (const char *)&on, sizeof on))
         net_error("connect");
 #ifdef _WIN32
-    net_bell = CreateEvent(NULL, FALSE, FALSE, NULL);
     net_socket_event = WSACreateEvent();
-    if (!net_bell || !net_socket_event ||
+    if (!net_socket_event ||
         WSAEventSelect(net_fd, net_socket_event, FD_READ | FD_WRITE | FD_CLOSE))
         net_error("events");
 #else
-    net_events = kqueue();
-    struct kevent e[4];
     EV_SET(&e[0], net_fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, NULL);
     EV_SET(&e[1], net_fd, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, NULL);
-    EV_SET(&e[2], 1, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
-    EV_SET(&e[3], 2, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
     if (setsockopt(net_fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on) ||
-        fcntl(net_fd, F_SETFL, O_NONBLOCK) || kevent(net_events, e, 4, NULL, 0, NULL))
+        fcntl(net_fd, F_SETFL, O_NONBLOCK) || kevent(net_events, e, 2, NULL, 0, NULL))
         net_error("events");
 #endif
 }
@@ -193,6 +219,11 @@ static int net_pump(struct net_queue *q) {
     return (int)n;
 }
 static void net_service(void) {
+#ifdef SESSION_CONSOLE
+    int rd = 0, wr = 0;
+    if (screen_port && screen_pump(&rd, &wr)) net_irq();
+#endif
+    if (!net_port) return;
     int rx, tx;
     do {
         rx = net_pump(&net_rx);
@@ -201,14 +232,16 @@ static void net_service(void) {
     } while ((unsigned)rx == net_count || (unsigned)tx == net_count);
 }
 static void net_close(void) {
-    fprintf(stderr, "Ethernet rx=%llu tx=%llu\n", net_rx.frames, net_tx.frames);
+#ifdef SESSION_CONSOLE
+    if (screen_port) screen_close();
+#endif
+    if (net_port) fprintf(stderr, "Ethernet rx=%llu tx=%llu\n", net_rx.frames, net_tx.frames);
 #ifdef _WIN32
-    closesocket(net_fd);
-    WSACloseEvent(net_socket_event);
+    if (net_port) { closesocket(net_fd); WSACloseEvent(net_socket_event); }
     CloseHandle(net_bell);
     WSACleanup();
 #else
     close(net_events);
-    close(net_fd);
+    if (net_port) close(net_fd);
 #endif
 }

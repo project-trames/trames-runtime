@@ -4,7 +4,10 @@
 use super::*;
 use crate::readiness::Readiness;
 use core::{sync::atomic::AtomicBool, sync::atomic::AtomicU32, sync::atomic::AtomicU8};
-use trames_shared::sync::{Mutex, MutexGuard};
+use trames_shared::{
+    state::Slot,
+    sync::{ControlMutex, MutexGuard},
+};
 
 /// Original caller authority captured for this byte/control attempt.
 #[derive(Clone, Copy)]
@@ -16,7 +19,10 @@ pub struct TerminalAccess {
 }
 
 pub struct TerminalLock {
-    data: Mutex<Terminal>,
+    // Master, slave and readiness snapshots may run on different CPUs.
+    // Finish each in-memory update synchronously. Queue space, input and
+    // job-control waits use the normal resource subscriptions after unlock.
+    data: ControlMutex<Terminal>,
     pub(super) readiness: Arc<Readiness>,
 }
 pub struct TerminalGuard<'a> {
@@ -38,7 +44,7 @@ fn epochs(tty: &Terminal) -> ([u64; 4], bool) {
 impl TerminalLock {
     fn new(tty: Terminal) -> Self {
         Self {
-            data: Mutex::new(tty),
+            data: ControlMutex::new(tty),
             readiness: Arc::default(),
         }
     }
@@ -86,7 +92,7 @@ pub struct PtyIo {
     pub packet: AtomicBool,
     pub packet_status: AtomicU8,
     route: trames_shared::Published<Arc<dyn TerminalSignals>>,
-    job_references: Mutex<[Option<crate::PidReference>; 2]>,
+    job_references: Slot<[Option<crate::PidReference>; 2]>,
 }
 
 /// The real slave open, independent of its owner-side inode/mount projection.
@@ -209,7 +215,11 @@ impl PtyIo {
         self.route.get().is_some()
     }
     pub fn retain_job_ids(&self, namespace: &crate::PidNamespace, session: u32, group: u32) {
-        *self.job_references.lock().unwrap() = [namespace.retain(session), namespace.retain(group)];
+        // Release retired PID references outside the publication gate.
+        drop(
+            self.job_references
+                .replace([namespace.retain(session), namespace.retain(group)]),
+        );
     }
     pub fn signal_foreground(&self, signal: u32) -> bool {
         let Some(route) = self.route.get() else {
@@ -234,7 +244,7 @@ impl PtyIo {
         drop(tty);
         // Retain PID identities until the notifications address the originals.
         route.hangup(self.id, session, group);
-        *self.job_references.lock().unwrap() = Default::default();
+        drop(self.job_references.replace(Default::default()));
         true
     }
     fn stop_job(task: &dyn TerminalTask, access: TerminalAccess, signal: u32) -> TerminalIo<()> {

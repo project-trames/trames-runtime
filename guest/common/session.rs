@@ -8,12 +8,24 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
 use trames_session::RuntimeOptions;
+#[path = "console.rs"]
+mod console;
 #[path = "disk.rs"]
 mod disk;
 #[path = "launch.rs"]
 mod launch;
 #[path = "nic.rs"]
-pub(crate) mod nic;
+mod nic;
+pub(crate) fn devices_enabled() -> bool {
+    nic::enabled() || console::enabled()
+}
+pub(crate) fn device_interrupt() {
+    console::interrupt();
+    nic::interrupt();
+}
+use trames_shared::io;
+use trames_vfs::{ConsoleIo, ConsoleStream};
+
 use trames_shared::{spin::Preemption, time::Instant, CpuEvents, Resident};
 #[path = "arena.rs"]
 #[allow(dead_code)]
@@ -208,9 +220,8 @@ impl CpuEvents for Events {
         interrupt(cpu)
     }
     fn sleep(&self, deadline: Option<Instant>) {
-        if CPUS == 1 && deadline.is_none() && !nic::enabled() {
-            finish(0xbad5)
-        }
+        // An untimed idle is valid even on a single execution slot.
+        // Hardware interrupts wake it. Only the monitor owns test deadlines.
         local().waits.fetch_add(1, Relaxed);
         time::sleep(deadline.map_or(0, deadline_ticks));
     }
@@ -262,20 +273,69 @@ pub(super) fn word(index: usize) -> u64 {
 // Use the same unbounded address-space policy and live physical memory
 // source as Hosted. A RAM grant must not turn into RLIMIT_AS.
 #[derive(Default)]
-struct Console(trames_linux::CapturedOutput);
+struct Console {
+    capture: trames_linux::CapturedOutput,
+    tty: Option<Arc<console::Device>>,
+}
 impl trames_linux::GuestOutput for Console {
+    fn resident_terminal(
+        &self,
+    ) -> Option<(
+        alloc::boxed::Box<dyn trames_linux::GuestOutput + Send>,
+        Arc<trames_shared::Readiness>,
+    )> {
+        let dev = self.tty.as_ref()?;
+        Some((
+            alloc::boxed::Box::new(Self {
+                tty: Some(dev.clone()),
+                capture: Default::default(),
+            }),
+            dev.ready.clone(),
+        ))
+    }
     fn source_console(&mut self) -> Arc<dyn trames_vfs::ConsoleIo> {
-        self.0.source_console()
+        if let Some(dev) = &self.tty {
+            return dev.clone();
+        }
+        self.capture.source_console()
     }
     fn read_stdin(&mut self, bytes: &mut [u8]) -> trames_shared::io::Result<usize> {
-        self.0.read_stdin(bytes)
+        if let Some(dev) = &self.tty {
+            return dev
+                .receive(bytes)
+                .map_err(|e| io::Error::from_raw_os_error(e.0 as i32));
+        }
+        self.capture.read_stdin(bytes)
+    }
+    fn stdin_ready(&mut self) -> io::Result<bool> {
+        Ok(self
+            .tty
+            .as_ref()
+            .is_none_or(|dev| dev.poll(ConsoleStream::Input, 1).0 != 0))
+    }
+    fn terminal_event(&mut self) -> Option<trames_linux::TerminalEvent> {
+        self.tty.as_ref()?.event()
+    }
+    fn host_interest(&mut self, wait: &mut trames_linux::HostWait) -> io::Result<()> {
+        if self.tty.as_ref().is_some_and(|d| d.has_event()) {
+            wait.wake().notify()
+        }
+        Ok(())
+    }
+    fn flush_output(&mut self) -> io::Result<bool> {
+        Ok(self.tty.as_ref().is_none_or(|d| d.drained()))
     }
     fn write(
         &mut self,
         fd: trames_linux::OutputFd,
         bytes: &[u8],
     ) -> trames_shared::io::Result<usize> {
-        self.0.write(fd, bytes)
+        if let Some(dev) = &self.tty {
+            return dev
+                .write(ConsoleStream::Output, bytes)
+                .map_err(|e| io::Error::from_raw_os_error(e.0 as i32));
+        }
+        self.capture.write(fd, bytes)
     }
     fn host_memory_source(&self) -> Option<trames_memory::PressureSource> {
         Some(Arc::new(|| {
@@ -326,10 +386,16 @@ extern "C" fn start_session() -> ! {
         .boot(|| {
             let options = RuntimeOptions::default();
             let mut output = Console::default();
-            let mut session = launch::load(image, options, &output.0).unwrap_or_else(|err| {
+            let mut session = launch::load(image, options, &output.capture).unwrap_or_else(|err| {
                 diagnostic(format_args!("{err}"));
                 finish(0xbad6)
             });
+            output.tty = console::Device::attach(output.capture.stdin.clone());
+            if output.tty.is_some() {
+                let mut terminal = trames_session::Terminal::default();
+                terminal.resize((word(30) >> 16) as u16, word(30) as u16);
+                session.enable_terminal(terminal).unwrap();
+            }
             let exit = session.run(&mut output, u64::MAX).unwrap_or_else(|err| {
                 diagnostic(format_args!("{err}"));
                 finish(0xbad7)
@@ -342,8 +408,8 @@ extern "C" fn start_session() -> ! {
             }
             (
                 exit.code,
-                output.0.stdout.snapshot(),
-                output.0.stderr.snapshot(),
+                output.capture.stdout.snapshot(),
+                output.capture.stderr.snapshot(),
             )
         })
         .unwrap();

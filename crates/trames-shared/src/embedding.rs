@@ -10,14 +10,15 @@ pub use resident::{CpuEvents, Resident};
 
 /// At a job boundary the current CPU can service one cold request before
 /// selecting another user task. Never enter with a job or queue guard.
-pub fn service_io() {
+pub fn service_io() -> io::Result<()> {
     let pending = CURRENT.with(|state| {
         let driver = state.borrow();
         driver.as_ref().filter(|d| d.io_pending()).cloned()
     });
     if let Some(driver) = pending {
-        driver.service_io();
+        driver.service_io()?;
     }
+    Ok(())
 }
 
 /// Installed by the resident scheduler. dispatch queues an owned turn on
@@ -52,7 +53,9 @@ pub trait EmbeddingDriver: IoWake {
     fn io_pending(&self) -> bool {
         false
     }
-    fn service_io(&self) {}
+    fn service_io(&self) -> io::Result<()> {
+        Ok(())
+    }
     fn executors(&self) -> Option<Arc<dyn Executors>> {
         None
     }

@@ -29,6 +29,10 @@ pub fn notify_disk() {
     // SAFETY: this board reserves the port for a synchronous device exit.
     unsafe { asm!("out 0xf8, eax",in("eax") 1u32, options(nostack)) }
 }
+pub fn notify_console() {
+    // SAFETY: write-only board doorbell for the shared console.
+    unsafe { asm!("out 0xf9,eax",in("eax") 1u32,options(nostack)) }
+}
 pub fn notify_net(queue: u16) {
     // SAFETY: board-owned 32-bit queue doorbells, outside user I/O access.
     unsafe { asm!("out dx, eax",in("dx") 0xe0u16+4*queue, in("eax") 0u32, options(nostack)) }
@@ -97,10 +101,10 @@ pub fn sleep(at: u64) {
     // CPL0 resumes directly from the idle gate. Read the in-service
     // bit before EOI, while maskable interrupts are still disabled.
     // SAFETY: local xAPIC read-only ISR for vectors 64..95.
-    let net = session::nic::enabled()
+    let net = session::devices_enabled()
         && unsafe { ((APIC + 0x120) as *const u32).read_volatile() } & 4 != 0;
     wake();
     if net {
-        session::nic::interrupt();
+        session::device_interrupt();
     }
 }

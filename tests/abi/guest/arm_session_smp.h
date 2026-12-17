@@ -76,6 +76,9 @@ static void *serve_peer(void *arg) {
             if (!disk_submit(p->index)) exit(2);
         }
 #endif
+#ifdef SESSION_CONSOLE
+        else if (screen_mmio(address)) {}
+#endif
 #ifdef SESSION_STREAM
         else if (!net_mmio(address))
 #else

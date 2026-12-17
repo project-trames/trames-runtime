@@ -59,7 +59,74 @@ impl Pending {
     }
 }
 
+#[cfg(target_os = "none")]
+mod resident;
+fn pump_input(pair: &Pty, inner: &mut (impl GuestOutput + ?Sized)) -> io::Result<bool> {
+    let mut progress = false;
+    let mut input = [0; 4096];
+    let capacity = {
+        let tty = pair.terminal.borrow();
+        if tty.eof {
+            0
+        } else {
+            tty.input_capacity().min(input.len())
+        }
+    };
+    if capacity != 0 {
+        match inner.poll_stdin(&mut input[..capacity]) {
+            Ok(0) => pair.terminal.borrow_mut().eof = true,
+            Ok(n) if n <= capacity => {
+                progress = true;
+                let (written, signals) = pair.master_write(&input[..n]).map_err(io_error)?;
+                debug_assert_eq!(written, n);
+                pair.queue_host_signals(signals);
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(error) => return Err(error),
+            _ => return Err(io::Error::other("invalid terminal input count")),
+        }
+    }
+    for _ in 0..16 {
+        match inner.terminal_event() {
+            Some(TerminalEvent::Resize { rows, columns }) => pair.resize_from_host(rows, columns),
+            Some(TerminalEvent::Signal(signal @ 1..=64)) => pair.queue_host_signals(vec![signal]),
+            Some(_) => {}
+            None => break,
+        }
+        progress = true;
+    }
+    pair.flush_echo();
+    Ok(progress)
+}
+fn refill(pair: &Pty, output: &mut ConsoleOutput) -> io::Result<()> {
+    if output.pending().is_empty() {
+        match pair.read_console(output) {
+            Ok(()) => {}
+            Err(Errno(5 | 11)) => {}
+            Err(error) => return Err(io_error(error)),
+        }
+    }
+    Ok(())
+}
+fn send(inner: &mut (impl GuestOutput + ?Sized), output: &mut ConsoleOutput) -> io::Result<bool> {
+    if output.pending().is_empty() {
+        return Ok(false);
+    }
+    match inner.write(OutputFd::Stdout, output.pending()) {
+        Ok(n) => {
+            output.advance(n).map_err(io_error)?;
+            Ok(n != 0)
+        }
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) struct Adapter<'a, T: GuestOutput> {
+    #[cfg(target_os = "none")]
+    port: Option<Arc<resident::Port>>,
+    #[cfg(target_os = "none")]
+    draining: bool,
     inner: &'a mut T,
     terminal: Option<Arc<Pty>>,
     output: ConsoleOutput,
@@ -72,6 +139,10 @@ impl<'a, T: GuestOutput> Adapter<'a, T> {
     pub fn new(inner: &'a mut T, terminal: Option<Arc<Pty>>, executor: Arc<dyn Executor>) -> Self {
         let console = terminal.as_ref().map(|_| inner.source_console());
         Self {
+            #[cfg(target_os = "none")]
+            port: None,
+            #[cfg(target_os = "none")]
+            draining: false,
             inner,
             terminal,
             output: ConsoleOutput::default(),
@@ -101,52 +172,16 @@ impl<'a, T: GuestOutput> Adapter<'a, T> {
         let Some(pair) = &self.terminal else {
             return Ok(());
         };
-        let mut input = [0; 4096];
-        let capacity = {
-            let tty = pair.terminal.borrow();
-            if tty.eof {
-                0
-            } else {
-                tty.input_capacity().min(input.len())
-            }
-        };
-        if capacity != 0 {
-            match self.inner.poll_stdin(&mut input[..capacity]) {
-                Ok(0) => pair.terminal.borrow_mut().eof = true,
-                Ok(n) if n <= capacity => {
-                    let (written, signals) = pair.master_write(&input[..n]).map_err(io_error)?;
-                    debug_assert_eq!(written, n);
-                    pair.queue_host_signals(signals);
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                Err(error) => return Err(error),
-                _ => return Err(io::Error::other("invalid terminal input count")),
-            }
+        #[cfg(target_os = "none")]
+        if self.port.is_some() {
+            return Ok(());
         }
-        for _ in 0..16 {
-            match self.inner.terminal_event() {
-                Some(TerminalEvent::Resize { rows, columns }) => {
-                    pair.resize_from_host(rows, columns)
-                }
-                Some(TerminalEvent::Signal(signal @ 1..=64)) => {
-                    pair.queue_host_signals(vec![signal])
-                }
-                Some(_) => {}
-                None => break,
-            }
-        }
-        pair.flush_echo();
+        pump_input(pair, self.inner)?;
         if !self.collect_output()? {
             return Ok(());
         }
         let pair = self.terminal.as_ref().expect("embedding transport");
-        if self.output.pending().is_empty() {
-            match pair.read_console(&mut self.output) {
-                Ok(()) => {}
-                Err(Errno(5 | 11)) => {}
-                Err(error) => return Err(io_error(error)),
-            }
-        }
+        refill(pair, &mut self.output)?;
         if !self.output.pending().is_empty() {
             if let Some(console) = self.console.as_ref().filter(|c| c.host_work()) {
                 if console.poll(trames_vfs::ConsoleStream::Output, 4).0 != 0 {
@@ -162,15 +197,20 @@ impl<'a, T: GuestOutput> Adapter<'a, T> {
                 }
                 return Ok(());
             }
-            match self.inner.write(OutputFd::Stdout, self.output.pending()) {
-                Ok(n) => self.output.advance(n).map_err(io_error)?,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                Err(error) => return Err(error),
-            }
+            send(self.inner, &mut self.output)?;
         }
         Ok(())
     }
+    #[cfg(target_os = "none")]
+    fn stop_port(&mut self) {
+        self.draining = true;
+        if let Some(port) = self.port.take() {
+            self.output = port.retire();
+        }
+    }
     pub fn finish(mut self) -> Option<Terminal> {
+        #[cfg(target_os = "none")]
+        self.stop_port();
         // The original runtime pool has completed its accepted native work.
         let _ = self.collect_output();
         debug_assert!(self.pending.is_none());
@@ -216,6 +256,21 @@ impl<T: GuestOutput> GuestOutput for Adapter<'_, T> {
         self.inner.bind_host_wake(wake);
     }
     fn host_interest(&mut self, wait: &mut trames_linux::HostWait) -> io::Result<()> {
+        #[cfg(target_os = "none")]
+        if !self.draining {
+            if self.port.is_some() {
+                return Ok(());
+            }
+            if let Some(pair) = &self.terminal {
+                if let Some((device, ready)) = self.inner.resident_terminal() {
+                    use trames_shared::IoWake;
+                    let port = resident::Port::new(pair.clone(), device, ready);
+                    wait.wake().register_protocol(port.clone())?;
+                    self.port = Some(port);
+                    return Ok(());
+                }
+            }
+        }
         self.inner.host_interest(wait)?;
         if let Some(pair) = &self.terminal {
             wait.retain([pair.subscribe(wait.signal())]);
@@ -287,6 +342,15 @@ impl<T: GuestOutput> GuestOutput for Adapter<'_, T> {
         self.inner.terminal_event()
     }
     fn finish_host(&mut self) {
+        #[cfg(target_os = "none")]
+        if self.port.is_some() {
+            self.stop_port();
+            // The previous wait armed the protocol. Re-arm the embedding
+            // wait for final drain even if the last device IRQ raced close.
+            if let Some(wake) = &self.wake {
+                wake.notify();
+            }
+        }
         self.inner.finish_host();
     }
     fn abort_host(&mut self) {

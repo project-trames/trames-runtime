@@ -2371,7 +2371,12 @@ impl<C: Cpu> Epoch<C> {
     }
     pub fn take_with_engine(&self, slot: usize, engine: &mut C::Engine) -> Option<Box<Job<C>>> {
         #[cfg(target_os = "none")]
-        trames_shared::service_io();
+        if let Err(error) = trames_shared::service_io() {
+            let _ = self.host_error.set(Arc::new(error));
+            self.control.close(crate::execution_control::End::Failed);
+            self.notify(&mut self.queues.lock());
+            return None;
+        }
         let mut exits = ExitRequests::default();
         let mut q = self.queues.lock();
         #[cfg(not(target_os = "none"))]

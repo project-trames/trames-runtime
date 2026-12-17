@@ -14,6 +14,9 @@
 
 #include "extent.h"
 #include "session.h"
+#ifdef SESSION_CONSOLE
+#include "session_console_kvm.h"
+#endif
 #ifdef SESSION_VHOST
 #include "session_vhost.h"
 #endif
@@ -109,15 +112,24 @@ static void *execute(void *arg) {
     while (exit_info->exit_reason == KVM_EXIT_IO) {
         int session = p->provider && p->provider->session;
         unsigned port = exit_info->io.port;
-        int disk = 0;
+        int disk = 0, screen = 0;
+#ifdef SESSION_CONSOLE
+        screen = session && screen_port && port == 0xf9;
+#endif
 #ifdef SESSION_DISK
         disk = session && port == 0xf8;
 #endif
-        if (!disk && port != (session ? 0xf7u : 0xf6u)) break;
+        if (!disk && !screen && port != (session ? 0xf7u : 0xf6u)) break;
         if (exit_info->io.direction != KVM_EXIT_IO_OUT || exit_info->io.count != 1 ||
             exit_info->io.size != 4) exit(2);
         uint32_t value;
         memcpy(&value, (char *)exit_info + exit_info->io.data_offset, sizeof(value));
+#ifdef SESSION_CONSOLE
+        if (screen) {
+            if (value != 1) exit(2);
+            screen_kick();
+        } else
+#endif
 #ifdef SESSION_DISK
         if (disk) {
             if (value != 1 || !disk_submit(p->index)) exit(2);
@@ -134,6 +146,10 @@ static void *execute(void *arg) {
 static uint32_t result_of(struct processor *p);
 
 int main(int argc, char **argv) {
+#ifdef SESSION_CONSOLE
+    argc = screen_options(argc, argv);
+    if (argc < 0) return 2;
+#endif
 #ifdef SESSION_DISK
     argc = disk_options(argc, argv);
 #endif
@@ -189,6 +205,9 @@ int main(int argc, char **argv) {
 #ifdef SESSION_VHOST
     int net = net_start(vm, ram);
 #endif
+#ifdef SESSION_CONSOLE
+    if (screen_port) screen_start(vm);
+#endif
     set_epoch(ram);
     if (session) session_epoch(ram);
     struct stamp start = sample();
@@ -208,6 +227,9 @@ int main(int argc, char **argv) {
     }
 #ifdef SESSION_VHOST
     net_stop(net);
+#endif
+#ifdef SESSION_CONSOLE
+    if (screen_port) screen_stop();
 #endif
     free(threads);
     free(cpus);
