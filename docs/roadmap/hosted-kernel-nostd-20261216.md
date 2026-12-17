@@ -223,6 +223,8 @@
 
 [第 386 批](../validation/common-kernel-session-smp-20261216.md)原 Session 在 ARM64 HVF 与嵌套 KVM 进入双核和四核运行。amd64 仍为单核，映射变更仍需执行线程会合。
 
+[第 387 批](../validation/common-kernel-session-amd64-smp-20261217.md)原 Session 已在 amd64 KVM、WHPX 使用 1、2、4 个 vCPU，两端各通过 95 个场景。ARM64 四核 HVF 复用原 gVisor 用例，400 项通过、8 项跳过。仍需扩大覆盖并接入运行时资源管理和外部设备。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
