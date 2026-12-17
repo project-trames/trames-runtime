@@ -8,7 +8,7 @@
 | --- | --- |
 | [原 Memory 读写](../../crates/trames-memory/src/raw.rs) | 生产实现移动到 [shared::memory::raw](../../crates/trames-shared/src/memory/raw.rs)。原调用点继续使用相同入口，保留原平台的保护页测试。普通复制、重叠移动、定长访问、16/32/64 位发布字都可独立裸链接 |
 | [AArch64](../../guest/aarch64/memory.rs) 和 [amd64](../../guest/amd64/user.rs) | 删除 ARM 逐字节复制和 x86 独立复制汇编。用户读写、控制台、futex 读字与 TID 写回使用原始字节实现。保留页级授权、固定与别名、COW、部分成功和错误传播。比较交换保持原子操作 |
-| [固定页](../../guest/aarch64/memory/address/pin.rs) 与 [环](../../guest/aarch64/memory/address/ring.rs) | 删除固定页的普通 Rust 内存复制以及 SQE 结构体直接读取。读写通过原始指针完成。两个部署从 [通用环布局](../../crates/trames-kernel-files/src/uring.rs) 选择发布字的顺序，只有 SQ tail、CQ head 读和 SQ head、CQ tail 写需要 acquire 或 release |
+| [固定页](https://github.com/project-trames/trames-runtime/blob/829a37fa9dd5ed0467e5d172e63924bed7150bec/guest/aarch64/memory/address/pin.rs) 与 [环](https://github.com/project-trames/trames-runtime/blob/829a37fa9dd5ed0467e5d172e63924bed7150bec/guest/aarch64/memory/address/ring.rs) | 删除固定页的普通 Rust 内存复制以及 SQE 结构体直接读取。读写通过原始指针完成。两个部署从 [通用环布局](../../crates/trames-kernel-files/src/uring.rs) 选择发布字的顺序，只有 SQ tail、CQ head 读和 SQ head、CQ tail 写需要 acquire 或 release |
 | [映射与权限](../../crates/trames-memory/src/mmu/mod.rs) | 普通层只传读写权限。Unix 适配持有 mprotect、可恢复的 CPU 别名和[原生操作数](../../crates/trames-memory/src/native_code/host.rs)。Windows 的三份适配合入[硬件执行时的检查路径](../../crates/trames-memory/src/mmu/checked.rs)，Windows 保留 VirtualAlloc，裸目标按单页对齐、清零和释放。文件别名导入仅在 Unix 与 Windows 提供，原页固定和硬件导出保留 |
 
 整数镜像不触碰用户向量寄存器。AArch64 用通用寄存器成对搬运，amd64 大段用正向字符串指令。允许内核使用 SIMD 的目标延续 Hosted 的 NEON 或 SSE2 分块复制。重叠区间按地址方向处理，不建立并发用户内存的 Rust 引用。没有新增线程、锁、普通字节屏障或逐次服务调用。没有做吞吐对比。

@@ -8,7 +8,7 @@
 
 - Hosted 和 Guest 统一使用[通用输入与计时逻辑](../../crates/trames-kernel-files/src/uring/enter.rs)。先校验标志和环引用，提交不足或未请求 GETEVENTS 时忽略等待参数。已有正提交数时保留该返回值。扩展头、时间值和掩码各自保留跨页进度。
 - ARM64 Linux 7.0.0-44-generic 上分别改变最小完成数、队列内容、超时地址和掩码长度。就算最小完成数是零或队列里已有足够的完成项，不可读的扩展时间值仍然返回 EFAULT。只有在确实要等待时才读取掩码。原 Hosted 测试误认为两者均可跳过，已按实测更正。普通提交接受标志 64，未知标志回归改用 256。
-- [Guest 入口](../../guest/common/uring/input.rs)使用普通描述符或任务注册的环，处理相对与绝对时间、最短等待、传统及扩展掩码。setup 的参数也可以跨冷页。等待恢复保留已提交请求和第一次进入等待的时间。原先仅允许驻留参数与基础 enter 的入口已从测试夹具移出。
+- [Guest 入口](https://github.com/project-trames/trames-runtime/blob/829a37fa9dd5ed0467e5d172e63924bed7150bec/guest/common/uring/input.rs)使用普通描述符或任务注册的环，处理相对与绝对时间、最短等待、传统及扩展掩码。setup 的参数也可以跨冷页。等待恢复保留已提交请求和第一次进入等待的时间。原先仅允许驻留参数与基础 enter 的入口已从测试夹具移出。
 - [poll 与临时信号掩码](../../guest/common/poll.rs)移入 Guest 通用目录。若信号中断等待，即使返回正提交数也由信号帧恢复原掩码。两种硬件后端都复现过立即返回时未调用信号处理函数，已在 [AArch64 返回用户态前](../../guest/aarch64/main.rs)补上投递检查。
 
 ## 验证

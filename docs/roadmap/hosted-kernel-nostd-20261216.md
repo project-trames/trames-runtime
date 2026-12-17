@@ -243,6 +243,8 @@
 
 [第 396 批](../validation/common-kernel-session-install-20261217.md)。原 Session 在归档同步、程序装载和终端准备完成后发布磁盘，随后才执行用户程序。两种部署都拒绝未发布的安装。四核 HVF、ARM64 嵌套 KVM、amd64 KVM 和 WHPX 通过发布前后进程中断、无效输入、非零退出和冷盘恢复。HVF 另通过 Debian 双启动和实时终端。新磁盘设备协议要求内核与监控器一同更新，已发布的磁盘格式不变。
 
+[第 397 批](../validation/common-kernel-session-uring-20261217.md)。两种架构经原 Linux 调用层和 VFS 运行用户态环测试，删除旧 Guest 专用实现及映射、固定页分支。修复跨进程缓冲区组和匿名文件身份。HVF 和两种 KVM 各通过 12 项，WHPX 通过 11 项。Windows 稀疏文件的 KEEP_SIZE 仍不支持，链接取消和重提已验证。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
@@ -301,7 +303,7 @@ P2–P5 之间有依赖环时先提取最小的类型和资源契约，例如文
 
 按相同输入检查 eventfd 创建、读写、dup、fork、poll/epoll、异步通知、关闭和退出，覆盖非阻塞、信号、超时、冷页、取消、并发关闭及 fd 复用。这些案例用于检验通用内核接线，不能把某项 Guest 失败变成下一次迁移的开发顺序。
 
-io_uring 作为跨子系统验收。保留[共享执行引擎](../../crates/trames-kernel-files/src/uring/execution.rs)，从 [Hosted 调用方](../../crates/trames-linux/src/direct/uring.rs)和[文件状态](../../crates/trames-vfs/src/uring.rs)迁移原始引用、跨环生命周期、后台推进、取消和唤醒。以[现有 Guest 适配](../../guest/common/uring/execution.rs)核对缺页和存储恢复，再删除重复推进逻辑。注册环索引与注册等待内存区分开验证。原先两端都缺的功能单列，禁止借移植宣称完整支持。
+io_uring 作为跨子系统验收。两种部署共用[执行引擎](../../crates/trames-kernel-files/src/uring/execution.rs)、[调用方](../../crates/trames-linux/src/direct/uring.rs)和[文件状态](../../crates/trames-vfs/src/uring.rs)。第 397 批删除旧 Guest 专用实现，用[生产 Session 测试](../../tests/abi/guest/arm_ring_pages.py)验证队列继承、缺页和冷盘恢复。继续按原始引用、跨环生命周期、后台推进、取消和唤醒核对覆盖。注册环索引与注册等待内存区分开验证。原先两端都缺的功能单列，禁止借移植宣称完整支持。
 
 ## 6. 验证与量化
 

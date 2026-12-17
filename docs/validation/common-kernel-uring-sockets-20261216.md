@@ -7,8 +7,8 @@
 ## 实现
 
 - Hosted 和 Guest 共享[套接字 SQE 参数与地址导入](../../crates/trames-kernel-files/src/uring/socket.rs)。BIND、LISTEN、CONNECT、ACCEPT、SEND、RECV、SHUTDOWN 使用内核内部调用编号。地址跨页时保留已复制的前缀。
-- Guest 的 [Unix 域、回环 TCP、Netlink 与消息处理](../../guest/common/unix/mod.rs)从 AArch64 目录移入通用层。普通系统调用和 [ring 连接操作](../../guest/common/uring/socket.rs)共用端点和监听队列。连接遇到积压时等待监听者。路径绑定跨存储回包只提交一次。接收连接后保留端点、普通描述符预留和地址长度读取进度。直接安装到已注册的文件表无需占用临时普通 fd。
-- [收发请求](../../guest/common/uring/bytes.rs)保留消息游标和已选缓冲区，使 WAITALL 在短读后可以继续。取消释放选择。原生 Linux 观察到零长度 Unix 数据报让本次多次接收结束，完成记录没有 MORE 和 BUFFER 标志。单次接收也不消耗缓冲区。两种情况都通过后续数据核对了缓冲区编号。
+- Guest 的 [Unix 域、回环 TCP、Netlink 与消息处理](../../guest/common/unix/mod.rs)从 AArch64 目录移入通用层。普通系统调用和 [ring 连接操作](https://github.com/project-trames/trames-runtime/blob/829a37fa9dd5ed0467e5d172e63924bed7150bec/guest/common/uring/socket.rs)共用端点和监听队列。连接遇到积压时等待监听者。路径绑定跨存储回包只提交一次。接收连接后保留端点、普通描述符预留和地址长度读取进度。直接安装到已注册的文件表无需占用临时普通 fd。
+- [收发请求](https://github.com/project-trames/trames-runtime/blob/829a37fa9dd5ed0467e5d172e63924bed7150bec/guest/common/uring/bytes.rs)保留消息游标和已选缓冲区，使 WAITALL 在短读后可以继续。取消释放选择。原生 Linux 观察到零长度 Unix 数据报让本次多次接收结束，完成记录没有 MORE 和 BUFFER 标志。单次接收也不消耗缓冲区。两种情况都通过后续数据核对了缓冲区编号。
 - [Hosted TCP 后端](../../crates/trames-net/src/native.rs)原先在读取前就对 WAITALL 返回 EOPNOTSUPP。宿主描述符保持非阻塞，由通用消息进度累计读取。短窥读避免反复等待同一批可读字节。补测分两次到达、半关闭前尾部数据、EOF 与不支持的错误队列。
 
 ## 验证

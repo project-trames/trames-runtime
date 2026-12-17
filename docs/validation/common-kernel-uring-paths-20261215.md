@@ -8,7 +8,7 @@
 
 - Hosted 与 Guest 共用 [open_how 解码](../../crates/trames-kernel-files/src/open.rs)和 [SQE 路径参数](../../crates/trames-kernel-files/src/uring/request.rs)。检查结构长度、尾部扩展和高位标志。Guest 接入普通 openat2，打开、文件句柄打开和属性编码移入 [opening](../../guest/common/opening.rs) 与 [attributes](../../guest/common/attributes.rs)。
 - [路径遍历](../../guest/common/root.rs)处理 BENEATH、IN_ROOT、NO_XDEV、NO_MAGICLINKS、NO_SYMLINKS 和 CACHED。跨挂载检查区分同设备上的绑定挂载。CACHED 遇到需要外部存储查询的分量时取消查询并返回 EAGAIN。这里依据 Guest 驻留状态判断，尚未模拟 Linux dcache 和 RCU 的全部重试条件。
-- [Guest 请求](../../guest/common/uring/paths.rs)接入 OPENAT、OPENAT2、STATX。保留目录引用、已读路径和参数，跨用户页、冷存储与 FIFO 等待恢复。固定槽直接安装，不临时消耗普通 fd。目录 fd 被替换、参数被覆盖后仍使用已取得的引用与副本。测试同时覆盖普通 fd 预留、创建、直接写入、重启截断、FIFO 同批读写和打开后导出再关闭。
+- [Guest 请求](https://github.com/project-trames/trames-runtime/blob/829a37fa9dd5ed0467e5d172e63924bed7150bec/guest/common/uring/paths.rs)接入 OPENAT、OPENAT2、STATX。保留目录引用、已读路径和参数，跨用户页、冷存储与 FIFO 等待恢复。固定槽直接安装，不临时消耗普通 fd。目录 fd 被替换、参数被覆盖后仍使用已取得的引用与副本。测试同时覆盖普通 fd 预留、创建、直接写入、重启截断、FIFO 同批读写和打开后导出再关闭。
 
 ## 验证
 

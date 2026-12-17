@@ -7,9 +7,9 @@
 ## 描述符和等待
 
 - [通用文件层](../../crates/trames-kernel-files/src/uring/direct.rs)负责 FILES_UPDATE 的定点替换、跳过、清空、自动分配、部分成功和编号回写。与直接 PIPE 共用分段回写和撤销逻辑。输入使用[定长导入游标](../../crates/trames-kernel-files/src/iovec.rs)，跨页等待保留已读字节。恢复时沿用已经创建的管道，失败或取消时只撤销本次尚未交付的槽，保留并发重新安装的同一打开文件描述。
-- [Hosted 适配](../../crates/trames-linux/src/direct/uring/actor_direct.rs)和 [Guest 适配](../../guest/common/uring/direct.rs)在环表临界区外执行用户内存访问、文件查找和旧引用析构。Guest 的 SOCKET 和 PIPE 可直接创建固定文件，避免占用普通 fd。FIXED_FD_INSTALL 共享原打开文件描述，按标志设置 CLOEXEC 并遵守普通 fd 上限。CLOSE 可关闭普通 fd 或固定槽，拒绝把环本身作为普通关闭目标。
+- [Hosted 适配](../../crates/trames-linux/src/direct/uring/actor_direct.rs)和 [Guest 适配](https://github.com/project-trames/trames-runtime/blob/829a37fa9dd5ed0467e5d172e63924bed7150bec/guest/common/uring/direct.rs)在环表临界区外执行用户内存访问、文件查找和旧引用析构。Guest 的 SOCKET 和 PIPE 可直接创建固定文件，避免占用普通 fd。FIXED_FD_INSTALL 共享原打开文件描述，按标志设置 CLOEXEC 并遵守普通 fd 上限。CLOSE 可关闭普通 fd 或固定槽，拒绝把环本身作为普通关闭目标。
 - [描述符表](../../guest/common/descriptors.rs)和[管道](../../guest/common/pipe.rs)从 AArch64 目录移入 guest/common。普通管道在等待输出页前检查标志和配额、预留两个 fd，回写成功才发布。任务销毁时从原提交者的表撤销预留。
-- [Guest 执行器](../../guest/common/uring/execution.rs)对链式、排空及同批可能发生文件表更新后的固定来源，推迟到首次执行时查找并取得标签。独立请求仍保留提交时的引用。首次 HVF 检查发现旧测试在提交后注销文件表，却要求后续链式操作继续使用已注销的固定槽。[拆分后的用例](../../guest/common/uring/fixture.rs)分别检查独立请求保留文件、链式请求返回 EBADF，以及固定缓冲区保留原物理页。
+- [Guest 执行器](https://github.com/project-trames/trames-runtime/blob/829a37fa9dd5ed0467e5d172e63924bed7150bec/guest/common/uring/execution.rs)对链式、排空及同批可能发生文件表更新后的固定来源，推迟到首次执行时查找并取得标签。独立请求仍保留提交时的引用。首次 HVF 检查发现旧测试在提交后注销文件表，却要求后续链式操作继续使用已注销的固定槽。[拆分后的用例](https://github.com/project-trames/trames-runtime/blob/829a37fa9dd5ed0467e5d172e63924bed7150bec/guest/common/uring/fixture.rs)分别检查独立请求保留文件、链式请求返回 EBADF，以及固定缓冲区保留原物理页。
 
 ## 对照与回归
 

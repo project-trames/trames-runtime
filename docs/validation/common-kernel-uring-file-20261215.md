@@ -8,7 +8,7 @@
 
 - [通用文件操作](../../crates/trames-kernel-files/src/io.rs)把普通 ftruncate、fallocate、fsync、fdatasync、sync_file_range 和 [SQE 参数](../../crates/trames-kernel-files/src/uring/request.rs)归一成四类命令。保留 64 位文件长度、偏移和分配长度。普通系统调用的模式和标志按 32 位读取。Hosted 的原始执行者、单进程执行路径和 Guest 使用相同的 SQE 解码。注册探测表增加 SYNC_FILE_RANGE。
 - 对照 Linux 7.0 的[同步及分配准备](https://github.com/torvalds/linux/blob/v7.0/io_uring/sync.c#L23-L91)与[截断准备](https://github.com/torvalds/linux/blob/v7.0/io_uring/truncate.c#L21-L32)，在文件查找前拒绝不适用的字段、非法 FSYNC 标志和负同步偏移。文件类型、范围、写权限、封印和配额由对应文件操作检查。普通 VFS、映射写回和 FUSE 共用范围参数检查。
-- [Guest 文件元数据](../../guest/common/metadata.rs)移入 guest/common。普通调用和 [ring 执行](../../guest/common/uring/execution.rs)复用打开文件、挂载视图、文件大小、共享映射和文件通知逻辑。存储响应在提交者恢复时作为该请求的终态处理，避免把已经执行的变更重发。等待其他请求归还存储槽时保留原始描述。
+- [Guest 文件元数据](../../guest/common/metadata.rs)移入 guest/common。普通调用和 [ring 执行](https://github.com/project-trames/trames-runtime/blob/829a37fa9dd5ed0467e5d172e63924bed7150bec/guest/common/uring/execution.rs)复用打开文件、挂载视图、文件大小、共享映射和文件通知逻辑。存储响应在提交者恢复时作为该请求的终态处理，避免把已经执行的变更重发。等待其他请求归还存储槽时保留原始描述。
 - AArch64 Guest 接入普通系统调用 84。当前 Guest 的 RAM 文件直接共享驻留数据，外部存储采用写穿方式，不支持可写共享存储映射。范围同步的等待位可等待已有外部写操作，写回位无需额外提交元数据刷新。若未来增加可写共享存储映射，须接入按范围写回和错误收集。
 
 ## 对照与回归
