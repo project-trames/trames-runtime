@@ -199,7 +199,9 @@ impl RequestOps for Request {
         let flags = if network { s.op_flags() } else { 0 };
         if write {
             let gathered = if let Some(buffer) = &self.buffer {
-                scratch.resize(count, 0);
+                if let Err(error) = Linux::io_scratch(scratch, count) {
+                    return Some(Err(error));
+                }
                 buffer
                     .range(s.address(), count)
                     .and_then(|offset| buffer.read_into(offset, scratch))

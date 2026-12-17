@@ -2025,7 +2025,7 @@ pub(super) fn import(
         }
         64 | 68 => {
             let count = Linux::file_scalar_count(memory, a, Access::Read, regular)?;
-            scratch.resize(count, 0);
+            Linux::io_scratch(scratch, count)?;
             memory.read(a[1], scratch).map_err(|_| Errno(14))?;
             Ok((
                 Command::Write {

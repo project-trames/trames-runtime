@@ -36,7 +36,7 @@ impl StreamWrite {
                 return Err(Errno(22));
             }
             Linux::check(memory, args[1], args[2] as usize * 16, Access::Read)?;
-            let mut parts = Vec::with_capacity(args[2] as usize);
+            let mut parts = Linux::io_parts(args[2] as usize)?;
             let mut total = 0u64;
             for i in 0..args[2] {
                 let (addr, len) = Linux::iovec_at(memory, args[1] + 16 * i)?;
@@ -70,7 +70,7 @@ impl StreamWrite {
         scratch: &mut Vec<u8>,
     ) -> Result<usize, Errno> {
         let size = (self.length - offset).min(crate::MAX_WRITE);
-        scratch.resize(size, 0);
+        Linux::io_scratch(scratch, size)?;
         let mut copied = 0;
         let mut index = match &self.source {
             Source::Scalar(_) => 0,

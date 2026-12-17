@@ -416,7 +416,7 @@ impl Memory {
         let account = self.fork_account();
         let identity = NEXT_SPACE.fetch_add(1, Ordering::Relaxed);
         let mut frames = Slots::new();
-        let mut cow_parents = Vec::new();
+        let mut cow_parents = Slots::new();
         let mut excluded = BTreeSet::new();
         if !self.vma_policy.nofork.is_empty() {
             excluded.extend(

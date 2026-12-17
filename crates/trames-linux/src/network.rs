@@ -547,7 +547,7 @@ impl Vectors {
             return Err(Errno(90));
         }
         Linux::check(memory, pointer, count as usize * 16, Access::Read)?;
-        let mut parts = Vec::new();
+        let mut parts = Linux::io_parts(count as usize)?;
         let mut size = 0usize;
         let mut requested = 0u64;
         for i in 0..count {
@@ -579,14 +579,8 @@ impl Vectors {
         Ok(Self { parts, size })
     }
     fn read(&self, memory: &impl CpuMemory) -> Result<Vec<u8>> {
-        let mut bytes = vec![0; self.size];
-        let mut offset = 0;
-        for &(pointer, size) in &self.parts {
-            memory
-                .read(pointer, &mut bytes[offset..offset + size])
-                .map_err(|_| Errno(14))?;
-            offset += size;
-        }
+        let mut bytes = Vec::new();
+        Linux::gather_parts(memory, &self.parts, self.size, &mut bytes)?;
         Ok(bytes)
     }
     fn write(&self, memory: &mut impl CpuMemory, bytes: &[u8]) -> Result<()> {

@@ -283,6 +283,8 @@
 
 [第 411 批](../validation/common-kernel-session-slab-20261217.md)。Guest 共用分配器按页内容量和对齐确定小对象步长，四个后端通过跨核回收。四核 HVF 的 Firefox 交互两组分别少占约 214 和 328 MiB，x86-64 KVM 和 WHPX 的静态渲染堆峰值也下降。1 GiB 仍有整机分配失败。继续处理页回收、弹性授予和分配失败，WHPX 图片加载回退仍待定位。
 
+[第 412 批](../validation/common-kernel-session-metadata-20261217.md)。原 Memory 的帧表和 fork 暂存按物理堆分页，Hosted 保留直接索引。文件写入暂存失败返回 ENOMEM，硬件映射增量缓存扩容失败走原完整刷新协议。四核 HVF 2 GiB 通过 Firefox 交互，1 GiB 在执行视图申请 8 KiB 时仍整机退出。优先把物理内存压力接入原回收与任务等待路径，保留 WHPX 图片性能验收。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则

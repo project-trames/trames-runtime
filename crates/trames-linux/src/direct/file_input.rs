@@ -312,7 +312,7 @@ impl ByteInput {
                     let count = if byte_number(number) == 64 {
                         let count = args[2].min(crate::MAX_WRITE as u64) as usize;
                         if count > 4096 {
-                            bytes.resize(count, 0);
+                            Linux::io_scratch(&mut bytes, count)?;
                             reader.read(args[1], &mut bytes).map_err(|_| Errno(14))?;
                         }
                         count

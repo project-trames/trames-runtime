@@ -104,7 +104,7 @@ impl<R: Clone + Default> PreparedPacket<R> {
                 if sending { Access::Read } else { Access::Write },
             )?;
             if sending {
-                bytes.resize(count, 0);
+                Linux::io_scratch(&mut bytes, count)?;
                 memory.read(a[1], &mut bytes).map_err(|_| Errno(14))?;
             }
             (vec![(a[1], count)], count)

@@ -413,7 +413,7 @@ impl Linux {
                 return Err(Errno(22));
             }
             Self::check(memory, a[1], a[2] as usize * 16, Access::Read)?;
-            vectors = Vec::with_capacity(a[2] as usize);
+            vectors = Self::io_parts(a[2] as usize)?;
             let mut remaining = Vfs::MAX_RW_COUNT;
             for i in 0..a[2] {
                 let (base, len) = Self::iovec_at(memory, a[1] + 16 * i)?;
@@ -491,7 +491,8 @@ impl Linux {
             return Err(Errno(9));
         }
         let bytes = if kind == FdKind::Stdin {
-            let mut bytes = vec![0; count];
+            let mut bytes = Vec::new();
+            Self::io_scratch(&mut bytes, count)?;
             if count != 0 {
                 let n = io
                     .poll_stdin(&mut bytes)
@@ -512,7 +513,7 @@ impl Linux {
             return Err(Errno(22));
         }
         Self::check_io_buffer(memory, a[1], a[2] as usize * 16, Access::Read)?;
-        let mut parts = Vec::new();
+        let mut parts = Self::io_parts(a[2] as usize)?;
         let mut total = 0usize;
         let mut requested = 0u64;
         for i in 0..a[2] {
@@ -610,6 +611,25 @@ impl Linux {
         }
         Ok(total)
     }
+    /// Reserve before reading user bytes or publishing a file operation.
+    /// Request only the missing capacity: a physically backed heap can have
+    /// space for the transfer without room for a geometrically grown buffer.
+    pub(crate) fn io_scratch(bytes: &mut Vec<u8>, size: usize) -> Result<()> {
+        if size > bytes.capacity() {
+            bytes
+                .try_reserve_exact(size - bytes.len())
+                .map_err(|_| Errno(12))?;
+        }
+        bytes.resize(size, 0);
+        Ok(())
+    }
+
+    pub(crate) fn io_parts<T>(count: usize) -> Result<Vec<T>> {
+        let mut parts = Vec::new();
+        parts.try_reserve_exact(count).map_err(|_| Errno(12))?;
+        Ok(parts)
+    }
+
     pub fn write(
         &mut self,
         a: [u64; 6],
@@ -627,7 +647,7 @@ impl Linux {
     ) -> Result<u64> {
         if self.vfs.regular_file_fd(a[0] as u32)? {
             let count = Self::file_scalar_count(memory, a, Access::Read, true)?;
-            bytes.resize(count, 0);
+            Self::io_scratch(bytes, count)?;
             memory.read(a[1], bytes).map_err(|_| Errno(14))?;
             return Ok(self.vfs.write(a[0] as u32, bytes)? as u64);
         }
@@ -668,7 +688,7 @@ impl Linux {
     ) -> Result<u64> {
         let count = a[2].min(MAX_WRITE as u64) as usize;
         Self::check(memory, a[1], count, Access::Read)?;
-        bytes.resize(count, 0);
+        Self::io_scratch(bytes, count)?;
         memory.read(a[1], bytes).map_err(|_| Errno(14))?;
         write(bytes)
     }
@@ -699,7 +719,7 @@ impl Linux {
         let access = if write { Access::Read } else { Access::Write };
         let count = Self::file_scalar_count(memory, a, access, regular)?;
         if write {
-            bytes.resize(count, 0);
+            Self::io_scratch(bytes, count)?;
             memory.read(a[1], bytes).map_err(|_| Errno(14))?;
             Ok(self.vfs.pwrite(a[0] as u32, bytes, a[3])? as u64)
         } else {
@@ -841,7 +861,7 @@ impl Linux {
             return Err(Errno(22));
         }
         Self::check(memory, a[1], a[2] as usize * 16, Access::Read)?;
-        let mut vectors = Vec::new();
+        let mut vectors = Self::io_parts(a[2] as usize)?;
         let mut total = 0usize;
         for index in 0..a[2] {
             let address = memory.read_u64(a[1] + index * 16).map_err(|_| Errno(14))?;
@@ -856,14 +876,7 @@ impl Linux {
             vectors.push((address, take));
             total += take;
         }
-        bytes.resize(total, 0);
-        let mut position = 0;
-        for &(address, count) in &vectors {
-            memory
-                .read(address, &mut bytes[position..position + count])
-                .map_err(|_| Errno(14))?;
-            position += count;
-        }
+        Self::gather_parts(memory, &vectors, total, bytes)?;
         Ok(vectors)
     }
     pub fn positioned_vector(
@@ -946,7 +959,7 @@ impl Linux {
         total: usize,
         bytes: &mut Vec<u8>,
     ) -> Result<()> {
-        bytes.resize(total, 0);
+        Self::io_scratch(bytes, total)?;
         let mut cursor = 0;
         for &(pointer, take) in parts {
             if take != 0 {
@@ -2198,6 +2211,24 @@ impl Linux {
 mod tests {
     use super::*;
     use trames_vfs::O_NONBLOCK;
+    #[test]
+    fn transfer_allocation_failure_preserves_scratch_and_allows_retry() {
+        let mut bytes = vec![1, 2, 3, 4];
+        let pointer = bytes.as_ptr();
+        Linux::io_scratch(&mut bytes, 2).unwrap();
+        assert_eq!(
+            Linux::gather_parts(&Memory::default(), &[], usize::MAX, &mut bytes),
+            Err(Errno(12))
+        );
+        assert_eq!(bytes, [1, 2]);
+        Linux::io_scratch(&mut bytes, 4).unwrap();
+        assert_eq!(bytes.as_ptr(), pointer);
+        assert_eq!(bytes, [1, 2, 0, 0]);
+        assert_eq!(Linux::io_parts::<(u64, usize)>(usize::MAX), Err(Errno(12)));
+        Linux::io_scratch(&mut bytes, 0).unwrap();
+        assert!(bytes.is_empty());
+    }
+
     #[test]
     fn zero_mapping_retains_write_access_after_close() {
         for (mode, flags, expected) in [(0, 1, Err(Errno(13))), (2, 1, Ok(0)), (0, 2, Ok(0))] {

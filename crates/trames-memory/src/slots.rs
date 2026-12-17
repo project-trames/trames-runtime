@@ -3,37 +3,99 @@
 use core::ops::{Index, IndexMut};
 use trames_shared::prelude::*;
 
-const CHUNK: usize = 256;
+// Hosted allocators can back contiguous virtual ranges with unrelated pages.
+// Keep their shift/mask lookup. On physically backed heaps split both leaves
+// and directories at page boundaries. Only the list of directories grows
+// contiguously, with one entry per several thousand frames.
+const PAGE: usize = crate::PAGE_SIZE as usize;
+const LEAVES: usize = PAGE / core::mem::size_of::<Vec<usize>>();
+pub(super) type Slots<T> = Table<T, { cfg!(target_os = "none") }>;
 
-#[derive(Clone)]
-pub(super) struct Slots<T> {
-    chunks: Vec<Vec<T>>,
+pub(super) struct Table<T, const PAGED: bool> {
+    first: Vec<Vec<T>>,
+    more: Vec<Vec<Vec<T>>>,
     len: usize,
 }
 
-impl<T> Slots<T> {
+impl<T, const PAGED: bool> Table<T, PAGED> {
+    const CHUNK: usize = {
+        let size = core::mem::size_of::<T>();
+        if !PAGED || size == 0 {
+            256
+        } else if size > PAGE {
+            1
+        } else {
+            PAGE / size
+        }
+    };
+
     pub(super) fn new() -> Self {
         Self {
-            chunks: Vec::new(),
+            first: Vec::new(),
+            more: Vec::new(),
             len: 0,
         }
     }
     pub(super) fn len(&self) -> usize {
         self.len
     }
-    pub(super) fn push(&mut self, value: T) {
-        if self.len.is_multiple_of(CHUNK) {
-            self.chunks.push(Vec::with_capacity(CHUNK));
+    pub(super) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    #[inline]
+    fn at(index: usize) -> (usize, usize, usize) {
+        let leaf = index / Self::CHUNK;
+        if PAGED {
+            (leaf / LEAVES, leaf % LEAVES, index % Self::CHUNK)
+        } else {
+            (0, leaf, index % Self::CHUNK)
         }
-        self.chunks.last_mut().unwrap().push(value);
+    }
+    #[inline]
+    fn directory(&self, group: usize) -> &[Vec<T>] {
+        if group == 0 {
+            &self.first
+        } else {
+            &self.more[group - 1]
+        }
+    }
+    #[inline]
+    fn directory_mut(&mut self, group: usize) -> &mut [Vec<T>] {
+        if group == 0 {
+            &mut self.first
+        } else {
+            &mut self.more[group - 1]
+        }
+    }
+    pub(super) fn push(&mut self, value: T) {
+        let (group, _, offset) = Self::at(self.len);
+        let dir = if group == 0 {
+            &mut self.first
+        } else {
+            if group > self.more.len() {
+                self.more.push(Vec::new());
+            }
+            &mut self.more[group - 1]
+        };
+        if offset == 0 {
+            if PAGED && dir.len() == dir.capacity() {
+                dir.reserve_exact(dir.len().max(4).min(LEAVES - dir.len()));
+            }
+            dir.push(Vec::with_capacity(Self::CHUNK));
+        }
+        dir.last_mut().unwrap().push(value);
         self.len += 1;
     }
     pub(super) fn pop(&mut self) -> Option<T> {
-        let chunk = self.chunks.last_mut()?;
+        let dir = self.more.last_mut().unwrap_or(&mut self.first);
+        let chunk = dir.last_mut()?;
         let value = chunk.pop();
         self.len -= 1;
         if chunk.is_empty() {
-            self.chunks.pop();
+            dir.pop();
+            if dir.is_empty() {
+                self.more.pop();
+            }
         }
         value
     }
@@ -47,53 +109,78 @@ impl<T> Slots<T> {
         }
     }
     pub(super) fn get(&self, index: usize) -> Option<&T> {
-        self.chunks.get(index / CHUNK)?.get(index % CHUNK)
+        let (g, c, i) = Self::at(index);
+        if index >= self.len {
+            return None;
+        }
+        self.directory(g)[c].get(i)
     }
     pub(super) fn get_mut(&mut self, index: usize) -> Option<&mut T> {
-        self.chunks.get_mut(index / CHUNK)?.get_mut(index % CHUNK)
+        let (g, c, i) = Self::at(index);
+        if index >= self.len {
+            return None;
+        }
+        self.directory_mut(g)[c].get_mut(i)
     }
     /// # Safety
     /// `index` must be below len, as established by the caller's live TLB.
     #[inline]
     pub(super) unsafe fn get_unchecked(&self, index: usize) -> &T {
-        unsafe {
-            self.chunks
-                .get_unchecked(index / CHUNK)
-                .get_unchecked(index % CHUNK)
-        }
+        let (g, c, i) = Self::at(index);
+        unsafe { self.directory(g).get_unchecked(c).get_unchecked(i) }
     }
     /// # Safety
     /// Same index contract as get_unchecked, with exclusive metadata ownership.
     #[inline]
     pub(super) unsafe fn get_unchecked_mut(&mut self, index: usize) -> &mut T {
+        let (g, c, i) = Self::at(index);
         unsafe {
-            self.chunks
-                .get_unchecked_mut(index / CHUNK)
-                .get_unchecked_mut(index % CHUNK)
+            self.directory_mut(g)
+                .get_unchecked_mut(c)
+                .get_unchecked_mut(i)
         }
     }
     pub(super) fn pair_mut(&mut self, first: usize, second: usize) -> (&mut T, &mut T) {
-        let a = first / CHUNK;
-        let b = second / CHUNK;
-        if a == b {
-            let [first, second] = self.chunks[a]
-                .get_disjoint_mut([first % CHUNK, second % CHUNK])
-                .unwrap();
-            (first, second)
+        let (a, x, i) = Self::at(first);
+        let (b, y, j) = Self::at(second);
+        if a != b {
+            let [left, right] = match (a, b) {
+                (0, b) => [&mut self.first, &mut self.more[b - 1]],
+                (a, 0) => [&mut self.more[a - 1], &mut self.first],
+                _ => self.more.get_disjoint_mut([a - 1, b - 1]).unwrap(),
+            };
+            (&mut left[x][i], &mut right[y][j])
+        } else if x != y {
+            let [left, right] = self.directory_mut(a).get_disjoint_mut([x, y]).unwrap();
+            (&mut left[i], &mut right[j])
         } else {
-            let [left, right] = self.chunks.get_disjoint_mut([a, b]).unwrap();
-            (&mut left[first % CHUNK], &mut right[second % CHUNK])
+            let [left, right] = self.directory_mut(a)[x].get_disjoint_mut([i, j]).unwrap();
+            (left, right)
         }
     }
     pub(super) fn iter(&self) -> impl Iterator<Item = &T> {
-        self.chunks.iter().flatten()
+        self.first
+            .iter()
+            .chain(self.more.iter().flatten())
+            .flatten()
     }
     pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
-        self.chunks.iter_mut().flatten()
+        self.first
+            .iter_mut()
+            .chain(self.more.iter_mut().flatten())
+            .flatten()
     }
 }
 
-impl<T: Clone> Slots<T> {
+// Preserve spare capacity in the final leaf on fork. Cloning Vec directly
+// could move already published slots on the next push.
+impl<T: Clone, const PAGED: bool> Clone for Table<T, PAGED> {
+    fn clone(&self) -> Self {
+        self.iter().cloned().collect()
+    }
+}
+
+impl<T: Clone, const PAGED: bool> Table<T, PAGED> {
     pub(super) fn resize(&mut self, len: usize, value: T) {
         while self.len > len {
             self.pop();
@@ -103,20 +190,20 @@ impl<T: Clone> Slots<T> {
         }
     }
 }
-impl<T> Index<usize> for Slots<T> {
+impl<T, const PAGED: bool> Index<usize> for Table<T, PAGED> {
     type Output = T;
     #[inline]
     fn index(&self, index: usize) -> &T {
         self.get(index).expect("slot index")
     }
 }
-impl<T> IndexMut<usize> for Slots<T> {
+impl<T, const PAGED: bool> IndexMut<usize> for Table<T, PAGED> {
     #[inline]
     fn index_mut(&mut self, index: usize) -> &mut T {
         self.get_mut(index).expect("slot index")
     }
 }
-impl<T> FromIterator<T> for Slots<T> {
+impl<T, const PAGED: bool> FromIterator<T> for Table<T, PAGED> {
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
         let mut slots = Self::new();
         for value in iter {
@@ -125,11 +212,19 @@ impl<T> FromIterator<T> for Slots<T> {
         slots
     }
 }
-impl<T> IntoIterator for Slots<T> {
+impl<T, const PAGED: bool> IntoIterator for Table<T, PAGED> {
     type Item = T;
-    type IntoIter = core::iter::Flatten<alloc::vec::IntoIter<Vec<T>>>;
+    type IntoIter = core::iter::Flatten<
+        core::iter::Chain<
+            alloc::vec::IntoIter<Vec<T>>,
+            core::iter::Flatten<alloc::vec::IntoIter<Vec<Vec<T>>>>,
+        >,
+    >;
     fn into_iter(self) -> Self::IntoIter {
-        self.chunks.into_iter().flatten()
+        self.first
+            .into_iter()
+            .chain(self.more.into_iter().flatten())
+            .flatten()
     }
 }
 
@@ -139,6 +234,7 @@ mod tests {
 
     #[test]
     fn growth_keeps_existing_slots_in_place_and_pairs_cross_chunks() {
+        const CHUNK: usize = Slots::<usize>::CHUNK;
         let mut slots: Slots<_> = (0..CHUNK).collect();
         let first = &slots[0] as *const usize;
         for value in CHUNK..CHUNK * 3 {
@@ -161,5 +257,59 @@ mod tests {
         clone.resize(CHUNK + 1, 7);
         assert_eq!(clone[CHUNK], 7);
         assert_eq!(slots.iter().copied().sum::<usize>(), (0..CHUNK * 3).sum());
+    }
+    #[test]
+    fn directory_growth_fork_and_retirement_preserve_dense_frame_indexes() {
+        // Non-power-of-two geometry, like the execution frame table.
+        type Record = [usize; 19];
+        type Table = super::Table<Record, true>;
+        let leaf = Table::CHUNK;
+        let group = leaf * LEAVES;
+        let len = group * 2 + leaf / 2;
+        let mut table: Table = (0..len).map(|i| [i; 19]).collect();
+        assert_eq!(table.more.len(), 2);
+        for directory in core::iter::once(&table.first).chain(&table.more) {
+            assert!(directory.capacity() * core::mem::size_of::<Vec<Record>>() <= PAGE);
+            for block in directory {
+                assert!(block.capacity() * core::mem::size_of::<Record>() <= PAGE);
+            }
+        }
+        let mut fork = table.clone();
+        let last = &fork[len - 1] as *const Record;
+        fork.push([len; 19]);
+        assert_eq!(last, &fork[len - 1] as *const Record);
+        for (a, b) in [
+            (0, leaf - 1),
+            (leaf, leaf - 1),
+            (group - 1, group),
+            (2 * group, 0),
+            (group, 2 * group),
+        ] {
+            let (first, second) = fork.pair_mut(a, b);
+            core::mem::swap(first, second);
+            // SAFETY: both slots belong to the live fork prefix.
+            unsafe {
+                assert_eq!(fork.get_unchecked(a), &[b; 19]);
+                assert_eq!(fork.get_unchecked(b), &[a; 19]);
+                *fork.get_unchecked_mut(a) = [a; 19];
+                *fork.get_unchecked_mut(b) = [b; 19];
+            }
+        }
+        assert_eq!(fork.get(usize::MAX), None);
+        assert!(fork.get_mut(len + 1).is_none());
+        assert_eq!(fork.swap_remove(group), [group; 19]);
+        assert_eq!(fork[group], [len; 19]);
+        assert_eq!(table[group], [group; 19]);
+        fork.resize(group, [0; 19]);
+        assert_eq!(fork.more.len(), 0);
+        assert!(fork.into_iter().enumerate().all(|(i, r)| r == [i; 19]));
+        for (i, v) in table.iter_mut().enumerate() {
+            v[0] = len - i;
+        }
+        for i in 1..=len {
+            assert_eq!(table.pop().unwrap()[0], i);
+        }
+        assert!(table.first.is_empty() && table.more.is_empty());
+        assert!(table.pop().is_none());
     }
 }

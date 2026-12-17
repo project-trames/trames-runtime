@@ -196,19 +196,35 @@ impl HardwareHistory {
             self.reset = HardwareMappingReset::OversizedChange;
             return;
         }
+        // Retire before appending. Growing the ring just to discard its
+        // oldest entry can double the allocation at the retention boundary.
+        while self.changes.len() >= HARDWARE_HISTORY_ENTRIES
+            || self.ranges + merged.len() > HARDWARE_HISTORY_RANGES
+        {
+            self.expire_front();
+        }
+        if self.changes.try_reserve(1).is_err() {
+            // This is only an incremental refresh cache. Never lose a middle
+            // generation: older observers must fall back to a full refresh.
+            // Leave room for more edits without retrying growth on every page.
+            self.reset = HardwareMappingReset::HistoryExpired;
+            if self.changes.is_empty() {
+                return;
+            }
+            for _ in 0..self.changes.len().div_ceil(2) {
+                self.expire_front();
+            }
+        }
         self.ranges += merged.len();
         self.changes.push_back(HardwareChange {
             before,
             ranges: merged,
         });
-        // Track the bounded journal's own capacity as entries are added/removed.
-        // Recounting every retained interval on every edit would make a longer
-        // history increase the cost of every joined-mm checkpoint.
-        while self.changes.len() > HARDWARE_HISTORY_ENTRIES || self.ranges > HARDWARE_HISTORY_RANGES
-        {
-            self.ranges -= self.changes.pop_front().unwrap().ranges.len();
-            self.reset = HardwareMappingReset::HistoryExpired;
-        }
+    }
+
+    fn expire_front(&mut self) {
+        self.ranges -= self.changes.pop_front().unwrap().ranges.len();
+        self.reset = HardwareMappingReset::HistoryExpired;
     }
 
     pub fn delta(
