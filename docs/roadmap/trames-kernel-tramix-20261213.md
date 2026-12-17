@@ -714,6 +714,8 @@
 
 **第三百九十七批进度**见 [原 Session 接管 io_uring](../validation/common-kernel-session-uring-20261217.md)。两种架构经原 Linux 调用层和 VFS 运行用户态环测试，删除旧 Guest 专用实现及映射、固定页分支。修复跨进程缓冲区组和匿名文件身份。HVF 和两种 KVM 各通过 12 项，WHPX 通过 11 项。Windows 稀疏文件的 KEEP_SIZE 仍不支持，链接取消和重提已验证。
 
+**第三百九十八批进度**见 [稀疏文件实际预留及跨部署恢复](../validation/common-kernel-session-reservation-20261217.md)。修复 Windows 私有盘 KEEP_SIZE。原 VFS 与设备共享预留、增长、截断和配额恢复。四个后端各通过 16 次四核启动。Windows 快照在 macOS Hosted 和 HVF 接续成功，旧监控器在预留释放后恢复读取。升级与回退须保留完整卷及可选的 reservations-v1 目录。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。

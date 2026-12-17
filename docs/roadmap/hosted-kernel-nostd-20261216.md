@@ -245,6 +245,8 @@
 
 [第 397 批](../validation/common-kernel-session-uring-20261217.md)。两种架构经原 Linux 调用层和 VFS 运行用户态环测试，删除旧 Guest 专用实现及映射、固定页分支。修复跨进程缓冲区组和匿名文件身份。HVF 和两种 KVM 各通过 12 项，WHPX 通过 11 项。Windows 稀疏文件的 KEEP_SIZE 仍不支持，链接取消和重提已验证。
 
+[第 398 批](../validation/common-kernel-session-reservation-20261217.md)。修复 Windows 私有盘 KEEP_SIZE。原 VFS 与设备共享预留、增长、截断和配额恢复。四个后端各通过 16 次四核启动。Windows 快照在 macOS Hosted 和 HVF 接续成功，旧监控器在预留释放后恢复读取。升级与回退须保留完整卷及可选的 reservations-v1 目录。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
