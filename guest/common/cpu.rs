@@ -88,6 +88,20 @@ impl ExecutionState for Space {
     fn invalidate_instructions(&self) {
         arch::sync_code();
     }
+    fn harvest_hardware_writes(&self, mark: &mut dyn FnMut(u64)) {
+        // Memory has joined *this mm*, including migrated tasks. Do not hold
+        // the slot guard during a walk. A dormant root can still describe an
+        // older mapping generation and must never report an old VA again.
+        for slot in &self.0 {
+            let Some(mut tables) = slot.take() else {
+                continue;
+            };
+            if core::mem::take(&mut tables.pending) {
+                tables.harvest(mark);
+            }
+            assert!(slot.replace(Some(tables)).is_none());
+        }
+    }
 }
 // Mirror just the populated descriptors. Keys are full virtual prefixes,
 // not truncated indices, so a single journal interval can cross every
@@ -158,6 +172,7 @@ type Root = Level<Level<Level<Leaves, 21>, 30>, 39>;
 pub(crate) struct Tables {
     root: Root,
     writes: HardwareWrites,
+    pending: bool,
     version: u64,
     publication: HardwarePublication,
 }
@@ -170,10 +185,54 @@ impl Tables {
         arch::init_root(&root.page);
         Ok(Self {
             root,
-            writes: HardwareWrites::default(),
+            writes: HardwareWrites::with_dirty_tracking(),
+            pending: false,
             version: view.hardware_view_version().0,
             publication: view.hardware_publication(),
         })
+    }
+    fn harvest(&self, mark: &mut dyn FnMut(u64)) {
+        use core::sync::atomic::AtomicU64;
+        let mut chunks = self.writes.tracked_chunks().peekable();
+        if chunks.peek().is_none() {
+            return;
+        }
+        // amd64 already switched CR3. On ARM a single CPU may still cache
+        // this detached ASID. Flush it before rearming any write faults.
+        self.quiesce();
+        for (base, mask) in chunks {
+            #[cfg(session_write_probe)]
+            let mark = &mut {
+                session::local().write_candidates.fetch_add(
+                    mask.iter().map(|w| w.count_ones() as usize).sum(),
+                    core::sync::atomic::Ordering::Relaxed,
+                );
+                |va| {
+                    session::local()
+                        .write_marks
+                        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    mark(va)
+                }
+            };
+            let leaves = self
+                .root
+                .children
+                .get(&(base >> 39))
+                .and_then(|l| l.children.get(&(base >> 30)))
+                .and_then(|l| l.children.get(&(base >> 21)))
+                .expect("tracked writer has a retained leaf table");
+            let page = leaves.page.pointer().cast::<AtomicU64>();
+            trames_execution::memory::dirty::harvest_chunk(
+                base,
+                mask,
+                |index| {
+                    // SAFETY: this detached, pinned 4 KiB table contains 512
+                    // aligned descriptors. No installers or walkers remain.
+                    arch::take_dirty(unsafe { &*page.add(index) })
+                },
+                mark,
+            );
+        }
     }
     fn synchronize(&mut self, view: &View) -> bool {
         let version = view.hardware_view_version().0;
@@ -221,6 +280,9 @@ impl Tables {
         );
         let leaves = self.root.descend(va)?.descend(va)?.descend(va)?;
         let slot = leaves.slot(va);
+        if !arch::HARDWARE_DIRTY && grant.write.as_ref().is_some_and(|w| w.needs_publication()) {
+            self.pending = true;
+        }
         self.writes.replace(va & !4095, grant.write);
         let previous = leaves.children.insert(va >> 12, grant.owner);
         // SAFETY: retain both byte owners until the local break-before-make
@@ -245,6 +307,9 @@ impl User {
             }
         };
         tables.writes.publish(view)?;
+        // A retained writable x86 PTE can change without faulting. On
+        // write-fault backends only a new grant can create a dirty leaf.
+        tables.pending |= arch::HARDWARE_DIRTY;
         tables.activate();
         session::entered();
         let result = self.execute(view, &mut tables, engine);

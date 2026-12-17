@@ -22,6 +22,23 @@ pub const FEATURES: Features = Features {
 pub const NAMES: &str = "fp asimd";
 pub const POINTER_IMPORTS: bool = true;
 pub const BRANCH: u64 = 3;
+pub const HARDWARE_DIRTY: bool = false;
+const READ_ONLY: u64 = 1 << 7;
+
+// No dependency on hardware dirty management. Only the first write fault
+// grants a tracked writable descriptor. After quiescence restore AP[2] so
+// the next store re-enters normal admission, including all COW checks.
+pub(crate) fn take_dirty(pte: &AtomicU64) -> Option<bool> {
+    let leaf = pte.load(Relaxed);
+    if leaf & 3 != 3 {
+        return None;
+    }
+    if leaf & READ_ONLY != 0 {
+        return Some(false);
+    }
+    pte.store(leaf | READ_ONLY, Relaxed);
+    Some(true)
+}
 pub fn init_root(_: &super::session::Page) {}
 pub fn detach() {
     // SAFETY: detach user translations before returning the mm to Session.
@@ -104,7 +121,7 @@ impl Tables {
             leaf |= 1 << 6;
         }
         if !writable {
-            leaf |= 1 << 7;
+            leaf |= READ_ONLY;
         }
         if !execute {
             leaf |= 1 << 54;

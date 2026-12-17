@@ -177,7 +177,7 @@ impl<P: TablePage + Send + Sync> SharedTables<P> {
         chunks: impl Iterator<Item = (u64, &'a [u64; 8])>,
         mark: &mut dyn FnMut(u64),
     ) {
-        const DIRTY: u64 = 1 << 6;
+        use trames_execution::memory::dirty::{harvest_chunk, take_x86_dirty};
         let mut changed = false;
         for (base, mask) in chunks {
             let guard = self.lock(base);
@@ -190,26 +190,12 @@ impl<P: TablePage + Send + Sync> SharedTables<P> {
                 Some(Mapping::Small { pt, .. }) => Some(pt),
                 _ => None,
             };
-            for (word, &bits) in mask.iter().enumerate() {
-                let mut pending = bits;
-                while pending != 0 {
-                    let index = word * 64 + pending.trailing_zeros() as usize;
-                    pending &= pending - 1;
-                    if let Some(pt) = table {
-                        let pte = entry(pt.as_ref(), index);
-                        let flags = pte.load(Ordering::Relaxed);
-                        if flags & 3 == 3 {
-                            if flags & DIRTY == 0 {
-                                continue;
-                            }
-                            pte.fetch_and(!DIRTY, Ordering::Relaxed);
-                            changed = true;
-                        }
-                    }
-                    // Unexpected missing/changed leaves are conservative.
-                    mark(base + index as u64 * PAGE_SIZE);
-                }
-            }
+            changed |= harvest_chunk(
+                base,
+                mask,
+                |index| take_x86_dirty(entry(table?.as_ref(), index)),
+                mark,
+            );
         }
         if changed {
             self.retire([]);

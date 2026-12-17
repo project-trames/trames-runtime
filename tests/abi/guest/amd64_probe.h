@@ -11,6 +11,7 @@ enum {
     nr_80 = 5, nr_84 = 277, nr_93 = 60, nr_101 = 35, // fstat, sync_file_range, exit, nanosleep
     nr_113 = 228, // clock_gettime
     nr_122 = 203, nr_123 = 204, // sched_setaffinity, sched_getaffinity
+    nr_168 = 309, // getcpu
     nr_129 = 62, nr_134 = 13, nr_135 = 14, nr_172 = 39, // kill, rt_sigaction, rt_sigprocmask, getpid
     nr_198 = 41, nr_199 = 53, nr_200 = 49, nr_201 = 50, nr_202 = 43, nr_203 = 42, nr_204 = 51,
     nr_211 = 46, nr_212 = 47, // sendmsg, recvmsg

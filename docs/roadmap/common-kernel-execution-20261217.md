@@ -1,6 +1,6 @@
 # Trames 通用内核执行架构与性能计划
 
-2026-12-17 · 第 414 批自省 · Runtime 基线 `9a7d24e8` · 开发分支 `codex/common-kernel` · E0 部分完成
+2026-12-17 · 第 414 批自省 · Runtime 基线 `9a7d24e8` · 开发分支 `codex/common-kernel` · E0、E1 部分完成
 
 **目标是让同一份 Linux 内核在 Guest 部署下更快。** 对同一硬件后端，普通系统调用、已授权匿名缺页、COW 和本地进程通信要取得可重复的收益。用户计算、多核扩展、设备吞吐、应用响应和尾延迟逐项检查，任何稳定退化都要解决。Hosted 自身也必须守住迁移前的性能和兼容性。
 
@@ -8,7 +8,11 @@
 
 ## 从哪里开始
 
-[第 415 批同机执行与 Firefox 基线](../validation/common-kernel-session-execution-20261217.md)已完成五对 WHPX 正式入口对照、独立采样及 HVF 原会话复现。按 E1 优先处理可写共享页的登记与撤销，单独验证 SIMD 和调度。E2 已开始审计 1 GiB 下的 fork 分配与回滚。迁移前 Hosted、原生 Linux、资源等价对照和真实窗口仍缺测。
+[第 415 批同机执行与 Firefox 基线](../validation/common-kernel-session-execution-20261217.md)完成五对 WHPX 正式入口对照、独立采样及 HVF 原会话复现。
+
+[第 416 批共享页写入采集](../validation/common-kernel-session-writes-20261217.md)。生产 Guest 复用写入登记和提交，amd64 与 Hosted 共用脏位处理，AArch64 在会合后重新设置写保护。WHPX 五对只换内核的 Firefox 图片完成中位数由 3,849 降至 1,056 ms。另五对同期 Guest 与 Hosted 分别为 1,107 与 1,472 ms，Guest 启动仍慢，未排除 Hosted 回退。1 GiB HVF 在进程创建和并行视图重建时均可因分配失败退出。
+
+**下一步**优先验证物理堆耗尽时的进程创建回滚和执行视图恢复，同时补旧新 Hosted 同机对照，拆分首次映射提交、共享页候选检查、调度与用户 SIMD。跨核共享页表和并发撤销仍未接入。迁移前 Hosted、原生 Linux、资源等价对照和真实窗口仍缺测。
 
 | 截至第 414 批的事实 | 对下一步的约束 |
 |---|---|

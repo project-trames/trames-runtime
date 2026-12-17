@@ -19,6 +19,8 @@ pub const FEATURES: X86_64Features = X86_64Features;
 pub const NAMES: &str = "fpu tsc msr pae cx8 cmov mmx fxsr sse sse2 syscall nx lm";
 pub const POINTER_IMPORTS: bool = false;
 pub const BRANCH: u64 = 7;
+pub const HARDWARE_DIRTY: bool = true;
+pub(crate) use trames_execution::memory::dirty::take_x86_dirty as take_dirty;
 const BOOT: u64 = 0x2000;
 
 pub(super) fn index() -> usize {

@@ -6,6 +6,50 @@ extern crate alloc;
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+/// Inspect only registered 4 KiB writers within one 2 MiB leaf table.
+/// All hardware users have joined. A lost descriptor is conservatively
+/// published, but does not by itself require a new TLB generation.
+/// The caller must invalidate any cleared entries before re-entry.
+#[inline]
+pub fn harvest_chunk(
+    base: u64,
+    mask: &[u64; 8],
+    mut inspect: impl FnMut(usize) -> Option<bool>,
+    mark: &mut dyn FnMut(u64),
+) -> bool {
+    let mut changed = false;
+    for (word, &bits) in mask.iter().enumerate() {
+        let mut pending = bits;
+        while pending != 0 {
+            let index = word * 64 + pending.trailing_zeros() as usize;
+            pending &= pending - 1;
+            match inspect(index) {
+                Some(false) => continue,
+                Some(true) => changed = true,
+                None => {}
+            }
+            mark(base + (index as u64) * 4096);
+        }
+    }
+    changed
+}
+
+/// amd64 Hosted and Guest share the same present/writable/D test. Only the
+/// owner of the detached or joined page table may consume the hardware bit.
+#[inline]
+pub fn take_x86_dirty(pte: &AtomicU64) -> Option<bool> {
+    const DIRTY: u64 = 1 << 6;
+    let flags = pte.load(Relaxed);
+    if flags & 3 != 3 {
+        return None;
+    }
+    if flags & DIRTY == 0 {
+        return Some(false);
+    }
+    pte.fetch_and(!DIRTY, Relaxed);
+    Some(true)
+}
+
 pub struct DirtyPages {
     words: Box<[AtomicU64]>,
     hardware: Box<[AtomicU64]>,
@@ -191,6 +235,38 @@ impl DirtyPages {
 mod tests {
     use super::*;
     use alloc::vec::Vec;
+
+    #[test]
+    fn joined_leaf_scan_rearms_only_registered_writers_and_keeps_other_bits() {
+        let mut ptes = [const { AtomicU64::new(0) }; 512];
+        let flags = (1 << 63) | 0x1234_5027;
+        let dirty = 1 << 6;
+        for pte in &mut ptes {
+            *pte.get_mut() = flags | dirty;
+        }
+        let mut mask = [0u64; 8];
+        mask[0] = 1 | (1 << 63);
+        mask[1] = 1;
+        mask[7] = 1 << 63;
+        let base = 1 << 40;
+        let mut seen = Vec::new();
+        let mut scan = || {
+            seen.clear();
+            let changed = harvest_chunk(base, &mask, |i| take_x86_dirty(&ptes[i]), &mut |va| {
+                seen.push((va - base) / 4096);
+            });
+            (changed, seen.clone())
+        };
+        assert_eq!(scan(), (true, alloc::vec![0, 63, 64, 511]));
+        assert_eq!(ptes[511].load(Relaxed), flags);
+        assert_eq!(ptes[1].load(Relaxed), flags | dirty);
+        assert_eq!(scan(), (false, Vec::new()));
+        ptes[64].fetch_or(dirty, Relaxed);
+        assert_eq!(scan(), (true, alloc::vec![64]));
+        ptes[0].store(0, Relaxed);
+        ptes[511].store(flags & !2, Relaxed);
+        assert_eq!(scan(), (false, alloc::vec![0, 511]));
+    }
     #[test]
     fn sparse_and_flat_joins_retry_exact_suffix_across_word_boundaries() {
         for size in [4096, 4097, 1 << 20] {
