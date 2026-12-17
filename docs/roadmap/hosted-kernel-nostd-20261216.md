@@ -247,6 +247,8 @@
 
 [第 398 批](../validation/common-kernel-session-reservation-20261217.md)。修复 Windows 私有盘 KEEP_SIZE。原 VFS 与设备共享预留、增长、截断和配额恢复。四个后端各通过 16 次四核启动。Windows 快照在 macOS Hosted 和 HVF 接续成功，旧监控器在预留释放后恢复读取。升级与回退须保留完整卷及可选的 reservations-v1 目录。
 
+[第 399 批](../validation/common-kernel-session-code-20261217.md)。原 Session 在 HVF、amd64 KVM 和 WHPX 上运行完整 code-server 4.141.0 发行包，通过服务、终端、SQLite 和重启读回。共用 io_uring 的 epoll 控制和 VFS 句柄复用。WHPX 最终安装及版本查询 10.531 秒，IPv4 服务全程 8.420 秒。ARM64 嵌套 KVM 性能异常，桌面交互与 Hosted 对照仍待验收。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
