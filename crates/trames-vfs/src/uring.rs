@@ -385,7 +385,7 @@ pub struct UringPreparation {
     account: Option<Arc<Account>>,
     limits: MemoryResourceLimits,
     layout: UringLayout,
-    open: Option<OpenDescription>,
+    open_id: u64,
     reservation: Option<fd_table::ReservedFd>,
     pages: mapped::UringPages,
     resources: CgroupResourceContext,
@@ -418,15 +418,11 @@ impl UringPreparation {
             ownership: self.ownership.clone(),
         });
         self.layout.initialize(ring.as_ref());
-        let mut open = self.open.take().expect("unpublished ring");
-        let shared = Arc::get_mut(&mut open.shared).unwrap();
-        shared.kind = FdKind::Anonymous;
-        shared.control = Some(events::SharedControl::Uring(ring.clone()));
-        open.anonymous = Some(events::Anonymous::Uring(ring.clone()));
-        let descriptor = Descriptor {
-            open: OpenHandle::new(open),
-            cloexec: true.into(),
-        };
+        let descriptor = events::anonymous_descriptor(
+            self.open_id,
+            O_CLOEXEC,
+            events::Anonymous::Uring(ring.clone()),
+        );
         Ok(Some((
             PreparedDescriptor {
                 reservation: self.reservation.take().unwrap(),
@@ -740,14 +736,10 @@ impl Vfs {
             .as_ref()
             .map_or_else(|| self.shared_files(), |q| q.files.clone());
         let reservation = files.reserve()?;
-        let open = self.memfd_open(b"io_uring", 1)?;
-        let file = Self::shared_file_open(&open)?;
-        if ring_bytes + sqe_bytes > self.file_size_limit.get() {
-            return Err(Errno(27));
-        }
-        file.set_len((ring_bytes + sqe_bytes) as usize)
-            .map_err(storage::host_errno)?;
-        let pages = mapped::uring_pages(open.node.as_ref().unwrap(), ring_bytes + sqe_bytes)?;
+        // The ring is an anonymous descriptor. Its internal shared pages
+        // are neither a user file nor subject to RLIMIT_FSIZE.
+        let budget = self.fs.borrow().shared_budget.clone();
+        let pages = mapped::uring_pages(budget, ring_bytes + sqe_bytes)?;
         // Only ring creation consults the per-environment user index.
         // Pin and final unpin use the original user's atomic page counter.
         let account = if self.credentials.has_cap(capabilities::IPC_LOCK) {
@@ -760,7 +752,7 @@ impl Vfs {
             account,
             limits: self.memory_resource_limits.clone(),
             layout,
-            open: Some(open),
+            open_id: self.open_id(),
             resources: CgroupResourceContext::capture(),
             reservation: Some(reservation),
             pages,
@@ -1075,6 +1067,35 @@ mod preparation_resource_tests {
         }
         fn writeback(&self, _: &Arc<MemoryCgroup>, _: usize) -> Option<Arc<PageWait>> {
             Some(self.0.clone())
+        }
+    }
+    #[test]
+    fn anonymous_ring_pages_keep_their_identity_after_close_and_reuse() {
+        let mut v = Vfs::default();
+        v.file_size_limit.set(1);
+        let (fd, _) = v.uring_create(2, 4).unwrap();
+        let stat = v.stat_fd(fd).unwrap();
+        let inode = u64::from_le_bytes(stat[8..16].try_into().unwrap());
+        assert_eq!(u32::from_le_bytes(stat[16..20].try_into().unwrap()), 0o600);
+        assert_eq!(v.seek(fd, 0, 0), Err(Errno(29)));
+        assert!(v.shared_file(fd).is_err());
+        let pages = [0, 0x8000000, 0x10000000].map(|offset| {
+            v.mapping_pages(fd, offset, 4096, true, true)
+                .unwrap()
+                .remove(0)
+        });
+        v.close(fd).unwrap();
+        let (next, _) = v.uring_create(2, 4).unwrap();
+        assert_eq!(next, fd);
+        assert_ne!(&v.stat_fd(next).unwrap()[8..16], &stat[8..16]);
+        for page in pages {
+            let info = page.proc_file().unwrap();
+            assert_eq!(
+                info.device,
+                u64::from_le_bytes(stat[..8].try_into().unwrap())
+            );
+            assert_eq!(info.inode, inode);
+            assert_eq!(&*info.path, b"anon_inode:[io_uring]");
         }
     }
     #[test]

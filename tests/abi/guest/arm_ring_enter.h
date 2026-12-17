@@ -47,6 +47,10 @@ static int enter_tests(void){
 
     word previous=0, blocked=1UL<<9, empty=0, after=0;
     word action[4]={(word)enter_handler,0,0,0},old[4]={0};
+#ifdef __x86_64__
+    action[1]=0x04000000; // SA_RESTORER
+    action[2]=(word)restore_rt;
+#endif
     check(!four(134,10,action,old,8));
     check(!four(135,2,&blocked,&previous,8));
     arg=(struct enter_arg){.mask=(word)&empty,.size=8,.timeout=(word)&delay};

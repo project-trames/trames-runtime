@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Path resolution and open file creation precede publication into the
-//! process table or a ring. Storage and FIFO waits own the unexposed slot.
+//! process table. Storage and FIFO waits own the unexposed slot.
 use super::*;
 
 pub(super) enum Prepared {

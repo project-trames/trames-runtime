@@ -4,6 +4,8 @@ use super::*;
 use core::time::Duration;
 use trames_shared::time::Instant;
 
+pub(super) const URING_NAME: &[u8] = b"anon_inode:[io_uring]";
+
 pub(super) enum Anonymous {
     Userfault(Arc<trames_memory::userfault::UserfaultFile>),
     Perf(Arc<perf::Event>),
@@ -138,7 +140,7 @@ impl Anonymous {
             Self::Pid(_) => b"anon_inode:[pidfd]",
             Self::FsContext(_) => b"anon_inode:[fscontext]",
             Self::Sync(_) => b"anon_inode:[sync_file]",
-            Self::Uring(_) => b"anon_inode:[io_uring]",
+            Self::Uring(_) => URING_NAME,
             Self::Bpf(_) => b"anon_inode:bpf-prog",
             Self::Inotify(_) => b"anon_inode:inotify",
             Self::Signal(_) => b"anon_inode:[signalfd]",

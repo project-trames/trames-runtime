@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Provided buffer groups. The ring owns metadata and serializes transitions.
-//! Only descriptor pages are retained. Data addresses belong to the submitter.
+//! Only descriptor pages are retained. A group may be populated and
+//! consumed by different processes sharing a ring. Its numeric data
+//! addresses are resolved by the worker in the submitting request's mm.
 use super::{Errno, Result, UringSqe};
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -107,7 +109,6 @@ enum Source<M> {
 }
 pub struct Group<M> {
     pub identity: u64,
-    owner: u64,
     source: Source<M>,
 }
 impl<M> Group<M> {
@@ -216,18 +217,17 @@ impl<M> Pools<M> {
         self.busy.remove(&key);
         (self.contended.remove(&key), self.retired.remove(&key))
     }
-    fn insert(&mut self, id: u16, owner: u64, source: Source<M>) {
+    fn insert(&mut self, id: u16, source: Source<M>) {
         self.next = self.next.wrapping_add(1);
         self.groups.insert(
             id,
             Group {
                 identity: self.next,
-                owner,
                 source,
             },
         );
     }
-    pub fn manage(&mut self, s: &UringSqe, owner: u64) -> Result<i32> {
+    pub fn manage(&mut self, s: &UringSqe) -> Result<i32> {
         validate(s, |_, _| true)?;
         let id = s.buffer_group();
         let count = s.fd() as u32;
@@ -235,7 +235,7 @@ impl<M> Pools<M> {
             return Err(Errno(16));
         }
         if s.opcode() == 31 && !self.groups.contains_key(&id) {
-            self.insert(id, owner, Source::Classic(Classic::default()));
+            self.insert(id, Source::Classic(Classic::default()));
         }
         let group = self.groups.get_mut(&id).ok_or(Errno(2))?;
         let Source::Classic(c) = &mut group.source else {
@@ -244,15 +244,11 @@ impl<M> Pools<M> {
         if s.opcode() == 32 {
             return Ok(c.remove(count));
         }
-        if c.count != 0 && group.owner != owner {
-            return Err(Errno(17));
-        }
         let accepted = count.min(u32::from(u16::MAX) - c.count);
         if accepted == 0 {
             return Err(Errno(75));
         }
         c.runs.try_reserve(1).map_err(|_| Errno(12))?;
-        group.owner = owner;
         c.runs.push_back(Run {
             first: Buffer {
                 address: s.address(),
@@ -268,7 +264,6 @@ impl<M> Pools<M> {
     pub fn register<E: From<Errno>>(
         &mut self,
         bytes: &[u8; 40],
-        owner: u64,
         allocate: impl FnOnce(Allocation) -> core::result::Result<M, E>,
     ) -> core::result::Result<(), E> {
         let id = u16::from_le_bytes(bytes[12..14].try_into().unwrap());
@@ -300,7 +295,6 @@ impl<M> Pools<M> {
         })?;
         self.insert(
             id,
-            owner,
             Source::Ring {
                 memory,
                 head: 0,
@@ -349,11 +343,8 @@ impl<M> Pools<M> {
 }
 
 impl<M: Descriptors> Pools<M> {
-    pub fn select(&mut self, id: u16, owner: u64) -> Result<(u64, Buffer)> {
+    pub fn select(&mut self, id: u16) -> Result<(u64, Buffer)> {
         let g = self.groups.get(&id).ok_or(Errno(105))?;
-        if g.owner != owner {
-            return Err(Errno(14));
-        }
         if self.busy.contains(&g.identity) {
             return Err(Errno(16));
         }
@@ -453,29 +444,25 @@ mod tests {
         let mut pools = Pools::<Empty>::default();
         for id in 0..=u16::MAX {
             let add = command(31, BIDS, id, 0, 0x1000, 32);
-            assert_eq!(pools.manage(&add, 1), Ok(0));
+            assert_eq!(pools.manage(&add), Ok(0));
             assert_eq!(pools[&id].slots(), 65535);
         }
         assert_eq!(
-            pools.manage(&command(31, 1, 65535, 0, 0, 1), 1),
+            pools.manage(&command(31, 1, 65535, 0, 0, 1)),
             Err(Errno(75))
         );
-        assert_eq!(
-            pools.manage(&command(32, 65536, 65535, 0, 0, 0), 1),
-            Ok(65535)
-        );
+        assert_eq!(pools.manage(&command(32, 65536, 65535, 0, 0, 0)), Ok(65535));
         assert_eq!(pools[&0].slots(), 65535);
         assert_eq!(pools[&65535].slots(), 0);
     }
     #[test]
     fn classic_fifo_crosses_runs_with_original_stride_and_partial_capacity() {
         let mut p = Pools::<Empty>::default();
-        p.manage(&command(31, 65532, 3, 0, 0x1200, 1), 1).unwrap();
-        p.manage(&command(31, 4, 3, 65532, 0x3300, u32::MAX), 1)
+        p.manage(&command(31, 65532, 3, 0, 0x1200, 1)).unwrap();
+        p.manage(&command(31, 4, 3, 65532, 0x3300, u32::MAX))
             .unwrap();
-        assert_eq!(p.manage(&command(32, 65533, 3, 0, 0, 0), 1), Ok(65533));
-        assert_eq!(p.select(3, 2), Err(Errno(14)));
-        let (key, b) = p.select(3, 1).unwrap();
+        assert_eq!(p.manage(&command(32, 65533, 3, 0, 0, 0)), Ok(65533));
+        let (key, b) = p.select(3).unwrap();
         assert_eq!(
             b,
             Buffer {
@@ -484,13 +471,13 @@ mod tests {
                 id: 65533
             }
         );
-        assert_eq!(p.select(3, 1), Err(Errno(16)));
+        assert_eq!(p.select(3), Err(Errno(16)));
         p.contend([key]);
         assert_eq!(p.commit(3, key, b, Ok(1)), 1 | (65533 << 16));
         assert!(p.release(key).0);
         assert_eq!(p[&3].slots(), 1);
-        assert_eq!(p.manage(&command(32, BIDS, 3, 0, 0, 0), 1), Ok(1));
-        assert_eq!(p.select(3, 1), Err(Errno(105)));
+        assert_eq!(p.manage(&command(32, BIDS, 3, 0, 0, 0)), Ok(1));
+        assert_eq!(p.select(3), Err(Errno(105)));
     }
     #[test]
     fn buffer_validation_order_and_empty_classic_conversion() {
@@ -513,18 +500,18 @@ mod tests {
         );
         let mut p = Pools::<Empty>::default();
         let add = command(31, 1, 0, 65535, 0x1000, 1);
-        p.manage(&add, 7).unwrap();
+        p.manage(&add).unwrap();
         let mut reg = [0; 40];
         reg[8..12].copy_from_slice(&32768u32.to_le_bytes());
         reg[14] = 3;
-        assert_eq!(p.register::<Errno>(&reg, 7, |_| panic!()), Err(Errno(17)));
-        assert_eq!(p.manage(&command(32, 1, 0, 0, 0, 0), 7), Ok(1));
-        p.register::<Errno>(&reg, 7, |a| {
+        assert_eq!(p.register::<Errno>(&reg, |_| panic!()), Err(Errno(17)));
+        assert_eq!(p.manage(&command(32, 1, 0, 0, 0, 0)), Ok(1));
+        p.register::<Errno>(&reg, |a| {
             assert!(matches!(a, Allocation::Map { size: 524288 }));
             Ok(Empty)
         })
         .unwrap();
-        assert_eq!(p.manage(&add, 7), Err(Errno(22)));
+        assert_eq!(p.manage(&add), Err(Errno(22)));
         assert!(matches!(p.unregister(&reg), Err(Errno(22))));
         reg[14] = 0;
         assert!(p.unregister(&reg).unwrap().is_some());

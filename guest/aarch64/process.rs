@@ -14,7 +14,7 @@ mod resources;
 pub(crate) use resources::check_birth;
 pub mod seccomp;
 mod signals;
-pub use resources::{limits, locked, nofile, stack_limit};
+pub use resources::{limits, nofile, stack_limit};
 use signals::Signals;
 pub use signals::{
     boundary, broken_pipe, fault, interruptible, poll_mask, restart, restore_on_return,

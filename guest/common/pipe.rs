@@ -226,10 +226,6 @@ impl Opening {
 }
 
 impl Files {
-    pub(super) fn fifo_ready(slot: &Slot, epoch: u64) -> bool {
-        let end = slot.open.fifo().unwrap();
-        end.pipe.borrow().data.open_ready(end.reader, epoch)
-    }
     pub(super) fn open_fifo(&mut self, id: usize, flags: u32) -> Result<opening::Prepared, u32> {
         let key = (self.device(id), self.root.number(id));
         // Poll registrations can outlive the last open file. In that
@@ -319,9 +315,6 @@ pub(super) struct Pair {
     ticket: Reservation<2>,
 }
 impl Pair {
-    pub(super) fn cancel(self, files: &mut Files, task: usize) {
-        files.table.issuing(task).cancel(self.ticket);
-    }
     pub(super) fn publish(self, files: &mut Files, at: u64) -> ResultCode {
         let [r, w] = self.ticket.numbers();
         let pair = u64::from(r) | (u64::from(w) << 32);

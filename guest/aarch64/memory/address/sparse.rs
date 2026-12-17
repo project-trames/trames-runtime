@@ -279,23 +279,6 @@ pub(super) fn reset(id: usize) {
     s.files = Files::default();
 }
 
-pub(super) fn file_pin(va: u64) -> Option<Frame> {
-    active(|s| s.files.get(va)?.frame(va).cloned())
-}
-fn fork_copy(pte: u64) -> bool {
-    let frame = pte & FRAME;
-    pte & SHMEM == 0 && frame != ZERO && !volume(frame) && frames::pinned(frame)
-}
-pub(super) fn fork_copies() -> usize {
-    let mut count = 0;
-    for window in WINDOWS {
-        tables::walk(owner_id(), window, false, |_, _, pte| {
-            count += usize::from(fork_copy(pte))
-        });
-    }
-    count
-}
-
 pub(super) fn fork(child: usize) {
     let parent = owner_id();
     // SAFETY: the inactive child has a separate root and no live
@@ -315,10 +298,7 @@ pub(super) fn fork(child: usize) {
         for window in WINDOWS {
             tables::walk(parent, window, false, |va, ptr, mut pte| {
                 let frame = pte & FRAME;
-                if fork_copy(pte) {
-                    // Preserve software flags and protection on hidden leaves.
-                    pte = (pte & !FRAME) | frames::duplicate(frame);
-                } else if frame != ZERO && !volume(frame) {
+                if frame != ZERO && !volume(frame) {
                     frames::retain(frame);
                     if pte & 1 != 0 && pte & crate::memory::RO == 0 && pte & SHMEM == 0 {
                         pte |= crate::memory::RO;
@@ -537,7 +517,7 @@ pub(super) fn admit(va: u64, access: Access, major: bool) -> bool {
             return false;
         };
         let frame = if let Some(object) = object {
-            let Some(pin) = object.pin(file.unwrap().shared_offset(aligned)) else {
+            let Some(pin) = object.pin(file.unwrap().offset(aligned)) else {
                 return false;
             };
             if private {
@@ -588,7 +568,7 @@ pub(super) fn shared_word(va: u64) -> Option<(u64, u64, u64)> {
         if let Some(frame) = r.frame(va) {
             Some((1, frame.inode(), offset))
         } else if let Some(obj) = r.object() {
-            Some((3, obj.inode, r.shared_offset(va)))
+            Some((3, obj.inode, r.offset(va)))
         } else if !r.beyond(va) {
             Some((4, r.archive_page(va).as_ptr() as u64 - offset, offset))
         } else {
@@ -785,10 +765,7 @@ pub(super) fn edit(
         }
         let mut change = None;
         let rights = match op {
-            AnonymousEdit::Discard => {
-                s.files.discard_rings(start..end)?;
-                None
-            }
+            AnonymousEdit::Discard => None,
             AnonymousEdit::Unmap => {
                 change = s.files.prepare(start..end, None)?;
                 pages::names::changing(start..end, || s.change(start..end, Change::Unmap))?;

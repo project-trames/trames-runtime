@@ -233,7 +233,7 @@ impl<R: Operation, F, D> Execution<'_, R, F, D> {
         Some(match s.opcode() {
             0 if s.op_flags() == 0 => Ok((0, true)),
             0 => Err(Errno(22)),
-            31 | 32 => self.provided.manage(s, r.owner).map(|n| (n, true)),
+            31 | 32 => self.provided.manage(s).map(|n| (n, true)),
             11 | 15 => self.timer(r, clock, retired),
             7 if s.length() != 0 => self.update_poll(r),
             12 if s.op_flags() & 2 != 0 => self.update_timer(r, clock),

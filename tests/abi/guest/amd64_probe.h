@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Numbers in the shared freestanding probes use Linux asm-generic.
+// Bind constants at compile time so an unmapped syscall fails the build.
+enum {
+    nr_19 = 290, nr_20 = 291, nr_21 = 233, nr_22 = 281, // eventfd2, epoll
+    nr_23 = 32, nr_25 = 72, nr_29 = 16, nr_33 = 259, // dup, fcntl, ioctl, mknodat
+    nr_44 = 138, nr_56 = 257, nr_57 = 3, nr_59 = 293, // fstatfs, openat, close, pipe2
+    nr_62 = 8, nr_63 = 0, nr_64 = 1, nr_65 = 19, nr_66 = 20, nr_67 = 17,
+    nr_73 = 271, nr_76 = 275, nr_77 = 276, nr_78 = 267, // ppoll, splice, tee, readlinkat
+    nr_80 = 5, nr_47 = 285, nr_84 = 277, nr_93 = 60, nr_101 = 35, // fstat, fallocate, sync_file_range, exit, nanosleep
+    nr_129 = 62, nr_134 = 13, nr_135 = 14, nr_172 = 39, // kill, rt_sigaction, rt_sigprocmask, getpid
+    nr_198 = 41, nr_199 = 53, nr_200 = 49, nr_201 = 50, nr_202 = 43, nr_203 = 42, nr_204 = 51,
+    nr_215 = 11, nr_220 = 56, nr_222 = 9, nr_226 = 10, nr_233 = 28,
+    nr_260 = 61, nr_261 = 302, nr_279 = 319, // wait4, prlimit64, memfd_create
+    nr_425 = 425, nr_426 = 426, nr_427 = 427, nr_437 = 437,
+};
+static inline long amd64_call(long n, word a, word b, word c, word d, word e, word f) {
+    register word r10 asm("r10") = d, r8 asm("r8") = e, r9 asm("r9") = f;
+    asm volatile("syscall" : "+a"(n)
+                 : "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9)
+                 : "rcx", "r11", "memory", "cc");
+    return n;
+}
+#define svc(n,...) amd64_call(nr_##n,__VA_ARGS__)
+extern void restore_rt(void);

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Run on the --ring-probe image. EL1 creates nine inherited descriptions.
-#include "arm_probe.h"
+// Exercise public Linux syscalls. The parent passes real rings to a child.
+#include "arm_ring_check.h"
 #include "arm_ring_map.h"
 #include "arm_ring_abi.h"
 #include "arm_ring_enter.h"
@@ -22,7 +22,12 @@ static int inspect(int fd){
     static char buf[16384];
     static const char name[]="anon_inode:[io_uring]";
     word stat[32];
-    check(!call(80,fd,stat,0) && (unsigned)stat[2]==0600);
+#ifdef __x86_64__
+    const int mode=3;
+#else
+    const int mode=2;
+#endif
+    check(!call(80,fd,stat,0) && (unsigned)stat[mode]==0600);
     check(!call(44,fd,stat,0) && stat[0]==0x09041934);
     check(call(62,fd,0,0)==-29 && call(63,fd,stat,4)==-22 && call(64,fd,stat,4)==-22);
     check(four(78,-100,"/proc/self/fd/3",buf,128)==sizeof(name)-1);
@@ -41,14 +46,19 @@ static int inspect(int fd){
     check(hits==6); // four queue views plus two descriptor aliases
     return 0;
 }
+static struct params layouts[9];
 static int exercise(unsigned i) {
     int fd=3+i;
     unsigned n=i==8?32768:256, flags=i==8?3:i, cq=2*n;
     word sqe=flags&1?128:64, cqe=flags&2?32:16;
-    word first=128+(flags&4?0:n*4);
-    word len=page(first+cqe*cq), data=n*sqe;
+    struct params *layout=&layouts[i];
+    check(layout->sq==n && layout->cq==cq);
+    word first=layout->c.dropped_or_cqes;
+    word last=first+cqe*cq, array=layout->s.array_or_flags;
+    if(array && array+n*4>last)last=array+n*4;
+    word len=page(last), data=n*sqe;
     check(call(25,fd,1,0)==1 && call(25,fd,3,0)==2);
-    int maps=ring_mappings(fd,4);
+    int maps=ring_mappings(fd,layout->s.tail);
     if(maps)return maps;
     // Long reservations exercise sparse placement. Only the inserted
     // prefix is accessible and the excess must never alias the next region.
@@ -57,7 +67,7 @@ static int exercise(unsigned i) {
     long b=map(0,large,1,fd,0x8000000);
     long x=map(0,data+4096,1,fd,0x10000000);
     long y=map(0,large,1,fd,0x10000000);
-    check(a>0 && x>0 && a<(1L<<32) && x<(1L<<32) && b>(1L<<32) && y>(1L<<32));
+    check(a>0 && x>0 && b>0 && y>0 && a!=b && x!=y);
     if(i==0){
         int rc=inspect(fd);
         if(rc)return rc;
@@ -65,37 +75,57 @@ static int exercise(unsigned i) {
     check(call(226,a,4096,5)==-13 && call(226,b,4096,5)==-13);
     long priv=map(0,large,2,fd,0);
     check(priv>0);
-    write32(priv+4,101);
-    check(read32(a+4)==0 && read32(priv+4)==101);
+    write32(priv+layout->s.tail,101);
+    check(read32(a+layout->s.tail)==0 && read32(priv+layout->s.tail)==101);
     check(!unmap(priv,large));
     int p[2];
     check(!call(59,p,0,0));
     check(call(64,p[1],a+len,4)==-14 && call(64,p[1],b+len,4)==-14);
     check(call(64,p[1],x+data,4)==-14 && call(64,p[1],y+data,4)==-14);
+    // Fill and wrap the real CQ. The final write consumes a real pipe
+    // description. A failed read wraps to slot zero with EBADF.
+    if(array)for(unsigned j=0;j<n;j++)write32(a+array+4*j,j);
+    write32(a+layout->s.tail,n);
+    check(six(426,fd,n,n,1,0,0)==n && read32(b+layout->c.tail)==n);
+    write32(a+layout->c.head,n);
+    char bytes[42]={0};
+    struct ring_op *op=(void*)(x+data-sqe);
+    *op=(struct ring_op){.op=23,.fd=p[1],.addr=(word)bytes,.len=42,.data=0xace0+i};
+    write32(a+layout->s.tail,cq);
+    check(six(426,fd,n,n,1,0,0)==n && read32(a+layout->c.tail)==cq);
+    check(call(63,p[0],bytes,42)==42);
     closefd(p[0]);closefd(p[1]);
-    check(read32(a+12)==n && read32(b+72)==cq-1 && read32(a+68)==cq+1);
+    *(struct ring_op*)x=(struct ring_op){.op=22,.fd=-1,.len=1,.addr=(word)bytes,.data=7};
+    write32(b+layout->s.tail,cq+1);
+    check(six(426,fd,1,n+1,1,0,0)==1);
+    check(read32(a+layout->s.count)==n && read32(b+layout->c.mask)==cq-1 && read32(a+layout->c.tail)==cq+1);
     word *end=(word *)(b+first+(cq-1)*cqe);
     check(end[0]==0xace0+i && end[1]==42);
     check(read32(a+first)==7 && (int)read32(a+first+8)==-9);
     if(cqe==32)check(!end[2] && !end[3]);
     check(read32(y+data-sqe+32)==0xace0+i);
     check(ready(fd,0x145));
-    write32(b+64,cq+1);
-    check(read32(a+64)==cq+1 && ready(fd,0x104));
-    write32(a+4,n);
+    write32(b+layout->c.head,cq+1);
+    check(read32(a+layout->c.head)==cq+1 && ready(fd,0x104));
+    write32(a+layout->s.tail,cq+1+n);
     check(ready(fd,0));
     int ep=call(20,0,0,0);
-    struct event e={.mask=4,.data=123};
+    struct event e={.mask=5,.data=123};
     check(ep>=0 && !ctl(ep,1,fd,&e) && !wait(ep,&e,1,0));
-    write32(b+4,0);
-    check(wait(ep,&e,1,0)==1 && e.mask==4 && e.data==123);
+    // A userspace tail store alone does not notify epoll. Drain the SQ
+    // through the syscall so the kernel can publish the transition.
+    *op=(struct ring_op){0};
+    *(struct ring_op*)x=(struct ring_op){0};
+    check(six(426,fd,n,n,1,0,0)==n);
+    check(wait(ep,&e,1,1000)==1 && e.mask==5 && e.data==123);
+    write32(b+layout->c.head,cq+1+n);
     closefd(ep);
     long duplicate=call(23,fd,0,0);
     check(duplicate>=0);
     closefd(fd);
     check(ready(duplicate,0x104));
     closefd(duplicate);
-    // Fork before touching the middle pages. Both missing and resident
+    // Fork with two views of every page. Both missing and resident
     // translations must still refer to the inherited physical pages.
     long pid=call(220,17,0,0);
     if(!pid){
@@ -118,7 +148,7 @@ static int exercise(unsigned i) {
         int status=0;
         check(pid>0 && call(260,pid,&status,0)==pid && (status&127)==7);
     }
-    check(!call(226,b,4096,0) && !call(226,b,4096,3) && read32(b+12)==n);
+    check(!call(226,b,4096,0) && !call(226,b,4096,3) && read32(b+layout->s.count)==n);
     check(!unmap(y+4096,4096));
     check(map(x+4096,4096,0x32,-1,0)==x+4096);
     write32(x+4096,1);
@@ -207,8 +237,7 @@ static int storage(int writing) {
     if(writing)for(unsigned i=0;i<sizeof(data);i++)data[i]=(unsigned char)(i*17+5);
     struct vector parts[]={{data,4093},{data+4093,sizeof(data)-4093}};
     sq[0]=(struct ring_op){.op=(writing?2:1)|(4<<8),.fd=file,.off=-1,.addr=(word)parts,.len=2,.data=1};
-    // Each successful storage grant must resume at the next operation.
-    // A repeat of the allocation, resize or flush changes the grant count.
+    // Check every linked completion and the final shared offset.
     unsigned count=1;
     if(writing){
         check(!four(427,fd,2,&file,1));
@@ -223,23 +252,44 @@ static int storage(int writing) {
     set(p.s.tail,count);
     check(six(426,fd,count,count,1,0,0)==count && get(p.c.tail)==count);
     check(cq[0].data==1 && cq[0].res==sizeof(data));
-    for(unsigned i=1;i<count;i++)check(cq[i].data==i+1 && !cq[i].res);
+    unsigned first=1;
+    int unsupported=0;
+    if(writing && cq[1].res==-95){
+        // A filesystem may reject KEEP_SIZE. Require the ordinary syscall
+        // to agree, verify linked cancellation and retry only the cancelled
+        // tail. Report the missing capability even if all later I/O works.
+        check(cq[1].data==2 && four(47,file,1,16384,4096)==-95);
+        check(call(62,file,0,2)==sizeof(data));
+        for(unsigned i=2;i<count;i++)check(cq[i].data==i+1 && cq[i].res==-125);
+        set(p.c.head,count);
+        for(unsigned i=2;i<count;i++)sq[(count+i-2)&7]=sq[i];
+        set(p.s.tail,count+5);
+        check(six(426,fd,5,5,1,0,0)==5 && get(p.c.tail)==count+5);
+        first=count;
+        count+=5;
+        unsupported=95;
+    }
+    for(unsigned i=first;i<count;i++){
+        unsigned tag=unsupported?i-first+3:i+1;
+        check(cq[i].data==tag && !cq[i].res);
+    }
     check(call(62,file,0,1)==sizeof(data) && call(62,file,0,2)==sizeof(data));
     if(writing){
-        // The second batch wraps the SQ. A failed provider reservation
+        // An overflowing allocation
         // must not let its linked truncate discard the previous payload.
         set(p.c.head,count);
-        sq[7]=(struct ring_op){.op=17|(5<<8),.off=1048576,.addr=1,.data=8};
-        sq[0]=(struct ring_op){.op=55|(1<<8),.off=0,.data=9};
-        set(p.s.tail,9);
-        check(six(426,fd,2,2,1,0,0)==2 && get(p.c.tail)==9);
-        check(cq[7].data==8 && cq[7].res==-28 && cq[8].data==9 && cq[8].res==-125);
+        sq[count&7]=(struct ring_op){.op=17|(5<<8),.off=0x7fffffffffffffffUL,.addr=1,.data=8};
+        sq[(count+1)&7]=(struct ring_op){.op=55|(1<<8),.off=0,.data=9};
+        set(p.s.tail,count+2);
+        check(six(426,fd,2,2,1,0,0)==2 && get(p.c.tail)==count+2);
+        check(cq[count].data==8 && cq[count].res==-27);
+        check(cq[count+1].data==9 && cq[count+1].res==-125);
         check(call(62,file,0,2)==sizeof(data));
         check(!four(427,fd,3,0,0));
     }
     for(unsigned i=0;i<sizeof(data);i++)check(data[i]==(unsigned char)(i*17+5));
     closefd(file);closefd(fd);
-    return 0;
+    return unsupported;
 }
 // A fresh boot faults both halves of each pipe output into a private
 // file mapping. Neither pair may be created twice across storage waits.
@@ -274,7 +324,7 @@ static int cold_pairs(void){
     return 0;
 }
 // Cold path operands and statx output span distinct backing blocks.
-// A duplicate creation returns EEXIST and a replayed truncate adds a grant.
+// A duplicate creation returns EEXIST. Check contents before and after truncate.
 static int paths(int writing){
     struct direct_ring d={.p.flags=NO_ARRAY};
     d.fd=call(425,8,&d.p,0);
@@ -282,7 +332,7 @@ static int paths(int writing){
     d.r=map(0,4096,1,d.fd,0);
     d.s=map(0,4096,1,d.fd,0x10000000);
     check(d.r>0 && d.s>0);
-    int dir=call(56,-100,"/tmp",0x204000);
+    int dir=call(56,-100,"/tmp",0x200000|PROBE_DIRECTORY);
     check(dir>=0);
     struct registration reg={.n=4,.flags=1};
     check(!four(427,d.fd,13,&reg,32));
@@ -389,8 +439,7 @@ static int cold_socket(char phase){
     closefd(file);closefd(d.fd);
     return 0;
 }
-// Straddle four separate 8 KiB store boundaries. Each operand needs
-// two grants even though one storage reply can supply two 4 KiB pages.
+// Straddle four separate 8 KiB boundaries in a cold file mapping.
 // Keep their virtual addresses stable across the two boots.
 static int cold_enter(int writing){
     enum {block=8192,length=8*block,params_at=block-56,arg_at=3*block-8,
@@ -435,6 +484,33 @@ static int cold_enter(int writing){
     closefd(fd);
     return 0;
 }
+// A classic pool stores user addresses. Its ring can be shared across
+// fork, while the payload must be copied in the submitting address space.
+static int inherited_pool(void){
+    struct direct_ring d={.p.flags=NO_ARRAY};
+    d.fd=call(425,8,&d.p,0);
+    d.r=map(0,4096,1,d.fd,0);
+    d.s=map(0,4096,1,d.fd,0x10000000);
+    int pair[2];
+    check(d.fd>=0 && d.r>0 && d.s>0 && !call(59,pair,0,0));
+    volatile char a='a',b='b';
+    check(!issue(&d,(struct dsqe){.op=31,.fd=1,.addr=(word)&a,.len=1,.off=4,.pad=5}));
+    check(call(64,pair[1],"xy",2)==2);
+    long pid=call(220,17,0,0);
+    if(!pid){
+        check(!issue(&d,(struct dsqe){.op=31,.fd=1,.addr=(word)&b,.len=1,.off=5,.pad=5}));
+        check(issue(&d,(struct dsqe){.op=22|(32<<8),.fd=pair[0],.len=1,.pad=5})==1);
+        check(a=='x' && b=='b');
+        call(93,0,0,0);
+    }
+    check(reap(pid) && a=='a' && b=='b');
+    check(issue(&d,(struct dsqe){.op=22|(32<<8),.fd=pair[0],.len=1,.pad=5})==1);
+    check(a=='a' && b=='y');
+    closefd(pair[0]);closefd(pair[1]);closefd(d.fd);
+    check(!unmap(d.r,4096) && !unmap(d.s,4096));
+    return 0;
+}
+
 int main(int argc,char **argv){
     if(argc>1){
         switch(argv[1][0]){
@@ -449,7 +525,9 @@ int main(int argc,char **argv){
             default: return 253;
         }
     }
-    int rc=enter_tests();
+    int rc=inherited_pool();
+    if(rc)return rc;
+    rc=enter_tests();
     if(rc)return rc;
     rc=pipe_wait();
     if(rc)return rc<0?0:rc;
@@ -463,16 +541,63 @@ int main(int argc,char **argv){
     if(rc)return rc;
     rc=ring_transfer();
     if(rc)return rc;
-    word signals=0;
-    check(call(63,12,&signals,8)==8 && signals==1);
-    closefd(12);
+    // The internal queue is not a regular file write.
+    word saved[2];
+    check(!four(261,0,1,0,saved));
+    word reduced[2]={1,saved[1]};
+    check(!four(261,0,1,reduced,0));
+    // Do not fabricate CQ state, descriptors or mappings in the kernel.
+    // Verify failed publication refunds the number before each setup.
+    for(unsigned i=0;i<9;i++){
+        unsigned flags=i==8?3:i;
+        layouts[i].flags=((flags&3)<<10)|(flags&4?NO_ARRAY:0);
+        check(call(425,1,1,0)==-14);
+        check(call(425,i==8?32768:256,&layouts[i],0)==3+i);
+    }
+    check(!four(261,0,1,saved,0));
+    struct {word addr; unsigned count; unsigned short group,flags; word reserved[3];}
+        reg={.count=32768,.group=11,.flags=3};
+    check(!four(427,11,22,&reg,1));
+    int ev=call(19,0,NB,0);
+    check(ev==12 && !four(427,11,4,&ev,1));
+    long child=call(220,17,0,0);
+    if(child){
+        check(child>0);
+        for(int fd=3;fd<=12;fd++)closefd(fd);
+        check(reap(child));
+        return 0;
+    }
     // The registered mmap group has 32768 entries. Its two aliases and
     // the descriptor contents remain live after closing the original fd.
     long group=map(0,524288,1,11,0x800b0000);
     long alias=map(0,524288,1,11,0x800b0000);
     check(group>0 && alias>0 && map(0,4096,1,11,0x800b0000)==-14);
-    check(read32(group)==0x1238 && read32(group+8)==56);
+    // Consume eight bytes of a 64-byte incremental provided buffer.
+    char bytes[64]={0};
+    *(word*)group=(word)bytes;
+    write32(group+8,64);
+    write32(group+12,0x10007);
+    struct params *l=&layouts[8];
+    word len=page(l->c.dropped_or_cqes+l->cq*32), data=l->sq*128;
+    long ring=map(0,len,1,11,0), sq=map(0,data,1,11,0x10000000);
+    int ends[2];
+    check(ring>0 && sq>0 && !call(59,ends,0,0));
+    check(call(64,ends[1],"provided",8)==8);
+    *(struct dsqe*)sq=(struct dsqe){.op=22|(32<<8),.fd=ends[0],.len=8,.pad=11};
+    set(l->s.tail,1);
+    check(six(426,11,1,1,1,0,0)==1);
+    unsigned *cq=ptr(l->c.dropped_or_cqes);
+    check(cq[2]==8 && cq[3]==0x70011 && bytes[0]=='p' && bytes[7]=='d');
+    check(*(word*)group==(word)(bytes+8) && read32(group+8)==56);
+    word signals=0;
+    check(call(63,ev,&signals,8)==8 && signals==1);
+    check(!four(427,11,5,0,0));
+    closefd(ev);closefd(ends[0]);closefd(ends[1]);
+    check(!unmap(ring,len) && !unmap(sq,data));
     check(read32(alias+12)==0x10007);
+    closefd(11);
+    layouts[8]=(struct params){.flags=SQE128|CQE32};
+    check(call(425,32768,&layouts[8],0)==11);
     write32(group+524288-8,0x67);
     check(read32(alias+524288-8)==0x67);
     for(unsigned i=0;i<9;i++){

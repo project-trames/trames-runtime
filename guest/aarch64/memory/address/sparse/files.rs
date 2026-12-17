@@ -11,9 +11,6 @@ use pages::{Sharing, Source};
 #[derive(Clone)]
 enum Data {
     Shmem(Rc<shmem::Object>),
-    // Original virtual start and exclusive end of installed pages.
-    // Splits retain both bounds independently of the reported pgoff.
-    Ring(Rc<shmem::Object>, u64, u64),
     Archive(&'static [u8]),
     // Each slice owns precisely the clean frames it may refault after
     // discard. Fork shares the immutable vector until a mapping is cut.
@@ -44,7 +41,7 @@ impl Region {
 
     pub fn object(&self) -> Option<&shmem::Object> {
         match &self.data {
-            Data::Shmem(object) | Data::Ring(object, ..) => Some(object),
+            Data::Shmem(object) => Some(object),
             _ => None,
         }
     }
@@ -58,10 +55,6 @@ impl Region {
     ) -> Option<Self> {
         let (data, open) = match source {
             Source::Anonymous => return shared.then(|| Self::shared(range)),
-            Source::Ring(file, object) => (
-                Data::Ring(object.clone(), range.start, range.start + object.len),
-                file,
-            ),
             Source::Archive(bytes, file, _) => (Data::Archive(bytes), file),
             Source::Volume(_, file, ..) => (Data::Volume(Rc::new(core::mem::take(frames))), file),
         };
@@ -75,26 +68,13 @@ impl Region {
         })
     }
 
-    // The two queue mmap offsets refer to one object. SQEs have
-    // another object. Keep the ABI offsets intact for procfs and splits.
-    pub fn shared_offset(&self, va: u64) -> u64 {
-        match &self.data {
-            Data::Ring(_, start, _) => va - start,
-            _ => self.offset(va),
-        }
-    }
-
-    pub fn ring(&self) -> bool {
-        matches!(self.data, Data::Ring(..))
-    }
-
     pub fn offset(&self, va: u64) -> u64 {
         self.offset + (va - self.range.start)
     }
 
     fn piece(&self, range: Range<u64>) -> Result<Self, u32> {
         let data = match &self.data {
-            Data::Shmem(_) | Data::Ring(..) => self.data.clone(),
+            Data::Shmem(_) => self.data.clone(),
             Data::Archive(data) => Data::Archive(data),
             Data::Volume(list) => {
                 let from = self.index(range.start);
@@ -119,7 +99,7 @@ impl Region {
 
     pub fn frame(&self, va: u64) -> Option<&Frame> {
         match &self.data {
-            Data::Archive(_) | Data::Shmem(_) | Data::Ring(..) => None,
+            Data::Archive(_) | Data::Shmem(_) => None,
             Data::Volume(list) => Some(&list[self.index(va)]),
         }
     }
@@ -135,7 +115,6 @@ impl Region {
     pub fn beyond(&self, va: u64) -> bool {
         match &self.data {
             Data::Shmem(_) => false,
-            Data::Ring(_, _, end) => va >= *end,
             Data::Archive(bytes) => self.offset(va) >= bytes.len() as u64,
             Data::Volume(list) => list[self.index(va)].beyond(),
         }
@@ -177,38 +156,6 @@ impl Files {
     pub fn overlaps(&self, range: Range<u64>) -> &[Region] {
         let rest = self.after(range.start);
         &rest[..rest.partition_point(|file| file.range.start < range.end)]
-    }
-
-    // Linux inserts these pages once. DONTNEED removes them only in
-    // this mm. At most two boundary pieces survive an interval cut.
-    pub fn discard_rings(&mut self, range: Range<u64>) -> Result<(), u32> {
-        if !self.overlaps(range.clone()).iter().any(Region::ring) {
-            return Ok(());
-        }
-        let mut next = Vec::new();
-        next.try_reserve_exact(self.all().len() + 2)
-            .map_err(|_| 12u32)?;
-        for r in self.all() {
-            let start = range.start.max(r.range.start);
-            let stop = range.end.min(r.range.end);
-            if start >= stop || !r.ring() || r.beyond(start) {
-                next.push(r.clone());
-                continue;
-            }
-            if start > r.range.start {
-                next.push(r.piece(r.range.start..start)?);
-            }
-            let mut hole = r.piece(start..stop)?;
-            if let Data::Ring(_, _, end) = &mut hole.data {
-                *end = start;
-            }
-            next.push(hole);
-            if stop < r.range.end {
-                next.push(r.piece(stop..r.range.end)?);
-            }
-        }
-        self.0 = Some(Rc::new(next));
-        Ok(())
     }
 
     // Stage all allocations before changing permissions or retiring a

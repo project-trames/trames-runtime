@@ -122,10 +122,6 @@ impl Maps {
                 Origin::Program => Some(&image.0),
                 Origin::Interpreter => image.1.as_ref(),
                 Origin::File => p.open.as_ref(),
-                Origin::Ring => {
-                    ring_label(&mut row);
-                    None
-                }
                 Origin::Heap => {
                     row.label = b"[heap]";
                     None
@@ -167,9 +163,7 @@ impl Maps {
             if let Some(region) = backing {
                 row.offset = region.offset(row.start);
                 row.shared = region.sharing != Sharing::Private;
-                if region.ring() {
-                    ring_label(&mut row);
-                } else if let Some(file) = &region.open {
+                if let Some(file) = &region.open {
                     let id = file.image_path(root);
                     row.device = root.device(id);
                     row.inode = root.number(id);
@@ -183,11 +177,6 @@ impl Maps {
         })?;
         Ok(out)
     }
-}
-
-fn ring_label(row: &mut Record<'_>) {
-    row.device = 9;
-    row.label = b"anon_inode:[io_uring]";
 }
 
 fn shared_label(row: &mut Record<'_>, object: &shmem::Object) {
@@ -261,7 +250,6 @@ impl Page {
         }
         match self.origin {
             Origin::Vacant => false,
-            Origin::Ring => self.offset + delta == next.offset,
             Origin::Anonymous if self.sharing == Sharing::Writable => {
                 self.offset + delta == next.offset
             }

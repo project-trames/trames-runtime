@@ -65,7 +65,7 @@ fn timeout(m: &mut Memory, r: &Uring, tag: u64, offset: u64, ns: u64, mode: (u8,
 }
 
 #[test]
-fn selected_buffers_preserve_vm_authority_errors_and_empty_retry() {
+fn inherited_buffers_use_the_submitting_address_space_after_empty_retry() {
     let (mut l, mut m, fd, r) = setup(8);
     let [reader, writer] = l.vfs.pipe(0).unwrap();
     let mut epoch = UringEpoch::default();
@@ -80,21 +80,30 @@ fn selected_buffers_preserve_vm_authority_errors_and_empty_retry() {
     complete(start(&s, fd, 0, 1, &mut m), 0);
     assert_eq!(flags(&mut m, &r), (2, 1, 1 | 40 << 16));
     assert_eq!(m.read_array::<1>(0x2200).unwrap(), *b"a");
-    // Another VM cannot use the original VM's provided virtual address.
+    // The child can append to the same classic pool. The two consumers
+    // resolve the addresses in their own private mappings, in FIFO order.
     drop(s);
     let mut child = m.clone();
     let child_s = epoch.capture(&l.vfs, child.instruction_identity().0, 8);
-    add(&mut child, &r, selected(22, reader, 9, false, 3));
+    pool(&mut child, &r, 0x2202, 1, 1, (42, 9), 3);
     complete(start(&child_s, fd, 1, 1, &mut child), 1);
-    assert_eq!(flags(&mut child, &r), (3, -14, 0));
-    assert_eq!(l.vfs.read(reader, 1).unwrap(), b"b");
-    assert_eq!(
-        child_s.rings[&fd].state.lock().unwrap().provided[&9].slots(),
-        1
-    );
+    assert_eq!(flags(&mut child, &r), (3, 0, 0));
+    add(&mut child, &r, selected(22, reader, 9, false, 4));
+    complete(start(&child_s, fd, 1, 1, &mut child), 1);
+    assert_eq!(flags(&mut child, &r), (4, 1, 1 | 41 << 16));
+    assert_eq!(child.read_array::<3>(0x2200).unwrap(), *b"ab\0");
+    assert_eq!(m.read_array::<3>(0x2200).unwrap(), *b"a\0\0");
     drop(child_s);
+    let s = epoch.capture(&l.vfs, m.instruction_identity().0, 7);
+    l.vfs.write(writer, b"c").unwrap();
+    add(&mut m, &r, selected(22, reader, 9, false, 5));
+    complete(start(&s, fd, 1, 1, &mut m), 1);
+    assert_eq!(flags(&mut m, &r), (5, 1, 1 | 42 << 16));
+    assert_eq!(m.read_array::<3>(0x2200).unwrap(), *b"a\0c");
+    assert_eq!(child.read_array::<3>(0x2200).unwrap(), *b"ab\0");
+    drop(s);
     epoch.finish();
-    assert_eq!(r.state.lock().unwrap().provided[&9].slots(), 1);
+    assert_eq!(r.state.lock().unwrap().provided[&9].slots(), 0);
 }
 
 #[test]

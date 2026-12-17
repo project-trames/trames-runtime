@@ -58,10 +58,7 @@ pub(crate) fn reserve_space(id: usize, borrowed: bool) -> Result<Reservation, u3
     let reservation = Reservation(id);
     // No scheduling or frame allocation between admission and fork.
     if !borrowed {
-        let mut needed = sparse::table_pages(owner_id());
-        if frames::have_pins() {
-            needed += pages::fork_copies() + sparse::fork_copies();
-        }
+        let needed = sparse::table_pages(owner_id());
         if !frames::room(needed) {
             return Err(12);
         }

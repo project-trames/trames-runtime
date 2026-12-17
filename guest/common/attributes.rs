@@ -14,11 +14,7 @@ impl Files {
             Object::Pid(h) => h.0.stat(),
             Object::Pipe(end) => end.stat(),
             Object::Socket(s) => s.stat(),
-            Object::Fs(_)
-            | Object::Event(_)
-            | Object::Watch(_)
-            | Object::Epoll(_)
-            | Object::Ring(_) => event::stat(),
+            Object::Fs(_) | Object::Event(_) | Object::Watch(_) | Object::Epoll(_) => event::stat(),
             Object::Stream(channel) => {
                 let mut out = stream_stat(*channel);
                 self.streams[*channel as usize].fill(&mut out);
@@ -58,29 +54,6 @@ impl Files {
             Leaf::Info(info) => Ok((info.stat(), Some(info.dir))),
             Leaf::Missing(..) => Err(2),
         }
-    }
-    pub(super) fn stat_name(
-        &self,
-        base: usize,
-        open: Option<&Description>,
-        name: &[u8],
-        flags: u32,
-        mask: u32,
-    ) -> Result<[u8; 256], u32> {
-        if !statx::valid(flags, mask) {
-            return Err(22);
-        }
-        let attributes = if name.is_empty() && flags & 0x1000 != 0 {
-            self.stat_object(open, base)?
-        } else {
-            let dir = if let Some(open) = open {
-                self.open_base(open)?
-            } else {
-                base
-            };
-            self.stat_leaf(self.leaf(dir, name, flags & 0x100 == 0, process::check_execute)?)?
-        };
-        Ok(self.extended_stat(attributes, mask))
     }
     pub(super) fn extended_stat(&self, (bytes, node): Attributes, mask: u32) -> [u8; 256] {
         // Bind aliases share a device, but each attachment has its own ID.

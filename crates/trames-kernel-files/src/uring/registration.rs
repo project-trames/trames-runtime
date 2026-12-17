@@ -89,7 +89,6 @@ impl<F, B, D> Registry<'_, F, B, D> {
         &mut self,
         mut args: [u64; 6],
         nofile: u32,
-        owner: u64,
         source: &mut impl Authority<File = F, Buffer = B, Descriptors = D>,
     ) -> (Import<u64>, Retired<F, B, D>) {
         let op = registered::operation(args[1]);
@@ -144,7 +143,7 @@ impl<F, B, D> Registry<'_, F, B, D> {
                     match op {
                         22 => self
                             .provided
-                            .register::<Failure>(&bytes, owner, |a| source.descriptors(a))?,
+                            .register::<Failure>(&bytes, |a| source.descriptors(a))?,
                         23 => retired.group = self.provided.unregister(&bytes)?,
                         _ => {
                             self.provided.status(&mut bytes)?;

@@ -357,7 +357,7 @@ impl RingOps for Ring {
                 selected = Some(lease.buffer);
                 group_lease = Some((lease.group, lease.identity));
             } else if r.selected() && !r.import_pending {
-                match state.provided.select(r.sqe.buffer_group(), r.owner) {
+                match state.provided.select(r.sqe.buffer_group()) {
                     Ok((key, buffer)) => {
                         selected = Some(buffer);
                         r.selected_identity = Some(key);

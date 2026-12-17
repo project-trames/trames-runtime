@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Native Linux and Hosted use their own offsets. Never infer CQ layout from SQ size.
-#include "arm_probe.h"
+#include "arm_ring_check.h"
 #include "arm_packet.h"
 #include "arm_ring_map.h"
 #include "arm_ring_abi.h"
@@ -311,7 +311,7 @@ static int clones(void){
 static int packet_splice(void) {
     int p[2],q[2];
     static char buf[4096];
-    check(!call(59,p,NB|0x10000,0) && !call(59,q,NB,0));
+    check(!call(59,p,NB|PROBE_DIRECT,0) && !call(59,q,NB,0));
     check(call(25,q[1],1031,4096)==4096 && call(64,q[1],buf,4096)==4096);
     check(call(64,p[1],"abc",3)==3 && call(64,p[1],"def",3)==3);
     check(call(63,q[0],buf,3)==3);

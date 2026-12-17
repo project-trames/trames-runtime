@@ -1385,7 +1385,7 @@ pub(crate) mod tests {
         assert!(r.cq_ready() > 0);
     }
     #[test]
-    fn provided_pools_do_not_translate_another_vms_addresses_or_pin_invalid_data() {
+    fn inherited_pool_cannot_write_the_parent_when_the_submitter_unmapped_the_target() {
         let (mut l, mut m, fd, r) = setup(4);
         let [read, write] = l.vfs.pipe(0).unwrap();
         let mut s = sqe(31, 1, 1);
@@ -1396,15 +1396,18 @@ pub(crate) mod tests {
         enter(&mut l, &mut m, fd, 1);
         assert_eq!(cq_flags(&mut m, &r), (1, 0, 0));
         l.vfs.write(write, b"keep").unwrap();
+        m.write_array(0x3000, *b"safe").unwrap();
         let mut other = m.clone();
+        other.unmap(0x3000, 4096).unwrap();
         let mut s = sqe(22, read, 2);
         s[1] = 32;
         put(&mut s, 24, 4);
         s[40..42].copy_from_slice(&9u16.to_le_bytes());
         add(&mut other, &r, s);
         enter(&mut l, &mut other, fd, 1);
-        assert_eq!(cq_flags(&mut other, &r), (2, -14, 0));
-        assert_eq!(r.state.lock().unwrap().provided[&9].slots(), 1);
+        assert_eq!(cq_flags(&mut other, &r), (2, -14, 1));
+        assert_eq!(m.read_array::<4>(0x3000).unwrap(), *b"safe");
+        assert_eq!(r.state.lock().unwrap().provided[&9].slots(), 0);
         assert_eq!(l.vfs.read(read, 4).unwrap(), b"keep");
     }
     pub(crate) fn wrapped_ring(l: &mut Linux, m: &mut Memory, fd: u32, r: &Uring) {
@@ -1417,7 +1420,7 @@ pub(crate) mod tests {
         let pools = &mut r.state.lock().unwrap().provided;
         for tail in 1..=u16::MAX {
             m.write_array(0x300e, tail.to_le_bytes()).unwrap();
-            let (key, b) = pools.select(7, m.instruction_identity().0).unwrap();
+            let (key, b) = pools.select(7).unwrap();
             pools.commit(7, key, b, Ok(0));
             pools.release(key);
         }

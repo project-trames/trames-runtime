@@ -376,10 +376,6 @@ impl Vfs {
             self.query.is_none().then_some(&self.fds),
         )
     }
-    /// Caller validates the fixed creation parameters and reserves its FD first.
-    pub(super) fn memfd_open(&mut self, name: &[u8], flags: u32) -> Result<OpenDescription> {
-        self.memfd_open_with(name, flags, trames_memory::anonymous_file)
-    }
     fn memfd_open_with(
         &mut self,
         name: &[u8],

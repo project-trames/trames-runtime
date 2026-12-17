@@ -97,7 +97,7 @@ fn sets(a: [u64; 6], capacity: u32) -> Result<(Output, Vec<Item>), u32> {
     Ok((Output::Sets(out, words), items))
 }
 
-// poll, epoll and io_uring temporarily replace the issuing task's mask. A page
+// poll and epoll temporarily replace the issuing task's mask. A page
 // completion may run with another task active, so it only latches errors.
 pub(super) struct WaitMask {
     requested: Option<u64>,

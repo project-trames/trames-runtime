@@ -178,7 +178,7 @@ impl State {
             eventfd: &mut None,
         };
         self.log
-            .register(registry, [5, op, at, n, 0, 0], 1024, 1, user)
+            .register(registry, [5, op, at, n, 0, 0], 1024, user)
             .0
     }
 }

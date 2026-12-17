@@ -73,7 +73,6 @@ enum Origin {
     Heap,
     Program,
     Interpreter,
-    Ring,
     File,
 }
 
@@ -154,10 +153,6 @@ pub(super) struct Map {
     pages: [Page; ENTRIES],
 }
 use super::sparse::metadata;
-/// Stable across task switches, renewed when a bank acquires another mm.
-pub(crate) fn space_identity() -> u64 {
-    with_map(|m| m.generation)
-}
 
 fn with_map<T>(f: impl FnOnce(&mut Map) -> T) -> T {
     // SAFETY: the dynamic profile is single-CPU with IRQ masked for the
@@ -401,25 +396,6 @@ pub(super) fn reset(heap: u64, inherited: (Mdwe, u8)) {
     });
     init_heap(heap);
 }
-pub(super) fn file_pin(va: u64) -> Option<Frame> {
-    with_map(|m| m.pages[index(va)].file.clone())
-}
-fn fork_copy(page: &Page) -> bool {
-    page.sharing != Sharing::Writable
-        && page
-            .private
-            .as_ref()
-            .is_some_and(|p| frames::pinned(p.address()))
-}
-pub(super) fn fork_copies() -> usize {
-    with_map(|m| {
-        m.touched
-            .indices()
-            .filter(|&i| fork_copy(&m.pages[i]))
-            .count()
-    })
-}
-
 pub(super) fn fork(id: usize) {
     let parent = owner_id();
     // SAFETY: active and inactive metadata and tables are disjoint.
@@ -447,13 +423,7 @@ pub(super) fn fork(id: usize) {
             *p = src.pages[i].clone();
             let slot = table(parent).add(i);
             let mut pte = slot.read_volatile();
-            if fork_copy(p) {
-                // Long-term writers retain the parent's physical page.
-                // Install a snapshot in the child even under PROT_NONE.
-                let old = p.private.as_ref().unwrap().address();
-                p.private = Some(Private::owned(frames::duplicate(old)));
-                pte = p.translation();
-            } else if p.private.is_some()
+            if p.private.is_some()
                 && p.sharing != Sharing::Writable
                 && pte & 1 != 0
                 && pte & crate::memory::RO == 0
@@ -542,9 +512,9 @@ pub(crate) fn shared_word(va: u64) -> Option<(u64, u64, u64)> {
         let offset = page.offset + (va & (PAGE_SIZE - 1));
         if let Some(frame) = &page.file {
             Some((1, frame.inode(), offset))
-        } else if matches!(page.origin, Origin::Anonymous | Origin::Ring) {
+        } else if page.origin == Origin::Anonymous {
             let region = m.shmem.get(va)?;
-            Some((3, region.object()?.inode, region.shared_offset(va)))
+            Some((3, region.object()?.inode, region.offset(va)))
         } else if !page.beyond() {
             Some((4, page.source as u64 - page.offset, offset))
         } else {
@@ -626,23 +596,13 @@ pub(in crate::memory) fn resolve(va: u64, access: Access, major: bool) -> bool {
         if !page.rights.allows(access) || page.beyond() {
             return false;
         }
-        if (page.sharing == Sharing::Writable && page.origin == Origin::Anonymous)
-            || (page.origin == Origin::Ring
-                && (!page.resident || page.sharing == Sharing::Writable))
-        {
+        if page.sharing == Sharing::Writable && page.origin == Origin::Anonymous {
             if !page.resident {
                 let region = m.shmem.get(va).unwrap();
                 let object = region.object().unwrap();
-                let Some(pin) = object.pin(region.shared_offset(address(i))) else {
+                let Some(pin) = object.pin(region.offset(address(i))) else {
                     return false;
                 };
-                let mut pin = pin;
-                if page.sharing == Sharing::Private && access == Access::Write {
-                    if !frames::room(1) {
-                        return false;
-                    }
-                    pin.promote();
-                }
                 page.private = Some(pin);
                 page.resident = true;
                 sparse::dense_change(owner_id(), false, true);
@@ -763,16 +723,12 @@ pub(crate) enum Source {
     Anonymous,
     Archive(&'static [u8], Rc<Description>, bool),
     Volume(usize, Rc<Description>, bool, bool),
-    Ring(Rc<Description>, Rc<shmem::Object>),
 }
 impl Source {
     pub(super) fn sharing(&self, shared: bool) -> Sharing {
         if !shared {
             Sharing::Private
-        } else if matches!(
-            self,
-            Self::Anonymous | Self::Ring(..) | Self::Volume(_, _, true, _)
-        ) {
+        } else if matches!(self, Self::Anonymous | Self::Volume(_, _, true, _)) {
             Sharing::Writable
         } else {
             Sharing::ReadOnly
@@ -781,7 +737,7 @@ impl Source {
     pub(super) fn noexec(&self) -> bool {
         matches!(
             self,
-            Self::Ring(..) | Self::Volume(_, _, _, true) | Self::Archive(_, _, true)
+            Self::Volume(_, _, _, true) | Self::Archive(_, _, true)
         )
     }
 }
@@ -933,7 +889,6 @@ impl Mapping {
             Location::Dense(range, rights) => (range, rights),
         };
         with_map(|m| {
-            let ring = matches!(self.source, Source::Ring(..));
             let area = address(range.start)..address(range.end);
             let requested = Permissions {
                 read: a[2] & 1 != 0,
@@ -944,8 +899,8 @@ impl Mapping {
             } else {
                 Change::Backed(requested)
             };
-            if req.fixed || (anonymous && req.shared) || ring {
-                let next = if ring || anonymous {
+            if req.fixed || (anonymous && req.shared) {
+                let next = if anonymous {
                     sparse::Region::new(
                         area.clone(),
                         a[5],
@@ -963,15 +918,13 @@ impl Mapping {
             let first = range.start;
             let open = match &self.source {
                 Source::Volume(_, file, ..) | Source::Archive(_, file, _) => Some(file),
-                Source::Anonymous | Source::Ring(..) => None,
+                Source::Anonymous => None,
             };
             let mut frames = self.frames.drain(..);
             for i in range {
                 let mut p = Page {
                     origin: if anonymous {
                         Origin::Anonymous
-                    } else if ring {
-                        Origin::Ring
                     } else {
                         Origin::File
                     },
@@ -992,11 +945,6 @@ impl Mapping {
                     open: open.cloned(),
                     ..EMPTY
                 };
-                if let Source::Ring(_, object) = &self.source {
-                    if (i - first) as u64 * PAGE_SIZE >= object.len {
-                        p.source = 1; // beyond the inserted pages
-                    }
-                }
                 if let Source::Archive(bytes, _, _) = self.source {
                     let offset = p.offset as usize;
                     let part = bytes.get(offset..).unwrap_or(&bytes[..0]);
@@ -1069,9 +1017,6 @@ pub fn mapping(number: u32, a: [u64; 6]) -> Result<u64, u32> {
                     }
                     AnonymousEdit::Discard => {
                         sparse::dense_change(owner_id(), p.charged(), false);
-                        if p.origin == Origin::Ring {
-                            p.source = 1;
-                        }
                         p.discard()
                     }
                     AnonymousEdit::Unmap => unreachable!(),

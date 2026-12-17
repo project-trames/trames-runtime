@@ -1543,16 +1543,13 @@ impl UringPages {
 
 /// Pin the original mapped page objects before publishing an io_uring OFD.
 /// Kernel queue access and guest mappings therefore use the same byte domain.
-pub(super) fn uring_pages(node: &Arc<Inode>, length: u64) -> Result<UringPages> {
-    let mut n = node.borrow_mut();
-    let logical = node.length_for(&n);
-    let Content::File(data) = &mut n.content else {
-        return Err(Errno(19));
-    };
-    MappedData::install(data, true, logical)?;
-    let FileData::Mapped(data) = data else {
-        unreachable!()
-    };
+pub(super) fn uring_pages(budget: trames_shared::SharedBudget, length: u64) -> Result<UringPages> {
+    let backing = trames_memory::anonymous_file(budget).map_err(storage::host_errno)?;
+    shared_account::install(&backing, false)?;
+    backing
+        .set_len(length as usize)
+        .map_err(storage::host_errno)?;
+    let data = MappedData::with_inode(FileData::Shared(backing), true, None);
     let pages = data.batch(0, length)?;
     Ok(UringPages {
         pages,

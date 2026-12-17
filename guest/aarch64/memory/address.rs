@@ -12,10 +12,6 @@ use core::{
 mod backing;
 mod context;
 mod frames;
-mod pin;
-pub(crate) use pin::{DescriptorPages, PinBuilder, PinnedPages};
-mod ring;
-pub(crate) use ring::RingPages;
 mod shmem;
 mod spaces;
 pub(crate) use frames::StagedPage;
@@ -33,7 +29,6 @@ pub(crate) fn audit_frames() {
 }
 pub(super) use context::{invalidate, low_entry};
 mod pages;
-pub(crate) use pages::space_identity;
 pub(crate) use pages::{
     bind_image, footprint, get_auxv, membarrier, name_area, save_auxv, shared_word, thp, Maps,
     AUX_BYTES,

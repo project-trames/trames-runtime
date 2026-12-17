@@ -97,8 +97,6 @@ fn stream_grant() -> u64 {
 fn notify_streams() {
     bell(crate::ENDPOINT + 56);
 }
-#[path = "../common/uring/mod.rs"]
-mod uring;
 pub(crate) use unix::tcp::forward::{enabled as forwarding, receive as network_event};
 type FileAbi = trames_execution::Aarch64Abi;
 #[path = "../common/vectors.rs"]
@@ -116,7 +114,6 @@ enum Object {
     Event(event::Counter),
     Watch(watch::Watch),
     Epoll(event::Epoll),
-    Ring(alloc::boxed::Box<uring::Ring>),
     Stream(u32),
     Node(usize),
 }
@@ -243,9 +240,6 @@ struct Files {
     next_pipe: u64,
     fifos: pipe::Fifos,
     pipe_users: trames_kernel::files::pipe::quota::Users,
-    ring_tasks: uring::Tasks,
-    ring_work: uring::Work,
-    ring_users: trames_kernel::files::uring::resources::Users,
     unix: unix::Namespace,
     fs: context::Contexts,
     resume: Option<Resume>,
@@ -291,9 +285,6 @@ pub fn mount(root: Root, terminal: Option<usize>, inputs: (usize, Option<usize>)
         next_pipe: 1,
         fifos: Default::default(),
         pipe_users: Default::default(),
-        ring_tasks: Default::default(),
-        ring_work: Default::default(),
-        ring_users: Default::default(),
         unix: Default::default(),
         fs: context::Contexts::new(),
         resume: None,
@@ -307,10 +298,6 @@ pub fn mount(root: Root, terminal: Option<usize>, inputs: (usize, Option<usize>)
     files.install_image(1, inputs);
 
     *FILES.0.borrow_mut() = Some(files);
-}
-#[cfg(ring_probe)]
-pub(crate) fn ring_fixtures() {
-    FILES.0.borrow_mut().as_mut().unwrap().ring_fixtures();
 }
 pub fn release_image(pid: u32) {
     FILES
@@ -431,11 +418,9 @@ impl Files {
                     Object::Socket(s) => Some(s.attributes.inode()),
                     Object::Info(_) => return fdinfo::Info::access(mode),
                     Object::Pid(_) => return Ok(0),
-                    Object::Fs(_)
-                    | Object::Watch(_)
-                    | Object::Event(_)
-                    | Object::Epoll(_)
-                    | Object::Ring(_) => return if mode & 1 != 0 { Err(13) } else { Ok(0) },
+                    Object::Fs(_) | Object::Watch(_) | Object::Event(_) | Object::Epoll(_) => {
+                        return if mode & 1 != 0 { Err(13) } else { Ok(0) }
+                    }
                     Object::Node(_) => None,
                 };
                 if let Some(i) = local {
@@ -741,10 +726,7 @@ impl Files {
                     Object::Pid(_) => Err(22),
                     Object::Watch(_) if n == 62 => Ok(0),
                     Object::Watch(_) if matches!(n, 67 | 68) => Err(29),
-                    Object::Ring(_) if matches!(n, 62 | 67 | 68) => Err(29),
-                    Object::Ring(_) | Object::Epoll(_) | Object::Event(_) | Object::Watch(_) => {
-                        Err(22)
-                    }
+                    Object::Epoll(_) | Object::Event(_) | Object::Watch(_) => Err(22),
                     // Stream read/write and vectors use the I/O continuation.
                     Object::Stream(_) => Err(29),
                     Object::Node(id) => {
@@ -890,7 +872,6 @@ impl Files {
                             Some(wait::Call::Regular(io)) => {
                                 io.shared() && Rc::ptr_eq(&s.open, &io.open)
                             }
-                            Some(wait::Call::RingEnter(enter)) => enter.shares(&s.open),
                             Some(wait::Call::Copy(copy)) => copy.shares(&s.open),
                             _ => false,
                         })
@@ -901,14 +882,7 @@ impl Files {
 
     fn complete(&mut self) -> Outcome {
         let mut truncated = false;
-        let opening = match &self.resume {
-            Some(Resume::Open(..)) => true,
-            Some(Resume::Transfer(task)) => match &self.waiting[*task] {
-                Some(wait::Call::RingEnter(enter)) => enter.opening(),
-                _ => false,
-            },
-            _ => false,
-        };
+        let opening = matches!(&self.resume, Some(Resume::Open(..)));
         let direction = self.root.pending_write();
         let Some(result) = self.root.complete(
             memory::changed,
@@ -932,13 +906,6 @@ impl Files {
             return Outcome::Stale;
         };
         let resume = self.resume.take().unwrap();
-        if truncated {
-            if let Resume::Transfer(task) = &resume {
-                if let Some(wait::Call::RingEnter(enter)) = &mut self.waiting[*task] {
-                    enter.opening_resize();
-                }
-            }
-        }
         if let (Some(write), Ok(n), Resume::Transfer(slot) | Resume::Buffer(slot, _)) =
             (direction, result, &resume)
         {
@@ -963,16 +930,6 @@ impl Files {
                 }
             }
             Resume::Transfer(slot) => {
-                // Publish the namespace entry before another task can observe
-                // the new inode, even if the issuer has not run again yet.
-                let binding = match &mut self.waiting[slot] {
-                    Some(wait::Call::RingEnter(enter)) => enter.take_binding(),
-                    _ => None,
-                };
-                let result = match binding {
-                    Some(binding) => binding.complete(self, result).map(|_| 0),
-                    None => result,
-                };
                 return self.complete_transfer(slot, result);
             }
             Resume::Buffer(slot, page) => {
@@ -1066,10 +1023,6 @@ impl Files {
                 Err(e) => Outcome::Ready(Err(e)),
             };
         }
-        #[cfg(ring_probe)]
-        if matches!(n, 425..=427) {
-            return self.ring_call(n, args);
-        }
         if let Some(call) = self.begin(n, args) {
             return match call {
                 Ok(call) => self.drive(call),
@@ -1128,15 +1081,6 @@ impl Files {
             let access = desc.flags.get() & 3;
             if access == 1 || shared && a[2] & 2 != 0 && access != 2 {
                 return Err(13);
-            }
-            if let Object::Ring(ring) = &desc.object {
-                if a[0] != 0 {
-                    return Err(22);
-                }
-                if a[2] & 4 != 0 {
-                    return Err(1);
-                }
-                return ring.mapping(desc.clone(), a[5], a[1], shared);
             }
             let Object::Node(id) = desc.object else {
                 return Err(19);

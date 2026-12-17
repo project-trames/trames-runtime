@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "probe_open_flags.h"
 // Shared verbatim by the Guest pipe and Hosted io_uring probes.
 static int packets(void) {
-    enum { packet=0x10000, nb=0x800 };
+    enum { packet=PROBE_DIRECT, nb=0x800 };
     static char src[8193], out[8193];
     int p[2], n=-1;
     check(call(59,-1,4,0)==-22);

@@ -116,7 +116,6 @@ pub(crate) fn register(
     memory: &mut impl CpuMemory,
     mut accept: impl FnMut(u32) -> Option<Result<UringFile>>,
 ) -> Option<Result<u64>> {
-    let owner = memory.instruction_identity().0;
     let mut accepted_originals = Vec::new();
     let mut retired_graph = Vec::new();
     let mut capture = |fd| {
@@ -163,8 +162,8 @@ pub(crate) fn register(
         eventfd,
     };
     let (value, retirement) = match journal {
-        Some(log) => log.register(registry, a, nofile, owner, &mut source),
-        None => registry.register(a, nofile, owner, &mut source),
+        Some(log) => log.register(registry, a, nofile, &mut source),
+        None => registry.register(a, nofile, &mut source),
     };
     let tags = state.queue.overflow.len() != before;
     let event = if tags {

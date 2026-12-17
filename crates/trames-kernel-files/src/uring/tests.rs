@@ -384,7 +384,7 @@ fn registration_validates_before_copy_and_tracks_async_publications_across_overf
             provided: &mut buffers::Pools::default(),
             eventfd: &mut event,
         };
-        let mut call = |op, arg, n| registry.register([0, op, arg, n, 0, 0], 8, 1, &mut input).0;
+        let mut call = |op, arg, n| registry.register([0, op, arg, n, 0, 0], 8, &mut input).0;
         for op in [8, 22, 23, 26] {
             assert!(matches!(call(op, 0, 1), Err(Failure::Error(Errno(22)))));
         }
@@ -396,12 +396,12 @@ fn registration_validates_before_copy_and_tracks_async_publications_across_overf
         input.0[..4].copy_from_slice(&7u32.to_le_bytes());
         assert!(matches!(
             registry
-                .register([0, (1 << 31) | 7, 1, (1 << 32) | 1, 0, 0], 8, 1, &mut input)
+                .register([0, (1 << 31) | 7, 1, (1 << 32) | 1, 0, 0], 8, &mut input)
                 .0,
             Ok(0)
         ));
         assert!(matches!(
-            registry.register([0, 4, 0, 1, 0, 0], 8, 1, &mut input).0,
+            registry.register([0, 4, 0, 1, 0, 0], 8, &mut input).0,
             Err(Failure::Error(Errno(16)))
         ));
     }

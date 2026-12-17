@@ -38,13 +38,11 @@ impl<F: Clone, B: Clone> Journal<F, B> {
         mut registry: Registry<'_, F, B, D>,
         args: [u64; 6],
         nofile: u32,
-        owner: u64,
         source: &mut impl Authority<File = F, Buffer = B, Descriptors = D>,
     ) -> (Import<u64>, Retired<F, B, D>) {
         registry.register(
             args,
             nofile,
-            owner,
             &mut Replay {
                 source,
                 log: self,

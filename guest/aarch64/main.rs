@@ -125,8 +125,6 @@ extern "C" fn load_user() -> exec::Start {
         files::mount(volume, tty, inputs);
         process::initial_name(name);
         memory::init_program(heap);
-        #[cfg(ring_probe)]
-        files::ring_fixtures();
         interval::init();
         return start;
     }
@@ -306,7 +304,8 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         5..=17
         | 463..=466
         | 19..=22
-        | 424..=433
+        | 424
+        | 428..=433
         | 442
         | 441
         | 198..=212
@@ -338,7 +337,7 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         | 267
         | 285
         | 291
-            if exec::enabled() && (cfg!(ring_probe) || !matches!(number, 425..=427)) =>
+            if exec::enabled() =>
         {
             match files::call(number, args) {
                 files::Outcome::Blocked => return Action::Park,
@@ -413,7 +412,7 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         && (matches!(number, 135 | 293)
             // An immediately interrupted enter can return a positive submission
             // count while a temporary signal mask is still in force.
-            || (io || matches!(number, 22 | 441 | 72 | 73 | 129..=131 | 138 | 240 | 424 | 426))
+            || (io || matches!(number, 22 | 441 | 72 | 73 | 129..=131 | 138 | 240 | 424))
                 && process::interruptible())
     {
         Action::Deliver

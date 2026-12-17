@@ -228,39 +228,6 @@ impl Files {
         }
         let progress = match &mut call {
             Call::Exec(_) | Call::Vectors { .. } | Call::Page { .. } => unreachable!(),
-            Call::RingSetup(setup) => setup.run(self),
-            Call::Registration(reg) => reg.run(self),
-            // One batch may hit many inaccessible metadata pages.
-            // Latch synchronous failures iteratively, without nesting drive.
-            Call::RingEnter(enter) => loop {
-                let progress = enter.run(self);
-                if let Some(step) = enter.storage.take() {
-                    if let Step::Read(id, pos) = step {
-                        if !self.root.pending() {
-                            if let Err(e) = self.root.fetch(id, pos) {
-                                enter.complete(Err(e));
-                                continue;
-                            }
-                            self.park_transfer(call, false);
-                            return Outcome::Blocked;
-                        }
-                    }
-                    return self.handoff(call, step);
-                }
-                let Progress::Page(page) = progress else {
-                    break progress;
-                };
-                if self.root.pending() {
-                    break Progress::Page(page);
-                }
-                let (id, pos) = page.source();
-                if self.root.fetch(id, pos).is_err() {
-                    enter.complete(Err(14));
-                    continue;
-                }
-                self.park(call, Some(Resume::Buffer(slot, page)));
-                return Outcome::Blocked;
-            },
             Call::Lock(request) => request.run(self, waiter),
             Call::FdInfo(read) => read.run(self),
             Call::PidSignal(send) => send.run(&self.root),
@@ -501,10 +468,6 @@ impl Files {
         let done = match (waiting.as_mut(), result) {
             // A temporary signal mask belongs to the issuer, not the task
             // interrupted by completion. Restore it only on that task.
-            (Some(Call::RingEnter(enter)), result) => {
-                enter.complete(result);
-                return Outcome::Ready(Ok(0));
-            }
             (Some(Call::Epoll(wait)), Err(e)) => {
                 wait.mask.fail(e);
                 return Outcome::Ready(Ok(0));
@@ -590,9 +553,6 @@ pub(super) enum Sink {
 }
 
 pub(super) enum Call {
-    Registration(Box<uring::Registration>),
-    RingSetup(Box<uring::Setup>),
-    RingEnter(Box<uring::Enter>),
     Fifo(pipe::Opening),
     Lock(locks::Request),
     Exec(Box<launch::Pending>),
@@ -629,8 +589,6 @@ pub(super) enum Call {
 impl Call {
     fn query_error(&self, error: u32) -> ResultCode {
         match self {
-            Call::Registration(reg) => reg.failure(error),
-            Call::RingEnter(enter) => enter.failure(error),
             Call::Unix(req) => req.query_error(error),
             _ => Err(error),
         }
@@ -644,8 +602,6 @@ pub(super) struct Io {
     pub(super) read: bool,
 }
 impl Io {
-    // A ring owns a single subscription set for all of its requests.
-    // Individual endpoints only install waiters for blocking syscalls.
     pub(super) fn attempt(&mut self, files: &mut Files, waiter: Option<usize>) -> Progress {
         let root = &files.root;
         let open = self.open.clone();

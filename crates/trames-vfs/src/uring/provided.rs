@@ -22,7 +22,7 @@ pub(super) struct Region {
 struct Page {
     region: Arc<Region>,
     index: usize,
-    _open: Arc<SharedOpenDescription>,
+    open: Arc<SharedOpenDescription>,
 }
 impl Uring {
     pub(crate) fn map_queue(
@@ -114,7 +114,7 @@ impl Region {
             pages.push(Arc::new(Page {
                 region: self.clone(),
                 index,
-                _open: open.clone(),
+                open: open.clone(),
             }));
         }
         if pages.len() < n {
@@ -123,7 +123,7 @@ impl Region {
                 Arc::new(Page {
                     region: self.clone(),
                     index: usize::MAX,
-                    _open: open,
+                    open,
                 }),
             );
         }
@@ -168,6 +168,14 @@ impl Page {
     }
 }
 impl PageBacking for Page {
+    fn proc_file(&self) -> Option<trames_memory::MappingFileInfo> {
+        Some(trames_memory::MappingFileInfo {
+            device: 16,
+            inode: self.open.id,
+            path: events::URING_NAME.into(),
+            path_mount: None,
+        })
+    }
     fn mapped_residents(&self) -> Option<&trames_memory::MappedResidents> {
         self.region.owners.get(self.index).map(Arc::as_ref)
     }
@@ -176,7 +184,7 @@ impl PageBacking for Page {
             Arc::new(Self {
                 region: self.region.clone(),
                 index: usize::MAX,
-                _open: self._open.clone(),
+                open: self.open.clone(),
             }) as Arc<dyn PageBacking>
         })
     }

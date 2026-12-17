@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "probe_open_flags.h"
 struct registration {unsigned n,flags;word reserved,data,tags;};
 struct dsqe {
     unsigned op,fd; word off,addr; unsigned len,flags; word user;
@@ -126,12 +127,12 @@ static int direct_files(void){
     check(release(7)==-9);
     check(submit(.op=62,.addr=1,.index=1)==-14);
     check(release(0)==-9 && release(1)==-9);
-    check(!submit(.op=62,.addr=(word)pair,.index=~0u,.flags=NB|0x10000));
+    check(!submit(.op=62,.addr=(word)pair,.index=~0u,.flags=NB|PROBE_DIRECT));
     check(pair[0]>=2 && pair[0]<=4 && pair[1]>=2 && pair[1]<=4 && pair[0]!=pair[1]);
     a=exportfd(pair[0],0); b=exportfd(pair[1],1);
     check(a>=0 && b>=0);
     check(!release(pair[0]) && !release(pair[1]));
-    check(call(25,a,3,0)==NB && call(25,b,3,0)==(NB|0x10001));
+    check(call(25,a,3,0)==NB && call(25,b,3,0)==(NB|PROBE_DIRECT|1));
     check(call(64,b,"drop",4)==4 && call(64,b,"s",1)==1);
     check(call(63,a,&data,1)==1 && (char)data=='d');
     check(call(63,a,&data,4)==1 && (char)data=='s');
@@ -140,13 +141,13 @@ static int direct_files(void){
     check(a>=0);
     closefd(a);
     check(submit(.op=62,.addr=1)==-14);
-    check(!submit(.op=62,.addr=(word)pair,.flags=CE|0x10000));
+    check(!submit(.op=62,.addr=(word)pair,.flags=CE|PROBE_DIRECT));
     check(pair[0]==a);
-    check(call(25,pair[0],3,0)==0 && call(25,pair[1],3,0)==0x10001);
+    check(call(25,pair[0],3,0)==0 && call(25,pair[1],3,0)==(PROBE_DIRECT|1));
     check(call(25,pair[0],1,0)==1 && call(25,pair[1],1,0)==1);
     closefd(pair[0]);closefd(pair[1]);
     word sx[32]={0},ext[4]={0};
-    a=submit(.op=18,.fd=-1,.addr=(word)"/",.flags=CE|0x4000);
+    a=submit(.op=18,.fd=-1,.addr=(word)"/",.flags=CE|PROBE_DIRECTORY);
     check(a>=0 && call(25,a,1,0)==1);
     check(!submit(.op=21,.fd=a,.addr=(word)".",.off=(word)sx,.len=0x7ff));
     check((sx[3]>>32&0xf000)==0x4000 && sx[4]);
