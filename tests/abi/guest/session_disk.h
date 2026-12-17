@@ -20,7 +20,33 @@ struct disk_sample { uint64_t calls, requested, errors; };
 static struct disk_sample (*disk_stats)[DISK_OPS];
 #endif
 
+// A product launch uses an immutable, empty Session image. Its private
+// input arrives on an anonymous pipe, never in a process argument or a file.
+// Append it in already mapped heap pages before attaching any devices.
+static int disk_command;
+static int disk_launch(void *ram, uint64_t *h) {
+    uint64_t request[3]; // linked CPUs, RAM grant, input size
+    if (!disk_command) return 1;
+    if (!disk_path || disk_create || h[4] || h[18] != 1 ||
+        fread(request, sizeof request, 1, stdin) != 1 ||
+        request[0] != session_cpus || request[1] != h[2] ||
+        request[2] < 8 || request[2] > h[2] - 8192 - h[5]) return 0;
+    unsigned char *payload = (unsigned char *)ram + h[5];
+    if (fread(payload, 1, request[2], stdin) != request[2] ||
+        fgetc(stdin) != EOF || ferror(stdin) || memcmp(payload, "TRAMESD3", 8)) return 0;
+    h[3] = h[5];
+    h[4] = request[2];
+    h[5] += (request[2] + 4095) & ~UINT64_C(4095);
+    return 1;
+}
+
 static int disk_options(int argc, char **argv) {
+    if (argc == 5 && !strcmp(argv[2], "--launch") && !strcmp(argv[3], "--disk")) {
+        disk_command = 1;
+        disk_path = argv[4];
+        if (!*disk_path) exit(2);
+        return 3;
+    }
     if (argc < 6 || strcmp(argv[2], "--capture")) return argc;
     disk_create = !strcmp(argv[argc - 2], "--init-disk");
     if (!disk_create && strcmp(argv[argc - 2], "--disk")) return argc;
@@ -31,6 +57,7 @@ static int disk_options(int argc, char **argv) {
 static int disk_attach(void *ram) {
     if (!disk_path) return 1;
     uint64_t *h = (uint64_t *)ram + 0x100000 / 8;
+    if (!disk_launch(ram, h)) return 0;
     if (session_cpus > (h[2] - 8192 - h[5]) / DISK_WINDOW) return 0;
 #ifdef SESSION_DISK_STATS
     disk_stats = calloc(session_cpus, sizeof *disk_stats);

@@ -2,6 +2,8 @@
 //! Immutable boot transport for an indexed filesystem, argv, envp and stdin.
 //! Archive decoding stays outside the VM. Namespace policy and all file
 //! creation are shared with the Hosted distributor in trames_vfs::rootfs.
+#[path = "../../crates/trames-distro/src/shell_boot.rs"]
+mod shell;
 use super::{cpu, disk, init, systemd::Deployment};
 use alloc::{boxed::Box, string::String, vec::Vec};
 use trames_session::{Runtime, RuntimeOptions};
@@ -83,6 +85,10 @@ pub(super) fn load(
     // V2 carries the deployment policy separately from the executable.
     // A binary name or environment variable alone cannot request a boot.
     let mut input = Input(image);
+    // D3 is a foreground command on an existing, exclusively granted store.
+    // Credentials are supplied by the owner of the environment, never by
+    // argv or a variable inherited from the booted process.
+    let mut login = None;
     let deployment = match image.get(..8) {
         Some(magic) if magic == if existing { b"TRAMESD1" } else { b"TRAMESR1" } => {
             input.take(8)?;
@@ -96,6 +102,18 @@ pub(super) fn load(
                 2 => Some(Deployment::Machine),
                 _ => return Err("unknown init policy".into()),
             }
+        }
+        Some(b"TRAMESD3") if existing => {
+            input.take(8)?;
+            let uid = u32::try_from(input.word()?)?;
+            let gid = u32::try_from(input.word()?)?;
+            let threads = u32::try_from(input.word()?)?;
+            let cwd = input.bytes()?;
+            if !cwd.starts_with(b"/") || cwd.contains(&0) {
+                return Err("invalid login directory".into());
+            }
+            login = Some((uid, gid, threads, cwd));
+            None
         }
         _ if !disk::present() && image.starts_with(b"\x7fELF") => None,
         _ => return Err("invalid launch or mismatched disk grant".into()),
@@ -135,6 +153,15 @@ pub(super) fn load(
         } else {
             install(&mut vfs)?;
         }
+    }
+    if let Some((uid, gid, threads, cwd)) = login {
+        if threads != 0 {
+            vfs.task_limit_control().set(threads)?;
+        }
+        shell::prepare_runtime_mounts(&mut vfs)?;
+        shell::prepare_hostname(&mut vfs)?;
+        vfs.credentials = trames_vfs::Credentials::user(uid, gid);
+        vfs.chdir(cwd)?;
     }
     // Index::install copied the file bytes. argv, envp and stdin are
     // owned as well. Return the transport before loading the interpreter.

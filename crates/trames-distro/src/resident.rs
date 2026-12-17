@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Explicit, offline foreground deployment of an existing Linux environment.
+//! The product holds the registry owner lock through final monitor retirement.
+//! Only the installed executable's directory may supply executable assets.
+use crate::environment::{memory_mib, Init, Manifest, ResolvedLogin, Result};
+use std::{
+    io::{self, IsTerminal, Read, Write},
+    path::Path,
+    process::{Command, Stdio},
+};
+use trames_vfs::Vfs;
+
+pub const USAGE: &str = "env run NAME --kernel guest --offline [--cpus N] [--memory-mib N] -- /absolute/command [ARG...]";
+
+pub struct Foreground<'a> {
+    cpus: Option<usize>,
+    memory: Option<u64>,
+    argv: &'a [String],
+}
+
+impl<'a> Foreground<'a> {
+    pub fn parse(mut args: &'a [String]) -> Result<Self> {
+        let mut cpus = None;
+        let mut memory = None;
+        let mut offline = false;
+        loop {
+            match args {
+                [flag, rest @ ..] if flag == "--offline" && !offline => {
+                    offline = true;
+                    args = rest;
+                }
+                [flag, n, rest @ ..] if flag == "--cpus" && cpus.is_none() => {
+                    cpus = Some(n.parse()?);
+                    args = rest;
+                }
+                [flag, n, rest @ ..] if flag == "--memory-mib" && memory.is_none() => {
+                    memory = Some(n.parse()?);
+                    args = rest;
+                }
+                [end, command, ..] if end == "--" && offline && command.starts_with('/') => {
+                    if cpus == Some(0)
+                        || memory == Some(0)
+                        || args[1..].iter().any(|a| a.as_bytes().contains(&0))
+                    {
+                        return Err(USAGE.into());
+                    }
+                    return Ok(Self {
+                        cpus,
+                        memory,
+                        argv: &args[1..],
+                    });
+                }
+                _ => return Err(USAGE.into()),
+            }
+        }
+    }
+
+    fn profile(&self, config: &Manifest, available: usize) -> Result<(usize, u64)> {
+        let limit = config.resources.cpus.resolve(available)?;
+        let cpus = self.cpus.unwrap_or(limit);
+        if cpus > limit {
+            return Err("Guest CPU count exceeds the environment grant".into());
+        }
+        let resources = &config.resources;
+        let limit = memory_mib(
+            resources
+                .memory_limit
+                .as_deref()
+                .unwrap_or(&resources.memory),
+        )?;
+        let mib = self
+            .memory
+            .or(limit)
+            .ok_or("Guest needs --memory-mib when resources.memory is auto")?;
+        if limit.is_some_and(|max| mib > max) {
+            return Err("Guest memory exceeds the environment grant".into());
+        }
+        Ok((
+            cpus,
+            mib.checked_mul(1 << 20).ok_or("Guest RAM size overflow")?,
+        ))
+    }
+
+    /// Consume the cold VFS before the monitor takes the exclusive store lease.
+    /// Unlike a resident desktop, this mode provides no host mounts or sockets.
+    pub fn run(
+        self,
+        config: &Manifest,
+        directory: &Path,
+        mut vfs: Vfs,
+        available: usize,
+    ) -> Result<u8> {
+        config.validate()?;
+        if config.environment.kind != crate::boot::Target::Linux || config.boot.mode != Init::Shell
+        {
+            return Err("Guest foreground commands require a Linux shell environment".into());
+        }
+        let (cpus, memory) = self.profile(config, available)?;
+        let root = std::env::current_exe()?
+            .parent()
+            .ok_or("missing executable directory")?
+            .join("kernel");
+        let monitor = root.join(format!("trames-monitor{}", std::env::consts::EXE_SUFFIX));
+        // Apple validates everything under Contents/MacOS as executable code.
+        // The monitor is signed there. The immutable RAM files are resources.
+        #[cfg(target_os = "macos")]
+        let root = match root.parent() {
+            Some(bin) if bin.ends_with("Contents/MacOS") => bin
+                .parent()
+                .expect("bundle contents")
+                .join("Resources/kernel"),
+            _ => root,
+        };
+        let image = root.join(format!("session-{cpus}-{}.ram", memory >> 20));
+        if !monitor.is_file() || !image.is_file() {
+            return Err(format!(
+                "Guest deployment requires {} and {}",
+                monitor.display(),
+                image.display()
+            )
+            .into());
+        }
+        let login = config.resolve_login(&mut vfs);
+        if !login.user_found && login.user != "root" {
+            return Err("configured login user does not exist in the guest".into());
+        }
+        let mut stdin = io::stdin().lock();
+        let mut input = Vec::new();
+        if !stdin.is_terminal() {
+            stdin.read_to_end(&mut input)?;
+        }
+        let record = self.record(
+            &login,
+            config.kernel.sysctl.get("kernel.threads-max").copied(),
+            &input,
+        )?;
+        drop(input);
+        vfs.sync()?;
+        drop(vfs);
+        // The monitor consumes the entire record before attaching the store
+        // or writing stdout. Close stdin even on failure and always reap it.
+        let mut child = Command::new(monitor)
+            .arg(image)
+            .arg("--launch")
+            .arg("--disk")
+            .arg(directory.join("store"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()?;
+        let mut pipe = child.stdin.take().expect("piped input");
+        let sent = (|| -> io::Result<()> {
+            for value in [cpus as u64, memory, record.len() as u64] {
+                pipe.write_all(&value.to_le_bytes())?;
+            }
+            pipe.write_all(&record)
+        })();
+        drop(pipe);
+        drop(record);
+        let output = child.wait_with_output()?;
+        if !output.status.success() {
+            return Err(format!(
+                "Guest monitor exited with {} for {cpus} CPUs and {} MiB",
+                output.status,
+                memory >> 20
+            )
+            .into());
+        }
+        sent?;
+        let (code, out, err) = capture(&output.stdout)?;
+        io::stdout().lock().write_all(out)?;
+        io::stderr().lock().write_all(err)?;
+        Ok(code)
+    }
+
+    fn record(&self, login: &ResolvedLogin, threads: Option<u32>, input: &[u8]) -> Result<Vec<u8>> {
+        let mut buf = b"TRAMESD3".to_vec();
+        let env = [
+            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
+            "LANG=C.UTF-8".into(),
+            "TERM=dumb".into(),
+            format!("HOME={}", login.home),
+            format!("USER={}", login.user),
+            format!("LOGNAME={}", login.user),
+            format!("SHELL={}", login.shell),
+        ];
+        for n in [login.uid, login.gid, threads.unwrap_or(0)] {
+            buf.extend(u64::from(n).to_le_bytes());
+        }
+        fn bytes(buf: &mut Vec<u8>, value: &[u8]) {
+            buf.extend((value.len() as u64).to_le_bytes());
+            buf.extend(value);
+        }
+        if !login.cwd.starts_with('/') || login.cwd.contains('\0') {
+            return Err("invalid guest working directory".into());
+        }
+        bytes(&mut buf, login.cwd.as_bytes());
+        for list in [self.argv, env.as_slice()] {
+            buf.extend((list.len() as u64).to_le_bytes());
+            for value in list {
+                if value.contains('\0') {
+                    return Err("NUL in Guest launch string".into());
+                }
+                bytes(&mut buf, value.as_bytes());
+            }
+        }
+        bytes(&mut buf, input);
+        Ok(buf)
+    }
+}
+
+// Only the monitor writes the preamble. Never scan the binary output for
+// control lines once a frame begins, including on malformed lengths.
+fn capture(mut data: &[u8]) -> Result<(u8, &[u8], &[u8])> {
+    while let Some(end) = data.iter().position(|&b| b == b'\n') {
+        let header = std::str::from_utf8(&data[..end])?;
+        data = &data[end + 1..];
+        let Some(header) = header.strip_prefix("CAPTURE ") else {
+            continue;
+        };
+        let mut fields = header.split_ascii_whitespace();
+        let mut field = || fields.next().ok_or("short Guest response");
+        let code = field()?.parse::<u8>()?;
+        let stdout = field()?.parse::<usize>()?;
+        let stderr = field()?.parse::<usize>()?;
+        if fields.next().is_some() || stdout.checked_add(stderr) != Some(data.len()) {
+            return Err("inconsistent Guest output lengths".into());
+        }
+        return Ok((code, &data[..stdout], &data[stdout..]));
+    }
+    Err("Guest monitor returned no exit status".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::environment::CpuCount;
+
+    fn strings(s: &[&str]) -> Vec<String> {
+        s.iter().map(|v| v.to_string()).collect()
+    }
+
+    #[test]
+    fn only_explicit_offline_commands_cross_the_boundary() {
+        for bad in [
+            "-- /bin/true",
+            "--offline -- /bin/true\0",
+            "--offline --offline -- /bin/true",
+            "--offline --cpus 1 --cpus 2 -- /bin/true",
+            "--offline --memory-mib 0 -- /bin/true",
+            "--offline --cpus 0 -- /bin/true",
+            "--offline --console -- /bin/true",
+            "--offline -- true",
+            "--offline --",
+        ] {
+            let args: Vec<_> = bad.split_ascii_whitespace().map(String::from).collect();
+            assert!(Foreground::parse(&args).is_err(), "{bad:?}");
+        }
+        let args = strings(&["--offline", "--", "/bin/echo", "--cpus", "3", "", "a b"]);
+        assert_eq!(Foreground::parse(&args).unwrap().argv, &args[2..]);
+    }
+
+    #[test]
+    fn command_may_reduce_but_not_expand_the_environment_grant() {
+        let mut c = Manifest::new("alpine");
+        c.resources.cpus = CpuCount::Count(4);
+        c.resources.memory = "2GiB".into();
+        c.resources.memory_limit = Some("1GiB".into());
+        let args = strings(&["--offline", "--", "/bin/true"]);
+        let command = Foreground::parse(&args).unwrap();
+        assert_eq!(command.profile(&c, 8).unwrap(), (4, 1 << 30));
+        assert!(command.profile(&c, 2).is_err());
+        for (cpu, mib) in [("5", "512"), ("4", "1025")] {
+            let args = strings(&[
+                "--cpus",
+                cpu,
+                "--memory-mib",
+                mib,
+                "--offline",
+                "--",
+                "/bin/true",
+            ]);
+            assert!(Foreground::parse(&args).unwrap().profile(&c, 8).is_err());
+        }
+        c.resources.memory_limit = None;
+        assert_eq!(command.profile(&c, 8).unwrap(), (4, 2 << 30));
+        c.resources.memory = "auto".into();
+        assert!(command.profile(&c, 8).is_err());
+        let args = strings(&[
+            "--cpus",
+            "2",
+            "--memory-mib",
+            "513",
+            "--offline",
+            "--",
+            "/bin/true",
+        ]);
+        assert_eq!(
+            Foreground::parse(&args).unwrap().profile(&c, 8).unwrap(),
+            (2, 513 << 20)
+        );
+    }
+
+    #[test]
+    fn framed_result_is_binary_exact_and_never_resynchronizes_on_user_bytes() {
+        let stdout = b"\xffCAPTURE 0 0 0\n\0";
+        let mut frame = format!("RAM bytes=4096\nCAPTURE 255 {} 2\n", stdout.len()).into_bytes();
+        frame.extend(stdout);
+        frame.extend(b"\0\xff");
+        assert_eq!(capture(&frame).unwrap(), (255, &stdout[..], &b"\0\xff"[..]));
+        for n in 0..frame.len() {
+            assert!(capture(&frame[..n]).is_err());
+        }
+        frame.push(0);
+        assert!(capture(&frame).is_err());
+        for bad in [
+            "CAPTURE 256 0 0\n",
+            "CAPTURE 0 1 0\nCAPTURE 0 0 0\n",
+            "CAPTURE 0 18446744073709551615 1\n",
+            "CAPTURE 1 0 0 extra\n",
+        ] {
+            assert!(capture(bad.as_bytes()).is_err());
+        }
+    }
+}

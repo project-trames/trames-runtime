@@ -174,7 +174,19 @@ static DWORD WINAPI watch_session(void *arg) {
 }
 #endif
 
+#ifdef SESSION_PRODUCT
+// The Windows CLI owns native paths. Keep the ELF image path wide and
+// convert the private store path to the UTF-8 expected by the Rust device.
+int wmain(int argc, wchar_t **wide) {
+    if (argc != 5 || wcscmp(wide[2], L"--launch") || wcscmp(wide[3], L"--disk")) return 2;
+    int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide[4], -1, NULL, 0, NULL, NULL);
+    if (!n) return 2;
+    char *path = malloc((size_t)n);
+    if (!path || !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide[4], -1, path, n, NULL, NULL)) return 2;
+    char *argv[] = {"", "", "--launch", "--disk", path};
+#else
 int main(int argc, char **argv) {
+#endif
 #ifdef SESSION_CONSOLE
     argc = screen_options(argc, argv);
     if (argc < 0) return 2;
@@ -187,12 +199,22 @@ int main(int argc, char **argv) {
     if (argc < 0) return 2;
 #endif
     int session = (argc == 3 || argc == 4) && strcmp(argv[2], "--capture") == 0;
+#ifdef SESSION_DISK
+    if (disk_command) {
+        if (_setmode(_fileno(stdin), _O_BINARY) == -1) return 2;
+        session = 1;
+    }
+#endif
     unsigned seconds = argc == 4 ? session_seconds(argv[3]) : 0;
     if (argc == 4 && !seconds) return 2;
     if (!session && argc != 2) return 2;
     if (session && _setmode(_fileno(stdout), _O_BINARY) == -1) return 2;
     FILE *image = NULL;
+#ifdef SESSION_PRODUCT
+    if (_wfopen_s(&image, wide[1], L"rb")) return 2;
+#else
     if (fopen_s(&image, argv[1], "rb")) return 2;
+#endif
     size_t size = session ? session_size(image, DIRECT_LIMIT) : RAM;
     if (!size) return 2;
     void *ram = VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);

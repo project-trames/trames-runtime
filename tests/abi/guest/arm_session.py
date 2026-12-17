@@ -266,6 +266,8 @@ if __name__ == '__main__':
     parser.add_argument('--amd64', action='store_true')
     parser.add_argument('--cpus', type=int, default=1)
     parser.add_argument('--memory-mib', type=int, help='RAM grant, defaults to fit the launch image')
+    parser.add_argument('--product', action='store_true',
+                        help='build an empty, reusable Session image for the native launcher')
     parser.add_argument('--rootfs', type=Path)
     parser.add_argument('--env', action='append', default=[])
     parser.add_argument('--stdin', type=Path)
@@ -276,6 +278,12 @@ if __name__ == '__main__':
     out = args.output
     out.mkdir(parents=True, exist_ok=True)
     memory = None if args.memory_mib is None else args.memory_mib << 20
+    if args.product:
+        if not memory or args.rootfs or args.env or args.stdin:
+            parser.error('--product requires --memory-mib and no launch arguments')
+        image = pack(build(out, args.amd64, args.cpus), b'', memory)
+        (out / f'session-{args.cpus}-{args.memory_mib}.ram').write_bytes(image)
+        sys.exit(0)
     user = (launch(filesystem(args.rootfs, memory), args.argv, args.env,
                    args.stdin.read_bytes() if args.stdin else b'')
             if args.rootfs else payload(out, args.amd64))

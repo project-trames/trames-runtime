@@ -824,6 +824,9 @@ int main(int argc, char **argv) {
     if (argc < 0) return 2;
 #endif
 #ifdef SESSION_BOOT
+#ifdef SESSION_DISK
+    if (disk_command) return session_boot(argv[1], 0, true, 0);
+#endif
     if (argc == 2) return session_boot(argv[1], 0, false, 20);
     if ((argc == 3 || argc == 4) && !strcmp(argv[2], "--capture")) {
         unsigned seconds = argc == 4 ? session_seconds(argv[3]) : 20;

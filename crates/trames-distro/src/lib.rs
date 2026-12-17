@@ -14,6 +14,7 @@ pub mod packages;
 pub mod progress;
 pub mod registry;
 pub mod registry_data;
+pub mod resident;
 pub mod rootfs;
 mod static_libc;
 pub mod systemd;
