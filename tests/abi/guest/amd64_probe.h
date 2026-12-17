@@ -21,6 +21,7 @@ enum {
     nr_140 = 141, nr_141 = 140, nr_146 = 105, nr_154 = 109,
     nr_160 = 63, nr_164 = 160, nr_166 = 95, nr_173 = 110, nr_178 = 186,
     nr_168 = 309, // getcpu
+    nr_179 = 99, // sysinfo
     nr_129 = 62, nr_134 = 13, nr_135 = 14, nr_172 = 39, // kill, rt_sigaction, rt_sigprocmask, getpid
     nr_198 = 41, nr_199 = 53, nr_200 = 49, nr_201 = 50, nr_202 = 43, nr_203 = 42, nr_204 = 51,
     nr_211 = 46, nr_212 = 47, // sendmsg, recvmsg

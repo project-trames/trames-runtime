@@ -337,7 +337,7 @@ static int spaces(int guest){
 // Optional Guest-only physical exhaustion test. Avoid a PID array and
 // wait for EOF after the parent's last writer closes. Each child drops
 // its own writer before sleeping, even if the parent has already failed.
-static int exhaust(void){
+static int exhaust(char action){
     check(pid()==1);
     int previous=0;
     for(int wave=0;wave<2;wave++){
@@ -356,6 +356,24 @@ static int exhaust(void){
             }
             count++;
         }
+        // PID 1 can close the session while every child still owns a CPU
+        // image and a pipe wait. No parent copyout or reaping frees RAM first.
+        if(action=='q')die(0);
+        if(action=='w'){
+            // Exercise stack COW and kernel copyout before freeing a child.
+            volatile long info[14];
+            info[5]=-1;
+            check(!call(179,info,0,0));
+            check(info[5]>=0 && info[5]<=info[4]);
+            check((unsigned short)info[10]==(unsigned short)(count+1));
+            int fd=-1,ptid=-1;
+            word args[11]={0x101000,(word)&fd,0,(word)&ptid,17};
+            for(int i=0;i<3;i++){
+                long child=call(435,args,sizeof args,0);
+                if(!child)die(1);
+                check(child==-12 && fd==-1 && ptid==-1);
+            }
+        }
         closefd(gate[0]);
         closefd(gate[1]);
         for(int i=0;i<count;i++){
@@ -370,6 +388,17 @@ static int exhaust(void){
             return 218;
         }
         previous=count;
+        if(action=='w'){
+            long info[14];
+            check(!call(179,info,0,0) && (unsigned short)info[10]==1);
+            int fd=-1,ptid=-1;
+            word args[11]={0x101000,(word)&fd,0,(word)&ptid,17};
+            long retry=call(435,args,sizeof args,0);
+            if(!retry)die(0);
+            check(reap(retry) && ptid==retry && fd==gate[0]);
+            closefd(fd);
+            return 0;
+        }
     }
     return 0;
 }
@@ -392,7 +421,7 @@ int main(int argc,char **argv) {
     parent=pid();
     switch(argv[1][0]) {
     case 'a':return spaces(argv[1][4]=='-');
-    case 'x':return exhaust();
+    case 'x':return exhaust(argv[1][1]);
     case 'z':return zombies();
     case 'g':return terminate_many();
     case 'n':return nproc();

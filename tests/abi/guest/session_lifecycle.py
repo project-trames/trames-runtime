@@ -51,7 +51,10 @@ def cases(folder, rootfs, amd64, *, pressure=False):
     env = [f'{key}={value}' for key, value in ENV.items()]
     if pressure:
         program, = build_probes(folder, amd64, ['arm_family'])
-        yield 'family-exhaust', launch(probe_root(program), ['/bin/probe', 'x'], env, b''), b''
+        root = probe_root(program)
+        for name, arg in (('family-exhaust', 'x'), ('family-exhaust-close', 'xq'),
+                          ('family-exhaust-write', 'xw')):
+            yield name, launch(root, ['/bin/probe', arg], env, b''), b''
         return
     for name, program, args in programs(folder, amd64):
         yield name, launch(probe_root(program), ['/bin/probe', *args], env, b''), b''
@@ -119,7 +122,7 @@ def main():
     parser.add_argument('--monitor', type=Path)
     parser.add_argument('--amd64', action='store_true')
     parser.add_argument('--native', action='store_true')
-    parser.add_argument('--pressure', action='store_true', help='only the bounded VM exhaustion case')
+    parser.add_argument('--pressure', action='store_true', help='only the bounded VM exhaustion cases')
     parser.add_argument('--memory-mib', type=int, default=512)
     parser.add_argument('--case', action='append', default=[])
     args = parser.parse_args()

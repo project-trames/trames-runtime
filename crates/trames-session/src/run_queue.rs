@@ -1278,11 +1278,10 @@ impl<C: Cpu> Epoch<C> {
                     .then_some(crate::RuntimeError::Deadlock)
             })
     }
-    pub(crate) fn drain_closed(&self) -> Vec<Done<C>> {
+    pub(crate) fn drain_closed(&self, publish: impl FnMut(Done<C>)) {
         assert!(self.control.closing());
-        let done = self.drain();
+        self.drain_into(publish);
         self.queues.lock().members.clear();
-        done
     }
     pub fn bind_starter(&self, starter: crate::workers::Starter<C>) {
         self.starter.get_or_publish(|| starter);
@@ -3083,8 +3082,17 @@ impl<C: Cpu> Epoch<C> {
     pub fn source_lifecycle(&self) -> bool {
         self.lifecycle.get().is_some()
     }
-    /// All launched workers must have acknowledged stop before this call.
+    #[cfg(test)]
     pub fn drain(&self) -> Vec<Done<C>> {
+        let mut results = Vec::new();
+        self.drain_into(|done| results.push(done));
+        results
+    }
+    /// All workers have acknowledged stop. Detach the existing owners before
+    /// returning any CPU. A parked task already owns its register image, so
+    /// converting the whole population into a second array of Done at the
+    /// physical low watermark can exhaust memory just trying to exit.
+    fn drain_into(&self, mut publish: impl FnMut(Done<C>)) {
         let mut exits = ExitRequests::default();
         let mut q = self.queues.lock();
         assert_eq!(q.running, 0);
@@ -3092,11 +3100,11 @@ impl<C: Cpu> Epoch<C> {
             q.completing, 0,
             "in-flight resource completion still owns a View"
         );
-        let mut done = core::mem::take(&mut q.finished);
+        let done = core::mem::take(&mut q.finished);
         q.retirement_notified = false;
-        let mut jobs: Vec<_> = q.ready.drain(..).collect();
+        let ready = core::mem::take(&mut q.ready);
         q.initial_slots = Reservations::default();
-        jobs.extend(core::mem::take(&mut q.parked).into_values());
+        let parked = core::mem::take(&mut q.parked);
         let waits = core::mem::take(&mut q.custody_waits);
         let mut peers = Vec::new();
         let mut subscriptions = Vec::new();
@@ -3104,7 +3112,7 @@ impl<C: Cpu> Epoch<C> {
             peers.extend(q.domains.restore(wait.checkpoint, false, &mut exits).1);
             subscriptions.push(wait.registration);
         }
-        jobs.extend(q.domains.drain());
+        let checkpointed = q.domains.drain();
         let retired = core::mem::take(&mut q.retired);
         self.refresh_ready(&q);
         drop(q);
@@ -3114,19 +3122,23 @@ impl<C: Cpu> Epoch<C> {
             peer.resume();
         }
         // Final OFD release can notify another job in this same queue.
-        done.extend(jobs.into_iter().map(|mut job| {
+        for result in done {
+            publish(result);
+        }
+        for mut job in ready
+            .into_iter()
+            .chain(parked.into_values())
+            .chain(checkpointed)
+        {
             let outcome = job
                 .checkpoint
                 .take()
                 .unwrap_or(SliceOutcome::Yield { instructions: 0 });
-            job.finish(Some(outcome), self.progress.load(Ordering::Relaxed))
-        }));
-        done.extend(
-            retired
-                .into_iter()
-                .map(|(job, outcome)| job.finish(outcome, self.progress.load(Ordering::Relaxed))),
-        );
-        done
+            publish(job.finish(Some(outcome), self.progress.load(Ordering::Relaxed)));
+        }
+        for (job, outcome) in retired {
+            publish(job.finish(outcome, self.progress.load(Ordering::Relaxed)));
+        }
     }
 }
 

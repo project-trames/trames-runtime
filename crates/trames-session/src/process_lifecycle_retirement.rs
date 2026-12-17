@@ -274,33 +274,31 @@ impl<C: Cpu> Lifecycle<C> {
     pub(crate) fn notify_retirement(&self) {
         self.exit_groups.notify();
     }
-    fn terminal_tasks(&self, epoch: &Epoch<C>) -> Vec<Retiring<C>> {
-        let mut work = Vec::new();
-        for group in self.exit_groups.take() {
-            let Some(status) = group.termination() else {
-                continue;
-            };
-            for (pid, original) in group.members() {
-                if epoch.contains(pid) {
-                    continue;
-                }
-                let Some(task) = self.tasks.handle(&pid) else {
-                    continue;
-                };
-                work.push(Retiring {
-                    retain_final_registers: false,
-                    pid,
-                    task,
-                    original: Some(original),
-                    status,
-                    done: None,
-                    wait: None,
-                    close: None,
-                    retired: false,
-                });
-            }
-        }
-        work
+    fn terminal_tasks<'a>(&'a self, epoch: &'a Epoch<C>) -> impl Iterator<Item = Retiring<C>> + 'a {
+        self.exit_groups.take().into_iter().flat_map(move |group| {
+            let status = group.termination();
+            status.into_iter().flat_map(move |status| {
+                group
+                    .members()
+                    .into_iter()
+                    .filter_map(move |(pid, original)| {
+                        if epoch.contains(pid) {
+                            return None;
+                        }
+                        Some(Retiring {
+                            retain_final_registers: false,
+                            pid,
+                            task: self.tasks.handle(&pid)?,
+                            original: Some(original),
+                            status,
+                            done: None,
+                            wait: None,
+                            close: None,
+                            retired: false,
+                        })
+                    })
+            })
+        })
     }
     fn publish_retirements(&self, work: Vec<Retiring<C>>) {
         let mut pending = self.retiring.lock().unwrap();
@@ -780,6 +778,7 @@ impl<C: Cpu> Lifecycle<C> {
                 self.birth
                     .limits
                     .retire(work.pid, &p.signals.presence.visibility());
+                p.signals.io_directory.retire(&p.signals.io);
                 self.tasks.retire(work.pid, &work.task);
             }
         }
@@ -789,52 +788,52 @@ impl<C: Cpu> Lifecycle<C> {
         }
         Ok(None)
     }
-    pub(super) fn retain_final_survivors(&self) {
-        let mut pending = self.retiring.lock().unwrap();
-        for (pid, task) in self.tasks.all() {
-            if pid == 1
-                || pending
-                    .iter()
-                    .any(|work| work.pid == pid && work.task.same(&task))
-            {
-                continue;
-            }
-            let original = task.read().signals.io.clone();
-            if !original.live() {
-                continue;
-            }
-            pending.push(Retiring {
-                // Session teardown preserves the CPU snapshot returned to the embedding.
-                retain_final_registers: true,
-                pid,
-                task,
-                original: Some(original),
-                status: 9,
-                done: None,
-                wait: None,
-                close: None,
-                retired: false,
-            });
-        }
-    }
     pub(super) fn finish_retirements(&self, epoch: &Epoch<C>) -> Result<(), RuntimeError> {
         // Final drain runs only on the embedding after all execution slots
         // have returned. Scheduled retirements keep their normal subscriptions.
         let mut wait =
             trames_shared::EmbeddingWait::new().map_err(|e| RuntimeError::HostIo(Arc::new(e)))?;
         let _subscription = self.exit_groups.subscribe(wait.signal());
-        let owned = self
-            .tasks
-            .all()
-            .into_iter()
+        // The epoch is closed. No new members can appear. Share the existing
+        // handle snapshot and create a cold retirement only when consuming it.
+        // Index pending returns by their original task, never by reused PID alone.
+        let entries = self.tasks.entries();
+        let owned = entries
+            .iter()
             .map(|(_, task)| task.read().memory.coordinator_ownership().0)
             .collect();
+        let mut work = core::mem::take(&mut *self.retiring.lock().unwrap());
+        let returned: BTreeSet<_> = work
+            .iter()
+            .filter(|work| self.tasks.contains_original(work.pid, &work.task))
+            .map(|work| work.pid)
+            .collect();
+        let mut survivors = entries.iter().filter_map(|(pid, task)| {
+            if *pid == 1 || returned.contains(pid) {
+                return None;
+            }
+            let original = task.read().signals.io.clone();
+            original.live().then(|| Retiring {
+                // Preserve the CPU snapshot returned to the embedding.
+                retain_final_registers: true,
+                pid: *pid,
+                task: task.clone(),
+                original: Some(original),
+                status: 9,
+                done: None,
+                wait: None,
+                close: None,
+                retired: false,
+            })
+        });
         loop {
             wait.begin();
-            let mut work = self.take_retirements(|_| true);
-            work.extend(self.terminal_tasks(epoch));
             let mut pending = Vec::new();
-            for mut work in work {
+            for mut work in work
+                .into_iter()
+                .chain(&mut survivors)
+                .chain(self.terminal_tasks(epoch))
+            {
                 // Every CPU View has drained; only actual foreign resource
                 // custody/borrowers can defer this final source operation.
                 if let Some(wait) = self.retire_task(epoch, &mut work, &owned)? {
@@ -847,6 +846,7 @@ impl<C: Cpu> Lifecycle<C> {
             }
             self.publish_retirements(pending);
             wait.wait().map_err(|e| RuntimeError::HostIo(Arc::new(e)))?;
+            work = core::mem::take(&mut *self.retiring.lock().unwrap());
         }
     }
     pub(super) fn retain_final_exit(&self, done: Done<C>) {

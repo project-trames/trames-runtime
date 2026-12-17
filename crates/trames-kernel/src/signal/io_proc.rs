@@ -257,7 +257,7 @@ impl trames_vfs::ProcTask for IoTask {
                 .members
                 .read()
                 .unwrap()
-                .iter()
+                .values()
                 .filter_map(Weak::upgrade)
                 .filter(|task| task.identifies(1, self.tgid()))
                 .filter_map(|task| {
@@ -395,7 +395,7 @@ impl IoDirectory {
                     .members
                     .read()
                     .unwrap()
-                    .iter()
+                    .values()
                     .filter_map(Weak::upgrade)
                     .find(|task| task.identifies(0, pid))
             })

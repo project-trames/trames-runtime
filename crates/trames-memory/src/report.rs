@@ -71,7 +71,22 @@ struct CachedMaps {
     stack: Option<u64>,
     bytes: Arc<[u8]>,
 }
+impl Drop for Report {
+    fn drop(&mut self) {
+        // An unpublished fork or a bare Memory drop can release the last
+        // report before ReportOwner gets to upgrade its weak reference.
+        if !self.retired.load(Ordering::Relaxed) {
+            self.state.load().unregister(self);
+        }
+    }
+}
 impl Layout {
+    fn unregister(&self, report: &Report) {
+        if let Some(domain) = self.account.total.as_ref().and_then(|t| t.pressure.get()) {
+            domain.unregister_report(report);
+        }
+    }
+
     fn new(regions: Arc<SingleWriter<RegionLayout>>, account: Arc<Account>) -> Self {
         Self {
             regions,
@@ -168,7 +183,8 @@ impl Memory {
             |(_, _, owner)| owner.clone(),
         );
         let report = if let Some((_, report, _)) = &*cache {
-            drop(report.0.state.replace(layout));
+            let old = report.0.state.replace(layout);
+            old.unregister(&report.0);
             report.clone()
         } else {
             MemoryReport(Arc::new(Report {
@@ -225,6 +241,7 @@ impl MemoryReport {
             // Only the original mm publishes layouts. Observers retain their
             // selected layout while the final snapshot is built.
             let state = self.0.state.load();
+            state.unregister(&self.0);
             let frozen = state.regions.read().clone();
             let final_layout = Arc::new(Layout::new(
                 Arc::new(SingleWriter::new(frozen)),

@@ -88,11 +88,35 @@ impl ForkView {
         self.check()
     }
     pub(crate) fn check(&self) -> Result<(), MemoryError> {
-        let zone = self.domain.physical.as_ref().unwrap();
-        let info = self.domain.memory();
-        let [min, _, high] = MemoryPressure::watermarks_for(info.total);
+        self.domain.check_growth(false)
+    }
+}
+
+impl Memory {
+    /// Task creation still has to install CPU state, the initial execution
+    /// view and scheduler membership. Preserve the low-to-min reserve for
+    /// already admitted tasks (including a parent's next stack COW fault).
+    /// Check after the child resources are built, before publishing any PID.
+    pub fn admit_task(&self) -> Result<(), MemoryError> {
+        if let Some(shared) = &self.shared {
+            return shared.borrow().admit_task();
+        }
+        if let Some(domain) = self.account.total.as_ref().and_then(|t| t.pressure.get()) {
+            domain.check_growth(true)?;
+        }
+        Ok(())
+    }
+}
+impl MemoryPressure {
+    fn check_growth(self: &Arc<Self>, publishing: bool) -> Result<(), MemoryError> {
+        let Some(zone) = &self.physical else {
+            return Ok(());
+        };
+        let info = self.memory();
+        let [min, low, high] = Self::watermarks_for(info.total);
+        let floor = if publishing { low } else { min };
         let pending = zone.fork_views.load(Ordering::Relaxed);
-        if info.free.saturating_sub(pending) >= min {
+        if info.free.saturating_sub(pending) >= floor {
             return Ok(());
         }
         // No blocking writeback or mapping rendezvous under original-mm
@@ -103,11 +127,11 @@ impl ForkView {
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
         {
-            let _pass = Pass(self.domain.clone());
+            let _pass = Pass(self.clone());
             zone.root
                 .reclaim(high.saturating_add(pending).saturating_sub(info.free));
         }
-        if zone.available(self.domain.memory().free) < min {
+        if zone.available(self.memory().free) < floor {
             return Err(MemoryError::Limit);
         }
         Ok(())
@@ -352,6 +376,34 @@ mod tests {
         assert_eq!(zone.fork_views.load(Ordering::Relaxed), 0);
     }
 
+    #[test]
+    fn failed_task_publication_refunds_the_first_view_and_allows_parent_cow() {
+        let (free, domain, actor) = setup();
+        let mut parent = parent_in(&domain);
+        parent.map(0x10000, PAGE_SIZE, Permissions::RW).unwrap();
+        parent.write_array(0x10000, [3]).unwrap();
+        let zone = domain.physical.as_ref().unwrap();
+        let [min, low, _] = domain.watermarks();
+        let _scope = actor.scope();
+        for _ in 0..3 {
+            free.store(low, Ordering::Relaxed);
+            let child = parent.try_fork_for(17).unwrap();
+            let held = zone.fork_views.load(Ordering::Relaxed);
+            assert!(held > 0 && held < low - min);
+            assert!(matches!(child.admit_task(), Err(MemoryError::Limit)));
+            drop(child);
+            assert_eq!(zone.fork_views.load(Ordering::Relaxed), 0);
+            parent.write_array(0x10000, [4]).unwrap();
+            assert_eq!(parent.resident_bytes(), PAGE_SIZE as usize);
+        }
+        free.store(128 << 20, Ordering::Relaxed);
+        let mut child = parent.try_fork_for(18).unwrap();
+        child.admit_task().unwrap();
+        let mut registry = parallel::Registry::default();
+        let view = child.parallel_view(&mut registry).unwrap();
+        assert_eq!(zone.fork_views.load(Ordering::Relaxed), 0);
+        assert_eq!(view.read_array::<1>(0x10000).unwrap(), [4]);
+    }
     #[test]
     fn fork_of_an_untouched_reservation_does_not_bill_virtual_pages() {
         let (free, domain, _) = setup();

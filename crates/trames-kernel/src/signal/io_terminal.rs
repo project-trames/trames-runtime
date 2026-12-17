@@ -33,7 +33,7 @@ impl IoDirectory {
                     .members
                     .read()
                     .unwrap()
-                    .iter()
+                    .values()
                     .filter_map(Weak::upgrade)
                     .collect::<Vec<_>>()
             })

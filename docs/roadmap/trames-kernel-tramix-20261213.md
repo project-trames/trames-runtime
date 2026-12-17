@@ -24,6 +24,8 @@
 
 [第 424 批按失效地址回收](../validation/common-kernel-session-targeted-reclaim-20261218.md)。通用内核在原地址空间定向检查失效映射，分块登记并发撤销。2,049 个驻留页中一次撤销只查一个地址。四核 HVF 的 2 GiB 浏览器完成，1 GiB 仍因 SIGKILL 失败。
 
+[第 425 批任务准入与回收](../validation/common-kernel-session-task-recovery-20261218.md)。修复内存耗尽后关闭会话时的集中分配崩溃和父进程写栈失败。HVF、KVM、WHPX 的两项回归均通过。512 MiB 首轮回收后的可用内存差额从约 41 MiB 降到 312 KiB。连续两轮创建数量仍差一个，1 GiB Firefox 仍被杀。
+
 **第 290 批后的实施顺序**按[现有 Hosted 内核 no_std 移植计划](hosted-kernel-nostd-20261216.md)执行。先跨整个 Hosted 内核按依赖类别迁移，锁与等待单独审查，暂停在 Guest 独立扩展 Linux 语义。第 4 节的单一状态所有权和第 9、10 节的验收要求继续适用。
 
 **首批进度**见 [M0 测量与 M1 内核抽取记录](../validation/common-kernel-20261213.md)。`9e7d5f2e` 的 Hosted 构建已复用任务身份、CPU 分配、定时器计算和 futex 完成状态。关闭默认特性可单独构建这部分 `no_std` 库。Guest 特权入口与内核 SIMD 对照仍在后续阶段。

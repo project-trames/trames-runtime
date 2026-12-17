@@ -721,10 +721,11 @@ pub struct IoDirectory {
     pub perf: trames_vfs::perf::Domain,
     pub parents: Arc<crate::task_parent::Parents>,
     groups: ControlMutex<BTreeMap<(u32, u32), Arc<Group>>>,
-    updates: AtomicU32,
 }
 struct Group {
-    members: RwLock<Vec<Weak<IoTask>>>,
+    // Stable per-task identity survives nonleader exec. A numeric PID may
+    // already name its replacement when the original wait is consumed.
+    members: RwLock<BTreeMap<u64, Weak<IoTask>>>,
 }
 /// An accepted timer target retains its original process inbox/group incarnation,
 /// or a weak reference to the original thread. PID reuse cannot redirect it.
@@ -759,7 +760,7 @@ impl TimerTarget {
                 .members
                 .read()
                 .unwrap()
-                .iter()
+                .values()
                 .filter_map(Weak::upgrade)
                 .find(|t| t.belongs(1, self.id));
             let Some(task) = target else {
@@ -776,7 +777,7 @@ impl TimerTarget {
             .members
             .read()
             .unwrap()
-            .iter()
+            .values()
             .filter_map(Weak::upgrade)
             .find(|t| t.belongs(1, self.id) && t.ready());
         if let Some(task) = target {
@@ -792,7 +793,7 @@ impl IoDirectory {
             g.members
                 .read()
                 .unwrap()
-                .iter()
+                .values()
                 .filter_map(Weak::upgrade)
                 .filter(|t| t.identifies(kind, id))
                 .collect()
@@ -857,7 +858,7 @@ impl IoDirectory {
             .members
             .read()
             .unwrap()
-            .iter()
+            .values()
             .filter_map(Weak::upgrade)
             .filter(|t| t.belongs(1, tgid))
             .collect();
@@ -882,7 +883,7 @@ impl IoDirectory {
             .members
             .read()
             .unwrap()
-            .iter()
+            .values()
             .filter_map(Weak::upgrade)
             .find(|t| t.belongs(key.0, key.1) && t.tgid() == tgid)
             .ok_or(Errno(22))?;
@@ -892,6 +893,31 @@ impl IoDirectory {
             thread: thread.map(|_| Arc::downgrade(&task)),
             process: task.process().clone(),
         })
+    }
+    fn unlink(groups: &mut BTreeMap<(u32, u32), Arc<Group>>, key: (u32, u32), task: &IoTask) {
+        let Some(group) = groups.get(&key) else {
+            return;
+        };
+        let empty = {
+            let mut members = group.members.write().unwrap();
+            members.remove(&task.proc_view.identity());
+            members.is_empty()
+        };
+        if empty {
+            groups.remove(&key);
+        }
+    }
+    /// Keep zombies addressable through wait. Release weak slots at reap,
+    /// including in a process group whose other members may live indefinitely.
+    pub fn retire(&self, task: &IoTask) {
+        let mut groups = self.groups.lock().unwrap();
+        for key in [
+            (0, task.tid()),
+            (1, task.tgid()),
+            (2, task.published_group.load(Ordering::Relaxed)),
+        ] {
+            Self::unlink(&mut groups, key, task);
+        }
     }
     pub fn publish(
         &self,
@@ -925,6 +951,17 @@ impl IoDirectory {
         if let Some(namespace) = task.inbox.namespace.get() {
             task.retain_pid_references(namespace, [pid, tgid, group, task.session()]);
         }
+        if task.tid() != 0 {
+            for (kind, old, new) in [
+                (0, task.tid(), pid),
+                (1, task.tgid(), tgid),
+                (2, task.published_group.load(Ordering::Relaxed), group),
+            ] {
+                if old != new {
+                    Self::unlink(&mut groups, (kind, old), task);
+                }
+            }
+        }
         task.bind_proc_pid(pid);
         task.pid.store(pid, Ordering::Relaxed);
         task.tgid.store(tgid, Ordering::Relaxed);
@@ -936,7 +973,7 @@ impl IoDirectory {
                 g.members
                     .read()
                     .unwrap()
-                    .iter()
+                    .values()
                     .all(|t| t.upgrade().is_none_or(|t| !t.identifies(key.0, key.1)))
             }) {
                 groups.remove(&key);
@@ -949,20 +986,11 @@ impl IoDirectory {
             if key.0 == 1 {
                 task.proc_group.get_or_publish(|| group.clone());
             }
-            let mut members = group.members.write().unwrap();
-            members.retain(|t| t.upgrade().is_some_and(|t| t.identifies(key.0, key.1)));
-            if !members.iter().any(|t| t.ptr_eq(&Arc::downgrade(task))) {
-                members.push(Arc::downgrade(task));
-            }
-        }
-        if self.updates.fetch_add(1, Ordering::Relaxed) % 256 == 255 {
-            groups.retain(|key, g| {
-                g.members
-                    .read()
-                    .unwrap()
-                    .iter()
-                    .any(|t| t.upgrade().is_some_and(|t| t.identifies(key.0, key.1)))
-            });
+            group
+                .members
+                .write()
+                .unwrap()
+                .insert(task.proc_view.identity(), Arc::downgrade(task));
         }
     }
 }
@@ -1038,7 +1066,7 @@ impl AsyncOwner for Owner {
                 g.members
                     .read()
                     .unwrap()
-                    .iter()
+                    .values()
                     .any(|t| t.upgrade().is_some_and(|t| t.belongs(self.kind, self.id)))
             }) {
                 self.id
@@ -1087,7 +1115,7 @@ impl AsyncOwner for Owner {
             .members
             .read()
             .unwrap()
-            .iter()
+            .values()
             .filter_map(Weak::upgrade)
             .filter(|t| t.belongs(self.kind, self.id))
             .filter(|t| {
@@ -1436,6 +1464,43 @@ mod tests {
         assert_eq!(inbox.timer(35, info), 0);
         assert!(inbox.epoch() > epoch);
     }
+    #[test]
+    fn reap_releases_all_signal_routes_without_waiting_for_the_next_birth() {
+        let directory = IoDirectory::default();
+        let leader = Arc::new(IoTask::default());
+        directory.publish(&leader, 1, 1, 1, 0, 0);
+        for pid in 2..1026 {
+            let child = Arc::new(IoTask::default());
+            directory.publish(&child, pid, pid, 1, 0, 0);
+            child.exit();
+            directory.retire(&child);
+        }
+        let groups = directory.groups.lock().unwrap();
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[&(2, 1)].members.read().unwrap().len(), 1);
+        drop(groups);
+        directory.retire(&leader);
+        assert!(directory.groups.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn delayed_reap_cannot_remove_a_reused_tid_or_a_rekeyed_peer() {
+        let directory = IoDirectory::default();
+        let old = Arc::new(IoTask::default());
+        let next = Arc::new(IoTask::default());
+        directory.publish(&old, 7, 7, 7, 0, 0);
+        next.share_process(&old);
+        directory.publish(&next, 8, 7, 7, 0, 0);
+        old.exit();
+        directory.publish(&next, 7, 7, 7, 0, 0);
+        directory.retire(&old);
+        assert!(directory.proc_task(8).is_none());
+        assert!(Arc::ptr_eq(&directory.proc_task(7).unwrap(), &next));
+        assert_eq!(directory.tasks(1, 7).len(), 1);
+        directory.retire(&next);
+        assert!(directory.groups.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn process_pending_is_shared_and_old_pid_owners_do_not_retarget_reused_ids() {
         let directory = Arc::new(IoDirectory::default());

@@ -1,0 +1,5 @@
+run,complete,firefox_signal,pgscan_direct,pgsteal_direct,psi_memory_full_us,all_ms,wheel_ms,requested_images
+trial425-2048,True,,0,0,0,579,29.548583500000447,216
+trial425-1024,False,SIGKILL,963058,87931,6116568,,,28
+final425-2048,True,,0,0,0,504,23.54635450000009,216
+final425-1024,False,SIGKILL,825222,80485,4176152,,,24

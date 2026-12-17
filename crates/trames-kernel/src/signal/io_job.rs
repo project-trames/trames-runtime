@@ -68,7 +68,7 @@ impl IoRoutes {
                 g.members
                     .read()
                     .unwrap()
-                    .iter()
+                    .values()
                     .filter_map(Weak::upgrade)
                     // A delayed projection of a reused TGID cannot be
                     // selected as leader or receive new PID references.
@@ -103,7 +103,7 @@ impl IoRoutes {
                             g.members
                                 .read()
                                 .unwrap()
-                                .iter()
+                                .values()
                                 .filter_map(Weak::upgrade)
                                 .any(|t| {
                                     t.identifies(2, id)
@@ -130,6 +130,12 @@ impl IoRoutes {
                     controlling.replace(None);
                 }
             }
+            for member in &targets {
+                let old = member.published_group.load(Ordering::Relaxed);
+                if old != group {
+                    IoDirectory::unlink(&mut index, (2, old), member);
+                }
+            }
             task.lifecycle().set_job_ids(group, next_session);
             let next = index.entry((2, group)).or_insert_with(|| {
                 Arc::new(Group {
@@ -137,15 +143,12 @@ impl IoRoutes {
                 })
             });
             let mut members = next.members.write().unwrap();
-            members.retain(|m| m.upgrade().is_some_and(|t| t.identifies(2, group)));
             for member in targets {
                 member.published_group.store(group, Ordering::Relaxed);
                 member
                     .published_session
                     .store(next_session, Ordering::Relaxed);
-                if !members.iter().any(|m| m.ptr_eq(&Arc::downgrade(&member))) {
-                    members.push(Arc::downgrade(&member));
-                }
+                members.insert(member.proc_view.identity(), Arc::downgrade(&member));
             }
             Ok((
                 original.clone(),

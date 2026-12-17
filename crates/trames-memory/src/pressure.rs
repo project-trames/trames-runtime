@@ -22,7 +22,7 @@ pub struct MemoryPressure {
     changed: Arc<trames_shared::Readiness>,
     state: Catalog<State>,
     source: PressureSource,
-    reports: Catalog<Vec<Weak<report::Report>>>,
+    reports: Catalog<CatalogMap<usize, Weak<report::Report>>>,
     scans: AtomicU64,
     evicted: AtomicU64,
     refaults: AtomicU64,
@@ -478,19 +478,30 @@ impl MemoryPressure {
         self.changed.notify_atomic();
     }
     pub(super) fn register_report(&self, report: &MemoryReport) {
+        // A reopened mm can have the same numerical identity as an older
+        // report retained by proc. Each weak slot owns its allocation key
+        // until retirement, including across concurrent scans.
+        let key = Arc::as_ptr(&report.0) as usize;
+        if self.reports.inspect(|reports| reports.contains_key(&key)) {
+            return;
+        }
         self.reports.edit(|reports| {
-            reports.retain(|r| r.strong_count() != 0);
-            let weak = Arc::downgrade(&report.0);
-            if !reports.iter().any(|r| r.ptr_eq(&weak)) {
-                reports.push(weak);
+            if report.alive() {
+                reports.insert(key, Arc::downgrade(&report.0));
             }
+        });
+    }
+    pub(super) fn unregister_report(&self, report: &report::Report) {
+        let key = core::ptr::from_ref(report) as usize;
+        self.reports.edit(|reports| {
+            reports.remove(&key);
         });
     }
     fn scans(&self) -> Vec<Arc<MmControl>> {
         let reports: Vec<_> = self.reports.inspect(|reports| {
             reports
                 .iter()
-                .filter_map(Weak::upgrade)
+                .filter_map(|(_, report)| report.upgrade())
                 .map(MemoryReport)
                 .collect()
         });
@@ -1431,6 +1442,35 @@ mod tests {
             Err(MemoryError::Limit)
         ));
         assert_eq!(domain.state.inspect(|s| s.stalled), 0);
+    }
+    #[test]
+    fn report_index_releases_original_slots_on_reap_drop_and_budget_rebind() {
+        let mut parent = Memory::default();
+        parent.set_total_limit(128 << 20).unwrap();
+        let pressure = parent.memory_pressure(None);
+        let count = || pressure.reports.inspect(|reports| reports.len());
+        assert_eq!(count(), 1);
+        let mut children: Vec<_> = (0..512).map(|_| parent.try_fork().unwrap()).collect();
+        for child in &children {
+            let _ = child.memory_report();
+            assert!(Arc::ptr_eq(&child.memory_pressure(None), &pressure));
+        }
+        assert_eq!(count(), 513);
+        let mut survivor = children.pop().unwrap();
+        let retained = children[0].memory_report();
+        children[0].retire_memory_report();
+        assert!(!retained.alive());
+        assert_eq!(count(), 512);
+        drop(children);
+        assert_eq!(count(), 2);
+        survivor.set_total_limit(64 << 20).unwrap();
+        let new_pressure = survivor.memory_pressure(None);
+        assert_eq!(count(), 1);
+        assert_eq!(new_pressure.reports.inspect(|reports| reports.len()), 1);
+        drop(survivor);
+        assert_eq!(new_pressure.reports.inspect(|reports| reports.len()), 0);
+        drop(parent);
+        assert_eq!(count(), 0);
     }
     #[test]
     fn an_empty_original_mm_scan_does_not_create_a_ready_retry_loop() {

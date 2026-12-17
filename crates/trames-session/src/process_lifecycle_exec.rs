@@ -222,7 +222,7 @@ impl<C: Cpu> Lifecycle<C> {
                     let leader = task.read();
                     p.started = leader.started;
                     p.signals.io.inherit_proc_pid(&leader.signals.io);
-                    leader.signals.presence.clone()
+                    (leader.signals.presence.clone(), leader.signals.io.clone())
                 });
             // Source proc counters already account every execution slice, even
             // if an exited peer's Done is awaiting asynchronous collection.
@@ -287,6 +287,7 @@ impl<C: Cpu> Lifecycle<C> {
                 // replacement has been published below.
                 if *peer != actual {
                     t.signals.presence.visibility().reap();
+                    t.signals.io_directory.retire(&t.signals.io);
                 }
                 t.state = State::Zombie(0);
                 Kernel::clear_exit_resources(t);
@@ -324,8 +325,9 @@ impl<C: Cpu> Lifecycle<C> {
                 .is_traced()
                 .then(|| (p.signals.io.clone(), p.cpu.architectural_state()));
             self.tasks.restore(pid, actual, &custody);
-            if let Some(previous) = old_presence {
+            if let Some((previous, io)) = old_presence {
                 previous.visibility().reap();
+                custody.signals.io_directory.retire(&io);
             }
             self.memory.retire(old_memory)?;
             if let Some((task, state)) = trace {

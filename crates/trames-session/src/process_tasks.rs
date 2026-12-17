@@ -278,10 +278,7 @@ impl<C: Cpu> Directory<C> {
     pub fn handle(&self, id: &u32) -> Option<Handle<C>> {
         self.0.inspect(|members| members.tasks.get(id).cloned())
     }
-    pub fn all(&self) -> Vec<(u32, Handle<C>)> {
-        self.entries().iter().cloned().collect()
-    }
-    fn entries(&self) -> Entries<C> {
+    pub(super) fn entries(&self) -> Entries<C> {
         if let Some(entries) = self.0.inspect(|members| members.snapshot.clone()) {
             return entries;
         }
@@ -390,7 +387,12 @@ impl<C: Cpu> Directory<C> {
         let family = Arc::downgrade(&process.family);
         let limits = Arc::downgrade(limits);
         let visibility = process.signals.presence.visibility();
+        let signals = Arc::downgrade(&process.signals.io_directory);
+        let io = Arc::downgrade(&process.signals.io);
         process.wait_event.on_reap(Box::new(move || {
+            if let (Some(signals), Some(io)) = (signals.upgrade(), io.upgrade()) {
+                signals.retire(&io);
+            }
             if let Some(limits) = limits.upgrade() {
                 limits.retire(id, &visibility);
             }

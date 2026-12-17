@@ -8,13 +8,12 @@ impl<C: Cpu> Lifecycle<C> {
         epoch: &Epoch<C>,
         cancel_io: bool,
     ) -> Result<(), RuntimeError> {
-        let completed = epoch.drain_closed();
         let mut panic = false;
-        for done in completed {
+        epoch.drain_closed(|done| {
             panic |= done.outcome.is_none();
             if done.thread_exit.is_some() {
                 self.retain_final_exit(done);
-                continue;
+                return;
             }
             let task = done
                 .task
@@ -31,19 +30,18 @@ impl<C: Cpu> Lifecycle<C> {
                 self.exit_groups.watch(&group);
             }
             self.report.lock().unwrap().workers.merge(published.stats);
-        }
+        });
         for group in core::mem::take(&mut self.report.lock().unwrap().exit_groups) {
             self.exit_groups.watch(&group);
         }
-        self.retain_final_survivors();
         self.finish_retirements(epoch)?;
         let mut committed = alloc::collections::BTreeSet::new();
-        for (id, task) in self.tasks.all() {
+        for (id, task) in self.tasks.entries().iter() {
             let mut custody = task.write();
             let p = &mut *custody;
             if cancel_io {
                 if let Some(actor) = p.linux.uring_actor_root().get() {
-                    actor.cancel_task(p.memory.instruction_identity().0, id);
+                    actor.cancel_task(p.memory.instruction_identity().0, *id);
                 }
             }
             if p.tgid != 1 {

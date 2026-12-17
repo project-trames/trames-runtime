@@ -469,6 +469,7 @@ impl Birth {
                 ),
             );
         }
+        child.memory.admit_task().map_err(|_| Errno(12))?;
         // Source callers already admitted this resource without blocking their
         // executor. Joined/bootstrap callers use the same short transaction.
         // Fork Files first: only CLONE_FILES children share the returned descriptor.
@@ -950,6 +951,7 @@ impl Birth {
             self.started,
         ));
         let p = &mut *child.process;
+        p.memory.admit_task().map_err(|_| Errno(12))?;
         p.family.bind_host_status(child.host.status_cell());
         p.family.bind_host_ready(child.host.completion());
         p.vm_id = self.resource_id();
