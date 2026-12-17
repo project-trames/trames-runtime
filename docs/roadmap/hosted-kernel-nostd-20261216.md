@@ -12,6 +12,16 @@
 
 立即暂停在 Guest 独立补 Linux 功能，包括继续扩展专用 io_uring 镜像。保留第 290 批产物作为对照。影响移植的缺陷依旧修复，先用原生 Linux 和旧 Hosted 确认，再修权威实现，回归用例随代码迁入。按依赖类别整批迁移，按完整子系统验收 Linux 语义。每批保持生产调用链可用。
 
+### 第 402 批自省后的执行顺序
+
+第 381–402 批已在四种虚拟化环境启动原 Session。以下顺序支配后续工作，保留 P0–P7 全部退出条件。产品部署仍按次显式选择，默认 Hosted。
+
+1. 先由 Windows Dev、macOS 的正式环境入口启动同一原生产 Session。复用注册表、实例所有权、授权、磁盘、登录和配置。先验证同卷部署交接和退出，再覆盖交互终端、前后台启动、停止、重启、取消、实例内执行、系统服务与设备回收。网络继续使用现有协议栈。
+2. 迁移旧板剩余测试和故障注入。按调用者列出仍在使用独立文件、挂载、进程、调度、等待和图形状态的路径，接管后同批删除，无调用者的重复实现不再保留。
+3. 以已有清单和执行器扩大兼容性对照。第 387–388 批在 ARM64 HVF 去重覆盖 2,507/14,543 项。补齐尚未运行的用例，按子系统处理差异，同时建立当前 Hosted、Guest 与原生 Linux 的同输入结果。不得将跨版本累计覆盖当作最终回归。
+4. 在正常环境中验收完整 Debian、Alpine、Docker、code-server 编辑链路、Firefox、窗口呈现和 Vulkan。对照 Hosted 硬件、解释器和 JIT，复核移动端生命周期及性能。
+5. 性能工作随产品数据安排。第 402 批磁盘计数保留作诊断，先确认耗时贡献再决定批处理。持续追踪副核异常退出、四核休眠、动态内存与资源上限，正确性问题优先处理。
+
 ## 2. 目前的复用边界
 
 - [trames-execution](../../crates/trames-execution/src/lib.rs)、[trames-kernel-files](../../crates/trames-kernel-files/src/lib.rs)、[trames-kernel-net](../../crates/trames-kernel-net/src/lib.rs) 已支持裸目标。[trames-kernel](../../crates/trames-kernel/Cargo.toml) 的默认 hosted 特性仍需单独审查。保留已共享的队列、协议、权限及 ABI 逻辑。
@@ -254,6 +264,8 @@
 [第 401 批](../validation/common-kernel-session-quantum-20261217.md)。两种架构复用原 Session 的让出条件，四个后端通过同核抢占和唤醒。WHPX 的 code-server 样本中 87.6% 的用户态定时中断可以续跑，进入虚拟处理器的次数和全程耗时变化很小。旧版一次超时，四核均在休眠，新版一次耗时 10.888 秒，仍需定位。
 
 [第 402 批](../validation/common-kernel-session-wake-open-20261217.md)。原 Session 修复协议等待，原 VFS 将设备打开移到缓存锁外。HVF 同盘并发打开从 9/10 到 30/30，WHPX 和 KVM 各 3/3。WHPX 的 code-server 八次中位数 6.038 秒，监控器可见的运行调用与同步磁盘请求仅差四次首次进入。已加超时诊断，先前四核休眠仍未定因。
+
+[第 403 批](../validation/common-kernel-session-product-20261217.md)。macOS 与 Windows Dev 的环境命令可显式选择 Guest 离线执行，已验证 Guest、Hosted、Guest 连续重开同一 Alpine 卷。沿用实例锁与原 Session，默认部署保持不变。下一步接入交互终端和后台生命周期，同步迁移旧调用者并扩大兼容性对照。
 
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 

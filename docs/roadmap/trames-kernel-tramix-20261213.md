@@ -724,6 +724,8 @@
 
 **第四百零二批进度**见 [协议唤醒与并发打开](../validation/common-kernel-session-wake-open-20261217.md)。原 Session 修复协议等待，原 VFS 将设备打开移到缓存锁外。HVF 同盘并发打开从 9/10 到 30/30，WHPX 和 KVM 各 3/3。WHPX 的 code-server 八次中位数 6.038 秒，监控器可见的运行调用与同步磁盘请求仅差四次首次进入。已加超时诊断，先前四核休眠仍未定因。
 
+**第四百零三批进度**见 [桌面环境的 Guest 前台命令](../validation/common-kernel-session-product-20261217.md)。macOS 与 Windows Dev 的环境命令可显式选择 Guest 离线执行，已验证 Guest、Hosted、Guest 连续重开同一 Alpine 卷。沿用实例锁与原 Session，默认部署保持不变。下一步接入交互终端和后台生命周期，同步迁移旧调用者并扩大兼容性对照。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。
