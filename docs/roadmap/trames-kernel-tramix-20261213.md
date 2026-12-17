@@ -728,6 +728,8 @@
 
 **第四百零四批进度**见 [桌面产品命令接入原 Session 交互终端](../validation/common-kernel-session-product-tty-20261217.md)。显式 Guest 前台命令支持 `--pty`，复用原 Session 的终端与作业控制。macOS HVF 通过宿主 PTY 与重定向测试，Windows Dev WHPX 通过重定向与同卷交接。Windows 原生窗口操作待验。下一步接入后台生命周期和实例内执行。
 
+**第四百零五批进度**见 [常驻 Guest 与实例内命令](../validation/common-kernel-session-product-resident-20261217.md)。macOS HVF 和 Windows Dev WHPX 通过显式离线常驻启动、并发命令、带任务重启、停止和同卷 Hosted 读回。原命令服务复用于裸目标。命令连接和原生终端取消固定数量限制。下一步接入常驻系统服务和已有网络设备，继续按调用者清理旧板。默认部署仍为 Hosted。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。

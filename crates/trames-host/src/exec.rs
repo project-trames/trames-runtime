@@ -1,17 +1,37 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Structured host commands use original process/pipe/PTY resources while CPUs run.
 //! Accepted image loading and task admission use existing runtime workers.
+#[cfg(not(target_os = "none"))]
 use crate::ipc::Watch;
+use alloc::{
+    boxed::Box,
+    collections::VecDeque,
+    format,
+    string::{String, ToString},
+    sync::Arc,
+    vec::Vec,
+};
+use core::sync::atomic::Ordering;
 #[cfg(test)]
 use std::time::Duration;
+#[cfg(not(target_os = "none"))]
 use std::{
-    collections::VecDeque,
     fs,
-    io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::{atomic::Ordering, Arc},
 };
+use trames_linux::io::{self, Read, Write};
+#[cfg(not(target_os = "none"))]
 use trames_platform::local_net::{UnixListener, UnixStream};
+
+pub trait Stream: Read + Write {
+    fn close_output(&mut self) -> io::Result<()>;
+}
+#[cfg(not(target_os = "none"))]
+impl Stream for UnixStream {
+    fn close_output(&mut self) -> io::Result<()> {
+        self.shutdown(std::net::Shutdown::Write)
+    }
+}
 pub const MAGIC: &[u8; 8] = b"TRMEXEC1";
 pub const LIMIT: usize = 65536;
 /// TRMEXEC1 wire request. The independently versioned host CLI uses this same
@@ -42,8 +62,8 @@ impl Drop for Job {
         }
     }
 }
-struct Peer {
-    socket: UnixStream,
+pub struct Peer<S> {
+    pub socket: S,
     incoming: Vec<u8>,
     outgoing: VecDeque<u8>,
     request: Option<Request>,
@@ -53,7 +73,7 @@ struct Peer {
     done: bool,
     write_closed: bool,
 }
-impl Peer {
+impl<S: Stream> Peer<S> {
     fn frame(&mut self, kind: u8, bytes: &[u8]) {
         self.outgoing.push_back(kind);
         self.outgoing.extend((bytes.len() as u32).to_be_bytes());
@@ -75,7 +95,7 @@ impl Peer {
             // Preserve the final status even when the command exits before
             // consuming stdin. Closing an AF_UNIX socket with unread bytes can
             // reset the peer; half-close output, then drain until it disconnects.
-            if self.socket.shutdown(std::net::Shutdown::Write).is_err() {
+            if self.socket.close_output().is_err() {
                 return false;
             }
             self.write_closed = true;
@@ -86,17 +106,20 @@ impl Peer {
         true
     }
 }
+#[cfg(not(target_os = "none"))]
 pub fn path(console: &Path) -> PathBuf {
     console.with_extension("exec")
 }
+#[cfg(not(target_os = "none"))]
 pub struct Server {
     wake: Option<Arc<trames_linux::HostWake>>,
-    listener: UnixListener,
+    pub(crate) listener: UnixListener,
     path: PathBuf,
-    peers: Vec<Peer>,
+    peers: Vec<Peer<UnixStream>>,
     launches: VecDeque<HostSpawn>,
     environment: Vec<String>,
 }
+#[cfg(not(target_os = "none"))]
 impl Server {
     pub fn bind_wake(&mut self, wake: Arc<trames_linux::HostWake>) {
         self.wake = Some(wake);
@@ -109,22 +132,8 @@ impl Server {
                 peer.done || (peer.incoming.len() < LIMIT + 12 && peer.stdin.len() < LIMIT),
                 !peer.outgoing.is_empty(),
             )?;
-            if peer.done {
-                continue;
-            }
-            if let Some(job) = &peer.job {
-                wait.retain([job.process.completion().subscribe(wait.signal())]);
-                if !peer.stdin.is_empty() {
-                    if let Some(fd) = &job.input {
-                        wait.retain(fd.subscribe(wait.signal()));
-                    }
-                }
-                if peer.outgoing.len() <= LIMIT {
-                    for fd in job.output.iter().flatten() {
-                        wait.retain(fd.subscribe(wait.signal()));
-                    }
-                }
-            }
+            let signal = wait.signal().clone();
+            peer.subscribe(&signal, |binding| wait.retain(binding));
         }
         Ok(())
     }
@@ -149,122 +158,20 @@ impl Server {
     }
     pub fn poll(&mut self) -> io::Result<()> {
         match self.listener.accept() {
-            Ok((socket, _)) if self.peers.len() < 32 => {
+            Ok((socket, _)) => {
                 socket.set_nonblocking(true)?;
                 if let Some(wake) = &self.wake {
                     wake.notify();
                 }
-                self.peers.push(Peer {
-                    socket,
-                    incoming: vec![],
-                    outgoing: VecDeque::new(),
-                    request: None,
-                    job: None,
-                    stdin: VecDeque::new(),
-                    eof: false,
-                    done: false,
-                    write_closed: false,
-                });
+                self.peers.push(Peer::new(socket));
             }
-            Ok(_) => (),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
             Err(e) => return Err(e),
         }
         for mut p in std::mem::take(&mut self.peers) {
-            let was_done = p.done;
-            let had_output = !p.outgoing.is_empty();
-            let had_input = !p.stdin.is_empty();
-            let mut alive = p.flush();
-            if alive && p.done {
-                let mut discard = [0; 4096];
-                match p.socket.read(&mut discard) {
-                    Ok(0) => alive = false,
-                    Ok(_) => (),
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                        ) => {}
-                    Err(_) => alive = false,
-                }
-                if alive {
-                    self.peers.push(p);
-                }
-                continue;
-            }
-            if alive && !p.done && p.incoming.len() < LIMIT + 12 && p.stdin.len() < LIMIT {
-                let mut bytes = [0; 4096];
-                match p.socket.read(&mut bytes) {
-                    Ok(0) => alive = false,
-                    Ok(n) => p.incoming.extend_from_slice(&bytes[..n]),
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                        ) => {}
-                    Err(_) => alive = false,
-                }
-            }
-            if alive && p.request.is_none() && p.incoming.len() >= 12 {
-                let n = u32::from_be_bytes(p.incoming[8..12].try_into().unwrap()) as usize;
-                if &p.incoming[..8] != MAGIC || n > LIMIT {
-                    alive = false;
-                } else if p.incoming.len() >= n + 12 {
-                    match serde_json::from_slice::<Request>(&p.incoming[12..12 + n]) {
-                        Ok(r)
-                            if !r.argv.is_empty()
-                                && r.argv
-                                    .iter()
-                                    .chain(&r.environment)
-                                    .all(|s| !s.contains('\0')) =>
-                        {
-                            p.request = Some(r)
-                        }
-                        _ => alive = false,
-                    }
-                    p.incoming.drain(..12 + n);
-                }
-            }
-            while alive && p.request.is_some() && p.incoming.len() >= 5 {
-                let kind = p.incoming[0];
-                let n = u32::from_be_bytes(p.incoming[1..5].try_into().unwrap()) as usize;
-                if n > 4096 || !matches!((kind, n), (0, _) | (1, 0) | (2, 1) | (3, 4)) {
-                    alive = false;
-                    break;
-                }
-                if p.incoming.len() < n + 5 || (kind == 0 && p.stdin.len() + n > LIMIT) {
-                    break;
-                }
-                match kind {
-                    0 if !p.eof => p.stdin.extend(&p.incoming[5..5 + n]),
-                    1 => p.eof = true,
-                    2 => {
-                        if let Some(job) = &p.job {
-                            let signal = p.incoming[5] as u32;
-                            job.process.signal(signal);
-                        }
-                    }
-                    3 => {
-                        if let Some(pair) = p.job.as_ref().and_then(|j| j.terminal.as_ref()) {
-                            pair.resize_from_host(
-                                u16::from_be_bytes(p.incoming[5..7].try_into().unwrap()),
-                                u16::from_be_bytes(p.incoming[7..9].try_into().unwrap()),
-                            );
-                        }
-                    }
-                    _ => (),
-                }
-                p.incoming.drain(..n + 5);
-            }
+            let (alive, changed) = p.poll();
             if alive {
-                Self::pump(&mut p);
-                alive = p.flush();
-            }
-            if alive {
-                if !was_done && p.done
-                    || !had_output && !p.outgoing.is_empty()
-                    || !had_input && !p.stdin.is_empty()
-                {
+                if changed {
                     if let Some(wake) = &self.wake {
                         wake.notify();
                     }
@@ -274,7 +181,162 @@ impl Server {
         }
         Ok(())
     }
-    fn pump(p: &mut Peer) {
+    pub fn control(&mut self, root: &Vfs) {
+        for p in &mut self.peers {
+            if p.request.is_none() || p.job.is_some() || p.done {
+                continue;
+            }
+            if let Some(launch) = p.control(root, &self.environment) {
+                self.launches.push_back(launch);
+            }
+            if let Some(wake) = &self.wake {
+                wake.notify();
+            }
+        }
+    }
+}
+
+impl<S: Stream> Peer<S> {
+    pub fn new(socket: S) -> Self {
+        Self {
+            socket,
+            incoming: Vec::new(),
+            outgoing: VecDeque::new(),
+            request: None,
+            job: None,
+            stdin: VecDeque::new(),
+            eof: false,
+            done: false,
+            write_closed: false,
+        }
+    }
+    pub fn subscribe(
+        &self,
+        signal: &Arc<trames_vfs::IoSignal>,
+        mut retain: impl FnMut(Vec<trames_vfs::IoSubscription>),
+    ) {
+        if self.done {
+            return;
+        }
+        if let Some(job) = &self.job {
+            retain(alloc::vec![job.process.completion().subscribe(signal)]);
+            if !self.stdin.is_empty() {
+                if let Some(fd) = &job.input {
+                    retain(fd.subscribe(signal));
+                }
+            }
+            if self.outgoing.len() <= LIMIT {
+                for fd in job.output.iter().flatten() {
+                    retain(fd.subscribe(signal));
+                }
+            }
+        }
+    }
+    /// Return liveness and whether a new nonblocking turn can make progress.
+    pub fn poll(&mut self) -> (bool, bool) {
+        let p = self;
+        let before = (p.incoming.len(), p.stdin.len(), p.outgoing.len(), p.done);
+        let mut read = false;
+        let mut alive = p.flush();
+        if alive && p.done {
+            let mut discard = [0; 4096];
+            match p.socket.read(&mut discard) {
+                Ok(1..) => read = true,
+                Ok(0) => alive = false,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => alive = false,
+            }
+            return (alive, read);
+        }
+        if alive && !p.done && p.incoming.len() < LIMIT + 12 && p.stdin.len() < LIMIT {
+            let mut bytes = [0; 4096];
+            match p.socket.read(&mut bytes) {
+                Ok(0) => alive = false,
+                Ok(n) => {
+                    read = true;
+                    p.incoming.extend_from_slice(&bytes[..n]);
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => alive = false,
+            }
+        }
+        if alive && p.request.is_none() && p.incoming.len() >= 12 {
+            let n = u32::from_be_bytes(p.incoming[8..12].try_into().unwrap()) as usize;
+            if &p.incoming[..8] != MAGIC || n > LIMIT {
+                alive = false;
+            } else if p.incoming.len() >= n + 12 {
+                match serde_json::from_slice::<Request>(&p.incoming[12..12 + n]) {
+                    Ok(r)
+                        if !r.argv.is_empty()
+                            && r.argv
+                                .iter()
+                                .chain(&r.environment)
+                                .all(|s| !s.contains('\0')) =>
+                    {
+                        p.request = Some(r)
+                    }
+                    _ => alive = false,
+                }
+                p.incoming.drain(..12 + n);
+            }
+        }
+        while alive && p.job.is_some() && p.incoming.len() >= 5 {
+            let kind = p.incoming[0];
+            let n = u32::from_be_bytes(p.incoming[1..5].try_into().unwrap()) as usize;
+            if n > 4096 || !matches!((kind, n), (0, _) | (1, 0) | (2, 1) | (3, 4)) {
+                alive = false;
+                break;
+            }
+            if p.incoming.len() < n + 5 || (kind == 0 && p.stdin.len() + n > LIMIT) {
+                break;
+            }
+            match kind {
+                0 if !p.eof => p.stdin.extend(&p.incoming[5..5 + n]),
+                1 => p.eof = true,
+                2 => {
+                    if let Some(job) = &p.job {
+                        // Keep this frame in order until the scheduler has
+                        // published the group and installed its signal route.
+                        if job.process.pid() == 0 && job.process.status() == HOST_RUNNING {
+                            break;
+                        }
+                        let signal = p.incoming[5] as u32;
+                        job.process.signal(signal);
+                    }
+                }
+                3 => {
+                    if let Some(pair) = p.job.as_ref().and_then(|j| j.terminal.as_ref()) {
+                        pair.resize_from_host(
+                            u16::from_be_bytes(p.incoming[5..7].try_into().unwrap()),
+                            u16::from_be_bytes(p.incoming[7..9].try_into().unwrap()),
+                        );
+                    }
+                }
+                _ => (),
+            }
+            p.incoming.drain(..n + 5);
+        }
+        if alive {
+            let queued = p.outgoing.len();
+            Self::pump(p);
+            read |= p.outgoing.len() > queued;
+            alive = p.flush();
+        }
+
+        (
+            alive,
+            read || before != (p.incoming.len(), p.stdin.len(), p.outgoing.len(), p.done),
+        )
+    }
+    fn pump(p: &mut Self) {
         let Some(job) = &mut p.job else {
             return;
         };
@@ -342,38 +404,36 @@ impl Server {
             p.done = true;
         }
     }
-    pub fn control(&mut self, root: &Vfs) {
-        for p in &mut self.peers {
-            if p.job.is_some() || p.done {
-                continue;
+
+    pub fn pending_request(&self) -> bool {
+        self.request.is_some() && self.job.is_none() && !self.done
+    }
+
+    pub fn control(&mut self, root: &Vfs, environment: &[String]) -> Option<HostSpawn> {
+        let p = self;
+        if p.job.is_some() || p.done {
+            return None;
+        }
+        let r = p.request.as_ref()?;
+        match prepare(root, r, environment) {
+            Ok((job, launch)) => {
+                p.job = Some(job);
+                return Some(launch);
             }
-            let Some(r) = &p.request else {
-                continue;
-            };
-            match prepare(root, r, &self.environment) {
-                Ok((job, launch)) => {
-                    p.job = Some(job);
-                    self.launches.push_back(launch);
-                }
-                Err(e) => {
-                    p.frame(4, e.to_string().as_bytes());
-                    p.frame(3, &(-22i32).to_be_bytes());
-                    p.done = true;
-                }
-            }
-            // This request has just created its original I/O/completion sources
-            // (or an error response). Subscribe and retry them before sleeping.
-            if let Some(wake) = &self.wake {
-                wake.notify();
+            Err(e) => {
+                p.frame(4, e.to_string().as_bytes());
+                p.frame(3, &(-22i32).to_be_bytes());
+                p.done = true;
             }
         }
+        None
     }
 }
 fn prepare(
     root: &Vfs,
     r: &Request,
     base: &[String],
-) -> Result<(Job, HostSpawn), Box<dyn std::error::Error>> {
+) -> Result<(Job, HostSpawn), Box<dyn core::error::Error>> {
     let mut host = root.clone();
     // This is a new host transport, not close(2) by PID 1. Discard only the
     // copied table view; closing it under PID 1 would release its POSIX locks.
@@ -424,13 +484,7 @@ fn prepare(
         if user.is_empty() {
             return Err("empty exec user".into());
         }
-        let login = trames_distro::environment::resolve_login(
-            &mut child,
-            &trames_distro::environment::Session {
-                user: user.clone(),
-                ..Default::default()
-            },
-        );
+        let login = trames_vfs::account(&mut child, user);
         // Minimal images may omit passwd's conventional root entry. An unknown
         // non-root account must never inherit the resolver's root fallback.
         if !login.user_found && user != "root" {
@@ -475,13 +529,14 @@ fn prepare(
         launch,
     ))
 }
-fn retain(vfs: &Vfs, fd: u32) -> Result<DirectFd, Box<dyn std::error::Error>> {
+fn retain(vfs: &Vfs, fd: u32) -> Result<DirectFd, Box<dyn core::error::Error>> {
     vfs.shared_files()
         .lookup(fd)
         .ok_or("descriptor not shared")??
         .direct_byte()
         .ok_or_else(|| "descriptor is not a byte resource".into())
 }
+#[cfg(not(target_os = "none"))]
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
@@ -490,6 +545,30 @@ impl Drop for Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn signal_arriving_with_request_waits_for_admission_and_routes_once() {
+        let mut peer = Peer::new(crate::multiplex::Channel::default());
+        let body = br#"{"argv":["/bin/sh"],"environment":[],"tty":false}"#;
+        peer.incoming.extend(MAGIC);
+        peer.incoming.extend((body.len() as u32).to_be_bytes());
+        peer.incoming.extend(body);
+        peer.incoming.extend([2, 0, 0, 0, 1, 15]);
+        assert!(peer.poll().0);
+        let launch = peer.control(&Vfs::default(), &[]).unwrap();
+        assert!(peer.poll().0);
+        assert_eq!(peer.incoming.len(), 6);
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = calls.clone();
+        launch.process.bind_control(Arc::new(move |pid, sig| {
+            observed.lock().unwrap().push((pid, sig));
+        }));
+        assert!(launch.process.publish(24));
+        assert!(peer.poll().0);
+        assert!(peer.poll().0);
+        assert!(peer.incoming.is_empty());
+        assert_eq!(*calls.lock().unwrap(), [(24, 15)]);
+    }
+
     #[test]
     fn completed_command_delivers_status_and_drains_late_stdin_until_client_disconnects() {
         let console = std::env::temp_dir().join(format!(

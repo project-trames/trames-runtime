@@ -126,7 +126,7 @@ impl Device {
         self.reading.store(false, Release);
         r
     }
-    fn send(&self, bytes: &[u8]) -> Result<usize, Errno> {
+    pub(super) fn send(&self, bytes: &[u8]) -> Result<usize, Errno> {
         if self.field(6).load(Acquire) == 2 {
             return Ok(bytes.len());
         }

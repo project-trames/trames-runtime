@@ -11,8 +11,8 @@ use trames_vfs::{Vfs, AT_FDCWD, O_CLOEXEC, O_NONBLOCK};
 // Monitor mode prevents ash's asynchronous children inheriting ignored SIGINT.
 // The private console enables normal job control. setsid then opens the slave
 // in its own session. Retry interrupted reads when a launcher child exits.
-pub const INIT: &str = "set -m; trap '' CHLD; while :; do if IFS= read -r tty <&3; then setsid /bin/sh -c 'u=root; h=; s=; if [ -r /etc/passwd ]; then while IFS=: read -r n _ _ _ _ d sh; do if [ \"$n\" = \"$u\" ]; then h=\"$d\"; s=\"$sh\"; break; fi; done < /etc/passwd; fi; case \"$s\" in \"\"|*/nologin|*/false) s=/bin/sh ;; /*) [ -x \"$s\" ] || s=/bin/sh ;; *) s=/bin/sh ;; esac; if [ -z \"$h\" ] || [ ! -d \"$h\" ]; then if [ -d /root ]; then h=/root; else h=/; fi; fi; export USER=\"$u\" LOGNAME=\"$u\" HOME=\"$h\" SHELL=\"$s\"; cd \"$h\" 2>/dev/null || cd /; exec \"$s\" -l <\"$1\" >\"$1\" 2>&1' sh \"$tty\" 3<&- & fi; done";
-pub const LIMIT: usize = 32;
+// A headless launcher has no controlling terminal for job control.
+pub const INIT: &str = "[ -t 0 ] && set -m; trap '' CHLD; while :; do if IFS= read -r tty <&3; then setsid /bin/sh -c 'u=root; h=; s=; if [ -r /etc/passwd ]; then while IFS=: read -r n _ _ _ _ d sh; do if [ \"$n\" = \"$u\" ]; then h=\"$d\"; s=\"$sh\"; break; fi; done < /etc/passwd; fi; case \"$s\" in \"\"|*/nologin|*/false) s=/bin/sh ;; /*) [ -x \"$s\" ] || s=/bin/sh ;; *) s=/bin/sh ;; esac; if [ -z \"$h\" ] || [ ! -d \"$h\" ]; then if [ -d /root ]; then h=/root; else h=/; fi; fi; export USER=\"$u\" LOGNAME=\"$u\" HOME=\"$h\" SHELL=\"$s\"; cd \"$h\" 2>/dev/null || cd /; exec \"$s\" -l <\"$1\" >\"$1\" 2>&1' sh \"$tty\" 3<&- & fi; done";
 pub struct Channel {
     pub input: VecDeque<u8>,
     pub output: VecDeque<u8>,
@@ -42,13 +42,7 @@ pub struct NativeTerminals {
 }
 impl NativeTerminals {
     pub fn new(root: &mut Vfs) -> Result<Self, String> {
-        let [reader, writer] = root.pipe(0).map_err(|e| e.to_string())?;
-        if reader != 3 {
-            return Err("init control descriptor 3 is unavailable".into());
-        }
-        let mut vfs = root.clone();
-        root.close(writer).map_err(|e| e.to_string())?;
-        vfs.close(reader).map_err(|e| e.to_string())?;
+        let (vfs, writer) = crate::boot::shell::launcher_pipe(root).map_err(|e| e.to_string())?;
         Ok(Self {
             vfs,
             control: writer,
@@ -91,9 +85,6 @@ impl NativeTerminals {
         })
     }
     fn open(&mut self, rows: u16, columns: u16) -> Result<Master, String> {
-        if self.masters.len() >= LIMIT {
-            return Err("terminal limit reached".into());
-        }
         let fd = self
             .vfs
             .open_at(AT_FDCWD, b"/dev/ptmx", 2 | O_NONBLOCK | O_CLOEXEC, 0)
@@ -229,7 +220,7 @@ pub fn launcher_at(command: &[String], cwd: Option<&str>) -> String {
         .map(|cwd| format!("cd {} && ", quote(cwd)))
         .unwrap_or_default();
     let child = format!("{prefix}exec {command} <\"$1\" >\"$1\" 2>&1");
-    format!("set -m; trap '' CHLD; while :; do if IFS= read -r tty <&3; then setsid /bin/sh -c {} sh \"$tty\" 3<&- & fi; done",quote(&child))
+    format!("[ -t 0 ] && set -m; trap '' CHLD; while :; do if IFS= read -r tty <&3; then setsid /bin/sh -c {} sh \"$tty\" 3<&- & fi; done",quote(&child))
 }
 /// Build a multi-terminal launcher that resolves the login user's shell and home
 /// directory from `/etc/passwd` on each new terminal (falling back to `/bin/sh`),
@@ -289,7 +280,7 @@ export USER=\"$u\" LOGNAME=\"$u\" HOME=\"$h\" SHELL=\"$s\"; \
 {exec_cmd}"
     );
     format!(
-        "set -m; trap '' CHLD; while :; do if IFS= read -r tty <&3; then setsid /bin/sh -c {} sh \"$tty\" 3<&- & fi; done",
+        "[ -t 0 ] && set -m; trap '' CHLD; while :; do if IFS= read -r tty <&3; then setsid /bin/sh -c {} sh \"$tty\" 3<&- & fi; done",
         quote(&child)
     )
 }

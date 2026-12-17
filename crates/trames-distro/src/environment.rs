@@ -213,25 +213,6 @@ fn is_login_shell_allowed(path: &str) -> bool {
             Some("nologin") | Some("false") | Some("")
         )
 }
-fn read_passwd(vfs: &mut trames_vfs::Vfs) -> Option<String> {
-    let fd = vfs
-        .open_at(trames_vfs::AT_FDCWD, b"/etc/passwd", 0, 0)
-        .ok()?;
-    let mut bytes = Vec::new();
-    let mut ok = true;
-    while bytes.len() < 1024 * 1024 {
-        match vfs.read(fd, 4096) {
-            Ok(chunk) if chunk.is_empty() => break,
-            Ok(chunk) => bytes.extend_from_slice(&chunk),
-            Err(_) => {
-                ok = false;
-                break;
-            }
-        }
-    }
-    let _ = vfs.close(fd);
-    ok.then(|| String::from_utf8_lossy(&bytes).into_owned())
-}
 fn is_existing_dir(vfs: &mut trames_vfs::Vfs, path: &str) -> bool {
     path.starts_with('/')
         && !path.contains('\0')
@@ -249,41 +230,13 @@ pub fn resolve_login(vfs: &mut trames_vfs::Vfs, session: &Session) -> ResolvedLo
     } else {
         session.user.clone()
     };
-    let mut uid = 0u32;
-    let mut gid = 0u32;
-    let mut user_found = false;
-    let mut passwd_home = String::new();
-    let mut passwd_shell = String::new();
-    if let Some(content) = read_passwd(vfs) {
-        for line in content.lines() {
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let mut parts = line.split(':');
-            let Some(name) = parts.next() else { continue };
-            if name != user {
-                continue;
-            }
-            let _pass = parts.next();
-            let user_id = parts.next().and_then(|v| v.parse::<u32>().ok());
-            let group_id = parts.next().and_then(|v| v.parse::<u32>().ok());
-            user_found = user_id.is_some() && group_id.is_some();
-            if let Some(u) = user_id {
-                uid = u;
-            }
-            if let Some(g) = group_id {
-                gid = g;
-            }
-            let _gecos = parts.next();
-            if let Some(h) = parts.next() {
-                passwd_home = h.to_string();
-            }
-            if let Some(s) = parts.next() {
-                passwd_shell = s.to_string();
-            }
-            break;
-        }
-    }
+    let trames_vfs::Account {
+        uid,
+        gid,
+        user_found,
+        home: passwd_home,
+        shell: passwd_shell,
+    } = trames_vfs::account(vfs, &user);
     let shell = if is_login_shell_allowed(&passwd_shell)
         && vfs.open_executable(passwd_shell.as_bytes()).is_ok()
     {
@@ -1189,6 +1142,22 @@ mod tests {
             &crate::SelectedAbi::ELF_MACHINE.to_le_bytes()
         );
     }
+    #[test]
+    fn account_streams_past_large_records_and_checks_numeric_ids() {
+        let mut v = trames_vfs::Vfs::default();
+        v.mkdir_at(trames_vfs::AT_FDCWD, b"/etc", 0o755).unwrap();
+        let mut file = vec![b'x'; (1 << 20) + 4094];
+        file.extend_from_slice(
+            b"\ninvalid:x:no:40::/:/bin/false\r\nlate:x:43:44::/home/late:/bin/sh",
+        );
+        v.import_file(b"/etc/passwd", file).unwrap();
+        assert!(!trames_vfs::account(&mut v, "invalid").user_found);
+        let result = trames_vfs::account(&mut v, "late");
+        assert!(result.user_found);
+        assert_eq!((result.uid, result.gid), (43, 44));
+        assert_eq!(result.shell, "/bin/sh");
+    }
+
     #[test]
     fn resolve_login_uses_passwd_shell_and_home_with_safe_fallback() {
         let mut v = trames_vfs::Vfs::default();

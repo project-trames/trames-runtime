@@ -28,7 +28,7 @@ impl Target {
 }
 
 #[path = "shell_boot.rs"]
-mod shell;
+pub(crate) mod shell;
 pub use shell::{prepare_hostname, prepare_runtime_mounts, prepare_shared_memory};
 
 #[cfg(test)]

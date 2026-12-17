@@ -78,3 +78,18 @@ pub fn prepare_runtime_mounts(vfs: &mut Vfs) -> Result<(), Errno> {
     ensure_tmpfs(vfs, b"/run", b"/", 0o755, b"mode=755")?;
     prepare_shared_memory(vfs)
 }
+
+/// The distribution's resident shell reads new terminal paths on descriptor
+/// three. Keep the writer outside its table, including across exec.
+pub fn launcher_pipe(root: &mut Vfs) -> Result<(Vfs, u32), Errno> {
+    let [reader, writer] = root.pipe(0)?;
+    if reader != 3 {
+        root.close(reader)?;
+        root.close(writer)?;
+        return Err(Errno(16));
+    }
+    let mut control = root.clone();
+    root.close(writer)?;
+    control.close(reader)?;
+    Ok((control, writer))
+}

@@ -11,9 +11,10 @@ use std::{
 use trames_vfs::Vfs;
 mod terminal;
 
-pub const USAGE: &str = "env run NAME --kernel guest --offline [--pty] [--cpus N] [--memory-mib N] -- /absolute/command [ARG...]";
+pub const USAGE: &str = "env run NAME --kernel guest --offline [--pty] [--cpus N] [--memory-mib N] -- /absolute/command [ARG...] or env start|restart NAME --kernel guest --offline [--cpus N] [--memory-mib N]";
 
 pub struct Foreground<'a> {
+    service: bool,
     pty: bool,
     cpus: Option<usize>,
     memory: Option<u64>,
@@ -21,14 +22,20 @@ pub struct Foreground<'a> {
 }
 
 impl<'a> Foreground<'a> {
-    pub fn parse(mut args: &'a [String]) -> Result<Self> {
+    pub fn parse(args: &'a [String]) -> Result<Self> {
+        Self::options(args, false)
+    }
+    pub fn service(args: &'a [String]) -> Result<Self> {
+        Self::options(args, true)
+    }
+    fn options(mut args: &'a [String], service: bool) -> Result<Self> {
         let mut cpus = None;
         let mut memory = None;
         let mut offline = false;
         let mut pty = false;
         loop {
             match args {
-                [flag, rest @ ..] if flag == "--pty" && !pty => {
+                [flag, rest @ ..] if flag == "--pty" && !pty && !service => {
                     pty = true;
                     args = rest;
                 }
@@ -44,7 +51,18 @@ impl<'a> Foreground<'a> {
                     memory = Some(n.parse()?);
                     args = rest;
                 }
-                [end, command, ..] if end == "--" && offline && command.starts_with('/') => {
+                [] if service && offline && cpus != Some(0) && memory != Some(0) => {
+                    return Ok(Self {
+                        service,
+                        pty: false,
+                        cpus,
+                        memory,
+                        argv: &[],
+                    });
+                }
+                [end, command, ..]
+                    if !service && end == "--" && offline && command.starts_with('/') =>
+                {
                     if cpus == Some(0)
                         || memory == Some(0)
                         || args[1..].iter().any(|a| a.as_bytes().contains(&0))
@@ -52,6 +70,7 @@ impl<'a> Foreground<'a> {
                         return Err(USAGE.into());
                     }
                     return Ok(Self {
+                        service,
                         pty,
                         cpus,
                         memory,
@@ -100,7 +119,7 @@ impl<'a> Foreground<'a> {
         vfs: Vfs,
         available: usize,
     ) -> Result<u8> {
-        if self.pty {
+        if self.pty || self.service {
             return Err("Guest PTY requires a terminal adapter".into());
         }
         self.run_with_terminal(
@@ -127,7 +146,7 @@ impl<'a> Foreground<'a> {
         config.validate()?;
         if config.environment.kind != crate::boot::Target::Linux || config.boot.mode != Init::Shell
         {
-            return Err("Guest foreground commands require a Linux shell environment".into());
+            return Err("Guest deployment requires a Linux shell environment".into());
         }
         let (cpus, memory) = self.profile(config, available)?;
         let root = std::env::current_exe()?
@@ -159,10 +178,22 @@ impl<'a> Foreground<'a> {
             return Err("configured login user does not exist in the guest".into());
         }
         let mut input = Vec::new();
-        if !self.pty && !io::stdin().is_terminal() {
+        if !self.service && !self.pty && !io::stdin().is_terminal() {
             io::stdin().lock().read_to_end(&mut input)?;
         }
+        let launcher;
+        let argv = if self.service {
+            launcher = [
+                String::from("/bin/sh"),
+                String::from("-c"),
+                crate::terminals::launcher_for_session(&config.session),
+            ];
+            &launcher[..]
+        } else {
+            self.argv
+        };
         let record = self.record(
+            argv,
             &login,
             config.kernel.sysctl.get("kernel.threads-max").copied(),
             &input,
@@ -181,8 +212,7 @@ impl<'a> Foreground<'a> {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
-        let link = self
-            .pty
+        let link = (self.pty || self.service)
             .then(|| terminal::Link::new(&mut command, size))
             .transpose()?;
         let mut child = command.spawn()?;
@@ -223,12 +253,23 @@ impl<'a> Foreground<'a> {
         Ok(code)
     }
 
-    fn record(&self, login: &ResolvedLogin, threads: Option<u32>, input: &[u8]) -> Result<Vec<u8>> {
-        let mut buf = b"TRAMESD3".to_vec();
+    fn record(
+        &self,
+        argv: &[String],
+        login: &ResolvedLogin,
+        threads: Option<u32>,
+        input: &[u8],
+    ) -> Result<Vec<u8>> {
+        let mut buf = if self.service {
+            b"TRAMESD4"
+        } else {
+            b"TRAMESD3"
+        }
+        .to_vec();
         let env = [
             "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
             "LANG=C.UTF-8".into(),
-            if self.pty {
+            if self.pty || self.service {
                 "TERM=xterm-256color"
             } else {
                 "TERM=dumb"
@@ -250,7 +291,7 @@ impl<'a> Foreground<'a> {
             return Err("invalid guest working directory".into());
         }
         bytes(&mut buf, login.cwd.as_bytes());
-        for list in [self.argv, env.as_slice()] {
+        for list in [argv, env.as_slice()] {
             buf.extend((list.len() as u64).to_le_bytes());
             for value in list {
                 if value.contains('\0') {

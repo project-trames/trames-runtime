@@ -251,6 +251,14 @@ impl<T: GuestOutput> GuestOutput for Adapter<'_, T> {
     fn waits_for_host(&self) -> bool {
         self.terminal.is_some() || self.inner.waits_for_host()
     }
+    #[cfg(target_os = "none")]
+    fn bind_resident(
+        &mut self,
+        control: alloc::sync::Weak<dyn trames_linux::ResidentControl>,
+        root: &Vfs,
+    ) -> io::Result<()> {
+        self.inner.bind_resident(control, root)
+    }
     fn bind_host_wake(&mut self, wake: Arc<trames_linux::HostWake>) {
         self.wake = Some(wake.clone());
         self.inner.bind_host_wake(wake);

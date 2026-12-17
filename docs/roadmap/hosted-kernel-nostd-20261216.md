@@ -269,6 +269,8 @@
 
 [第 404 批](../validation/common-kernel-session-product-tty-20261217.md)。显式 Guest 前台命令支持 `--pty`，复用原 Session 的终端与作业控制。macOS HVF 通过宿主 PTY 与重定向测试，Windows Dev WHPX 通过重定向与同卷交接。Windows 原生窗口操作待验。下一步接入后台生命周期和实例内执行。
 
+[第 405 批](../validation/common-kernel-session-product-resident-20261217.md)。macOS HVF 和 Windows Dev WHPX 通过显式离线常驻启动、并发命令、带任务重启、停止和同卷 Hosted 读回。原命令服务复用于裸目标。命令连接和原生终端取消固定数量限制。下一步接入常驻系统服务和已有网络设备，继续按调用者清理旧板。默认部署仍为 Hosted。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则

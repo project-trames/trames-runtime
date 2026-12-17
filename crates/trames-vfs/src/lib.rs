@@ -45,6 +45,8 @@ use fs_data::{FsBorrow, FsHandle};
 mod async_io;
 mod user_namespace;
 pub use user_namespace::{UserNamespace, CLONE_NEWUSER};
+mod account;
+pub use account::{account, Account};
 mod keyrings;
 pub mod landlock;
 pub use keyrings::{KeyLease, KeyOperation, KeyRegistry, KeyResult, SessionKeys};

@@ -9,7 +9,7 @@ extern crate alloc;
 extern crate std;
 use trames_execution::Registers;
 pub use trames_execution::{Aarch64Abi, SyscallAbi, SyscallEntry, X86_64Abi};
-use trames_shared::io;
+pub use trames_shared::io;
 use trames_shared::prelude::*;
 mod abi;
 mod epoll_abi;
@@ -165,14 +165,21 @@ impl HostProcess {
     }
     pub fn publish(&self, pid: u32) -> bool {
         assert!(pid != 0 && pid < Self::CANCELLED);
-        self.state
+        let published = self
+            .state
             .compare_exchange(
                 0,
                 pid,
                 core::sync::atomic::Ordering::Release,
                 core::sync::atomic::Ordering::Relaxed,
             )
-            .is_ok()
+            .is_ok();
+        if published {
+            // A client can send a signal before the image is admitted.
+            // Wake the same subscriber that observes failed or exited jobs.
+            self.completion.notify_locked();
+        }
+        published
     }
     /// Returns the already published group, if any. A concurrent publication
     /// instead observes cancellation and retires its unissued launch.
@@ -243,11 +250,28 @@ impl HostState {
 /// Guest CPU execution, syscall retries, task lifecycle, mapping/backing work
 /// and guest deadlines belong to existing workers and original resources.
 ///
+/// A resident device may submit the same owned requests as host_spawn even
+/// while the boot CPU is inside an execution turn. It holds only a weak lease.
+#[cfg(target_os = "none")]
+pub trait ResidentControl: Send + Sync {
+    fn submit(&self, request: HostSpawn);
+    fn stop(&self);
+}
+
 /// Extend guest functionality through original resource admission/readiness and
 /// a worker's canonical body, including fast-path misses. Do not implement it
 /// in host callbacks, scan the task table, copy Kernel/task state, stop all CPUs
 /// for host dispatch, or add periodic retries or coordinator/service threads.
 pub trait GuestOutput {
+    #[cfg(target_os = "none")]
+    fn bind_resident(
+        &mut self,
+        _control: alloc::sync::Weak<dyn ResidentControl>,
+        _root: &trames_vfs::Vfs,
+    ) -> io::Result<()> {
+        Ok(())
+    }
+
     /// One-time embedding setup, before any guest CPU can be admitted.
     /// Execution code receives only execution_io::Output, which lacks this API.
     fn initialize(&mut self, _vfs: &mut trames_vfs::Vfs) -> io::Result<()> {
@@ -367,6 +391,14 @@ pub mod execution_io {
     /// Retains GuestOutput's host embedding boundary; new guest semantics stay
     /// on existing workers and original resources, not in these callbacks.
     pub trait Output {
+        #[cfg(target_os = "none")]
+        fn bind_resident(
+            &mut self,
+            _control: alloc::sync::Weak<dyn super::ResidentControl>,
+            _root: &trames_vfs::Vfs,
+        ) -> io::Result<()> {
+            Ok(())
+        }
         /// Bind the session's existing I/O pool and original backing driver before
         /// execution. Embedding jobs never create a resource-service thread.
         fn bind_host_files(
@@ -483,6 +515,14 @@ pub mod execution_io {
         }
         fn host_interest(&mut self, wait: &mut HostWait) -> io::Result<()> {
             super::GuestOutput::host_interest(self, wait)
+        }
+        #[cfg(target_os = "none")]
+        fn bind_resident(
+            &mut self,
+            control: alloc::sync::Weak<dyn super::ResidentControl>,
+            root: &trames_vfs::Vfs,
+        ) -> io::Result<()> {
+            super::GuestOutput::bind_resident(self, control, root)
         }
         fn bind_host_wake(&mut self, wake: alloc::sync::Arc<HostWake>) {
             super::GuestOutput::bind_host_wake(self, wake)

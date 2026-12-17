@@ -71,6 +71,7 @@ impl<'a> Input<'a> {
 
 pub(super) struct Launch {
     pub session: Runtime<cpu::User>,
+    pub commands: Option<super::commands::Launch>,
     pub init: Option<alloc::sync::Arc<init::Driver>>,
     pub install: Option<trames_vfs::disk_provider::device::Remote>,
 }
@@ -89,6 +90,10 @@ pub(super) fn load(
     // Credentials are supplied by the owner of the environment, never by
     // argv or a variable inherited from the booted process.
     let mut login = None;
+    let resident = existing && image.starts_with(b"TRAMESD4");
+    if resident && !super::console::enabled() {
+        return Err("resident launch requires private transport".into());
+    }
     let deployment = match image.get(..8) {
         Some(magic) if magic == if existing { b"TRAMESD1" } else { b"TRAMESR1" } => {
             input.take(8)?;
@@ -103,7 +108,7 @@ pub(super) fn load(
                 _ => return Err("unknown init policy".into()),
             }
         }
-        Some(b"TRAMESD3") if existing => {
+        Some(b"TRAMESD3" | b"TRAMESD4") if existing => {
             input.take(8)?;
             let uid = u32::try_from(input.word()?)?;
             let gid = u32::try_from(input.word()?)?;
@@ -131,6 +136,7 @@ pub(super) fn load(
         return Ok(Launch {
             session: Runtime::load_with_options(image, &["init".into()], &[], vfs, options)?,
             init: None,
+            commands: None,
             install: None,
         });
     }
@@ -172,10 +178,19 @@ pub(super) fn load(
     } else {
         None
     };
+    let commands = if resident {
+        Some(super::commands::Launch {
+            environment: envp.clone(),
+            _launcher: shell::launcher_pipe(&mut vfs)?,
+        })
+    } else {
+        None
+    };
     let file = vfs.executable_file_at(AT_FDCWD, command.as_bytes(), 0)?;
     Ok(Launch {
         session: Runtime::load_file_with_options(file, &argv, &envp, vfs, options)?,
         init: monitor,
+        commands,
         install,
     })
 }

@@ -8,6 +8,8 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
 use trames_session::RuntimeOptions;
+#[path = "commands.rs"]
+mod commands;
 #[path = "console.rs"]
 mod console;
 #[path = "disk.rs"]
@@ -354,8 +356,26 @@ pub(super) fn word(index: usize) -> u64 {
 struct Console {
     capture: trames_linux::CapturedOutput,
     tty: Option<Arc<console::Device>>,
+    commands: Option<(Arc<console::Device>, commands::Launch)>,
+    service: Option<Arc<commands::Service>>,
 }
 impl trames_linux::GuestOutput for Console {
+    fn waits_for_host(&self) -> bool {
+        // The launcher may be the only remaining task, asleep on its pipe.
+        // Account for the device before the workers can run the idle probe,
+        // including the handoff from the launch record to the live protocol.
+        self.commands.is_some() || self.service.is_some() || self.tty.is_some()
+    }
+    fn bind_resident(
+        &mut self,
+        control: alloc::sync::Weak<dyn trames_linux::ResidentControl>,
+        root: &trames_vfs::Vfs,
+    ) -> io::Result<()> {
+        if let Some((device, launch)) = self.commands.take() {
+            self.service = Some(commands::Service::start(device, launch, root, control)?);
+        }
+        Ok(())
+    }
     fn resident_terminal(
         &self,
     ) -> Option<(
@@ -377,7 +397,7 @@ impl trames_linux::GuestOutput for Console {
         Some((
             alloc::boxed::Box::new(Self {
                 tty: Some(dev.clone()),
-                capture: Default::default(),
+                ..Default::default()
             }),
             dev.ready.clone(),
         ))
@@ -477,13 +497,20 @@ extern "C" fn start_session() -> ! {
             let mut output = Console::default();
             let launch::Launch {
                 mut session,
+                commands,
                 init,
                 install,
             } = launch::load(image, options, &output.capture).unwrap_or_else(|err| {
                 diagnostic(format_args!("{err}"));
                 finish(0xbad6)
             });
-            output.tty = console::Device::attach(output.capture.stdin.clone());
+            let device = console::Device::attach(output.capture.stdin.clone());
+            let resident = commands.is_some();
+            if let Some(launch) = commands {
+                output.commands = Some((device.expect("command device"), launch));
+            } else {
+                output.tty = device;
+            }
             if output.tty.is_some() || init.is_some() {
                 let mut terminal = trames_session::Terminal::default();
                 if output.tty.is_some() {
@@ -504,10 +531,17 @@ extern "C" fn start_session() -> ! {
                         finish(0xbad8)
                     });
             }
-            let exit = session.run(&mut output, u64::MAX).unwrap_or_else(|err| {
-                diagnostic(format_args!("{err}"));
-                finish(0xbad7)
-            });
+            let status = match session.run(&mut output, u64::MAX) {
+                Ok(exit) => exit.code,
+                Err(trames_session::RuntimeError::Cancelled) if resident => 0,
+                Err(err) => {
+                    diagnostic(format_args!("{err}"));
+                    finish(0xbad7)
+                }
+            };
+            if let Some(service) = output.service.take() {
+                service.retire();
+            }
             if let Some(driver) = init {
                 // SAFETY: the monitor reads the result page after CPU retirement.
                 unsafe {
@@ -523,7 +557,7 @@ extern "C" fn start_session() -> ! {
                 });
             }
             (
-                exit.code,
+                status,
                 output.capture.stdout.snapshot(),
                 output.capture.stderr.snapshot(),
             )

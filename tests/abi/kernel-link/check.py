@@ -19,7 +19,7 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3, full=Fal
     extra = ['-Zbuild-std=core,alloc', '-Zbuild-std-features=compiler-builtins-mem',
              '-Zjson-target-spec'] if rebuild_core else []
     products = ['-p', 'trames-elf', '-p', 'trames-net', '-p', 'trames-linux',
-                '-p', 'trames-audio', '-p', 'trames-video', '-p', 'trames-accel', '-p', 'trames-vulkan', '-p', 'trames-session'] if full else []
+                '-p', 'trames-audio', '-p', 'trames-video', '-p', 'trames-accel', '-p', 'trames-vulkan', '-p', 'trames-session', '-p', 'trames-host'] if full else []
     stream = subprocess.check_output([
         'cargo', 'build', '--locked', '--release', '--lib', '-p', 'trames-kernel', *products,
         '--no-default-features', '--target', target, *features, *extra,
@@ -41,7 +41,7 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3, full=Fal
         if message['target']['kind'] == ['custom-build']:
             continue
         if name in ('trames_kernel', 'trames_shared', 'trames_memory', 'trames_elf', 'trames_net', 'trames_linux', 'trames_vfs', 'smoltcp',
-                    'trames_graphics', 'trames_audio', 'trames_video', 'trames_native', 'trames_accel', 'trames_vulkan', 'trames_engine', 'trames_session') and set(message['features']) & {
+                    'trames_graphics', 'trames_audio', 'trames_video', 'trames_native', 'trames_accel', 'trames_vulkan', 'trames_engine', 'trames_session', 'trames_host') and set(message['features']) & {
             'default', 'hosted', 'std-locks', 'std',
         }:
             raise RuntimeError(f"host feature in {name} for {target}: {message['features']}")
@@ -57,13 +57,22 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3, full=Fal
         paths = list(map(Path, message['filenames']))
         # trames-net's build script uses cc on the build machine. Never add
         # its host libraries to the target dependency search path or allowlist.
-        if full and name in ('cc', 'find_msvc_tools', 'shlex'):
+        if full and name in ('cc', 'find_msvc_tools', 'shlex', 'serde_derive', 'proc_macro2',
+                              'quote', 'syn', 'unicode_ident'):
             if not paths or any(target in p.parts for p in paths):
                 raise RuntimeError(f'host build dependency in {target}: {paths}')
+            if name == 'serde_derive':
+                # rustc needs the host proc macro metadata when loading
+                # serde's re-export. Never link a native object into the ELF.
+                if message['target']['kind'] != ['proc-macro']:
+                    raise RuntimeError('unexpected serde derive artifact')
+                args.extend(['-L', f'dependency={paths[0].parent}'])
             continue
+        if full and name in ('serde', 'serde_json', 'serde_core') and 'std' in message['features']:
+            raise RuntimeError(f'host serialization dependency in {target}: {name}')
         libs.add(name)
         if name in ('trames_kernel', 'trames_memory', 'trames_elf', 'trames_net', 'trames_linux', 'trames_vfs', 'smoltcp',
-                    'trames_graphics', 'trames_audio', 'trames_video', 'trames_native', 'trames_accel', 'trames_vulkan', 'trames_engine', 'trames_session'):
+                    'trames_graphics', 'trames_audio', 'trames_video', 'trames_native', 'trames_accel', 'trames_vulkan', 'trames_engine', 'trames_session', 'trames_host'):
             # Cargo republishes release/libtrames_kernel.rlib on every
             # feature switch. rustc runs after Cargo releases its build lock.
             # Use the exact sibling of this build's hashed metadata so a
@@ -83,14 +92,15 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3, full=Fal
             if rebuild_core and name in ('core', 'alloc', 'compiler_builtins'):
                 args.extend(['--extern', f'noprelude:{name}={path}'])
             if name in ('trames_kernel', 'trames_execution', 'trames_kernel_files', 'trames_shared', 'trames_memory', 'trames_elf', 'trames_net', 'trames_linux', 'trames_vfs', 'smoltcp',
-                    'trames_graphics', 'trames_audio', 'trames_video', 'trames_native', 'trames_accel', 'trames_vulkan', 'trames_engine', 'trames_session'):
+                    'trames_graphics', 'trames_audio', 'trames_video', 'trames_native', 'trames_accel', 'trames_vulkan', 'trames_engine', 'trames_session', 'trames_host'):
                 args.extend(['--extern', f'{name}={path}'])
     expected = {'hashbrown', 'trames_kernel', 'trames_execution', 'trames_kernel_files', 'trames_kernel_net', 'trames_memory', 'trames_shared'}
     if full:
         expected.update(('trames_elf', 'trames_net', 'smoltcp', 'bitflags', 'byteorder',
                          'cfg_if', 'heapless', 'hash32', 'stable_deref_trait', 'managed',
                          'trames_linux', 'trames_vfs', 'trames_platform', 'trames_bridge',
-                         'trames_graphics', 'trames_audio', 'trames_video', 'trames_native', 'trames_accel', 'trames_vulkan', 'trames_engine', 'trames_session'))
+                         'trames_graphics', 'trames_audio', 'trames_video', 'trames_native', 'trames_accel', 'trames_vulkan', 'trames_engine', 'trames_session', 'trames_host'))
+        expected.update(('serde', 'serde_core', 'serde_json', 'itoa', 'memchr', 'zmij'))
     if full or 'guest-entropy' in features:
         # SHA-256 for VFS and the optional guest entropy provider.
         expected.update(('sha2', 'cfg_if', 'cpufeatures', 'digest', 'block_buffer',

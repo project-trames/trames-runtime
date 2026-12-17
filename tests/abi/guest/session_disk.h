@@ -36,8 +36,9 @@ static int disk_launch(void *ram, uint64_t *h) {
         request[2] < 8 || request[2] > h[2] - 8192 - h[5]) return 0;
     unsigned char *payload = (unsigned char *)ram + h[5];
     if (fread(payload, 1, request[2], stdin) != request[2] ||
-        memcmp(payload, "TRAMESD3", 8)) return 0;
+        (memcmp(payload, "TRAMESD3", 8) && memcmp(payload, "TRAMESD4", 8))) return 0;
     int tag = fgetc(stdin);
+    if (payload[7] == '4' && tag != 'T') return 0;
 #ifdef SESSION_CONSOLE
     if (tag == 'T') {
         if (!screen_grant()) return 0;

@@ -17,7 +17,7 @@ fn frame(peer: &mut UnixStream, kind: u8, bytes: &[u8]) -> io::Result<()> {
     peer.write_all(&(bytes.len() as u32).to_be_bytes())?;
     peer.write_all(bytes)
 }
-use trames_distro::terminals::{Channel, LIMIT, QUEUE_LIMIT};
+use trames_distro::terminals::{Channel, QUEUE_LIMIT};
 struct Peer {
     stream: UnixStream,
     incoming: Vec<u8>,
@@ -188,15 +188,13 @@ impl Console {
                 if let Some(wake) = &self.wake {
                     wake.notify();
                 }
-                if self.peers.len() < LIMIT {
-                    self.peers.push(Peer {
-                        stream,
-                        incoming: Vec::new(),
-                        outgoing: VecDeque::new(),
-                        id: None,
-                        detached: false,
-                    });
-                }
+                self.peers.push(Peer {
+                    stream,
+                    incoming: Vec::new(),
+                    outgoing: VecDeque::new(),
+                    id: None,
+                    detached: false,
+                });
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
             Err(e) => return Err(e),
@@ -234,7 +232,7 @@ impl Console {
                 } else {
                     let requested = u64::from_be_bytes(peer.incoming[8..16].try_into().unwrap());
                     peer.incoming.drain(..16);
-                    let id = if requested == 0 && self.channels.len() < LIMIT {
+                    let id = if requested == 0 {
                         let id = self.next;
                         self.next = self
                             .next
@@ -427,6 +425,17 @@ mod tests {
         assert_eq!(&b[..9], b"TRAMES02\0");
         (p, u64::from_be_bytes(b[9..].try_into().unwrap()))
     }
+    #[test]
+    fn admitting_and_retiring_many_simultaneous_clients() {
+        let mut s = server();
+        let clients: Vec<_> = (0..40).map(|_| connect(&mut s, 0)).collect();
+        assert_eq!(s.channels.len(), clients.len());
+        drop(clients);
+        s.poll().unwrap();
+        assert!(s.channels.is_empty());
+        assert!(s.peers.is_empty());
+    }
+
     #[test]
     fn independent_channels_keep_input_size_and_output_separate() {
         let mut s = server();

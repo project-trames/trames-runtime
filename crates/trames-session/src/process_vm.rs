@@ -3,6 +3,16 @@
 //! pending I/O and native calls stay in the existing execution queue.
 use super::*;
 
+#[cfg(target_os = "none")]
+impl<C: Cpu> trames_linux::ResidentControl for crate::run_queue::Epoch<C> {
+    fn submit(&self, request: trames_linux::HostSpawn) {
+        self.submit_host(request);
+    }
+    fn stop(&self) {
+        self.cancel();
+    }
+}
+
 impl<C: Cpu> Kernel<C> {
     #[cfg(all(test, trames_interpreter_conformance))]
     pub(super) fn vm_checkpoint(
@@ -297,7 +307,7 @@ impl<C: Cpu> Kernel<C> {
     // this owner still never dispatches guest work or services its resources.
     pub(super) fn wait_source(
         &mut self,
-        epoch: &crate::run_queue::Epoch<C>,
+        epoch: &Arc<crate::run_queue::Epoch<C>>,
         io: &mut impl GuestOutput,
     ) -> Result<(), RuntimeError> {
         let mut wait = match self.host_wait.take() {
@@ -308,6 +318,12 @@ impl<C: Cpu> Kernel<C> {
         epoch.control.bind_host(wake.clone());
         io.bind_host_wake(wake);
         epoch.bind_host_wait(io.waits_for_host());
+        #[cfg(target_os = "none")]
+        if let Some(host) = &self.host_context {
+            let control = Arc::downgrade(epoch);
+            io.bind_resident(control, &host.vfs)
+                .map_err(|e| RuntimeError::HostIo(Arc::new(e)))?;
+        }
         while !epoch.control.closing() {
             wait.begin();
             io.host_interest(&mut wait)
