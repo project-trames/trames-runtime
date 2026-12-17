@@ -251,6 +251,8 @@
 
 [第 400 批](../validation/common-kernel-session-mapping-delta-20261217.md)。两种架构的 Guest 根复用生产 Memory 的映射变更记录，VFS 合并连续冷页。WHPX 同盘交错测量中，code-server IPv4 全程中位数从 7.919 降到 5.932 秒。amd64 KVM 最终版通过，单独替换页表的中间版本有一次服务停顿待查。浏览器和 Hosted 性能仍待验证。
 
+[第 401 批](../validation/common-kernel-session-quantum-20261217.md)。两种架构复用原 Session 的让出条件，四个后端通过同核抢占和唤醒。WHPX 的 code-server 样本中 87.6% 的用户态定时中断可以续跑，进入虚拟处理器的次数和全程耗时变化很小。旧版一次超时，四核均在休眠，新版一次耗时 10.888 秒，仍需定位。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
