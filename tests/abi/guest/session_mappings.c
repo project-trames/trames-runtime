@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// One anonymous range spans all three directory boundaries. Editing the
+// middle must not drop unrelated translations or retain stale private bytes.
+#include "arm_probe.h"
+
+enum { PAGE = 4096, HALF = 256, SIZE = 2 * HALF * PAGE, ROUNDS = 32 };
+
+int main(void) {
+    const long middle = 1L << 40;
+    const long start = middle - HALF * PAGE;
+    volatile unsigned char *p = (void *)start;
+    check(six(222, start, SIZE, 3, 0x32, -1, 0) == start);
+    for (int i = 0; i < 2 * HALF; ++i)
+        p[i * PAGE] = i % 251 + 1;
+    for (int round = 0; round < ROUNDS; ++round) {
+        const long changed = middle - PAGE;
+        check(!call(226, changed, 2 * PAGE, 1));
+        for (int i = 0; i < 2 * HALF; ++i)
+            check(p[i * PAGE] == i % 251 + 1);
+        check(!call(215, changed, 2 * PAGE, 0));
+        check(six(222, changed, 2 * PAGE, 3, 0x32, -1, 0) == changed);
+        for (int i = HALF - 1; i <= HALF; ++i) {
+            check(p[i * PAGE] == 0);
+            p[i * PAGE] = i % 251 + 1;
+        }
+    }
+    // Private and shared pages in the same tree across a fork. Exercise
+    // read-to-write promotion and replacement of an existing shared token.
+    const long at = middle + 4 * PAGE;
+    check(six(222, at, PAGE, 3, 0x31, -1, 0) == at);
+    volatile unsigned char *shared = (void *)at;
+    check(!*shared);
+    *shared = 71;
+    long child = six(220, 17, 0, 0, 0, 0, 0);
+    check(child >= 0);
+    if (!child) {
+        check(*shared == 71 && p[0] == 1);
+        p[0] = 29;
+        *shared = 83;
+        return 0;
+    }
+    check(reap(child));
+    check(p[0] == 1 && *shared == 83);
+    check(six(222, at, PAGE, 3, 0x32, -1, 0) == at);
+    check(!*shared);
+    check(!call(215, start, SIZE, 0));
+    return 0;
+}

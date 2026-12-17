@@ -46,8 +46,10 @@ pub fn detach() {
     activate(BOOT)
 }
 impl Tables {
+    // detach already flushed this CPU via CR3.
+    pub(crate) fn quiesce(&self) {}
     pub(crate) fn activate(&self) {
-        activate(self.pages[0].physical_address())
+        activate(self.root_address())
     }
     pub(crate) fn leaf(pa: u64, _read: bool, writable: bool, execute: bool) -> u64 {
         pa | 5 | ((writable as u64) << 1) | ((!execute as u64) << 63)

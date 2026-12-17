@@ -590,20 +590,12 @@ impl FileData {
         }
     }
     pub fn read_at(&self, offset: u64, count: usize) -> Result<Vec<u8>> {
-        self.read_at_cached(offset, count, None)
-    }
-    pub(super) fn read_at_cached(
-        &self,
-        offset: u64,
-        count: usize,
-        cache: Option<&mut DiskReadCache>,
-    ) -> Result<Vec<u8>> {
         match self {
-            Self::Plain(data) => data.read_at(offset, count, cache),
+            Self::Plain(data) => data.read_at(offset, count, None),
             Self::Mapped(data) => data.read_at(offset, count),
-            Self::Layer(file) => file.read(|data| data.read_at_cached(offset, count, cache)),
+            Self::Layer(file) => file.read(|data| data.read_at(offset, count)),
             Self::Lower(node) => match &node.borrow().content {
-                Content::File(data) => data.read_at_cached(offset, count, cache),
+                Content::File(data) => data.read_at(offset, count),
                 _ => Err(Errno(5)),
             },
             Self::Shared(file) => {
@@ -620,12 +612,23 @@ impl FileData {
     /// Legacy errno-only readers still use read_at and do not silently acquire
     /// a continuation they cannot retain.
     pub(super) fn read_into(&self, offset: u64, count: usize, out: &mut Vec<u8>) -> Result<()> {
+        self.read_into_cached(offset, count, out, None)
+    }
+    pub(super) fn read_into_cached(
+        &self,
+        offset: u64,
+        count: usize,
+        out: &mut Vec<u8>,
+        handles: Option<&mut DiskReadCache>,
+    ) -> Result<()> {
         match self {
-            Self::Plain(data) => data.read_into(offset, count, out),
+            Self::Plain(data) => data.read_into(offset, count, out, handles),
             Self::Mapped(data) => data.read_into(offset, count, out),
-            Self::Layer(file) => file.read(|data| data.read_into(offset, count, out)),
+            Self::Layer(file) => {
+                file.read(|data| data.read_into_cached(offset, count, out, handles))
+            }
             Self::Lower(node) => match &node.borrow().content {
-                Content::File(data) => data.read_into(offset, count, out),
+                Content::File(data) => data.read_into_cached(offset, count, out, handles),
                 _ => Err(Errno(5)),
             },
             Self::Shared(file) => {

@@ -387,8 +387,14 @@ impl PlainFile {
         self.read_bytes_into(data, offset, count, descriptors, &mut out)?;
         Ok(out)
     }
-    pub(super) fn read_into(&self, offset: u64, count: usize, out: &mut Vec<u8>) -> Result<()> {
-        self.read_bytes_into(&*self.bytes.read()?, offset, count, None, out)
+    pub(super) fn read_into(
+        &self,
+        offset: u64,
+        count: usize,
+        out: &mut Vec<u8>,
+        handles: Option<&mut DiskReadCache>,
+    ) -> Result<()> {
+        self.read_bytes_into(&*self.bytes.read()?, offset, count, handles, out)
     }
     fn read_bytes_into(
         &self,
@@ -404,15 +410,15 @@ impl PlainFile {
         let count = count.min(data.len().saturating_sub(offset) as usize);
         let before = out.len();
         out.try_reserve_exact(count).map_err(|_| Errno(12))?;
+        let mut window = file_cache::ReadWindow::default();
+        let end = offset + count as u64;
         while out.len() - before < count {
             let at = offset + (out.len() - before) as u64;
             let base = at & !(trames_memory::PAGE_SIZE - 1);
             let page = cache.load(base, || {
-                data.read_at(
-                    base,
-                    trames_memory::PAGE_SIZE as usize,
-                    descriptors.as_deref_mut(),
-                )
+                window.page(cache, base, end, data.len(), |at, n| {
+                    data.read_at(at, n, descriptors.as_deref_mut())
+                })
             })?;
             let within = (at - base) as usize;
             let chunk = (count - (out.len() - before)).min(page.valid.saturating_sub(within));

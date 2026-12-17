@@ -170,28 +170,27 @@ impl ExecutableRead {
         let _resources = self.resources.enter();
         while self.bytes.len() < range.len() {
             let offset = range.start + self.bytes.len();
-            let count = (range.end - offset).min(
-                trames_memory::PAGE_SIZE as usize - offset % trames_memory::PAGE_SIZE as usize,
-            );
+            // Keep the ELF reader's segment window intact. The provider
+            // appends a valid prefix even if a later page must wait.
+            let count = (range.end - offset).min(file_cache::READ_WINDOW);
             let scope = resource_io::Scope::enter();
             let result = match &self.file.node.borrow().content {
-                Content::File(data) => {
-                    data.read_at_cached(offset as u64, count, Some(&mut self.handles))
-                }
+                Content::File(data) => data.read_into_cached(
+                    offset as u64,
+                    count,
+                    &mut self.bytes,
+                    Some(&mut self.handles),
+                ),
                 _ => Err(Errno(13)),
             };
             if let Some(pending) = scope.finish() {
-                if let Ok(bytes) = result {
-                    self.bytes.extend(bytes);
-                }
                 self.wait = Some(pending.wait);
                 return Ok(None);
             }
-            let bytes = result?;
-            if bytes.is_empty() {
+            result?;
+            if range.start + self.bytes.len() == offset {
                 return Err(Errno(5));
             }
-            self.bytes.extend(bytes);
         }
         self.active = None;
         if !self.notified && !self.bytes.is_empty() {

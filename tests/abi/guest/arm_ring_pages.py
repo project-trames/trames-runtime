@@ -7,25 +7,13 @@ import struct
 import subprocess
 import tempfile
 
-from arm_session import HERE, launch, pack, sized
+from arm_session import launch, pack, sized
 from arm_session_check import capture
 
 
 def build(folder, amd64):
-    target, emulation = ('x86_64', 'elf_x86_64') if amd64 else ('aarch64', 'aarch64elf')
-    tools = Path(subprocess.check_output(['rustc', '--print', 'target-libdir'],
-                                         text=True).strip()).parent / 'bin'
-    linker = folder / 'ld.lld'
-    linker.symlink_to(tools / 'rust-lld')
-    images = (folder / 'arm_ring_pages', folder / 'arm_uring')
-    for image in images:
-        subprocess.run(['clang', f'--target={target}-linux-gnu', '-O2', '-ffreestanding',
-                        f'-ffile-prefix-map={HERE}=.', '-fno-stack-protector',
-                        '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
-                        f'--ld-path={linker}', f'-Wl,-m,{emulation}', '-nostdlib', '-static',
-                        HERE / (image.name + '.c'), HERE / 'arm_probe_start.S', '-o', image],
-                       check=True)
-    return images
+    from session_probes import build_probes
+    return build_probes(folder, amd64, ('arm_ring_pages', 'arm_uring'))
 
 
 def cases(probe, abi):

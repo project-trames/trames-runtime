@@ -4,14 +4,15 @@
 //! address-space activation and the user register/exception boundary.
 use super::{
     arch,
-    session::{self, direct, Page, CPUS},
+    session::{self, Page, CPUS},
 };
 use trames_execution::{ArchitecturalState, ExecutionArchitecture};
 use trames_kernel::GuestAbi as Abi;
 type State = <Abi as ExecutionArchitecture>::State;
 type CpuFault = trames_engine::CpuFault<Abi>;
 type SliceOutcome = trames_engine::SliceOutcome<Abi>;
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{collections::BTreeMap, sync::Arc};
+use core::ops::Range;
 use trames_engine::{Cpu, DecodeStats};
 use trames_memory::{
     parallel::{Registry, View},
@@ -52,28 +53,113 @@ impl ExecutionState for Space {
         arch::sync_code();
     }
 }
+// Mirror just the populated descriptors. Keys are full virtual prefixes,
+// not truncated indices, so a single journal interval can cross every
+// level of the tree. No walk or allocation proportional to a VMA hole.
+struct Level<T, const SHIFT: u32> {
+    page: Page,
+    children: BTreeMap<u64, T>,
+}
+impl<T, const SHIFT: u32> Level<T, SHIFT> {
+    fn new() -> Result<Self, MemoryError> {
+        Ok(Self {
+            page: Page::new()?,
+            children: BTreeMap::new(),
+        })
+    }
+    fn slot(&self, va: u64) -> *mut u64 {
+        self.page
+            .pointer()
+            .cast::<u64>()
+            .wrapping_add(((va >> SHIFT) & 511) as usize)
+    }
+}
+impl<T, const SHIFT: u32, const NEXT: u32> Level<Level<T, NEXT>, SHIFT> {
+    fn descend(&mut self, va: u64) -> Result<&mut Level<T, NEXT>, MemoryError> {
+        use alloc::collections::btree_map::Entry;
+        let slot = self.slot(va);
+        match self.children.entry(va >> SHIFT) {
+            Entry::Occupied(entry) => Ok(entry.into_mut()),
+            Entry::Vacant(entry) => {
+                let next = entry.insert(Level::new()?);
+                // SAFETY: the current CPU owns the sole walker. A freshly
+                // allocated zero page is pinned before publishing its branch.
+                unsafe { slot.write_volatile(next.page.physical_address() | arch::BRANCH) };
+                Ok(next)
+            }
+        }
+    }
+}
+trait Revoke {
+    /// Called only while detached. True releases the descriptor and its pin.
+    fn revoke(&mut self, range: &Range<u64>) -> bool;
+}
+impl Revoke for Arc<dyn HardwareStorage> {
+    fn revoke(&mut self, _: &Range<u64>) -> bool {
+        true
+    }
+}
+impl<T: Revoke, const SHIFT: u32> Revoke for Level<T, SHIFT> {
+    fn revoke(&mut self, range: &Range<u64>) -> bool {
+        debug_assert!(!range.is_empty());
+        let keys = (range.start >> SHIFT)..=((range.end - 1) >> SHIFT);
+        let page = self.page.pointer().cast::<u64>();
+        for (key, child) in self
+            .children
+            .extract_if(keys, |_, child| child.revoke(range))
+        {
+            // SAFETY: this CPU has detached and quiesced its translation
+            // cache. No other CPU can install or walk this private root.
+            unsafe { page.add((key & 511) as usize).write_volatile(0) };
+            drop(child);
+        }
+        self.children.is_empty()
+    }
+}
+type Leaves = Level<Arc<dyn HardwareStorage>, 12>;
+type Root = Level<Level<Level<Leaves, 21>, 30>, 39>;
+
 pub(crate) struct Tables {
-    pub(crate) pages: Vec<Page>,
-    loans: Vec<Arc<dyn HardwareStorage>>,
+    root: Root,
     writes: HardwareWrites,
     version: u64,
     publication: HardwarePublication,
 }
 impl Tables {
+    pub(crate) fn root_address(&self) -> u64 {
+        self.root.page.physical_address()
+    }
     fn new(view: &View) -> Result<Self, MemoryError> {
-        let root = Page::new()?;
-        arch::init_root(&root);
+        let root = Root::new()?;
+        arch::init_root(&root.page);
         Ok(Self {
-            pages: alloc::vec![root],
-            loans: Vec::new(),
+            root,
             writes: HardwareWrites::default(),
             version: view.hardware_view_version().0,
             publication: view.hardware_publication(),
         })
     }
-    fn current(&self, view: &View) -> bool {
-        self.version == view.hardware_view_version().0
-            && view.hardware_publication_matches(&self.publication)
+    fn synchronize(&mut self, view: &View) -> bool {
+        let version = view.hardware_view_version().0;
+        if self.version == version && view.hardware_publication_matches(&self.publication) {
+            return true;
+        }
+        // Same joined journal as Hosted. COW, replaced publication domains
+        // and expired histories require dropping this CPU's whole root.
+        let Some(ranges) = view.hardware_sync_ranges(self.version, self.publication.identity().0)
+        else {
+            return false;
+        };
+        if !ranges.is_empty() {
+            self.quiesce();
+            for range in ranges {
+                self.writes.remove_range(range.clone());
+                self.root.revoke(&range);
+            }
+        }
+        self.version = version;
+        self.publication = view.hardware_publication();
+        true
     }
     pub(crate) fn fault(
         &mut self,
@@ -97,28 +183,14 @@ impl Tables {
             grant.info.writable,
             p.execute,
         );
-        self.loans.try_reserve(1).map_err(|_| MemoryError::Limit)?;
-        self.pages.try_reserve(3).map_err(|_| MemoryError::Limit)?;
-        let mut table = self.pages[0].pointer().cast::<u64>();
-        // SAFETY: all descriptors come from this owner. User code cannot map a
-        // translation table. Break before making a writable replacement.
-        unsafe {
-            for shift in [39, 30, 21] {
-                let slot = table.add(((va >> shift) & 511) as usize);
-                let mut descriptor = slot.read_volatile();
-                if descriptor == 0 {
-                    let page = Page::new()?;
-                    descriptor = page.physical_address() | arch::BRANCH;
-                    self.pages.push(page);
-                    slot.write_volatile(descriptor);
-                }
-                table = direct(descriptor & !4095) as *mut u64;
-            }
-            let slot = table.add(((va >> 12) & 511) as usize);
-            self.writes.replace(va & !4095, grant.write);
-            self.loans.push(grant.owner);
-            Self::install(slot, va, leaf, p.execute);
-        }
+        let leaves = self.root.descend(va)?.descend(va)?.descend(va)?;
+        let slot = leaves.slot(va);
+        self.writes.replace(va & !4095, grant.write);
+        let previous = leaves.children.insert(va >> 12, grant.owner);
+        // SAFETY: retain both byte owners until the local break-before-make
+        // or INVLPG has completed, including read-to-write promotion.
+        unsafe { Self::install(slot, va, leaf, p.execute) };
+        drop(previous);
         Ok(())
     }
 }
@@ -128,10 +200,13 @@ impl User {
             .execution_state::<Space>()
             .ok_or(MemoryError::InvalidRange)?;
         let cache = &space.0[session::trames_guest_cpu()];
-        let saved = cache.take();
-        let mut tables = match saved.filter(|old| old.current(view)) {
+        let mut saved = cache.take();
+        let mut tables = match saved.take_if(|old| old.synchronize(view)) {
             Some(saved) => saved,
-            None => Tables::new(view)?,
+            None => {
+                drop(saved);
+                Tables::new(view)?
+            }
         };
         tables.writes.publish(view)?;
         tables.activate();

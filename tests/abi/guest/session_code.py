@@ -4,6 +4,8 @@
 import argparse
 from pathlib import Path
 import re
+import statistics
+import struct
 import subprocess
 import tempfile
 
@@ -108,24 +110,63 @@ def main():
     parser.add_argument('--amd64', action='store_true')
     parser.add_argument('--memory', type=int, default=3072, help='RAM grant in MiB')
     parser.add_argument('--timeout', type=int, default=240, help='seconds per boot')
+    parser.add_argument('--compare', type=Path, action='append',
+                        help='compare IPv4 boots with another kernel on the initialized disk, repeatable')
+    parser.add_argument('--cycles', type=int, default=1, help='complete rotations of all kernels')
     args = parser.parse_args()
+    if args.cycles < 1 or (not args.compare and args.cycles != 1):
+        parser.error('use --compare with a positive number of cycles')
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         ram = folder / 'boot.ram'
-        committed = None
-        for name, argv, env, stdin, expected in cases(args.amd64):
+        workloads = {name: (argv, env, stdin, expected)
+                     for name, argv, env, stdin, expected in cases(args.amd64)}
+
+        def boot(kernel, name, committed):
+            argv, env, stdin, expected = workloads[name]
             fresh = name == 'version'
             image = installation(folder, args.debian, args.package, args.amd64) if fresh else b''
             payload = launch(image, argv, [f'{k}={v}' for k, v in env.items()], stdin, reopen=not fresh)
             del image
-            ram.write_bytes(pack(args.kernel, payload, args.memory << 20))
+            ram.write_bytes(pack(kernel, payload, args.memory << 20))
             del payload
             run = subprocess.run([args.monitor, ram, '--capture', str(args.timeout),
                                   '--init-disk' if fresh else '--disk', folder / 'store'],
                                  timeout=args.timeout + 15, capture_output=True)
             if run.returncode:
                 raise ValueError((name, run.returncode, run.stdout[-500:], run.stderr[-500:]))
-            committed = verify(name, run.stdout, expected, committed)
+            return verify(name, run.stdout, expected, committed), capture(run.stdout)[0]
+
+        committed = None
+        if not args.compare:
+            for name in workloads:
+                committed, _ = boot(args.kernel, name, committed)
+            return
+
+        kernels = [*args.compare, args.kernel]
+        if len(set(k.resolve() for k in kernels)) != len(kernels):
+            parser.error('provide distinct kernels')
+        for name in ('version', 'terminal', 'tcp4'):
+            committed, _ = boot(args.kernel, name, committed)
+        with ram.open('rb') as f:
+            f.seek(0x100000 + 128)
+            cpus, = struct.unpack('<Q', f.read(8))
+        samples = {k: [] for k in kernels}
+        for i in range(len(kernels) * args.cycles):
+            offset = i % len(kernels)
+            for kernel in kernels[offset:] + kernels[:offset]:
+                print('round', i + 1, kernel, flush=True)
+                committed, header = boot(kernel, 'tcp4', committed)
+                if len(re.findall(rb'^CPU [0-9]+ entries=', header, re.M)) != (cpus if cpus > 1 else 0):
+                    raise ValueError('different CPU counts or missing CPU reports')
+                line = header.splitlines()[-1]
+                samples[kernel].append(tuple(int(re.search(rb'\b' + field + rb'=(\d+)', line)[1])
+                                             for field in (b'ns', b'faults', b'preempt')))
+        boot(args.kernel, 'tcp4-reopen', committed)
+        for kernel, rows in samples.items():
+            ns, faults, preempt = map(statistics.median, zip(*rows))
+            print(kernel, 'samples', len(rows), 'median_ms', ns / 1e6,
+                  'median_faults', faults, 'median_preempt', preempt)
 
 
 if __name__ == '__main__':

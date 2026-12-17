@@ -12,7 +12,7 @@ use core::{
 };
 use trames_engine::{CpuFault, SliceOutcome};
 use trames_execution::{Aarch64State as State, Features, Registers};
-use trames_memory::{parallel::View, Access, HardwareStorage, MemoryError};
+use trames_memory::{parallel::View, Access, MemoryError};
 pub const FEATURES: Features = Features {
     hwcap: 3,
     hwcap2: 0,
@@ -83,7 +83,7 @@ fn invalidate_user() {
 
 impl Tables {
     pub(crate) fn activate(&self) {
-        let ipa = self.pages[0].physical_address();
+        let ipa = self.root_address();
         if CPUS == 1 && CURRENT.load(Relaxed) != ipa {
             invalidate_user();
             CURRENT.store(ipa, Relaxed);
@@ -124,12 +124,18 @@ impl Tables {
         }
     }
 }
-impl Drop for Tables {
-    fn drop(&mut self) {
-        if CPUS == 1 && CURRENT.load(Relaxed) == self.pages[0].physical_address() {
+impl Tables {
+    pub(crate) fn quiesce(&self) {
+        if CPUS == 1 && CURRENT.load(Relaxed) == self.root_address() {
             invalidate_user();
             CURRENT.store(0, Relaxed);
         }
+    }
+}
+
+impl Drop for Tables {
+    fn drop(&mut self) {
+        self.quiesce()
     }
 }
 

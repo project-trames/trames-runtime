@@ -2,9 +2,7 @@
 //! Private-disk read cache. Mmap and ordinary IO retain the same bytes and
 //! physical owner. Reclaim drops only clean pages with no external byte pin.
 use crate::operation::Exclusive;
-#[cfg(test)]
-use crate::Errno;
-use crate::Result;
+use crate::{Errno, Result};
 use alloc::sync::{Arc, Weak};
 use core::{sync::atomic::AtomicBool, sync::atomic::AtomicU64, sync::atomic::Ordering::Relaxed};
 use trames_memory::{
@@ -19,6 +17,68 @@ use trames_shared::{
 // Eviction target, never a ceiling on mappings or pinned physical pages.
 const MAX_PAGES: usize = 256;
 const MISS_SCAN: usize = 32;
+
+// Temporary transfer size, independent of file size and cache residency.
+pub(super) const READ_WINDOW: usize = 64 * 1024;
+
+/// Lives under one PlainFile byte read scope only. A miss can fetch adjacent
+/// requested pages, but each page still wins its own fill, charge and byte
+/// publication. A concurrent hit always takes precedence over these bytes.
+#[derive(Default)]
+pub(super) struct ReadWindow {
+    base: u64,
+    bytes: Vec<u8>,
+}
+impl ReadWindow {
+    pub(super) fn page(
+        &mut self,
+        cache: &Cache,
+        base: u64,
+        end: u64,
+        length: u64,
+        mut read: impl FnMut(u64, usize) -> Result<Vec<u8>>,
+    ) -> Result<Vec<u8>> {
+        debug_assert!(base.is_multiple_of(PAGE_SIZE) && base < end && end <= length);
+        let valid = (length - base).min(PAGE_SIZE) as usize;
+        let mut offset = (base - self.base) as usize;
+        if offset >= self.bytes.len() {
+            // Never read across a known cached or mapped page, or beyond
+            // the last page the caller requested. Throttled requests retain
+            // their original page admission and resume granularity.
+            let mut count = valid;
+            if end - base > PAGE_SIZE && !crate::cgroup::io_limited() {
+                let pages = (end - base).min(READ_WINDOW as u64).div_ceil(PAGE_SIZE);
+                let stop = cache
+                    .next(base + PAGE_SIZE)
+                    .map_or(length, |(at, _)| at.min(length));
+                count = (stop - base).min(pages * PAGE_SIZE) as usize;
+            }
+            self.bytes = read(base, count)?;
+            self.base = base;
+            offset = 0;
+        }
+        // A short device transfer in the middle of a page is not EOF.
+        // Never publish a zero tail for bytes still present in the inode.
+        while self.bytes.len() - offset < valid {
+            let at = self.bytes.len() - offset;
+            let more = read(base + at as u64, valid - at)?;
+            if more.is_empty() {
+                return Err(Errno(5));
+            }
+            self.bytes
+                .try_reserve_exact(more.len())
+                .map_err(|_| Errno(12))?;
+            self.bytes.extend(more);
+        }
+        if offset == 0 && valid == self.bytes.len() {
+            return Ok(core::mem::take(&mut self.bytes));
+        }
+        let mut page = Vec::new();
+        page.try_reserve_exact(valid).map_err(|_| Errno(12))?;
+        page.extend_from_slice(&self.bytes[offset..offset + valid]);
+        Ok(page)
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct Contents {
@@ -458,6 +518,77 @@ impl CgroupReclaim for Cache {
 mod tests {
     use super::*;
     use trames_memory::{CgroupMemoryKind, CgroupMemoryTarget, CgroupPageCharge};
+
+    #[test]
+    fn contiguous_misses_stop_at_cached_pages_and_eof() {
+        let cache = Arc::new(Cache::default());
+        let mut input = ReadWindow::default();
+        let mut requests = vec![];
+        let p = PAGE_SIZE as usize;
+        let length = 22 * p + 131;
+        let bytes: Vec<_> = (0..length).map(|i| (i / p) as u8).collect();
+        cache.load(18 * PAGE_SIZE, || Ok(vec![99; p])).unwrap();
+        for base in (0..length).step_by(p) {
+            let loaded = cache
+                .load(base as u64, || {
+                    input.page(
+                        &cache,
+                        base as u64,
+                        length as u64,
+                        length as u64,
+                        |at, count| {
+                            let at = at as usize;
+                            requests.push((at, count));
+                            Ok(bytes[at..at + count].to_vec())
+                        },
+                    )
+                })
+                .unwrap();
+            let mut actual = vec![0; loaded.valid];
+            loaded.bytes.copy_read(0, &mut actual);
+            let expected = if base == 18 * p { 99 } else { (base / p) as u8 };
+            assert_eq!(actual, vec![expected; p.min(length - base)]);
+        }
+        assert_eq!(
+            requests,
+            [(0, 16 * p), (16 * p, 2 * p), (19 * p, 3 * p + 131)]
+        );
+    }
+
+    #[test]
+    fn short_reads_complete_only_the_missing_suffix_and_never_poison_a_page() {
+        let cache = Arc::new(Cache::default());
+        let mut input = ReadWindow::default();
+        let end = PAGE_SIZE + 1;
+        let length = 9 * PAGE_SIZE;
+        let first = input
+            .page(&cache, 0, end, length, |at, n| {
+                assert_eq!((at, n), (0, 8192));
+                Ok(vec![1; 4100])
+            })
+            .unwrap();
+        assert_eq!(first, vec![1; 4096]);
+        let mut at = 4100;
+        let second = input
+            .page(&cache, PAGE_SIZE, end, length, |offset, n| {
+                assert_eq!(offset, at);
+                assert_eq!(n, 8192 - at as usize);
+                let take = n.min(700);
+                at += take as u64;
+                Ok(vec![2; take])
+            })
+            .unwrap();
+        assert_eq!(at, 8192);
+        assert_eq!(&second[..4], &[1; 4]);
+        assert_eq!(&second[4..], &[2; 4092]);
+
+        let mut cold = ReadWindow::default();
+        assert!(matches!(
+            cache.load(0, || cold.page(&cache, 0, end, length, |_, _| Ok(vec![]))),
+            Err(Errno(5))
+        ));
+        assert!(!cache.resident(0));
+    }
 
     fn enter(
         group: &Arc<MemoryCgroup>,

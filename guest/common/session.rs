@@ -49,9 +49,6 @@ fn physical(pointer: *mut u8) -> u64 {
         offset + GAP
     }
 }
-pub(super) fn direct(pa: u64) -> u64 {
-    DIRECT + if pa < LOW { pa } else { pa - GAP }
-}
 fn boot_memory() -> core::ops::Range<usize> {
     (DIRECT + word(5)) as usize..(DIRECT + word(2)) as usize
 }
