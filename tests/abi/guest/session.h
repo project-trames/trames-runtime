@@ -12,8 +12,8 @@
 
 #include "session_memory.h"
 #define DIRECT_LIMIT ((UINT64_C(1) << 47) - (UINT64_C(1) << 39))
-static int replenish(void *ram) {
-    unsigned char *page = (unsigned char *)ram + 0x101000;
+static int replenish(void *ram, unsigned cpu) {
+    unsigned char *page = (unsigned char *)ram + entropy_page(cpu);
 #ifdef _WIN32
     return BCryptGenRandom(NULL, page, 4096, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
 #else
@@ -26,6 +26,17 @@ static int replenish(void *ram) {
     }
     return 1;
 #endif
+}
+static int load_session(void *ram, FILE *image, size_t size) {
+    if (!read_session(ram, image, size, UINT64_C(0xffff800000000000))) return 0;
+    for (unsigned i = 0; i < session_cpus; ++i)
+        if (!replenish(ram, i)) return 0;
+    return 1;
+}
+static int session_stop(unsigned cpu, uint32_t result, const unsigned char *ram) {
+    if (cpu ? result == (0x41500000u | cpu) : result <= 255) return 1;
+    fprintf(stderr, "CPU %u stopped %#x %.3072s\n", cpu, result, ram + 0x100400);
+    return 0;
 }
 static void session_epoch(void *ram) {
     uint64_t *words = (uint64_t *)ram;
@@ -40,7 +51,7 @@ static int capture_session(void *ram, size_t size, uint32_t result, double secon
     const uint64_t *report = h + 64;
     if (h[128]) fprintf(stderr, "diagnostic: %.3072s\n", (const char *)(h + 128));
     if (result > 255 || result != report[3]) return 1;
-    if (!valid_output(h, size)) return 2;
+    if (!valid_output(h, size) || !report_cpus(p)) return 2;
     report_memory(h, size);
     printf("Session exit=%u faults=%llu preempt=%llu idle=%llu bytes=%llu ns=%.0f\n",
            result, (unsigned long long)report[0], (unsigned long long)report[1],

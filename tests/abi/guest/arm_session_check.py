@@ -25,16 +25,25 @@ EXTRA = [
 ]
 
 
+def capture(data):
+    header = re.search(rb'^CAPTURE (\d+) (\d+) (\d+)\n', data, re.M)
+    if not header:
+        raise ValueError(('missing Session result', data[:600]))
+    code, out, err = map(int, header.groups())
+    body = data[header.end():]
+    if code > 255 or len(body) != out + err:
+        raise ValueError(('invalid Session result', header.groups(), len(body)))
+    return data[:header.start()], code, body[:out], body[out:]
+
+
 def check(monitor, ram, expected):
     run = subprocess.run([monitor, ram, '--capture'], capture_output=True, timeout=25)
-    header = re.search(rb'^CAPTURE (\d+) (\d+) (\d+)\n', run.stdout, re.M)
-    if run.returncode or not header:
+    if run.returncode:
         raise ValueError((run.returncode, run.stdout[:600], run.stderr[:600]))
-    code, out, err = map(int, header.groups())
-    body = run.stdout[header.end():]
-    if len(body) != out + err or (body[:out], body[out:], code) != expected:
-        raise ValueError((code, out, err, body[:240], body[out:out+240], run.stderr[:320]))
-    return run.stdout[:header.start()].decode().splitlines()[-1]
+    header, code, out, err = capture(run.stdout)
+    if (out, err, code) != expected:
+        raise ValueError((code, len(out), len(err), out[:240], err[:240], run.stderr[:320]))
+    return header.decode().splitlines()[-1]
 
 
 def alpine(rootfs, amd64=False):

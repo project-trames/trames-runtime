@@ -18,9 +18,9 @@ static unsigned created;
 static bool released;
 
 static void release_peers(void) {
-    if (count == 1) return;
+    if (session_cpus == 1) return;
     pthread_mutex_lock(&startup);
-    while (created != count - 1) pthread_cond_wait(&ready, &startup);
+    while (created != session_cpus - 1) pthread_cond_wait(&ready, &startup);
     released = true;
     pthread_cond_broadcast(&ready);
     pthread_mutex_unlock(&startup);
@@ -86,10 +86,10 @@ static void *serve_peer(void *arg) {
     return NULL;
 }
 static void start_peers(unsigned char *ram, int vm, int size) {
-    if (count == 1) return;
-    peers = calloc(count - 1, sizeof(*peers));
+    if (session_cpus == 1) return;
+    peers = calloc(session_cpus - 1, sizeof(*peers));
     if (!peers) exit(2);
-    for (unsigned i = 1; i < count; ++i) {
+    for (unsigned i = 1; i < session_cpus; ++i) {
         struct peer *p = &peers[i - 1];
         p->index = i;
         p->ram = ram;
@@ -115,12 +115,12 @@ static void start_peers(unsigned char *ram, int vm, int size) {
 #endif
 }
 static void join_peers(unsigned char *ram, uint32_t code) {
-    if (count == 1) return;
+    if (session_cpus == 1) return;
     if (code > 255) {
         fprintf(stderr, "CPU0 failed %#x %.*s\n", code, 3072, ram + 0x100400);
         exit(2);
     }
-    for (unsigned i = 1; i < count; ++i) {
+    for (unsigned i = 1; i < session_cpus; ++i) {
         struct peer *p = &peers[i - 1];
         if (pthread_join(p->thread, NULL)) exit(2);
 #ifndef __APPLE__
@@ -129,11 +129,5 @@ static void join_peers(unsigned char *ram, uint32_t code) {
 #endif
     }
     free(peers);
-    for (unsigned i = 0; i < count; ++i) {
-        const uint64_t *r = (const uint64_t *)(ram + cpu_top(i) + 8192);
-        if (r[0] != i) exit(2);
-        printf("CPU %u entries=%llu faults=%llu preempt=%llu idle=%llu\n", i,
-               (unsigned long long)r[1], (unsigned long long)r[2],
-               (unsigned long long)r[3], (unsigned long long)r[4]);
-    }
+    if (!report_cpus(ram)) exit(2);
 }

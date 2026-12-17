@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Absolute TSC deadlines with a one-shot, divisor-one xAPIC timer.
-use super::DIRECT;
-use core::{arch::asm, sync::atomic::Ordering::Relaxed};
+use super::{
+    session::{self, CPUS},
+    DIRECT,
+};
+use core::{
+    arch::asm,
+    sync::atomic::{AtomicU32, Ordering::Relaxed},
+};
 
 const APIC: u64 = DIRECT + 0x110000;
 
@@ -9,7 +15,27 @@ fn write(reg: u64, n: u32) {
     // SAFETY: supervisor-only uncached local APIC page.
     unsafe { ((APIC + reg) as *mut u32).write_volatile(n) }
 }
+// Capture hardware APIC IDs before the common online rendezvous.
+// Neither KVM nor WHPX needs to deliver scheduler events on our behalf.
+static DESTINATION: [AtomicU32; CPUS] = [const { AtomicU32::new(0) }; CPUS];
+
+pub fn interrupt(cpu: usize) {
+    // Only this vCPU programs its ICR, with local interrupts masked.
+    // Both supported virtual xAPICs accept the ICR write synchronously.
+    write(0x310, DESTINATION[cpu].load(Relaxed));
+    write(0x300, 0x4000 | 65);
+}
+pub fn offline() -> ! {
+    let result = 0x41500000 | session::trames_guest_cpu() as u32;
+    // SAFETY: terminal peer acknowledgement after retiring the local bank.
+    unsafe { asm!("out 0xf4, eax", "ud2", in("eax") result, options(noreturn)) }
+}
 pub fn init() {
+    if CPUS > 1 {
+        // SAFETY: local APIC ID is in the high byte of the read-only ID register.
+        let id = unsafe { ((APIC + 0x20) as *const u32).read_volatile() };
+        DESTINATION[session::trames_guest_cpu()].store(id & 0xff00_0000, Relaxed);
+    }
     write(0xf0, 0x1ff);
     write(0x3e0, 0xb);
     write(0x320, 64);
@@ -45,6 +71,9 @@ pub fn arm(at: u64) {
 }
 pub fn wake() {
     super::session::local().timer.store(0, Relaxed);
+    acknowledge();
+}
+pub fn acknowledge() {
     write(0xb0, 0);
 }
 pub fn sleep(at: u64) {
@@ -52,5 +81,10 @@ pub fn sleep(at: u64) {
     // SAFETY: STI's interrupt shadow covers HLT. Timer entry returns
     // to CLI when the interrupted context was already CPL0.
     unsafe { asm!("sti", "hlt", "cli", options(nostack)) }
+    // An IPI can beat a deadline. Cancel the outstanding timer so the
+    // next task cannot inherit it after the software cache is cleared.
+    if CPUS > 1 {
+        arm(0);
+    }
     wake();
 }

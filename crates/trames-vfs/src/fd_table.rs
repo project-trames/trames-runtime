@@ -3,7 +3,7 @@
 use super::open_handle::OpenView;
 use super::*;
 use core::{sync::atomic::AtomicBool, sync::atomic::AtomicUsize};
-use trames_shared::sync::Mutex;
+use trames_shared::sync::ControlMutex;
 
 #[derive(Clone)]
 pub(super) enum SlotOpen {
@@ -109,7 +109,9 @@ impl Slot {
     }
 }
 pub(super) struct Membership {
-    pub(super) entries: Mutex<MembershipEntries>,
+    // Shared CLONE_FILES membership. Retire detached files and notify
+    // their waiters after releasing the table.
+    pub(super) entries: ControlMutex<MembershipEntries>,
     pub(super) local_ownership: Arc<ipc::ownership::Ownership>,
     revision: AtomicU64,
     owners: AtomicUsize,
@@ -125,7 +127,7 @@ impl Membership {
 impl Default for Membership {
     fn default() -> Self {
         Self {
-            entries: Mutex::default(),
+            entries: ControlMutex::default(),
             local_ownership: Arc::default(),
             revision: AtomicU64::new(0),
             owners: AtomicUsize::new(1),
@@ -1331,7 +1333,7 @@ impl SharedFiles {
         let files = Self(
             Arc::new(Membership {
                 local_ownership: self.0.local_ownership.clone(),
-                entries: Mutex::new(entries),
+                entries: ControlMutex::new(entries),
                 revision: AtomicU64::new(0),
                 owners: AtomicUsize::new(1),
             }),

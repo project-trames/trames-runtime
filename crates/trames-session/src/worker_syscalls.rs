@@ -14,6 +14,28 @@ pub(super) struct Exit {
     pub status: i32,
     pub groups: Vec<Arc<trames_kernel::task_control::Group>>,
 }
+// Exit owns these addresses exclusively after try_exit. A permanent user
+// fault is best effort, but a transient page loan is not a failed user
+// store: waking now could let join repark forever on the old value.
+pub(super) fn clear_tid(
+    addresses: &trames_execution::ThreadAddresses,
+    futex: &crate::futex::Authority,
+    memory: &mut impl CpuMemory,
+) -> Option<Arc<trames_memory::PageWait>> {
+    let address = addresses.clear_tid();
+    if address == 0 {
+        return None;
+    }
+    if let Err(trames_memory::MemoryError::Pending(fault)) = memory.write(address, &[0; 4]) {
+        return Some(fault.wait);
+    }
+    addresses.set_clear_tid(0);
+    if let Ok(key) = futex_key(memory, futex.vm, address, false) {
+        futex.record(&futex.table.wake_local(key, 1, u32::MAX), false);
+    }
+    None
+}
+
 /// Actual shared resources, used by worker exit and quiescent cold peers.
 /// No policy/FD-kind decision or owner-local Rc enters this capability.
 pub(super) struct ExitResources<'a> {
@@ -45,14 +67,9 @@ impl ExitResources<'_> {
         if let Some(addresses) = self.task.thread_addresses() {
             self.futex
                 .robust_exit(memory, addresses.take_robust(), self.task.local_tid());
-            let address = addresses.take_clear_tid();
-            if address != 0 {
-                let _ = memory.write(address, &[0; 4]);
-                if let Ok(key) = futex_key(memory, self.futex.vm, address, false) {
-                    self.futex
-                        .record(&self.futex.table.wake_local(key, 1, u32::MAX), false);
-                }
-            }
+            // A contended word remains on the original task. The existing
+            // retirement queue resumes just that store before releasing mm.
+            let _ = clear_tid(addresses, self.futex, memory);
         }
         self.session_keys.retire();
         self.files.retire(self.task.tgid());

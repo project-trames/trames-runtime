@@ -5,7 +5,7 @@ use super::super::*;
 use super::shared_rights::{QueuedRights, SharedRights};
 use crate::readiness::Readiness;
 use trames_net::local_channel::{self, DEFAULT_BUFFER};
-use trames_shared::sync::Mutex;
+use trames_shared::sync::ControlMutex;
 
 pub(super) struct SenderReady(Arc<Readiness>);
 impl local_channel::SenderWake for SenderReady {
@@ -50,7 +50,9 @@ impl From<local_channel::Received<QueuedRights>> for Received {
 pub(crate) struct Resource {
     pub(super) ends: [alloc::sync::Weak<super::LocalResource>; 2],
     kind: u32,
-    data: Mutex<Data>,
+    // Serialize only this endpoint pair's synchronous queue transitions.
+    // Peer notification, rights retirement and Linux waits run outside.
+    data: ControlMutex<Data>,
     pub readiness: Arc<Readiness>,
     datagram_budget: Option<Arc<DatagramBudget>>,
 }
@@ -75,7 +77,7 @@ impl Resource {
             }),
             ends: Default::default(),
             kind,
-            data: Mutex::new(Data::new(kind, connected, DEFAULT_BUFFER)),
+            data: ControlMutex::new(Data::new(kind, connected, DEFAULT_BUFFER)),
             readiness,
         })
     }

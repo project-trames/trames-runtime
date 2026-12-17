@@ -6,14 +6,16 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::{sync::Arc, sync::Weak};
 use trames_memory::layout::{Layout, LayoutWrite};
 use trames_shared::prelude::*;
-use trames_shared::sync::Mutex;
+use trames_shared::sync::ControlMutex;
 use trames_shared::time::Instant;
 use trames_shared::{IoSignal, IoSubscription, IoWake};
 use trames_vfs::FileWork;
 
 pub struct FileLayouts {
     this: Weak<Self>,
-    state: Mutex<State>,
+    // Execution slots share ready, pending and deadline metadata. File
+    // work, provider completion and wake callbacks run after unlocking.
+    state: ControlMutex<State>,
     executor: Arc<dyn FileExecutor>,
     driver: trames_shared::DriverSlot,
     owner: trames_shared::Published<Arc<IoSignal>>,
@@ -137,10 +139,11 @@ struct WaitingHost {
 }
 impl Drop for FileLayouts {
     fn drop(&mut self) {
-        let state = self.state.get_mut().unwrap();
+        let mut state = self.state.lock().unwrap();
         let pending = core::mem::take(&mut state.pending);
         let syncs = core::mem::take(&mut state.syncs);
         let waiting = core::mem::take(&mut state.waiting);
+        drop(state);
         // Queued jobs still own their completion directly. Parked providers
         // retain it themselves and must be failed through the weak index.
         for request in pending.into_values() {
@@ -270,7 +273,7 @@ impl FileLayouts {
     pub fn new(executor: Arc<dyn FileExecutor>) -> Arc<Self> {
         Arc::new_cyclic(|this| Self {
             this: this.clone(),
-            state: Mutex::default(),
+            state: ControlMutex::default(),
             executor,
             driver: Default::default(),
             owner: Default::default(),

@@ -8,7 +8,10 @@
 use super::*;
 use alloc::sync::Weak;
 use core::sync::atomic::AtomicBool;
-use trames_shared::sync::Mutex;
+use trames_shared::{
+    sync::{ControlMutex, Mutex},
+    Published,
+};
 pub mod abi;
 mod input;
 mod pool;
@@ -19,10 +22,15 @@ use abi::*;
 use pool::{align, Pool};
 pub use protocol::{Ioctl, Started};
 
+// Most Linux workloads never open Binder. Until the first open, exit
+// needs only a publication check. Index by the original files owner so
+// unrelated processes never visit or upgrade one another's connections.
+type Owners = MetadataCell<BTreeMap<u32, Vec<Weak<Connection>>>>;
+
 #[derive(Default)]
 pub(crate) struct Contexts {
     contexts: [Arc<Context>; 3],
-    processes: Mutex<Vec<Weak<Connection>>>,
+    processes: Published<Arc<Owners>>,
 }
 #[derive(Default)]
 struct Context {
@@ -35,30 +43,39 @@ struct Manager {
 }
 impl Contexts {
     pub fn open(&self, device: usize, owner: u32, _uid: u32) -> Arc<Connection> {
+        let owners = self.processes.get_or_publish(Arc::default);
         let connection = Arc::new_cyclic(|weak| Connection {
             identity: trames_memory::new_backing_identity(),
             myself: weak.clone(),
             context: self.contexts[device].clone(),
             owner,
-            state: Mutex::default(),
+            owners: owners.clone(),
+            state: ControlMutex::default(),
             readiness: Arc::default(),
             epoch: AtomicU64::new(0),
         });
-        let mut processes = self.processes.lock().unwrap();
-        processes.retain(|p| p.strong_count() != 0);
-        processes.push(Arc::downgrade(&connection));
+        owners
+            .borrow_mut()
+            .entry(owner)
+            .or_default()
+            .push(Arc::downgrade(&connection));
         connection
     }
     pub fn exit(&self, owner: u32, tid: u32, last: bool) {
-        let processes: Vec<_> = self
-            .processes
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(Weak::upgrade)
-            .filter(|p| p.owner == owner)
-            .collect();
-        for process in processes {
+        let Some(owners) = self.processes.get() else {
+            return;
+        };
+        // Never upgrade or drop a strong reference under the directory
+        // guard. Final exit detaches the whole generation before callbacks.
+        let processes = if last {
+            owners.borrow_mut().remove(&owner)
+        } else {
+            owners.borrow().get(&owner).cloned()
+        };
+        let Some(processes) = processes else {
+            return;
+        };
+        for process in processes.iter().filter_map(Weak::upgrade) {
             if last {
                 process.close();
             } else {
@@ -73,7 +90,11 @@ pub struct Connection {
     myself: Weak<Self>,
     context: Arc<Context>,
     owner: u32,
-    state: Mutex<State>,
+    owners: Arc<Owners>,
+    // Thread retirement can race a peer updating this connection.
+    // Only synchronous queue/handle metadata lives under this guard.
+    // Ioctl waits, memory transfers and wakeups retain their own protocol.
+    state: ControlMutex<State>,
     readiness: Arc<Readiness>,
     epoch: AtomicU64,
 }
@@ -1392,6 +1413,17 @@ impl Connection {
 }
 impl Drop for Connection {
     fn drop(&mut self) {
+        {
+            let mut owners = self.owners.borrow_mut();
+            if let Some(connections) = owners.get_mut(&self.owner) {
+                // A surviving descriptor from a retired generation must
+                // never remove a new connection with the same owner ID.
+                connections.retain(|p| !p.ptr_eq(&self.myself));
+                if connections.is_empty() {
+                    owners.remove(&self.owner);
+                }
+            }
+        }
         self.close();
     }
 }

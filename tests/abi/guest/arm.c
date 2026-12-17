@@ -217,7 +217,6 @@ static bool recall, recall_idle, retain, delay_return;
 static const char *save_path;
 static bool restoring, damage;
 #ifdef SESSION_BOOT
-#define ARM_RESIDENT
 #include "session_memory.h"
 enum { DIST = 0xc8000000u, REDIST = 0xca000000u };
 #else
@@ -250,12 +249,6 @@ static void *interrupt(void *unused) {
 #include "arm_tty.h"
 #include "arm_forward.h"
 
-#ifdef SESSION_BOOT
-static unsigned count = 1;
-static size_t stack_base, stack_stride;
-static size_t cpu_top(unsigned cpu) { return stack_base + cpu * stack_stride; }
-static size_t entropy_page(unsigned cpu) { return count == 1 ? 0x101000 : cpu_top(cpu) + 4096; }
-#endif
 // Each CPU can refill its own page independently.
 // The provider only replaces it while that vCPU is stopped.
 static bool launch_device(unsigned char *ram, uint64_t address) {
@@ -688,23 +681,9 @@ static int session_boot(const char *path, unsigned scenario, bool capture) {
     ram_size = session_size(image, (UINT64_C(1) << 36) - (HIGH_IPA - LOW_RAM));
     if (!ram_size || ram_size % (size_t)getpagesize()) return 2;
     unsigned char *memory = allocate_ram(false);
-    if (memory == MAP_FAILED || !read_session(memory, image, ram_size)) return 2;
+    if (memory == MAP_FAILED || !read_session(memory, image, ram_size, UINT64_C(0xffff000000000000))) return 2;
     fclose(image);
     uint64_t *header = (uint64_t *)(memory + 0x100000);
-    uint64_t linked;
-    memcpy(&linked, memory + 0x10ff8, sizeof linked);
-    if (header[6] == BOARD_LAYOUT) {
-        // Original single-CPU images left both count fields zero.
-        if (linked > 1 || header[16] != linked) return 2;
-    } else {
-        stack_base = header[0] - UINT64_C(0xffff000000000000);
-        stack_stride = header[17];
-        if (header[16] < 2 || header[16] != linked || header[16] > UINT32_MAX ||
-            stack_stride != (2u << 20) + 4 * 4096 || stack_base < (4u << 20) ||
-            stack_base > header[3] || (stack_base & 4095) ||
-            header[3] - stack_base != (header[16] - 1) * stack_stride + 3 * 4096) return 2;
-        count = header[16];
-    }
     struct timespec t;
     if (clock_gettime(CLOCK_REALTIME, &t)) return 2;
     if (scenario) {

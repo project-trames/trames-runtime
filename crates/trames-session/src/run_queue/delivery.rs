@@ -9,12 +9,14 @@ use trames_kernel::sync::receipt::{Receipt, Source};
 use trames_kernel::{clock::sleep::Remainder, user_access::Failure};
 use trames_memory::{CpuMemory, MemoryError, PageFault};
 use trames_shared::prelude::*;
-use trames_shared::sync::Mutex;
+use trames_shared::sync::ControlMutex;
 use trames_shared::time::Instant;
 use trames_vfs::{Errno, IoSignal, IoSubscription};
 
 pub(crate) struct Delivery {
-    state: Mutex<Slot>,
+    // Only receipt transitions run here. User copies and page waits
+    // run after taking the operation out of its slot.
+    state: ControlMutex<Slot>,
 }
 type Slot = Receipt<State, Watch, core::convert::Infallible>;
 #[derive(PartialEq)]
@@ -133,7 +135,7 @@ impl Delivery {
             }
         };
         Arc::new(Self {
-            state: Mutex::new(Slot::new(State {
+            state: ControlMutex::new(Slot::new(State {
                 pending: None,
                 sig,
                 info,

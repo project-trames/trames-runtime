@@ -18,14 +18,14 @@ root = Path(__file__).resolve().parents[2]
 out = args.out.resolve()
 out.mkdir(parents=True, exist_ok=True)
 manifest = (root / 'crates/trames-session/Cargo.toml').read_text()
-blocks = []
-for section in ['dependencies', 'dev-dependencies']:
-    match = re.search(r'^\[' + section + r'\]\n(.*?)(?=^\[|\Z)', manifest, re.M | re.S)
-    blocks.append(match[1])
+# Preserve the target sections. The real Session selects Hosted queue
+# and lock implementations there, independently of the guest ISA.
+blocks = re.findall(r'^\[(?:features|(?:target\.[^\n]+\.)?(?:dev-)?dependencies)\]\n.*?(?=^\[|\Z)',
+                    manifest, re.M | re.S)
 dependencies = re.sub(r'path = "([^"]+)"',
                       lambda m: 'path = "' + str((root / 'crates/trames-session' / m[1]).resolve()) + '"',
                       '\n'.join(blocks))
-(out / 'Cargo.toml').write_text(f'''[package]
+generated = f'''[package]
 name = "trames-amd64-task-conformance"
 version = "0.0.0"
 edition = "2021"
@@ -33,22 +33,29 @@ build = "build.rs"
 [workspace]
 [lib]
 path = "{root}/crates/trames-session/src/lib.rs"
-[dependencies]
+[dev-dependencies.trames-cpu]
+package = "trames-interpreter"
+path = "{root}/crates/trames-interpreter"
+[dev-dependencies.trames-bridge]
+path = "{root}/crates/trames-bridge"
+[dev-dependencies.serde_json]
+version = "1.0"
 {dependencies}
-trames-cpu = {{ package = "trames-interpreter", path = "{root}/crates/trames-interpreter" }}
-trames-bridge = {{ path = "{root}/crates/trames-bridge" }}
-serde_json = "1.0"
 [patch.crates-io]
 smoltcp = {{ path = "{root}/vendor/smoltcp" }}
 wayland-backend = {{ path = "{root}/vendor/wayland-backend" }}
-''')
+'''
+cargo = out / 'Cargo.toml'
+changed = not cargo.exists() or cargo.read_text() != generated
+if changed:
+    cargo.write_text(generated)
 (out / 'build.rs').write_text('''fn main() {
     println!("cargo:rustc-cfg=trames_interpreter_conformance");
     println!("cargo:rustc-check-cfg=cfg(trames_interpreter_conformance)");
 }
 ''')
 common = ['--offline', '--manifest-path', str(out / 'Cargo.toml')]
-if not (out / 'Cargo.lock').exists():
+if changed or not (out / 'Cargo.lock').exists():
     subprocess.run(['cargo', 'generate-lockfile', *common], cwd=root, check=True)
 for selected in args.filter or ['process::birth::tests']:
     subprocess.run(['cargo', 'test', '--locked', *common, '--lib', selected], cwd=root, check=True)

@@ -1,5 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// One interrupt-masked CPU owns the TSS and syscall scratch until user return.
+// Each CPU owns a GS bank, GDT, TSS, IDT and double-fault stack.
+// Only the monitor-supplied RDI selects a bank. Never trust user TLS.
+.set bank_size, 12288
+.set user_sp, 8
+.set tss, 16
+.set rsp0, tss + 4
+.set gdt, 128
+.set descriptor, gdt + 56
+.set gdtr, gdt + 72
+.set idtr, gdtr + 10
 .section .text.boot,"ax"
 .global _start
 _start:
@@ -21,33 +30,47 @@ _start:
 .section .text.entry,"ax"
 high:
     mov rax, 0xffff800000100000
-    mov rsp, [rax]
-    // Drop the bootstrap identity mapping before entering any Rust.
-    mov rax, 0xffff800000001000
-    mov qword ptr [rax], 0
-    mov eax, 0x1000
+    mov rsp, [rax + 136]
+    imul rsp, rdi
+    add rsp, [rax]
+    // All CPUs may still be fetching the trampoline through CR3=0x1000.
+    // Switch locally to its high-only sibling, never edit the shared root.
+    mov eax, 0x2000
     mov cr3, rax
-    lea rax, [rip + emergency_top]
-    mov [rip + tss + 36], rax
-    lea rax, [rip + tss]
-    mov [rip + descriptor + 2], ax
+    lea rbx, [rip + banks]
+    imul rcx, rdi, bank_size
+    add rbx, rcx
+    mov [rbx], rdi
+    lea rax, [rbx + bank_size]
+    mov [rbx + tss + 36], rax
+    mov word ptr [rbx + tss + 102], 104
+    lea rsi, [rip + template_gdt]
+    lea rdi, [rbx + gdt]
+    mov [rbx + gdtr + 2], rdi
+    mov word ptr [rbx + gdtr], 71
+    mov ecx, 9
+    rep movsq
+    lea rax, [rbx + tss]
+    mov [rbx + descriptor + 2], ax
     shr rax, 16
-    mov [rip + descriptor + 4], al
+    mov [rbx + descriptor + 4], al
     shr rax, 8
-    mov [rip + descriptor + 7], al
+    mov [rbx + descriptor + 7], al
     shr rax, 8
-    mov [rip + descriptor + 8], eax
-    lgdt [rip + gdtr]
+    mov [rbx + descriptor + 8], eax
+    lgdt [rbx + gdtr]
     mov ax, 56
     ltr ax
-    lea rdi, [rip + idt]
-    .irp n,0,1,5,6,7,10,11,12,13,14,16,17,19,64,255
+    lea rdi, [rbx + 4096]
+    mov word ptr [rbx + idtr], 4095
+    mov [rbx + idtr + 2], rdi
+    .irp n,0,1,5,6,7,10,11,12,13,14,16,17,19,64,65,255
         gate \n
     .endr
     gate 3,3
     gate 4,3
     gate 8,0,1
-    lidt [rip + idtr]
+    lidt [rbx + idtr]
     mov ecx, 0xc0000081
     xor eax, eax
     mov edx, 0x00200008
@@ -67,6 +90,11 @@ high:
     xor eax, eax
     mov fs, ax
     mov gs, ax
+    mov ecx, 0xc0000101
+    mov rax, rbx
+    mov rdx, rbx
+    shr rdx, 32
+    wrmsr
     // Check the hardware MXCSR mask before admitting Linux FP images.
     sub rsp, 512
     mov rsi, rsp
@@ -93,7 +121,7 @@ enter_user:
     push rdx
     push rsi
     push rdi
-    mov [rip + tss + 4], rsp
+    mov gs:[rsp0], rsp
     call resume_fp
     push 43
     push qword ptr [rdi + 56]
@@ -118,21 +146,29 @@ enter_user:
     mov r14, [rdi+112]
     mov r15, [rdi+120]
     mov rdi, [rdi+40]
+    swapgs
     iretq
 
 syscall_entry:
-    mov [rip + user_sp], rsp
-    mov rsp, [rip + tss + 4]
+    swapgs
+    mov gs:[user_sp], rsp
+    mov rsp, gs:[rsp0]
     push 43
-    push qword ptr [rip + user_sp]
+    push qword ptr gs:[user_sp]
     push r11
     push 51
     push rcx
     push 0
     push 256
-    jmp stopped
+    jmp save_user
 vector255:
     iretq
+vector65:
+    test byte ptr [rsp+8], 3
+    jz vector255
+    push 0
+    push 65
+    jmp stopped
 vector64:
     test byte ptr [rsp+8], 3
     jz vector255
@@ -159,6 +195,8 @@ stopped:
     cld
     test byte ptr [rsp+24], 3
     jz fatal
+    swapgs
+save_user:
     push rdi
     mov rdi, [rsp+64]
     mov [rdi], rax
@@ -223,34 +261,18 @@ leave_vm:
     out 0xf4, eax
     ud2
 
-.data
+.section .rodata,"a"
 .balign 16
 clean:
     .word 0x37f
     .zero 22
     .long 0x1f80
     .zero 484
-gdt:
+template_gdt:
     .quad 0,0x00af9b000000ffff,0x00cf93000000ffff,0,0
     .quad 0x00cff3000000ffff,0x00affb000000ffff
-descriptor:
     .quad 0x890000000067,0
-gdtr:
-    .word 71
-    .quad gdt
-idtr:
-    .word 4095
-    .quad idt
-.balign 16
-tss:
-    .zero 102
-    .word 104
 .bss
-.balign 16
-user_sp:
-    .zero 8
 .balign 4096
-idt:
-    .zero 4096
-    .zero 4096
-emergency_top:
+banks:
+    .zero bank_size * boot_cpus

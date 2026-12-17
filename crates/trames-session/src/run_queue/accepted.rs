@@ -9,7 +9,7 @@ use trames_kernel::{
 };
 use trames_memory::PageFault;
 use trames_shared::prelude::*;
-use trames_shared::sync::Mutex;
+use trames_shared::sync::ControlMutex;
 use trames_shared::time::Instant;
 use trames_vfs::{Errno, IoSignal, IoSubscription, PidNamespace};
 
@@ -75,7 +75,9 @@ fn deadline(subs: Option<Arc<Vec<IoSubscription>>>) -> Option<Instant> {
 }
 
 pub(crate) struct ChildWait {
-    call: Mutex<Slot<ChildCall>>,
+    // Receipt moves the call out for execution. Only its phase and
+    // subscription race with cancellation and readiness checks.
+    call: ControlMutex<Slot<ChildCall>>,
 }
 impl ChildWait {
     #[cfg(all(test, trames_interpreter_conformance))]
@@ -91,7 +93,7 @@ impl ChildWait {
     }
     pub fn accepted(call: ChildCall) -> Arc<Self> {
         Arc::new(Self {
-            call: Mutex::new(Slot::new(call)),
+            call: ControlMutex::new(Slot::new(call)),
         })
     }
     /// Complete local waits before allocating a receipt or touching any
@@ -191,7 +193,7 @@ impl ChildWait {
 }
 
 pub(crate) struct SignalWait {
-    call: Mutex<Slot<SignalCall>>,
+    call: ControlMutex<Slot<SignalCall>>,
 }
 enum SignalCall {
     Wait(trames_kernel::signal::WaitCall),
@@ -322,7 +324,7 @@ impl SignalWait {
     }
     fn from_call(call: SignalCall) -> Arc<Self> {
         Arc::new(Self {
-            call: Mutex::new(Slot::new(call)),
+            call: ControlMutex::new(Slot::new(call)),
         })
     }
     pub fn cancel(&self) {

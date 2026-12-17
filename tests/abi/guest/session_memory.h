@@ -7,13 +7,7 @@
 static size_t low_bytes(size_t ram) { return ram < LOW_RAM ? ram : LOW_RAM; }
 
 static int valid_prefix(const uint64_t *h, size_t size) {
-    if (h[6] != BOARD_LAYOUT) {
-#ifdef ARM_RESIDENT
-        if (h[6] != UINT64_C(0x54524d534d454d33)) return 0;
-#else
-        return 0;
-#endif
-    }
+    if (h[6] != BOARD_LAYOUT && h[6] != UINT64_C(0x54524d534d454d33)) return 0;
     return h[2] == size && size >= 0x200000 &&
            !(size & 4095) && !(h[5] & 4095) && h[5] <= size - 8192 &&
            h[3] >= 0x200000 && h[3] <= h[5] && h[4] <= h[5] - h[3];
@@ -26,10 +20,43 @@ static size_t session_size(FILE *image, uint64_t limit) {
         h[2] > limit || !valid_prefix(h, h[2])) return 0;
     return h[2];
 }
-static int read_session(void *ram, FILE *image, size_t size) {
+// Cache the topology once before executing the trusted kernel. Later
+// writes to the report page cannot redirect a host refill or CPU report.
+static unsigned session_cpus = 1;
+static size_t stack_base, stack_stride;
+static size_t cpu_top(unsigned cpu) { return stack_base + cpu * stack_stride; }
+static size_t entropy_page(unsigned cpu) { return session_cpus == 1 ? 0x101000 : cpu_top(cpu) + 4096; }
+static int report_cpus(const unsigned char *ram) {
+    if (session_cpus == 1) return 1;
+    for (unsigned i = 0; i < session_cpus; ++i) {
+        const uint64_t *r = (const uint64_t *)(ram + cpu_top(i) + 8192);
+        if (r[0] != i) return 0;
+        printf("CPU %u entries=%llu faults=%llu preempt=%llu idle=%llu\n", i,
+               (unsigned long long)r[1], (unsigned long long)r[2],
+               (unsigned long long)r[3], (unsigned long long)r[4]);
+    }
+    return 1;
+}
+static int read_session(void *ram, FILE *image, size_t size, uint64_t direct) {
     const uint64_t *h = (const uint64_t *)ram + 0x100000 / 8;
     size_t bytes = fread(ram, 1, 0x200000, image);
     if (bytes != 0x200000 || !valid_prefix(h, size)) return 0;
+    // Word 18 transfers the launch pages to the kernel after import.
+    if (h[18] > 1 || (h[18] && (h[3] & 4095))) return 0;
+    uint64_t linked;
+    memcpy(&linked, (unsigned char *)ram + 0x10ff8, sizeof linked);
+    if (h[6] == BOARD_LAYOUT) {
+        // Original single-CPU images left both count fields zero.
+        if (linked > 1 || h[16] != linked) return 0;
+    } else {
+        stack_base = h[0] - direct;
+        stack_stride = h[17];
+        if (h[16] < 2 || h[16] != linked || h[16] > UINT32_MAX ||
+            stack_stride != (2u << 20) + 4 * 4096 || stack_base < (4u << 20) ||
+            stack_base > h[3] || (stack_base & 4095) ||
+            h[3] - stack_base != (h[16] - 1) * stack_stride + 3 * 4096) return 0;
+        session_cpus = (unsigned)linked;
+    }
     size_t tail = h[5] - bytes;
     return fread((unsigned char *)ram + bytes, 1, tail, image) == tail &&
            fgetc(image) == EOF && !ferror(image);

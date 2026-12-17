@@ -68,10 +68,11 @@ impl<'a> Input<'a> {
 }
 
 pub(super) fn load(
-    image: &[u8],
+    transport: super::arena::BootInput<'_>,
     options: RuntimeOptions,
     output: &trames_linux::CapturedOutput,
 ) -> Result<Runtime<cpu::User>> {
+    let image = transport.bytes();
     let mut vfs = Vfs::default();
     let (total, _) = super::arena::usage();
     vfs.set_storage_limits(trames_vfs::StorageLimits::memory_capacity(total))?;
@@ -98,6 +99,9 @@ pub(super) fn load(
         index.push(input.entry(length)?)?;
     }
     index.install(&mut Cursor::new(image), &mut vfs)?;
+    // Index::install copied the file bytes. argv, envp and stdin are
+    // owned as well. Return the transport before loading the interpreter.
+    drop(transport);
     let command = argv.first().ok_or("missing executable")?;
     let file = vfs.executable_file_at(AT_FDCWD, command.as_bytes(), 0)?;
     Ok(Runtime::load_file_with_options(

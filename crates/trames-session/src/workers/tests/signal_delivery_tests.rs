@@ -95,6 +95,31 @@ impl PageBacking for Backing {
         Err(MemoryError::InvalidRange)
     }
 }
+#[test]
+fn clear_tid_retries_deferred_page_before_single_futex_wake() {
+    use crate::worker_syscalls::clear_tid;
+    let mut memory = Memory::default();
+    let page = Deferred::install(&mut memory, 0x3000);
+    page.page.copy_write(0, &17u32.to_le_bytes());
+    let mut registry = trames_memory::parallel::Registry::default();
+    let mut view = memory.parallel_view(&mut registry).unwrap();
+    let addresses = trames_execution::ThreadAddresses::new(0x3000);
+    let futex = crate::futex::Authority::default();
+    let wait = clear_tid(&addresses, &futex, &mut view).unwrap();
+    assert_eq!(addresses.clear_tid(), 0x3000);
+    assert_eq!(futex.completed(), 0);
+    assert!(!wait.ready());
+    page.wait.finish();
+    assert!(wait.ready());
+    assert!(clear_tid(&addresses, &futex, &mut view).is_none());
+    assert_eq!(addresses.clear_tid(), 0);
+    let mut bytes = [1; 4];
+    page.page.copy_read(0, &mut bytes);
+    assert_eq!(bytes, [0; 4]);
+    assert!(clear_tid(&addresses, &futex, &mut view).is_none());
+    assert_eq!(futex.completed(), 1);
+}
+
 fn memory() -> Memory {
     let mut memory = Memory::default();
     memory.map(0x1000, 0x40000, Permissions::RW).unwrap();

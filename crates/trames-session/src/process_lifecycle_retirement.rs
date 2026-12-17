@@ -641,6 +641,47 @@ impl<C: Cpu> Lifecycle<C> {
             }
             work.retired = true;
         }
+        // The worker may have lost byte admission to another exiting
+        // thread on the same cache line. Resume before mapping cleanup
+        // without repeating robust-list, descriptor or family retirement.
+        // Only the original addresses and a subscription survive a wait.
+        if p.linux.clear_tid_address() != 0 {
+            // A fresh view needs the same mm custody as cold retirement.
+            let id = p.memory.coordinator_ownership().0;
+            if !owned.contains(&id) && epoch.contains_memory(id) {
+                return Ok(Some(Wait::Memory(id)));
+            }
+            let mut registry = self.registry.share();
+            let Some(mut view) = p.memory.current_parallel_view().or_else(|| {
+                p.memory
+                    .parallel_views_quiescent()
+                    .then(|| p.memory.parallel_view(&mut registry))
+                    .flatten()
+            }) else {
+                let signal = trames_shared::IoSignal::new(work.pid, target);
+                let subscriptions = layouts::wait_view(&p.memory, &signal);
+                return Ok(Some(Wait::Resource(tasks::AdmissionWait {
+                    signal,
+                    subscriptions,
+                })));
+            };
+            C::prepare_hardware_view(&mut view);
+            let futex = crate::futex::Authority::new(self.futexes.clone(), p.vm_id);
+            let wait = crate::profile::user(&mut view, |memory| {
+                crate::worker_syscalls::clear_tid(p.linux.thread_addresses(), &futex, memory)
+            });
+            if let Some(wait) = wait {
+                let signal = trames_shared::IoSignal::new(work.pid, target);
+                let subscriptions = wait.subscribe(&signal);
+                if wait.ready() {
+                    signal.notify();
+                }
+                return Ok(Some(Wait::Resource(tasks::AdmissionWait {
+                    signal,
+                    subscriptions,
+                })));
+            }
+        }
         if p.memory.mapping_cleanup_pending() {
             let id = p.memory.coordinator_ownership().0;
             if !owned.contains(&id) && epoch.contains_memory(id) {

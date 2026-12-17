@@ -121,6 +121,46 @@ fn memory() -> Memory {
     m.map(0x1000, 4096, Permissions::RW).unwrap();
     m
 }
+#[test]
+fn broadcast_defers_one_placement_pass_and_rechecks_pause_and_affinity() {
+    let e = epoch::<false>(3);
+    let pool = crate::workers::Pool::with_profiling(4, false);
+    e.bind_starter(pool.starter());
+    let mut m = memory();
+    let mut requests = ExitRequests::default();
+    {
+        let mut q = e.queues.lock();
+        for pid in 1..=16 {
+            let mut task = job(pid, &e, &mut m);
+            task.affinity = 15;
+            e.ready(&mut q, task, &mut requests);
+            assert_eq!(requests.len(), usize::from(pid > 2));
+        }
+    }
+    assert!(matches!(&requests[0], ExecutionRequest::Expand(_)));
+    assert_eq!(e.active_slots(), 3);
+    assert_eq!(e.additional_slots(3, 4).collect::<Vec<_>>(), [2, 3]);
+    // A policy change before dispatch may withdraw the demand entirely.
+    for task in &mut e.queues.lock().ready {
+        task.affinity = 3;
+    }
+    dispatch_exits(requests);
+    assert_eq!(e.active_slots(), 3);
+    let mut requests = ExitRequests::default();
+    {
+        let mut q = e.queues.lock();
+        let mut task = job(17, &e, &mut m);
+        task.affinity = 15;
+        e.ready(&mut q, task, &mut requests);
+    }
+    assert_eq!(requests.len(), 1);
+    e.pause_host(true);
+    dispatch_exits(requests);
+    assert_eq!(e.active_slots(), 3);
+    assert!(!e.activation_failed());
+    e.cancel();
+}
+
 fn coverage<const E: bool>() {
     let e = epoch::<E>(15);
     let mut m = memory();

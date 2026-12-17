@@ -3,7 +3,7 @@
 use alloc::{collections::BTreeMap, sync::Arc};
 use core::{sync::atomic::AtomicU32, sync::atomic::Ordering, time::Duration};
 use trames_shared::prelude::*;
-use trames_shared::sync::Mutex;
+use trames_shared::sync::ControlMutex;
 use trames_shared::time::Instant;
 use trames_vfs::{PidNamespace, ProcQuery, ProcRefresh, ProcSource, ProcTask, RuntimeInfo};
 
@@ -20,7 +20,9 @@ pub(super) struct Source {
     pub task_limit: usize,
     pub limits: crate::MemoryLimits,
     pub host: Option<Arc<dyn Fn() -> trames_linux::HostMemoryInfo + Send + Sync>>,
-    pub reads: Mutex<Reads>,
+    // Different slots may service a single reader. Move reports and
+    // subscriptions out before releasing them or notifying the driver.
+    pub reads: ControlMutex<Reads>,
     pub reader: trames_shared::DriverSlot,
     #[cfg(all(test, trames_interpreter_conformance))]
     pub wake: Arc<dyn Fn() + Send + Sync>,
@@ -409,7 +411,7 @@ mod tests {
     use super::*;
     #[test]
     fn load_sampling_advances_without_drive_loop_and_preserves_decay() {
-        let mut load = Load::default();
+        let load = Load::default();
         let origin = load.origin;
         assert_eq!(load.sample(origin + Duration::from_secs(4), 12), [0; 3]);
         let active = load.sample(origin + Duration::from_millis(9900), 4);

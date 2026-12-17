@@ -83,7 +83,7 @@ def launch(root, argv, environment, stdin):
 
 def pack(kernel, user, memory=None):
     # No allocation proportional to unused RAM. The output contains just
-    # boot tables, kernel, stack, and immutable input. The monitor supplies
+    # boot tables, kernel, stack, and private launch input. The monitor supplies
     # zero-filled, initially untouched backing for the rest of the grant.
     data = kernel.read_bytes()
     entry, ph = struct.unpack_from('<QQ', data, 24)
@@ -113,7 +113,7 @@ def pack(kernel, user, memory=None):
 
     boot, = [off for _, off, _, _, _, low in segments if low]
     cpus, = struct.unpack_from('<Q', data, boot + PAGE - 8)
-    if cpus < 1 or (x86 and cpus != 1):
+    if cpus < 1:
         raise ValueError('unsupported CPU topology')
     top = end + PAGE + BLOCK
     image = top + PAGE if cpus == 1 else end + cpus * STRIDE
@@ -179,7 +179,7 @@ def pack(kernel, user, memory=None):
     if cpus == 1:
         mapping(direct + 0x101000, 0x101000, ro)
     if x86:
-        mapping(direct + 0x1000, 0x1000, rw)
+        mapping(direct + 0x2000, 0x2000, ro)
         mapping(direct + 0x110000, 0xfee00000, rw | 0x18)
     else:
         redist = 0x120000 if cpus == 1 else 1 << 46
@@ -193,17 +193,23 @@ def pack(kernel, user, memory=None):
         if cpus > 1:
             interval(sp + PAGE, sp + 2 * PAGE, ro)
             interval(sp + 2 * PAGE, sp + 3 * PAGE, rw)
-    interval(image, prefix, ro)
+    # Supervisor NX. The arena pins the input until the last reader
+    # retires. Never donate the extra table pages in [prefix, heap).
+    interval(image, prefix, rw)
     interval(heap, memory, rw)
+    if x86:
+        # The shared initial root retains the trampoline for late CPUs.
+        # All other CR3s copy only its upper half, with no low alias.
+        ram[0x2800:0x3000] = ram[0x1800:0x2000]
     ram[image:image + len(payload)] = payload
     struct.pack_into('<7Q', ram, 0x100000, direct + top, 0, memory, image, len(payload), heap,
                      BOARD if cpus == 1 else MULTI)
-    struct.pack_into('<2Q', ram, 0x100000 + 16 * 8, cpus, STRIDE)
+    struct.pack_into('<3Q', ram, 0x100000 + 16 * 8, cpus, STRIDE, 1)
     return memoryview(ram)
 
 
 def build(directory, amd64=False, cpus=1):
-    if cpus < 1 or (amd64 and cpus != 1):
+    if cpus < 1:
         raise ValueError("unsupported CPU topology")
     # The original Session affinity and CPU-time arrays still support 32.
     # Never silently truncate the requested topology.
@@ -228,7 +234,9 @@ def build(directory, amd64=False, cpus=1):
 def payload(directory, amd64=False, *, probe=False, threads=False):
     tools = Path(subprocess.check_output(['rustc', '--print', 'target-libdir'],
                                          text=True).strip()).parent / 'bin'
-    name = ('amd64_session' if probe else 'init') if amd64 else ('arm_threads' if threads else 'arm')
+    name = ('amd64_session' if probe else 'init') if amd64 else 'arm'
+    if threads:
+        name = 'amd64_threads' if amd64 else 'arm_threads'
     isa = 'x86_64' if amd64 else 'aarch64'
     obj = directory / (name + '.o')
     user = directory / name

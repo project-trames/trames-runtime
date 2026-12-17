@@ -3,7 +3,7 @@
 //! behind these handles. Admitted mutations use actual shared Files/OFD ownership.
 use super::*;
 use crate::readiness::Readiness;
-use trames_shared::sync::{LockResult, Mutex, MutexGuard};
+use trames_shared::sync::{ControlMutex, LockResult, MutexGuard};
 
 /// A retained event object for native asynchronous completions. It carries no
 /// guest descriptor-table borrow or guest pointer, and does not resolve a reused FD.
@@ -130,7 +130,9 @@ const _: () = assert!(trames_memory::PAGE_SIZE as usize == trames_kernel_files::
 // happen after unlock, so a wake callback can safely retry the same pipe.
 pub(super) struct PipeResource {
     pub(super) notification: bool,
-    data: Mutex<PipeData>,
+    // Close, poll and nonblocking queue updates can race on different
+    // CPUs. Stream transfers keep reservations, never this guard, over I/O.
+    data: ControlMutex<PipeData>,
     pub(super) readiness: Arc<Readiness>,
 }
 pub(super) struct PipeGuard<'a> {
@@ -149,7 +151,7 @@ impl PipeResource {
     pub(super) fn with_data(data: PipeData) -> Self {
         Self {
             notification: data.notification(),
-            data: Mutex::new(data),
+            data: ControlMutex::new(data),
             readiness: Arc::default(),
         }
     }

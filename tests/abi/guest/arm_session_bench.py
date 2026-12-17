@@ -39,13 +39,14 @@ def measure(directory, kernels, monitor, data, expected, samples):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('rootfs', type=Path)
+    parser.add_argument('--amd64', action='store_true')
     parser.add_argument('--monitor', type=Path, required=True)
     parser.add_argument('--kernel', type=Path, action='append', required=True)
     parser.add_argument('--samples', type=int, default=9)
     args = parser.parse_args()
     if args.samples < 1:
         parser.error('samples must be positive')
-    root, cases = alpine(args.rootfs)
+    root, cases = alpine(args.rootfs, args.amd64)
     script = ('f() { i=0; while [ $i -lt 80000 ]; do i=$((i+1)); done; echo $i; }; '
               'f & f & f & f & wait')
     cases.append(('four', ['/bin/sh', '-c', script], b'', b'80000\n' * 4, b'', 0))

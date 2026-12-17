@@ -984,3 +984,46 @@ fn failed_fd_import_reclaims_async_slot_and_signal_cancellation_keeps_write_effe
     assert_eq!(a.payload(&reply), b"answer");
     a.free(&reply);
 }
+
+#[test]
+fn exit_registry_is_lazy_and_scopes_retirement_to_the_opening_owner() {
+    let contexts = Contexts::default();
+    contexts.exit(1, 1, true);
+    assert!(contexts.processes.get().is_none());
+    let first = contexts.open(0, 7, 0);
+    let second = contexts.open(1, 7, 0);
+    let other = contexts.open(2, 8, 0);
+    contexts.exit(7, 7, true);
+    assert_eq!(first.check_owner(7), Err(Errno(111)));
+    assert_eq!(second.check_owner(7), Err(Errno(111)));
+    other.check_owner(8).unwrap();
+    let reused = contexts.open(0, 7, 0);
+    drop((first, second));
+    contexts.exit(7, 7, true);
+    assert_eq!(reused.check_owner(7), Err(Errno(111)));
+    drop(other);
+    assert!(contexts.processes.get().unwrap().borrow().is_empty());
+}
+
+#[test]
+fn concurrent_thread_retirement_preserves_unrelated_connections() {
+    let contexts = Contexts::default();
+    let process = contexts.open(0, 1, 0);
+    let peer = contexts.open(1, 2, 0);
+    for tid in 1..=16 {
+        process.bytes(tid, BR_COMPLETE);
+        peer.bytes(tid, BR_COMPLETE);
+    }
+    std::thread::scope(|scope| {
+        for tid in 1..=16 {
+            let contexts = &contexts;
+            scope.spawn(move || {
+                contexts.exit(1, tid, false);
+                drop(contexts.open(2, tid + 10, 0));
+            });
+        }
+    });
+    assert!(process.state.lock().unwrap().threads.is_empty());
+    assert_eq!(peer.state.lock().unwrap().threads.len(), 16);
+    assert_eq!(contexts.processes.get().unwrap().borrow().len(), 2);
+}

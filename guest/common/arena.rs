@@ -128,7 +128,12 @@ fn refresh_hint(word: &AtomicU64, bit: u64, active: impl Fn() -> bool) {
 impl Pool {
     // SAFETY: the caller owns a permanently mapped range. Only the boot
     // owner donates grants, including while other CPUs use earlier grants.
-    unsafe fn attach(range: Range<usize>, next: *mut Pool, zeroed: bool) -> Option<*mut Self> {
+    unsafe fn attach(
+        range: Range<usize>,
+        next: *mut Pool,
+        zeroed: bool,
+        prefix: usize,
+    ) -> Option<*mut Self> {
         if range.start == 0 || !range.start.is_multiple_of(PAGE) || !range.end.is_multiple_of(PAGE)
         {
             return None;
@@ -154,10 +159,19 @@ impl Pool {
                 pages = n - 1;
             }
         }
-        if pages == 0 {
+        if pages <= prefix {
             return None;
         }
-        let pool = range.start as *mut Self;
+        // A boot archive occupies the beginning of the grant. Put the
+        // allocator metadata at the other end so the archive can later
+        // coalesce with the entire heap. Never touch the reserved prefix
+        // (it can also include permanently pinned boot page tables).
+        let (base, metadata) = if prefix == 0 {
+            (range.end - pages * PAGE, range.start)
+        } else {
+            (range.start, range.start + pages * PAGE)
+        };
+        let pool = metadata as *mut Self;
         let n = pages.div_ceil(WORD);
         // SAFETY: all three arrays are 8-byte aligned. All-zero is valid
         // for the atomic indices. Initialize Slots lazily for slab pages
@@ -175,16 +189,20 @@ impl Pool {
                 next,
                 start: range.start,
                 end: range.end,
-                base: range.end - pages * PAGE,
+                base,
                 pages,
                 groups,
                 summary,
                 slots,
                 reserved: AtomicUsize::new(0),
-                low: AtomicUsize::new(0),
+                low: AtomicUsize::new(prefix / WORD),
                 high: AtomicUsize::new(n - 1),
-                extent: AtomicUsize::new(0),
+                extent: AtomicUsize::new(prefix),
             });
+        }
+        if prefix != 0 {
+            // SAFETY: not published yet, all page bits are initially clear.
+            unsafe { &*pool }.claim(0, prefix).ok()?;
         }
         Some(pool)
     }
@@ -499,11 +517,30 @@ impl Arena {
             }
             next = pool.next;
         }
-        let Some(pool) = (unsafe { Pool::attach(range, first, zeroed) }) else {
+        let Some(pool) = (unsafe { Pool::attach(range, first, zeroed, 0) }) else {
             return false;
         };
         self.first.store(pool, Release);
         true
+    }
+    // SAFETY: before the first allocation, the boot owner transfers the
+    // launch bytes and a pristine tail. No writer may access the input
+    // until the returned handle is dropped. The intervening table pages
+    // are never accessed by the allocator.
+    #[cfg(any(session_boot, test))]
+    unsafe fn boot(&self, start: usize, len: usize, tail: Range<usize>) -> Option<BootInput<'_>> {
+        let bytes = tail.start.checked_sub(start)?;
+        if !self.first.load(Relaxed).is_null() || !bytes.is_multiple_of(PAGE) || len > bytes {
+            return None;
+        }
+        let pool = unsafe { Pool::attach(start..tail.end, null_mut(), true, bytes / PAGE) }?;
+        self.first.store(pool, Release);
+        Some(BootInput {
+            start,
+            len,
+            // SAFETY: the grant remains mapped for the arena's lifetime.
+            owner: Some(unsafe { &*pool }),
+        })
     }
     fn pools(&self) -> impl Iterator<Item = &Pool> {
         let mut next = self.first.load(Acquire);
@@ -516,7 +553,7 @@ impl Arena {
     }
     fn find(&self, addr: usize) -> &Pool {
         self.pools()
-            .find(|p| (p.base..p.end).contains(&addr))
+            .find(|p| (p.base..p.base + p.pages * PAGE).contains(&addr))
             .expect("outside resident grants")
     }
     fn usage(&self) -> (usize, usize) {
@@ -549,6 +586,50 @@ impl Arena {
                 assert!(unsafe { self.donate(super::boot_memory(), super::ZEROED_HEAP) });
             }
         }
+    }
+}
+
+/// The only borrow of the launch data is tied to this non-copyable
+/// handle. Loading an ELF or importing files must produce owned state.
+#[cfg(any(session_boot, test))]
+pub(crate) struct BootInput<'a> {
+    start: usize,
+    len: usize,
+    owner: Option<&'a Pool>,
+}
+#[cfg(any(session_boot, test))]
+impl BootInput<'_> {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        // SAFETY: the boot owner holds the complete initialized input.
+        unsafe { core::slice::from_raw_parts(self.start as *const u8, self.len) }
+    }
+}
+#[cfg(any(session_boot, test))]
+impl Drop for BootInput<'_> {
+    fn drop(&mut self) {
+        if let Some(pool) = self.owner {
+            pool.release(0, self.len.div_ceil(PAGE));
+        }
+    }
+}
+
+#[cfg(session_boot)]
+pub(super) unsafe fn boot_input(
+    start: usize,
+    len: usize,
+    reclaim: bool,
+) -> Option<BootInput<'static>> {
+    let tail = super::boot_memory();
+    if reclaim {
+        // SAFETY: the caller transfers the initial grant exactly once.
+        unsafe { HEAP.boot(start, len, tail) }
+    } else {
+        // Older images map the transport read-only, outside the arena.
+        (start.checked_add(len)? <= tail.start).then_some(BootInput {
+            start,
+            len,
+            owner: None,
+        })
     }
 }
 

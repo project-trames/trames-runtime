@@ -367,3 +367,72 @@ fn unrelated_allocations_progress_while_a_peer_owns_an_unfinished_run() {
     pool.release(0, WORD * 2);
     empty(&heap);
 }
+
+#[test]
+fn launch_exclusive_until_drop_then_coalesces_with_tail() {
+    let grant = Grant::new(2 << 20);
+    let heap = Arena::new();
+    let range = grant.range();
+    let prefix = (WORD + 3) * PAGE;
+    let tail = range.start + prefix..range.end;
+    unsafe {
+        (tail.start as *mut u8).write_bytes(0, tail.len());
+        let input = heap.boot(range.start, prefix - 13, tail.clone()).unwrap();
+        let (capacity, pinned) = heap.usage();
+        assert_eq!(pinned, prefix);
+        let all = Layout::from_size_align(capacity, PAGE).unwrap();
+        assert!(heap.alloc(all).is_null());
+        let rest = Layout::from_size_align(capacity - prefix, PAGE).unwrap();
+        let p = heap.alloc(rest);
+        assert_eq!(p as usize, tail.start);
+        p.write_bytes(0x11, rest.size());
+        assert_eq!(input.bytes(), vec![0xa5; prefix - 13]);
+        heap.dealloc(p, rest);
+        drop(input);
+        let p = heap.alloc(all);
+        assert_eq!(p as usize, range.start);
+        p.write_bytes(0x22, capacity);
+        heap.dealloc(p, all);
+    }
+    empty(&heap);
+}
+
+#[test]
+fn launch_never_releases_boot_tables_or_overlaps_metadata() {
+    let grant = Grant::new(2 << 20);
+    let heap = Arena::new();
+    let range = grant.range();
+    let tail = range.start + PAGE * 3..range.end;
+    unsafe {
+        assert!(heap
+            .boot(range.start, 1, range.end - PAGE..range.end)
+            .is_none());
+        assert!(heap.boot(range.start, 4 * PAGE, tail.clone()).is_none());
+        assert!(core::slice::from_raw_parts(grant.0, range.len())
+            .iter()
+            .all(|&b| b == 0xa5));
+        (tail.start as *mut u8).write_bytes(0, tail.len());
+        drop(heap.boot(range.start, PAGE + 1, tail.clone()).unwrap());
+        assert_eq!(heap.usage().1, PAGE);
+        let frame = Layout::from_size_align(PAGE, PAGE).unwrap();
+        let mut pages = Vec::new();
+        loop {
+            let p = heap.alloc_zeroed(frame);
+            if p.is_null() {
+                break;
+            }
+            assert_ne!(p as usize, tail.start - PAGE);
+            assert!(core::slice::from_raw_parts(p, PAGE).iter().all(|&b| b == 0));
+            pages.push(p);
+        }
+        assert_eq!((pages.len() + 1) * PAGE, heap.usage().0);
+        assert!(
+            core::slice::from_raw_parts((tail.start - PAGE) as *const u8, PAGE)
+                .iter()
+                .all(|&b| b == 0xa5)
+        );
+        for p in pages {
+            heap.dealloc(p, frame);
+        }
+    }
+}

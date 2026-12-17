@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Trusted single-CPU Session boot. No CPL3 mappings or syscall services
+//! Trusted amd64 Session boot. No CPL3 mappings or syscall services
 //! are supplied by the monitor. The board provides a physical entropy page.
 #![recursion_limit = "1024"]
 #![no_std]
@@ -23,4 +23,4 @@ mod cpu;
 #[path = "../../common/session.rs"]
 mod session;
 mod time;
-global_asm!(include_str!("entry.S"));
+global_asm!(".set boot_cpus, {n}", include_str!("entry.S"), n = const session::CPUS);

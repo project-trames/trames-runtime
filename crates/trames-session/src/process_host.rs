@@ -4,7 +4,7 @@
 use super::*;
 use alloc::sync::Weak;
 use core::{sync::atomic::AtomicUsize, sync::atomic::Ordering};
-use trames_shared::sync::Mutex;
+use trames_shared::sync::ControlMutex;
 use trames_shared::{IoSignal, IoSubscription, IoWake};
 
 pub(super) enum Phase<C: Cpu> {
@@ -30,7 +30,9 @@ struct State<C: Cpu> {
     reader: Option<Weak<IoSignal>>,
 }
 pub(super) struct Launches<C: Cpu> {
-    state: Mutex<State<C>>,
+    // Queue ownership only. Driver notification and process completion
+    // may reenter this queue and run outside the guard.
+    state: ControlMutex<State<C>>,
     count: AtomicUsize,
     #[cfg(all(test, trames_interpreter_conformance))]
     owner: std::thread::Thread,
@@ -38,7 +40,7 @@ pub(super) struct Launches<C: Cpu> {
 impl<C: Cpu> Default for Launches<C> {
     fn default() -> Self {
         Self {
-            state: Mutex::new(State {
+            state: ControlMutex::new(State {
                 pending: Vec::new(),
                 reader: None,
             }),
@@ -179,7 +181,8 @@ impl<C: Cpu> IoWake for Launches<C> {
 }
 impl<C: Cpu> Drop for Launches<C> {
     fn drop(&mut self) {
-        for work in self.state.get_mut().unwrap().pending.drain(..) {
+        let pending = core::mem::take(&mut self.state.lock().unwrap().pending);
+        for work in pending {
             if work.process.status() == trames_linux::HOST_RUNNING {
                 work.process.fail(125);
             }

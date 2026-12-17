@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// One or two vCPUs, fixed boot RAM and an optional 64-page loan. Run only the matching trusted test image.
+// One thread per vCPU. Run only the matching trusted test image.
 #include <errno.h>
 #include <pthread.h>
 #include <fcntl.h>
@@ -58,7 +58,7 @@ static struct processor create_cpu(int kvm, int vm, void *ram, unsigned index, i
     int size = call(kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
     struct kvm_run *run = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, cpu, 0);
     if (run == MAP_FAILED) exit(2);
-    int avx = ((const uint64_t *)ram)[0x11f010 / 8] == 1;
+    int avx = !session && ((const uint64_t *)ram)[0x11f010 / 8] == 1;
     if (avx || session) configure_cpuid(kvm, cpu, avx);
     struct kvm_sregs s;
     call(cpu, KVM_GET_SREGS, &s);
@@ -84,7 +84,7 @@ static struct processor create_cpu(int kvm, int vm, void *ram, unsigned index, i
         struct kvm_mp_state mp = {.mp_state = KVM_MP_STATE_RUNNABLE};
         call(cpu, KVM_SET_MP_STATE, &mp);
     }
-    return (struct processor){cpu, run, index, 0, ((uint64_t *)ram)[0x11f060 / 8] == index + 1, NULL};
+    return (struct processor){cpu, run, index, 0, !session && ((uint64_t *)ram)[0x11f060 / 8] == index + 1, NULL};
 }
 
 static void *execute(void *arg) {
@@ -107,7 +107,7 @@ static void *execute(void *arg) {
         if (exit_info->io.direction != KVM_EXIT_IO_OUT || exit_info->io.count != 1 ||
             exit_info->io.size != 4 ||
             (p->provider && p->provider->session ?
-             *(uint32_t *)((char *)exit_info + exit_info->io.data_offset) != 1 || !replenish(p->provider->ram) :
+             *(uint32_t *)((char *)exit_info + exit_info->io.data_offset) != 1 || !replenish(p->provider->ram, p->index) :
              !handle_extent(p->provider, *(uint32_t *)((char *)exit_info + exit_info->io.data_offset))))
             exit(2);
         call(p->cpu, KVM_RUN, 0);
@@ -127,7 +127,7 @@ int main(int argc, char **argv) {
     if (!size) return 2;
     void *ram = mmap(NULL, size, PROT_READ | PROT_WRITE,
                      MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
-    if (!image || ram == MAP_FAILED || (session ? !read_session(ram, image, size) || !replenish(ram) :
+    if (!image || ram == MAP_FAILED || (session ? !load_session(ram, image, size) :
         fread(ram, 1, RAM, image) != RAM || fgetc(image) != EOF || ferror(image))) return 2;
     fclose(image);
 
@@ -154,28 +154,39 @@ int main(int argc, char **argv) {
         region.userspace_addr += initial;
         call(vm, KVM_SET_USER_MEMORY_REGION, &region);
     }
-    int dual = ((uint64_t *)ram)[0x11f048 / 8] != 0;
-    struct processor first = create_cpu(kvm, vm, ram, 0, session);
-    first.provider = &provider;
-    struct processor second = {0};
-    pthread_t peer;
-    if (dual) second = create_cpu(kvm, vm, ram, 1, session);
-    // Only the opt-in lock-owner and memory-loan probes can reenter.
-    // There is no loop servicing guest syscalls or faults.
+    unsigned count = session ? session_cpus : (((uint64_t *)ram)[0x11f048 / 8] ? 2u : 1u);
+    struct processor *cpus = calloc(count, sizeof *cpus);
+    pthread_t *threads = calloc(count, sizeof *threads);
+    if (!cpus || !threads) return 2;
+    for (unsigned i = 0; i < count; ++i) {
+        cpus[i] = create_cpu(kvm, vm, ram, i, session);
+        if (!i || session) cpus[i].provider = &provider;
+    }
     set_epoch(ram);
     if (session) session_epoch(ram);
     struct stamp start = sample();
-    if (dual && pthread_create(&peer, NULL, execute, &second)) return 2;
-    execute(&first);
-    if (dual && pthread_join(peer, NULL)) return 2;
-    if (!join_injection(&provider)) return 2;
+    for (unsigned i = 1; i < count; ++i)
+        if (pthread_create(&threads[i], NULL, execute, &cpus[i])) return 2;
+    // Match the ARM monitor interval. Include Session startup and
+    // execution, exclude host thread creation and diagnostic formatting.
+    if (session) start = sample();
+    execute(&cpus[0]);
     struct stamp end = sample();
+    uint32_t result = result_of(&cpus[0]);
+    if (session && !session_stop(0, result, ram)) return 1;
+    for (unsigned i = 1; i < count; ++i) {
+        if (pthread_join(threads[i], NULL)) return 2;
+        uint32_t code = result_of(&cpus[i]);
+        if (session ? !session_stop(i, code, ram) : !report_smp(ram, code)) return 1;
+    }
+    free(threads);
+    free(cpus);
+    if (!join_injection(&provider)) return 2;
     if (!session) {
+        end = sample();
         report(ram, start, end);
         report_extent(&provider);
     }
-    if (dual && !report_smp(ram, result_of(&second))) return 1;
-    uint32_t result = result_of(&first);
     if (session) return capture_session(ram, size, result, end.wall-start.wall);
     if ((result >> 8) == 0x4d3500) return (int)(result & 255);
     return result != 0x4d340001;

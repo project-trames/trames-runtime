@@ -49,8 +49,19 @@ pub(super) use domains::{Checkpoint, Domain};
 
 trait Activate: Send + Sync {
     fn cover(&self, mask: u64);
+    fn expand(&self);
 }
 impl<C: Cpu> Activate for Epoch<C> {
+    fn expand(&self) {
+        let Some(starter) = self.starter.get() else {
+            return;
+        };
+        for slot in self.additional_slots(self.active_slots(), starter.capacity()) {
+            // Pausing, stopping and concurrent activation all win over
+            // deferred work. No worker is prepared under the queue lock.
+            let _ = self.start_slot(slot, Some(1 << slot));
+        }
+    }
     fn cover(&self, mask: u64) {
         let _ = self.start_slot(mask.trailing_zeros() as usize, Some(mask));
     }
@@ -61,6 +72,7 @@ use trames_kernel::futex::queue::Resume as FutexResume;
 enum ExecutionRequest {
     RetireFutex(Arc<Wait>),
     Activate(Weak<dyn Activate>, u64),
+    Expand(Weak<dyn Activate>),
     Control(Arc<dyn trames_engine::ExecutionInterrupt>),
     Memory(Arc<dyn trames_engine::ExecutionInterrupt>),
 }
@@ -70,6 +82,11 @@ type ExitRequests = trames_kernel::sync::batch::Batch<ExecutionRequest>;
 fn dispatch_exits(requests: ExitRequests) {
     requests.drain(|request| match request {
         ExecutionRequest::RetireFutex(wait) => drop(wait),
+        ExecutionRequest::Expand(epoch) => {
+            if let Some(epoch) = epoch.upgrade() {
+                epoch.expand();
+            }
+        }
         ExecutionRequest::Activate(epoch, mask) => {
             if let Some(epoch) = epoch.upgrade() {
                 epoch.cover(mask);
@@ -1180,11 +1197,7 @@ impl<C: Cpu> Epoch<C> {
         drop(q);
         dispatch_exits(exits);
         if !paused {
-            if let Some(starter) = self.starter.get() {
-                for slot in self.additional_slots(self.active_slots(), starter.capacity()) {
-                    let _ = self.activate(slot);
-                }
-            }
+            self.expand();
         }
     }
     pub(crate) fn bind_host_wait(&self, external: bool) {
@@ -1311,6 +1324,30 @@ impl<C: Cpu> Epoch<C> {
         let mask = mask & ((1u64 << starter.capacity()) - 1);
         if mask != 0 && mask & self.active_slots() == 0 {
             exits.append(ExecutionRequest::Activate(self.me.clone(), mask));
+        }
+    }
+    // A broadcast or deadline can make a whole cohort runnable without
+    // adding a task or changing any affinity. One deferred placement pass
+    // sees the final queue after the whole batch, including returning jobs.
+    fn expand_for(&self, q: &Queues<C>, exits: &mut ExitRequests, affinity: u64) {
+        let active = self.active_slots();
+        if q.running + q.ready.len() <= active.count_ones() as usize
+            || (q.ready.len() == 1 && affinity & !active == 0)
+            || self.control.stopped()
+            || self.host_pause.load(Ordering::Relaxed)
+        {
+            return;
+        }
+        let Some(starter) = self.starter.get() else {
+            return;
+        };
+        let cold = !active & ((1u64 << starter.capacity()) - 1);
+        if cold != 0
+            && !exits
+                .iter()
+                .any(|request| matches!(request, ExecutionRequest::Expand(_)))
+        {
+            exits.append(ExecutionRequest::Expand(self.me.clone()));
         }
     }
     pub fn bind_timers(self: &Arc<Self>, timers: Arc<trames_kernel::timers::Timers>) {
@@ -1455,6 +1492,7 @@ impl<C: Cpu> Epoch<C> {
         }
         self.activate_for(exits, affinity);
         q.ready.push_back(job);
+        self.expand_for(q, exits, affinity);
         self.refresh_ready(q);
     }
     pub fn bind_execution(
@@ -1741,11 +1779,6 @@ impl<C: Cpu> Epoch<C> {
     pub(crate) fn admit_live(&self, job: Box<Job<C>>) {
         let original = self.me.upgrade().expect("live host admission");
         original.add(job);
-        if let Some(starter) = self.starter.get() {
-            for slot in self.additional_slots(self.active_slots(), starter.capacity()) {
-                let _ = self.activate(slot);
-            }
-        }
     }
     pub(crate) fn admit_dormant(&self, job: Box<Job<C>>, memory: u64) {
         self.me
@@ -2279,11 +2312,6 @@ impl<C: Cpu> Epoch<C> {
         dispatch_exits(exits);
         for peer in peers {
             peer.resume();
-        }
-        if let Some(starter) = self.starter.get() {
-            for slot in self.additional_slots(self.active_slots(), starter.capacity()) {
-                let _ = self.activate(slot);
-            }
         }
     }
     pub fn wake(&self, ticket: &Arc<Ticket>) -> bool {
@@ -3206,6 +3234,7 @@ impl<C: Cpu> trames_vfs::IoWake for Epoch<C> {
             let mask = job.affinity();
             initial_slots.release(&mut job.claim);
             self.activate_for(&mut exits, mask);
+            self.expand_for(&q, &mut exits, mask);
             self.refresh_ready(&q);
             self.notify(&mut q);
         }

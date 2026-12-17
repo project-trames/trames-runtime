@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <WinHvPlatform.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include "timing.h"
 
 #define CHECK(expr) do { HRESULT hr = (expr); if (FAILED(hr)) { \
@@ -72,7 +73,7 @@ static DWORD WINAPI execute(void *arg) {
         if (!io->AccessInfo.IsWrite || io->AccessInfo.AccessSize != 4 ||
             p->stop.VpContext.InstructionLength != 2 ||
             (p->pause ? io->PortNumber != 0xf5 || io->Rax != (0x4d355000u | p->index)
-                      : p->provider && p->provider->session ? io->Rax != 1 || !replenish(p->provider->ram)
+                      : p->provider && p->provider->session ? io->Rax != 1 || !replenish(p->provider->ram, p->index)
                       : !handle_extent(p->provider, (UINT32)io->Rax))) {
             p->hr = E_FAIL;
             return 1;
@@ -105,6 +106,32 @@ static UINT32 result_of(const struct processor *p) {
     return (UINT32)io.Rax;
 }
 
+#ifdef SESSION_WATCHDOG_MS
+// Diagnostic builds only. Capture sleeping and running lanes before the
+// outer test timeout. Never synthesize a successful guest completion.
+struct watchdog {
+    WHV_PARTITION_HANDLE vm;
+    UINT32 count;
+    HANDLE done;
+};
+static DWORD WINAPI watch_session(void *arg) {
+    struct watchdog *w = arg;
+    if (WaitForSingleObject(w->done, SESSION_WATCHDOG_MS) == WAIT_OBJECT_0) return 0;
+    const WHV_REGISTER_NAME regs[] = {
+        WHvX64RegisterRip, WHvX64RegisterRsp, WHvX64RegisterRflags, WHvRegisterInternalActivityState,
+    };
+    for (UINT32 i = 0; i < w->count; ++i) WHvCancelRunVirtualProcessor(w->vm, i, 0);
+    for (UINT32 i = 0; i < w->count; ++i) {
+        WHV_REGISTER_VALUE values[ARRAYSIZE(regs)] = {0};
+        HRESULT hr = WHvGetVirtualProcessorRegisters(w->vm, i, regs, ARRAYSIZE(regs), values);
+        fprintf(stderr, "deadline cpu=%u hr=%#lx rip=%#llx rsp=%#llx flags=%#llx activity=%#llx\n",
+                i, (unsigned long)hr, values[0].Reg64, values[1].Reg64, values[2].Reg64, values[3].Reg64);
+    }
+    fflush(stderr);
+    ExitProcess(124);
+}
+#endif
+
 int main(int argc, char **argv) {
     int session = argc == 3 && strcmp(argv[2], "--capture") == 0;
     if (!session && argc != 2) return 2;
@@ -114,11 +141,11 @@ int main(int argc, char **argv) {
     size_t size = session ? session_size(image, DIRECT_LIMIT) : RAM;
     if (!size) return 2;
     void *ram = VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!ram || (session ? !read_session(ram, image, size) || !replenish(ram) :
+    if (!ram || (session ? !load_session(ram, image, size) :
         fread(ram, 1, RAM, image) != RAM || fgetc(image) != EOF || ferror(image))) return 2;
     fclose(image);
 
-    int avx = ((const uint64_t *)ram)[0x11f010 / 8] == 1;
+    int avx = !session && ((const uint64_t *)ram)[0x11f010 / 8] == 1;
     if (avx) {
         UINT64 bits = 0;
         UINT32 written = 0;
@@ -130,7 +157,7 @@ int main(int argc, char **argv) {
         }
     }
     WHV_PARTITION_HANDLE vm;
-    UINT32 count = ((UINT64 *)ram)[0x11f048 / 8] ? 2 : 1;
+    UINT32 count = session ? session_cpus : (((UINT64 *)ram)[0x11f048 / 8] ? 2u : 1u);
     CHECK(WHvCreatePartition(&vm));
     CHECK(WHvSetPartitionProperty(vm, WHvPartitionPropertyCodeProcessorCount,
                                   &count, sizeof(count)));
@@ -161,40 +188,68 @@ int main(int argc, char **argv) {
         CHECK(WHvMapGpaRange(vm, (unsigned char *)ram + initial, HIGH_IPA, size - initial,
                             WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite | WHvMapGpaRangeFlagExecute));
     }
-    struct processor cpus[2] = {0};
+    struct processor *cpus = calloc(count, sizeof *cpus);
+    HANDLE *peers = calloc(count, sizeof *peers);
+    if (!cpus || !peers) return 2;
     for (UINT32 i = 0; i < count; ++i) {
         if (create_cpu(vm, i, avx)) return 2;
+        if (!i || session) cpus[i].provider = &provider;
         cpus[i].vm = vm;
         cpus[i].index = i;
-        cpus[i].pause = ((UINT64 *)ram)[0x11f060 / 8] == i + 1;
+        cpus[i].pause = !session && ((UINT64 *)ram)[0x11f060 / 8] == i + 1;
     }
-    cpus[0].provider = &provider;
-    HANDLE peer = NULL;
     set_epoch(ram);
     if (session) session_epoch(ram);
+#ifdef SESSION_WATCHDOG_MS
+    struct watchdog watch = {vm, count, NULL};
+    HANDLE watcher = NULL;
+    if (session) {
+        watch.done = CreateEvent(NULL, TRUE, FALSE, NULL);
+        if (!watch.done) return 2;
+        watcher = CreateThread(NULL, 0, watch_session, &watch, 0, NULL);
+        if (!watcher) return 2;
+    }
+#endif
     struct stamp start = sample();
-    if (count == 2) {
-        peer = CreateThread(NULL, 0, execute, &cpus[1], 0, NULL);
-        if (!peer) return 2;
+    for (UINT32 i = 1; i < count; ++i) {
+        peers[i] = CreateThread(NULL, 0, execute, &cpus[i], 0, NULL);
+        if (!peers[i]) return 2;
     }
+    // Match the ARM monitor interval. Include Session startup and
+    // execution, exclude host thread creation and diagnostic formatting.
+    if (session) start = sample();
     execute(&cpus[0]);
-    if (peer) {
-        if (WaitForSingleObject(peer, 5000) != WAIT_OBJECT_0) return 2;
-        CloseHandle(peer);
-    }
-    if (!join_injection(&provider)) return 2;
     struct stamp end = sample();
+#ifdef SESSION_WATCHDOG_MS
+    if (watcher) {
+        SetEvent(watch.done);
+        if (WaitForSingleObject(watcher, INFINITE) != WAIT_OBJECT_0) return 2;
+        CloseHandle(watcher);
+        CloseHandle(watch.done);
+    }
+#endif
+    CHECK(cpus[0].hr);
+    UINT32 result = result_of(&cpus[0]);
+    if (session && !session_stop(0, result, ram)) return 1;
+    for (UINT32 i = 1; i < count; ++i) {
+        if (WaitForSingleObject(peers[i], 5000) != WAIT_OBJECT_0) return 2;
+        CloseHandle(peers[i]);
+        CHECK(cpus[i].hr);
+        UINT32 code = result_of(&cpus[i]);
+        if (session ? !session_stop(i, code, ram) : !report_smp(ram, code)) return 1;
+    }
+    free(peers);
+    free(cpus);
+    if (!join_injection(&provider)) return 2;
     if (!session) {
+        end = sample();
         report(ram, start, end);
         report_extent(&provider);
     }
     for (UINT32 i = 0; i < count; ++i) {
-        CHECK(cpus[i].hr);
         CHECK(WHvDeleteVirtualProcessor(vm, i));
     }
     CHECK(WHvDeletePartition(vm));
-    if (count == 2 && !report_smp(ram, result_of(&cpus[1]))) return 1;
-    UINT32 result = result_of(&cpus[0]);
     int status = session ? capture_session(ram, size, result, end.wall-start.wall) : 0;
     VirtualFree(ram, 0, MEM_RELEASE);
     if (session) return status;

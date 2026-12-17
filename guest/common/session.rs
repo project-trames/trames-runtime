@@ -94,8 +94,7 @@ fn arch_id() -> usize {
 }
 #[cfg(target_arch = "x86_64")]
 fn arch_id() -> usize {
-    const _: () = assert!(CPUS == 1);
-    0
+    super::arch::index()
 }
 fn boot_cpu() -> bool {
     trames_guest_cpu() == 0
@@ -212,14 +211,7 @@ impl CpuEvents for Events {
         time::sleep(deadline.map_or(0, deadline_ticks));
     }
 }
-#[cfg(target_arch = "aarch64")]
-fn interrupt(cpu: usize) {
-    time::interrupt(cpu);
-}
-#[cfg(target_arch = "x86_64")]
-fn interrupt(_: usize) {
-    finish(0xbad4)
-}
+use time::interrupt;
 
 // Only startup and retirement use this rendezvous. The executor owns
 // all subsequent idle transitions and wakes. A pending notification
@@ -257,10 +249,7 @@ fn secondary() -> ! {
     // SAFETY: serve has drained the lane. No further task will use this bank.
     unsafe { trames_shared::local::retire() }
     report_cpu();
-    #[cfg(target_arch = "aarch64")]
-    time::offline();
-    #[cfg(target_arch = "x86_64")]
-    finish(0xbad4)
+    time::offline()
 }
 pub(super) fn word(index: usize) -> u64 {
     // SAFETY: validated launch header in permanently mapped supervisor RAM.
@@ -307,12 +296,18 @@ extern "C" fn start_session() -> ! {
     if range.len() < 8192 || !range.start.is_multiple_of(4096) || !range.end.is_multiple_of(4096) {
         finish(0xbad0);
     }
+    // SAFETY: the trusted monitor has copied the whole input into private
+    // RAM. Only new images offer it as writable, supervisor-only NX pages.
+    // Initialize the reservation before the first allocation or peer wake.
+    let Some(image) = (unsafe {
+        arena::boot_input((DIRECT + word(3)) as usize, word(4) as usize, word(18) == 1)
+    }) else {
+        finish(0xbad0)
+    };
     let mut key = [0; 16];
     trames_shared::entropy::fill(&mut key).unwrap();
     assert!(trames_kernel::hash::initialize(key));
-    // SAFETY: trusted launcher places one immutable input before the heap.
-    let image =
-        unsafe { core::slice::from_raw_parts((DIRECT + word(3)) as *const u8, word(4) as usize) };
+
     let board = Resident::new(BOOT_CPUS, Arc::new(Events));
     if CPUS > 1 {
         while ONLINE.load(core::sync::atomic::Ordering::Acquire) != CPUS {
@@ -396,7 +391,14 @@ impl Page {
             return Err(MemoryError::InvalidRange);
         }
         let pool = boot_memory();
-        if ptr < pool.start || ptr.checked_add(len).is_none_or(|last| last > pool.end) {
+        // A reclaimed input page can now back an ordinary shared file.
+        // Never admit the overflow page tables between input and tail.
+        let input = (DIRECT + word(3)) as usize;
+        let reclaimed =
+            ptr < pool.start && word(18) == 1 && ptr >= input && ptr - input < word(4) as usize;
+        if !reclaimed
+            && (ptr < pool.start || ptr.checked_add(len).is_none_or(|last| last > pool.end))
+        {
             return Err(MemoryError::BackingIo(95));
         }
         Ok(Arc::new(Imported(mapping)))

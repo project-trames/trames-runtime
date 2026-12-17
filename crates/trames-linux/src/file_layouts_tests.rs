@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Actual executor retirement while a FUSE notification owns its completion.
 use super::*;
+use trames_shared::sync::Mutex;
 use trames_vfs::{
     FileCommand, FileEpoch, FileOutcome, FileValue, Vfs, AT_FDCWD, O_DIRECTORY, O_PATH,
 };

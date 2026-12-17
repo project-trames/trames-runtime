@@ -17,7 +17,15 @@ pub const FEATURES: X86_64Features = X86_64Features;
 pub const NAMES: &str = "fpu tsc msr pae cx8 cmov mmx fxsr sse sse2 syscall nx lm";
 pub const POINTER_IMPORTS: bool = false;
 pub const BRANCH: u64 = 7;
-const BOOT: u64 = 0x1000;
+const BOOT: u64 = 0x2000;
+
+pub(super) fn index() -> usize {
+    let cpu;
+    // SAFETY: CPL0 always owns the private GS bank outside the entry
+    // trampoline. User selectors and bases are restored separately.
+    unsafe { asm!("mov {}, gs:[0]", out(reg) cpu, options(readonly, nostack, preserves_flags)) };
+    cpu
+}
 pub fn sync_code() {} // IRETQ serializes instruction fetch on every return.
 pub fn init_root(page: &Page) {
     // SAFETY: only the upper, supervisor-only half is shared. This
@@ -87,14 +95,14 @@ unsafe extern "C" {
     fn enter_user(regs: *mut X86_64Registers, fp: *mut u8, trap: *mut [u64; 4]);
 }
 fn base(msr: u32, value: u64) {
-    // SAFETY: only canonical task FS/GS bases, no kernel TLS via either segment.
+    // SAFETY: only canonical task FS and parked user GS bases.
     unsafe {
         asm!("wrmsr",in("ecx")msr,in("eax")value as u32,in("edx")(value>>32) as u32,options(nostack))
     }
 }
 fn read_base(msr: u32) -> u64 {
     let (lo, hi): (u32, u32);
-    // SAFETY: only the two user TLS MSRs in long mode.
+    // SAFETY: only task FS and the user GS parked by SWAPGS.
     unsafe { asm!("rdmsr",in("ecx")msr,out("eax")lo,out("edx")hi,options(nostack)) }
     (u64::from(hi) << 32) | u64::from(lo)
 }
@@ -113,11 +121,13 @@ fn load_tls(state: &X86_64UserState) {
             asm!("mov fs, {0:x}",in(reg)state.fs_selector,options(nostack))
         }
         if gs != state.gs_selector {
-            asm!("mov gs, {0:x}",in(reg)state.gs_selector,options(nostack))
+            // Loading the selector also changes the hidden base. Switch
+            // to the user bank only for this validated, IRQ-masked load.
+            asm!("swapgs", "mov gs, {0:x}", "swapgs", in(reg)state.gs_selector, options(nostack))
         }
     }
     base(0xc0000100, state.fs_base);
-    base(0xc0000101, state.gs_base);
+    base(0xc0000102, state.gs_base);
 }
 fn user_selector(selector: u16) -> bool {
     matches!(selector & !3, 0 | 40 | 48)
@@ -164,7 +174,7 @@ impl User {
         let state = &mut self.0;
         (state.fs_selector, state.gs_selector) = selectors();
         state.fs_base = read_base(0xc0000100);
-        state.gs_base = read_base(0xc0000101);
+        state.gs_base = read_base(0xc0000102);
         outcome
     }
     fn resume(
@@ -188,6 +198,12 @@ impl User {
                     time::wake();
                     session::preempted();
                     return Ok(SliceOutcome::Yield { instructions: 0 });
+                }
+                65 => {
+                    // A wake racing the end of HLT can arrive in user mode.
+                    // It is not a timer expiry. Preserve the current deadline.
+                    time::acknowledge();
+                    continue;
                 }
                 _ => (),
             }
