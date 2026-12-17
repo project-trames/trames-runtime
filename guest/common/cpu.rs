@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! One resident root per execution CPU and address space. The Memory execution state owns its page tables,
+//! The address space owns a pool of user roots with local affinity,
 //! leases and publication journal. ISA code only supplies descriptors,
 //! address-space activation and the user register/exception boundary.
 use super::{
@@ -78,13 +78,23 @@ impl Timer {
 }
 #[derive(Default, Clone)]
 pub struct User(pub(crate) State);
-// Memory owns its table and hardware pins. Fork creates a new Space,
+// Memory owns its tables and hardware pins. Fork creates a new Space,
 // CLONE_VM reuses the original. Never carry a guard into user mode or allocation.
-// Only the corresponding CPU may install or activate a root. The mm
-// retains it while detached. Mapping changes still join all workers;
-// do not opt into live edits without a remote invalidation protocol.
+// Each CPU returns to its own empty slot after detaching. A peer can
+// only withdraw a detached root. Concurrent users still have exclusive
+// page tables, and mapping changes still require joining this mm.
 struct Space([Slot<Option<Tables>>; CPUS]);
 impl Space {
+    fn acquire(&self, cpu: usize) -> Option<Tables> {
+        self.0[cpu].take().or_else(|| {
+            // A migrating task can keep its leaf pins and dirty journal.
+            // Never wait for a peer or take another address space's root.
+            self.0[cpu + 1..]
+                .iter()
+                .chain(&self.0[..cpu])
+                .find_map(Slot::try_take)
+        })
+    }
     fn joined(&self, mut visit: impl FnMut(&mut Tables)) {
         // Memory has joined *this mm*, including migrated tasks. Never
         // retain the slot guard across a walk or the release of a byte pin.
@@ -274,7 +284,7 @@ impl Tables {
             return true;
         }
         // Same joined journal as Hosted. COW, replaced publication domains
-        // and expired histories require dropping this CPU's whole root.
+        // and expired histories require dropping the entire detached root.
         let Some(ranges) = view.hardware_sync_ranges(self.version, self.publication.identity().0)
         else {
             return false;
@@ -343,8 +353,8 @@ impl User {
         let space = view
             .execution_state::<Space>()
             .ok_or(MemoryError::InvalidRange)?;
-        let cache = &space.0[session::trames_guest_cpu()];
-        let mut saved = cache.take();
+        let cpu = session::trames_guest_cpu();
+        let mut saved = space.acquire(cpu);
         let mut tables = match saved.take_if(|old| old.synchronize(view)) {
             Some(saved) => saved,
             None => {
@@ -359,8 +369,11 @@ impl User {
         tables.activate();
         session::entered();
         let result = self.execute(view, &mut tables, engine);
+        // Multi-CPU ARM invalidates the user ASID on detach. On amd64
+        // switching away from this CR3 discards non-global user entries.
+        // Publish only after that invalidation, carrying pending writes.
         arch::detach();
-        assert!(cache.replace(Some(tables)).is_none());
+        assert!(space.0[cpu].replace(Some(tables)).is_none());
         result
     }
     fn failed(&self, error: MemoryError) -> SliceOutcome {

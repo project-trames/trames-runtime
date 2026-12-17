@@ -22,6 +22,13 @@ def verify(data):
     # one in the child, one after mprotect, one after truncate and regrowth.
     if marked != 513 + 16 + 3 or candidates < marked:
         raise ValueError(('unexpected joined write count', candidates, marked))
+    # This single task visits every leaf again after affinity migration.
+    # Exclude the initial fill. Later CPUs together must not need another
+    # complete walk of the 513 data pages. Stack, code, COW and explicit
+    # protection faults are still expected.
+    faults = [int(v) for v in re.findall(rb'^CPU [0-9]+ entries=[0-9]+ faults=([0-9]+)', header, re.M)]
+    if faults and sum(faults) - max(faults) >= 513:
+        raise ValueError(('repeated translation of migrated working set', faults))
     print(header.decode().strip())
 
 

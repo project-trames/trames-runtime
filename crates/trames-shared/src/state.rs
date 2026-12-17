@@ -138,6 +138,11 @@ impl<T> Slot<Option<T>> {
     pub fn take(&self) -> Option<T> {
         self.with(Option::take)
     }
+    /// Opportunistic handoff. A busy owner and an empty slot are both a miss.
+    #[inline]
+    pub fn try_take(&self) -> Option<T> {
+        self.try_with(Option::take).flatten()
+    }
 }
 impl<T: Copy> Slot<T> {
     #[inline]
@@ -455,6 +460,30 @@ mod tests {
     use super::*;
     use crate::intervals::Regions;
     use alloc::sync::Arc;
+    #[test]
+    fn opportunistic_transfer_never_waits_or_duplicates_an_owner() {
+        let slot = Slot::new(Some(17));
+        slot.with(|owner| {
+            assert_eq!(slot.try_take(), None);
+            assert_eq!(*owner, Some(17));
+        });
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            let peers = core::array::from_fn::<_, 4, _>(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    slot.try_take()
+                })
+            });
+            let owners: alloc::vec::Vec<_> = peers
+                .into_iter()
+                .filter_map(|peer| peer.join().unwrap())
+                .collect();
+            assert_eq!(owners, [17]);
+        });
+        assert_eq!(slot.take(), None);
+    }
+
     #[test]
     fn retry_probe_reentry_and_competing_consumers_keep_the_new_request() {
         let retries = RetrySlot::default();

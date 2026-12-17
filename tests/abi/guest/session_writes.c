@@ -9,7 +9,7 @@ static int join(long target) {
     return !call(226, target, PAGE, 1) && !call(226, target, PAGE, 3);
 }
 
-// Cycle through available CPUs, including a return to each dormant root.
+// Cycle through available CPUs, verifying each actual migration.
 static word available[128], selected[128];
 static unsigned cursor;
 static int migrate(long size) {
@@ -49,6 +49,10 @@ int main(void) {
     }
     for (int i = 0; i < ROUNDS; ++i) {
         check(migrate(size));
+        // Exercise the entire working set on every CPU. Read-only access
+        // must not create new dirty candidates on transfer.
+        for (int page = 1; page < PAGES; ++page)
+            check(bytes[page * PAGE] == page % 251 + 1);
         *(i & 1 ? alias : bytes) = i + 2;
         check(join(target));
         unsigned char value = 0;
