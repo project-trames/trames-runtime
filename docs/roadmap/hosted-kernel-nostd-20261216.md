@@ -225,6 +225,8 @@
 
 [第 387 批](../validation/common-kernel-session-amd64-smp-20261217.md)原 Session 已在 amd64 KVM、WHPX 使用 1、2、4 个 vCPU，两端各通过 95 个场景。ARM64 四核 HVF 复用原 gVisor 用例，400 项通过、8 项跳过。仍需扩大覆盖并接入运行时资源管理和外部设备。
 
+[第 388 批](../validation/common-kernel-session-network-20261217.md)原 Session 接入原有 TCP/IP 回环协议栈，四核 HVF、ARM64 嵌套 KVM、amd64 KVM 和 WHPX 各通过相同的 434 项测试。HVF 本批 2,099 项中通过 2,052 项，跳过 46 项，1 项无结果。两批累计覆盖 2,507 项。外部联网和桌面性能仍待验证。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
