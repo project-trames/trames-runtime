@@ -700,6 +700,8 @@
 
 **第三百九十批进度**见 [原 Session 在 HVF 和 WHPX 上收发以太网帧](../validation/common-kernel-session-stream-net-20261217.md)。复用上批内核镜像，HVF 和 WHPX 验证监控器已接入共享网卡队列，单核与四核通过隔离双栈网络测试，两端 KVM 回归通过。WHPX 初次四核回连出现一次副核退出，后续压力测试未复现，根因待查。产品联网、公网与性能仍待验收。
 
+**第三百九十一批进度**见 [原 Session 通过共用网关访问 Alpine 官方仓库](../validation/common-kernel-session-wan-20261217.md)。四核 HVF、ARM64 嵌套 KVM、amd64 KVM 和 WHPX 通过原网关访问 Alpine 官方仓库，完成 DNS、HTTPS、独立摘要比对与 apk 签名校验。修正共用 DNS 和 TCP、UDP 生命周期问题。验证使用宿主现有代理环境，产品接入、公网 IPv6 与性能仍待验收。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。
