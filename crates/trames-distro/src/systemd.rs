@@ -25,6 +25,14 @@ fn bind(vfs: &mut Vfs, source: &[u8], destination: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// PID 1 can manage either the entire virtual machine or a container
+/// whose parent owns the login session. Both use the same kernel objects.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Deployment {
+    Container,
+    Machine,
+}
+
 /// Match systemd's container interface using only guest VFS objects. /run and
 /// /dev are per boot; no host mount, device or shutdown operation is involved.
 #[cfg(not(target_os = "none"))]
@@ -35,10 +43,16 @@ pub fn prepare(vfs: &mut Vfs) -> Result<Monitor> {
     prepare_with_memory(vfs, bytes)
 }
 
+/// Prepare a container with an explicit physical memory budget.
+#[cfg(not(target_os = "none"))]
+pub fn prepare_with_memory(vfs: &mut Vfs, memory_limit: usize) -> Result<Monitor> {
+    prepare_for(vfs, memory_limit, Deployment::Container)
+}
+
 /// Seed the same physical capacity that Session will expose to PID 1.
 /// Linux reports zero blocks for explicitly unlimited tmpfs. Use the
 /// normal memory-derived defaults for the boot mounts, including /run.
-pub fn prepare_with_memory(vfs: &mut Vfs, memory_limit: usize) -> Result<Monitor> {
+pub fn prepare_for(vfs: &mut Vfs, memory_limit: usize, deployment: Deployment) -> Result<Monitor> {
     if vfs.open_executable(b"/usr/lib/systemd/systemd").is_err() {
         return Err(
             "systemd executable is missing; prepare the image or use env configure NAME --init systemd"
@@ -115,8 +129,9 @@ pub fn prepare_with_memory(vfs: &mut Vfs, memory_limit: usize) -> Result<Monitor
         2 | 4,
         Some(b"mode=1777"),
     )?;
-    vfs.mount(None, b"/sys", None, 32 | 1 | 2 | 4 | 8, None)?;
-    // No module loader exists in this userspace container. Stock units observe
+    let readonly = u64::from(deployment == Deployment::Container);
+    vfs.mount(None, b"/sys", None, 32 | readonly | 2 | 4 | 8, None)?;
+    // No module loader exists in this kernel. Stock units observe
     // the real capability state, rather than requiring masks or edited units.
     let module = 1u64 << 16; // Linux CAP_SYS_MODULE
     vfs.credentials.caps.bounding &= !module;
@@ -125,24 +140,24 @@ pub fn prepare_with_memory(vfs: &mut Vfs, memory_limit: usize) -> Result<Monitor
     for path in [
         b"/run/systemd".as_slice(),
         b"/run/systemd/system",
-        b"/run/systemd/system/console-getty.service.d",
-        b"/run/systemd/system/systemd-logind.service.d",
         b"/run/host",
     ] {
         directory(vfs, path, 0o755)?;
     }
-    // Like shell mode, the local owner gets a root console without a guest
-    // password. Keep the original service's TTY, lifetime and restart policy.
-    file(vfs, b"/run/systemd/system/console-getty.service.d/50-trames.conf", b"[Service]\nExecStart=\nExecStart=/bin/sh -l\nEnvironment=HOME=/root TERM=xterm-256color LANG=C.UTF-8\n")?;
-    // The Trames host owns consoles and devices. Linux seat/session management
-    // requires shared mount propagation, which the common VFS does not yet
-    // implement. Declare this container policy explicitly; retain other units'
-    // namespace, capability and syscall protections unchanged.
-    file(
-        vfs,
-        b"/run/systemd/system/systemd-logind.service.d/50-trames.conf",
-        b"[Unit]\nConditionVirtualization=!container\n",
-    )?;
+    if deployment == Deployment::Container {
+        directory(vfs, b"/run/systemd/system/console-getty.service.d", 0o755)?;
+        directory(vfs, b"/run/systemd/system/systemd-logind.service.d", 0o755)?;
+        // Like shell mode, the local owner gets a root console without a guest
+        // password. Keep the original service's TTY, lifetime and restart policy.
+        file(vfs, b"/run/systemd/system/console-getty.service.d/50-trames.conf", b"[Service]\nExecStart=\nExecStart=/bin/sh -l\nEnvironment=HOME=/root TERM=xterm-256color LANG=C.UTF-8\n")?;
+        // The container's parent handles seats. A machine boot retains
+        // the distribution's original login manager and console policy.
+        file(
+            vfs,
+            b"/run/systemd/system/systemd-logind.service.d/50-trames.conf",
+            b"[Unit]\nConditionVirtualization=!container\n",
+        )?;
+    }
     let fd = vfs.local_create(2 | trames_vfs::O_NONBLOCK | trames_vfs::O_CLOEXEC, 0)?;
     let socket = vfs.local_socket(fd)?.unwrap();
     socket.set_reuse(16, 1)?; // SO_PASSCRED: only PID 1 may announce boot readiness.
@@ -266,8 +281,7 @@ pub fn ensure_machine_identity(vfs: &mut Vfs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn boot_tmpfs_keeps_guest_fuse_and_tun() {
+    fn boot_vfs() -> Vfs {
         let mut vfs = Vfs::default();
         for path in [
             b"/usr".as_slice(),
@@ -279,8 +293,30 @@ mod tests {
         }
         vfs.import_executable(b"/usr/lib/systemd/systemd", vec![1])
             .unwrap();
+        vfs
+    }
+    #[test]
+    fn machine_retains_vendor_login_and_console_policy() {
+        for deployment in [Deployment::Machine, Deployment::Container] {
+            let mut vfs = boot_vfs();
+            let _monitor = prepare_for(&mut vfs, 768 << 20, deployment).unwrap();
+            for path in [
+                b"/run/systemd/system/console-getty.service.d/50-trames.conf".as_slice(),
+                b"/run/systemd/system/systemd-logind.service.d/50-trames.conf",
+            ] {
+                assert_eq!(
+                    vfs.stat_at(AT_FDCWD, path).is_ok(),
+                    deployment == Deployment::Container
+                );
+            }
+            assert!(vfs.stat_at(AT_FDCWD, b"/dev/console").is_ok());
+        }
+    }
+    #[test]
+    fn boot_tmpfs_keeps_guest_fuse_and_tun() {
+        let mut vfs = boot_vfs();
         let memory = (768 << 20) + 4096;
-        let _monitor = prepare_with_memory(&mut vfs, memory).unwrap();
+        let _monitor = prepare_for(&mut vfs, memory, Deployment::Container).unwrap();
         assert!(vfs.stat_at(AT_FDCWD, b"/run/console").is_err());
         let console = vfs.open_at(AT_FDCWD, b"/dev/console", 2, 0).unwrap();
         vfs.close(console).unwrap();

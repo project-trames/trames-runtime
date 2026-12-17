@@ -2,7 +2,7 @@
 //! Immutable boot transport for an indexed filesystem, argv, envp and stdin.
 //! Archive decoding stays outside the VM. Namespace policy and all file
 //! creation are shared with the Hosted distributor in trames_vfs::rootfs.
-use super::{cpu, disk, init};
+use super::{cpu, disk, init, systemd::Deployment};
 use alloc::{boxed::Box, string::String, vec::Vec};
 use trames_session::{Runtime, RuntimeOptions};
 use trames_shared::io::Cursor;
@@ -77,20 +77,21 @@ pub(super) fn load(
     // V2 carries the deployment policy separately from the executable.
     // A binary name or environment variable alone cannot request a boot.
     let mut input = Input(image);
-    let systemd = match image.get(..8) {
+    let deployment = match image.get(..8) {
         Some(magic) if magic == if existing { b"TRAMESD1" } else { b"TRAMESR1" } => {
             input.take(8)?;
-            false
+            None
         }
         Some(magic) if magic == if existing { b"TRAMESD2" } else { b"TRAMESR2" } => {
             input.take(8)?;
             match input.word()? {
-                0 => false,
-                1 => true,
+                0 => None,
+                1 => Some(Deployment::Container),
+                2 => Some(Deployment::Machine),
                 _ => return Err("unknown init policy".into()),
             }
         }
-        _ if !disk::present() && image.starts_with(b"\x7fELF") => false,
+        _ if !disk::present() && image.starts_with(b"\x7fELF") => None,
         _ => return Err("invalid launch or mismatched disk grant".into()),
     };
     let mut vfs = if disk::present() {
@@ -132,8 +133,8 @@ pub(super) fn load(
     // owned as well. Return the transport before loading the interpreter.
     drop(transport);
     let command = argv.first().ok_or("missing executable")?;
-    let monitor = if systemd {
-        Some(init::Driver::prepare(&mut vfs, &mut envp)?)
+    let monitor = if let Some(deployment) = deployment {
+        Some(init::Driver::prepare(&mut vfs, &mut envp, deployment)?)
     } else {
         None
     };

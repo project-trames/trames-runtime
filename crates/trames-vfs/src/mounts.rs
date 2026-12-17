@@ -667,6 +667,14 @@ impl MountNamespace {
     pub fn id(&self) -> u64 {
         self.0.borrow().id
     }
+    pub(super) fn nsfs_inode(&self) -> u64 {
+        let table = self.0.borrow();
+        if table.initial {
+            0xefff_fff8
+        } else {
+            table.id
+        }
+    }
 }
 
 /// A resolved storage key together with the exact mount used to reach it.
@@ -2309,18 +2317,8 @@ impl Vfs {
         {
             return Err(Errno(22));
         }
-        if parent.propagation().has_relations()
-            || moved.propagation().has_relations()
-            || moved
-                .parent
-                .borrow()
-                .as_ref()
-                .is_some_and(|a| a.parent.propagation().has_relations())
-        {
-            return Err(Errno(95));
-        }
-
-        let table = self.mounts.as_ref().ok_or(Errno(22))?.0.borrow();
+        let namespace = self.mounts.as_ref().ok_or(Errno(22))?;
+        let table = namespace.0.borrow();
         if !self.is_mount_root(source)
             || Arc::ptr_eq(moved, &table.root)
             || !table.mounts.iter().any(|mount| Arc::ptr_eq(mount, moved))
@@ -2339,16 +2337,31 @@ impl Vfs {
             }
             ancestor = mount.parent.borrow().as_ref().map(|a| a.parent.clone());
         }
-        let events = fuse::Entry::attach(target.fuse_entry.as_ref(), || {
-            moved.parent.set(Some(Attachment {
-                parent,
-                node: target_node,
-                fuse_entry: target.fuse_entry.clone(),
-                fallback: target.key.clone(),
-            }));
-            let events = table.events.clone();
+        let link = Attachment {
+            parent,
+            node: target_node,
+            fuse_entry: target.fuse_entry.clone(),
+            fallback: target.key.clone(),
+        };
+        // Only a shared destination broadcasts the attachment. A slave
+        // receives events from its master but never sends a local move back.
+        if link.parent.propagation().shared.is_some() {
             drop(table);
-            Ok(events)
+            let tree = propagation::subtree(namespace, moved);
+            return self.publish_mounts_at(
+                namespace,
+                tree,
+                link,
+                propagation::Placement::Move,
+                || {},
+            );
+        }
+        let events = table.events.clone();
+        drop(table);
+        let entry = link.fuse_entry.clone();
+        fuse::Entry::attach(entry.as_ref(), || {
+            moved.parent.set(Some(link));
+            Ok(())
         })?;
         events.changed();
         Ok(())
@@ -2757,11 +2770,19 @@ impl Mount {
     fn reported_root(&self, filesystem_root: Vec<u8>, cgroup_root: &[u8]) -> Vec<u8> {
         let root = match self.kind {
             Kind::Cgroup => linux_namespace::relative_cgroup_path(cgroup_root, &filesystem_root),
-            Kind::Proc | Kind::Sysfs | Kind::Devpts => self
-                .root_path_view()
-                .strip_prefix(self.root_key.as_slice())
-                .unwrap_or(b"/")
-                .to_vec(),
+            // A bind of a pseudo subtree is rooted at its filesystem-relative
+            // key, even when mounted at another path or viewed after chroot.
+            Kind::Proc | Kind::Sysfs | Kind::Devpts if self.fs.is_pseudo_projection() => {
+                let base = match self.kind {
+                    Kind::Proc => b"/proc".as_slice(),
+                    Kind::Sysfs => b"/sys",
+                    _ => b"/dev/pts",
+                };
+                filesystem_root
+                    .strip_prefix(base)
+                    .unwrap_or(&filesystem_root)
+                    .to_vec()
+            }
             _ => filesystem_root,
         };
         if root.is_empty() {

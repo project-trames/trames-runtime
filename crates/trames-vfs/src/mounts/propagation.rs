@@ -9,6 +9,35 @@ use trames_kernel_files::mount::propagation::{Change, REC};
 use trames_shared::state::Slot;
 
 pub(super) type State = trames_kernel_files::mount::propagation::State<Arc<Group>>;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Placement {
+    New,
+    Move,
+}
+
+// A previous move may have put a child before its parent in the table.
+// Walk attachment edges once, returning the source first in all cases.
+pub(super) fn subtree(ns: &MountNamespace, root: &Arc<Mount>) -> Vec<Arc<Mount>> {
+    let mut children: BTreeMap<u64, Vec<Arc<Mount>>> = BTreeMap::new();
+    for child in &ns.0.borrow().mounts {
+        if let Some(parent) = child.parent.borrow().as_ref() {
+            children
+                .entry(parent.parent.id)
+                .or_default()
+                .push(child.clone());
+        }
+    }
+    let mut tree = vec![root.clone()];
+    let mut i = 0;
+    while i < tree.len() {
+        if let Some(nested) = children.remove(&tree[i].id) {
+            tree.extend(nested);
+        }
+        i += 1;
+    }
+    tree
+}
+
 fn members(namespaces: &[MountNamespace]) -> Vec<Arc<Mount>> {
     namespaces
         .iter()
@@ -133,33 +162,11 @@ impl Vfs {
         }
         let namespace = self.mounts.as_ref().ok_or(Errno(22))?;
         let selected = target.mount.as_ref().ok_or(Errno(22))?;
-        let mut ids = BTreeSet::from([selected.id]);
-        if flags & REC != 0 {
-            loop {
-                let before = ids.len();
-                for mount in &namespace.0.borrow().mounts {
-                    if mount
-                        .parent
-                        .borrow()
-                        .as_ref()
-                        .is_some_and(|a| ids.contains(&a.parent.id))
-                    {
-                        ids.insert(mount.id);
-                    }
-                }
-                if before == ids.len() {
-                    break;
-                }
-            }
-        }
-        let selected: Vec<_> = namespace
-            .0
-            .borrow()
-            .mounts
-            .iter()
-            .filter(|m| ids.contains(&m.id))
-            .cloned()
-            .collect();
+        let selected = if flags & REC != 0 {
+            subtree(namespace, selected)
+        } else {
+            vec![selected.clone()]
+        };
         for (mount, state) in self.plan_propagation(&selected, operation)? {
             mount.set_propagation(state);
         }
@@ -216,13 +223,14 @@ impl Vfs {
     ) -> Result<()> {
         let root = added.first().ok_or(Errno(22))?;
         let attachment = root.parent.snapshot().ok_or(Errno(22))?;
-        self.publish_mounts_at(namespace, added, attachment, apply_options)
+        self.publish_mounts_at(namespace, added, attachment, Placement::New, apply_options)
     }
     pub(super) fn publish_mounts_at(
         &self,
         namespace: &MountNamespace,
         added: Vec<Arc<Mount>>,
         attachment: Attachment,
+        placement: Placement,
         apply_options: impl FnOnce(),
     ) -> Result<()> {
         let root = added.first().ok_or(Errno(22))?;
@@ -231,42 +239,23 @@ impl Vfs {
         if parent_group != 0 && added.iter().any(|m| m.propagation().unbindable) {
             return Err(Errno(22));
         }
-        let mut state = root.propagation();
-        if parent_group != 0 && state.shared.is_none() {
-            state.shared = Some(self.pseudo.borrow().mount_policy.groups.allocate()?);
-        }
-        let mut child_groups = BTreeMap::from([(parent_group, state.shared.clone())]);
-        // Allocate groups before constructing recipients: their order in the
-        // namespace registry is unrelated to their master/slave ordering.
-        for (_, parent, _) in &parents {
-            let peer = parent.propagation().shared.map_or(0, |g| g.id);
-            if peer != 0 && !child_groups.contains_key(&peer) {
-                child_groups.insert(
-                    peer,
-                    Some(self.pseudo.borrow().mount_policy.groups.allocate()?),
-                );
-            }
-        }
-        let parent_states: BTreeMap<_, _> = parents
-            .iter()
-            .map(|(_, m, _)| {
-                let p = m.propagation();
-                (p.shared.as_ref().map_or(0, |g| g.id), p)
-            })
-            .collect();
         // Charge every recipient table before cloning any trees. A shared
         // self-bind can double the topology in a single syscall.
         let recipients: Vec<_> = parents
-            .into_iter()
+            .iter()
             .skip(1)
             .filter_map(|(ns, parent, upstream)| {
                 let key = parent.key_of(&attachment.node)?;
-                Some((ns, parent, upstream, key))
+                Some((ns.clone(), parent.clone(), *upstream, key))
             })
             .collect();
         let mut charges = BTreeMap::new();
         let limit = self.mount_limit();
-        for ns in core::iter::once(namespace).chain(recipients.iter().map(|(ns, ..)| ns)) {
+        let origin = (placement == Placement::New).then_some(namespace);
+        for ns in origin
+            .into_iter()
+            .chain(recipients.iter().map(|(ns, ..)| ns))
+        {
             let total = charges
                 .entry(ns.id())
                 .or_insert_with(|| ns.0.borrow().mounts.len());
@@ -278,7 +267,41 @@ impl Vfs {
                 return Err(Errno(22));
             }
         }
-        let mut plans = vec![(namespace.clone(), added.clone())];
+        // Every descendant becomes shared under a shared destination.
+        // Allocate the peer groups for the complete tree before changing
+        // any live mount. Slave copies follow the corresponding member,
+        // not the root of the tree.
+        let mut states = Vec::with_capacity(added.len());
+        let mut child_groups = BTreeMap::new();
+        for m in &added {
+            let mut state = m.propagation();
+            if parent_group != 0 && state.shared.is_none() {
+                state.shared = Some(self.pseudo.borrow().mount_policy.groups.allocate()?);
+            }
+            for (_, parent, _) in &parents {
+                let peer = parent.propagation().shared.map_or(0, |g| g.id);
+                if peer != 0 && !child_groups.contains_key(&(m.id, peer)) {
+                    let group = if peer == parent_group {
+                        state.shared.clone().ok_or(Errno(22))?
+                    } else {
+                        self.pseudo.borrow().mount_policy.groups.allocate()?
+                    };
+                    child_groups.insert((m.id, peer), group);
+                }
+            }
+            states.push(state);
+        }
+        let parent_states: BTreeMap<_, _> = parents
+            .iter()
+            .map(|(_, m, _)| {
+                let p = m.propagation();
+                (p.shared.as_ref().map_or(0, |g| g.id), p)
+            })
+            .collect();
+        let mut plans = Vec::new();
+        if placement == Placement::New {
+            plans.push((namespace.clone(), added.clone()));
+        }
         let mut covered = Vec::new();
         for (ns, parent, upstream, key) in recipients {
             let mut copies = BTreeMap::new();
@@ -301,7 +324,12 @@ impl Vfs {
             }
             let copy = copies[&root.id].clone();
             if let Some(existing) = child_at(&ns, &parent, &attachment.node) {
-                covered.push((existing, copy.clone()));
+                // Moving from a slave to the same dentry on its master
+                // propagates back to the slot being vacated. The original
+                // must stay at the destination, not above this new copy.
+                if !Arc::ptr_eq(&existing, root) {
+                    covered.push((existing, copy.clone()));
+                }
             }
             copy.parent.set(Some(Attachment {
                 parent: parent.clone(),
@@ -310,29 +338,31 @@ impl Vfs {
                 fallback: key,
             }));
             let peer = parent.propagation().shared.map_or(0, |g| g.id);
-            copy.set_propagation(if upstream == 0 {
-                state.clone()
-            } else {
-                let mut chain = vec![child_groups[&upstream].clone().unwrap()];
-                let mut at = upstream;
-                while at != parent_group {
-                    at = parent_states[&at].master.as_ref().map_or(0, |g| g.id);
-                    if at == 0 {
-                        break;
+            for (mount, state) in added.iter().zip(&states) {
+                copies[&mount.id].set_propagation(if upstream == 0 {
+                    state.clone()
+                } else {
+                    let mut chain = vec![child_groups[&(mount.id, upstream)].clone()];
+                    let mut at = upstream;
+                    while at != parent_group {
+                        at = parent_states[&at].master.as_ref().map_or(0, |g| g.id);
+                        if at == 0 {
+                            break;
+                        }
+                        chain.push(child_groups[&(mount.id, at)].clone());
                     }
-                    chain.push(child_groups[&at].clone().unwrap());
-                }
-                if let Some(master) = &state.master {
-                    chain.push(master.clone());
-                    chain.extend_from_slice(&state.lineage);
-                }
-                State {
-                    shared: child_groups.get(&peer).cloned().flatten(),
-                    master: Some(chain[0].clone()),
-                    lineage: chain[1..].to_vec(),
-                    unbindable: false,
-                }
-            });
+                    if let Some(master) = &state.master {
+                        chain.push(master.clone());
+                        chain.extend_from_slice(&state.lineage);
+                    }
+                    State {
+                        shared: child_groups.get(&(mount.id, peer)).cloned(),
+                        master: Some(chain[0].clone()),
+                        lineage: chain[1..].to_vec(),
+                        unbindable: false,
+                    }
+                });
+            }
             for mount in added.iter().skip(1) {
                 let a = mount.parent.snapshot().ok_or(Errno(22))?;
                 copies[&mount.id].parent.set(Some(Attachment {
@@ -353,11 +383,13 @@ impl Vfs {
         let _publication = self.mount_registry.publishing(&admin, &publishing);
         self.reap_detached_mounts();
         let events = fuse::Entry::attach(entry.as_ref(), || {
-            root.set_propagation(state);
-            root.parent.set(Some(attachment));
             for (_, mounts) in &plans {
                 self.register_mounts_unreaped(mounts)?;
             }
+            for (mount, state) in added.iter().zip(states) {
+                mount.set_propagation(state);
+            }
+            root.parent.set(Some(attachment));
             // Apply superblock options after all fallible validation and before mount watchers wake.
             apply_options();
             // A propagated mount goes beneath the mount already visible at
@@ -374,14 +406,17 @@ impl Vfs {
                     parent: below,
                 }));
             }
-            let mut changed = Vec::new();
+            let mut changed = BTreeMap::new();
+            if placement == Placement::Move {
+                changed.insert(namespace.id(), namespace.0.borrow().events.clone());
+            }
             for (ns, mounts) in plans {
                 ns.0.current.edit(|table| {
                     table.mounts.extend(mounts);
-                    changed.push(table.events.clone());
+                    changed.insert(table.id, table.events.clone());
                 });
             }
-            Ok(changed)
+            Ok(changed.into_values())
         })?;
         for event in events {
             event.changed();
@@ -401,30 +436,14 @@ impl Vfs {
             return Err(Errno(16));
         }
         let lazy = flags & 2 != 0;
-        let mut removed = BTreeMap::from([(mount.id, (ns.clone(), mount.clone()))]);
-        let mut subtree = vec![mount.clone()];
-        let mut children: BTreeMap<u64, Vec<Arc<Mount>>> = BTreeMap::new();
-        for child in &ns.0.borrow().mounts {
-            if let Some(parent) = child.parent.borrow().as_ref() {
-                children
-                    .entry(parent.parent.id)
-                    .or_default()
-                    .push(child.clone());
-            }
-        }
-        if !lazy && (children.contains_key(&mount.id) || mount.in_use() || mount.writers.active()) {
+        let subtree = subtree(ns, mount);
+        if !lazy && (subtree.len() > 1 || mount.in_use() || mount.writers.active()) {
             return Err(Errno(16));
         }
-        let mut i = 0;
-        while i < subtree.len() {
-            if let Some(nested) = children.get(&subtree[i].id) {
-                for child in nested {
-                    removed.insert(child.id, (ns.clone(), child.clone()));
-                    subtree.push(child.clone());
-                }
-            }
-            i += 1;
-        }
+        let mut removed = subtree
+            .iter()
+            .map(|m| (m.id, (ns.clone(), m.clone())))
+            .collect::<BTreeMap<_, _>>();
 
         // Every attachment removed from the source subtree can propagate
         // independently, including events crossing a nested shared mount.

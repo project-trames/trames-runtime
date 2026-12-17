@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Pack a production Session image for HVF, KVM or WHPX."""
+from enum import IntEnum
 from pathlib import Path
 import argparse
 import itertools
@@ -75,13 +76,19 @@ def filesystem(rootfs, memory=None):
     return bytes(image)
 
 
-def launch(root, argv, environment, stdin, *, systemd=False, reopen=False):
+class Init(IntEnum):
+    DISABLED = 0
+    CONTAINER = 1
+    MACHINE = 2
+
+
+def launch(root, argv, environment, stdin, *, systemd=Init.DISABLED, reopen=False):
     def strings(items):
         return struct.pack('<Q', len(items)) + b''.join(sized(item.encode()) for item in items)
     if reopen and root:
         raise ValueError('a persistent disk reopen has no archive')
     header = b'TRAMESD' if reopen else b'TRAMESR'
-    header += b'2' + struct.pack('<Q', 1) if systemd else b'1'
+    header += b'2' + struct.pack('<Q', Init(systemd)) if systemd else b'1'
     return header + strings(argv) + strings(environment) + sized(stdin) + root
 
 

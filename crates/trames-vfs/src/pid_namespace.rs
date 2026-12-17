@@ -257,8 +257,15 @@ impl PidNamespace {
         drop(maps);
         Ok(Some(PidReference(identity)))
     }
+    pub(super) fn nsfs_inode(&self) -> u64 {
+        if self.is_nested() {
+            self.id()
+        } else {
+            0xefff_fffc
+        }
+    }
     pub(super) fn label(&self) -> Vec<u8> {
-        format!("pid:[{}]", self.id()).into_bytes()
+        format!("pid:[{}]", self.nsfs_inode()).into_bytes()
     }
 }
 /// SCM_CREDENTIALS names an existing PID, not just a translatable number.

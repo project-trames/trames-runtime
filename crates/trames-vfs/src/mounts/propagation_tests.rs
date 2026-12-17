@@ -178,3 +178,168 @@ fn tmpfs_owners_are_guest_ids_and_invalid_ids_do_not_publish_a_mount() {
         0o750
     );
 }
+
+#[test]
+fn move_into_shared_parent_preserves_tree_and_propagates_nested_events() {
+    let mut v = setup();
+    v.mkdir_at(AT_FDCWD, b"/src/dest", 0o755).unwrap();
+    let mut other = v.clone();
+    other.unshare_mounts().unwrap();
+    v.mkdir_at(AT_FDCWD, b"/stage", 0o755).unwrap();
+    v.mount(None, b"/stage", Some(b"tmpfs"), 0, None).unwrap();
+    v.mkdir_at(AT_FDCWD, b"/stage/nest", 0o755).unwrap();
+    v.mount(None, b"/stage/nest", Some(b"tmpfs"), 0, None)
+        .unwrap();
+    let id = v.mount_id_at(AT_FDCWD, b"/stage/nest", false).unwrap();
+    write(&mut v, b"/stage/nest/marker", b"shared");
+    let count = v.mounts.as_ref().unwrap().0.borrow().mounts.len();
+    v.mount(Some(b"/stage"), b"/src/dest", None, 8192, None)
+        .unwrap();
+    assert_eq!(v.mount_id_at(AT_FDCWD, b"/src/dest/nest", false), Ok(id));
+    assert_eq!(
+        v.mounts.as_ref().unwrap().0.borrow().mounts.len(),
+        count + 4
+    );
+    assert_eq!(
+        read(&mut other, b"/slave/dest/nest/marker").unwrap(),
+        b"shared"
+    );
+    assert_eq!(read(&mut v, b"/private/dest/nest/marker"), Err(Errno(2)));
+    v.mkdir_at(AT_FDCWD, b"/src/dest/nest/late", 0o755).unwrap();
+    other
+        .mount(None, b"/peer/dest/nest/late", Some(b"tmpfs"), 0, None)
+        .unwrap();
+    let late = device(&other, b"/peer/dest/nest/late");
+    assert_eq!(device(&v, b"/src/dest/nest/late"), late);
+    assert_eq!(device(&v, b"/slave/dest/nest/late"), late);
+    assert_eq!(
+        v.mount(Some(b"/src/dest"), b"/stage", None, 8192, None),
+        Err(Errno(22))
+    );
+    v.umount(b"/src/dest", 2).unwrap();
+    assert_eq!(read(&mut other, b"/peer/dest/nest/marker"), Err(Errno(2)));
+}
+
+#[test]
+fn move_rejects_unbindable_and_exhausted_recipients_before_reparenting() {
+    let mut v = setup();
+    v.mkdir_at(AT_FDCWD, b"/src/dest", 0o755).unwrap();
+    v.mkdir_at(AT_FDCWD, b"/stage", 0o755).unwrap();
+    v.mount(None, b"/stage", Some(b"tmpfs"), 0, None).unwrap();
+    let original = device(&v, b"/stage");
+    v.mount(None, b"/stage", None, 1 << 17, None).unwrap();
+    assert_eq!(
+        v.mount(Some(b"/stage"), b"/src/dest", None, 8192, None),
+        Err(Errno(22))
+    );
+    v.mount(None, b"/stage", None, PRIVATE, None).unwrap();
+    let count = v.mounts.as_ref().unwrap().0.borrow().mounts.len();
+    v.pseudo.borrow().mount_policy.set((count + 1) as u32);
+    assert_eq!(
+        v.mount(Some(b"/stage"), b"/src/dest", None, 8192, None),
+        Err(Errno(28))
+    );
+    assert_eq!(device(&v, b"/stage"), original);
+    for p in [b"/peer/dest".as_slice(), b"/src/dest", b"/slave/dest"] {
+        assert_eq!(device(&v, p), device(&v, b"/src"));
+    }
+    v.mount(Some(b"/stage"), b"/slave/dest", None, 8192, None)
+        .unwrap();
+    assert_eq!(device(&v, b"/slave/dest"), original);
+    assert_ne!(device(&v, b"/src/dest"), original);
+    v.mount(Some(b"/slave/dest"), b"/stage", None, 8192, None)
+        .unwrap();
+    assert_eq!(device(&v, b"/stage"), original);
+}
+
+#[test]
+fn recursive_root_bind_follows_boot_mounts_after_namespace_clone() {
+    let mut v = Vfs::default();
+    for dir in [b"/run".as_slice(), b"/proc", b"/sys"] {
+        v.mkdir_at(AT_FDCWD, dir, 0o755).unwrap();
+    }
+    v.set_runtime_info(
+        1,
+        RuntimeInfo {
+            processes: vec![ProcessInfo {
+                pid: 1,
+                tgid: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    v.mount(None, b"/run", Some(b"tmpfs"), 0, None).unwrap();
+    v.mount(None, b"/", None, SHARED | 16384, None).unwrap();
+    v.unshare_mounts().unwrap();
+    v.mount(None, b"/", None, SLAVE | 16384, None).unwrap();
+    v.mkdir_at(AT_FDCWD, b"/run/stage", 0o755).unwrap();
+    v.mkdir_at(AT_FDCWD, b"/run/alt", 0o755).unwrap();
+    v.mount(Some(b"/"), b"/run/stage", None, 4096 | 16384, None)
+        .unwrap();
+    v.mount(Some(b"proc"), b"/run/alt", Some(b"proc"), 14, None)
+        .unwrap();
+    for (path, kind) in [
+        (b"/run/stage/proc".as_slice(), Kind::Proc),
+        (b"/run/stage/sys", Kind::Sysfs),
+    ] {
+        let walk = v
+            .start_path_walk(AT_FDCWD, path, true, true, 0, true, None)
+            .unwrap();
+        let (target, _) = v
+            .resolve_walk(
+                walk,
+                Some(ResolveOperation::ResumeFuse(
+                    fuse::PathOperation::ResolveEntry,
+                    true,
+                )),
+            )
+            .unwrap();
+        let ordinary = v.mount_location(path, true).unwrap().mount.unwrap();
+        assert_eq!(ordinary.kind, kind);
+        assert!(Arc::ptr_eq(&ordinary, &target.mount.unwrap()));
+    }
+    v.umount(b"/run/stage/proc", 2).unwrap();
+    v.mount(Some(b"/run/alt"), b"/run/stage/proc", None, 8192, None)
+        .unwrap();
+    for leaf in [
+        b"/run/stage/proc/sys/kernel/domainname".as_slice(),
+        b"/run/stage/proc/sys/kernel/hostname",
+    ] {
+        v.mount(Some(leaf), leaf, None, 4096 | 16384, None).unwrap();
+        let file = v.mount_location(leaf, true).unwrap().mount.unwrap();
+        assert_eq!(file.kind, Kind::Proc);
+        assert_eq!(
+            file.reported_root(file.root_path(), b"/"),
+            leaf.strip_prefix(b"/run/stage/proc".as_slice()).unwrap()
+        );
+        v.umount(leaf, 2).unwrap();
+    }
+}
+
+#[test]
+fn move_from_slave_to_corresponding_master_keeps_original_at_destination() {
+    let mut v = setup();
+    v.mkdir_at(AT_FDCWD, b"/slave/vol", 0o755).unwrap();
+    v.mount(None, b"/slave/vol", Some(b"tmpfs"), 0, None)
+        .unwrap();
+    let original = v.mount_id_at(AT_FDCWD, b"/slave/vol", false).unwrap();
+    let fd = v
+        .open_at(AT_FDCWD, b"/slave/vol", O_PATH | O_DIRECTORY, 0)
+        .unwrap();
+    MountFdCall::Move {
+        from: fd as i32,
+        source: Vec::new(),
+        to: AT_FDCWD,
+        target: b"/src/vol".to_vec(),
+        flags: 4,
+    }
+    .run(&mut v)
+    .unwrap();
+    assert_eq!(v.mount_id_at(AT_FDCWD, b"/src/vol", false), Ok(original));
+    assert_ne!(v.mount_id_at(AT_FDCWD, b"/slave/vol", false), Ok(original));
+    assert_eq!(device(&v, b"/slave/vol"), device(&v, b"/src/vol"));
+    v.close(fd).unwrap();
+    v.umount(b"/src/vol", 0).unwrap();
+    assert_eq!(device(&v, b"/slave/vol"), device(&v, b"/slave"));
+}

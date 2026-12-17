@@ -226,8 +226,15 @@ impl UtsNamespace {
             Some(charge),
         )
     }
+    fn inode(&self) -> u64 {
+        if self.0._charge.is_none() {
+            0xefff_fffe
+        } else {
+            self.id()
+        }
+    }
     pub(super) fn label(&self) -> Vec<u8> {
-        format!("uts:[{}]", self.id()).into_bytes()
+        format!("uts:[{}]", self.inode()).into_bytes()
     }
 }
 /// The UTS object is live and shared; only mutation authority is frozen for
@@ -277,63 +284,33 @@ pub(super) enum NamespaceHandle {
     Ipc(Arc<IpcNamespace>),
     Cgroup(Arc<CgroupNamespace>),
 }
-// Complete namespace resources, including the original synchronized mount table.
-#[derive(Clone)]
-pub(super) enum SharedNamespace {
-    User(UserNamespace),
-    Mount(MountNamespace),
-    Uts(UtsNamespace),
-    Pid(PidNamespace),
-    Net(Arc<RootNetwork>),
-    Ipc(Arc<IpcNamespace>),
-    Cgroup(Arc<CgroupNamespace>),
-}
-impl SharedNamespace {
-    pub(super) fn capture(namespace: &NamespaceHandle) -> Option<Self> {
+// A captured namespace has the same identity and ABI as the live handle.
+// A mount projection must first be upgraded to its original table.
+pub(super) type SharedNamespace = NamespaceHandle;
+impl NamespaceHandle {
+    pub(super) fn capture(namespace: &Self) -> Option<Self> {
         Some(match namespace {
-            NamespaceHandle::User(n) => Self::User(n.clone()),
-            NamespaceHandle::Uts(n) => Self::Uts(n.clone()),
-            NamespaceHandle::Pid(n) => Self::Pid(n.clone()),
-            NamespaceHandle::Net(n) => Self::Net(n.clone()),
-            NamespaceHandle::Ipc(n) => Self::Ipc(n.clone()),
-            NamespaceHandle::Cgroup(n) => Self::Cgroup(n.clone()),
-            NamespaceHandle::Mount(n) => Self::Mount(n.original()?),
+            Self::Mount(n) => Self::Mount(n.original()?),
+            other => other.clone(),
         })
     }
     pub(super) fn complete(&self) -> bool {
         true
     }
-    pub(super) fn id(&self) -> u64 {
-        match self {
-            Self::Mount(n) => n.id(),
-            Self::User(n) => n.id(),
-            Self::Uts(n) => n.id(),
-            Self::Pid(n) => n.id(),
-            Self::Net(n) => n.inode,
-            Self::Ipc(n) => n.inode,
-            Self::Cgroup(n) => n.inode,
-        }
+    pub(super) fn owner_projection(&self) -> Option<Self> {
+        Some(self.clone())
     }
-    pub(super) fn owner_projection(&self) -> Option<NamespaceHandle> {
-        Some(match self {
-            Self::Mount(n) => NamespaceHandle::Mount(n.clone()),
-            Self::User(n) => NamespaceHandle::User(n.clone()),
-            Self::Uts(n) => NamespaceHandle::Uts(n.clone()),
-            Self::Pid(n) => NamespaceHandle::Pid(n.clone()),
-            Self::Net(n) => NamespaceHandle::Net(n.clone()),
-            Self::Ipc(n) => NamespaceHandle::Ipc(n.clone()),
-            Self::Cgroup(n) => NamespaceHandle::Cgroup(n.clone()),
-        })
-    }
-}
-
-impl NamespaceHandle {
+    /// Linux nsfs reserves fixed inode numbers for initial namespaces.
+    /// Keep registry keys and mount ordering internal to their owners.
     pub fn id(&self) -> u64 {
         match self {
             Self::User(n) => n.id(),
-            Self::Uts(n) => n.id(),
-            Self::Mount(n) => n.id(),
-            Self::Pid(n) => n.id(),
+            Self::Uts(n) => n.inode(),
+            Self::Mount(n) => n.nsfs_inode(),
+            Self::Pid(n) => n.nsfs_inode(),
+            Self::Net(n) if n._charge.is_none() => 0xefff_fff9,
+            Self::Ipc(n) if n._charge.is_none() => 0xefff_ffff,
+            Self::Cgroup(n) if n._charge.is_none() => 0xefff_fffb,
             Self::Net(n) => n.inode,
             Self::Ipc(n) => n.inode,
             Self::Cgroup(n) => n.inode,
@@ -365,11 +342,11 @@ impl NamespaceHandle {
         match self {
             Self::User(n) => format!("user:[{}]", n.id()).into_bytes(),
             Self::Uts(n) => n.label(),
-            Self::Mount(n) => format!("mnt:[{}]", n.id()).into_bytes(),
+            Self::Mount(_) => format!("mnt:[{}]", self.id()).into_bytes(),
             Self::Pid(n) => n.label(),
-            Self::Net(n) => format!("net:[{}]", n.inode).into_bytes(),
-            Self::Ipc(n) => format!("ipc:[{}]", n.inode).into_bytes(),
-            Self::Cgroup(n) => format!("cgroup:[{}]", n.inode).into_bytes(),
+            Self::Net(_) => format!("net:[{}]", self.id()).into_bytes(),
+            Self::Ipc(_) => format!("ipc:[{}]", self.id()).into_bytes(),
+            Self::Cgroup(_) => format!("cgroup:[{}]", self.id()).into_bytes(),
         }
     }
 }
@@ -947,6 +924,42 @@ mod tests {
         );
     }
     #[test]
+    fn initial_nsfs_inodes_match_linux_through_proc_and_open_files() {
+        let mut v = Vfs::default();
+        snapshot(&mut v);
+        for (name, inode) in [
+            ("ipc", 0xefff_ffffu64),
+            ("uts", 0xefff_fffe),
+            ("user", 0xefff_fffd),
+            ("pid", 0xefff_fffc),
+            ("pid_for_children", 0xefff_fffc),
+            ("cgroup", 0xefff_fffb),
+            ("net", 0xefff_fff9),
+            ("mnt", 0xefff_fff8),
+        ] {
+            let path = format!("/proc/self/ns/{name}");
+            let kind = name.strip_suffix("_for_children").unwrap_or(name);
+            assert_eq!(
+                v.readlink_at(AT_FDCWD, path.as_bytes()).unwrap(),
+                format!("{kind}:[{inode}]").as_bytes()
+            );
+            let fd = v.open_at(AT_FDCWD, path.as_bytes(), 0, 0).unwrap();
+            let stat = v.stat_at(AT_FDCWD, path.as_bytes()).unwrap();
+            assert_eq!(v.stat_fd(fd).unwrap(), stat, "{name}");
+            assert_eq!(&stat[8..16], &inode.to_le_bytes(), "{name}");
+            assert_eq!(
+                v.fd_snapshot()
+                    .into_iter()
+                    .find(|f| f.fd == fd)
+                    .unwrap()
+                    .inode,
+                inode,
+                "{name}"
+            );
+            v.close(fd).unwrap();
+        }
+    }
+    #[test]
     fn root_network_handle_binds_pins_and_reenters_without_creating_isolation() {
         let mut v = Vfs::default();
         snapshot(&mut v);
@@ -1288,6 +1301,7 @@ mod tests {
         let mut v = Vfs::default();
         snapshot(&mut v);
         let original = v.uts.id();
+        let inode = v.uts.inode();
         let fd = v
             .open_at(AT_FDCWD, b"/proc/self/ns/uts", O_CLOEXEC, 0)
             .unwrap();
@@ -1298,7 +1312,7 @@ mod tests {
                 .find(|f| f.fd == fd)
                 .unwrap()
                 .inode,
-            original
+            inode
         );
         v.symlink_at(b"/proc/self/ns/uts", AT_FDCWD, b"/uts")
             .unwrap();
@@ -1306,10 +1320,7 @@ mod tests {
         assert_eq!(v.stat_fd(alias).unwrap(), before);
         assert_eq!(v.namespace_type(alias), Ok(Some(CLONE_NEWUTS)));
         v.close(alias).unwrap();
-        assert_eq!(
-            u64::from_le_bytes(before[8..16].try_into().unwrap()),
-            original
-        );
+        assert_eq!(u64::from_le_bytes(before[8..16].try_into().unwrap()), inode);
         assert_eq!(v.read(fd, 16), Err(Errno(22)));
         let epoll = v.epoll_create(0).unwrap();
         assert_eq!(v.epoll_ctl(epoll, 1, fd, 1, 0), Err(Errno(1)));
@@ -1320,7 +1331,7 @@ mod tests {
         snapshot(&mut v);
         assert_ne!(
             v.readlink_at(AT_FDCWD, b"/proc/self/ns/uts").unwrap(),
-            format!("uts:[{original}]").as_bytes()
+            format!("uts:[{inode}]").as_bytes()
         );
         assert_eq!(v.setns(fd, 0x20000), Err(Errno(22)));
         v.setns(fd, 0).unwrap();

@@ -16,14 +16,15 @@ impl Driver {
     pub(super) fn prepare(
         vfs: &mut trames_vfs::Vfs,
         env: &mut Vec<String>,
+        deployment: systemd::Deployment,
     ) -> Result<Arc<Self>, Box<dyn core::error::Error>> {
         systemd::ensure_machine_identity(vfs)?;
-        let monitor = systemd::prepare_with_memory(vfs, super::arena::usage().0)?;
+        let monitor = systemd::prepare_for(vfs, super::arena::usage().0, deployment)?;
         env.retain(|s| !s.starts_with("container=") && !s.starts_with("NOTIFY_SOCKET="));
-        env.extend([
-            "container=trames".into(),
-            "NOTIFY_SOCKET=/run/host/notify".into(),
-        ]);
+        if deployment == systemd::Deployment::Container {
+            env.push("container=trames".into());
+        }
+        env.push("NOTIFY_SOCKET=/run/host/notify".into());
         let driver = Arc::new(Self {
             state: Slot::new(Some((monitor, None))),
             change: Arc::default(),

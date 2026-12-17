@@ -737,6 +737,27 @@ impl Vfs {
             None => self.path_native_work(path),
         }
     }
+    // A bind of the root directory can enter the indexed walk with a
+    // pinned directory inode. Its synthetic mountpoints still come from
+    // the same provider as an ordinary walk. An archive may contain empty
+    // directories at those names, with different inode and mount identity.
+    fn descend_indexed(
+        &self,
+        position: &path_position::Position,
+        child: &mut ResolvedPath,
+        name: &[u8],
+    ) -> Result<()> {
+        if (matches!(child.key.as_slice(), b"/proc" | b"/sys") || child.starts_with(b"/dev/"))
+            && self.uses_pseudo(child)
+        {
+            if let Some(node) = self.pseudo_node(child)? {
+                child.directory_inode = Some(node);
+                return Ok(());
+            }
+        }
+        child.indexed_position = Some(position.child(name)?);
+        Ok(())
+    }
     pub(super) fn resolve_walk(
         &self,
         walk: PathWalk,
@@ -810,7 +831,7 @@ impl Vfs {
                     }
                     next.extend_from_slice(part);
                     if let Some(position) = &current.indexed_position {
-                        next.indexed_position = Some(position.child(part)?);
+                        self.descend_indexed(position, &mut next, part)?;
                     }
                     Some(self.follow_mounts(next)?)
                 } else {
@@ -971,7 +992,7 @@ impl Vfs {
             }
             current.extend_from_slice(&part);
             if let Some(position) = &parent.indexed_position {
-                current.indexed_position = Some(position.child(&part)?);
+                self.descend_indexed(position, &mut current, &part)?;
             }
             #[cfg(all(feature = "hostfs", unix))]
             if let Some(position) = &parent.host_position {

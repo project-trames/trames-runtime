@@ -99,7 +99,7 @@ ExecStart=/usr/bin/mount -n --make-private /run
     return config
 
 
-def userspace(roots, private_run=False, state=False, ldconfig=None):
+def userspace(roots, private_run=False, state=False, ldconfig=None, *, amd64=False):
     files = {}
     directory = (tarfile.DIRTYPE, '', 0o755)
 
@@ -114,8 +114,14 @@ def userspace(roots, private_run=False, state=False, ldconfig=None):
         elif path.is_file():
             files[name] = (tarfile.REGTYPE, path.read_bytes(), path.stat().st_mode & 0o777)
 
+    trees, links = TREES, dict(LINKS)
+    if amd64:
+        trees = [name.replace('aarch64-linux-gnu', 'x86_64-linux-gnu') for name in TREES]
+        trees.append('usr/lib64')
+        del links['usr/lib/ld-linux-aarch64.so.1']
+        links['lib64'] = 'usr/lib64'
     for root in roots:
-        for name in TREES:
+        for name in trees:
             tree(root / name, root)
     if files['usr/lib/systemd/system/default.target'][:2] != (tarfile.SYMTYPE, 'graphical.target'):
         raise ValueError('expected the Debian default.target alias')
@@ -127,7 +133,7 @@ def userspace(roots, private_run=False, state=False, ldconfig=None):
                  'var/tmp', 'var/log', 'var/lib' if state else 'var/lib/systemd', 'var/cache', 'home', 'boot', 'srv',
                  'opt', 'mnt', 'media'):
         files[name] = directory
-    for name, target in LINKS.items():
+    for name, target in links.items():
         files[name] = (tarfile.SYMTYPE, target, 0o777)
     if state:
         files['etc/systemd/system/local-fs.target.wants/tmp.mount'] = (
@@ -154,7 +160,7 @@ def userspace(roots, private_run=False, state=False, ldconfig=None):
     return stream.getvalue()
 
 
-def check_default(output, private_run=False, state=False, cache=False):
+def check_default(output, private_run=False, state=False, cache=False, *, persistent_root=False):
     check_teardown(output)
     for failure in ('226/NAMESPACE', '206/OOM_ADJUST', 'Failed to drain libmount events', 'Mount process finished, but there is no mount'):
         if failure in output:
@@ -181,10 +187,22 @@ def check_default(output, private_run=False, state=False, cache=False):
         ordered(output, (seed + r'Changed exited -> stop',
                          seed + r'Control process exited, code=exited, status=0/SUCCESS',
                          seed + r'Changed stop -> dead',
-                         r'Job \d+ systemd-random-seed\.service/stop finished, result=done',
-                         r'var-lib\.mount: Executing: /usr/bin/umount /var/lib ',
-                         r'Job \d+ var-lib\.mount/stop finished, result=done'))
-        if 'systemd-random-seed.service: Failed' in output:
+                         r'Job \d+ systemd-random-seed\.service/stop finished, result=done'))
+        if not persistent_root:
+            ordered(output, (r'Job \d+ systemd-random-seed\.service/stop finished, result=done',
+                             r'var-lib\.mount: Executing: /usr/bin/umount /var/lib ',
+                             r'Job \d+ var-lib\.mount/stop finished, result=done'))
+        # PID 1 prefixes its own cgroup diagnostics with the unit name.
+        # Keep seed I/O failures fatal even when a process returns success.
+        errors = re.findall(seed + r'(Failed[^\n]*)', output)
+        if persistent_root:
+            errors = [msg for msg in errors if not msg.startswith((
+                'Failed to get cgroup ID of cgroup ',
+                'Failed to remove cgroup control inotify watch ',
+                'Failed to remove cgroup memory inotify watch ',
+                "Failed to set 'memory.",
+            ))]
+        if errors or re.search(seed + r'Changed \S+ -> failed\b', output):
             raise ValueError('seed service failed')
     if '243/CREDENTIALS' in output:
         raise ValueError('credential preparation failed')
@@ -209,8 +227,10 @@ def check_default(output, private_run=False, state=False, cache=False):
         for unit in TMPFILES:
             ordered(output, (re.escape(unit) + r': Main process exited, code=exited, status=0/SUCCESS',
                              rf'Job \d+ {re.escape(unit)}/start finished, result=done'))
-        for mount in ('var-log', 'var-cache', 'var-spool', 'var-tmp', 'root'):
-            ordered(output, (rf'Job \d+ {mount}\.mount/stop finished, result=done',))
+        # Only the read-only archive fixture overlays these directories.
+        if not persistent_root:
+            for mount in ('var-log', 'var-cache', 'var-spool', 'var-tmp', 'root'):
+                ordered(output, (rf'Job \d+ {mount}\.mount/stop finished, result=done',))
         ordered(output, (r'ldconfig\.service: About to execute: /sbin/ldconfig -X',
                          r'ldconfig\.service: Main process exited, code=exited, status=0/SUCCESS',
                          r'Job \d+ ldconfig\.service/start finished, result=done',
@@ -218,6 +238,8 @@ def check_default(output, private_run=False, state=False, cache=False):
     if failed - KNOWN_FAILURES:
         raise ValueError(failed - KNOWN_FAILURES)
     initial = r'var-lib\.mount' if state else r'tmp\.mount'
+    if persistent_root:
+        initial = r'(?m)^-\.mount'
     ordered(output, (initial + r': Changed dead -> mounted',
                      r'Job \d+ run-lock\.mount/start finished, result=done',
                      r'Job \d+ sysinit\.target/start finished, result=done',

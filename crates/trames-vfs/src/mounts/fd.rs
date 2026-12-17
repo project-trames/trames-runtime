@@ -1205,11 +1205,13 @@ impl Vfs {
                 Ok(())
             })?;
         } else {
-            let old = moved.propagation();
-            if let Err(e) = self.publish_mounts_at(&ns, members.as_ref().clone(), link, || {}) {
-                moved.set_propagation(old);
-                return Err(e);
-            }
+            self.publish_mounts_at(
+                &ns,
+                members.as_ref().clone(),
+                link,
+                propagation::Placement::New,
+                || {},
+            )?;
         }
         tree.members.edit(|list| *list = Arc::default());
         Ok(())
