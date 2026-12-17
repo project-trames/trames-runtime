@@ -3,7 +3,11 @@
 //! one batch while its peer does the same, then consumes the other batch.
 use super::*;
 
-const OBJECTS: usize = CLASSES + 2;
+// The two test boards boot with 128 KiB. Exercise every class in
+// rotating batches so concurrently live slabs and resize destinations
+// fit even when the two CPUs reserve different pages of the same class.
+const SLABS_PER_ROUND: usize = 8;
+const OBJECTS: usize = SLABS_PER_ROUND + 2;
 const ROUNDS: usize = 256;
 static ROWS: [[AtomicPtr<u8>; OBJECTS]; 2] =
     [const { [const { AtomicPtr::new(null_mut()) }; OBJECTS] }; 2];
@@ -21,9 +25,12 @@ fn barrier(cpu: usize, stage: usize) {
     }
     panic!("allocation probe peer timeout");
 }
-fn layout(i: usize) -> Layout {
-    let size = MIN << i;
-    Layout::from_size_align(size, size.min(PAGE)).unwrap()
+fn layout(round: usize, i: usize) -> Layout {
+    if i < SLABS_PER_ROUND {
+        class_layout((round + i) % CLASSES)
+    } else {
+        Layout::from_size_align(PAGE << (i - SLABS_PER_ROUND), PAGE).unwrap()
+    }
 }
 
 pub(crate) fn run(cpu: usize) {
@@ -33,7 +40,7 @@ pub(crate) fn run(cpu: usize) {
     barrier(cpu, 1);
     for round in 0..ROUNDS {
         for i in 0..OBJECTS {
-            let layout = layout(i);
+            let layout = layout(round, i);
             // SAFETY: the current CPU owns this row before publication.
             unsafe {
                 let ptr = HEAP.alloc(layout);
@@ -44,7 +51,7 @@ pub(crate) fn run(cpu: usize) {
         }
         barrier(cpu, round * 2 + 2);
         for i in 0..OBJECTS {
-            let layout = layout(i);
+            let layout = layout(round, i);
             let ptr = ROWS[cpu ^ 1][i].swap(null_mut(), Relaxed);
             assert!(!ptr.is_null());
             // SAFETY: after the barrier only this CPU owns the peer row.

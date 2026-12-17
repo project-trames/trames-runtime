@@ -281,6 +281,8 @@
 
 [第 410 批](../validation/common-kernel-session-firefox-20261217.md)。原 Session 在 x86-64 KVM 和 WHPX 的 Firefox 静态截图与 HVF 一致。四核 HVF、WHPX Guest 和 WHPX Hosted 跑通键盘、滚轮、两轮滚动与 216 张图片。WHPX Guest 的突发图片加载明显落后于 Hosted，主要差距在最后响应到解码完成之间。HVF 1 GiB 交互负载仍有分配失败导致整机停止。优先排查内存压力与任务等待，继续保留 Hosted 默认路径，实际窗口与 GPU 待验。
 
+[第 411 批](../validation/common-kernel-session-slab-20261217.md)。Guest 共用分配器按页内容量和对齐确定小对象步长，四个后端通过跨核回收。四核 HVF 的 Firefox 交互两组分别少占约 214 和 328 MiB，x86-64 KVM 和 WHPX 的静态渲染堆峰值也下降。1 GiB 仍有整机分配失败。继续处理页回收、弹性授予和分配失败，WHPX 图片加载回退仍待定位。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则

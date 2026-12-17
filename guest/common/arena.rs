@@ -59,9 +59,43 @@ fn account(counter: &AtomicUsize, bytes: usize) -> usize {
 
 const PAGE: usize = 4096;
 const MIN: usize = 16;
-const CLASSES: usize = (PAGE / MIN).ilog2() as usize;
+// Round by page occupancy instead of rounding every object to a power
+// of two. Neighbouring sizes can share a slab if the larger stride fits
+// the same number of objects and preserves every possible alignment of
+// the smaller padded size. Build the lookup once, from large to small.
+#[derive(Clone, Copy)]
+struct Block {
+    bytes: usize,
+    class: usize,
+    capacity: usize,
+}
+const BUCKETS: usize = PAGE / 2 / MIN;
+const SLABS: [Block; BUCKETS] = {
+    let mut block = Block {
+        bytes: PAGE / 2,
+        class: 0,
+        capacity: 2,
+    };
+    let mut table = [block; BUCKETS];
+    let mut i = BUCKETS;
+    while i != 0 {
+        let bytes = i * MIN;
+        if PAGE / bytes != block.capacity || bytes.trailing_zeros() > block.bytes.trailing_zeros() {
+            block = Block {
+                bytes,
+                class: block.class + 1,
+                capacity: PAGE / bytes,
+            };
+        }
+        i -= 1;
+        table[i] = block;
+    }
+    table
+};
+const CLASSES: usize = SLABS[0].class + 1;
 const WORD: usize = u64::BITS as usize;
 const COUNT: u16 = (PAGE / MIN * 2 - 1) as u16;
+const _: () = assert!(CLASSES <= (u16::MAX / (COUNT + 1)) as usize);
 type Slots = [AtomicU64; PAGE / MIN / WORD];
 type Available = [AtomicU64; CLASSES];
 
@@ -92,13 +126,23 @@ struct Pool {
 // to atomics within the grant. Slab bitmap lifetime is pinned by state.
 unsafe impl Sync for Pool {}
 
-fn charge(layout: Layout) -> usize {
+fn charge(layout: Layout) -> Block {
     let n = layout.size().max(MIN);
     if n <= PAGE / 2 && layout.align() <= PAGE / 2 {
-        n.max(layout.align()).next_power_of_two()
+        SLABS[(n.next_multiple_of(layout.align()) - 1) / MIN]
     } else {
-        n.next_multiple_of(PAGE)
+        Block {
+            bytes: n.next_multiple_of(PAGE),
+            class: CLASSES,
+            capacity: 0,
+        }
     }
+}
+
+#[cfg(any(test, arena_probe))]
+fn class_layout(class: usize) -> Layout {
+    let bytes = SLABS.iter().find(|s| s.class == class).unwrap().bytes;
+    Layout::from_size_align(bytes, 1 << bytes.trailing_zeros()).unwrap()
 }
 
 fn mask(start: usize, end: usize) -> u64 {
@@ -360,31 +404,32 @@ impl Pool {
     fn tag(class: usize) -> u16 {
         (class as u16 + 1) * (COUNT + 1)
     }
-    fn partial(state: u16, class: usize) -> bool {
-        state & !COUNT == Self::tag(class) && (state & COUNT) < ((PAGE / MIN) >> class) as u16
+    fn partial(state: u16, block: Block) -> bool {
+        state & !COUNT == Self::tag(block.class) && (state & COUNT) < block.capacity as u16
     }
     // Only transitions between empty, partial and full change the index.
     // A peer may have completed a later transition first. Recheck after
     // each publication so no last free slot disappears from the index.
-    fn refresh(&self, page: usize, class: usize) {
+    fn refresh(&self, page: usize, block: Block) {
+        let class = block.class;
         let index = page / WORD;
         let group = self.group(index);
         let state = &group.state[page % WORD];
         let pages = &group.partial[class];
         refresh_hint(pages, 1 << (page % WORD), || {
-            Self::partial(state.load(Acquire), class)
+            Self::partial(state.load(Acquire), block)
         });
         let summary = self.summary(index / WORD, class);
         refresh_hint(summary, 1 << (index % WORD), || pages.load(Acquire) != 0);
     }
-    fn pin_slot(&self, page: usize, class: usize) -> Option<usize> {
+    fn pin_slot(&self, page: usize, block: Block) -> Option<usize> {
         let state = &self.group(page / WORD).state[page % WORD];
         let mut seen = state.load(Relaxed);
         // The count includes reservations which have not selected a slot.
         // A stale hint may select a *new* slab of the same class, but only
         // a successful acquire pins its current, initialized bitmap.
         loop {
-            if !Self::partial(seen, class) {
+            if !Self::partial(seen, block) {
                 return None;
             }
             match replace!(state, seen, seen + 1, Acquire) {
@@ -392,10 +437,11 @@ impl Pool {
                 Err(now) => seen = now,
             }
         }
-        let bytes = MIN << class;
-        let capacity = PAGE / bytes;
+        let Block {
+            bytes, capacity, ..
+        } = block;
         if (seen & COUNT) as usize + 1 == capacity {
-            self.refresh(page, class);
+            self.refresh(page, block);
         }
         // SAFETY: the pin prevents this page from being returned or retyped.
         let slots = unsafe { &*self.slots.add(page) };
@@ -417,8 +463,8 @@ impl Pool {
             }
         }
     }
-    fn slab(&self, bytes: usize) -> Option<usize> {
-        let class = (bytes / MIN).ilog2() as usize;
+    fn slab(&self, block: Block) -> Option<usize> {
+        let class = block.class;
         for chunk in 0..self.pages.div_ceil(WORD * WORD) {
             let mut groups = self.summary(chunk, class).load(Acquire);
             while groups != 0 {
@@ -426,7 +472,7 @@ impl Pool {
                 let mut pages = self.group(index).partial[class].load(Acquire);
                 while pages != 0 {
                     let page = index * WORD + pages.trailing_zeros() as usize;
-                    if let Some(addr) = self.pin_slot(page, class) {
+                    if let Some(addr) = self.pin_slot(page, block) {
                         return Some(addr);
                     }
                     pages &= pages - 1;
@@ -440,22 +486,30 @@ impl Pool {
         unsafe {
             let slots = self.slots.add(page);
             slots.write_bytes(0, 1);
-            let valid = mask(0, (PAGE / bytes).min(WORD));
-            (*slots)[0].store(!valid | 1, Relaxed);
+            // A non-power-of-two capacity can end partway through any
+            // bitmap word (for example 85 slots of 48 bytes). Reserve
+            // all trailing bits before publishing the first pin.
+            let last = (block.capacity - 1) / WORD;
+            (*slots)[last].store(!mask(0, block.capacity), Relaxed);
+            (*slots)[0].store((*slots)[0].load(Relaxed) | 1, Relaxed);
         }
         let state = &self.group(page / WORD).state[page % WORD];
         debug_assert_eq!(state.load(Relaxed), 0);
         state.store(Self::tag(class) | 1, Release);
-        self.refresh(page, class);
+        self.refresh(page, block);
         Some(self.base + page * PAGE)
     }
-    fn free(&self, addr: usize, bytes: usize) {
+    fn free(&self, addr: usize, block: Block) {
+        let Block {
+            bytes,
+            class,
+            capacity,
+        } = block;
         let page = (addr - self.base) / PAGE;
         if bytes >= PAGE {
             self.release(page, bytes / PAGE);
             return;
         }
-        let class = (bytes / MIN).ilog2() as usize;
         let slot = addr % PAGE / bytes;
         let bit = 1u64 << (slot % WORD);
         // SAFETY: the caller owns one live slot and its pin until the
@@ -471,10 +525,10 @@ impl Pool {
             match replace!(state, seen, next, AcqRel) {
                 Ok(_) => {
                     if count == 1 {
-                        self.refresh(page, class);
+                        self.refresh(page, block);
                         self.release(page, 1);
-                    } else if count as usize == PAGE / bytes {
-                        self.refresh(page, class);
+                    } else if count as usize == capacity {
+                        self.refresh(page, block);
                     }
                     return;
                 }
@@ -639,10 +693,11 @@ pub(super) unsafe fn boot_input(
 unsafe impl GlobalAlloc for Arena {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         self.prepare();
-        let bytes = charge(layout);
+        let block = charge(layout);
+        let bytes = block.bytes;
         for pool in self.pools() {
             let addr = if bytes < PAGE {
-                pool.slab(bytes)
+                pool.slab(block)
             } else {
                 pool.run(bytes / PAGE, layout.align())
                     .map(|page| pool.base + page * PAGE)
@@ -662,7 +717,8 @@ unsafe impl GlobalAlloc for Arena {
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         self.prepare();
-        let bytes = charge(layout);
+        let block = charge(layout);
+        let bytes = block.bytes;
         account(&self.used, bytes.wrapping_neg());
         if PARALLEL_HEAP {
             self.releases.fetch_add(1, Relaxed);
@@ -670,13 +726,13 @@ unsafe impl GlobalAlloc for Arena {
             self.releases
                 .store(self.releases.load(Relaxed).wrapping_add(1), Relaxed);
         }
-        self.find(ptr as usize).free(ptr as usize, bytes);
+        self.find(ptr as usize).free(ptr as usize, block);
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         self.prepare();
         // SAFETY: GlobalAlloc requires a valid replacement layout.
         let next = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
-        let (old, new) = (charge(layout), charge(next));
+        let (old, new) = (charge(layout).bytes, charge(next).bytes);
         if self.find(ptr as usize).resize(ptr as usize, old, new) {
             if new > old {
                 self.increase(new - old);

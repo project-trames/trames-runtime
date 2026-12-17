@@ -75,7 +75,67 @@ fn donated_ranges_and_invalid_grants() {
 }
 
 #[test]
-fn all_classes_exhaust_fragment_and_coalesce() {
+fn every_alignment_preserves_maximum_slab_occupancy() {
+    for align in (0..=16).map(|shift| 1usize << shift) {
+        for size in 1..=PAGE * 2 {
+            let layout = Layout::from_size_align(size, align).unwrap();
+            let block = charge(layout);
+            let padded = size.next_multiple_of(align.max(MIN));
+            assert!(block.bytes >= size);
+            if padded <= PAGE / 2 {
+                assert_eq!(block.bytes % align, 0);
+                assert_eq!(block.capacity, PAGE / padded);
+                assert_eq!(block.capacity, PAGE / block.bytes);
+                assert_eq!(class_layout(block.class).size(), block.bytes);
+            } else {
+                assert_eq!(block.bytes, size.next_multiple_of(PAGE));
+                assert_eq!(block.capacity, 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn every_slab_fills_reuses_and_releases_a_single_page() {
+    let grant = Grant::new(PAGE * 2);
+    let heap = Arena::new();
+    assert_eq!(attach(&heap, &grant), PAGE);
+    for class in 0..CLASSES {
+        let layout = class_layout(class);
+        let count = PAGE / layout.size();
+        let base = grant.range().end - PAGE;
+        let mut pointers = Vec::new();
+        unsafe {
+            for i in 0..count {
+                let p = heap.alloc(layout);
+                assert_eq!(p as usize, base + i * layout.size());
+                p.write_bytes(i as u8, layout.size());
+                pointers.push(p);
+            }
+            assert!(heap.alloc(layout).is_null());
+            assert_eq!(heap.used.load(Relaxed), count * layout.size());
+            for i in (0..count).step_by(2) {
+                heap.dealloc(pointers[i], layout);
+            }
+            for i in (0..count).step_by(2) {
+                let p = heap.alloc(layout);
+                assert_eq!(p, pointers[i]);
+                p.write_bytes(i as u8, layout.size());
+                pointers[i] = p;
+            }
+            for (i, p) in pointers.into_iter().enumerate().rev() {
+                assert!(core::slice::from_raw_parts(p, layout.size())
+                    .iter()
+                    .all(|&b| b == i as u8));
+                heap.dealloc(p, layout);
+            }
+        }
+        empty(&heap);
+    }
+}
+
+#[test]
+fn powers_of_two_exhaust_fragment_and_coalesce() {
     let grant = Grant::new(1 << 20);
     let heap = Arena::new();
     let cap = attach(&heap, &grant);
@@ -256,8 +316,7 @@ fn remote_last_free_retypes_a_slab_without_a_stale_pin() {
     let mut class = 0;
     let pool = heap.pools().next().unwrap();
     for _ in 0..128 {
-        let bytes = MIN << class;
-        let layout = Layout::from_size_align(bytes, bytes).unwrap();
+        let layout = class_layout(class);
         unsafe {
             let p = heap.alloc(layout);
             let old = p as usize;
@@ -269,10 +328,10 @@ fn remote_last_free_retypes_a_slab_without_a_stale_pin() {
                 scope.spawn(move || heap.dealloc(old as *mut u8, layout));
             });
             let next = (class + 1) % CLASSES;
-            let new = Layout::from_size_align(MIN << next, MIN << next).unwrap();
+            let new = class_layout(next);
             let q = heap.alloc(new);
             assert_eq!(p, q);
-            assert_eq!(pool.pin_slot(0, class), None);
+            assert_eq!(pool.pin_slot(0, charge(layout)), None);
             heap.dealloc(q, new);
             class = next;
         }
@@ -300,7 +359,7 @@ fn concurrent_reuse_cross_cpu_resize_and_grant_publication() {
             13 => (PAGE, PAGE),
             14 => (PAGE * 2 + seed % 173, 1 << (seed % 17)),
             15 => (PAGE * 5 + 100, 8),
-            _ => (1 + seed % ((MIN << (round % CLASSES)) - 1), 16),
+            _ => (1 + seed % class_layout(round % CLASSES).size(), 16),
         };
         Layout::from_size_align(bytes, align).unwrap()
     }

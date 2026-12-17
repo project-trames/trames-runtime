@@ -740,6 +740,8 @@
 
 **第四百一十批进度**见 [Firefox 跨架构渲染与 WHPX 同机对照](../validation/common-kernel-session-firefox-20261217.md)。原 Session 在 x86-64 KVM 和 WHPX 的 Firefox 静态截图与 HVF 一致。四核 HVF、WHPX Guest 和 WHPX Hosted 跑通键盘、滚轮、两轮滚动与 216 张图片。WHPX Guest 的突发图片加载明显落后于 Hosted，主要差距在最后响应到解码完成之间。HVF 1 GiB 交互负载仍有分配失败导致整机停止。优先排查内存压力与任务等待，继续保留 Hosted 默认路径，实际窗口与 GPU 待验。
 
+**第四百一十一批进度**见 [通用分配器的小对象布局与占页](../validation/common-kernel-session-slab-20261217.md)。Guest 共用分配器按页内容量和对齐确定小对象步长，四个后端通过跨核回收。四核 HVF 的 Firefox 交互两组分别少占约 214 和 328 MiB，x86-64 KVM 和 WHPX 的静态渲染堆峰值也下降。1 GiB 仍有整机分配失败。继续处理页回收、弹性授予和分配失败，WHPX 图片加载回退仍待定位。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。
