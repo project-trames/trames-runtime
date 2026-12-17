@@ -678,6 +678,45 @@ mod tests {
     }
 
     #[test]
+    fn physical_pressure_reclaims_root_and_descendant_clean_pages_but_never_pins() {
+        use core::sync::atomic::AtomicUsize;
+        use trames_memory::{MemoryPressure, PressureMemory};
+        let free = Arc::new(AtomicUsize::new(64 << 20));
+        let sample = free.clone();
+        let domain = MemoryPressure::physical(Arc::new(move || PressureMemory {
+            total: 64 << 20,
+            free: sample.load(Relaxed),
+            available: sample.load(Relaxed),
+        }));
+        let root = domain.physical_root().unwrap();
+        let child = MemoryCgroup::new(Some(root.clone()));
+        let target = Arc::new(CgroupMemoryTarget::default());
+        target.bind_pressure(&domain);
+        let _scope = target.scope();
+        let cache = Arc::new(Cache::default());
+        let load = |i: u64| {
+            cache
+                .load(i * PAGE_SIZE, || Ok(vec![i as u8; PAGE_SIZE as usize]))
+                .unwrap()
+        };
+        let pinned = load(0);
+        let original = Arc::downgrade(&load(1).bytes);
+        target.set(Some(child.clone()));
+        let nested = Arc::downgrade(&load(2).bytes);
+        target.set(None);
+        assert_eq!(root.current(), 3 * PAGE_SIZE as usize);
+        free.store(domain.watermarks()[1] - 1, Relaxed);
+        drop(CgroupPageCharge::new(CgroupMemoryKind::Anonymous).unwrap());
+        assert_eq!(root.current(), PAGE_SIZE as usize);
+        assert_eq!(child.current(), 0);
+        assert_eq!(domain.reclaimed(), 2);
+        assert!(original.upgrade().is_none() && nested.upgrade().is_none());
+        assert!(Arc::ptr_eq(&pinned.bytes, &load(0).bytes));
+        drop(pinned);
+        assert_eq!(root.reclaim(PAGE_SIZE as usize), PAGE_SIZE as usize);
+    }
+
+    #[test]
     fn ancestor_pressure_releases_original_cache_bytes_before_oom() {
         let parent = MemoryCgroup::new(None);
         let child = MemoryCgroup::new(Some(parent.clone()));

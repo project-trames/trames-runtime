@@ -7,6 +7,7 @@ use core::{
     cell::RefCell, sync::atomic::AtomicBool, sync::atomic::AtomicUsize,
     sync::atomic::Ordering::Relaxed,
 };
+use trames_shared::collections::CatalogMap;
 use trames_shared::prelude::*;
 use trames_shared::state::{Catalog, Slot};
 mod native;
@@ -69,6 +70,38 @@ struct Usage {
     reclaimed: AtomicUsize,
 }
 
+// File fills can register the same inode for every faulted page. Keep the
+// weak allocation identity as the key, without retaining the file or scanning
+// every other inode per page. Sweep expired identities during insertion.
+#[derive(Clone, Default)]
+struct Reclaimers {
+    owners: CatalogMap<usize, Weak<dyn CgroupReclaim>>,
+    cursor: usize,
+}
+impl Reclaimers {
+    fn insert(&mut self, key: usize, owner: &Weak<dyn CgroupReclaim>) {
+        if self.owners.contains_key(&key) {
+            return;
+        }
+        // Advance faster than insertion, even if one live owner is long-lived.
+        for _ in 0..2 {
+            let Some((&id, entry)) = self
+                .owners
+                .range(self.cursor..)
+                .next()
+                .or_else(|| self.owners.iter().next())
+            else {
+                break;
+            };
+            self.cursor = id.wrapping_add(1);
+            if entry.strong_count() == 0 {
+                self.owners.remove(&id);
+            }
+        }
+        self.owners.insert(key, owner.clone());
+    }
+}
+
 pub struct MemoryCgroup {
     parent: Option<Arc<Self>>,
     current: AtomicUsize,
@@ -79,7 +112,7 @@ pub struct MemoryCgroup {
     events: Events,
     usage: Usage,
     native: NativeUsage,
-    reclaimers: Catalog<Vec<Weak<dyn CgroupReclaim>>>,
+    reclaimers: Catalog<Reclaimers>,
     observers: Catalog<Vec<(bool, Weak<dyn CgroupMemoryEvents>)>>,
     configuration: Arc<trames_shared::Readiness>,
 }
@@ -185,25 +218,25 @@ impl MemoryCgroup {
         }
     }
     pub(super) fn register_reclaimer(&self, resource: &Arc<dyn CgroupReclaim>) {
+        let key = Arc::as_ptr(resource) as *const () as usize;
         let weak = Arc::downgrade(resource);
         let mut cursor = Some(self);
         while let Some(group) = cursor {
-            group.reclaimers.edit(|resources| {
-                resources.retain(|entry| entry.strong_count() != 0);
-                if !resources.iter().any(|entry| entry.ptr_eq(&weak)) {
-                    resources.push(weak.clone());
-                }
-            });
+            if group
+                .reclaimers
+                .inspect(|index| index.owners.contains_key(&key))
+            {
+                // Walk ancestors independently: another publisher may still
+                // be on the way up the hierarchy.
+                cursor = group.parent.as_deref();
+                continue;
+            }
+            group.reclaimers.edit(|index| index.insert(key, &weak));
             cursor = group.parent.as_deref();
         }
     }
-    fn registered_reclaimers(&self) -> Vec<Weak<dyn CgroupReclaim>> {
-        let resources = self.reclaimers.inspect(Clone::clone);
-        if resources.iter().any(|entry| entry.strong_count() == 0) {
-            self.reclaimers
-                .edit(|live| live.retain(|entry| entry.strong_count() != 0));
-        }
-        resources
+    fn registered_reclaimers(&self) -> CatalogMap<usize, Weak<dyn CgroupReclaim>> {
+        self.reclaimers.inspect(|index| index.owners.clone())
     }
     /// One bounded pass over original resource owners. Dirty or pinned pages
     /// may prevent reclaim; callers must not infer success from a lower limit.
@@ -213,7 +246,7 @@ impl MemoryCgroup {
         }
         let resources = self.registered_reclaimers();
         let mut freed = 0usize;
-        for resource in resources {
+        for resource in resources.values() {
             if let Some(resource) = resource.upgrade() {
                 freed = freed.saturating_add(resource.reclaim(self, bytes.saturating_sub(freed)));
                 if freed >= bytes {
@@ -232,7 +265,7 @@ impl MemoryCgroup {
         }
         let resources = self.registered_reclaimers();
         let waits: Vec<_> = resources
-            .into_iter()
+            .values()
             .filter_map(|resource| resource.upgrade()?.writeback(self, bytes))
             .collect();
         if waits.is_empty() {
@@ -244,7 +277,7 @@ impl MemoryCgroup {
     pub fn release_mappings(self: &Arc<Self>, bytes: usize) -> Option<Arc<crate::PageWait>> {
         let resources = self.registered_reclaimers();
         let waits: Vec<_> = resources
-            .into_iter()
+            .values()
             .filter_map(|resource| resource.upgrade()?.release_mappings(self, bytes))
             .collect();
         (!waits.is_empty()).then(|| crate::PageWait::resource(Arc::new(writeback::Batch(waits))))
@@ -735,10 +768,13 @@ impl CgroupMemoryTarget {
     pub fn active() -> bool {
         SOURCE.with(|s| s.borrow().as_ref().is_some_and(Binding::active))
     }
-    pub(super) fn charge_page() -> Result<Option<Arc<MemoryCgroup>>, MemoryError> {
-        Self::charge_bytes(PAGE_SIZE as usize)
+    fn charge_page(kind: CgroupMemoryKind) -> Result<Option<Arc<MemoryCgroup>>, MemoryError> {
+        Self::charge_bytes(PAGE_SIZE as usize, Some(kind))
     }
-    fn charge_bytes(bytes: usize) -> Result<Option<Arc<MemoryCgroup>>, MemoryError> {
+    fn charge_bytes(
+        bytes: usize,
+        kind: Option<CgroupMemoryKind>,
+    ) -> Result<Option<Arc<MemoryCgroup>>, MemoryError> {
         if bytes == 0 {
             return Ok(None);
         }
@@ -750,7 +786,12 @@ impl CgroupMemoryTarget {
             let Some((target, group)) = binding.resolve() else {
                 return Ok(None);
             };
-            let Some(group) = group else {
+            let fallback = if let (Some(kind), Some(task)) = (kind, target.pressure.get()) {
+                task.physical_page(group.is_none() && matches!(kind, CgroupMemoryKind::File))?
+            } else {
+                None
+            };
+            let Some(group) = group.or(fallback) else {
                 return Ok(None);
             };
             match group.take(bytes) {
@@ -795,7 +836,7 @@ impl PhysicalCharge {
         Self::of_kind(CgroupMemoryKind::Anonymous)
     }
     fn of_kind(kind: CgroupMemoryKind) -> Result<Option<Arc<Self>>, MemoryError> {
-        CgroupMemoryTarget::charge_page().map(|group| {
+        CgroupMemoryTarget::charge_page(kind).map(|group| {
             group.map(|group| {
                 group.account_kind(kind, PAGE_SIZE as usize, true);
                 Arc::new(Self(Some(group), kind, None, AtomicBool::new(false)))

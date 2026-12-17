@@ -4,7 +4,7 @@ use super::*;
 #[cfg(test)]
 use std::sync::Mutex;
 use trames_memory::{CgroupMemoryContext, PageWait, SyncResource};
-use trames_shared::ResourceWait;
+use trames_shared::{collections::PageQueue, ResourceWait};
 
 #[derive(Default)]
 pub(super) struct Ticket {
@@ -166,10 +166,10 @@ pub(crate) struct DataSync {
     operation: Operation,
     step: Step,
     done: bool,
-    retired: Vec<Page>,
+    retired: PageQueue<Page>,
 }
 /// Callers can release these tickets outside their own resource-state locks.
-pub(crate) struct Notifications(Vec<Page>);
+pub(crate) struct Notifications(PageQueue<Page>);
 #[derive(Clone, Copy)]
 pub(crate) enum Operation {
     File(bool),
@@ -188,7 +188,7 @@ enum Step {
     Mapped {
         data: Arc<SharedCell<Box<FileData>>>,
         state: Arc<MappingState>,
-        pages: VecDeque<Page>,
+        pages: PageQueue<Page>,
         backing: Box<DataSync>,
     },
     Done,
@@ -208,7 +208,7 @@ impl DataSync {
                         backing: Box::new(plan),
                     },
                     done: false,
-                    retired: Vec::new(),
+                    retired: PageQueue::default(),
                 })
             }),
             _ => Ok(None),
@@ -233,7 +233,7 @@ impl DataSync {
                                 backing: Box::new(plan),
                             },
                             done: false,
-                            retired: Vec::new(),
+                            retired: PageQueue::default(),
                         })
                     })
             }
@@ -253,7 +253,7 @@ impl DataSync {
                 operation,
                 step: Step::Done,
                 done: true,
-                retired: Vec::new(),
+                retired: PageQueue::default(),
             });
         }
         let step = match data {
@@ -305,7 +305,7 @@ impl DataSync {
             operation,
             step,
             done: false,
-            retired: Vec::new(),
+            retired: PageQueue::default(),
         })
     }
     pub(crate) fn run(&mut self) -> Result<()> {
@@ -333,7 +333,7 @@ impl DataSync {
             } => {
                 while let Some(page) = pages.front_mut() {
                     page.step(data, state)?;
-                    self.retired.push(pages.pop_front().unwrap());
+                    self.retired.push_back(pages.pop_front().unwrap());
                 }
                 backing.run()?;
             }
@@ -366,7 +366,7 @@ pub(super) struct Resource {
     memory: CgroupMemoryContext,
     io: cgroup::IoContext,
     state: Slot<State>,
-    reclaim: Option<(Arc<trames_memory::MemoryCgroup>, Vec<Arc<FilePage>>)>,
+    reclaim: Option<(Arc<trames_memory::MemoryCgroup>, PageQueue<Arc<FilePage>>)>,
 }
 enum State {
     Ready(DataSync),
@@ -396,14 +396,14 @@ impl Resource {
         open: Arc<SharedOpenDescription>,
         data: Arc<SharedCell<Box<FileData>>>,
         state: Arc<MappingState>,
-        selected: Vec<(u64, Arc<FilePage>)>,
+        selected: PageQueue<(u64, Arc<FilePage>)>,
         group: Arc<trames_memory::MemoryCgroup>,
     ) -> Option<Self> {
         let plain = match &**data.try_borrow()? {
             FileData::Plain(file) if file.private_disk() => file.clone(),
             _ => return None,
         };
-        let pages: VecDeque<_> = selected
+        let pages: PageQueue<_> = selected
             .iter()
             .map(|(offset, page)| {
                 let mut work = Page::new(*offset, page.clone(), true);
@@ -415,7 +415,7 @@ impl Resource {
             operation: Operation::File(false),
             step: Step::Plain(plain),
             done: false,
-            retired: Vec::new(),
+            retired: PageQueue::default(),
         };
         let plan = DataSync {
             operation: Operation::File(false),
@@ -426,7 +426,7 @@ impl Resource {
                 backing: Box::new(backing),
             },
             done: false,
-            retired: Vec::new(),
+            retired: PageQueue::default(),
         };
         let layout = Some(node.layout.get_or_publish(Default::default).clone());
         Some(Self {
@@ -476,7 +476,7 @@ impl SyncResource for Resource {
         };
         if result.is_ok() {
             if let Some((group, pages)) = &self.reclaim {
-                for page in pages {
+                for page in pages.iter() {
                     page.discard_clean(group);
                 }
             }

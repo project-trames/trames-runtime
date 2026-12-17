@@ -2,16 +2,18 @@
 //! Original session memory stalls, observed through existing resource deadlines.
 //! No timer, polling bus or pressure-service thread belongs to this resource.
 use crate::*;
-use alloc::collections::VecDeque;
 use alloc::sync::Weak;
 use core::time::Duration;
 use core::{sync::atomic::AtomicBool, sync::atomic::AtomicUsize};
+use trames_shared::collections::CatalogMap;
 use trames_shared::load::{Activity, Pressure};
 use trames_shared::state::{Catalog, Slot};
 use trames_shared::time::Instant;
 
 pub use trames_shared::memory::{MemoryInfo as PressureMemory, MemorySource as PressureSource};
+mod physical;
 pub struct MemoryPressure {
+    physical: Option<physical::Physical>,
     tracking: AtomicBool,
     monitors: AtomicUsize,
     bounded: bool,
@@ -55,7 +57,9 @@ struct State {
     stalled: usize,
     total: [u64; 2], // nanoseconds, rendered as microseconds only at the ABI
     average: Pressure,
-    history: VecDeque<(Instant, Instant, Activity)>,
+    // Only trigger windows need individual intervals. Index by end so
+    // sampling skips expired spans and publication shares unchanged paths.
+    history: CatalogMap<Instant, (Instant, Activity)>,
     guards: BTreeMap<u64, (u64, Option<Instant>)>,
     deadlines: BTreeMap<(Instant, u64), u64>,
 }
@@ -176,7 +180,7 @@ impl Default for State {
             stalled: 0,
             total: [0; 2],
             average: Pressure::default(),
-            history: VecDeque::new(),
+            history: CatalogMap::default(),
             guards: BTreeMap::new(),
             deadlines: BTreeMap::new(),
         }
@@ -252,22 +256,29 @@ impl State {
         for (kind, total) in self.total.iter_mut().enumerate() {
             *total = total.saturating_add(active.weighted(nanos, kind));
         }
+        if self.monitors.is_empty() {
+            self.last = now;
+            return;
+        }
         if active.stalled[0] != 0 {
-            if let Some((_, end, _)) = self
+            let start = if let Some((&end, &(start, _))) = self
                 .history
-                .back_mut()
-                .filter(|(_, end, old)| *end == self.last && *old == active)
+                .last_key_value()
+                .filter(|(end, (_, old))| **end == self.last && *old == active)
             {
-                *end = now;
+                self.history.remove(&end);
+                start
             } else {
-                self.history.push_back((self.last, now, active));
-            }
+                self.last
+            };
+            self.history.insert(now, (start, active));
         }
         self.last = now;
-        while self.history.front().is_some_and(|(_, end, _)| {
-            now.saturating_duration_since(*end) > Duration::from_secs(10)
-        }) {
-            self.history.pop_front();
+        while let Some((&end, _)) = self.history.first_key_value() {
+            if now.saturating_duration_since(end) <= Duration::from_secs(10) {
+                break;
+            }
+            self.history.remove(&end);
         }
     }
     fn transition(
@@ -319,9 +330,9 @@ impl State {
     fn in_window(&self, kind: usize, now: Instant, window: Duration) -> Duration {
         let start = now.checked_sub(window).unwrap_or(now);
         self.history
-            .iter()
-            .filter(|(_, _, a)| a.stalled[kind] != 0)
-            .fold(Duration::ZERO, |sum, (a, b, active)| {
+            .range(start..)
+            .filter(|(_, (_, a))| a.stalled[kind] != 0)
+            .fold(Duration::ZERO, |sum, (b, (a, active))| {
                 let span = b.min(&now).saturating_duration_since((*a).max(start));
                 // Monitor windows are at most ten seconds.
                 sum + Duration::from_nanos(active.weighted(span.as_nanos() as u64, kind))
@@ -330,18 +341,23 @@ impl State {
 }
 impl MemoryPressure {
     pub fn new(source: PressureSource) -> Arc<Self> {
-        Self::with_source(source, true)
+        Self::with_source(source, true, None)
     }
     /// Host availability remains a hint. Actual pager waits provide PSI, and
     /// the host's own allocator continues to decide physical admission.
     pub fn host(source: PressureSource) -> Arc<Self> {
-        Self::with_source(source, false)
+        Self::with_source(source, false, None)
     }
-    fn with_source(source: PressureSource, bounded: bool) -> Arc<Self> {
+    fn with_source(
+        source: PressureSource,
+        bounded: bool,
+        physical: Option<physical::Physical>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             tracking: AtomicBool::new(false),
             monitors: AtomicUsize::new(0),
             bounded,
+            physical,
             active_stalls: AtomicBool::new(false),
             changed: Arc::default(),
             source,
@@ -371,7 +387,7 @@ impl MemoryPressure {
         self.monitors.load(Ordering::Relaxed) != 0
     }
     pub(super) fn allocation_waits_possible(&self) -> bool {
-        self.bounded && self.monitored()
+        self.physical.is_some() || self.bounded && self.monitored()
     }
     pub fn memory(&self) -> PressureMemory {
         (self.source)()
@@ -535,9 +551,12 @@ impl MemoryPressure {
         .fault(0))
     }
     pub(super) fn released(&self) {
-        // Only bounded allocation waits depend on released quota. HostManaged
-        // availability is a hint; native pager completions have their own wake.
-        if self.bounded && self.monitored() {
+        if self.bounded && self.monitored()
+            || self
+                .physical
+                .as_ref()
+                .is_some_and(physical::Physical::waiting)
+        {
             self.changed.notify_atomic();
         }
     }
@@ -868,6 +887,9 @@ impl Drop for PressureMonitor {
     fn drop(&mut self) {
         self.domain.edit(|s| {
             s.monitors.remove(&self.id);
+            if s.monitors.is_empty() {
+                s.history = CatalogMap::default();
+            }
         });
         self.domain.changed.notify_atomic();
     }
@@ -883,14 +905,22 @@ struct AllocationWait {
 impl trames_shared::ResourceWait for AllocationWait {
     fn ready(&self) -> bool {
         let m = self.domain.memory();
-        let admitted = m.total == 0
-            || !self.domain.monitored()
-            || self.bytes > m.total
-            || m.available >= self.bytes;
-        if admitted {
+        let admitted = if self.domain.physical.is_some() {
+            m.free >= self.bytes
+        } else {
+            m.total == 0
+                || !self.domain.monitored()
+                || self.bytes > m.total
+                || m.available >= self.bytes
+        };
+        // Free physical pages observed here are not reserved for this
+        // waiter. Another CPU or even dispatch metadata can consume them
+        // before the fault retries. Only physical_page confirms admission.
+        let physical_retry = admitted && self.domain.physical.is_some();
+        if admitted && !physical_retry {
             self.actor.clear_admission(Some(self.generation), false);
         }
-        let retry = Instant::now() >= self.deadline || !self.scans.is_empty()
+        let retry = physical_retry || Instant::now() >= self.deadline || !self.scans.is_empty()
             // Retry only after a real original-mm scan completed. This is
             // bounded direct reclaim work, not a timer or readiness spin.
                 && self.scans.iter().all(|scan| scan.result().is_some())
@@ -918,6 +948,9 @@ impl trames_shared::ResourceWait for AllocationWait {
 }
 impl Drop for AllocationWait {
     fn drop(&mut self) {
+        if let Some(zone) = &self.domain.physical {
+            zone.waiters.fetch_sub(1, Ordering::Relaxed);
+        }
         self.actor.release_admission(self.generation);
     }
 }
@@ -957,7 +990,13 @@ impl Memory {
             .pressure
             .get_or_publish(|| {
                 if let Some(host) = host {
-                    return MemoryPressure::host(host);
+                    // A freestanding session owns the physical allocator. Hosted
+                    // continues to rely on the host pager even with PSI enabled.
+                    return if cfg!(target_os = "none") {
+                        MemoryPressure::physical(host)
+                    } else {
+                        MemoryPressure::host(host)
+                    };
                 }
                 let weak = Arc::downgrade(total);
                 MemoryPressure::new(Arc::new(move || {
@@ -1205,8 +1244,35 @@ mod tests {
         });
     }
     #[test]
+    fn interval_history_exists_only_for_live_monitors() {
+        let domain = MemoryPressure::new(constant());
+        let task = domain.task();
+        let _stall = task.stall();
+        domain.edit(|s| {
+            s.advance_time(s.last + Duration::from_secs(1));
+            assert!(s.history.is_empty());
+            assert_eq!(s.total, [1_000_000_000; 2]);
+        });
+        let first = domain.monitor(b"some 1 2000000", false).unwrap();
+        let second = domain.monitor(b"full 1 2000000", false).unwrap();
+        domain.edit(|s| {
+            s.advance_time(s.last + Duration::from_secs(1));
+            s.advance_time(s.last + Duration::from_secs(1));
+            assert_eq!(s.history.len(), 1);
+            assert_eq!(
+                s.in_window(1, s.last, Duration::from_secs(10)),
+                Duration::from_secs(2)
+            );
+        });
+        drop(first);
+        assert_eq!(domain.state.inspect(|s| s.history.len()), 1);
+        drop(second);
+        assert!(domain.state.inspect(|s| s.history.is_empty()));
+    }
+    #[test]
     fn sparse_cpu_ids_preserve_some_full_windows_and_retire() {
         let domain = MemoryPressure::new(constant());
+        let _monitor = domain.monitor(b"some 1 2000000", false).unwrap();
         let a = domain.task();
         let b = domain.task();
         a.dispatched(31);

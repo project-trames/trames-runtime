@@ -46,7 +46,7 @@ impl CgroupReclaim for Provider {
         0
     }
     fn writeback(&self, group: &Arc<MemoryCgroup>, bytes: usize) -> Option<Arc<PageWait>> {
-        let pages: Vec<_> = self
+        let pages: trames_shared::collections::PageQueue<_> = self
             .pages
             .try_borrow()?
             .iter()

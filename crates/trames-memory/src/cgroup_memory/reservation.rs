@@ -41,7 +41,7 @@ impl CgroupReservation {
         let bytes = pages
             .checked_mul(PAGE_SIZE as usize)
             .ok_or(MemoryError::Limit)?;
-        let group = CgroupMemoryTarget::charge_bytes(bytes)?;
+        let group = CgroupMemoryTarget::charge_bytes(bytes, None)?;
         if let Some(group) = &group {
             group.account_kind(kind, bytes, true);
         }

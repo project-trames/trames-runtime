@@ -236,7 +236,7 @@ impl Cache {
         group: &Arc<trames_memory::MemoryCgroup>,
         bytes: usize,
     ) -> Option<Arc<PageWait>> {
-        let generation: Vec<_> = {
+        let generation: trames_shared::collections::PageQueue<_> = {
             let pages = self.pages.try_lock().ok()?;
             pages
                 .values()

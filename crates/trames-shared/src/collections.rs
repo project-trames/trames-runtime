@@ -21,3 +21,12 @@ pub mod hash_map {
 pub type CatalogMap<K, V> = alloc::collections::BTreeMap<K, V>;
 #[cfg(not(feature = "hosted"))]
 pub type CatalogMap<K, V> = crate::intervals::Ordered<K, V>;
+
+/// Work that can span an entire mapped file, including under direct reclaim.
+/// Hosted has contiguous virtual allocations. Resident queues grow by pages.
+#[cfg(feature = "hosted")]
+pub type PageQueue<T> = alloc::collections::VecDeque<T>;
+#[cfg(any(test, not(feature = "hosted")))]
+mod page_queue;
+#[cfg(not(feature = "hosted"))]
+pub use page_queue::PageQueue;

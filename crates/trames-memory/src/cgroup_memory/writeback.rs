@@ -16,17 +16,20 @@ pub struct CgroupWriteback {
     state: Slot<Option<Arc<State>>>,
 }
 struct State {
-    generation: Vec<(u64, u64)>,
+    generation: trames_shared::collections::PageQueue<(u64, u64)>,
     pending: Weak<PageWait>,
 }
 impl State {
     // The unbounded comparison and the completion check both run outside
     // membership. Unchanged generations are never resubmitted, even on error.
-    fn check(&self, generation: &[(u64, u64)]) -> core::ops::ControlFlow<Option<Arc<PageWait>>> {
+    fn check(
+        &self,
+        generation: &trames_shared::collections::PageQueue<(u64, u64)>,
+    ) -> core::ops::ControlFlow<Option<Arc<PageWait>>> {
         use core::ops::ControlFlow::*;
         if let Some(wait) = self.pending.upgrade().filter(|w| !w.ready()) {
             Break(Some(wait))
-        } else if self.generation == generation {
+        } else if self.generation.iter().eq(generation.iter()) {
             Break(None)
         } else {
             Continue(())
@@ -36,7 +39,7 @@ impl State {
 impl CgroupWriteback {
     pub fn submit(
         &self,
-        generation: Vec<(u64, u64)>,
+        generation: trames_shared::collections::PageQueue<(u64, u64)>,
         group: Arc<MemoryCgroup>,
         bytes: usize,
         resource: Arc<dyn SyncResource>,
@@ -187,7 +190,7 @@ mod tests {
                         barrier.wait();
                         writeback
                             .submit(
-                                vec![(1, 2); 4097],
+                                vec![(1, 2); 4097].into_iter().collect(),
                                 group.clone(),
                                 PAGE_SIZE as usize,
                                 cache.clone(),
@@ -228,7 +231,7 @@ mod tests {
         let writeback = CgroupWriteback::default();
         let first = writeback
             .submit(
-                vec![(42, 1)],
+                vec![(42, 1)].into_iter().collect(),
                 group.clone(),
                 PAGE_SIZE as usize,
                 cache.clone(),
@@ -237,7 +240,7 @@ mod tests {
             .unwrap();
         let other = writeback
             .submit(
-                vec![(42, 1)],
+                vec![(42, 1)].into_iter().collect(),
                 group.clone(),
                 PAGE_SIZE as usize,
                 cache.clone(),
@@ -253,7 +256,7 @@ mod tests {
         assert_eq!(group.current(), PAGE_SIZE as usize);
         assert!(writeback
             .submit(
-                vec![(42, 1)],
+                vec![(42, 1)].into_iter().collect(),
                 group.clone(),
                 PAGE_SIZE as usize,
                 cache.clone(),
@@ -262,7 +265,7 @@ mod tests {
             .is_none());
         let next = writeback
             .submit(
-                vec![(42, 2)],
+                vec![(42, 2)].into_iter().collect(),
                 group.clone(),
                 PAGE_SIZE as usize,
                 cache.clone(),

@@ -469,8 +469,12 @@ impl Cgroups {
             }
             MEMORY => {
                 let parent = self.groups[&id].parent.expect("controllers below root");
-                let memory =
-                    enable.then(|| trames_memory::MemoryCgroup::new(self.memory_at(parent)));
+                let memory = enable.then(|| {
+                    trames_memory::MemoryCgroup::new(
+                        self.memory_at(parent)
+                            .or_else(|| self.physical_memory.clone()),
+                    )
+                });
                 let group = self.groups.get_mut(&id).unwrap();
                 if let Some(previous) = core::mem::replace(&mut group.memory, memory) {
                     group.retired.memory(&previous);

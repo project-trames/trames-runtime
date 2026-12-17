@@ -145,6 +145,7 @@ impl Dying {
     }
 }
 pub(super) struct Cgroups {
+    pub(super) physical_memory: Option<Arc<trames_memory::MemoryCgroup>>,
     pub bpf: bpf::Registry,
     pub fs: FsHandle,
     pub nsdelegate: Arc<AtomicBool>,
@@ -614,6 +615,7 @@ impl Default for Cgroups {
         let weighted = Arc::new(AtomicBool::new(false));
         let mut out = Self {
             bpf: bpf::Registry::default(),
+            physical_memory: None,
             nsdelegate: Arc::default(),
             fs: FsHandle::new(Filesystem {
                 shared_budget: trames_shared::SharedBudget::default(),

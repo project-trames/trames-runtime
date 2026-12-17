@@ -285,6 +285,8 @@
 
 [第 412 批](../validation/common-kernel-session-metadata-20261217.md)。原 Memory 的帧表和 fork 暂存按物理堆分页，Hosted 保留直接索引。文件写入暂存失败返回 ENOMEM，硬件映射增量缓存扩容失败走原完整刷新协议。四核 HVF 2 GiB 通过 Firefox 交互，1 GiB 在执行视图申请 8 KiB 时仍整机退出。优先把物理内存压力接入原回收与任务等待路径，保留 WHPX 图片性能验收。
 
+[第 413 批](../validation/common-kernel-session-pressure-20261217.md)。常驻物理堆接入原内存回收、异步写回和任务等待，按订阅保留 PSI 明细。四核 HVF、KVM、WHPX 均通过 128 MiB 缺页耗尽后的父进程恢复。2 GiB 通过 HVF Firefox 交互及 x86 双后端截图。1 GiB HVF 仍在匿名映射变更整理时整机退出。后续集中处理映射批量变更与连续内核虚拟分配，保留 WHPX 交互性能和 Hosted 全量回归验收。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则

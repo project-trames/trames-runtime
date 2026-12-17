@@ -82,6 +82,7 @@ impl PressureFile {
 }
 impl Vfs {
     pub fn bind_memory_pressure(&self, domain: Arc<MemoryPressure>) {
+        self.cgroups.borrow_mut().physical_memory = domain.physical_root();
         let binding = self.pseudo.borrow().memory_pressure.clone();
         drop(binding.replace(Some(domain)));
     }

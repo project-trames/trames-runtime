@@ -111,49 +111,60 @@ fn next_slot(v: &mut Vfs) -> u32 {
     fd
 }
 
+// One page was accepted before parking. A remaining byte throttle keeps
+// the two suffix pages separate. Without limits the read window combines
+// them into one transfer. Neither path may fetch the prefix again.
+const RESUME_READS: [(&[u8], u64); 2] = [
+    (b"253:1 riops=max rbps=1048576", 3),
+    (b"253:1 riops=max", 2),
+];
+
 #[test]
 fn copy_up_read_wait_keeps_the_copied_prefix_after_reclaim_and_lower_name_or_fd_reuse() {
-    let store = Store::new();
-    let (mut v, original, overlay, node) = fixture(&store, 12288);
-    let lower = v.open_at(AT_FDCWD, b"/lower/file", 2, 0).unwrap();
-    let old = v.dup(lower, 0, false).unwrap();
-    let slot = next_slot(&mut v);
-    write(&mut v, b"/sys/fs/cgroup/a/io.max", b"253:1 riops=1");
-    let task = v.cgroup_task(1).unwrap();
-    let scope = task.resource_scope();
-    let before = v.fds.entries().len();
-    let work = accepted(&v, 2);
-    assert_eq!(v.fds.entries().len(), before);
-    assert_eq!(v.flags(slot), Err(Errno(9)));
-    assert!(overlay.uncopied_inode(&node));
-    assert_eq!(stat(&mut v, "a", "rios="), 1);
-    assert_eq!(stat(&mut v, "a", "wios="), 0);
-    drop(scope);
-    v.pwrite(lower, &[99], 0).unwrap();
-    v.rename_at(AT_FDCWD, b"/lower/file", AT_FDCWD, b"/lower/original", 0)
+    for (limits, expected_reads) in RESUME_READS {
+        let store = Store::new();
+        let (mut v, original, overlay, node) = fixture(&store, 12288);
+        let lower = v.open_at(AT_FDCWD, b"/lower/file", 2, 0).unwrap();
+        let old = v.dup(lower, 0, false).unwrap();
+        let slot = next_slot(&mut v);
+        write(&mut v, b"/sys/fs/cgroup/a/io.max", b"253:1 riops=1");
+        let task = v.cgroup_task(1).unwrap();
+        let scope = task.resource_scope();
+        let before = v.fds.entries().len();
+        let work = accepted(&v, 2);
+        assert_eq!(v.fds.entries().len(), before);
+        assert_eq!(v.flags(slot), Err(Errno(9)));
+        assert!(overlay.uncopied_inode(&node));
+        assert_eq!(stat(&mut v, "a", "rios="), 1);
+        assert_eq!(stat(&mut v, "a", "wios="), 0);
+        drop(scope);
+        v.pwrite(lower, &[99], 0).unwrap();
+        v.rename_at(AT_FDCWD, b"/lower/file", AT_FDCWD, b"/lower/original", 0)
+            .unwrap();
+        v.close(lower).unwrap();
+        v.import_file(b"/lower/file", vec![8; 12288]).unwrap();
+        assert_eq!(v.open_at(AT_FDCWD, b"/lower/file", 2, 0).unwrap(), lower);
+        write(&mut v, b"/sys/fs/cgroup/a/memory.reclaim", b"4096");
+        write(&mut v, b"/sys/fs/cgroup/b/cgroup.procs", b"1");
+        write(&mut v, b"/sys/fs/cgroup/a/io.max", limits);
+        let resources = task.resource_context();
+        let fd = std::thread::spawn(move || {
+            let _other = resources.enter();
+            finished(work)
+        })
+        .join()
         .unwrap();
-    v.close(lower).unwrap();
-    v.import_file(b"/lower/file", vec![8; 12288]).unwrap();
-    assert_eq!(v.open_at(AT_FDCWD, b"/lower/file", 2, 0).unwrap(), lower);
-    write(&mut v, b"/sys/fs/cgroup/a/memory.reclaim", b"4096");
-    write(&mut v, b"/sys/fs/cgroup/b/cgroup.procs", b"1");
-    write(&mut v, b"/sys/fs/cgroup/a/io.max", b"253:1 riops=max");
-    let resources = task.resource_context();
-    let fd = std::thread::spawn(move || {
-        let _other = resources.enter();
-        finished(work)
-    })
-    .join()
-    .unwrap();
-    assert_eq!(fd, slot);
-    assert!(!overlay.uncopied_inode(&node));
-    assert_eq!(stat(&mut v, "a", "rios="), 3);
-    assert_eq!(stat(&mut v, "a", "wios="), 2);
-    assert_eq!(stat(&mut v, "b", "rios="), 0);
-    assert_eq!(stat(&mut v, "b", "wios="), 0);
-    assert_eq!(v.pread(fd, 12288, 0).unwrap(), original);
-    assert_eq!(v.pread(old, 1, 0).unwrap(), vec![99]);
-    assert_eq!(v.pread(lower, 1, 0).unwrap(), vec![8]);
+        assert_eq!(fd, slot);
+        assert!(!overlay.uncopied_inode(&node));
+        assert_eq!(stat(&mut v, "a", "rios="), expected_reads);
+        assert_eq!(stat(&mut v, "a", "rbytes="), original.len() as u64);
+        assert_eq!(stat(&mut v, "a", "wios="), 2);
+        assert_eq!(stat(&mut v, "b", "rios="), 0);
+        assert_eq!(stat(&mut v, "b", "wios="), 0);
+        assert_eq!(v.pread(fd, 12288, 0).unwrap(), original);
+        assert_eq!(v.pread(old, 1, 0).unwrap(), vec![99]);
+        assert_eq!(v.pread(lower, 1, 0).unwrap(), vec![8]);
+    }
 }
 
 #[test]
@@ -254,29 +265,32 @@ fn an_open_waiting_after_copy_up_keeps_its_inode_and_fd_slot_across_merged_path_
 
 #[test]
 fn another_accepted_open_can_finish_the_shared_copy_after_the_first_waiter_cancels() {
-    let store = Store::new();
-    let (mut v, original, overlay, node) = fixture(&store, 12288);
-    write(&mut v, b"/sys/fs/cgroup/a/io.max", b"253:1 riops=1");
-    let task = v.cgroup_task(1).unwrap();
-    let scope = task.resource_scope();
-    let first = accepted(&v, 2);
-    let held = overlay.copying.pending(pointer(&node)).unwrap();
-    write(&mut v, b"/sys/fs/cgroup/b/cgroup.procs", b"1");
-    drop(scope);
-    let _other = task.resource_scope();
-    let second = accepted(&v, 2);
-    drop(first);
-    assert!(held.upgrade().is_some());
-    assert_eq!(stat(&mut v, "a", "rios="), 1);
-    write(&mut v, b"/sys/fs/cgroup/a/io.max", b"253:1 riops=max");
-    let fd = finished(second);
-    assert!(held.upgrade().is_none());
-    assert_eq!(stat(&mut v, "a", "rios="), 3);
-    assert_eq!(stat(&mut v, "a", "wios="), 1);
-    // The second call writes the final manifest after the shared data work
-    // restored its original owner and returned to this caller's own scope.
-    assert_eq!(stat(&mut v, "b", "wios="), 1);
-    assert_eq!(v.pread(fd, original.len(), 0).unwrap(), original);
+    for (limits, expected_reads) in RESUME_READS {
+        let store = Store::new();
+        let (mut v, original, overlay, node) = fixture(&store, 12288);
+        write(&mut v, b"/sys/fs/cgroup/a/io.max", b"253:1 riops=1");
+        let task = v.cgroup_task(1).unwrap();
+        let scope = task.resource_scope();
+        let first = accepted(&v, 2);
+        let held = overlay.copying.pending(pointer(&node)).unwrap();
+        write(&mut v, b"/sys/fs/cgroup/b/cgroup.procs", b"1");
+        drop(scope);
+        let _other = task.resource_scope();
+        let second = accepted(&v, 2);
+        drop(first);
+        assert!(held.upgrade().is_some());
+        assert_eq!(stat(&mut v, "a", "rios="), 1);
+        write(&mut v, b"/sys/fs/cgroup/a/io.max", limits);
+        let fd = finished(second);
+        assert!(held.upgrade().is_none());
+        assert_eq!(stat(&mut v, "a", "rios="), expected_reads);
+        assert_eq!(stat(&mut v, "a", "rbytes="), original.len() as u64);
+        assert_eq!(stat(&mut v, "a", "wios="), 1);
+        // The second call writes the final manifest after the shared data work
+        // restored its original owner and returned to this caller's own scope.
+        assert_eq!(stat(&mut v, "b", "wios="), 1);
+        assert_eq!(v.pread(fd, original.len(), 0).unwrap(), original);
+    }
 }
 
 #[test]

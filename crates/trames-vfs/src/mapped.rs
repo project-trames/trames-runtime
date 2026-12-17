@@ -958,7 +958,10 @@ impl MappedData {
         self.flush_range(0, u64::MAX)?;
         self.data.borrow().sync(data_only)
     }
-    fn prepare_sync_operation(&self, operation: SyncOperation) -> VecDeque<(u64, Arc<FilePage>)> {
+    fn prepare_sync_operation(
+        &self,
+        operation: SyncOperation,
+    ) -> trames_shared::collections::PageQueue<(u64, Arc<FilePage>)> {
         let (start, end, write) = match operation {
             SyncOperation::File(_) => (0, u64::MAX, true),
             SyncOperation::Range {

@@ -279,7 +279,13 @@ impl Snapshot {
                 }
                 last_chunk = Some(chunk);
             }
-            ranges.push(address..address + PAGE_SIZE);
+            // The page journal is ordered. Coalesce adjacent edits before
+            // mixing them with the (potentially unordered) anonymous ranges.
+            if let Some(last) = ranges.last_mut().filter(|r| r.end == address) {
+                last.end += PAGE_SIZE;
+            } else {
+                ranges.push(address..address + PAGE_SIZE);
+            }
         }
         self.note_anonymous_changes(ranges);
     }
@@ -356,21 +362,18 @@ impl Memory {
             return 0;
         }
         let generation = backing::private_invalidation_revision();
-        let invalidated: BTreeSet<_> =
-            if self.has_backings && self.private_invalidation_revision != generation {
-                self.pages
-                    .iter()
-                    .filter_map(|(&base, &index)| {
-                        self.frames[index]
-                            .as_mut()
-                            .unwrap()
-                            .refresh_private_backing()
-                            .then_some(base)
-                    })
-                    .collect()
-            } else {
-                BTreeSet::new()
-            };
+        let mut invalidated = BTreeSet::new();
+        if self.has_backings && self.private_invalidation_revision != generation {
+            for (&base, &index) in &self.pages {
+                if self.frames[index]
+                    .as_mut()
+                    .unwrap()
+                    .refresh_private_backing()
+                {
+                    invalidated.insert(base);
+                }
+            }
+        }
         self.private_invalidation_revision = generation;
         if !invalidated.is_empty() {
             self.parallel_mappings.extend(invalidated.iter().copied());
@@ -394,7 +397,7 @@ impl Memory {
             self.anonymous_retired.clear();
             self.parallel_anonymous_dirty = false;
         }
-        let retired: Vec<_> = self
+        let retired: Slots<_> = self
             .parallel_mappings
             .iter()
             .copied()
@@ -418,7 +421,7 @@ impl Memory {
         if !retired.is_empty() {
             snapshot.invalidate_tlb_epoch();
         }
-        for base in &retired {
+        for base in retired.iter() {
             drop(snapshot.remove_frame(*base));
         }
         snapshot.note_hardware_changes(retired.iter().copied(), Vec::new());
@@ -583,12 +586,17 @@ impl Memory {
         }
         // Remove the whole changed set before adding it: munmap may have reused
         // a stable root-frame slot at a different virtual address.
-        let previous: BTreeMap<_, _> = changed
+        // Both passes use the same ordered set. Keep the old owners alive
+        // through replacement without BTreeMap::from_iter's contiguous sort
+        // buffer or a second per-address index.
+        let removed: Slots<_> = changed
             .iter()
-            .filter_map(|&base| snapshot.remove_frame(base).map(|frame| (base, frame)))
+            .filter_map(|&base| snapshot.remove_frame(base))
             .collect();
+        let mut previous = removed.iter().peekable();
         let mut mmu_changed = Slots::new();
         for base in changed {
+            let old = previous.next_if(|frame| frame.base == base);
             let Some(&root_frame) = self.pages.get(&base) else {
                 mmu_changed.push(base);
                 continue;
@@ -604,14 +612,7 @@ impl Memory {
                 // conservative serial behavior for custom backings.
                 return None;
             }
-            let frame = prepare_frame(
-                self.identity,
-                page,
-                base,
-                root_frame,
-                previous.get(&base),
-                registry,
-            )?;
+            let frame = prepare_frame(self.identity, page, base, root_frame, old, registry)?;
             let adoption = snapshot.hardware
                 && snapshot.anonymous.cached(base).is_some_and(|old| {
                     old.permissions == frame.permissions
