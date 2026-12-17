@@ -1479,7 +1479,17 @@ impl Socket {
             self.send(bytes, flags, destination.map(decode_address).transpose()?)
         }
     }
-    delegate!(read_recursive, address_size() -> usize);
+    // Family is fixed at socket creation, even for hybrid endpoints. ABI
+    // decoding precedes transport admission and never reads mutable state.
+    pub fn address_size(&self) -> usize {
+        match &self.backend {
+            SocketBackend::Packet(s) => s.address_size(),
+            SocketBackend::Hybrid(s) => s.address_size(),
+            SocketBackend::Native(s) => s.address_size(),
+            SocketBackend::Virtual(s) => s.address_size(),
+            SocketBackend::Netlink(s) => s.address_size(),
+        }
+    }
     delegate!(write, bind(address: SocketAddr) -> Result<()>);
     pub fn listen(&self, requested: u32) -> Result<()> {
         let _operation = self.operation.write();

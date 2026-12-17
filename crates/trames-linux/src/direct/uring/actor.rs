@@ -342,9 +342,9 @@ impl Execution {
                     None
                 } else if matches!(s.opcode(), 16 | 56) && request.file.as_ref()?.socket().is_none()
                 {
-                    socket.uring_attempt(memory, Some(&*self.paths.lock().unwrap()))
+                    socket.uring_attempt(&mut call.page, memory, Some(&*self.paths.lock().unwrap()))
                 } else {
-                    socket.uring_attempt(memory, None)
+                    socket.uring_attempt(&mut call.page, memory, None)
                 };
                 if matches!(s.opcode(), 16 | 56) && (call.file.is_some() || result.is_none()) {
                     let work = if call.file.is_none() {
@@ -362,7 +362,11 @@ impl Execution {
                                 }
                             }
                         }
-                        result = socket.uring_attempt(memory, Some(&*self.paths.lock().unwrap()));
+                        result = socket.uring_attempt(
+                            &mut call.page,
+                            memory,
+                            Some(&*self.paths.lock().unwrap()),
+                        );
                     }
                 }
                 let result = match result {
@@ -374,6 +378,9 @@ impl Execution {
                 };
                 if socket.path_error() && matches!(result, Err(Errno(11))) {
                     request.meta.error = Some(Errno(11));
+                }
+                if call.page.is_some() {
+                    return Some(Err(Errno(11)));
                 }
                 if let Some(fault) = socket.take_fault() {
                     call.page = Some(fault.wait);

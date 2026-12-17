@@ -675,7 +675,7 @@ static bool snapshot(int fd, unsigned char *ram, off_t start, off_t end) {
 #ifdef SESSION_BOOT
 // HVF/KVM monitor. Linux syscalls stay inside Session.
 // The private entropy device also serves page refills after boot.
-static int session_boot(const char *path, unsigned scenario, bool capture) {
+static int session_boot(const char *path, unsigned scenario, bool capture, unsigned seconds) {
     gic = true;
     FILE *image = fopen(path, "rb");
     ram_size = session_size(image, (UINT64_C(1) << 36) - (HIGH_IPA - LOW_RAM));
@@ -697,7 +697,7 @@ static int session_boot(const char *path, unsigned scenario, bool capture) {
     header[1] = t.tv_sec * UINT64_C(1000000000) + t.tv_nsec;
     if (!launch_device(memory, ENDPOINT + 48)) return 2;
     uint64_t elapsed;
-    alarm(20);
+    alarm(seconds);
     uint32_t code = run(memory, &elapsed);
     alarm(0);
     uint64_t *report = header + 64;
@@ -734,14 +734,17 @@ static int session_boot(const char *path, unsigned scenario, bool capture) {
 
 int main(int argc, char **argv) {
 #ifdef SESSION_BOOT
-    if (argc == 2) return session_boot(argv[1], 0, false);
+    if (argc == 2) return session_boot(argv[1], 0, false, 20);
+    if ((argc == 3 || argc == 4) && !strcmp(argv[2], "--capture")) {
+        unsigned seconds = argc == 4 ? session_seconds(argv[3]) : 20;
+        return seconds ? session_boot(argv[1], 0, true, seconds) : 2;
+    }
     if (argc != 3) return 2;
-    if (!strcmp(argv[2], "--capture")) return session_boot(argv[1], 0, true);
     const char *cases[] = { [2]="none", [3]="unmapped", [4]="nx", [5]="ro",
                             [16]="kernel-read", [17]="kernel-write", [18]="kernel-exec",
                             [19]="preempt-fp" };
     for (unsigned i = 0; i < sizeof(cases)/sizeof(*cases); ++i)
-        if (cases[i] && !strcmp(cases[i], argv[2])) return session_boot(argv[1], i, false);
+        if (cases[i] && !strcmp(cases[i], argv[2])) return session_boot(argv[1], i, false, 20);
     return 2;
 #endif
     tty = argc == 3 && !strcmp(argv[2], "--tty");

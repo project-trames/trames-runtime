@@ -388,7 +388,7 @@ impl<T> ControlRwLock<T> {
     }
 }
 #[cold]
-fn wait_control<G>(acquire: impl Fn(&Arc<IoSignal>) -> Result<G, IoSubscription>) -> G {
+pub(crate) fn wait_control<G>(acquire: impl Fn(&Arc<IoSignal>) -> Result<G, IoSubscription>) -> G {
     assert!(!current().disabled());
     let driver = crate::executors().expect("resident executor context");
     let target: Arc<dyn IoWake> = Arc::new(Control(driver.clone()));

@@ -2,11 +2,34 @@
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
-from resident import TRACEE_WAIT, capture, digest, groups, select, split_xml
+from resident import (TRACEE_WAIT, add_executables, capture, digest, group_timeout,
+                      groups, select, split_xml)
 
 
 class ResidentTests(unittest.TestCase):
+    def test_native_deadlines_are_preserved_across_groups(self):
+        args = SimpleNamespace(timeout=30, suite_timeouts={})
+        self.assertEqual(group_timeout(args, 'mmap_eternal', ['MmapEternalTest.PageTableLeak']), 1800)
+        cases = ['AlarmTest.Restart', 'ordinary']
+        self.assertEqual(group_timeout(args, 'alarm', cases), 45 + 30)
+        args.suite_timeouts['alarm'] = 70
+        self.assertEqual(group_timeout(args, 'alarm', cases), 140)
+
+    def test_executable_fixture_is_recorded_once_under_its_guest_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'interpreter'
+            path.write_bytes(b'fixture')
+            entry = '/bin/bash=' + str(path)
+            files, hashes = add_executables(b'', [entry])
+            self.assertEqual(hashes, {'/bin/bash': digest(path)})
+            self.assertEqual(files[8:16], b'bin/bash')
+            self.assertTrue(files.endswith(path.read_bytes()))
+            for bad in ['bin/bash', '/bin/../bash', '/opt/gvisor/foo', '/bin/bash', '//lib']:
+                with self.assertRaises(ValueError):
+                    add_executables(b'', [entry, bad + '=' + str(path)])
+
     def test_binary_stdio_and_xml_boundaries(self):
         out = b'\0CAPTURE 0 0 0\n\xff\nTRAMES-XML 0\n'
         xml = b'<testsuites/>\n'

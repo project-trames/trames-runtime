@@ -5,16 +5,18 @@ import argparse
 from collections import Counter
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
+import signal
 import struct
 import subprocess
 import sys
 import tempfile
 import time
 
-from run import (PEER_SUITES, SINGLE_CASE_SUITES, TRACEE_WAIT, digest, guest_binary,
-                 guest_wrapper, save, suite_flags)
+from run import (PEER_SUITES, SINGLE_CASE_SUITES, TRACEE_WAIT, UPSTREAM_WAIT_TIMEOUTS,
+                 digest, guest_binary, guest_wrapper, save, suite_flags, watchdog)
 from chunks import xml_rows
 
 HERE = Path(__file__).resolve().parent
@@ -23,8 +25,26 @@ from arm_session import filesystem, launch, pack, sized
 from arm_session_check import capture
 
 
+def executable(path, data):
+    return sized(path.encode()) + struct.pack('<QQQqQ', 0o755, 0, 0, 0, 1) + sized(data)
+
+
 def record(name, data):
-    return sized(('opt/gvisor/' + name).encode()) + struct.pack('<QQQqQ', 0o755, 0, 0, 0, 1) + sized(data)
+    return executable('opt/gvisor/' + name, data)
+
+
+def add_executables(root, files):
+    hashes = {}
+    for entry in files:
+        guest, sep, host = entry.partition('=')
+        if (not sep or not host or not guest.startswith('/') or guest in hashes or
+                any(part in ('', '.', '..') for part in guest[1:].split('/')) or
+                guest.startswith('/opt/gvisor/')):
+            raise ValueError(f'invalid or duplicate fixture path {guest!r}')
+        data = Path(host).read_bytes()
+        hashes[guest] = hashlib.sha256(data).hexdigest()
+        root += executable(guest[1:], data)
+    return root, hashes
 
 
 def command(suite, cases, nofile):
@@ -94,18 +114,30 @@ def select(reference, requested, binaries, machine):
     return selected
 
 
+def group_timeout(args, name, cases):
+    # The monitor has no visibility into GTest progress. Bound a group by
+    # the sum of the original per-case budgets, including deliberate waits.
+    return sum(watchdog(args, name, case) for case in cases)
+
+
 def run_group(args, ram, stem, image, name, cases):
     ram.write_bytes(pack(args.kernel, image, args.memory_mib << 20))
+    timeout = group_timeout(args, name, cases)
     started = time.monotonic()
     code = None
+    monitor_code = None
     rows = None
     try:
-        result = subprocess.run([args.monitor.resolve(), ram, '--capture'],
-                                capture_output=True, timeout=args.timeout)
+        # Keep an independent fallback in the monitor, past our deadline.
+        result = subprocess.run([args.monitor.resolve(), ram, '--capture', str(math.ceil(timeout) + 5)],
+                                capture_output=True, timeout=timeout)
+        monitor_code = result.returncode
         stem.with_suffix('.monitor-stderr').write_bytes(result.stderr)
         if result.returncode:
             stem.with_suffix('.monitor').write_bytes(result.stdout)
-            status = 'crashed'
+            timed_out = monitor_code == 124 or (hasattr(signal, 'SIGALRM') and
+                                               monitor_code == -signal.SIGALRM)
+            status = 'timeout' if timed_out else 'crashed'
         else:
             header, code, out, err = capture(result.stdout)
             out, xml = split_xml(out)
@@ -130,7 +162,8 @@ def run_group(args, ram, stem, image, name, cases):
     if rows is None:
         rows = [dict(case=case, status=status if len(cases) == 1 else 'incomplete_chunk',
                      messages=[status], seconds=seconds) for case in cases]
-    return [dict(row, suite=name, code=code, log_stem=stem.name, process_seconds=seconds,
+    return [dict(row, suite=name, code=code, monitor_code=monitor_code, timeout=timeout,
+                 log_stem=stem.name, process_seconds=seconds,
                  chunk_cases=len(cases)) for row in rows]
 
 
@@ -140,8 +173,10 @@ def main():
         parser.add_argument('--' + key, type=Path, required=True)
     parser.add_argument('--backend', choices=['hvf', 'kvm', 'whpx'], required=True)
     parser.add_argument('--suite', action='append')
+    parser.add_argument('--exec-file', action='append', default=[], metavar='/GUEST=HOST')
+    parser.add_argument('--suite-timeout', action='append', default=[], metavar='SUITE=SECONDS')
     parser.add_argument('--chunk-size', type=int, default=1)
-    parser.add_argument('--timeout', type=int, default=30, help='wall seconds per VM')
+    parser.add_argument('--timeout', type=int, default=30, help='base wall seconds per case')
     parser.add_argument('--memory-mib', type=int, required=True)
     args = parser.parse_args()
     if min(args.chunk_size, args.timeout, args.memory_mib) < 1:
@@ -158,7 +193,14 @@ def main():
     with args.kernel.open('rb') as stream:
         machine = stream.read(20)[18:]
     suites = select(reference, args.suite, args.binaries, machine)
-    root = filesystem(args.rootfs)
+    args.suite_timeouts = {}
+    for entry in args.suite_timeout:
+        name, _, value = entry.partition('=')
+        if (name not in {s['name'] for s in suites} or name in args.suite_timeouts or
+                not value.isdecimal() or int(value) < 1):
+            parser.error('provide one positive timeout per selected suite')
+        args.suite_timeouts[name] = int(value)
+    root, extra = add_executables(filesystem(args.rootfs), args.exec_file)
     helpers = sorted(p for p in (args.binaries / 'runfiles').rglob('*') if p.is_file())
     if any(s['name'] in PEER_SUITES for s in suites):
         helpers.append(args.binaries / 'peer-fixture')
@@ -181,7 +223,8 @@ def main():
         upstream=reference.get('upstream'), reference_sha256=digest(args.reference),
         runtime_sha256=digest(args.kernel), runner_sha256=digest(args.monitor),
         harness_sha256=digest(Path(__file__)),
-        rootfs_sha256=digest(args.rootfs), helper_sha256=hashes,
+        rootfs_sha256=digest(args.rootfs), helper_sha256=hashes, extra_files_sha256=extra,
+        suite_timeouts=args.suite_timeouts, upstream_wait_timeouts=UPSTREAM_WAIT_TIMEOUTS,
         memory_mib=args.memory_mib, timeout=args.timeout, chunk_size=args.chunk_size,
         test_on_gvisor=False, process_context='pid2', fresh_vm=True,
         fixture_limits=['no host PTY or external networking fixture']))

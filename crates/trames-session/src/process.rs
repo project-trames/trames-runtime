@@ -3176,7 +3176,7 @@ impl<C: Cpu> Kernel<C> {
                     None,
                 )
             }
-        } else if matches!(number, 200 | 202 | 203 | 242) {
+        } else if trames_linux::DirectSyscalls::retained_socket_control(number) {
             trames_linux::DirectSyscalls::default()
                 .with_resources(p.linux.vfs.descriptor_factory())
                 .start_owned_socket_control(

@@ -4,6 +4,20 @@
 #define LOW_RAM (UINT64_C(3) << 30)
 #define HIGH_IPA (UINT64_C(4) << 30)
 #define BOARD_LAYOUT UINT64_C(0x54524d534d454d32)
+// --capture [seconds]. Preserve each standalone monitor's default,
+// but let a supervising runner provide the actual workload deadline.
+// A zero return rejects empty, signed, fractional and overflowing inputs.
+static unsigned session_seconds(const char *s) {
+    unsigned seconds = 0;
+    for (; *s; ++s) {
+        if (*s < '0' || *s > '9') return 0;
+        unsigned digit = (unsigned)(*s - '0');
+        if (seconds > (UINT32_MAX - digit) / 10) return 0;
+        seconds = seconds * 10 + digit;
+    }
+    return seconds;
+}
+
 static size_t low_bytes(size_t ram) { return ram < LOW_RAM ? ram : LOW_RAM; }
 
 static int valid_prefix(const uint64_t *h, size_t size) {

@@ -113,10 +113,11 @@ struct watchdog {
     WHV_PARTITION_HANDLE vm;
     UINT32 count;
     HANDLE done;
+    DWORD milliseconds;
 };
 static DWORD WINAPI watch_session(void *arg) {
     struct watchdog *w = arg;
-    if (WaitForSingleObject(w->done, SESSION_WATCHDOG_MS) == WAIT_OBJECT_0) return 0;
+    if (WaitForSingleObject(w->done, w->milliseconds) == WAIT_OBJECT_0) return 0;
     const WHV_REGISTER_NAME regs[] = {
         WHvX64RegisterRip, WHvX64RegisterRsp, WHvX64RegisterRflags, WHvRegisterInternalActivityState,
     };
@@ -133,7 +134,9 @@ static DWORD WINAPI watch_session(void *arg) {
 #endif
 
 int main(int argc, char **argv) {
-    int session = argc == 3 && strcmp(argv[2], "--capture") == 0;
+    int session = (argc == 3 || argc == 4) && strcmp(argv[2], "--capture") == 0;
+    unsigned seconds = argc == 4 ? session_seconds(argv[3]) : 0;
+    if (argc == 4 && !seconds) return 2;
     if (!session && argc != 2) return 2;
     if (session && _setmode(_fileno(stdout), _O_BINARY) == -1) return 2;
     FILE *image = NULL;
@@ -201,7 +204,8 @@ int main(int argc, char **argv) {
     set_epoch(ram);
     if (session) session_epoch(ram);
 #ifdef SESSION_WATCHDOG_MS
-    struct watchdog watch = {vm, count, NULL};
+    if (seconds > (INFINITE - 1) / 1000) return 2;
+    struct watchdog watch = {vm, count, NULL, seconds ? seconds * 1000 : SESSION_WATCHDOG_MS};
     HANDLE watcher = NULL;
     if (session) {
         watch.done = CreateEvent(NULL, TRUE, FALSE, NULL);

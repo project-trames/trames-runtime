@@ -252,21 +252,23 @@ impl<T: AfterUnlock> FabricState<T> {
         let _scope = Scope::begin(self.0.admit_on(signal)?.write());
         Ok(f())
     }
-    /// Keep custody, never a borrow, between the steps of one synchronous
-    /// operation. Guest entry first obtains nonblocking admission. Hosted
-    /// callers can also enter directly. The outer scope delivers all wakes.
+    /// Keep custody, never a borrow, between steps of a synchronous
+    /// transaction. The protocol driver and resumable calls still use
+    /// borrow_on / with_admission. Socket helpers and final close also
+    /// run outside a driver turn and can race it on another CPU. Only
+    /// wait for the fabric owner, never for packet readiness or I/O.
     #[must_use]
     pub fn transaction(&self) -> impl Drop + '_
     where
         T: 'static,
     {
-        Scope::begin(self.0.write_owned())
+        Scope::begin(self.0.write_owned_control())
     }
     pub fn borrow(&self) -> FabricGuard<'_, T> {
-        FabricGuard(Some(self.0.borrow_mut()))
+        FabricGuard(Some(self.0.borrow_mut_control()))
     }
     pub fn borrow_mut(&self) -> FabricGuard<'_, T> {
-        FabricGuard(Some(self.0.borrow_mut()))
+        FabricGuard(Some(self.0.borrow_mut_control()))
     }
 }
 

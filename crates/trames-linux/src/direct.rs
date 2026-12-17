@@ -1028,6 +1028,16 @@ impl DirectSyscalls {
         let id = [c.uid, c.euid, c.gid, c.egid][(number - 174) as usize];
         Some(c.local_id(number >= 176, id) as u64)
     }
+    /// A synchronous worker has no place to retain an admission waiter.
+    /// Resident endpoints therefore use the retained path for every control
+    /// operation, including listen and shutdown without user buffers.
+    pub fn retained_socket_control(number: u32) -> bool {
+        if cfg!(target_os = "none") {
+            crate::network::control_number(number)
+        } else {
+            matches!(number, 200 | 202 | 203 | 242)
+        }
+    }
     pub fn supports_socket_control(&self, number: u32) -> bool {
         (crate::network::control_number(number) || ip_message::number(number))
             && self.resources.is_some()
@@ -1047,9 +1057,10 @@ impl DirectSyscalls {
         a: [u64; 6],
         memory: &mut impl CpuMemory,
     ) -> Option<Result<u64, Errno>> {
-        if memory.async_faults_possible()
-            && self.resources.is_some()
-            && matches!(number, 200 | 202..=205 | 208 | 209 | 242)
+        if self.resources.is_some()
+            && (cfg!(target_os = "none") && Self::retained_socket_control(number)
+                || memory.async_faults_possible()
+                    && matches!(number, 200 | 202..=205 | 208 | 209 | 242))
         {
             return None;
         }

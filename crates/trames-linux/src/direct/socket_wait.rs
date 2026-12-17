@@ -41,6 +41,8 @@ struct AcceptedOutput {
     peer: Vec<u8>,
     copies: crate::copy_replay::Replay,
 }
+#[cfg(any(target_os = "none", test))]
+mod admission;
 impl RetainedSocket {
     pub(super) fn path_error(&self) -> bool {
         matches!(self.number, 200 | 203)
@@ -169,11 +171,16 @@ impl RetainedSocket {
     }
     pub(super) fn uring_attempt(
         &mut self,
+        _wait: &mut Option<Arc<trames_memory::PageWait>>,
         memory: &mut impl CpuMemory,
         paths: Option<&trames_vfs::PathQueries>,
     ) -> Option<Result<u64, Errno>> {
         if matches!(&self.socket, Control::Unix { .. }) && matches!(self.number, 206 | 207) {
             return None;
+        }
+        #[cfg(target_os = "none")]
+        if let Some(turn) = self.turn() {
+            return turn.uring(_wait, || self.attempt(memory, paths));
         }
         self.attempt(memory, paths)
     }
@@ -728,7 +735,8 @@ impl DirectSyscalls {
         args: [u64; 6],
         memory: &impl CpuMemory,
     ) -> Option<Result<RetainedSocket, Errno>> {
-        if !(matches!(number, 200..=203 | 208 | 242)
+        if !(Self::retained_socket_control(number)
+            || matches!(number, 201 | 208)
             || ip_message::number(number)
             || memory.async_faults_possible() && matches!(number, 204 | 205 | 208 | 209))
             || !self.supports_socket_control(number)
@@ -744,7 +752,8 @@ impl DirectSyscalls {
         let accepted = factory.socket_control_operation(args[0] as u32)?;
         let accepted = match accepted {
             Ok(trames_vfs::SocketControlOperation::Network(_))
-                if number == 201 || number == 208 && !memory.async_faults_possible() =>
+                if !cfg!(target_os = "none")
+                    && (number == 201 || number == 208 && !memory.async_faults_possible()) =>
             {
                 return None
             }
@@ -806,7 +815,9 @@ impl DirectSyscalls {
                 post_sync: None,
                 pathname: None,
                 transition: None,
-                preparing: (memory.async_faults_possible() || number == 208).then(Arc::default),
+                preparing: (memory.async_faults_possible()
+                    || matches!(number, 204 | 205 | 208 | 209))
+                .then(Arc::default),
             })
         })())
     }
@@ -829,6 +840,14 @@ impl DirectSyscalls {
         IoAttempt::Complete(result)
     }
     fn socket_wait(&self, call: RetainedSocket, pid: u32, target: &Weak<dyn IoWake>) -> PendingIo {
+        self.socket_pending(call, IoSignal::new(pid, target.clone()), target)
+    }
+    fn socket_pending(
+        &self,
+        call: RetainedSocket,
+        signal: Arc<IoSignal>,
+        target: &Weak<dyn IoWake>,
+    ) -> PendingIo {
         PendingIo {
             process_vm: None,
             binder: None,
@@ -837,7 +856,7 @@ impl DirectSyscalls {
             number: call.number,
             args: call.args,
             deadline: call.deadline,
-            signal: IoSignal::new(pid, target.clone()),
+            signal,
             retained_socket: Some(call),
             retained_byte: None,
             native_tcp: None,
@@ -858,39 +877,55 @@ impl DirectSyscalls {
             target: target.clone(),
         }
     }
-    pub fn start_retained_socket(
+    fn first_socket_attempt(
         &self,
         mut call: RetainedSocket,
         memory: &mut impl CpuMemory,
         pid: u32,
         target: &Weak<dyn IoWake>,
-    ) -> IoAttempt {
-        let Some(result) = call.attempt(memory, self.paths.as_ref()) else {
-            return self.socket_path_work(call, memory, pid, target);
+    ) -> Result<(RetainedSocket, Result<u64, Errno>), IoAttempt> {
+        #[cfg(target_os = "none")]
+        let attempt = if let Some(turn) = call.turn() {
+            let signal = IoSignal::new(pid, target.clone());
+            match turn.enter(&signal, || call.attempt(memory, self.paths.as_ref())) {
+                Ok(result) => result,
+                Err(binding) => {
+                    let pending = self.socket_pending(call, signal, target);
+                    return Err(admission::blocked(pending, binding));
+                }
+            }
+        } else {
+            call.attempt(memory, self.paths.as_ref())
+        };
+        #[cfg(not(target_os = "none"))]
+        let attempt = call.attempt(memory, self.paths.as_ref());
+        let Some(result) = attempt else {
+            return Err(self.socket_path_work(call, memory, pid, target));
         };
         if let Some(fault) = call.take_fault() {
-            return self.park_socket_page(call, fault, pid, target);
+            return Err(self.park_socket_page(call, fault, pid, target));
         }
+        Ok((call, result))
+    }
+    pub fn start_retained_socket(
+        &self,
+        call: RetainedSocket,
+        memory: &mut impl CpuMemory,
+        pid: u32,
+        target: &Weak<dyn IoWake>,
+    ) -> IoAttempt {
+        let (call, result) = match self.first_socket_attempt(call, memory, pid, target) {
+            Ok(done) => done,
+            Err(attempt) => return attempt,
+        };
         if call.pipe_signal() {
             return IoAttempt::SocketCheckpoint(call);
         }
         if !call.waits(&result) {
             return self.finish_socket_attempt(call, result, memory, pid, target);
         }
-        let mut pending = self.socket_wait(call, pid, target);
-        match self.arm_socket(&mut pending) {
-            Ok(true) => {}
-            Ok(false) => {
-                return IoAttempt::SocketCheckpoint(pending.retained_socket.take().unwrap())
-            }
-            Err(error) => {
-                return match self.retry_socket(pending, memory) {
-                    IoAttempt::Blocked(_) => IoAttempt::HostError(error),
-                    result => result,
-                }
-            }
-        }
-        self.retry_socket(pending, memory)
+        let pending = self.socket_wait(call, pid, target);
+        self.resume_socket(pending, memory)
     }
     fn arm_socket(&self, pending: &mut PendingIo) -> trames_shared::io::Result<bool> {
         let call = pending.retained_socket.as_ref().unwrap();
@@ -942,10 +977,30 @@ impl DirectSyscalls {
     }
     pub(super) fn resume_socket(
         &self,
-        mut pending: PendingIo,
+        pending: PendingIo,
         memory: &mut impl CpuMemory,
     ) -> IoAttempt {
         pending.signal.reset();
+        #[cfg(target_os = "none")]
+        if let Some(turn) = pending.retained_socket.as_ref().unwrap().turn() {
+            // Subscribe and perform the deciding retry under the same
+            // admission. Release every permit before returning to the executor.
+            let signal = pending.signal.clone();
+            let mut saved = Some(pending);
+            return match turn.enter(&signal, || {
+                self.armed_socket_attempt(saved.take().unwrap(), memory)
+            }) {
+                Ok(result) => result,
+                Err(binding) => admission::blocked(saved.unwrap(), binding),
+            };
+        }
+        self.armed_socket_attempt(pending, memory)
+    }
+    fn armed_socket_attempt(
+        &self,
+        mut pending: PendingIo,
+        memory: &mut impl CpuMemory,
+    ) -> IoAttempt {
         match self.arm_socket(&mut pending) {
             Ok(true) => {}
             Ok(false) => {
@@ -1059,17 +1114,15 @@ impl DirectSyscalls {
     }
     pub fn retry_owned_socket(
         &self,
-        mut call: RetainedSocket,
+        call: RetainedSocket,
         memory: &mut impl CpuMemory,
         pid: u32,
         target: &Weak<dyn IoWake>,
     ) -> IoAttempt {
-        let Some(result) = call.attempt(memory, self.paths.as_ref()) else {
-            return self.socket_path_work(call, memory, pid, target);
+        let (call, result) = match self.first_socket_attempt(call, memory, pid, target) {
+            Ok(done) => done,
+            Err(attempt) => return attempt,
         };
-        if let Some(fault) = call.take_fault() {
-            return self.park_socket_page(call, fault, pid, target);
-        }
         if !call.waits(&result) {
             return self.finish_socket_attempt(call, result, memory, pid, target);
         }

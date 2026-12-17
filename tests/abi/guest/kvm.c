@@ -119,9 +119,11 @@ static void *execute(void *arg) {
 static uint32_t result_of(struct processor *p);
 
 int main(int argc, char **argv) {
-    int session = argc == 3 && strcmp(argv[2], "--capture") == 0;
+    int session = (argc == 3 || argc == 4) && strcmp(argv[2], "--capture") == 0;
+    unsigned seconds = argc == 4 ? session_seconds(argv[3]) : 0;
+    if (argc == 4 && !seconds) return 2;
     if (!session && argc != 2) return 2;
-    alarm(session ? 25 : 5);
+    alarm(seconds ? seconds : (session ? 25 : 5));
     FILE *image = fopen(argv[1], "rb");
     size_t size = session ? session_size(image, DIRECT_LIMIT) : RAM;
     if (!size) return 2;

@@ -35,6 +35,25 @@ struct State<T> {
     value: ReentrantMutex<RefCell<T>>,
     ready: Arc<Readiness>,
 }
+impl<T> State<T> {
+    // Synchronous control paths such as final endpoint retirement cannot
+    // return a continuation. Wait only for another executor, never for a
+    // conflicting RefCell borrow held on this same stack.
+    fn control_lock(&self) -> ReentrantMutexGuard<'_, RefCell<T>> {
+        #[cfg(feature = "hosted")]
+        {
+            self.value.lock()
+        }
+        #[cfg(not(feature = "hosted"))]
+        {
+            self.value.try_lock().unwrap_or_else(|| {
+                crate::sync::wait_control(|signal| {
+                    try_or_wait(|| self.value.try_lock(), || self.ready.subscribe(signal))
+                })
+            })
+        }
+    }
+}
 pub struct Custody<T>(Arc<State<T>>);
 pub struct WeakCustody<T>(alloc::sync::Weak<State<T>>);
 impl<T> WeakCustody<T> {
@@ -107,7 +126,17 @@ impl<T> Custody<T> {
         )
     }
     pub fn borrow_mut(&self) -> CustodyWrite<'_, T> {
-        let guard = self.0.value.lock();
+        self.write_guard(self.0.value.lock())
+    }
+    /// Only for synchronous state transitions that cannot park or call out.
+    /// Use borrow_mut_on for operations that can give up the execution slot.
+    pub fn borrow_mut_control(&self) -> CustodyWrite<'_, T> {
+        self.write_guard(self.0.control_lock())
+    }
+    fn write_guard<'a>(
+        &'a self,
+        guard: ReentrantMutexGuard<'a, RefCell<T>>,
+    ) -> CustodyWrite<'a, T> {
         // SAFETY: same lock/RefCell/drop ordering as borrow().
         let value = unsafe { &*self.0.value.data_ptr() }.borrow_mut();
         CustodyWrite {
@@ -120,12 +149,15 @@ impl<T> Custody<T> {
     }
 }
 impl<T: 'static> Custody<T> {
-    fn lock(&self) -> OwnedUnlock<T> {
+    fn lock(
+        &self,
+        acquire: impl FnOnce(&State<T>) -> ReentrantMutexGuard<'_, RefCell<T>>,
+    ) -> OwnedUnlock<T> {
         // SAFETY: OwnedUnlock retains this exact stable allocation. Its private
         // guard drops before the retained owner; neither escapes independently.
         let state = unsafe { &*Arc::as_ptr(&self.0) };
         OwnedUnlock {
-            guard: Some(state.value.lock()),
+            guard: Some(acquire(state)),
             owner: Some(self.clone()),
         }
     }
@@ -148,7 +180,7 @@ impl<T: 'static> Custody<T> {
         try_or_wait(|| self.try_admit(), || self.subscribe(signal))
     }
     pub fn read_owned(&self) -> OwnedRead<T> {
-        let unlock = self.lock();
+        let unlock = self.lock(|state| state.value.lock());
         // SAFETY: unlock owns the stable allocation and the lock. Ref remains
         // private, drops first, and preserves reentrant RefCell exclusion.
         let value = unsafe { &*self.0.value.data_ptr() }.borrow();
@@ -157,8 +189,13 @@ impl<T: 'static> Custody<T> {
             _unlock: unlock,
         }
     }
+    /// Same restrictions as borrow_mut_control. A nested synchronous
+    /// operation may keep the permit between steps, never across a yield.
+    pub fn write_owned_control(&self) -> OwnedWrite<T> {
+        Admission(self.lock(State::control_lock)).write()
+    }
     pub fn write_owned(&self) -> OwnedWrite<T> {
-        Admission(self.lock()).write()
+        Admission(self.lock(|state| state.value.lock())).write()
     }
 }
 

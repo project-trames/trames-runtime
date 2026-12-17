@@ -3,6 +3,45 @@ use super::*;
 use std::sync::Barrier;
 
 #[test]
+fn revision_observers_do_not_contend_with_packet_processing_or_bypass_control_admission() {
+    struct Wake;
+    impl trames_shared::IoWake for Wake {
+        fn wake_io(&self, _: &Arc<trames_shared::IoSignal>) {}
+    }
+    let owner: Arc<dyn trames_shared::IoWake> = Arc::new(Wake);
+    let holder = trames_shared::IoSignal::new(1, Arc::downgrade(&owner));
+    let waiting = trames_shared::IoSignal::new(2, Arc::downgrade(&owner));
+    let fabric = Fabric::new().unwrap();
+    let net = Network::virtual_network(&fabric, 2, NetworkMode::Loopback).unwrap();
+    let socket = net.socket(2, 2, 0).unwrap();
+    let expected = socket.wait_revision();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let subscription = fabric
+            .with_admission(&holder, || {
+                scope.spawn(|| {
+                    let revision = socket.wait_revision();
+                    let pending = socket
+                        .with_control(&waiting, |_| panic!("concurrent packet mutation"))
+                        .err()
+                        .unwrap();
+                    tx.send((revision, pending)).unwrap();
+                });
+                let (revision, pending) =
+                    rx.recv_timeout(core::time::Duration::from_secs(3)).unwrap();
+                assert_eq!(revision, expected);
+                assert!(!waiting.ready());
+                pending
+            })
+            .ok()
+            .unwrap();
+        assert!(waiting.ready());
+        drop(subscription);
+    });
+    assert!(socket.with_control(&waiting, |_| ()).is_ok());
+}
+
+#[test]
 fn dns_reply_wakes_the_retained_native_wait_without_polling_or_a_guest_tick() {
     for (kind, connected) in [(2, false), (2, true), (1, true)] {
         let network = Network::new(NetworkMode::Outbound);

@@ -52,7 +52,10 @@ fn tcp_errno(failure: tcp::Failure) -> u32 {
 pub use trames_kernel_net::transport::{LinkStats, NetworkInfo, NetworkStats};
 const BUFFER: usize = 65536;
 #[derive(Clone)]
-pub struct Fabric(FabricState<Inner>);
+// Reading an event-source revision must not open a packet transaction.
+// Only the fabric owner writes the counter. It is a hint for rearming,
+// never a publication channel for socket state.
+pub struct Fabric(FabricState<Inner>, Arc<Cell<u64>>);
 pub(crate) struct ProtocolSnapshot {
     pub external: Option<LinkWait>,
     pub deadline: Option<Instant>,
@@ -85,7 +88,7 @@ struct Inner {
     drop_every: u32,
     corrupt_every: u32,
     external: Option<link::External>,
-    revision: u64,
+    revision: Arc<Cell<u64>>,
 }
 struct DetachedTcp {
     reuse_addr: bool,
@@ -690,7 +693,8 @@ fn make_node(id: u8, now: smoltcp::time::Instant) -> Result<Box<Node>> {
 }
 impl Fabric {
     pub fn new() -> Result<Self> {
-        Ok(Self(FabricState::new(Inner {
+        let revision = Arc::default();
+        let inner = Inner {
             drivers: Vec::new(),
             driver_dirty: false,
             driver_maintenance: false,
@@ -707,8 +711,9 @@ impl Fabric {
             drop_every: 0,
             corrupt_every: 0,
             external: None,
-            revision: 0,
-        })))
+            revision: Arc::clone(&revision),
+        };
+        Ok(Self(FabricState::new(inner), revision))
     }
     /// Attach a trusted host-provided uplink without filesystem discovery.
     /// NAT policy belongs to the attachment, independent of L2 transport.
@@ -861,7 +866,7 @@ impl Fabric {
         Ok(())
     }
     pub(super) fn revision(&self) -> u64 {
-        self.0.borrow().revision
+        self.1.get()
     }
     /// Explicit trusted native service mapping; never callable by a guest syscall.
     pub fn map_host_ip(&self, virtual_ip: IpAddr, host_ip: IpAddr) -> Result<()> {
@@ -1081,7 +1086,7 @@ impl Inner {
     }
 
     fn uplink_changed(&mut self) {
-        self.revision = self.revision.wrapping_add(1);
+        self.revision.set(self.revision.get().wrapping_add(1));
         self.driver_dirty = true;
     }
     fn now(&self) -> smoltcp::time::Instant {
@@ -1590,7 +1595,7 @@ impl Inner {
             }
         }
         if dns_waiting != self.gateway.dns_active() {
-            self.revision = self.revision.wrapping_add(1);
+            self.revision.set(self.revision.get().wrapping_add(1));
         }
     }
 }
