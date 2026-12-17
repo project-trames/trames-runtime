@@ -305,7 +305,7 @@ impl Gateway {
                     return false;
                 }
                 let owner = self.owner(nodes, key, tuple, 1);
-                if owner.strong_count() == 0 {
+                if !nodes.get(&key).is_some_and(|n| n.owns_flow(&owner)) {
                     return false;
                 }
                 let actual = SocketAddr::new(
@@ -441,7 +441,12 @@ impl Gateway {
         );
         self.node.port.tx.push_back((bytes, None, 0));
     }
-    pub fn publish(&mut self, host: SocketAddr, guest: SocketAddr, kind: u32) -> Result<()> {
+    pub fn publish(
+        &mut self,
+        host: SocketAddr,
+        guest: SocketAddr,
+        kind: u32,
+    ) -> Result<SocketAddr> {
         if ![1, 2].contains(&kind) || host.is_ipv4() != guest.is_ipv4() {
             return Err(NetError(22));
         }
@@ -460,6 +465,11 @@ impl Gateway {
         if kind == 1 {
             native.listen(self.ports.settings.listen_backlog(u32::MAX))?;
         }
+        let bound = if host.port() == 0 {
+            native.local_addr()?
+        } else {
+            host
+        };
         self.published.try_reserve(1).map_err(|_| NetError(105))?;
         self.published.push(Published {
             native,
@@ -467,7 +477,7 @@ impl Gateway {
             kind,
             peers: HashMap::default(),
         });
-        Ok(())
+        Ok(bound)
     }
     pub fn unpublish(&mut self, host: SocketAddr, kind: u32) -> Result<()> {
         let index = self
@@ -633,6 +643,14 @@ impl Gateway {
         self.routed.retain(|_, r| {
             nodes.contains_key(&r.node) && r.last.elapsed() < Duration::from_secs(600)
         });
+        // Native lifetime and readiness decisions below must see this turn's
+        // ingress. A reset, a FIN, or a single published UDP reply may be
+        // the last event on an otherwise idle link.
+        if !self.node.port.rx.is_empty() {
+            self.node
+                .iface
+                .poll(now, &mut self.node.port, &mut self.node.sockets);
+        }
         self.reap_peers(None);
         self.service_published(nodes);
         self.icmp_service(nodes);
@@ -642,9 +660,9 @@ impl Gateway {
             // A live guest socket may be idle or hold a closed receive window
             // while unpacking a large response. Its lifetime belongs to the
             // socket/protocol, not a gateway activity timer. Bound only orphans.
-            if !nodes.contains_key(&flow.node)
-                || (flow.owner.strong_count() == 0 && flow.last.elapsed() > Duration::from_secs(30))
-            {
+            if nodes.get(&flow.node).is_none_or(|n| {
+                !n.owns_flow(&flow.owner) && flow.last.elapsed() > Duration::from_secs(30)
+            }) {
                 gone.push(index);
                 continue;
             }
@@ -840,7 +858,7 @@ impl Gateway {
                         continue;
                     }
                     let owner = self.owner(nodes, node, tuple, 2);
-                    if owner.strong_count() == 0 {
+                    if !nodes.get(&node).is_some_and(|n| n.owns_flow(&owner)) {
                         continue;
                     }
                     let actual = SocketAddr::new(
@@ -891,8 +909,7 @@ impl Gateway {
             }
         }
         self.udp.retain_mut(|f| {
-            if !nodes.contains_key(&f.node)
-                || f.owner.strong_count() == 0
+            if !nodes.get(&f.node).is_some_and(|n| n.owns_flow(&f.owner))
                 || f.last.elapsed() >= UDP_IDLE
             {
                 return false;

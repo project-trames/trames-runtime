@@ -206,6 +206,9 @@ impl<K: Copy + Ord, V> Ordered<K, V> {
     pub fn iter(&self) -> Entries<'_, K, V> {
         self.range(..)
     }
+    pub fn values(&self) -> impl DoubleEndedIterator<Item = &V> {
+        self.iter().map(|(_, value)| value)
+    }
     pub fn range(&self, bounds: impl RangeBounds<K>) -> Entries<'_, K, V> {
         Entries {
             index: self,
@@ -425,6 +428,8 @@ mod tests {
         }
         assert!(tree.root.is_none());
         assert!(snapshot.iter().eq(&oracle));
+        assert!(snapshot.values().eq(oracle.values()));
+        assert!(snapshot.values().rev().eq(oracle.values().rev()));
     }
     #[test]
     fn composite_keys_cross_leaf_boundaries_without_arithmetic_successors() {

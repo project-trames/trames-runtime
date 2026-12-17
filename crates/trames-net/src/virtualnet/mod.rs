@@ -8,7 +8,11 @@ use core::ops::Deref;
 use trames_shared::prelude::*;
 #[cfg(not(target_os = "none"))]
 mod discovery;
+#[cfg(not(target_os = "none"))]
+mod endpoint;
 mod ethernet;
+#[cfg(not(target_os = "none"))]
+pub use endpoint::EthernetGateway;
 mod multicast;
 #[cfg(not(target_os = "none"))]
 mod wire;
@@ -171,6 +175,10 @@ impl TcpBindBucket {
 }
 
 struct Node {
+    // Only a private EthernetGateway can grant a whole network node to a VM.
+    // Ordinary fabric nodes always require a registered socket for egress.
+    #[cfg(not(target_os = "none"))]
+    packet_endpoint: bool,
     tcp_binds: BTreeMap<u16, TcpBindBucket>,
     udp_bind_order: u64,
     udp_readers: BTreeMap<u64, Arc<trames_shared::Readiness>>,
@@ -196,6 +204,15 @@ struct Node {
     configuration_lo: bool,
 }
 impl Node {
+    fn packet_endpoint(&self) -> bool {
+        #[cfg(not(target_os = "none"))]
+        return self.packet_endpoint;
+        #[cfg(target_os = "none")]
+        false
+    }
+    fn owns_flow(&self, socket: &Weak<SocketMeta>) -> bool {
+        socket.strong_count() != 0 || self.packet_endpoint()
+    }
     fn fragment_deadline(&self) -> Option<Instant> {
         [&self.port, &self.filter_rx, &self.gateway_rx]
             .into_iter()
@@ -666,6 +683,8 @@ fn make_node(id: u8, now: smoltcp::time::Instant) -> Result<Box<Node>> {
         iface.set_any_ip(true);
     }
     Ok(Box::new(Node {
+        #[cfg(not(target_os = "none"))]
+        packet_endpoint: false,
         tcp_binds: BTreeMap::new(),
         udp_bind_order: 0,
         udp_readers: BTreeMap::new(),
@@ -844,15 +863,18 @@ impl Fabric {
         self.0.borrow().external.as_ref().map(|e| e.waiter())
     }
     pub fn publish(&self, host: SocketAddr, guest: SocketAddr, kind: u32) -> Result<()> {
+        self.publish_bound(host, guest, kind).map(|_| ())
+    }
+    fn publish_bound(&self, host: SocketAddr, guest: SocketAddr, kind: u32) -> Result<SocketAddr> {
         let mut i = self.0.borrow_mut();
-        i.gateway.publish(host, guest, kind)?;
+        let bound = i.gateway.publish(host, guest, kind)?;
         i.uplink_changed();
         let wake = i.external.as_ref().map(|link| link.waiter());
         drop(i);
         if let Some(wait) = wake {
             wait.wake();
         }
-        Ok(())
+        Ok(bound)
     }
     pub fn unpublish(&self, host: SocketAddr, kind: u32) -> Result<()> {
         let mut i = self.0.borrow_mut();
@@ -1149,6 +1171,11 @@ impl Inner {
                     || node.next_poll.is_some_and(|d| d <= now);
                 if poll {
                     node.dirty = false;
+                    // A remote stack consumes its own IP receive queue. Polling
+                    // the empty host interface here would send spurious resets.
+                    if node.packet_endpoint() {
+                        continue;
+                    }
                     node.iface.poll(now, &mut node.port, &mut node.sockets);
                     node.next_poll = node.iface.poll_at(now, &node.sockets);
                     #[cfg(test)]

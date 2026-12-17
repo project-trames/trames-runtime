@@ -22,7 +22,7 @@ pub(crate) use egress::ready_many;
 #[cfg(target_os = "none")]
 use egress::Projected as Endpoint;
 #[cfg(not(target_os = "none"))]
-pub(crate) use host_wait::wait_with_fds;
+pub(crate) use host_wait::{wait_with_fds, wait_with_link};
 #[cfg(target_vendor = "apple")]
 mod urgent;
 pub use control::DirectControl;

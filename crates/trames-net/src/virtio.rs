@@ -170,7 +170,7 @@ impl Nic {
         signal: Arc<LinkSignal>,
         kick: fn(u16),
     ) -> Option<Self> {
-        if base == 0 || base % PAGE != 0 || dma % PAGE as u64 != 0 {
+        if base == 0 || !base.is_multiple_of(PAGE) || !dma.is_multiple_of(PAGE as u64) {
             return None;
         }
         base.checked_add(layout.bytes())?;

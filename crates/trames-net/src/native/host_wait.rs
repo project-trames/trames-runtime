@@ -7,8 +7,20 @@ use super::*;
 pub fn wait_with_fds(
     sockets: &[(Arc<Socket>, u16)],
     extra: &[trames_platform::fd::BorrowedFd<'_>],
-    mut timeout: Duration,
+    timeout: Duration,
 ) -> Result<()> {
+    wait_with_link(sockets, extra, None, None, timeout).map(|_| ())
+}
+
+// The frame stream shares the same wait as native flows and resolver
+// notifications. Request writable events only during actual backpressure.
+pub(crate) fn wait_with_link(
+    sockets: &[(Arc<Socket>, u16)],
+    extra: &[BorrowedFd<'_>],
+    link: Option<(BorrowedFd<'_>, bool)>,
+    shutdown: Option<BorrowedFd<'_>>,
+    mut timeout: Duration,
+) -> Result<bool> {
     let mut notifications = Vec::new();
     let mut unique: Vec<(&Socket, u16)> = Vec::new();
     let mut positions = trames_shared::collections::HashMap::default();
@@ -66,13 +78,28 @@ pub fn wait_with_fds(
         }
     }
     fds.extend(extra.iter().map(|fd| PollFd::new(*fd, PollFlags::POLLIN)));
+    if let Some((fd, writing)) = link {
+        let mut flags = PollFlags::POLLIN;
+        if writing {
+            flags |= PollFlags::POLLOUT;
+        }
+        fds.push(PollFd::new(fd, flags));
+    }
     for signal in &notifications {
         let receiver = signal.receiver().map_err(from_io)?;
         fds.push(PollFd::new(receiver.as_fd(), PollFlags::POLLIN));
     }
+    let shutdown_slot = fds.len();
+    if let Some(fd) = shutdown {
+        fds.push(PollFd::new(fd, PollFlags::POLLIN));
+    }
     let timeout = PollTimeout::try_from(timeout).map_err(|_| NetError(22))?;
     match poll(&mut fds, timeout) {
-        Ok(_) | Err(HostErrno::EINTR) => Ok(()),
+        Ok(_) => Ok(fds
+            .get(shutdown_slot)
+            .and_then(|fd| fd.revents())
+            .is_some_and(|events| !events.is_empty())),
+        Err(HostErrno::EINTR) => Ok(false),
         Err(error) => Err(from_errno(error)),
     }
 }

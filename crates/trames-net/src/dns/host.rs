@@ -70,6 +70,38 @@ fn resolve_records(question: &Question) -> Response {
     packet.truncate(size as usize);
     Response::Wire(packet)
 }
+// A name may have addresses in only one family. SERVFAIL makes musl
+// retry both questions and can discard a successful answer for its peer.
+#[cfg(unix)]
+fn address_error(code: i32) -> u8 {
+    use nix::libc;
+    match code {
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        libc::EAI_NODATA => 0,
+        // EAI_ADDRFAMILY is not exported by the libc crate. These are
+        // the host netdb.h values for a name without this address family.
+        #[cfg(target_os = "linux")]
+        -9 => 0,
+        #[cfg(any(target_vendor = "apple", target_os = "android"))]
+        1 => 0,
+        libc::EAI_NONAME => 3,
+        _ => 2,
+    }
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "android", target_vendor = "apple")
+))]
+#[test]
+fn missing_address_family_is_nodata_not_a_resolver_failure() {
+    use nix::libc;
+    assert_eq!(address_error(libc::EAI_NODATA), 0);
+    assert_eq!(address_error(libc::EAI_NONAME), 3);
+    assert_eq!(address_error(libc::EAI_AGAIN), 2);
+    assert_eq!(address_error(libc::EAI_FAIL), 2);
+}
+
 // Resolve only the requested family. An A query must not wait for an unrelated
 // AAAA timeout in the host resolver (and vice versa). The blocking call remains
 // on the two bounded workers; guest memory/pointers never enter this API.
@@ -91,7 +123,7 @@ fn resolve(name: &str, kind: u16) -> (Vec<IpAddr>, u8) {
     let mut list = core::ptr::null_mut();
     let code = unsafe { libc::getaddrinfo(name.as_ptr(), core::ptr::null(), &hints, &mut list) };
     if code != 0 {
-        return (vec![], if code == libc::EAI_NONAME { 3 } else { 2 });
+        return (vec![], address_error(code));
     }
     struct Addresses(*mut libc::addrinfo);
     impl Drop for Addresses {

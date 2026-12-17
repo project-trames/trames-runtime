@@ -162,7 +162,7 @@ impl Fragments {
             p[6] = self.protocol;
             p[4..6].copy_from_slice(&(self.received as u16).to_be_bytes());
         }
-        for (_, data) in self.spans.iter() {
+        for data in self.spans.values() {
             p.extend_from_slice(data);
         }
         (p, self.mark)

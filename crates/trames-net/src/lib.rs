@@ -78,6 +78,8 @@ pub use native::{
     TcpLease, TcpPoll, MAX_BUFFER, MAX_TRANSFER, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_OOB, MSG_PEEK,
     MSG_TRUNC,
 };
+#[cfg(not(target_os = "none"))]
+pub use virtualnet::EthernetGateway;
 pub use virtualnet::{ExternalLink, Fabric, LinkStats, LinkWait, NetworkInfo, NetworkStats};
 type Result<T> = core::result::Result<T, NetError>;
 use trames_kernel_net::{linger_bytes, parse_linger};

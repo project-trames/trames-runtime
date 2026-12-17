@@ -1,0 +1,270 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Host end of a point-to-point Ethernet grant. One VM owns one private
+//! fabric node. No guest fd, pointer or socket registry crosses the link.
+use super::*;
+use crate::ethernet::{Frame, Mac};
+use std::io::{self, Read, Write};
+use std::net::TcpStream;
+use trames_platform::fd::{AsFd, BorrowedFd};
+
+const ROUTER: Mac = [2, 0x54, 0x72, 0x61, 0, 1];
+const FRAME: usize = packet::MTU + 14;
+
+/// Native egress and DNS for an explicitly granted Ethernet device. Keep
+/// this object private to the device owner. Dropping it finishes the original
+/// namespace, including outstanding connects, native flows and DNS tickets.
+pub struct EthernetGateway {
+    network: Network,
+    mac: Mac,
+    serial: u32,
+}
+
+impl EthernetGateway {
+    pub fn new(id: u8, mode: NetworkMode) -> Result<Self> {
+        if !matches!(mode, NetworkMode::Outbound | NetworkMode::Full) {
+            return Err(NetError(13));
+        }
+        let fabric = Fabric::new()?;
+        let network = fabric.environment(id, mode)?;
+        fabric
+            .0
+            .borrow_mut()
+            .nodes
+            .get_mut(&network.0.key)
+            .unwrap()
+            .packet_endpoint = true;
+        Ok(Self {
+            network,
+            mac: [2, 0x54, 0x72, 0x61, 0, id],
+            serial: 0,
+        })
+    }
+
+    pub fn info(&self) -> NetworkInfo {
+        self.network.info()
+    }
+    pub fn stats(&self) -> NetworkStats {
+        self.network.0.fabric.stats()
+    }
+    /// Only the host can request an inbound mapping, to this endpoint.
+    pub fn publish(&mut self, host: SocketAddr, guest_port: u16, kind: u32) -> Result<SocketAddr> {
+        if self.network.0.mode != NetworkMode::Full {
+            return Err(NetError(13));
+        }
+        if guest_port == 0 {
+            return Err(NetError(22));
+        }
+        let ip = if host.is_ipv4() {
+            self.info().ipv4.into()
+        } else {
+            self.info().ipv6.into()
+        };
+        self.network
+            .0
+            .fabric
+            .publish_bound(host, SocketAddr::new(ip, guest_port), kind)
+    }
+    pub fn unpublish(&mut self, host: SocketAddr, kind: u32) -> Result<()> {
+        self.network.0.fabric.unpublish(host, kind)
+    }
+
+    /// Accept one frame and return a local ARP/NDP answer if needed.
+    /// Native send and receive progress is batched by poll().
+    pub fn ingress(&mut self, frame: &Frame) -> Option<Frame> {
+        let key = self.network.0.key;
+        let mut inner = self.network.0.fabric.0.borrow_mut();
+        if !(14..=FRAME).contains(&frame.0.len())
+            || frame.source() != self.mac
+            || frame.outer_protocol() == 0x8100
+        {
+            inner.stats.dropped += 1;
+            return None;
+        }
+        if let Some(reply) = crate::netdev::ethernet_gateway(frame, ROUTER, v4(1), v6(1)) {
+            return Some(reply);
+        }
+        if frame.destination() != ROUTER || !self.accept_ip(&mut inner, key, frame) {
+            inner.stats.dropped += 1;
+        }
+        None
+    }
+
+    fn accept_ip(&self, inner: &mut Inner, key: u64, frame: &Frame) -> bool {
+        let data = frame.payload();
+        let Some(h) = packet::header(data) else {
+            return false;
+        };
+        let src = h.tuple.source.ip();
+        let dst = h.tuple.destination.ip();
+        let info = self.info();
+        if !match frame.protocol() {
+            0x0800 => src == IpAddr::V4(info.ipv4),
+            0x86dd => src == IpAddr::V6(info.ipv6),
+            _ => false,
+        } {
+            return false;
+        }
+        // A frame cannot name a host loopback service, another fabric
+        // node, or an IPv4 destination hidden inside a mapped IPv6 address.
+        if !gateway_ip(dst)
+            && (private_ip(dst)
+                || dst.is_loopback()
+                || matches!(dst, IpAddr::V6(v) if v.to_ipv4_mapped().is_some() || v.is_unicast_link_local())
+                || matches!(dst, IpAddr::V4(v) if v.is_link_local())
+                || self
+                    .network
+                    .0
+                    .mode
+                    .destination(h.tuple.destination)
+                    .is_err())
+        {
+            return false;
+        }
+        let input = &mut inner.nodes.get_mut(&key).unwrap().gateway_rx;
+        if !input.receive_packet(data.to_vec()) {
+            return false;
+        }
+        let Some((ip, _, _)) = input.rx.pop_front() else {
+            return true;
+        };
+        let Some(header) = packet::header(&ip) else {
+            return false;
+        };
+        let now = inner.now();
+        inner.gateway.ingress(key, ip, &header, &inner.nodes, now)
+    }
+
+    /// Advance the existing gateway and return complete Ethernet frames.
+    /// Application callbacks run outside the fabric transaction.
+    pub fn poll(&mut self) -> Vec<Frame> {
+        let mut out = Vec::new();
+        let packets = {
+            let mut inner = self.network.0.fabric.0.borrow_mut();
+            inner.tick();
+            let node = inner.nodes.get_mut(&self.network.0.key).unwrap();
+            core::mem::take(&mut node.port.rx)
+        };
+        for (ip, _, _) in packets {
+            self.serial = self.serial.wrapping_add(1);
+            let protocol = if ip[0] >> 4 == 4 { 0x0800 } else { 0x86dd };
+            if let Some(parts) = packet::fragment_link(ip, packet::MTU, self.serial) {
+                out.extend(
+                    parts
+                        .into_iter()
+                        .map(|p| Frame::build(ROUTER, self.mac, protocol, &p)),
+                );
+            }
+        }
+        out
+    }
+
+    /// Wait on the device, native flows, resolver and protocol timers in
+    /// a single OS wait. No periodic traffic or guest-side host wait.
+    /// Returns true on shutdown descriptor readiness or hangup.
+    pub fn wait(
+        &self,
+        link: BorrowedFd<'_>,
+        writing: bool,
+        shutdown: Option<BorrowedFd<'_>>,
+    ) -> io::Result<bool> {
+        let fabric = &self.network.0.fabric;
+        let (native, dns, delay) = {
+            let mut inner = fabric.0.borrow_mut();
+            let delay = Fabric::protocol_delay(&mut inner);
+            (inner.gateway.waiters(), inner.gateway.dns_wait(), delay)
+        };
+        let mut timeout = delay.unwrap_or(Duration::MAX);
+        let mut extra = Vec::new();
+        if let Some((signal, expiry)) = &dns {
+            timeout = timeout.min(expiry.saturating_duration_since(Instant::now()));
+            extra.push(signal.receiver()?.as_fd());
+        }
+        // poll(2) uses a signed millisecond timeout. Round sub-ms waits up.
+        let millis = timeout.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128);
+        native::wait_with_link(
+            &native,
+            &extra,
+            Some((link, writing)),
+            shutdown,
+            Duration::from_millis(millis as u64),
+        )
+        .map_err(io::Error::other)
+    }
+
+    /// Serve a host-supplied connected stream using QEMU Ethernet framing.
+    /// The caller owns peer authentication. This consumes the grant so that
+    /// connection teardown cannot leak a flow into a subsequent session.
+    pub fn serve(mut self, mut stream: TcpStream) -> io::Result<NetworkStats> {
+        stream.set_nonblocking(true)?;
+        stream.set_nodelay(true)?;
+        let mut input = Vec::new();
+        let mut output = Vec::new();
+        let mut sent = 0;
+        let mut buf = vec![0; 65536];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) if input.is_empty() => return Ok(self.stats()),
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => input.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+            let mut used = 0;
+            let mut replies = Vec::new();
+            while input.len() - used >= 4 {
+                let len = u32::from_be_bytes(input[used..used + 4].try_into().unwrap()) as usize;
+                if !(14..=FRAME).contains(&len) {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                let end = used + 4 + len;
+                if end > input.len() {
+                    break;
+                }
+                if let Ok(frame) = Frame::new(&input[used + 4..end]) {
+                    if let Some(reply) = self.ingress(&frame) {
+                        replies.push(reply);
+                    }
+                }
+                used = end;
+            }
+            input.drain(..used);
+            replies.extend(self.poll());
+            // One in-flight output batch. A blocked device must not prevent
+            // reading its traffic or grow a second, unbounded packet queue.
+            if sent != output.len() {
+                flush(&mut stream, &output, &mut sent)?;
+            }
+            if sent == output.len() {
+                output.clear();
+                sent = 0;
+                for frame in replies {
+                    output.extend_from_slice(&(frame.0.len() as u32).to_be_bytes());
+                    output.extend_from_slice(&frame.0);
+                }
+            } else if !replies.is_empty() {
+                self.network.0.fabric.0.borrow_mut().stats.dropped += replies.len() as u64;
+            }
+            flush(&mut stream, &output, &mut sent)?;
+            self.wait(stream.as_fd(), sent < output.len(), None)?;
+        }
+    }
+}
+
+fn flush(stream: &mut TcpStream, output: &[u8], sent: &mut usize) -> io::Result<()> {
+    while *sent < output.len() {
+        match stream.write(&output[*sent..]) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => *sent += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+mod tap;
+#[cfg(test)]
+mod tests;

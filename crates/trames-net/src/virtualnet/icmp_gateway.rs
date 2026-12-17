@@ -8,7 +8,7 @@ pub(super) struct Flow {
     pub native: Arc<native::Socket>,
     owner: Weak<SocketMeta>,
     pub pending: Option<Vec<u8>>,
-    last: Instant,
+    pub(super) last: Instant,
 }
 impl Gateway {
     pub(super) fn icmp_ingress(
@@ -65,8 +65,13 @@ impl Gateway {
                     .is_none_or(|a| a.ip() == h.tuple.destination.ip())
             })
         });
-        let Some(owner) = owner else {
+        if owner.is_none() && !nodes.get(&key).is_some_and(|n| n.packet_endpoint()) {
             return false;
+        }
+        let set_error = |error| {
+            if let Some(socket) = &owner {
+                socket.state.borrow_mut().error = Some(error);
+            }
         };
         let position = if let Some(i) = self
             .icmp
@@ -77,7 +82,7 @@ impl Gateway {
         } else {
             if self.icmp.try_reserve(1).is_err() {
                 self.rejected += 1;
-                owner.state.borrow_mut().error = Some(105);
+                set_error(105);
                 return false;
             }
             let actual = self
@@ -86,7 +91,7 @@ impl Gateway {
                 .copied()
                 .unwrap_or(h.tuple.destination.ip());
             if actual.is_ipv4() != v4 {
-                owner.state.borrow_mut().error = Some(97);
+                set_error(97);
                 return false;
             }
             let socket =
@@ -96,12 +101,12 @@ impl Gateway {
                 {
                     Ok(s) => s,
                     Err(e) => {
-                        owner.state.borrow_mut().error = Some(e.0);
+                        set_error(e.0);
                         return false;
                     }
                 };
             if let Err(e) = socket.connect(SocketAddr::new(actual, 0)) {
-                owner.state.borrow_mut().error = Some(e.0);
+                set_error(e.0);
                 return false;
             }
             self.icmp.push(Flow {
@@ -109,7 +114,7 @@ impl Gateway {
                 tuple: h.tuple,
                 identifier,
                 native: socket,
-                owner: Arc::downgrade(&owner),
+                owner: owner.as_ref().map(Arc::downgrade).unwrap_or_default(),
                 pending: None,
                 last: Instant::now(),
             });
@@ -117,14 +122,14 @@ impl Gateway {
         };
         let flow = &mut self.icmp[position];
         if flow.pending.is_some() {
-            owner.state.borrow_mut().error = Some(11);
+            set_error(11);
             return false;
         }
         match flow.native.send(data, 0, None) {
             Ok(_) => flow.last = Instant::now(),
             Err(NetError(11)) => flow.pending = Some(data.to_vec()),
             Err(e) => {
-                owner.state.borrow_mut().error = Some(e.0);
+                set_error(e.0);
                 return false;
             }
         }
@@ -133,9 +138,10 @@ impl Gateway {
     pub(super) fn icmp_service(&mut self, nodes: &BTreeMap<u64, Box<Node>>) {
         let mut replies = Vec::new();
         self.icmp.retain_mut(|flow| {
-            if !nodes.contains_key(&flow.node)
-                || flow.owner.strong_count() == 0
-                || flow.last.elapsed() > Duration::from_secs(60)
+            if !nodes
+                .get(&flow.node)
+                .is_some_and(|n| n.owns_flow(&flow.owner))
+                || flow.last.elapsed() >= UDP_IDLE
             {
                 return false;
             }

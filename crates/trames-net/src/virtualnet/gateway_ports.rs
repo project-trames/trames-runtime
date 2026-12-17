@@ -103,13 +103,26 @@ impl Gateway {
     }
 
     pub(in crate::virtualnet) fn flow_deadline(&self) -> Option<Instant> {
+        // Service budgets yield to the caller. Pending datagrams still
+        // need a continuation even when no new native events arrive.
+        let queued = |handle| self.node.sockets.get::<udp::Socket>(handle).can_recv();
+        if self.udp_handles.values().copied().any(queued) {
+            return Some(Instant::now());
+        }
         let peers = self
             .published
             .iter()
             .flat_map(|p| p.peers.values())
-            .map(|p| p.last + UDP_IDLE);
+            .map(|p| {
+                if queued(p.handle) {
+                    Instant::now()
+                } else {
+                    p.last + UDP_IDLE
+                }
+            });
         peers
             .chain(self.udp.iter().map(|f| f.last + UDP_IDLE))
+            .chain(self.icmp.iter().map(|f| f.last + UDP_IDLE))
             .chain(
                 self.routed
                     .values()

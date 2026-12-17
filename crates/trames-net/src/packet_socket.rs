@@ -20,7 +20,7 @@ impl Hub {
     // receivers, then retire blocks and run filters outside the catalog.
     fn listeners(&self) -> Vec<Arc<Receiver>> {
         self.sockets
-            .inspect(|s| s.iter().filter_map(|(_, r)| r.upgrade()).collect())
+            .inspect(|s| s.values().filter_map(Weak::upgrade).collect())
     }
     fn register(&self, receiver: &Arc<Receiver>) {
         let weak = Arc::downgrade(receiver);

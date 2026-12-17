@@ -96,6 +96,7 @@ pub(crate) struct Resolver {
 }
 
 pub(crate) type Kick = Box<dyn FnOnce() + Send>;
+type Submission = Result<Option<Kick>, ()>;
 impl Resolver {
     pub fn new() -> Self {
         #[cfg(target_os = "none")]
@@ -121,10 +122,7 @@ impl Resolver {
     pub fn prepare(
         &self,
         question: Question,
-    ) -> Option<(
-        Ticket,
-        impl FnOnce(Completion) -> Result<Option<Kick>, ()> + '_,
-    )> {
+    ) -> Option<(Ticket, impl FnOnce(Completion) -> Submission + '_)> {
         use core::sync::atomic::Ordering::Relaxed;
         let id = self
             .next
@@ -140,7 +138,7 @@ impl Resolver {
             self.submit(work, complete)
         }))
     }
-    fn submit(&self, work: Arc<Work>, complete: Completion) -> Result<Option<Kick>, ()> {
+    fn submit(&self, work: Arc<Work>, complete: Completion) -> Submission {
         drop(work.complete.replace(Some(complete)));
         let registration = self
             .queue
