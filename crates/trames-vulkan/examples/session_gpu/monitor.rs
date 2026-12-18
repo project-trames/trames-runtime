@@ -1,13 +1,47 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Opt-in monitor adapter. Device addresses are chosen by the monitor.
 use std::sync::{atomic::Ordering, Arc, Mutex};
-use trames_shared::{IoSignal, IoWake};
+use trames_shared::{display_wire as wire, IoSignal, IoWake};
 use trames_vulkan::{
     transport::{Lane, Packet, Service, HEADER, VERSION},
     Budget,
 };
 
-struct Interrupt(Mutex<Option<extern "C" fn(u32)>>);
+struct Interrupt(Mutex<Option<Delivery>>);
+struct Delivery {
+    notify: extern "C" fn(u32),
+    page: Option<usize>,
+    cursor: usize,
+    spill: Vec<u8>,
+}
+
+impl trames_wayland::device::Events for Interrupt {
+    fn post(&self, token: u64) {
+        let mut state = self.0.lock().unwrap();
+        let Some(target) = state.as_mut() else { return };
+        let Some(address) = target.page else { return };
+        // SAFETY: the board reserved this page before CPU release. The
+        // existing callback lease serializes publication and revocation.
+        let page = unsafe { &*std::ptr::with_exposed_provenance::<wire::EventPage>(address) };
+        let group = page.publish(token, &mut target.cursor);
+        if group == wire::SPILL {
+            let pending = !target.spill.is_empty();
+            target.spill.extend_from_slice(&token.to_le_bytes());
+            if pending {
+                return;
+            }
+        }
+        (target.notify)(64 + group);
+    }
+    fn overflow(&self, out: &mut Vec<u8>) -> std::io::Result<()> {
+        let mut state = self.0.lock().unwrap();
+        let target = state.as_mut().ok_or(std::io::ErrorKind::BrokenPipe)?;
+        // Transfer the whole batch. A producer racing after the swap
+        // owns the next notification even if this reply is fragmented.
+        *out = std::mem::take(&mut target.spill);
+        Ok(())
+    }
+}
 pub struct Monitor {
     pub(super) service: Service,
     ram: Option<Arc<Ram>>,
@@ -15,8 +49,8 @@ pub struct Monitor {
 }
 impl IoWake for Interrupt {
     fn wake_io(&self, signal: &Arc<IoSignal>) {
-        if let Some(notify) = *self.0.lock().unwrap() {
-            notify(signal.pid)
+        if let Some(target) = self.0.lock().unwrap().as_ref() {
+            (target.notify)(signal.pid)
         }
     }
 }
@@ -26,12 +60,24 @@ pub extern "C" fn session_gpu_version() -> u64 {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn session_gpu_open(bytes: usize, notify: extern "C" fn(u32)) -> *mut Monitor {
-    let irq = Arc::new(Interrupt(Mutex::new(Some(notify))));
+    let irq = Arc::new(Interrupt(Mutex::new(Some(Delivery {
+        notify,
+        page: None,
+        cursor: 0,
+        spill: Vec::new(),
+    }))));
     Box::into_raw(Box::new(Monitor {
         ram: None,
         service: Service::new(Budget::for_guest_memory(bytes), irq.clone()),
         irq,
     }))
+}
+/// # Safety
+/// Called by the board before attaching the display. The zeroed, aligned
+/// page remains exclusively reserved for events through session_gpu_close.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn session_gpu_events(device: &mut Monitor, page: *mut wire::EventPage) {
+    device.irq.0.lock().unwrap().as_mut().unwrap().page = Some(page.expose_provenance());
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn session_gpu_lane() -> *mut Lane {
@@ -80,11 +126,19 @@ impl Monitor {
             base: std::sync::RwLock::new(Some(ram.expose_provenance())),
             size,
         });
-        self.service.display = Some(trames_wayland::device::Device::new(
-            server.clone(),
-            ram.clone(),
-            self.irq.clone(),
-        ));
+        let mut display =
+            trames_wayland::device::Device::new(server.clone(), ram.clone(), self.irq.clone());
+        if self
+            .irq
+            .0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|d| d.page.is_some())
+        {
+            display = display.with_events(self.irq.clone());
+        }
+        self.service.display = Some(display);
         self.ram = Some(ram);
         Ok(server)
     }
@@ -158,5 +212,82 @@ impl trames_wayland::device::Memory for Ram {
             offset += n;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod event_tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+    use trames_wayland::device::Events;
+
+    #[test]
+    fn exact_tokens_survive_wrap_overflow_concurrent_drain_and_revocation() {
+        static GROUPS: AtomicU64 = AtomicU64::new(0);
+        static SPILLS: AtomicU64 = AtomicU64::new(0);
+        extern "C" fn notify(slot: u32) {
+            let group = slot - 64;
+            if group == wire::SPILL {
+                SPILLS.fetch_add(1, Ordering::Relaxed);
+            }
+            GROUPS.fetch_or(1 << group, Ordering::Release);
+        }
+        // SAFETY: every field is an AtomicU64 with a valid zero value.
+        let page = unsafe { Box::<wire::EventPage>::new_zeroed().assume_init() };
+        let irq = Interrupt(Mutex::new(Some(Delivery {
+            notify,
+            page: Some(std::ptr::from_ref(&*page).expose_provenance()),
+            cursor: 0,
+            spill: Vec::new(),
+        })));
+        let drain = |ids: &mut Vec<u64>| {
+            let groups = GROUPS.swap(0, Ordering::Acquire);
+            page.take(groups, |id| ids.push(id));
+            if groups & (1 << wire::SPILL) != 0 {
+                let mut bytes = Vec::new();
+                irq.overflow(&mut bytes).unwrap();
+                ids.extend(
+                    bytes
+                        .chunks_exact(8)
+                        .map(|b| u64::from_le_bytes(b.try_into().unwrap())),
+                );
+            }
+        };
+        let mut ids = Vec::new();
+        for round in 0..2 {
+            for i in 1..=2048 {
+                irq.post(round * 2048 + i);
+            }
+            drain(&mut ids);
+            assert_eq!(SPILLS.load(Ordering::Relaxed), round + 1);
+        }
+        std::thread::scope(|threads| {
+            let workers = (0..4)
+                .map(|worker| {
+                    let irq = &irq;
+                    let drain = &drain;
+                    threads.spawn(move || {
+                        let mut batch = Vec::new();
+                        for i in 1..=8192 {
+                            irq.post(4096 + worker * 8192 + i);
+                            if i % 17 == 0 {
+                                drain(&mut batch);
+                            }
+                        }
+                        batch
+                    })
+                })
+                .collect::<Vec<_>>();
+            for worker in workers {
+                ids.extend(worker.join().unwrap());
+            }
+        });
+        drain(&mut ids);
+        ids.sort_unstable();
+        assert!(ids.into_iter().eq(1..=4096 + 4 * 8192));
+        *irq.0.lock().unwrap() = None;
+        drop(page);
+        irq.post(1);
+        assert_eq!(GROUPS.load(Ordering::Relaxed), 0);
     }
 }

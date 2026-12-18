@@ -45,10 +45,22 @@ pub(super) fn interrupt() {
         let bits = unsafe { &*(super::HEADER as *const AtomicU64).add(35) };
         if bits.load(Ordering::Relaxed) != 0 {
             let ready = bits.swap(0, Ordering::Acquire);
-            if ready & 1 != 0 && word(36) != 0 {
+            if ready & 1 != 0 && word(36) != 0 && word(37) == 0 {
                 super::display::retire();
             }
             device.interrupt(ready);
+        }
+        if word(37) != 0 {
+            // SAFETY: attach validated the adjacent, exclusive event page
+            // and the monitor owns the release side of summary word 38.
+            let groups = unsafe { &*(super::HEADER as *const AtomicU64).add(38) };
+            if groups.load(Ordering::Relaxed) != 0 {
+                let pending = groups.swap(0, Ordering::Acquire);
+                let page = unsafe {
+                    &*((DIRECT + word(37)) as *const trames_shared::display_wire::EventPage)
+                };
+                super::display::events(page, pending);
+            }
         }
     }
 }
@@ -66,10 +78,16 @@ pub(super) fn attach() -> Option<Arc<Connector>> {
         word(5)
     };
     let end = start.checked_add(stride.checked_mul(CPUS as u64)?)?;
+    let page = word(37);
+    if page != 0
+        && (word(36) != trames_shared::display_wire::VERSION || page.checked_add(4096)? != start)
+    {
+        return None;
+    }
     if start % 4096 != 0
         || stride % 4096 != 0
         || stride < 4096
-        || start < word(3).checked_add(word(4))?
+        || (if page == 0 { start } else { page }) < word(3).checked_add(word(4))?
         || end > limit
         || limit > word(5)
         || end > LOW

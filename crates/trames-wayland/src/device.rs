@@ -16,16 +16,32 @@ use trames_shared::{
     MAX_FDS_OUT,
 };
 
+/// The device only publishes opaque tokens. The monitor owns the event
+/// memory and revokes it along with the interrupt callback on shutdown.
+pub trait Events: Send + Sync {
+    fn post(&self, token: u64);
+    fn overflow(&self, out: &mut Vec<u8>) -> io::Result<()>;
+}
+#[derive(Clone)]
+struct Destination(Arc<dyn Events>, u64);
+enum Notification {
+    Direct(Destination),
+    Legacy(Arc<IoSignal>),
+}
+
 pub(crate) struct Watch {
     fd: OwnedFd,
     event: i16,
-    signal: Arc<IoSignal>,
+    notification: Notification,
     armed: AtomicBool,
 }
 impl Watch {
     pub(crate) fn fire(&self) {
         if self.armed.swap(false, Ordering::AcqRel) {
-            self.signal.notify();
+            match &self.notification {
+                Notification::Direct(Destination(sink, token)) => sink.post(*token),
+                Notification::Legacy(signal) => signal.notify(),
+            }
         }
     }
 }
@@ -37,7 +53,9 @@ impl Watches {
             return false;
         }
         let mut map = self.0.get_or_init(Default::default).lock().unwrap();
-        w.signal.reset();
+        if let Notification::Legacy(signal) = &w.notification {
+            signal.reset();
+        }
         map.insert(Arc::as_ptr(w).addr(), Arc::downgrade(w));
         w.armed.store(true, Ordering::Release);
         true
@@ -80,6 +98,7 @@ struct Loans {
     live: Mutex<BTreeMap<u64, Weak<Scatter>>>,
 }
 struct Scatter {
+    retirement: Option<Destination>,
     id: u64,
     key: Key,
     client: u64,
@@ -94,8 +113,12 @@ impl Drop for Scatter {
     fn drop(&mut self) {
         self.loans.live.lock().unwrap().remove(&self.id);
         self.loans.keys.lock().unwrap().remove(&self.key);
-        self.loans.retired.lock().unwrap().push(self.id);
-        self.loans.signal.notify();
+        if let Some(Destination(sink, id)) = &self.retirement {
+            sink.post(*id);
+        } else {
+            self.loans.retired.lock().unwrap().push(self.id);
+            self.loans.signal.notify();
+        }
     }
 }
 // Keep the native inode sparse. Never shrink its storage while earlier
@@ -162,6 +185,7 @@ struct Entry {
     watches: [Mutex<Option<Arc<Watch>>>; 2],
 }
 pub struct Device {
+    events: Option<Arc<dyn Events>>,
     server: Server,
     next: AtomicU64,
     entries: Mutex<BTreeMap<u64, Arc<Entry>>>,
@@ -186,6 +210,7 @@ impl Device {
     pub fn new(server: Server, memory: Arc<dyn Memory>, irq: Arc<dyn IoWake>) -> Self {
         let signal = IoSignal::new(0, Arc::downgrade(&irq));
         Self {
+            events: None,
             server,
             next: AtomicU64::new(1),
             entries: Default::default(),
@@ -199,6 +224,16 @@ impl Device {
             }),
             irq,
         }
+    }
+    pub fn with_events(mut self, events: Arc<dyn Events>) -> Self {
+        self.events = Some(events);
+        self
+    }
+    fn destination(&self, token: u64) -> Option<Destination> {
+        if token == 0 {
+            return None;
+        }
+        Some(Destination(self.events.as_ref()?.clone(), token))
     }
     pub fn server(&self) -> &Server {
         &self.server
@@ -233,14 +268,27 @@ impl Device {
             .cloned()
             .ok_or_else(invalid)
     }
-    fn watch(&self, id: u64, entry: &Entry, write: bool, fd: impl AsFd) -> io::Result<()> {
+    fn watch(
+        &self,
+        id: u64,
+        entry: &Entry,
+        write: bool,
+        fd: impl AsFd,
+        token: u64,
+    ) -> io::Result<()> {
         let mut watch = entry.watches[write as usize].lock().unwrap();
         if watch.is_none() {
             *watch = Some(Arc::new(Watch {
                 fd: fd.as_fd().try_clone_to_owned()?,
                 event: if write { libc::POLLOUT } else { libc::POLLIN },
                 armed: AtomicBool::new(false),
-                signal: IoSignal::new(wire::slot(id, write) as u32, Arc::downgrade(&self.irq)),
+                notification: match self.destination(token) {
+                    Some(to) => Notification::Direct(to),
+                    None => Notification::Legacy(IoSignal::new(
+                        wire::slot(id, write) as u32,
+                        Arc::downgrade(&self.irq),
+                    )),
+                },
             }));
         }
         self.server.arm(watch.as_ref().unwrap())
@@ -259,7 +307,7 @@ impl Device {
         // The existing level-triggered watch also observes arrivals between
         // this check and registration. A failed hint cannot undo a read.
         if unsafe { libc::poll(&mut descriptor, 1, 0) } == 0
-            && self.watch(id, entry, false, fd).is_ok()
+            && self.watch(id, entry, false, fd, args[wire::EVENT]).is_ok()
         {
             args[wire::READ_HINT] = wire::READ_ARMED;
         }
@@ -271,12 +319,13 @@ impl Device {
         write: bool,
         fd: impl AsFd,
         result: io::Result<usize>,
+        event: u64,
     ) -> io::Result<usize> {
         if result
             .as_ref()
             .is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock)
         {
-            self.watch(id, entry, write, fd)?;
+            self.watch(id, entry, write, fd, event)?;
         }
         result
     }
@@ -338,6 +387,10 @@ impl Device {
                     self.watch_empty(id, &entry, &*pipe.lock().unwrap(), a);
                 }
                 Ok(id)
+            }
+            wire::OVERFLOW => {
+                self.events.as_ref().ok_or_else(invalid)?.overflow(out)?;
+                Ok(0)
             }
             wire::RETIRED => {
                 let mut ids = self.loans.retired.lock().unwrap();
@@ -407,6 +460,7 @@ impl Device {
                     return Err(invalid());
                 }
                 let view = Arc::new(Scatter {
+                    retirement: self.destination(a[wire::EVENT]),
                     id: a[1],
                     key,
                     client: id,
@@ -421,12 +475,14 @@ impl Device {
                 self.server.retain_exports(*token, vec![lease])?;
                 self.insert(Resource::Export(id, file))
             }
-            wire::SEND => self.send(id, a[0] as usize, data),
+            wire::SEND => self.send(id, a, data),
             wire::RECEIVE => self.receive(id, a, out),
             _ => Err(invalid()),
         }
     }
-    fn send(&self, id: u64, count: usize, data: &[u8]) -> io::Result<u64> {
+    fn send(&self, id: u64, args: &[u64; 16], data: &[u8]) -> io::Result<u64> {
+        let count = args[0] as usize;
+        let event = args[wire::EVENT];
         let entry = self.get(id)?;
         if count > MAX_FDS_OUT {
             return Err(invalid());
@@ -451,12 +507,19 @@ impl Device {
                         _ => return Err(invalid()),
                     });
                 }
-                self.transfer(id, &entry, true, socket, socket.send_msg(bytes, &rights))?
+                self.transfer(
+                    id,
+                    &entry,
+                    true,
+                    socket,
+                    socket.send_msg(bytes, &rights),
+                    event,
+                )?
             }
             Resource::Writer(pipe) if count == 0 => {
                 let mut writer = pipe.lock().unwrap();
                 let result = writer.write(bytes);
-                self.transfer(id, &entry, true, &*writer, result)?
+                self.transfer(id, &entry, true, &*writer, result, event)?
             }
             _ => return Err(invalid()),
         };
@@ -470,7 +533,7 @@ impl Device {
         result: io::Result<usize>,
         args: &mut [u64; 16],
     ) -> io::Result<usize> {
-        let n = self.transfer(id, entry, false, fd.as_fd(), result)?;
+        let n = self.transfer(id, entry, false, fd.as_fd(), result, args[wire::EVENT])?;
         if n != 0 {
             self.watch_empty(id, entry, fd, args);
         }
@@ -566,6 +629,46 @@ mod tests {
             d.request(wire::CLOSE, id, &mut [0; 16], &[], &mut Vec::new()),
             Ok(0)
         );
+    }
+    #[test]
+    fn late_watch_keeps_its_original_token_after_close() {
+        struct Sink(mpsc::Sender<u64>);
+        impl Events for Sink {
+            fn post(&self, token: u64) {
+                self.0.send(token).unwrap();
+            }
+            fn overflow(&self, _: &mut Vec<u8>) -> io::Result<()> {
+                unreachable!()
+            }
+        }
+        let (d, legacy) = fixture();
+        let (tx, rx) = mpsc::channel();
+        let d = d.with_events(Arc::new(Sink(tx)));
+        let open = |token| {
+            let mut a = [0; 16];
+            a[wire::READ_HINT] = wire::WATCH_READ;
+            a[wire::EVENT] = token;
+            let id = d
+                .request(wire::PIPE, 0, &mut a, &[], &mut Vec::new())
+                .unwrap();
+            assert_eq!(a[wire::READ_HINT], wire::READ_ARMED);
+            (id, a[0])
+        };
+        let (reader, writer) = open(1);
+        // A poll call already captured the old watch when the reader closed.
+        let entry = d.get(reader).unwrap();
+        let watch = entry.watches[0].lock().unwrap().clone().unwrap();
+        drop(entry);
+        close(&d, reader);
+        let (other, peer) = open(1 + (1 << 32));
+        watch.fire();
+        watch.fire();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(1));
+        close(&d, peer);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(1 + (1 << 32)));
+        assert!(legacy.try_recv().is_err());
+        close(&d, other);
+        close(&d, writer);
     }
     #[test]
     fn reader_can_subscribe_on_open_and_drain_without_an_empty_read() {

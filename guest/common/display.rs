@@ -27,6 +27,7 @@ pub(super) fn attach(
         link,
         next: AtomicU64::new(1),
         pins: Catalog::default(),
+        routes: Catalog::default(),
     });
     use trames_vfs::{Credentials, Errno, AT_FDCWD};
     let default = alloc::format!("/run/user/{uid}");
@@ -62,6 +63,18 @@ pub(super) fn attach(
     assert!(DISPLAY.set(device).is_ok());
     Ok(())
 }
+pub(super) fn events(page: &wire::EventPage, groups: u64) {
+    let Some(d) = DISPLAY.get() else { return };
+    page.take(groups, |id| d.deliver(id));
+    if groups & (1 << wire::SPILL) != 0 {
+        if let Ok((_, ids)) = d.link.display(wire::OVERFLOW, 0, &mut [0; 16], &[]) {
+            for chunk in ids.chunks_exact(8) {
+                d.deliver(u64::from_le_bytes(chunk.try_into().unwrap()));
+            }
+        }
+    }
+}
+
 pub(super) fn retire() {
     let Some(d) = DISPLAY.get() else { return };
     if let Ok((_, ids)) = d.link.display(wire::RETIRED, 0, &mut [0; 16], &[]) {
@@ -76,6 +89,7 @@ struct Device {
     link: Arc<Connector>,
     next: AtomicU64,
     pins: Catalog<CatalogMap<u64, Arc<Grant>>>,
+    routes: Catalog<CatalogMap<u64, Arc<Notice>>>,
 }
 // Only changes to exported inodes advance this generation. Never map
 // pages, take a device gate or ring the doorbell inside a resize callback.
@@ -97,6 +111,24 @@ fn take_word(input: &mut &[u8]) -> io::Result<u64> {
     Ok(u64::from_le_bytes(n.try_into().unwrap()))
 }
 impl Device {
+    fn deliver(&self, id: u64) {
+        if let Some(route) = self.routes.with_snapshot(|r| r.get(&id).cloned()) {
+            route.epoch.fetch_add(1, Ordering::Release);
+            route.ready.notify_atomic();
+        } else if self.pins.with_snapshot(|pins| pins.contains_key(&id)) {
+            drop(self.pins.edit(|pins| pins.remove(&id)));
+        }
+        // Late notifications for closed ports cannot address a new object.
+    }
+
+    fn reserve(&self, count: u64) -> io::Result<u64> {
+        self.next
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                v.checked_add(count)
+            })
+            .map_err(|_| err(75))
+    }
+
     fn map(file: &SharedFile, size: usize) -> io::Result<(Option<Mapping>, Vec<u8>)> {
         let mut pages = Vec::new();
         if size != 0 {
@@ -150,10 +182,10 @@ impl Device {
         let revision = observer.revision();
         let size = file.len();
         args[0] = size as u64;
-        let id = self
-            .next
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
-            .map_err(|_| err(75))?;
+        let id = self.reserve(1)?;
+        if super::word(37) != 0 {
+            args[wire::EVENT] = id;
+        }
         args[1] = id;
         (args[2], args[3]) = file.key();
         let (pin, pages) = Self::map(file, size)?;
@@ -185,7 +217,7 @@ impl DisplayDevice for Device {
     fn pipe_pair(&self) -> io::Result<(Stream, Stream)> {
         let mut a = [0; 16];
         let reader = Port::open_reader(wire::PIPE, &mut a, &self.link)?;
-        Ok((reader, Port::open(a[0], &self.link, u64::MAX)))
+        Ok((reader, Port::writer(a[0], &self.link)?))
     }
     fn surface_token(&self, file: &SharedFile) -> io::Result<u64> {
         let mut a = [0; 16];
@@ -217,18 +249,61 @@ struct Pending {
     handles: Vec<Handle>,
     tokens: Vec<u8>,
 }
+#[derive(Default)]
+struct Notice {
+    epoch: AtomicU64,
+    ready: Arc<Readiness>,
+}
+
+// Register before CONNECT or PIPE. Even a callback before the reply
+// reaches the initiating CPU advances the correct generation.
+struct Routes {
+    first: u64,
+    notices: [Arc<Notice>; 2],
+}
+impl Routes {
+    fn new() -> io::Result<Option<Self>> {
+        if super::word(37) == 0 {
+            return Ok(None);
+        }
+        let d = DISPLAY.get().ok_or_else(|| err(19))?;
+        let first = d.reserve(2)?;
+        let notices: [Arc<Notice>; 2] = Default::default();
+        d.routes.edit(|r| {
+            r.insert(first, notices[0].clone());
+            r.insert(first + 1, notices[1].clone());
+        });
+        Ok(Some(Self { first, notices }))
+    }
+}
+impl Drop for Routes {
+    fn drop(&mut self) {
+        if let Some(d) = DISPLAY.get() {
+            d.routes.edit(|r| {
+                r.remove(&self.first);
+                r.remove(&(self.first + 1));
+            });
+        }
+    }
+}
+
 struct Port {
     handle: Handle,
+    routes: Option<Routes>,
     blocked: [AtomicU64; 2],
     pending: Slot<Option<Pending>>,
     sizes: AtomicU64,
 }
 impl Port {
     fn open_reader(op: u64, args: &mut [u64; 16], link: &Arc<Connector>) -> io::Result<Stream> {
-        // The host assigns the ID. Snapshot the possible read generations
-        // before opening so an IRQ during the call cannot be lost.
-        let before: [u64; wire::PORT_SLOTS] =
-            core::array::from_fn(|i| link.generation(wire::slot(i as u64, false)));
+        let routes = Routes::new()?;
+        let before: [u64; wire::PORT_SLOTS] = if let Some(r) = &routes {
+            args[wire::EVENT] = r.first;
+            [0; wire::PORT_SLOTS]
+        } else {
+            // Older monitors only return a slot after connection.
+            core::array::from_fn(|i| link.generation(wire::slot(i as u64, false)))
+        };
         args[wire::READ_HINT] = wire::WATCH_READ;
         let (id, _) = link.display(op, 0, args, &[])?;
         let blocked = if args[wire::READ_HINT] == wire::READ_ARMED {
@@ -236,15 +311,26 @@ impl Port {
         } else {
             u64::MAX
         };
-        Ok(Self::open(id, link, blocked))
+        Ok(Self::open(Handle(id, link.clone()), routes, blocked))
     }
-    fn open(id: u64, link: &Arc<Connector>, read_blocked: u64) -> Stream {
+    fn writer(id: u64, link: &Arc<Connector>) -> io::Result<Stream> {
+        let handle = Handle(id, link.clone());
+        Ok(Self::open(handle, Routes::new()?, u64::MAX))
+    }
+    fn open(handle: Handle, routes: Option<Routes>, read_blocked: u64) -> Stream {
         Arc::new(Self {
-            handle: Handle(id, link.clone()),
+            handle,
+            routes,
             blocked: [AtomicU64::new(read_blocked), AtomicU64::new(u64::MAX)],
             pending: Slot::default(),
             sizes: AtomicU64::new(RESIZED.load(Ordering::Relaxed)),
         })
+    }
+    fn generation(&self, write: bool) -> u64 {
+        match &self.routes {
+            Some(r) => r.notices[write as usize].epoch.load(Ordering::Acquire),
+            None => self.handle.1.generation(wire::slot(self.handle.0, write)),
+        }
     }
     fn exchange(
         &self,
@@ -253,8 +339,10 @@ impl Port {
         data: &[u8],
     ) -> io::Result<(usize, Vec<u8>)> {
         let Handle(id, link) = &self.handle;
-        let slot = wire::slot(*id, write);
-        let before = link.generation(slot);
+        let before = self.generation(write);
+        if let Some(r) = &self.routes {
+            args[wire::EVENT] = r.first + u64::from(write);
+        }
         if self.blocked[write as usize].load(Ordering::Acquire) == before {
             return Err(err(11));
         }
@@ -356,9 +444,7 @@ impl DisplayPort for Port {
                     }
                     DisplayRight::File(file)
                 }
-                wire::WRITER => {
-                    DisplayRight::PipeWriter(Port::open(value, &self.handle.1, u64::MAX))
-                }
+                wire::WRITER => DisplayRight::PipeWriter(Port::writer(value, &self.handle.1)?),
                 _ => return Err(err(5)),
             });
         }
@@ -369,10 +455,12 @@ impl DisplayPort for Port {
         Ok(n)
     }
     fn changes(&self, write: bool) -> &Arc<Readiness> {
-        self.handle.1.changes(wire::slot(self.handle.0, write))
+        match &self.routes {
+            Some(r) => &r.notices[write as usize].ready,
+            None => self.handle.1.changes(wire::slot(self.handle.0, write)),
+        }
     }
     fn ready(&self, write: bool) -> bool {
-        self.blocked[write as usize].load(Ordering::Acquire)
-            != self.handle.1.generation(wire::slot(self.handle.0, write))
+        self.blocked[write as usize].load(Ordering::Acquire) != self.generation(write)
     }
 }

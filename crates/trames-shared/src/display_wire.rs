@@ -24,3 +24,56 @@ pub const PORT_SLOTS: usize = 31;
 pub fn slot(id: u64, write: bool) -> usize {
     1 + ((id % PORT_SLOTS as u64) * 2) as usize + usize::from(write)
 }
+
+/// Optional notification page. Each nonzero value is an opaque, single
+/// direction subscription or a grant awaiting retirement. No guest pointer
+/// is passed to a producer. The high summary bit denotes a host spill.
+pub const EVENT: usize = 14;
+pub const OVERFLOW: u64 = 10;
+pub const SPILL: u32 = 63;
+const GROUP: usize = 8;
+const COUNT: usize = SPILL as usize * GROUP;
+
+#[repr(C, align(4096))]
+pub struct EventPage {
+    slots: [core::sync::atomic::AtomicU64; COUNT],
+}
+const _: () = assert!(core::mem::size_of::<EventPage>() == 4096);
+
+impl EventPage {
+    /// The monitor serializes publication with interrupt revocation. A
+    /// consumer only changes nonempty slots to zero. A page never limits
+    /// the number of live objects, only the size of an in-memory batch.
+    pub fn publish(&self, token: u64, cursor: &mut usize) -> u32 {
+        use core::sync::atomic::Ordering::{Relaxed, Release};
+        debug_assert_ne!(token, 0);
+        for _ in 0..COUNT {
+            let i = *cursor;
+            *cursor = (i + 1) % COUNT;
+            if self.slots[i].load(Relaxed) == 0 {
+                self.slots[i].store(token, Release);
+                return (i / GROUP) as u32;
+            }
+        }
+        SPILL
+    }
+
+    /// A racing reader may pick up a newer event before its summary bit
+    /// is posted. The later empty group requires no request to the monitor.
+    pub fn take(&self, mut groups: u64, mut consume: impl FnMut(u64)) {
+        use core::sync::atomic::Ordering::{Acquire, Relaxed};
+        groups &= !(1 << SPILL);
+        while groups != 0 {
+            let start = groups.trailing_zeros() as usize * GROUP;
+            groups &= groups - 1;
+            for slot in &self.slots[start..start + GROUP] {
+                if slot.load(Relaxed) != 0 {
+                    let token = slot.swap(0, Acquire);
+                    if token != 0 {
+                        consume(token);
+                    }
+                }
+            }
+        }
+    }
+}

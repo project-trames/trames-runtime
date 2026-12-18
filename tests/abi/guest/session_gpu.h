@@ -4,6 +4,7 @@
 extern uint64_t session_gpu_version(void);
 extern void *session_gpu_open(size_t, void (*)(uint32_t));
 extern uint64_t session_gpu_display(void *, void *, size_t);
+extern void session_gpu_events(void *, void *);
 extern void *session_gpu_lane(void);
 extern void session_gpu_free(void *);
 extern void session_gpu_submit(void *, void *, void *, size_t);
@@ -19,13 +20,16 @@ static int gpu_vm;
 #endif
 static uint64_t *gpu_ready;
 static void gpu_irq(uint32_t slot) {
+    // GPU completions and display event groups share a physical IRQ,
+    // but never invalidate each other's subscriptions.
+    uint64_t *summary = gpu_ready + (slot >= 64 ? 3 : 0);
     uint64_t bit = UINT64_C(1) << (slot & 63);
     // A nonempty bitmap already has an interrupt in flight. A racing
     // exchange to zero makes this publication responsible for the next one.
 #ifdef _WIN32
-    if (InterlockedOr64((volatile LONG64 *)gpu_ready, (LONG64)bit)) return;
+    if (InterlockedOr64((volatile LONG64 *)summary, (LONG64)bit)) return;
 #else
-    if (__atomic_fetch_or(gpu_ready, bit, __ATOMIC_RELEASE)) return;
+    if (__atomic_fetch_or(summary, bit, __ATOMIC_RELEASE)) return;
 #endif
 #ifdef _WIN32
     WHV_INTERRUPT_CONTROL irq = {0};
@@ -67,7 +71,6 @@ static int gpu_attach(void *ram) {
     gpu_lanes = calloc(session_cpus, sizeof(*gpu_lanes));
     if (!gpu_lanes) return 0;
     for (unsigned i = 0; i < session_cpus; ++i) gpu_lanes[i] = session_gpu_lane();
-    gpu_windows = (unsigned char *)ram + h[5];
     gpu_ready = h + 35;
     gpu_device = session_gpu_open(h[2], gpu_irq);
     if (!gpu_device) return 0;
@@ -79,9 +82,15 @@ static int gpu_attach(void *ram) {
     int display = setting && !strcmp(setting, "1");
 #endif
     if (display) {
+        // The lane sizing above leaves space for this control page.
+        // Only the monitor selects its offset, before any vCPU can run.
+        h[37] = h[5];
+        h[5] += 4096;
+        session_gpu_events(gpu_device, (unsigned char *)ram + h[37]);
         h[36] = session_gpu_display(gpu_device, ram, (size_t)h[2]);
         if (!h[36]) return 0;
     }
+    gpu_windows = (unsigned char *)ram + h[5];
     h[32] = session_gpu_version();
     h[33] = h[5];
     h[34] = gpu_stride;
