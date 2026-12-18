@@ -105,6 +105,8 @@ pub(super) struct Local {
     pub(super) returns: AtomicUsize,
     #[cfg(session_write_probe)]
     pub(super) installs: AtomicUsize,
+    #[cfg(session_write_probe)]
+    pub(super) shared_roots: AtomicUsize,
 }
 static LOCAL: [Local; CPUS] = [const {
     Local {
@@ -133,6 +135,8 @@ static LOCAL: [Local; CPUS] = [const {
         returns: AtomicUsize::new(0),
         #[cfg(session_write_probe)]
         installs: AtomicUsize::new(0),
+        #[cfg(session_write_probe)]
+        shared_roots: AtomicUsize::new(0),
     }
 }; CPUS];
 
@@ -652,6 +656,9 @@ extern "C" fn start_session() -> ! {
             total(|cpu| &cpu.installs),
             total(|cpu| &cpu.returns),
         ]);
+        // 108..110 are register test and CPU feature inputs.
+        #[cfg(session_write_probe)]
+        (HEADER as *mut u64).add(111).write(total(|cpu| &cpu.shared_roots));
         // Versioned extension after the terminal register image. Unlike
         // per-CPU report pages this works on a one-CPU board too.
         (HEADER as *mut u64).add(72).cast::<[u64; 5]>().write([

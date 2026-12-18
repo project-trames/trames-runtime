@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from session_execution import decode
+from session_writes import verify_mm
 from session_returns import verify as verify_returns
 from session_firefox_compare import observed
 from session_disk_trace import disk_phases
@@ -18,6 +19,24 @@ from arm_session_smp import verify_cpus
 
 
 class Measurements(unittest.TestCase):
+    @patch('builtins.print')
+    def test_shared_mm_requires_concurrent_root_and_only_terminal_returns(self, _print):
+        done = b'CAPTURE 0 0 0\n'
+        shared = b'MM concurrent=17\n'
+        single = b'MM concurrent=0\n'
+        arm = b'MONITOR cpu=0 returns=1\nMONITOR cpu=1 returns=1\n'
+        kvm = b'KVM_RUN=1 exit=OUT\n'
+        whpx = b'WHvRunVirtualProcessor=1 reason=2\n'
+        verify_mm(single + kvm + done, 1)
+        for report in (arm, kvm * 2, whpx * 2):
+            verify_mm(shared + report + done, 2)
+        for report in (single + arm, shared + kvm, shared + kvm + whpx, shared,
+                       shared + arm.replace(b'cpu=1', b'cpu=0'),
+                       shared + arm.replace(b'returns=1', b'returns=2'),
+                       shared + kvm + kvm.replace(b'=1', b'=2')):
+            with self.assertRaises(ValueError):
+                verify_mm(report + done, 2)
+
     def test_disk_trace_clips_overlaps_and_rejects_drops(self):
         result = dict(phases=dict(start_ns=[1000, 1000], frames=[dict(end=2), dict(end=6)]),
                       milestones_s=dict(burst=.001), exec_exit_s=.002)

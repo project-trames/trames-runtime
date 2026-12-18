@@ -3,7 +3,7 @@
 #[path = "kernel_map.rs"]
 pub(crate) mod kernel_map;
 use super::{
-    cpu::{Tables, Timer, User},
+    cpu::{Space, Tables, Timer, User},
     session::{faulted, CPUS},
     time,
 };
@@ -144,18 +144,32 @@ impl Tables {
 
         leaf
     }
+    pub(crate) unsafe fn writable(slot: *mut u64) -> bool {
+        // SAFETY: the mapping reader pins this aligned descriptor.
+        unsafe { &*slot.cast::<AtomicU64>() }.load(Relaxed) & READ_ONLY == 0
+    }
     pub(crate) unsafe fn install(slot: *mut u64, va: u64, leaf: u64, execute: bool) {
-        unsafe {
-            if slot.read_volatile() != 0 {
-                slot.write_volatile(0);
-                asm!("dsb ishst","tlbi vae1, {}","dsb ish","isb", in(reg) USER_ASID | (va >> 12),options(nostack));
-            }
-            slot.write_volatile(leaf);
-            asm!("dsb ishst", "isb", options(nostack));
-            if execute {
-                sync_code();
-            }
+        // SAFETY: AF is pre-set and hardware dirty updates are disabled.
+        // Live upgrades change only AP[2]. A change of physical address
+        // always breaks the mapping under exclusive mm custody first.
+        let entry = unsafe { &*slot.cast::<AtomicU64>() };
+        let previous = entry.load(Relaxed);
+        entry.store(leaf, core::sync::atomic::Ordering::Release);
+        if previous != 0 {
+            refresh(va);
+        } else {
+            unsafe { asm!("dsb ishst", "isb", options(nostack)) };
         }
+        if execute { sync_code(); }
+    }
+}
+pub(super) fn refresh(va: u64) {
+    // SAFETY: ASID 1 is local to this CPU. A stale, more restrictive peer
+    // translation only faults and retries. Removal requires local retirement
+    // on every attached CPU before storage can be returned.
+    unsafe {
+        asm!("dsb ishst", "tlbi vae1, {}", "dsb ish", "isb",
+             in(reg) USER_ASID | (va >> 12), options(nostack));
     }
 }
 impl Tables {
@@ -177,7 +191,7 @@ impl User {
     pub(crate) fn execute(
         &mut self,
         view: &MappingRead<'_>,
-        tables: &mut Tables,
+        space: &Space,
         timer: &mut Timer,
     ) -> Result<SliceOutcome, MemoryError> {
         loop {
@@ -222,7 +236,7 @@ impl User {
             // Pending faults return to the scheduler. Keep the shared fatal
             // report untouched even if a peer has already panicked.
             match esr & 63 {
-                4..=7 | 12..=15 if va < 1 << 48 => tables.fault(view, va, access),
+                4..=7 | 12..=15 if va < 1 << 48 => space.fault(view, va, access),
                 33 => Err(MemoryError::Alignment(va)),
                 _ => Err(MemoryError::Unmapped(va)),
             }?;

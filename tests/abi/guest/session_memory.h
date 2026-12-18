@@ -140,6 +140,8 @@ static void report_memory(const uint64_t *h, size_t size) {
     if (h[100] == UINT64_C(0x5452414d57525431) && h[106])
         printf("ROOTS installs=%llu returns=%llu\n",
                (unsigned long long)h[106], (unsigned long long)h[107]);
+    if (h[100] == UINT64_C(0x5452414d57525431))
+        printf("MM concurrent=%llu\n", (unsigned long long)h[111]);
     if (h[97] || h[99])
         printf("KMAP mapped=%llu unmapped=%llu tables=%llu\n",
                (unsigned long long)h[97], (unsigned long long)h[98], (unsigned long long)h[99]);

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The address space owns a pool of user roots with local affinity,
-//! leases and publication journal. ISA code only supplies descriptors,
+//! The address space owns its shared user root and publication journal.
+//! ISA code only supplies descriptors,
 //! address-space activation and the user register/exception boundary.
 use super::{
     arch,
@@ -11,18 +11,13 @@ use trames_kernel::GuestAbi as Abi;
 type State = <Abi as ExecutionArchitecture>::State;
 type CpuFault = trames_engine::CpuFault<Abi>;
 type SliceOutcome = trames_engine::SliceOutcome<Abi>;
-use alloc::{boxed::Box, collections::BTreeMap, sync::Arc};
-use core::{
-    ops::Range,
-    sync::atomic::{AtomicBool, Ordering::Relaxed},
-};
+use alloc::{boxed::Box, sync::Arc};
+use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use trames_engine::{Cpu, DecodeStats};
 use trames_memory::{
-    parallel::{MappingLease, MappingRead, Registry, View},
-    Access, ExecutionState, HardwarePublication, HardwareStorage, HardwareWrites, Memory,
-    MemoryError,
+    parallel::{MappingRead, Registry, View},
+    Memory, MemoryError,
 };
-use trames_shared::state::Slot;
 
 use super::{session::deadline_ticks, time};
 use core::time::Duration;
@@ -90,301 +85,11 @@ impl Timer {
 }
 #[derive(Default, Clone)]
 pub struct User(pub(crate) State, pub(crate) bool);
-// Memory owns its tables and hardware pins. Fork creates a new Space,
-// CLONE_VM reuses the original. Never carry a guard into user mode or allocation.
-// Each CPU returns to its own empty slot after detaching. A peer can
-// only withdraw a detached root. Concurrent users still have exclusive
-// page tables. The mm mapping gate covers acquire through detach.
-struct Space([Slot<Option<Tables>>; CPUS]);
-impl Space {
-    fn acquire(&self, cpu: usize) -> Option<Tables> {
-        self.0[cpu].take().or_else(|| {
-            // A migrating task can keep its leaf pins and dirty journal.
-            // Never wait for a peer or take another address space's root.
-            self.0[cpu + 1..]
-                .iter()
-                .chain(&self.0[..cpu])
-                .find_map(Slot::try_take)
-        })
-    }
-    fn joined(&self, mut visit: impl FnMut(&mut Tables)) {
-        // Memory has joined *this mm*, including migrated tasks. Never
-        // retain the slot guard across a walk or the release of a byte pin.
-        for slot in &self.0 {
-            let Some(mut tables) = slot.take() else {
-                continue;
-            };
-            visit(&mut tables);
-            assert!(slot.replace(Some(tables)).is_none());
-        }
-    }
-}
-impl ExecutionState for Space {
-    fn concurrent_mappings(&self) -> bool {
-        true
-    }
-    fn invalidate_mappings(&self, range: Range<u64>) -> Result<u64, MemoryError> {
-        // edit_anonymous_live holds the exclusive mapping gate. Every
-        // reader returned its root *after* local TLB retirement. If a
-        // reader was still active, the nonblocking writer declined the
-        // edit and the scheduler requests exits from that mm instead.
-        // Only private anonymous leaves are eligible. Other ranges can
-        // still have unharvested file writes, so retain their journals.
-        #[cfg(session_write_probe)]
-        session::local().mapping_edits.fetch_add(1, Relaxed);
-        self.joined(|tables| tables.withdraw(core::iter::once(range.clone())));
-        Ok(0)
-    }
-    fn complete_mapping_edit(&self, generation: u64) -> Result<(), MemoryError> {
-        // Withdrawal is synchronous, including the single-CPU ASID flush.
-        debug_assert_eq!(generation, 0);
-        Ok(())
-    }
-    fn invalidate_instructions(&self) {
-        arch::sync_code();
-    }
-    fn harvest_hardware_writes(&self, mark: &mut dyn FnMut(u64)) {
-        self.joined(|tables| {
-            // A dormant root may still describe an older mapping generation.
-            if core::mem::take(&mut tables.pending) {
-                tables.harvest(mark);
-            }
-        });
-    }
-    fn reclaim_joined_translations(&self) -> bool {
-        // Each CPU detached its root before releasing the mapping scope.
-        // Destruction performs the same ASID retirement as a failed sync.
-        // Drop outside the slot guard. Reentry starts with an empty root.
-        for slot in &self.0 {
-            if let Some(tables) = slot.take() {
-                assert!(!tables.pending);
-                drop(tables);
-            }
-        }
-        true
-    }
-    fn release_joined_mappings(&self, range: Range<u64>) {
-        self.joined(|tables| {
-            // Sleeping CPUs may not reenter for a long time. Return their
-            // pins now, but leave version and publication validation intact.
-            assert!(!tables.pending);
-            tables.withdraw(core::iter::once(range.clone()));
-        });
-    }
-}
-// Mirror just the populated descriptors. Keys are full virtual prefixes,
-// not truncated indices, so a single journal interval can cross every
-// level of the tree. No walk or allocation proportional to a VMA hole.
-struct Level<T, const SHIFT: u32> {
-    page: Page,
-    children: BTreeMap<u64, T>,
-}
-impl<T, const SHIFT: u32> Level<T, SHIFT> {
-    fn new() -> Result<Self, MemoryError> {
-        Ok(Self {
-            page: Page::new()?,
-            children: BTreeMap::new(),
-        })
-    }
-    fn slot(&self, va: u64) -> *mut u64 {
-        self.page
-            .pointer()
-            .cast::<u64>()
-            .wrapping_add(((va >> SHIFT) & 511) as usize)
-    }
-}
-impl<T, const SHIFT: u32, const NEXT: u32> Level<Level<T, NEXT>, SHIFT> {
-    fn descend(&mut self, va: u64) -> Result<&mut Level<T, NEXT>, MemoryError> {
-        use alloc::collections::btree_map::Entry;
-        let slot = self.slot(va);
-        match self.children.entry(va >> SHIFT) {
-            Entry::Occupied(entry) => Ok(entry.into_mut()),
-            Entry::Vacant(entry) => {
-                let next = entry.insert(Level::new()?);
-                // SAFETY: the current CPU owns the sole walker. A freshly
-                // allocated zero page is pinned before publishing its branch.
-                unsafe { slot.write_volatile(next.page.physical_address() | arch::BRANCH) };
-                Ok(next)
-            }
-        }
-    }
-}
-trait Revoke {
-    /// Called only while detached. True releases the descriptor and its pin.
-    fn revoke(&mut self, range: &Range<u64>) -> bool;
-}
-impl Revoke for Arc<dyn HardwareStorage> {
-    fn revoke(&mut self, _: &Range<u64>) -> bool {
-        true
-    }
-}
-impl<T: Revoke, const SHIFT: u32> Revoke for Level<T, SHIFT> {
-    fn revoke(&mut self, range: &Range<u64>) -> bool {
-        debug_assert!(!range.is_empty());
-        let keys = (range.start >> SHIFT)..=((range.end - 1) >> SHIFT);
-        let page = self.page.pointer().cast::<u64>();
-        for (key, child) in self
-            .children
-            .extract_if(keys, |_, child| child.revoke(range))
-        {
-            // SAFETY: this CPU has detached and quiesced its translation
-            // cache. No other CPU can install or walk this private root.
-            unsafe { page.add((key & 511) as usize).write_volatile(0) };
-            drop(child);
-        }
-        self.children.is_empty()
-    }
-}
-type Leaves = Level<Arc<dyn HardwareStorage>, 12>;
-type Root = Level<Level<Level<Leaves, 21>, 30>, 39>;
+#[path = "address_space.rs"]
+mod address_space;
+use address_space::Active;
+pub(crate) use address_space::{Space, Tables};
 
-pub(crate) struct Tables {
-    root: Root,
-    writes: HardwareWrites,
-    pending: bool,
-    version: u64,
-    publication: HardwarePublication,
-}
-impl Tables {
-    pub(crate) fn root_address(&self) -> u64 {
-        self.root.page.physical_address()
-    }
-    fn new(view: &View) -> Result<Self, MemoryError> {
-        let root = Root::new()?;
-        arch::init_root(&root.page);
-        Ok(Self {
-            root,
-            writes: HardwareWrites::with_dirty_tracking(),
-            pending: false,
-            version: view.hardware_view_version().0,
-            publication: view.hardware_publication(),
-        })
-    }
-    fn harvest(&self, mark: &mut dyn FnMut(u64)) {
-        use core::sync::atomic::AtomicU64;
-        let mut chunks = self.writes.tracked_chunks().peekable();
-        if chunks.peek().is_none() {
-            return;
-        }
-        // amd64 already switched CR3. On ARM a single CPU may still cache
-        // this detached ASID. Flush it before rearming any write faults.
-        self.quiesce();
-        for (base, mask) in chunks {
-            #[cfg(session_write_probe)]
-            let mark = &mut {
-                session::local().write_candidates.fetch_add(
-                    mask.iter().map(|w| w.count_ones() as usize).sum(),
-                    core::sync::atomic::Ordering::Relaxed,
-                );
-                |va| {
-                    session::local()
-                        .write_marks
-                        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                    mark(va)
-                }
-            };
-            let leaves = self
-                .root
-                .children
-                .get(&(base >> 39))
-                .and_then(|l| l.children.get(&(base >> 30)))
-                .and_then(|l| l.children.get(&(base >> 21)))
-                .expect("tracked writer has a retained leaf table");
-            let page = leaves.page.pointer().cast::<AtomicU64>();
-            trames_execution::memory::dirty::harvest_chunk(
-                base,
-                mask,
-                |index| {
-                    // SAFETY: this detached, pinned 4 KiB table contains 512
-                    // aligned descriptors. No installers or walkers remain.
-                    arch::take_dirty(unsafe { &*page.add(index) })
-                },
-                mark,
-            );
-        }
-    }
-    fn withdraw(&mut self, ranges: impl IntoIterator<Item = Range<u64>>) {
-        self.quiesce();
-        for range in ranges {
-            self.writes.remove_range(range.clone());
-            self.root.revoke(&range);
-        }
-    }
-    fn synchronize(&mut self, view: &View) -> bool {
-        let version = view.hardware_view_version().0;
-        if self.version == version && view.hardware_publication_matches(&self.publication) {
-            return true;
-        }
-        // Same joined journal as Hosted. COW, replaced publication domains
-        // and expired histories require dropping the entire detached root.
-        let Some(ranges) = view.hardware_sync_ranges(self.version, self.publication.identity().0)
-        else {
-            return false;
-        };
-        if !ranges.is_empty() {
-            self.withdraw(ranges);
-        }
-        self.version = version;
-        self.publication = view.hardware_publication();
-        true
-    }
-    pub(crate) fn fault(
-        &mut self,
-        view: &MappingRead<'_>,
-        va: u64,
-        access: Access,
-    ) -> Result<(), MemoryError> {
-        let split = if access == Access::Write {
-            // SAFETY: all roots are held under mapping readers through
-            // detach. This CPU has the faulting root, all others must be
-            // quiescent before the callback can run.
-            unsafe {
-                view.split_hardware_fork(va, Page::export, |base| {
-                    let space = view
-                        .execution_state::<Space>()
-                        .expect("resident address space");
-                    space.joined(|tables| tables.withdraw(core::iter::once(base..base + 4096)));
-                })
-            }?
-        } else {
-            None
-        };
-        let grant = if let Some(grant) = split {
-            #[cfg(session_write_probe)]
-            session::local().cow_splits.fetch_add(1, Relaxed);
-            grant
-        } else {
-            // SAFETY: the active mapping lease covers installation and execution.
-            // Imported leases retain the same resident bytes and byte domain.
-            unsafe { view.admit_hardware_page(va, access, Page::export, Page::import) }?
-        };
-        let p = grant.info.permissions;
-        if (!p.read && !p.execute) || (access == Access::Write && !grant.info.writable) {
-            return Err(MemoryError::Permission {
-                address: va,
-                access,
-            });
-        }
-        let leaf = Self::leaf(
-            grant.owner.physical_address(),
-            p.read,
-            grant.info.writable,
-            p.execute,
-        );
-        let leaves = self.root.descend(va)?.descend(va)?.descend(va)?;
-        let slot = leaves.slot(va);
-        if !arch::HARDWARE_DIRTY && grant.write.as_ref().is_some_and(|w| w.needs_publication()) {
-            self.pending = true;
-        }
-        self.writes.replace(va & !4095, grant.write);
-        let previous = leaves.children.insert(va >> 12, grant.owner);
-        // SAFETY: retain both byte owners until the local break-before-make
-        // or INVLPG has completed, including read-to-write promotion.
-        unsafe { Self::install(slot, va, leaf, p.execute) };
-        drop(previous);
-        Ok(())
-    }
-}
 // The worker owns an installed root only between immediate returns of
 // the same assignment. No reference into the job, View or stack survives
 // an entry. The ordinary dispatcher still sees the complete user state.
@@ -394,62 +99,6 @@ pub struct Engine {
     active: Option<Active>,
 }
 
-struct Active {
-    cpu: usize,
-    space: Arc<Space>,
-    tables: Option<Tables>,
-    lease: MappingLease,
-}
-
-impl Drop for Active {
-    fn drop(&mut self) {
-        // Detach before publishing the root to another CPU. The mapping
-        // permit is released only after both TLB retirement and publication.
-        debug_assert_eq!(self.cpu, session::trames_guest_cpu());
-        arch::detach();
-        let tables = self.tables.take().expect("installed tables");
-        assert!(self.space.0[self.cpu].replace(Some(tables)).is_none());
-    }
-}
-
-impl Active {
-    fn matches(&self, view: &View) -> bool {
-        let tables = self.tables.as_ref().unwrap();
-        self.lease.covers(view)
-            && tables.version == view.hardware_view_version().0
-            && view.hardware_publication_matches(&tables.publication)
-    }
-
-    fn install(view: &mut View, pc: u64) -> Result<Self, MemoryError> {
-        let lease = MappingLease::acquire(view)
-            .map_err(|wait| MemoryError::Pending(trames_memory::PageFault { address: pc, wait }))?;
-        view.refresh_mappings();
-        let space = view
-            .execution_state::<Space>()
-            .ok_or(MemoryError::InvalidRange)?;
-        let cpu = session::trames_guest_cpu();
-        let mut saved = space.acquire(cpu);
-        let mut tables = match saved.take_if(|old| old.synchronize(view)) {
-            Some(saved) => saved,
-            None => {
-                drop(saved);
-                Tables::new(view)?
-            }
-        };
-        // A retained writable x86 PTE can change without faulting. On
-        // write-fault backends only a new grant can create a dirty leaf.
-        tables.pending |= arch::HARDWARE_DIRTY;
-        tables.activate();
-        #[cfg(session_write_probe)]
-        session::local().installs.fetch_add(1, Relaxed);
-        Ok(Self {
-            cpu,
-            space,
-            tables: Some(tables),
-            lease,
-        })
-    }
-}
 impl User {
     fn enter(&mut self, view: &mut View, engine: &mut Engine) -> Result<SliceOutcome, MemoryError> {
         if !engine.active.as_ref().is_some_and(|a| a.matches(view)) {
@@ -461,20 +110,27 @@ impl User {
         }
         let active = engine.active.as_mut().unwrap();
         let view = active.lease.read(view);
-        let tables = active.tables.as_mut().unwrap();
         // Cross-mm observers and executable aliases still require their
         // ordinary entry publication even with an unchanged local root.
-        tables.writes.publish(&view)?;
+        active.space.publish(&view, self.0.program_counter())?;
         session::entered();
-        self.execute(&view, tables, &mut engine.timer)
+        self.execute(&view, &active.space, &mut engine.timer)
     }
     // The original Session checks the complete executable stub before
     // resolving authority. Consume the trap before changing signal state.
-    pub(crate) fn media_call(state: &State, view: &MappingRead<'_>) -> Result<Option<SliceOutcome>, MemoryError> {
+    pub(crate) fn media_call(
+        state: &State,
+        view: &MappingRead<'_>,
+    ) -> Result<Option<SliceOutcome>, MemoryError> {
         let (module, function) = arch::media_selectors(state);
         let pc = state.program_counter();
         if module == trames_vulkan::PROFILE && function == 1 && arch::media_slot(view, pc)? {
-            return Ok(Some(SliceOutcome::NativeCall { instructions: 0, pc, module, function }));
+            return Ok(Some(SliceOutcome::NativeCall {
+                instructions: 0,
+                pc,
+                module,
+                function,
+            }));
         }
         Ok(None)
     }
@@ -580,9 +236,7 @@ impl Cpu<Abi> for User {
     ) -> Result<(), MemoryError> {
         registry.use_hardware_cow();
         memory.prepare_hardware()?;
-        memory.get_or_init_execution_state(|| {
-            Ok::<_, MemoryError>(Arc::new(Space(core::array::from_fn(|_| Slot::default()))))
-        })?;
+        memory.get_or_init_execution_state(|| Ok::<_, MemoryError>(Arc::new(Space::default())))?;
         Ok(())
     }
     fn prepare_hardware_view(view: &mut View) {

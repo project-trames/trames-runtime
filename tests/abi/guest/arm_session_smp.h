@@ -4,6 +4,7 @@
 // queue, task selection, register copying or per-syscall notifications.
 struct peer {
     unsigned index;
+    uint64_t returns;
     unsigned char *ram;
     pthread_t thread;
 #ifndef __APPLE__
@@ -50,6 +51,7 @@ static void *serve_peer(void *arg) {
     pthread_mutex_unlock(&startup);
     for (;;) {
         uint64_t address;
+        ++p->returns;
 #ifdef __APPLE__
         CHECK(hv_vcpu_run(cpu));
         uint64_t esr = stop->exception.syndrome;
@@ -134,7 +136,12 @@ static void start_peers(unsigned char *ram, int vm, int size) {
     release_peers();
 #endif
 }
-static void join_peers(unsigned char *ram, uint32_t code) {
+static void join_peers(unsigned char *ram, uint32_t code, uint64_t returns) {
+    // Count successful monitor returns, including one terminal doorbell per
+    // CPU. This deliberately does not claim to count hidden EL2 transitions.
+    const uint64_t *header = (const uint64_t *)(ram + 0x100000);
+    const bool probe = header[100] == UINT64_C(0x5452414d57525431);
+    if (probe) printf("MONITOR cpu=0 returns=%llu\n", (unsigned long long)returns);
     if (session_cpus == 1) { (void)report_cpus(ram); return; }
     if (code > 255) {
         if (code == 0xbad1) {
@@ -149,6 +156,7 @@ static void join_peers(unsigned char *ram, uint32_t code) {
     for (unsigned i = 1; i < session_cpus; ++i) {
         struct peer *p = &peers[i - 1];
         if (pthread_join(p->thread, NULL)) exit(2);
+        if (probe) printf("MONITOR cpu=%u returns=%llu\n", i, (unsigned long long)p->returns);
 #ifndef __APPLE__
         munmap(p->stop, p->size);
         close(p->cpu);

@@ -416,7 +416,13 @@ static uint32_t run_primary(unsigned char *ram, uint64_t *elapsed) {
     target = cpu;
     begin_interrupts(ram);
     uint64_t begin = now();
+#ifdef SESSION_BOOT
+    uint64_t returns = 0;
+#endif
     for (;;) {
+#ifdef SESSION_BOOT
+        ++returns;
+#endif
         CHECK(hv_vcpu_run(cpu));
         if (stop->reason == HV_EXIT_REASON_EXCEPTION &&
             (stop->exception.syndrome >> 26) == 0x24 &&
@@ -463,7 +469,7 @@ static uint32_t run_primary(unsigned char *ram, uint64_t *elapsed) {
     drain();
 #endif
 #ifdef SESSION_BOOT
-    join_peers(ram, (uint32_t)value);
+    join_peers(ram, (uint32_t)value, returns);
 #endif
     CHECK(hv_vcpu_destroy(cpu));
     return (uint32_t)value;
@@ -678,7 +684,13 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
     if (stop == MAP_FAILED) exit(2);
     begin_interrupts(ram);
     uint64_t begin = now();
+#ifdef SESSION_BOOT
+    uint64_t returns = 0;
+#endif
     for (;;) {
+#ifdef SESSION_BOOT
+        ++returns;
+#endif
         int result = ioctl(cpu, KVM_RUN, 0);
         if (result == 0 && stop->exit_reason == KVM_EXIT_MMIO &&
             stop->mmio.is_write && stop->mmio.len == 4 &&
@@ -709,7 +721,7 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
     drain();
 #endif
 #ifdef SESSION_BOOT
-    join_peers(ram, value);
+    join_peers(ram, value, returns);
 #endif
 #ifdef SESSION_VHOST
     net_stop(net);

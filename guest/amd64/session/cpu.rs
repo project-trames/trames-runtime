@@ -3,7 +3,7 @@
 #[path = "kernel_map.rs"]
 pub(crate) mod kernel_map;
 use super::{
-    cpu::{Tables, Timer, User},
+    cpu::{Space, Tables, Timer, User},
     session::{self, Page, CPUS},
     time, DIRECT,
 };
@@ -92,16 +92,29 @@ impl Tables {
     pub(crate) fn leaf(pa: u64, _read: bool, writable: bool, execute: bool) -> u64 {
         pa | 5 | ((writable as u64) << 1) | ((!execute as u64) << 63)
     }
+    pub(crate) unsafe fn writable(slot: *mut u64) -> bool {
+        // SAFETY: the mapping reader pins this aligned descriptor.
+        unsafe { &*slot.cast::<AtomicU64>() }.load(Relaxed) & 2 != 0
+    }
     pub(crate) unsafe fn install(slot: *mut u64, va: u64, leaf: u64, _execute: bool) {
-        // SAFETY: unique PTE under the current mm's hardware read scope.
-        unsafe {
-            let old = slot.read_volatile();
-            slot.write_volatile(leaf);
-            if old != 0 {
-                asm!("invlpg [{}]",in(reg) va,options(nostack));
-            }
+        // SAFETY: software writers serialize per mm. The CPU can set A/D
+        // concurrently, so never overwrite those bits on a live promotion.
+        let entry = unsafe { &*slot.cast::<AtomicU64>() };
+        if leaf == 0 {
+            entry.store(0, Relaxed);
+            refresh(va);
+        } else if entry.load(Relaxed) == 0 {
+            entry.store(leaf, core::sync::atomic::Ordering::Release);
+        } else {
+            entry.fetch_or(2, Relaxed);
+            refresh(va);
         }
     }
+}
+pub(super) fn refresh(va: u64) {
+    // SAFETY: this CPU has the active user CR3. A peer with stale read-only
+    // permissions refreshes on its own write fault. Revocation requires join.
+    unsafe { asm!("invlpg [{}]", in(reg) va, options(nostack)) }
 }
 
 impl X86_64RegisterFile for User {
@@ -193,7 +206,7 @@ impl User {
     pub(crate) fn execute(
         &mut self,
         view: &MappingRead<'_>,
-        tables: &mut Tables,
+        space: &Space,
         timer: &mut Timer,
     ) -> Result<SliceOutcome<X86_64Abi>, MemoryError> {
         let state = &mut self.0;
@@ -225,7 +238,7 @@ impl User {
         }
         let cpu = index();
         load_tls(cpu, state);
-        let outcome = self.resume(view, tables, timer, saved);
+        let outcome = self.resume(view, space, timer, saved);
         // A segment load by the task can reset the hidden base even
         // when the selector value appears unchanged. Capture once on
         // return to Session, never for internal hardware page repairs.
@@ -240,7 +253,7 @@ impl User {
     fn resume(
         &mut self,
         view: &MappingRead<'_>,
-        tables: &mut Tables,
+        space: &Space,
         timer: &mut Timer,
         saved: (u64, u64, u64, u64),
     ) -> Result<SliceOutcome<X86_64Abi>, MemoryError> {
@@ -293,7 +306,7 @@ impl User {
                     if address >= <X86_64Abi as trames_execution::GuestAbi>::ADDRESS_LIMIT {
                         return Err(MemoryError::Unmapped(address));
                     }
-                    tables.fault(view, address, access)?;
+                    space.fault(view, address, access)?;
                     (
                         state.trap,
                         state.error_code,
