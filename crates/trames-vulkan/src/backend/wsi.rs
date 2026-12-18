@@ -456,7 +456,7 @@ impl Backend {
                 // A guest fence may be reset as soon as acquisition is ready,
                 // while MoltenVK keeps and later re-signals its acquire fence.
                 // Always isolate the original driver's per-use native backing.
-                let completion = self.private_fence(device.clone())?;
+                let completion = self.private_fence(device.clone(), fence.as_deref())?;
                 let chain = self.wsi.swapchains.get_mut(&a[1]).unwrap();
                 let (index, suboptimal) = unsafe {
                     loader.acquire_next_image(

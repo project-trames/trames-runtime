@@ -68,6 +68,8 @@ impl Drop for NativeImage {
     }
 }
 struct Completion {
+    #[cfg(trames_moltenvk)]
+    done: Arc<trames_shared::Readiness>,
     device: Arc<Device>,
     fence: vk::Fence,
     #[cfg(windows)]
@@ -86,6 +88,8 @@ impl Drop for Completion {
     }
 }
 struct Frame {
+    #[cfg(trames_moltenvk)]
+    available: Arc<trames_shared::Readiness>,
     image: Arc<NativeImage>,
     completion: Arc<Completion>,
     mailbox: bool,
@@ -98,6 +102,8 @@ struct Frame {
 impl Drop for Frame {
     fn drop(&mut self) {
         self.image.state.store(0, Ordering::Release);
+        #[cfg(trames_moltenvk)]
+        self.available.notify_atomic();
     }
 }
 // SAFETY: Arc owns image/memory/fence and the same native Device. Pending retains
@@ -150,6 +156,9 @@ struct Pending {
     _resources: Vec<Arc<Object>>,
 }
 pub(super) struct Pool {
+    // Pool-local releases and producer completions must not wake a
+    // different swapchain generation that shares the surface budget.
+    available: Arc<trames_shared::Readiness>,
     device: Arc<Device>,
     surface: Arc<Surface>,
     claim: Claim,
@@ -193,15 +202,32 @@ impl Acquire {
     pub(super) fn subscribe(
         &self,
         signal: &Arc<trames_shared::IoSignal>,
-    ) -> trames_shared::IoSubscription {
-        self.pool.surface.gpu_budget.subscribe(signal)
+    ) -> crate::JobSubscription {
+        (
+            self.pool.available.subscribe(signal),
+            Some(self.pool.surface.gpu_budget.subscribe_closed(signal)),
+        )
     }
 }
 impl Wayland {
     fn retire(&mut self, id: u64) {
         let chain = self.chains.get_mut(&id).unwrap();
         chain.retired = true;
-        chain.pool.surface.gpu_budget.notify();
+        chain.pool.available.notify_atomic();
+    }
+    #[cfg(trames_moltenvk)]
+    pub(super) fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+    #[cfg(trames_moltenvk)]
+    pub(super) fn watch_pending(&self, events: &mut completion::Events) {
+        for pending in &self.pending {
+            let completion = &pending.frame.completion;
+            let signal = events.watch(|s| completion.done.subscribe(s));
+            if !matches!(completion.ready(), Ok(false)) {
+                signal.notify();
+            }
+        }
     }
     pub(super) fn idle(&self) -> bool {
         self.pending
@@ -615,6 +641,7 @@ impl Backend {
                     )?);
                 }
                 let pool = Arc::new(Pool {
+                    available: Arc::default(),
                     device,
                     surface,
                     claim,
@@ -716,6 +743,8 @@ impl Backend {
                 let (shared, commands) =
                     windows::snapshot(self, &device, queue, &chain.pool.images[a[3] as usize])?;
                 let completion = Arc::new(Completion {
+                    #[cfg(trames_moltenvk)]
+                    done: Arc::default(),
                     device: device.clone(),
                     fence: unsafe {
                         device
@@ -741,7 +770,12 @@ impl Backend {
                     self.wayland.retire(a[2]);
                     return Err(e.into());
                 }
-                self.observe_raw_fence(completion.fence.as_raw());
+                #[cfg(trames_moltenvk)]
+                self.observe_raw_fence(
+                    completion.fence.as_raw(),
+                    &completion.done,
+                    Some(&chain.pool.available),
+                );
                 for s in &dependencies {
                     s.state.set(0);
                 }
@@ -749,6 +783,8 @@ impl Backend {
                 image.state.store(2, Ordering::Release);
                 dependencies.push(self.objects[&chain.images[a[3] as usize]].clone());
                 let frame = Arc::new(Frame {
+                    #[cfg(trames_moltenvk)]
+                    available: chain.pool.available.clone(),
                     image,
                     completion,
                     mailbox: chain.mailbox,
@@ -778,7 +814,7 @@ impl Backend {
     }
     fn drop_wayland_chain(&mut self, id: u64) {
         if let Some(chain) = self.wayland.chains.remove(&id) {
-            chain.pool.surface.gpu_budget.notify();
+            chain.pool.available.notify_atomic();
             for id in chain.images {
                 self.objects.remove(&id);
             }
@@ -862,7 +898,10 @@ impl Backend {
         }
         if let Some(f) = &a.fence {
             f.state.set(HOST_SIGNALED);
-            self.completion_notice = true;
+            #[cfg(trames_moltenvk)]
+            if let Some(ready) = f.fence_event.take() {
+                self.completion_notices.push(ready);
+            }
         }
         self.wayland.chains.get_mut(&a.chain).unwrap().acquired[index] = true;
         if let Err(e) = write(m, a.output, &(index as u32).to_le_bytes()) {

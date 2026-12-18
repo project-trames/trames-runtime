@@ -405,8 +405,9 @@ impl Backend {
                     let info = vk::SemaphoreSignalInfo::default()
                         .semaphore(native)
                         .value(a[2]);
+                    // The original shared event carries the threshold.
+                    // This call alone proves no submission has retired.
                     unsafe { api.signal_semaphore(&info) }?;
-                    self.completion.notify_atomic();
                 }
                 _ => return unsupported(),
             }

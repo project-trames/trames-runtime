@@ -165,7 +165,8 @@ impl Backend {
             graph.image_files = None;
             graph.wayland.authenticated = None;
             self.transfers.merge(graph.transfers.since(before));
-            self.completion_notice |= std::mem::take(&mut graph.completion_notice);
+            self.completion_notices
+                .append(&mut graph.completion_notices);
             if graph.finished_graph() {
                 self.graphs.remove(&domain);
             }

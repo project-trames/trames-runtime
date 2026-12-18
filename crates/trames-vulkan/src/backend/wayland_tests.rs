@@ -64,6 +64,7 @@ fn setup() -> (Backend, Memory, u64) {
         .map(|_| NativeImage::allocate(&b, device.clone(), 16, 16, 19).unwrap())
         .collect();
     let pool = Arc::new(Pool {
+        available: Arc::default(),
         device,
         surface: surface.clone(),
         claim: Claim {
@@ -113,11 +114,18 @@ fn hold(b: &mut Backend, chain: u64, index: usize, ready: bool) -> Arc<Frame> {
         )
     }
     .unwrap();
-    b.observe_raw_fence(fence.as_raw());
+    #[cfg(trames_moltenvk)]
+    let done = Arc::default();
+    #[cfg(trames_moltenvk)]
+    b.observe_raw_fence(fence.as_raw(), &done, Some(&pool.available));
     pool.images[index].state.store(2, Ordering::Release);
     Arc::new(Frame {
+        #[cfg(trames_moltenvk)]
+        available: pool.available.clone(),
         image: pool.images[index].clone(),
         completion: Arc::new(Completion {
+            #[cfg(trames_moltenvk)]
+            done,
             device: pool.device.clone(),
             fence,
         }),
@@ -264,6 +272,18 @@ fn hardware_wait_uses_original_pool_and_sync_objects_and_cancels_without_effects
     };
     let (_target, signal, recv) = listener();
     let _sub = b.subscribe_job(job, &signal).unwrap();
+    // Completing different GPU work or returning an unrelated surface
+    // permit cannot free an image from this pool.
+    b.completion.notify_atomic();
+    drop(
+        b.wayland.chains[&chain]
+            .pool
+            .surface
+            .gpu_budget
+            .reserve()
+            .unwrap(),
+    );
+    assert!(!signal.ready());
     ok(&mut b, &mut m, 55, &[dev, a]);
     let replacement = sem(&mut b, &mut m);
     assert_ne!(a, replacement);
@@ -425,4 +445,106 @@ fn hardware_cross_device_surface_lease_survives_original_id_removal() {
     drop(call);
     drop(context);
     assert_eq!(Arc::strong_count(&surface), 1);
+}
+
+#[cfg(trames_moltenvk)]
+#[test]
+#[ignore = "requires the original native MoltenVK image/fence adapter"]
+fn hardware_wait_sets_ignore_other_objects_old_generations_and_cancelled_waits() {
+    let (mut b, mut m, chain) = setup();
+    let dev = b.device_id;
+    let f = sync(&mut b, &mut m, 48);
+    let g = sync(&mut b, &mut m, 48);
+    m.write_array(0x3000, f.to_le_bytes()).unwrap();
+    m.write_array(0x3008, g.to_le_bytes()).unwrap();
+    let mut pending = |all| {
+        let Invocation::Pending(job) =
+            invoke(&mut b, &mut m, 201, &[dev, 0x3000, 2, all, u64::MAX])
+        else {
+            panic!()
+        };
+        job
+    };
+    let any = pending(0);
+    let all = pending(1);
+    let cancelled = pending(0);
+    let (_a, a, first) = listener();
+    let (_b, both, last) = listener();
+    let (_c, c, dropped) = listener();
+    let _any = b.subscribe_job(any, &a).unwrap();
+    let _all = b.subscribe_job(all, &both).unwrap();
+    let _cancel = b.subscribe_job(cancelled, &c).unwrap();
+    b.abandon(cancelled);
+    b.completion.notify_atomic();
+    assert!(!a.ready() && !both.ready());
+    let generation = b.objects[&f].fence_events();
+    assert_eq!(
+        acquire(&mut b, &mut m, chain, 0, f, 0),
+        Invocation::Complete(0)
+    );
+    for notice in b.take_completion_notices() {
+        notice.notify_atomic();
+    }
+    first.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(b.poll(&mut m, any).unwrap(), Some(0));
+    assert!(!both.ready());
+    generation.notify_atomic();
+    assert!(!both.ready());
+    assert_eq!(
+        acquire(&mut b, &mut m, chain, 0, g, 0),
+        Invocation::Complete(0)
+    );
+    for notice in b.take_completion_notices() {
+        notice.notify_atomic();
+    }
+    last.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(b.poll(&mut m, all).unwrap(), Some(0));
+    assert!(dropped.try_recv().is_err());
+
+    ok(&mut b, &mut m, 50, &[dev, f]);
+    let Invocation::Pending(next) = invoke(&mut b, &mut m, 201, &[dev, 0x3000, 2, 1, u64::MAX])
+    else {
+        panic!()
+    };
+    let (_target, current, recv) = listener();
+    let _sub = b.subscribe_job(next, &current).unwrap();
+    generation.notify_atomic();
+    assert!(!current.ready());
+    let queue = b.queue_id;
+    m.write(0x3200, &[0; 56]).unwrap();
+    ok(&mut b, &mut m, 56, &[dev, queue, 0x3200, 1, f]);
+    recv.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(b.poll(&mut m, next).unwrap(), Some(0));
+}
+
+#[cfg(trames_moltenvk)]
+#[test]
+#[ignore = "requires the original native MoltenVK image/fence adapter"]
+fn hardware_timeline_wait_all_counts_already_reached_values_and_rejects_partial_progress() {
+    let (mut b, mut m, _) = setup();
+    let dev = b.device_id;
+    for (i, initial) in [3, 0, 0].into_iter().enumerate() {
+        ok(&mut b, &mut m, 54, &[dev, OUT, 1, initial]);
+        let id = word(&m);
+        m.write_array(0x3000 + i as u64 * 8, id.to_le_bytes())
+            .unwrap();
+        m.write_array(0x3100 + i as u64 * 8, 2u64.to_le_bytes())
+            .unwrap();
+    }
+    let args = [dev, 0x3000, 0x3100, 3, 0, u64::MAX];
+    let Invocation::Pending(job) = invoke(&mut b, &mut m, 202, &args) else {
+        panic!()
+    };
+    let (_t, signal, recv) = listener();
+    let _sub = b.subscribe_job(job, &signal).unwrap();
+    let second = m.read_u64(0x3008).unwrap();
+    let third = m.read_u64(0x3010).unwrap();
+    ok(&mut b, &mut m, 118, &[dev, second, 2]);
+    ok(&mut b, &mut m, 118, &[dev, third, 1]);
+    assert!(recv.recv_timeout(Duration::from_millis(10)).is_err());
+    assert_eq!(b.poll(&mut m, job).unwrap(), None);
+    ok(&mut b, &mut m, 118, &[dev, third, 2]);
+    recv.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(b.poll(&mut m, job).unwrap(), Some(0));
+    assert_eq!(invoke(&mut b, &mut m, 202, &args), Invocation::Complete(0));
 }

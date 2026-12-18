@@ -222,14 +222,14 @@ impl Drop for Lease<'_> {
     fn drop(&mut self) {
         let backend = &mut self.backend.as_mut().unwrap().0;
         #[cfg(not(target_os = "none"))]
-        let completion = backend.take_completion_notice();
+        let completions = backend.take_completion_notices();
         let finished = backend.graph_finished();
         drop(self.backend.take());
         if finished {
             self.context.0.prune();
         }
         #[cfg(not(target_os = "none"))]
-        if let Some(completion) = completion {
+        for completion in completions {
             completion.notify_atomic();
         }
         if self.context.0.quiet_unlock {

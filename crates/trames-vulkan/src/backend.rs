@@ -314,6 +314,9 @@ struct Object {
     // acquire fence at presentation completion, after the guest has reset it.
     // Keep that signal isolated from a later use of the guest's logical fence.
     acquisition: ObjectCell<Option<Arc<Object>>>,
+    // Accessed only under this object's exclusive graph lease.
+    #[cfg(trames_moltenvk)]
+    fence_event: Cell<Option<Arc<trames_shared::Readiness>>>,
     budget: crate::Budget,
     _count: Option<ObjectLease>,
 }
@@ -590,7 +593,7 @@ pub struct Backend {
     completion: Arc<trames_shared::Readiness>,
     waits: BTreeMap<u64, completion::Wait>,
     acquires: BTreeMap<u64, wayland::Acquire>,
-    completion_notice: bool,
+    completion_notices: Vec<Arc<trames_shared::Readiness>>,
     budget: crate::Budget,
     domain: u64,
     // Additional original instance/device graphs. Common single-device calls
@@ -683,7 +686,7 @@ impl Backend {
             completion: Arc::default(),
             waits: BTreeMap::new(),
             acquires: BTreeMap::new(),
-            completion_notice: false,
+            completion_notices: Vec::new(),
             coherent_pending: Default::default(),
             submissions: Vec::new(),
             compiles: BTreeMap::new(),
@@ -822,6 +825,8 @@ impl Backend {
             swapchain: ObjectCell::for_kind(None, kind),
             wayland_pool: ObjectCell::for_kind(None, kind),
             acquisition: ObjectCell::for_kind(None, kind),
+            #[cfg(trames_moltenvk)]
+            fence_event: Cell::default(),
             budget: self.budget.clone(),
             _count: Some(self.live_objects.lease()),
         });
@@ -1140,8 +1145,8 @@ impl Backend {
                 .get_fence_status(vk::Fence::from_raw(native.raw))
         }?)
     }
-    pub(crate) fn take_completion_notice(&mut self) -> Option<Arc<trames_shared::Readiness>> {
-        std::mem::take(&mut self.completion_notice).then(|| self.completion.clone())
+    pub(crate) fn take_completion_notices(&mut self) -> Vec<Arc<trames_shared::Readiness>> {
+        std::mem::take(&mut self.completion_notices)
     }
     fn submission_fence(&mut self, device: Arc<Device>) -> Result<Arc<Object>> {
         if self.fence_pool {
@@ -1151,14 +1156,14 @@ impl Backend {
                         .native
                         .reset_fences(&[vk::Fence::from_raw(fence.raw)])
                 }?;
-                fence.state.set(0);
+                fence.reset_fence_state();
                 self.observe_fence(&fence);
                 return Ok(fence);
             }
         }
-        self.private_fence(device)
+        self.private_fence(device, None)
     }
-    fn private_fence(&self, device: Arc<Device>) -> Result<Arc<Object>> {
+    fn private_fence(&self, device: Arc<Device>, acquire: Option<&Object>) -> Result<Arc<Object>> {
         let d = &device.native;
         let raw = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }?;
         let fence = Arc::new(Object {
@@ -1199,9 +1204,17 @@ impl Backend {
             swapchain: ObjectCell::new(None),
             wayland_pool: ObjectCell::new(None),
             acquisition: ObjectCell::new(None),
+            #[cfg(trames_moltenvk)]
+            fence_event: Cell::default(),
             budget: self.budget.clone(),
             _count: None, // Internal submission fences were never quota objects.
         });
+        #[cfg(trames_moltenvk)]
+        if let Some(public) = acquire {
+            fence.fence_event.set(Some(public.fence_events()));
+        }
+        #[cfg(not(trames_moltenvk))]
+        let _ = acquire;
         self.observe_fence(&fence);
         Ok(fence)
     }
@@ -1505,12 +1518,11 @@ impl Backend {
             return graph.subscribe_job(job, signal);
         }
         if let Some(acquire) = self.acquires.get(&job) {
-            Some((
-                acquire.subscribe(signal),
-                Some(self.completion.subscribe(signal)),
-            ))
-        } else if self.waits.contains_key(&job) || self.teardowns.contains_key(&job) {
-            Some((self.completion.subscribe(signal), None))
+            Some(acquire.subscribe(signal))
+        } else if let Some(wait) = self.waits.get(&job) {
+            Some((wait.events.subscribe(signal), None))
+        } else if let Some(teardown) = self.teardowns.get(&job) {
+            Some((teardown.events.subscribe(signal), None))
         } else {
             self.compiles
                 .get(&job)
@@ -1542,7 +1554,8 @@ impl Backend {
             let before = graph.transfers;
             let result = graph.poll(m, job);
             self.transfers.merge(graph.transfers.since(before));
-            self.completion_notice |= std::mem::take(&mut graph.completion_notice);
+            self.completion_notices
+                .append(&mut graph.completion_notices);
             if graph.finished_graph() {
                 self.graphs.remove(&domain);
             }
@@ -3041,8 +3054,7 @@ impl Backend {
                     if f.state.get() != HOST_SIGNALED {
                         unsafe { d.reset_fences(&[vk::Fence::from_raw(f.raw)]) }?;
                     }
-                    *f.acquisition.borrow_mut() = None;
-                    f.state.set(0);
+                    f.reset_fence_state();
                     return Ok(());
                 }
                 let ids = words64(m, a[1], bounded(a[2], 65536)?)?;
@@ -3066,8 +3078,7 @@ impl Backend {
                     unsafe { d.reset_fences(&raw) }?;
                 }
                 for f in fences {
-                    *f.acquisition.borrow_mut() = None;
-                    f.state.set(0);
+                    f.reset_fence_state();
                 }
             }
             51 => {

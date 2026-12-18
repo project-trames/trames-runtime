@@ -383,7 +383,8 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let target: Arc<dyn trames_shared::IoWake> = Arc::new(Wake(tx));
         let signal = trames_shared::IoSignal::new(1, Arc::downgrade(&target));
-        let _subscription = b.completion.subscribe(&signal);
+        let aggregate = trames_shared::IoSignal::new(2, Arc::downgrade(&target));
+        let _aggregate = b.completion.subscribe(&aggregate);
         words(&mut m, 0x3000, &[semaphore]);
         for value in [1, 2] {
             words(&mut m, 0x4000, &[value]);
@@ -392,6 +393,7 @@ mod tests {
             let Invocation::Pending(job) = b.invoke_graph(&mut m, 202, args).unwrap() else {
                 panic!("future timeline value must park");
             };
+            let _subscription = b.subscribe_job(job, &signal).unwrap();
             if value == 2 {
                 b.abandon(job);
                 signal.reset();
@@ -421,6 +423,10 @@ mod tests {
                 );
             }
         }
+        assert!(
+            !aggregate.ready(),
+            "a timeline threshold is local to its wait"
+        );
         // Vulkan does not limit a host wait to a smoke-test-sized fixed array.
         // Exercise both the scheduler wait and the original polling adapter.
         let many: Vec<_> = (0..100)

@@ -161,6 +161,7 @@ struct BudgetState {
     count: std::sync::atomic::AtomicUsize,
     closed: std::sync::atomic::AtomicBool,
     changed: std::sync::Arc<trames_shared::Readiness>,
+    lost: std::sync::Arc<trames_shared::Readiness>,
 }
 #[derive(Clone, Default)]
 pub struct GpuBudget(std::sync::Arc<BudgetState>);
@@ -178,7 +179,16 @@ impl GpuBudget {
         self.0
             .closed
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.0.lost.notify_atomic();
         self.notify();
+    }
+    /// Image acquisition waits for its own pool plus surface loss. A
+    /// permit returned by another pool only changes the shared budget.
+    pub fn subscribe_closed(
+        &self,
+        signal: &std::sync::Arc<trames_shared::IoSignal>,
+    ) -> trames_shared::IoSubscription {
+        self.0.lost.subscribe(signal)
     }
     pub fn notify(&self) {
         self.0.changed.notify_atomic();
@@ -230,13 +240,19 @@ mod acquisition_tests {
         let target: Arc<dyn trames_shared::IoWake> = Arc::new(Wake(send));
         let signal = trames_shared::IoSignal::new(7, Arc::downgrade(&target));
         let subscription = budget.subscribe(&signal);
+        let (closed, loss) = mpsc::channel();
+        let lost: Arc<dyn trames_shared::IoWake> = Arc::new(Wake(closed));
+        let close_signal = trames_shared::IoSignal::new(8, Arc::downgrade(&lost));
+        let _watch = budget.subscribe_closed(&close_signal);
         drop(other.reserve());
         assert!(recv.try_recv().is_err());
         drop(permit);
         recv.recv().unwrap();
         signal.reset();
         assert!(budget.is_live());
+        assert!(loss.try_recv().is_err());
         budget.close();
+        loss.try_recv().unwrap();
         recv.recv().unwrap();
         assert!(!budget.is_live());
         assert!(other.is_live());
