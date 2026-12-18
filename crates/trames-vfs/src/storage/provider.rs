@@ -169,7 +169,21 @@ pub trait Store: Send + Sync {
     fn rename(&self, from: Key, to: Key) -> Result<()>;
     fn sync_file(&self, key: Key) -> Result<()>;
     fn sync_directory(&self, directory: Directory) -> Result<()>;
+    /// Ordered physical operations on an unpublished, exclusive store.
+    /// The VFS has already validated the namespace and decided to discard
+    /// the temporary manifest. A failure can leave a completed prefix.
+    fn sync_without_pending_manifest(&self) -> Result<()> {
+        sync_without_pending_manifest(self)
+    }
     fn sync_needs_write(&self) -> bool;
+}
+
+fn sync_without_pending_manifest(store: &(impl Store + ?Sized)) -> Result<()> {
+    store.sync_directory(Directory::Objects)?;
+    if store.info(Key::PendingManifest)?.is_some() {
+        store.remove(Key::PendingManifest)?;
+    }
+    store.sync_directory(Directory::Root)
 }
 
 /// An already authorized object handle. The original backing chooses how

@@ -47,6 +47,9 @@ const BATCH_IO: u64 = 1;
 // Opt in through an unused FEATURES argument. Old monitors ignore it and
 // return the original boolean. Old guests never receive extended replies.
 const STREAM_IO: u64 = 1 << 32;
+const ORDERED_SYNC: u64 = 1 << 33;
+const OPTIONAL: u64 = STREAM_IO | ORDERED_SYNC;
+const SYNC_BOTH_DISCARD_TEMP: u64 = 2;
 
 fn decode_info(key: Key, [kind, length, blocks]: [u64; 3]) -> Result<Option<Info>> {
     match kind {
@@ -118,6 +121,14 @@ impl Request {
     pub(crate) fn reopens_object(&self) -> bool {
         matches!(self.op, OPEN | READ_ONCE | WRITE_ONCE | SYNC_ONCE)
     }
+    #[cfg(test)]
+    pub(crate) fn sync_target(&self) -> Option<Option<Key>> {
+        match self.op {
+            SYNC_FILE => Some(Some(decode(self.key).unwrap())),
+            SYNC_DIR if self.args[0] == SYNC_BOTH_DISCARD_TEMP => Some(None),
+            _ => None,
+        }
+    }
     pub fn is_install_publication(&self) -> bool {
         self.op == PUBLISH_INSTALL
     }
@@ -163,6 +174,7 @@ pub struct Remote {
     write_sync: bool,
     batch: bool,
     streams: bool,
+    ordered_sync: bool,
 }
 struct Lease {
     channel: Arc<dyn Channel>,
@@ -174,10 +186,10 @@ impl Remote {
             return Err(Errno(22));
         }
         let mut hello = Request::new(FEATURES);
-        hello.args[0] = STREAM_IO;
+        hello.args[0] = OPTIONAL;
         let [version, flags, staging] = channel.exchange(hello, Payload::None)?;
         let streams = flags & STREAM_IO != 0;
-        let write_sync = flags & !STREAM_IO;
+        let write_sync = flags & !OPTIONAL;
         if version != VERSION || write_sync > 1 || staging != u64::from(initialize) {
             return Err(Errno(71));
         }
@@ -190,6 +202,7 @@ impl Remote {
         Ok(Self {
             batch,
             streams,
+            ordered_sync: !initialize && flags & ORDERED_SYNC != 0,
             channel,
             write_sync: write_sync != 0,
         })
@@ -443,6 +456,19 @@ impl Store for Remote {
         let mut r = Request::new(SYNC_DIR);
         r.args[0] = matches!(dir, Directory::Objects) as u64;
         self.call(r).map(drop)
+    }
+    fn sync_without_pending_manifest(&self) -> Result<()> {
+        if !self.ordered_sync {
+            return super::sync_without_pending_manifest(self);
+        }
+        let mut r = Request::key(SYNC_DIR, Key::PendingManifest);
+        r.args[0] = SYNC_BOTH_DISCARD_TEMP;
+        // A missing or partial acknowledgement must fail the mount. Never
+        // replay an operation after it could have removed the temporary file.
+        match self.call(r)? {
+            [ORDERED_SYNC, 0, 0] => Ok(()),
+            _ => Err(Errno(5)),
+        }
     }
     fn sync_needs_write(&self) -> bool {
         self.write_sync
@@ -711,5 +737,67 @@ mod tests {
         assert_eq!(disk.single(41, Single::Sync(true)), Err(Errno(5)));
         assert_eq!(disk.single(41, Single::Write(0, &[0; 128])), Err(Errno(22)));
         assert_eq!(channel.calls.load(Relaxed), 4);
+    }
+
+    struct Barrier {
+        ordered: bool,
+        stop: usize,
+        calls: AtomicUsize,
+    }
+    impl Channel for Barrier {
+        fn max_payload(&self) -> usize {
+            127
+        }
+        fn exchange(&self, r: Request, p: Payload<'_>) -> Result<[u64; 3]> {
+            assert!(matches!(p, Payload::None));
+            if r.op == FEATURES {
+                assert_eq!(r.args[0], OPTIONAL);
+                return Ok([VERSION, if self.ordered { OPTIONAL } else { STREAM_IO }, 0]);
+            }
+            let step = self.calls.fetch_add(1, Relaxed);
+            if self.ordered {
+                assert_eq!(step, 0, "replayed a submitted barrier");
+                assert_eq!((r.op, r.args[0]), (SYNC_DIR, SYNC_BOTH_DISCARD_TEMP));
+                assert_eq!(decode(r.key)?, Key::PendingManifest);
+                return match self.stop {
+                    0 => Err(Errno(28)),
+                    1 => Ok([0; 3]),
+                    2 => Ok([ORDERED_SYNC, 1, 0]),
+                    _ => Ok([ORDERED_SYNC, 0, 0]),
+                };
+            }
+            let (op, arg) = [(SYNC_DIR, 1), (INFO, 0), (REMOVE, 0), (SYNC_DIR, 0)][step];
+            assert_eq!((r.op, r.args[0]), (op, arg));
+            if op != SYNC_DIR {
+                assert_eq!(decode(r.key)?, Key::PendingManifest);
+            }
+            if step == self.stop {
+                return Err(Errno(28));
+            }
+            Ok(if op == INFO { [1, 4, 0] } else { [0; 3] })
+        }
+    }
+    #[test]
+    fn ordered_sync_checks_ack_and_stops_at_the_first_failed_operation() {
+        for ordered in [true, false] {
+            for stop in 0..=4 {
+                let channel = Arc::new(Barrier {
+                    ordered,
+                    stop,
+                    calls: AtomicUsize::new(0),
+                });
+                let disk = Remote::attach(channel.clone(), false).unwrap();
+                let expected = match (ordered, stop) {
+                    (true, 1 | 2) => Err(Errno(5)),
+                    (true, 0) | (false, 0..=3) => Err(Errno(28)),
+                    _ => Ok(()),
+                };
+                assert_eq!(disk.sync_without_pending_manifest(), expected);
+                assert_eq!(
+                    channel.calls.load(Relaxed),
+                    if ordered { 1 } else { (stop + 1).min(4) }
+                );
+            }
+        }
     }
 }

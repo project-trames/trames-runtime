@@ -229,7 +229,7 @@ impl Device {
             FEATURES => {
                 return Ok([
                     VERSION,
-                    self.store.sync_needs_write() as u64 | (a & STREAM_IO),
+                    self.store.sync_needs_write() as u64 | (a & OPTIONAL),
                     self.store.installing() as u64,
                 ])
             }
@@ -288,6 +288,19 @@ impl Device {
             LINK => self.store.link(key()?, decode(r.target)?)?,
             RENAME => self.store.rename(key()?, decode(r.target)?)?,
             SYNC_FILE => self.store.sync_file(key()?)?,
+            SYNC_DIR if a == SYNC_BOTH_DISCARD_TEMP => {
+                if r.handle != 0
+                    || b != 0
+                    || c != 0
+                    || r.target != [0; 3]
+                    || key()? != Key::PendingManifest
+                    || self.store.installing()
+                {
+                    return Err(Errno(22));
+                }
+                self.store.sync_without_pending_manifest()?;
+                return Ok([ORDERED_SYNC, 0, 0]);
+            }
             SYNC_DIR if a <= 1 => self.store.sync_directory(if a == 0 {
                 Directory::Root
             } else {

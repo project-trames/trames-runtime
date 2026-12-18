@@ -480,6 +480,76 @@ mod physical {
         Remote::attach(Arc::new(Local(Device::open(&dir.0, None, create)?)), create)
     }
     #[test]
+    fn recovery_orders_grant_writes_and_never_retries_a_lost_directory_reply() {
+        use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        struct Interrupted {
+            local: Local,
+            phase: AtomicUsize,
+            inode: u64,
+        }
+        impl Channel for Interrupted {
+            fn max_payload(&self) -> usize {
+                self.local.max_payload()
+            }
+            fn exchange(&self, r: Request, payload: Payload<'_>) -> Result<[u64; 3]> {
+                let reply = self.local.exchange(r, payload)?;
+                match r.sync_target() {
+                    Some(Some(Key::Grant(i))) if i == self.inode => {
+                        assert_eq!(self.phase.fetch_add(1, Relaxed), 0);
+                    }
+                    Some(None) => {
+                        assert_eq!(self.phase.fetch_add(1, Relaxed), 1);
+                        return Err(Errno(5));
+                    }
+                    _ => {}
+                }
+                Ok(reply)
+            }
+        }
+        let dir = Store::new();
+        let mut v = Vfs::open_disk(&dir.0, Default::default()).unwrap();
+        v.import_file(b"/note", b"data".to_vec()).unwrap();
+        v.sync().unwrap();
+        let inode = v.node(b"/note").unwrap().borrow().inode;
+        drop(v);
+        let temp = dir.0.join("manifest.new");
+        let grant = dir.0.join(format!("objects/{inode:016x}.cap"));
+        let mut caps = [0; 20];
+        caps[..4].copy_from_slice(&0x0200_0001u32.to_le_bytes());
+        fs::write(&grant, caps).unwrap();
+        fs::write(&temp, b"incomplete").unwrap();
+        let channel = Arc::new(Interrupted {
+            local: Local(Device::open(&dir.0, None, false).unwrap()),
+            phase: AtomicUsize::new(0),
+            inode,
+        });
+        let disk = Remote::attach(channel.clone(), false).unwrap();
+        assert!(matches!(
+            Vfs::open_store(Box::new(disk), Default::default()),
+            Err(Errno(5))
+        ));
+        assert_eq!(channel.phase.load(Relaxed), 2);
+        assert_eq!(channel.local.0.open_handles(), 0);
+        assert!(!temp.exists());
+        assert_eq!(fs::read(grant).unwrap().len(), 64);
+        drop(channel);
+        let reopen = || Vfs::open_store(Box::new(remote(&dir, false)?), Default::default());
+        fs::create_dir(&temp).unwrap();
+        assert!(matches!(reopen(), Err(Errno(22))));
+        assert!(temp.is_dir());
+        fs::remove_dir(&temp).unwrap();
+        let mut v = reopen().unwrap();
+        let fd = v.open_at(AT_FDCWD, b"/note", 0, 0).unwrap();
+        assert_eq!(v.read(fd, 16).unwrap(), b"data");
+        v.close(fd).unwrap();
+        assert_eq!(
+            v.get_xattr(AT_FDCWD, Some(b"/note"), true, file_caps::NAME)
+                .unwrap(),
+            caps
+        );
+    }
+
+    #[test]
     fn full_volume_preserves_cached_bytes_and_truncate_refunds_across_boots() {
         let dir = Store::new();
         let r = remote(&dir, true).unwrap();

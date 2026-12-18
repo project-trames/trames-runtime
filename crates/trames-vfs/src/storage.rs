@@ -1129,18 +1129,43 @@ impl DiskStore {
         // can mutate bytes until bound sidecars have reached that boundary.
         for (file, caps) in upgrades {
             file.migrate_disk_caps(caps)?;
+            // The directory barrier below can now precede checkpoint_full.
+            // Persist the replacement sidecar before its containing directory.
+            file.sync_dirty()?;
         }
         // Do not delete anything until the manifest and every directory entry validate.
-        if !garbage.is_empty() {
+        let removed = !garbage.is_empty();
+        if removed {
             self.objects_generation.fetch_add(1, Ordering::Relaxed);
             for key in garbage {
                 self.io.remove(key)?;
             }
-            // Rollback may make old inode numbers available again.
-            self.io.sync_directory(Directory::Objects)?;
         }
-        if self.io.info(Key::PendingManifest)?.is_some() {
-            self.io.remove(Key::PendingManifest)?;
+        // A process may have stopped between rename and directory sync.
+        // Even an empty journal cannot certify either directory. Only a
+        // current checkpoint with no WAL to publish permits a single ordered
+        // request. No task can mutate this volume until restore completes.
+        let current = self.exclusive_data
+            && self
+                .checkpoint
+                .acquire()?
+                .as_ref()
+                .is_some_and(|s| s.checkpointed);
+        if current {
+            let objects = self.objects_generation.load(Ordering::Relaxed);
+            let root = self.directory_generation.load(Ordering::Relaxed);
+            self.io.sync_without_pending_manifest()?;
+            self.objects_synced.fetch_max(objects, Ordering::Relaxed);
+            self.directory_synced.fetch_max(root, Ordering::Relaxed);
+        } else {
+            // Rollback may make old inode numbers available again. Account
+            // for this barrier so the following checkpoint need not repeat it.
+            if removed {
+                self.sync_objects()?;
+            }
+            if self.io.info(Key::PendingManifest)?.is_some() {
+                self.io.remove(Key::PendingManifest)?;
+            }
         }
         Ok(())
     }
