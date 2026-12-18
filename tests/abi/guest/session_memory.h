@@ -91,7 +91,7 @@ static int read_session(void *ram, FILE *image, size_t size, uint64_t direct) {
     size_t bytes = fread(ram, 1, 0x200000, image);
     if (bytes != 0x200000 || !valid_prefix(h, size)) return 0;
     // Devices and CPU extensions are granted by the monitor only, never by a packed image.
-    for (unsigned i = 19; i <= 35; ++i) if (h[i]) return 0;
+    for (unsigned i = 19; i <= 36; ++i) if (h[i]) return 0;
     if (h[110]) return 0;
     // Word 18 transfers the launch pages to the kernel after import.
     if (h[18] > 1 || (h[18] && (h[3] & 4095))) return 0;

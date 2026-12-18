@@ -23,6 +23,7 @@ pub mod prelude {
 pub mod access;
 pub mod collections;
 pub mod diagnostics;
+pub mod display_wire;
 #[cfg(feature = "hosted")]
 pub use diagnostics::eprintln;
 pub mod entropy;

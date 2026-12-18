@@ -158,6 +158,7 @@ impl Drop for Binding {
     }
 }
 pub struct Service {
+    pub display: Option<trames_wayland::device::Device>,
     budget: Budget,
     next: AtomicU64,
     bindings: Mutex<BTreeMap<u64, Arc<Binding>>>,
@@ -174,6 +175,7 @@ impl Service {
     pub fn new(budget: Budget, irq: Arc<dyn IoWake>) -> Self {
         Self {
             budget,
+            display: None,
             irq,
             next: AtomicU64::new(1),
             bindings: Default::default(),
@@ -242,6 +244,17 @@ impl Service {
         lane.copy_reply(p, data);
     }
     fn dispatch(&self, p: &mut Packet, input: &[u8], out: &mut Vec<u8>) {
+        if p.action == DISPLAY {
+            let value = match &self.display {
+                Some(device) => device.request(p.operation, p.context, &mut p.args, input, out),
+                None => Err(19),
+            };
+            p.finish(value.unwrap_or_else(|errno| {
+                out.clear();
+                (-i64::from(errno)) as u64
+            }));
+            return;
+        }
         if p.action == OPEN {
             let Ok(id) = self
                 .next
@@ -250,7 +263,10 @@ impl Service {
                 return;
             };
             let entry = Arc::new(Binding {
-                context: Context::new(Backend::staged(self.budget.clone())),
+                context: Context::new(
+                    Backend::staged(self.budget.clone())
+                        .with_wayland(self.display.as_ref().map(|d| d.server().clone())),
+                ),
                 jobs: Default::default(),
             });
             self.bindings.lock().unwrap().insert(id, entry);
@@ -287,7 +303,18 @@ impl Service {
                 let op = p.operation;
                 // No platform handles, host imports or display capability
                 // can be obtained by inserting an integer into a packet.
-                if matches!(op,110|111|240..=242|272..=275) || (op == 14 && p.args[7] != 0) {
+                let authenticated = if matches!(op, 110 | 111) {
+                    let Some(display) = &self.display else {
+                        p.finish(UNSUPPORTED);
+                        return;
+                    };
+                    let grant = display.authenticate(p.job);
+                    p.job = 0;
+                    grant
+                } else {
+                    None
+                };
+                if matches!(op,240..=242|272..=275) || (op == 14 && p.args[7] != 0) {
                     p.finish(UNSUPPORTED);
                     return;
                 }
@@ -296,7 +323,7 @@ impl Service {
                     crate::RecordingAdmission::Complete((result, _)) => result,
                     _ => {
                         let mut lease = call.lock();
-                        call.invoke(&mut lease, &mut image, None, None).0
+                        call.invoke(&mut lease, &mut image, authenticated, None).0
                     }
                 };
                 match result {

@@ -106,6 +106,7 @@ pub struct ShmBuffer {
     pub id: u64,
     pub file: SharedFile,
     pub mapping: Mapping,
+    pub(crate) offset: usize,
     pub width: u32,
     pub height: u32,
     pub stride: u32,
@@ -124,7 +125,7 @@ impl BufferLease {
             return Some(lease);
         }
         let lease = Arc::new(Self {
-            pixels: data.pixels.get()?.clone(),
+            pixels: data.pixels.get()?.acquire_pixels().ok()?,
             resource: resource.clone(),
         });
         *weak = Arc::downgrade(&lease);

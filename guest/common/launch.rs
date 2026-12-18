@@ -143,6 +143,7 @@ pub(super) fn load(
         )?;
     }
     if image.starts_with(b"\x7fELF") {
+        super::display::attach(&mut vfs, 0, 0, &mut Vec::new())?;
         return Ok(Launch {
             session: Runtime::load_with_options(image, &["init".into()], &[], vfs, options)?,
             init: None,
@@ -170,7 +171,7 @@ pub(super) fn load(
             install(&mut vfs)?;
         }
     }
-    if let Some((uid, gid, threads, cwd)) = login {
+    if let Some((_, _, threads, _)) = login {
         if threads != 0 {
             vfs.task_limit_control().set(threads)?;
         }
@@ -178,7 +179,12 @@ pub(super) fn load(
             shell::prepare_runtime_mounts(&mut vfs)?;
         }
         shell::prepare_hostname(&mut vfs)?;
-        if !manager {
+    }
+    // The shell and system manager install /run at different stages.
+    let (uid, gid) = login.map_or((0, 0), |(uid, gid, _, _)| (uid, gid));
+    if !manager {
+        super::display::attach(&mut vfs, uid, gid, &mut envp)?;
+        if let Some((_, _, _, cwd)) = login {
             vfs.credentials = trames_vfs::Credentials::user(uid, gid);
             vfs.chdir(cwd)?;
         }
@@ -192,7 +198,7 @@ pub(super) fn load(
     let command = argv.first().ok_or("missing executable")?;
     // An exec client must not inherit PID 1's notification socket or
     // container variables. Conversely PID 1 must not run as the login user.
-    let client_env = resident.then(|| envp.clone());
+    let mut client_env = resident.then(|| envp.clone());
     if manager {
         envp.retain(|s| {
             !matches!(
@@ -209,6 +215,9 @@ pub(super) fn load(
     } else {
         None
     };
+    if manager {
+        super::display::attach(&mut vfs, uid, gid, client_env.as_mut().unwrap_or(&mut envp))?;
+    }
     let commands = if let Some(environment) = client_env {
         let owner = if let Some(driver) = &monitor {
             let (uid, gid, cwd) = client.expect("resident login");

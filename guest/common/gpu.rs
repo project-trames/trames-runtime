@@ -31,6 +31,9 @@ impl Channel for Board {
         }
     }
 }
+pub(super) fn connector() -> Option<Arc<Connector>> {
+    DEVICE.get().cloned()
+}
 pub(super) fn enabled() -> bool {
     word(32) == VERSION
 }
@@ -41,7 +44,11 @@ pub(super) fn interrupt() {
         // completion bitmap. No other device or ordinary RAM uses it.
         let bits = unsafe { &*(super::HEADER as *const AtomicU64).add(35) };
         if bits.load(Ordering::Relaxed) != 0 {
-            device.interrupt(bits.swap(0, Ordering::Acquire))
+            let ready = bits.swap(0, Ordering::Acquire);
+            if ready & 1 != 0 && word(36) != 0 {
+                super::display::retire();
+            }
+            device.interrupt(ready);
         }
     }
 }

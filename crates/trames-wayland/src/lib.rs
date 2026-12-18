@@ -11,6 +11,7 @@ mod decoration_gtk;
 /// Firefox's GTK backend otherwise forces CSD even on native-decorated desktops.
 /// Keep this with the compositor policy; no user browser profile is modified.
 pub const NATIVE_DECORATION_ENV: &str = "MOZ_GTK_TITLEBAR_DECORATION=none";
+pub mod device;
 mod frame;
 mod gpu;
 mod icon;

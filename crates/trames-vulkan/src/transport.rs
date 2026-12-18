@@ -21,6 +21,7 @@ const POLL: u64 = 3;
 const CANCEL: u64 = 4;
 const CLOSE: u64 = 5;
 const DRAIN: u64 = 6;
+const DISPLAY: u64 = 7;
 const RECEIVING: u64 = 3;
 const DONE: u64 = 1;
 const PENDING: u64 = 2;

@@ -24,7 +24,9 @@
 
 [第 424 批按失效地址回收](../validation/common-kernel-session-targeted-reclaim-20261218.md)。通用内核在原地址空间定向检查失效映射，分块登记并发撤销。2,049 个驻留页中一次撤销只查一个地址。四核 HVF 的 2 GiB 浏览器完成，1 GiB 仍因 SIGKILL 失败。
 
-[第 436 批共用显示桥](../validation/common-kernel-display-20261218.md)。原 VFS 显示桥已在四核 HVF、KVM、WHPX 上通过 Guest 内部设备测试，覆盖短写、背压、文件和管道传递。下一步接入真实宿主显示设备，完成窗口呈现与同机对照。Hosted 保持默认。
+[第 436 批 Guest 窗口与交换链](../validation/common-kernel-display-device-20261218.md)。HVF、KVM、WHPX 均在同一个 XDG 窗口完成三帧共享内存和一帧 Vulkan 的离屏呈现。尚需同步共享池扩容、接入桌面产品的原生窗口和输入，并测量真实 Firefox。Hosted 保持默认。
+
+[第 436 批共用显示桥](../validation/common-kernel-display-20261218.md)。原 VFS 显示桥已在四核 HVF、KVM、WHPX 上通过 Guest 内部设备测试，覆盖短写、背压、文件和管道传递。
 
 [第 436 批窗口测量 · Hosted 基线](../validation/common-kernel-window-20261218.md)。WHPX 上 Alpine 和 Debian 分别匹配 10 次滚轮变色帧。哔哩哔哩首页首次滚动的页面回调为 3.12 和 8.45 Hz，最长停顿 1.58 和 2.38 秒。已测到交换链提交确认，尚缺物理显示、Guest 窗口与同机对照。
 

@@ -268,6 +268,11 @@ impl Mapping {
     pub fn page_count(&self) -> usize {
         self.pages.slice().len()
     }
+    /// Borrow a physical page for a device scatter list. The caller must
+    /// keep this mapping and the original accounting loan until retirement.
+    pub fn page_pointer(&self, index: usize) -> Option<*mut u8> {
+        Some(self.pages.slice().get(index)?.storage.pointer())
+    }
     pub fn page(&self, index: usize) -> Option<&dyn ResidentPage> {
         self.pages.slice().get(index).map(|p| p.bytes.as_ref())
     }

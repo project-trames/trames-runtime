@@ -3,6 +3,7 @@
 // any vCPU, never deriving a host address from a submitted packet.
 extern uint64_t session_gpu_version(void);
 extern void *session_gpu_open(size_t, void (*)(uint32_t));
+extern uint64_t session_gpu_display(void *, void *, size_t);
 extern void *session_gpu_lane(void);
 extern void session_gpu_free(void *);
 extern void session_gpu_submit(void *, void *, void *, size_t);
@@ -70,6 +71,17 @@ static int gpu_attach(void *ram) {
     gpu_ready = h + 35;
     gpu_device = session_gpu_open(h[2], gpu_irq);
     if (!gpu_device) return 0;
+    // The graphics command device alone grants no display access.
+#ifdef _WIN32
+    int display = GetEnvironmentVariableA("TRAMES_SESSION_DISPLAY", enabled, 2) == 1 && enabled[0] == '1';
+#else
+    const char *setting = getenv("TRAMES_SESSION_DISPLAY");
+    int display = setting && !strcmp(setting, "1");
+#endif
+    if (display) {
+        h[36] = session_gpu_display(gpu_device, ram, (size_t)h[2]);
+        if (!h[36]) return 0;
+    }
     h[32] = session_gpu_version();
     h[33] = h[5];
     h[34] = gpu_stride;

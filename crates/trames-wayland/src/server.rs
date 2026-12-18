@@ -98,6 +98,7 @@ enum Command {
     Stop,
 }
 struct Control {
+    watches: Arc<crate::device::Watches>,
     trace_scenes: AtomicBool,
     sender: mpsc::SyncSender<Command>,
     wake: UnixStream,
@@ -156,6 +157,18 @@ impl Drop for Control {
 #[derive(Clone)]
 pub struct Server(Arc<Control>);
 impl Server {
+    pub(crate) fn arm(&self, watch: &Arc<crate::device::Watch>) -> io::Result<()> {
+        if self.0.watches.arm(watch) {
+            loop {
+                match (&self.0.wake).write(&[1]) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() != io::ErrorKind::WouldBlock => return Err(e),
+                    _ => break,
+                }
+            }
+        }
+        Ok(())
+    }
     /// Select server-side decorations only when the embedding supplies native chrome.
     pub fn server_side_decorations(&self, enabled: bool) -> io::Result<()> {
         self.0.send(Command::ServerDecorations(enabled))
@@ -182,6 +195,8 @@ impl Server {
         let commands = command_space.clone();
         let resource_wake: Arc<dyn trames_shared::IoWake> =
             Arc::new(ResourceWake(wake.try_clone()?));
+        let watches = Arc::new(crate::device::Watches::default());
+        let poll = watches.clone();
         let worker = thread::Builder::new()
             .name("trames-wayland".into())
             .spawn(move || {
@@ -193,9 +208,11 @@ impl Server {
                     notifications,
                     commands,
                     resource_wake,
+                    poll,
                 )
             })?;
         Ok(Self(Arc::new(Control {
+            watches,
             trace_scenes: AtomicBool::new(false),
             sender,
             wake,
@@ -405,6 +422,7 @@ fn run(
     changes: Arc<trames_shared::Readiness>,
     command_space: Arc<trames_shared::Readiness>,
     resource_wake: Arc<dyn trames_shared::IoWake>,
+    watches: Arc<crate::device::Watches>,
 ) {
     compositor
         .state
@@ -591,6 +609,8 @@ fn run(
             revents: 0,
         });
         fds.extend(compositor.shm_wait_fds());
+        let first = fds.len();
+        let active = watches.prepare(&mut fds);
         // A producer wakeup can precede fence completion. Sleeping a full 16ms
         // then misses a display refresh even when rendering itself was fast.
         // Keep the idle/backpressure timeout; only retry pending fences at 1ms.
@@ -611,6 +631,13 @@ fn run(
         let result = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
         if result < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
             break;
+        }
+        if result > 0 {
+            for (watch, fd) in active.iter().zip(&fds[first..]) {
+                if fd.revents != 0 {
+                    watch.fire();
+                }
+            }
         }
         let mut bytes = [0; 256];
         loop {
@@ -670,6 +697,7 @@ mod clock_tests {
         let clock = OnceLock::new();
         clock.set(origin).unwrap();
         let server = Server(Arc::new(Control {
+            watches: Arc::default(),
             trace_scenes: AtomicBool::new(false),
             sender,
             wake,

@@ -22,7 +22,7 @@ pub enum DisplayRight {
 /// positive send the device retains its own rights until consumption or
 /// teardown. The last reference closes the corresponding device endpoint.
 /// Notify the appropriate direction on progress, error and peer closure.
-pub trait DisplayPort: Send + Sync {
+pub trait DisplayPort: core::any::Any + Send + Sync {
     fn send_msg(&self, bytes: &[u8], rights: &[DisplayRight]) -> io::Result<usize>;
     fn rcv_msg(&self, bytes: &mut [u8], rights: &mut VecDeque<DisplayRight>) -> io::Result<usize>;
     fn changes(&self, write: bool) -> &Arc<Readiness>;

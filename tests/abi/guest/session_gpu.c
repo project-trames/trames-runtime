@@ -2,17 +2,7 @@
 // Exercise the original ICD wire ABI, including a real device queue, a tape
 // with many independent fills, completion, and coherent memory readback.
 #include "arm_probe.h"
-struct result { word value, fallback; };
-extern struct result trames_vulkan_call(word, const word *, word);
-#ifdef __x86_64__
-asm(".text\n.p2align 4\ntrames_vulkan_call:\n"
-    "movl $0x10006,%r10d\n movl $1,%r11d\n .byte 0x0f,0x0b,0x54,0x52\n ret\n");
-#else
-asm(".text\n.p2align 2\ntrames_vulkan_call:\n"
-    "movz x16,#6\n movk x16,#1,lsl #16\n movz x17,#1\n hlt #0x5452\n ret\n");
-#endif
-#define PTR(x) ((word)(x))
-#define VK(op,...) check(trames_vulkan_call(op,(word[16]){__VA_ARGS__},128).value==0)
+#include "session_vk.h"
 #define FRAME(op,n) ((op) | ((word)(n)<<16) | ((word)((n)+1)<<32))
 enum { FILLS=256 };
 static unsigned properties[256], families[256][6];

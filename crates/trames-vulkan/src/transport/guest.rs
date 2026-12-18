@@ -38,13 +38,51 @@ impl Bell {
 pub struct Connector {
     channel: Arc<dyn Channel>,
     bells: Arc<[Bell; 64]>,
+    display: Arc<trames_shared::Published<alloc::sync::Weak<dyn Send + Sync>>>,
 }
 impl Connector {
     pub fn new(channel: Arc<dyn Channel>) -> Self {
         Self {
             channel,
+            display: Default::default(),
             bells: Arc::new(core::array::from_fn(|_| Bell::default())),
         }
+    }
+    pub fn bind_display(&self, session: crate::DisplaySession) -> bool {
+        self.display.set(Arc::downgrade(&session)).is_ok()
+    }
+    pub fn display(
+        &self,
+        operation: u64,
+        id: u64,
+        args: &mut [u64; 16],
+        input: &[u8],
+    ) -> trames_shared::io::Result<(u64, Vec<u8>)> {
+        use trames_shared::io::Error;
+        let mut p = Packet::new(DISPLAY, id, 0);
+        p.operation = operation;
+        p.args = *args;
+        p.input = input.len() as u64;
+        let reply = self
+            .channel
+            .exchange(&mut p, input)
+            .map_err(|_| Error::from_raw_os_error(5))?;
+        if p.status != DONE || (p.value as i64) < 0 {
+            return Err(Error::from_raw_os_error(
+                (p.value as i32)
+                    .checked_neg()
+                    .filter(|n| *n > 0)
+                    .unwrap_or(5),
+            ));
+        }
+        *args = p.args;
+        Ok((p.value, reply))
+    }
+    pub fn changes(&self, slot: usize) -> &Arc<Readiness> {
+        &self.bells[slot].ready
+    }
+    pub fn generation(&self, slot: usize) -> u64 {
+        self.bells[slot].generation()
     }
     pub fn interrupt(&self, mut bits: u64) {
         while bits != 0 {
@@ -266,6 +304,8 @@ impl Snapshot<'_> {
                 }
             }
             38 if a[3] != 0 => self.array(a[3], 6, 8)?,
+            85 | 86 | 89 => self.array(a[2], 1, 4)?,
+            91 => self.array(a[4], a[5], 8)?,
             112 => self.array(a[2], a[3], 1)?,
             219 => self.array(a[2], a[3], 8)?,
             50 | 201 => self.array(a[1], a[2], 8)?,
@@ -345,6 +385,23 @@ impl Graph for Remote {
         let mut p = Packet::new(CALL, self.0.id, 0);
         p.operation = r.operation;
         p.args = r.args;
+        if matches!(r.operation, 110 | 111) {
+            // Consume the grant resolved from the original OFD. Never use
+            // a Linux fd, a user argument or a different display's token.
+            p.args[1] = 0;
+            if let Some((owner, token)) = &r.authenticated {
+                if self
+                    .0
+                    .device
+                    .display
+                    .get()
+                    .and_then(|weak| weak.upgrade())
+                    .is_some_and(|registered| Arc::ptr_eq(&registered, owner))
+                {
+                    p.job = *token;
+                }
+            }
+        }
         p.input = snapshot.data.len() as u64;
         r.metrics.upload_bytes += p.input;
         // Capture before dispatch. A callback may already have fired by

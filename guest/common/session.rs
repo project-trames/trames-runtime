@@ -12,6 +12,8 @@ use trames_session::RuntimeOptions;
 mod commands;
 #[path = "console.rs"]
 mod console;
+#[path = "display.rs"]
+mod display;
 #[path = "disk.rs"]
 mod disk;
 #[path = "gpu.rs"]

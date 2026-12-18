@@ -29,6 +29,7 @@ impl Import {
         // SharedFile retains the original export's resource context. Neither
         // the compositor nor its wakeup callback acquires guest task authority.
         Ok(Arc::new(ShmBuffer {
+            offset: self.offset,
             id: self.id,
             file: self.file.clone(),
             mapping: self.file.map(self.offset, self.length)?,

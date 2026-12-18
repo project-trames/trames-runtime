@@ -853,6 +853,7 @@ mod tests {
         let file = trames_shared::SharedFile::anonymous().unwrap();
         file.set_len(4).unwrap();
         let pixels = Arc::new(ShmBuffer {
+            offset: 0,
             id: 1,
             mapping: file.map(0, 4).unwrap(),
             file,
