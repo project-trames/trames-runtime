@@ -12,6 +12,8 @@ pub use host::{Lane, Service};
 #[cfg(any(test, target_os = "none"))]
 mod events;
 #[cfg(any(test, target_os = "none"))]
+mod fences;
+#[cfg(any(test, target_os = "none"))]
 pub use events::{Events, Routes};
 #[cfg(target_os = "none")]
 mod guest;
@@ -23,6 +25,10 @@ mod snapshot;
 pub use guest::{Channel, Connector};
 
 pub const VERSION: u64 = 0x54524d53564b3032;
+// OPEN.args[1] advertises local fence status and, independently,
+// support for the optional asynchronous fence wait operation.
+const FENCE_FACTS: u64 = 1;
+const FENCE_WAITS: u64 = 2;
 const OPEN: u64 = 1;
 const CALL: u64 = 2;
 const POLL: u64 = 3;
@@ -53,6 +59,8 @@ pub struct Packet {
     output: u64,
     status: u64,
     value: u64,
+    // PENDING: relative deadline. DONE with FENCE_FACTS: device id
+    // with no outstanding coherent writeback, or MAX for no assurance.
     deadline_ns: u64,
 }
 pub const HEADER: usize = size_of::<Packet>();

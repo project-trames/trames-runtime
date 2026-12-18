@@ -562,6 +562,15 @@ impl Backend {
         }
         self.coherent_submitted(&scope);
     }
+    /// Read under the same graph lease as CALL or POLL. Every overlapping
+    /// producer remains in coherent_pending until its final merge succeeds.
+    pub(crate) fn clean_device(&self) -> u64 {
+        if self.device_id != 0 && self.coherent_pending.map().is_empty() {
+            self.device_id
+        } else {
+            u64::MAX
+        }
+    }
     pub(super) fn coherent_download(&mut self, m: &mut impl CpuMemory) -> Result<()> {
         let mut scope = std::mem::take(&mut self.coherent_pending);
         let mut external = false;

@@ -323,6 +323,12 @@ impl Service {
                 ),
                 jobs: Default::default(),
             });
+            p.args[1] = FENCE_FACTS
+                | if crate::Backend::fence_waits_supported() {
+                    FENCE_WAITS
+                } else {
+                    0
+                };
             self.bindings.lock().unwrap().insert(id, entry);
             p.context = id;
             p.finish(0);
@@ -377,7 +383,11 @@ impl Service {
                     crate::RecordingAdmission::Complete((result, _)) => result,
                     _ => {
                         let mut lease = call.lock();
-                        call.invoke(&mut lease, &mut image, authenticated, None).0
+                        let result = call.invoke(&mut lease, &mut image, authenticated, None).0;
+                        if matches!(result, Ok(Invocation::Complete(_))) {
+                            p.deadline_ns = lease.clean_device();
+                        }
+                        result
                     }
                 };
                 match result {
@@ -444,7 +454,10 @@ impl Service {
         let (signal, wake) = self.subscribe(p.context, token);
         let subscription = lease.subscribe_compile(p.job, &signal);
         match lease.poll(image, p.job) {
-            Ok(Some(value)) => p.finish(value),
+            Ok(Some(value)) => {
+                p.deadline_ns = lease.clean_device();
+                p.finish(value);
+            }
             Ok(None) => {
                 let Some(subscription) = subscription else {
                     drop(lease);

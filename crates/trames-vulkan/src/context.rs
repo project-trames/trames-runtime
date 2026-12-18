@@ -240,6 +240,10 @@ impl Drop for Lease<'_> {
     }
 }
 impl Lease<'_> {
+    #[cfg(not(target_os = "none"))]
+    pub(crate) fn clean_device(&self) -> u64 {
+        self.backend.as_ref().unwrap().0.clean_device()
+    }
     pub fn job_deadline(&self, job: u64) -> Option<Instant> {
         self.backend.as_ref().unwrap().0.job_deadline(job)
     }

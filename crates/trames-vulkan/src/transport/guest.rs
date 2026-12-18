@@ -108,6 +108,7 @@ impl Device for Connector {
             return Err(-4);
         }
         Ok(Arc::new(Remote(Arc::new(Session {
+            fences: fences::Facts::new(p.args[1]),
             device: self.clone(),
             id: p.context,
             devices: Catalog::new(Default::default()),
@@ -122,6 +123,7 @@ struct Memory {
 struct Session {
     devices: Catalog<CatalogMap<u64, Memory>>,
     device: Connector,
+    fences: fences::Facts,
     id: u64,
 }
 impl Session {
@@ -223,10 +225,14 @@ impl Graph for Remote {
             limit: channel.capacity(),
             memory: m,
         };
-        match snapshot
-            .capture(r.operation, &r.args)
-            .and_then(|()| self.0.mappings(&mut snapshot, r.operation, &r.args))
-        {
+        match snapshot.capture(r.operation, &r.args) {
+            Err(MemoryError::InvalidRange) => return Ok(Submission::Complete(OOM)),
+            result => result?,
+        }
+        if let Some(value) = self.0.fences.local(r.operation, &r.args, &snapshot.data) {
+            return Ok(Submission::Complete(value));
+        }
+        match self.0.mappings(&mut snapshot, r.operation, &r.args) {
             Err(MemoryError::InvalidRange) => return Ok(Submission::Complete(OOM)),
             result => result?,
         }
@@ -271,9 +277,13 @@ impl Graph for Remote {
             .as_ref()
             .map_or_else(|| self.0.bell(), Routes::bell)
             .generation();
+        let targets = self.0.fences.begin(r.operation, &r.args, &snapshot.data);
         let reply = match channel.exchange(&mut p, &snapshot.data) {
             Ok(data) => data,
-            Err(e) => return Ok(Submission::Complete(e as i64 as u64)),
+            Err(e) => {
+                self.0.fences.forget(r.args[0]);
+                return Ok(Submission::Complete(e as i64 as u64));
+            }
         };
         let pending = p.status == PENDING && p.job != 0;
         if p.status == DONE && p.value == 0 {
@@ -287,10 +297,23 @@ impl Graph for Remote {
             Some(LOST)
         };
         let mut output = Reply::new(reply, result, r.metrics);
-        let deferred = match output.copy(m) {
+        let input = snapshot.data;
+        let copied = output.copy(m);
+        self.0.fences.response(
+            (r.operation, &r.args),
+            &p,
+            &input,
+            output.bytes(),
+            &targets,
+            copied.is_ok(),
+        );
+        let deferred = match copied {
             Ok(Some(value)) => return Ok(Submission::Complete(value)),
             Ok(None) => None,
-            Err(MemoryError::Pending(_)) => Some(output),
+            Err(MemoryError::Pending(_)) => {
+                output.suspend(&self.0.fences, r.args[0]);
+                Some(output)
+            }
             Err(error) => {
                 if pending {
                     self.0.release(CANCEL, p.job);
@@ -299,6 +322,7 @@ impl Graph for Remote {
             }
         };
         Ok(Submission::Pending(Arc::new(Ticket {
+            targets,
             wake: match route {
                 Some(route) if pending => Wake::Job(route),
                 None if pending => Wake::Legacy,
@@ -323,6 +347,7 @@ enum Wake {
     Legacy,
 }
 struct Ticket {
+    targets: Vec<fences::Generation>,
     wake: Wake,
     observed: AtomicU64,
     op: u64,
@@ -347,6 +372,7 @@ impl Ticket {
         // user memory, so cancellation never waits on a page under the gate.
         let result = output.copy(m);
         if matches!(result, Err(MemoryError::Pending(_))) {
+            output.suspend(&self.session.fences, self.args[0]);
             drop(self.output.replace(Some(output)));
         }
         result
@@ -390,6 +416,7 @@ impl Job for Ticket {
         p.input = snapshot.data.len() as u64;
         metrics.upload_bytes += p.input;
         let Ok(reply) = self.session.device.channel.exchange(&mut p, &snapshot.data) else {
+            self.session.fences.forget(self.args[0]);
             return Ok(Some(LOST));
         };
         if p.status == PENDING {
@@ -406,12 +433,22 @@ impl Job for Ticket {
             return self.publish(Reply::new(reply, None, metrics), m);
         }
         if self.id.swap(0, Ordering::AcqRel) == 0 || p.status != DONE {
+            self.session.fences.forget(self.args[0]);
             return Ok(Some(LOST));
         }
         if p.value == 0 {
             self.session.committed(self.op, &self.args, &reply)
         }
-        self.publish(Reply::new(reply, Some(p.value), metrics), m)
+        let result = self.publish(Reply::new(reply, Some(p.value), metrics), m);
+        self.session.fences.response(
+            (self.op, &self.args),
+            &p,
+            &[],
+            &[],
+            &self.targets,
+            result.is_ok(),
+        );
+        result
     }
     fn cancel(&self) {
         let id = self.id.swap(0, Ordering::AcqRel);

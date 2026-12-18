@@ -9,9 +9,19 @@ pub(super) struct Reply {
     cursor: usize,
     result: Option<u64>,
     wait: Option<PageFault>,
+    publication: Option<super::fences::Publication>,
 }
 
 impl Reply {
+    pub(super) fn suspend(&mut self, facts: &super::fences::Facts, device: u64) {
+        if self.publication.is_none() {
+            self.publication = facts.publishing(device);
+        }
+    }
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.data
+    }
+
     pub(super) fn new(data: Vec<u8>, result: Option<u64>, metrics: &mut TransferMetrics) -> Self {
         metrics.download_bytes += data.len() as u64;
         Self {
@@ -19,6 +29,7 @@ impl Reply {
             cursor: 0,
             result,
             wait: None,
+            publication: None,
         }
     }
 
@@ -110,6 +121,42 @@ mod tests {
             assert_eq!(metrics.download_bytes, 68);
         }
     }
+    #[test]
+    fn suspended_stores_hold_off_other_queries_until_the_last_publication() {
+        use super::super::{fences::Facts, Packet, DONE, FENCE_FACTS};
+        let facts = Facts::new(FENCE_FACTS);
+        let mut args = [0; 16];
+        args[..2].copy_from_slice(&[7, 1]);
+        let mut created = Vec::new();
+        append(&mut created, 128, 10, 8)
+            .unwrap()
+            .copy_from_slice(&9u64.to_le_bytes());
+        let done = Packet {
+            status: DONE,
+            deadline_ns: 7,
+            ..Default::default()
+        };
+        facts.response((48, &args), &done, &[], &created, &[], true);
+        args[1] = 9;
+        assert_eq!(facts.local(51, &args, &[]), Some(0));
+        let wait = Arc::new(PageWait::default());
+        let mut memory = Output {
+            block: Some((2, wait.clone())),
+            ..Default::default()
+        };
+        let mut reply = Reply::new(records(&[1, 2]), Some(0), &mut TransferMetrics::default());
+        assert_eq!(reply.copy(&mut memory), Err(wait.fault(2)));
+        assert!(!reply.bytes().is_empty());
+        reply.suspend(&facts, 7);
+        reply.suspend(&facts, 7);
+        assert_eq!(facts.local(51, &args, &[]), None);
+        wait.finish();
+        assert_eq!(reply.copy(&mut memory), Ok(Some(0)));
+        drop(reply);
+        assert_eq!(facts.local(51, &args, &[]), Some(0));
+        assert_eq!(memory.stores, [(1, 0), (2, 1)]);
+    }
+
     #[test]
     fn cancellation_releases_the_page_and_terminal_faults_remain_faults() {
         let mut memory = Output::default();

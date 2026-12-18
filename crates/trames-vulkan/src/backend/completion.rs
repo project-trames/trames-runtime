@@ -158,6 +158,9 @@ impl Targets {
     }
 }
 impl Backend {
+    pub(crate) fn fence_waits_supported() -> bool {
+        available()
+    }
     pub(super) fn observe_fence(&self, fence: &Object) {
         #[cfg(trames_moltenvk)]
         self.observe_raw_fence(fence.raw, &fence.fence_events(), None);
