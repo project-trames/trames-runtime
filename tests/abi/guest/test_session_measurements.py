@@ -37,6 +37,10 @@ class Measurements(unittest.TestCase):
                   b'CAPTURE 0 0 0\n')
         results = dict.fromkeys(CASES, record)
         verify(results, 1)
+        with self.assertRaises(ValueError):
+            verify(results, 1, streamed=True)
+        inline = record.replace(b'op=18', b'op=29')
+        verify(dict.fromkeys(CASES, inline), 1, streamed=True)
         for before, after in [(b'RUN=2', b'RUN=3'), (b'errors=0', b'errors=1'),
                               (b'op=18', b'op=5'), (b'4096', b'8192')]:
             with self.assertRaises(ValueError):

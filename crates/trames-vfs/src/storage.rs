@@ -341,8 +341,7 @@ impl DiskBacking {
         let blocks = if let Some(file) = cached {
             file.blocks()?
         } else {
-            let info = self.store()?.info(Key::Data(self.inode))?.ok_or(Errno(2))?;
-            match info.blocks {
+            match self.store()?.data_blocks(self.inode)? {
                 Some(blocks) => blocks,
                 None => self.handle(false)?.blocks()?,
             }
@@ -355,6 +354,11 @@ impl DiskBacking {
             });
         }
         Ok(blocks)
+    }
+    pub(super) fn direct_read(&self, count: usize) -> bool {
+        self._store
+            .as_ref()
+            .is_some_and(|s| s.exclusive_data && count <= s.io.single_limit())
     }
     fn exclusive_data(&self) -> bool {
         self._store
@@ -1079,18 +1083,6 @@ impl DiskStore {
     }
     /// The private owner lock makes the length stable during recovery.
     /// Read only physical bytes, never a size claimed by a WAL frame.
-    fn read_metadata(&self, key: Key, len: u64) -> Result<Vec<u8>> {
-        let size = usize::try_from(len).map_err(|_| Errno(75))?;
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(size).map_err(|_| Errno(12))?;
-        bytes.resize(size, 0);
-        let mut file = self.io.read(key)?;
-        file.read_exact(&mut bytes).map_err(host_errno)?;
-        if file.read(&mut [0]).map_err(host_errno)? != 0 {
-            return Err(Errno(5));
-        }
-        Ok(bytes)
-    }
     fn recover(&self, live: &BTreeMap<u64, NodeRef>) -> Result<()> {
         let mut garbage = Vec::new();
         let mut upgrades = Vec::new();
@@ -1750,8 +1742,7 @@ impl Vfs {
     fn restore_disk(mut disk: Arc<DiskStore>, options: DiskOptions) -> Result<Self> {
         let mut v = Vfs::default();
         Arc::get_mut(&mut disk).expect("unpublished store").used = v.fs.quota.used.clone();
-        if let Some(info) = disk.io.info(Key::Manifest)? {
-            let mut bytes = disk.read_metadata(Key::Manifest, info.length)?;
+        if let Some(mut bytes) = disk.io.metadata(Key::Manifest)? {
             wal::recover(&disk, &mut bytes)?;
             v.fs = FsHandle::new(decode(&disk, &bytes)?);
         } else {

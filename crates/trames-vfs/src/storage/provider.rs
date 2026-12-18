@@ -3,7 +3,7 @@
 //! address or Linux descriptor crosses this interface. The store lease
 //! remains live until the last open inode and its submitted work are gone.
 use crate::Errno;
-use alloc::{boxed::Box, format, string::String, sync::Arc};
+use alloc::{boxed::Box, format, string::String, sync::Arc, vec::Vec};
 use trames_shared::io::{self, Read, Seek, Write};
 type Result<T> = core::result::Result<T, Errno>;
 
@@ -124,6 +124,14 @@ pub trait Store: Send + Sync {
     }
     /// Missing names return None. Reject all non-regular objects.
     fn info(&self, key: Key) -> Result<Option<Info>>;
+    /// Read one complete manifest or journal, verifying its declared length.
+    fn metadata(&self, key: Key) -> Result<Option<Vec<u8>>> {
+        read_metadata(self, key)
+    }
+    /// Physical allocation, if the provider can supply it without a lease.
+    fn data_blocks(&self, inode: u64) -> Result<Option<u64>> {
+        Ok(self.info(Key::Data(inode))?.ok_or(Errno(2))?.blocks)
+    }
     /// Preferred number of file records per metadata request.
     fn info_window(&self) -> usize {
         1
@@ -174,6 +182,28 @@ pub trait ObjectIo: Send + Sync {
     fn reserve(&self, offset: u64, end: u64) -> Result<()>;
     fn sync_range(&self, offset: u64, length: u64, flags: u32) -> Result<()>;
     fn sync(&self, data_only: bool) -> Result<()>;
+}
+
+fn read_metadata(store: &(impl Store + ?Sized), key: Key) -> Result<Option<Vec<u8>>> {
+    use super::host_errno;
+    let Some(info) = store.info(key)? else {
+        return Ok(None);
+    };
+    // Older batch grants already establish the empty journal under the
+    // volume lock. Preserve their no-open path when streams are unavailable.
+    if key == Key::Journal && info.length == 0 && store.exclusive_data() {
+        return Ok(Some(Vec::new()));
+    }
+    let size = usize::try_from(info.length).map_err(|_| Errno(75))?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size).map_err(|_| Errno(12))?;
+    bytes.resize(size, 0);
+    let mut file = store.read(key)?;
+    file.read_exact(&mut bytes).map_err(host_errno)?;
+    if file.read(&mut [0]).map_err(host_errno)? != 0 {
+        return Err(Errno(5));
+    }
+    Ok(Some(bytes))
 }
 
 pub(super) fn error(e: Errno) -> io::Error {

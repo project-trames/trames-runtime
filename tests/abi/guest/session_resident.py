@@ -32,7 +32,7 @@ def prepare(folder, kernel, amd64):
         yield name, pack(kernel, boot)
 
 
-def verify(results, cpus):
+def verify(results, cpus, *, streamed=False):
     totals = {}
     for name in CASES:
         header, code, out, err = capture(results[name].replace(b'\r\n', b'\n'))
@@ -51,6 +51,15 @@ def verify(results, cpus):
         # write/sync calls have no place in a clean read-only reboot.
         if name != 'init' and counts.keys() & {7, 10, 14, 16, 17, 19, 30, 31}:
             raise ValueError(('unexpected clean-volume writeback', name, counts))
+        # Both files and the directory fit in single windows. STREAM_IO
+        # must not create a cursor or query EOF via an independent call.
+        if streamed and name != 'init':
+            if counts.keys() & {3, 5, 13, 18, 23, 27}:
+                raise ValueError(('unexpected handle or discovery', name, counts))
+            for op, maximum in ((1, 1), (2, 1), (6, 2), (20, int(name.startswith('s'))),
+                                (24, 1), (28, 1), (29, 2)):
+                if counts.get(op, (0,))[0] > maximum:
+                    raise ValueError(('redundant disk request', name, op, counts))
         # Compare operation vectors too, so an extra OPEN cannot hide behind
         # a missing SYNC or a short transfer. Never assume a fixed boot cost.
         totals[name] = counts
@@ -65,6 +74,7 @@ def main():
     parser.add_argument('--monitor', type=Path, required=True)
     parser.add_argument('--cpus', type=int, required=True)
     parser.add_argument('--amd64', action='store_true')
+    parser.add_argument('--streamed', action='store_true', help='require single-window volume reads')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
@@ -75,7 +85,7 @@ def main():
             flag = '--init-disk' if name == 'init' else '--disk'
             results[name] = subprocess.check_output(
                 [args.monitor, image, '--capture', '20', flag, folder / 'disk'], timeout=30)
-        verify(results, args.cpus)
+        verify(results, args.cpus, streamed=args.streamed)
 
 
 if __name__ == '__main__':

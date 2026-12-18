@@ -582,6 +582,80 @@ mod physical {
         assert!(remote(&dir, true).is_ok());
     }
     #[test]
+    fn metadata_and_directory_windows_end_inline_and_cancel_on_failure() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+        struct Windows {
+            local: Local,
+            calls: AtomicUsize,
+            corrupt: AtomicBool,
+        }
+        impl Channel for Windows {
+            fn max_payload(&self) -> usize {
+                self.local.max_payload()
+            }
+            fn exchange(&self, request: Request, payload: Payload<'_>) -> Result<[u64; 3]> {
+                self.calls.fetch_add(1, Relaxed);
+                let mut reply = self.local.exchange(request, payload)?;
+                if self.corrupt.swap(false, Relaxed) {
+                    assert_ne!(reply[1], 0);
+                    reply[0] -= 1;
+                }
+                Ok(reply)
+            }
+        }
+        let dir = Store::new();
+        let channel = Arc::new(Windows {
+            local: Local(Device::open(&dir.0, None, true).unwrap()),
+            calls: AtomicUsize::new(0),
+            corrupt: AtomicBool::new(false),
+        });
+        let disk = Remote::attach(channel.clone(), true).unwrap();
+        assert_eq!(channel.calls.swap(0, Relaxed), 1);
+        assert_eq!(disk.metadata(Key::Journal).unwrap(), None);
+        assert_eq!(channel.calls.swap(0, Relaxed), 1);
+        let mut log = disk.record(Key::Journal).unwrap();
+        for n in [0, 1, 126, 127, 128, 254, 255, 2049] {
+            let bytes: Vec<_> = (0..n).map(|i| i as u8).collect();
+            log.set_len(0).unwrap();
+            log.seek(SeekFrom::Start(0)).unwrap();
+            log.write_all(&bytes).unwrap();
+            channel.calls.store(0, Relaxed);
+            assert_eq!(disk.metadata(Key::Journal).unwrap(), Some(bytes));
+            assert_eq!(
+                channel.calls.load(Relaxed),
+                (n as usize).div_ceil(127).max(1)
+            );
+        }
+        drop(log);
+        channel.calls.store(0, Relaxed);
+        channel.corrupt.store(true, Relaxed);
+        assert_eq!(disk.metadata(Key::Journal), Err(Errno(5)));
+        assert_eq!(channel.calls.swap(0, Relaxed), 2, "cancel truncated window");
+        assert_eq!(channel.local.0.open_handles(), 0);
+        for n in 0usize..=11 {
+            if n != 0 {
+                drop(disk.create_object(n as u64).unwrap());
+            }
+            channel.calls.store(0, Relaxed);
+            let mut seen = Vec::new();
+            disk.visit(&mut |key| {
+                let Key::Data(id) = key else { panic!() };
+                seen.push(id);
+                Ok(())
+            })
+            .unwrap();
+            seen.sort_unstable();
+            assert_eq!(seen, (1..=n as u64).collect::<Vec<_>>());
+            assert_eq!(channel.calls.load(Relaxed), n.div_ceil(5).max(1));
+            assert_eq!(channel.local.0.open_handles(), 0);
+        }
+        channel.calls.store(0, Relaxed);
+        assert_eq!(disk.visit(&mut |_| Err(Errno(12))), Err(Errno(12)));
+        assert_eq!(channel.calls.load(Relaxed), 2, "cancel interrupted visit");
+        assert_eq!(channel.local.0.open_handles(), 0);
+    }
+
+    #[test]
     fn records_retain_position_and_directory_batches_allow_reentry() {
         let dir = Store::new();
         let r = remote(&dir, true).unwrap();

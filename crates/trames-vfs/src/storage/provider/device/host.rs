@@ -8,12 +8,45 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use parking_lot::{Mutex, RwLock};
 use std::path::Path;
 
-type Keys = Box<dyn Iterator<Item = Result<Key>> + Send>;
+type Keys = core::iter::Peekable<Box<dyn Iterator<Item = Result<Key>> + Send>>;
+fn keys_window(iter: &mut Keys, data: &mut [u8]) -> Result<usize> {
+    let mut n = 0;
+    for chunk in data.chunks_exact_mut(24) {
+        let Some(key) = iter.next() else { break };
+        for (word, number) in chunk.chunks_exact_mut(8).zip(encode(key?)) {
+            word.copy_from_slice(&number.to_le_bytes());
+        }
+        n += 24;
+    }
+    Ok(n)
+}
+
+struct Metadata {
+    file: Box<dyn Read + Send>,
+    length: u64,
+    remaining: u64,
+}
+impl Metadata {
+    fn fill(&mut self, data: &mut [u8]) -> Result<(usize, bool, u64)> {
+        let n = self.remaining.min(data.len() as u64) as usize;
+        self.file.read_exact(&mut data[..n]).map_err(host_errno)?;
+        self.remaining -= n as u64;
+        if self.remaining == 0 && self.file.read(&mut [0]).map_err(host_errno)? != 0 {
+            return Err(Errno(5));
+        }
+        Ok((
+            n,
+            self.remaining != 0,
+            self.length.checked_add(1).ok_or(Errno(75))?,
+        ))
+    }
+}
 enum Handle {
     Reader(Mutex<Box<dyn Read + Send>>),
     Record(Mutex<Box<dyn RecordIo>>),
     Object(Arc<dyn ObjectIo>, bool),
     Scan(Mutex<Keys>),
+    Metadata(Mutex<Metadata>),
 }
 pub struct Device {
     handles: RwLock<BTreeMap<u64, Arc<Handle>>>,
@@ -60,6 +93,10 @@ impl Device {
             Err(e) => e.0.into(),
         };
     }
+    #[cfg(test)]
+    pub(crate) fn open_handles(&self) -> usize {
+        self.handles.read().len()
+    }
     fn insert(&self, h: Handle) -> Result<[u64; 3]> {
         let id = self
             .next
@@ -68,6 +105,69 @@ impl Device {
         let h = Arc::new(h);
         self.handles.write().insert(id, h);
         Ok([id, 0, 0])
+    }
+    fn scan(&self) -> Result<Handle> {
+        let keys: Box<dyn Iterator<Item = Result<Key>> + Send> = Box::new(self.store.keys()?);
+        Ok(Handle::Scan(Mutex::new(keys.peekable())))
+    }
+    // Never keep a device-table lock across native I/O. A single-window
+    // result needs neither a table entry nor a separate end/close request.
+    fn window(&self, r: Request, data: &mut [u8]) -> Result<[u64; 3]> {
+        let mut first = None;
+        let pinned;
+        let handle = if r.handle != 0 {
+            pinned = self
+                .handles
+                .read()
+                .get(&r.handle)
+                .cloned()
+                .ok_or(Errno(9))?;
+            pinned.as_ref()
+        } else {
+            first.insert(match r.op {
+                VISIT => self.scan()?,
+                READER => {
+                    let key = decode(r.key)?;
+                    if !matches!(key, Key::Manifest | Key::Journal) {
+                        return Err(Errno(22));
+                    }
+                    let Some(info) = self.store.info(key)? else {
+                        return Ok([0; 3]);
+                    };
+                    if info.length == 0 {
+                        return Ok([0, 0, 1]);
+                    }
+                    Handle::Metadata(Mutex::new(Metadata {
+                        file: self.store.read(key)?,
+                        length: info.length,
+                        remaining: info.length,
+                    }))
+                }
+                _ => return Err(Errno(22)),
+            })
+        };
+        let (n, more, tag) = match (r.op, handle) {
+            (VISIT, Handle::Scan(scan)) if data.len().is_multiple_of(24) => {
+                let mut iter = scan.lock();
+                let n = keys_window(&mut iter, data)?;
+                (n, iter.peek().is_some(), 0)
+            }
+            (READER, Handle::Metadata(file)) => file.lock().fill(data)?,
+            _ => return Err(Errno(9)),
+        };
+        let next = if more {
+            if r.handle == 0 {
+                self.insert(first.expect("new cursor"))?[0]
+            } else {
+                r.handle
+            }
+        } else {
+            if r.handle != 0 {
+                self.handles.write().remove(&r.handle);
+            }
+            0
+        };
+        Ok([n as u64, next, tag])
     }
     fn info_words(&self, key: Key) -> Result<[u64; 3]> {
         Ok(match self.store.info(key)? {
@@ -94,7 +194,15 @@ impl Device {
         if !data.is_empty()
             && !matches!(
                 r.op,
-                READ | WRITE | READ_AT | WRITE_AT | NEXT | DATA_INFO | READ_ONCE | WRITE_ONCE
+                READ | WRITE
+                    | READ_AT
+                    | WRITE_AT
+                    | NEXT
+                    | DATA_INFO
+                    | READ_ONCE
+                    | WRITE_ONCE
+                    | VISIT
+                    | READER
             )
         {
             return Err(Errno(22));
@@ -121,7 +229,7 @@ impl Device {
             FEATURES => {
                 return Ok([
                     VERSION,
-                    self.store.sync_needs_write() as u64,
+                    self.store.sync_needs_write() as u64 | (a & STREAM_IO),
                     self.store.installing() as u64,
                 ])
             }
@@ -155,7 +263,16 @@ impl Device {
                 };
                 return Ok([n as u64, 0, 0]);
             }
-            VISIT => return self.insert(Handle::Scan(Mutex::new(Box::new(self.store.keys()?)))),
+            VISIT | READER if !data.is_empty() => return self.window(r, data),
+            BLOCKS if r.handle == 0 => {
+                let ino = inode()?;
+                let blocks = match self.store.data_blocks(ino)? {
+                    Some(n) => n,
+                    None => self.store.open_object(ino, false)?.blocks()?,
+                };
+                return Ok([blocks, 0, 0]);
+            }
+            VISIT => return self.insert(self.scan()?),
             CREATE => {
                 return self.insert(Handle::Object(self.store.create_object(inode()?)?, true))
             }
@@ -190,16 +307,7 @@ impl Device {
                     .ok_or(Errno(9))?;
                 let n = match (r.op, h.as_ref()) {
                     (NEXT, Handle::Scan(scan)) if data.len() >= 24 => {
-                        let mut iter = scan.lock();
-                        let mut n = 0;
-                        for chunk in data.chunks_exact_mut(24) {
-                            let Some(key) = iter.next() else { break };
-                            for (word, number) in chunk.chunks_exact_mut(8).zip(encode(key?)) {
-                                word.copy_from_slice(&number.to_le_bytes());
-                            }
-                            n += 24;
-                        }
-                        n
+                        keys_window(&mut scan.lock(), data)?
                     }
                     (READ, Handle::Reader(f)) => f.lock().read(data).map_err(host_errno)?,
                     (WRITE, Handle::Record(f)) => f.lock().write(data).map_err(host_errno)?,

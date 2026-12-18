@@ -920,7 +920,10 @@ impl Bytes {
                 Ok(())
             }
             Self::Disk(d) => {
-                let file = if let Some(cache) = cache {
+                // A complete cache fill has no following device window to
+                // amortize a new handle. Keep pinned handles for larger reads.
+                let whole = offset == 0 && count as u64 == d.length && d.backing.direct_read(count);
+                let file = if let Some(cache) = cache.filter(|_| !whole) {
                     storage::Access::Pinned(cache.file(&d.backing, false)?)
                 } else {
                     d.backing.access(false, Some(count))?

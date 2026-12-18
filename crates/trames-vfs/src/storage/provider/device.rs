@@ -44,6 +44,9 @@ const READ_ONCE: u64 = 29;
 const WRITE_ONCE: u64 = 30;
 const SYNC_ONCE: u64 = 31;
 const BATCH_IO: u64 = 1;
+// Opt in through an unused FEATURES argument. Old monitors ignore it and
+// return the original boolean. Old guests never receive extended replies.
+const STREAM_IO: u64 = 1 << 32;
 
 fn decode_info(key: Key, [kind, length, blocks]: [u64; 3]) -> Result<Option<Info>> {
     match kind {
@@ -159,6 +162,7 @@ pub struct Remote {
     channel: Arc<dyn Channel>,
     write_sync: bool,
     batch: bool,
+    streams: bool,
 }
 struct Lease {
     channel: Arc<dyn Channel>,
@@ -169,18 +173,23 @@ impl Remote {
         if channel.max_payload() < 24 {
             return Err(Errno(22));
         }
-        let [version, write_sync, staging] =
-            channel.exchange(Request::new(FEATURES), Payload::None)?;
+        let mut hello = Request::new(FEATURES);
+        hello.args[0] = STREAM_IO;
+        let [version, flags, staging] = channel.exchange(hello, Payload::None)?;
+        let streams = flags & STREAM_IO != 0;
+        let write_sync = flags & !STREAM_IO;
         if version != VERSION || write_sync > 1 || staging != u64::from(initialize) {
             return Err(Errno(71));
         }
-        let batch = match channel.exchange(Request::new(EXTENSIONS), Payload::None) {
-            Ok([features, _, _]) => features & BATCH_IO != 0,
-            Err(Errno(22)) => false,
-            Err(e) => return Err(e),
-        };
+        let batch = streams
+            || match channel.exchange(Request::new(EXTENSIONS), Payload::None) {
+                Ok([features, _, _]) => features & BATCH_IO != 0,
+                Err(Errno(22)) => false,
+                Err(e) => return Err(e),
+            };
         Ok(Self {
             batch,
+            streams,
             channel,
             write_sync: write_sync != 0,
         })
@@ -192,6 +201,42 @@ impl Remote {
     }
     fn call(&self, r: Request) -> Result<[u64; 3]> {
         self.channel.exchange(r, Payload::None)
+    }
+    fn window(&self, unit: usize) -> Result<Vec<u8>> {
+        let size = self.channel.max_payload() / unit * unit;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size).map_err(|_| Errno(12))?;
+        bytes.resize(size, 0);
+        Ok(bytes)
+    }
+    // A full window either ends the stream or supplies a continuation.
+    // EOF retires the cursor on the provider. Local cancellation, including
+    // callback and allocation failures, closes the outstanding cursor here.
+    fn windows(
+        &self,
+        mut request: Request,
+        bytes: &mut [u8],
+        mut consume: impl FnMut(&[u8], u64) -> Result<()>,
+    ) -> Result<()> {
+        let mut cursor = Lease {
+            channel: self.channel.clone(),
+            id: 0,
+        };
+        loop {
+            request.handle = cursor.id;
+            let [n, next, tag] = self.channel.exchange(request, Payload::Read(bytes))?;
+            if next != 0 && cursor.id != 0 && cursor.id != next {
+                return Err(Errno(5));
+            }
+            cursor.id = next;
+            if n > bytes.len() as u64 || next != 0 && n != bytes.len() as u64 {
+                return Err(Errno(5));
+            }
+            consume(&bytes[..n as usize], tag)?;
+            if next == 0 {
+                return Ok(());
+            }
+        }
     }
     fn lease(&self, r: Request) -> Result<Lease> {
         let [id, _, _] = self.call(r)?;
@@ -219,6 +264,50 @@ impl Store for Remote {
     }
     fn info(&self, key: Key) -> Result<Option<Info>> {
         decode_info(key, self.call(Request::key(INFO, key))?)
+    }
+    fn metadata(&self, key: Key) -> Result<Option<Vec<u8>>> {
+        if !self.streams {
+            return read_metadata(self, key);
+        }
+        if !matches!(key, Key::Manifest | Key::Journal) {
+            return Err(Errno(22));
+        }
+        let mut window = self.window(1)?;
+        let mut bytes = Vec::new();
+        let mut expected = None;
+        self.windows(Request::key(READER, key), &mut window, |chunk, tag| {
+            // Zero means absent. An existing file reports length + 1.
+            if tag == 0 {
+                return if expected.is_none() && chunk.is_empty() {
+                    Ok(())
+                } else {
+                    Err(Errno(5))
+                };
+            }
+            let len = usize::try_from(tag - 1).map_err(|_| Errno(75))?;
+            if *expected.get_or_insert(len) != len || chunk.len() > len - bytes.len() {
+                return Err(Errno(5));
+            }
+            if bytes.is_empty() {
+                bytes.try_reserve_exact(len).map_err(|_| Errno(12))?;
+            }
+            bytes.extend_from_slice(chunk);
+            Ok(())
+        })?;
+        match expected {
+            None => Ok(None),
+            Some(n) if n == bytes.len() => Ok(Some(bytes)),
+            _ => Err(Errno(5)),
+        }
+    }
+    fn data_blocks(&self, inode: u64) -> Result<Option<u64>> {
+        if !self.streams {
+            return Ok(self.info(Key::Data(inode))?.ok_or(Errno(2))?.blocks);
+        }
+        match self.call(Request::key(BLOCKS, Key::Data(inode)))? {
+            [n, 0, 0] => Ok(Some(n)),
+            _ => Err(Errno(5)),
+        }
     }
     fn info_window(&self) -> usize {
         if self.batch {
@@ -291,23 +380,27 @@ impl Store for Remote {
         }
     }
     fn visit(&self, visit: &mut dyn FnMut(Key) -> Result<()>) -> Result<()> {
+        let mut bytes = self.window(24)?;
+        let mut consume = |chunk: &[u8], tag| {
+            if tag != 0 || chunk.len() % 24 != 0 {
+                return Err(Errno(5));
+            }
+            for key in chunk.chunks_exact(24) {
+                let word = |at| u64::from_le_bytes(key[at..at + 8].try_into().unwrap());
+                visit(decode([word(0), word(8), word(16)])?)?;
+            }
+            Ok(())
+        };
+        if self.streams {
+            return self.windows(Request::new(VISIT), &mut bytes, consume);
+        }
         let scan = self.lease(Request::new(VISIT))?;
-        let size = self.channel.max_payload() / 24 * 24;
-        let mut bytes = alloc::vec::Vec::new();
-        bytes.try_reserve_exact(size).map_err(|_| Errno(12))?;
-        bytes.resize(size, 0);
         loop {
             let n = scan.transfer(NEXT, 0, Payload::Read(&mut bytes))?;
             if n == 0 {
                 return Ok(());
             }
-            if n % 24 != 0 {
-                return Err(Errno(5));
-            }
-            for key in bytes[..n].chunks_exact(24) {
-                let word = |at| u64::from_le_bytes(key[at..at + 8].try_into().unwrap());
-                visit(decode([word(0), word(8), word(16)])?)?;
-            }
+            consume(&bytes[..n], 0)?;
         }
     }
     fn create_object(&self, inode: u64) -> Result<Arc<dyn ObjectIo>> {
@@ -413,7 +506,9 @@ impl Lease {
 }
 impl Drop for Lease {
     fn drop(&mut self) {
-        let _ = self.call(CLOSE, [0; 3]);
+        if self.id != 0 {
+            let _ = self.call(CLOSE, [0; 3]);
+        }
     }
 }
 impl Read for Lease {

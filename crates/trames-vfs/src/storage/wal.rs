@@ -318,16 +318,14 @@ pub(super) fn replay(bytes: &mut Vec<u8>, wal: &[u8]) -> Result<usize> {
     Ok(at)
 }
 pub(super) fn recover(disk: &DiskStore, bytes: &mut Vec<u8>) -> Result<()> {
-    let journal = disk.io.info(Key::Journal)?;
-    // INFO validates the entry. On a locked private volume an empty log
-    // cannot grow behind us. Even a torn nonempty log needs a fresh checkpoint.
-    let Some(info) = journal.filter(|info| !disk.exclusive_data || info.length != 0) else {
+    // Even a torn nonempty log needs a fresh checkpoint.
+    let journal = disk.io.metadata(Key::Journal)?;
+    let Some(wal) = journal.filter(|bytes| !bytes.is_empty()) else {
         let mut snapshot = ManifestSnapshot::new(journal::Image::decode(bytes)?);
         snapshot.checkpointed = bytes[8..12] == 5u32.to_le_bytes();
         *disk.checkpoint.acquire()? = Some(snapshot);
         return Ok(());
     };
-    let wal = disk.read_metadata(Key::Journal, info.length)?;
     let image = if wal.starts_with(journal::MAGIC) {
         let mut image = journal::Image::decode(bytes)?;
         journal::replay(&mut image, &wal)?;
