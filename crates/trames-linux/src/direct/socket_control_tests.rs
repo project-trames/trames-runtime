@@ -429,3 +429,87 @@ fn worker_creation_and_connection_use_the_actual_task_identity_in_either_capture
         );
     }
 }
+
+#[test]
+fn descriptor_pair_reservations_survive_page_wait_and_roll_back_together() {
+    struct Wake;
+    impl IoWake for Wake {
+        fn wake_io(&self, _: &Arc<IoSignal>) {}
+    }
+    let wake: Arc<dyn IoWake> = Arc::new(Wake);
+    for (number, args) in [
+        (199, [1, 1, 0, 0x2ffc, 0, 0]),
+        (59, [0x2ffc, 0, 0, 0, 0, 0]),
+    ] {
+        for outcome in ["resume", "cancel", "unmap"] {
+            let mut v = Vfs::default();
+            let direct = DirectSyscalls::default().with_resources(v.descriptor_factory());
+            let mut m = crate::direct::test_memory::Gate::new(false, true);
+            assert_eq!(direct.invoke_creation(number, args, &mut m), None);
+            let pending = crate::direct::test_memory::page_block(
+                direct
+                    .start_prepared_file(number, args, &mut m, 1, &Arc::downgrade(&wake))
+                    .unwrap(),
+            );
+            assert_eq!(
+                m.memory.read_array::<4>(0x2ffc).unwrap(),
+                3u32.to_le_bytes()
+            );
+            assert_eq!(v.fd_snapshot().len(), 3);
+            assert_eq!(v.eventfd(0, 0).unwrap(), 5);
+            if outcome == "cancel" {
+                drop(pending);
+            } else {
+                m.memory.write(0x2ffc, b"keep").unwrap();
+                if outcome == "unmap" {
+                    m.memory.unmap(0x3000, 4096).unwrap();
+                }
+                m.write_wait.finish();
+                assert!(pending.signal.ready());
+                let IoAttempt::Complete(result) = direct.resume(pending, &mut m) else {
+                    panic!("pair failed to resume")
+                };
+                assert_eq!(m.memory.read_array::<4>(0x2ffc).unwrap(), *b"keep");
+                if outcome == "resume" {
+                    assert_eq!(result, Ok(0));
+                    assert_eq!(
+                        m.memory.read_array::<4>(0x3000).unwrap(),
+                        4u32.to_le_bytes()
+                    );
+                    v.write(4, b"ok").unwrap();
+                    assert_eq!(v.read(3, 2).unwrap(), b"ok");
+                    continue;
+                }
+                assert_eq!(result, Err(Errno(14)));
+            }
+            assert_eq!(v.eventfd(0, 0).unwrap(), 3);
+            assert_eq!(v.eventfd(0, 0).unwrap(), 4);
+        }
+    }
+}
+
+#[test]
+fn descriptor_pair_flag_and_reservation_errors_precede_user_copy() {
+    let mut v = Vfs::default();
+    v.configure_local_fabric(trames_vfs::NetworkMode::Loopback)
+        .unwrap();
+    let direct = DirectSyscalls::default().with_resources(v.descriptor_factory());
+    let mut m = memory();
+    assert_eq!(
+        direct.invoke_creation(199, [2, 1, 0, 0x9000, 0, 0], &mut m),
+        Some(Err(Errno(95)))
+    );
+    v.set_descriptor_limit(4);
+    for (number, args, errno) in [
+        (199, [1, 0x1001, 0, 0x9000, 0, 0], 22),
+        (199, [1, 1, 0, 0x9000, 0, 0], 24),
+        (199, [999, 1, 0, 0x9000, 0, 0], 24),
+        (59, [0x9000, 1, 0, 0, 0, 0], 22),
+        (59, [0x9000, 0, 0, 0, 0, 0], 24),
+    ] {
+        assert_eq!(
+            direct.invoke_creation(number, args, &mut m),
+            Some(Err(Errno(errno)))
+        );
+    }
+}

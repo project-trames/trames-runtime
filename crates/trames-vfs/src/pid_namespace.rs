@@ -6,7 +6,7 @@ use alloc::{sync::Arc, sync::Weak};
 use core::{sync::atomic::AtomicU64, sync::atomic::Ordering};
 pub use task_credentials::namespace::transition::CLONE_NEWPID;
 use trames_kernel_files::pid::{self, Numbers, State};
-use trames_shared::sync::Mutex;
+use trames_shared::sync::ControlRwLock;
 static NEXT: AtomicU64 = AtomicU64::new(0xd000_0000);
 
 pub(super) struct PidSpace {
@@ -18,8 +18,11 @@ pub(super) struct PidSpace {
     depth: usize,
     ptrace_scope: Arc<core::sync::atomic::AtomicU32>,
     state: State,
-    maps: Mutex<Numbers<Identity>>,
-    registry: Arc<Mutex<Vec<Weak<PidSpace>>>>,
+    // These are synchronous control records, not an admitted file operation.
+    // Translation can race with another CPU publishing or retiring a PID.
+    // Readers share a loan. Writers finish without I/O or scheduling a task.
+    maps: ControlRwLock<Numbers<Identity>>,
+    registry: Arc<ControlRwLock<Vec<Weak<PidSpace>>>>,
 }
 /// Original PID identity retained by tasks, process groups, sessions and queued
 /// signal senders. It owns only namespace translations, never an executing task.
@@ -39,7 +42,7 @@ impl Drop for Identity {
         // Allocation takes root -> leaf locks. Retirement takes one at a time
         // in the same order; no task directory or registry scan is involved.
         for namespace in &self.namespaces {
-            namespace.0.maps.lock().unwrap().retire(self.global, self);
+            namespace.0.maps.write().unwrap().retire(self.global, self);
         }
     }
 }
@@ -51,17 +54,20 @@ impl Default for PidNamespace {
     }
 }
 impl PidNamespace {
-    fn new(parent: Option<Self>, registry: Arc<Mutex<Vec<Weak<PidSpace>>>>) -> Result<Self> {
+    fn new(
+        parent: Option<Self>,
+        registry: Arc<ControlRwLock<Vec<Weak<PidSpace>>>>,
+    ) -> Result<Self> {
         Self::with_owner(parent, registry, UserNamespace::default(), None)
     }
     fn with_owner(
         parent: Option<Self>,
-        registry: Arc<Mutex<Vec<Weak<PidSpace>>>>,
+        registry: Arc<ControlRwLock<Vec<Weak<PidSpace>>>>,
         user_namespace: UserNamespace,
         charge: Option<user_namespace::NamespaceCharge>,
     ) -> Result<Self> {
         let depth = parent.as_ref().map_or(0, |p| p.0.depth + 1);
-        let mut all = registry.lock().unwrap();
+        let mut all = registry.write().unwrap();
         all.retain(|p| p.strong_count() != 0);
         if depth > 32 {
             return Err(Errno(28));
@@ -80,7 +86,7 @@ impl PidNamespace {
             parent,
             depth,
             state: State::default(),
-            maps: Mutex::default(),
+            maps: ControlRwLock::default(),
             registry: registry.clone(),
             _charge: charge,
         }));
@@ -124,7 +130,7 @@ impl PidNamespace {
             || self
                 .0
                 .registry
-                .lock()
+                .read()
                 .unwrap()
                 .iter()
                 .filter_map(Weak::upgrade)
@@ -156,7 +162,7 @@ impl PidNamespace {
         if self.0.parent.is_none() {
             global
         } else {
-            self.0.maps.lock().unwrap().local(global)
+            self.0.maps.read().unwrap().local(global)
         }
     }
     pub fn global(&self, local: u32) -> Option<u32> {
@@ -166,7 +172,7 @@ impl PidNamespace {
         if self.0.parent.is_none() {
             Some(local)
         } else {
-            self.0.maps.lock().unwrap().global(local)
+            self.0.maps.read().unwrap().global(local)
         }
     }
     pub fn contains(&self, other: &Self) -> bool {
@@ -190,7 +196,7 @@ impl PidNamespace {
     }
     pub fn terminate(&self) {
         // Serialize death with any descendant allocation holding this ancestor.
-        let _ids = self.0.maps.lock().unwrap();
+        let _ids = self.0.maps.write().unwrap();
         self.0.state.terminate();
     }
     pub fn parent(&self) -> Option<Self> {
@@ -201,7 +207,7 @@ impl PidNamespace {
     pub fn retain(&self, global: u32) -> Option<PidReference> {
         let mut at = Some(self);
         while let Some(namespace) = at.filter(|n| n.is_nested()) {
-            let identity = namespace.0.maps.lock().unwrap().retain(global);
+            let identity = namespace.0.maps.read().unwrap().retain(global);
             if let Some(identity) = identity {
                 return Some(PidReference(identity));
             }
@@ -241,11 +247,15 @@ impl PidNamespace {
         // allocator before publishing any ID; failure consumes no ancestor ID.
         // Registry operations never run while these map locks are held.
         chain.reverse();
-        let mut maps: Vec<_> = chain
+        // The root has no translations. Exclude root termination without
+        // serializing births in independent first-level PID namespaces.
+        let root = &chain[0].0;
+        let _root = root.maps.read().unwrap();
+        let mut maps: Vec<_> = chain[1..]
             .iter()
-            .map(|n| (&n.0.state, n.0.maps.lock().unwrap()))
+            .map(|n| (&n.0.state, n.0.maps.write().unwrap()))
             .collect();
-        let identity = pid::publish(&mut maps, global, || {
+        let identity = pid::publish(&root.state, &mut maps, global, || {
             commit().map_err(|error| error.0)?;
             Ok(Arc::new(Identity {
                 global,
@@ -490,8 +500,8 @@ mod tests {
     #[test]
     fn root_translation_and_allocation_do_not_take_map_or_registry_locks() {
         let root = PidNamespace::default();
-        let _maps = root.0.maps.lock().unwrap();
-        let _registry = root.0.registry.lock().unwrap();
+        let _maps = root.0.maps.write().unwrap();
+        let _registry = root.0.registry.write().unwrap();
         let worker = root.clone();
         std::thread::spawn(move || {
             assert_eq!(worker.local(42), 42);
@@ -502,6 +512,38 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+    #[test]
+    fn nested_readers_can_translate_and_pin_while_other_namespaces_publish() {
+        let root = PidNamespace::default();
+        let a = PidNamespace::new(Some(root.clone()), root.0.registry.clone()).unwrap();
+        let b = PidNamespace::new(Some(root.clone()), root.0.registry.clone()).unwrap();
+        let _init = a.allocate(20).unwrap();
+        let owner = a.allocate(21).unwrap();
+        let pinned = std::thread::scope(|scope| {
+            let _root = root.0.maps.read().unwrap();
+            let _reader = a.0.maps.read().unwrap();
+            let _registry = root.0.registry.read().unwrap();
+            scope
+                .spawn(|| {
+                    assert!(a.namespace_alive(b.id()));
+                    assert_eq!(a.global(2), Some(21));
+                    assert_eq!(a.local(21), 2);
+                    let other = b.allocate(22).unwrap();
+                    assert_eq!(b.global(1), Some(22));
+                    drop(other);
+                    a.retain(21).unwrap()
+                })
+                .join()
+                .unwrap()
+        });
+        drop(owner);
+        assert_eq!(a.global(2), Some(21));
+        drop(pinned);
+        assert_eq!(a.global(2), None);
+        root.terminate();
+        assert!(matches!(b.allocate(23), Err(Errno(12))));
+        assert_eq!(b.global(2), None);
     }
     #[test]
     fn concurrent_allocations_publish_unique_ancestor_ids_and_roll_back_failed_births() {
@@ -552,13 +594,13 @@ mod tests {
         for child in children {
             assert_eq!(child, (1..49).collect());
         }
-        let before = parent.0.maps.lock().unwrap().next_local();
+        let before = parent.0.maps.read().unwrap().next_local();
         assert!(matches!(
             a.allocate_with(9000, || Err(Errno(11))),
             Err(Errno(11))
         ));
         drop(references);
-        assert_eq!(parent.0.maps.lock().unwrap().next_local(), before);
+        assert_eq!(parent.0.maps.read().unwrap().next_local(), before);
         assert_eq!(parent.local(9000), 0);
         // A child namespace pins its own init translation. The ancestor
         // releases that same global ID once its final owner is gone.
@@ -624,10 +666,10 @@ mod tests {
                 }
                 other => panic!("unexpected allocation: {other:?}"),
             }
-            let before = parent.0.maps.lock().unwrap().next_local();
+            let before = parent.0.maps.read().unwrap().next_local();
             assert!(child.is_dead());
             assert!(matches!(child.allocate(4), Err(Errno(12))));
-            assert_eq!(parent.0.maps.lock().unwrap().next_local(), before);
+            assert_eq!(parent.0.maps.read().unwrap().next_local(), before);
         }
     }
     #[test]
@@ -702,13 +744,13 @@ mod tests {
         for _ in 0..300 {
             held.push(PidNamespace::new(Some(root.clone()), root.0.registry.clone()).unwrap());
         }
-        assert_eq!(root.0.registry.lock().unwrap().len(), 301);
+        assert_eq!(root.0.registry.read().unwrap().len(), 301);
         held.clear();
         for _ in 0..256 {
             let n = PidNamespace::new(Some(root.clone()), root.0.registry.clone()).unwrap();
             drop(n);
         }
-        assert!(root.0.registry.lock().unwrap().len() <= 2);
+        assert!(root.0.registry.read().unwrap().len() <= 2);
     }
     #[test]
     fn inherited_proc_mount_survives_nested_pid_namespace_and_mount_clone() {

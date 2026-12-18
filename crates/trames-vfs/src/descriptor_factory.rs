@@ -173,6 +173,8 @@ impl DescriptorFactory {
         kind: u32,
         protocol: u32,
     ) -> Result<PreparedPair> {
+        admission::validate_flags(kind).map_err(|e| Errno(e.0))?;
+        let reserved = self.files.reserve_pair()?;
         if family != 1 {
             // Linux creates the first network socket before discovering that
             // the protocol has no socketpair operation. Never publish that FD.
@@ -183,7 +185,6 @@ impl DescriptorFactory {
             return Err(Errno(95));
         }
         let socket_type = Self::local_parameters(kind, protocol)?;
-        let reserved = self.files.reserve_pair()?;
         let a = self.new_local(socket_type)?;
         let b = self.new_local(socket_type)?;
         ipc::LocalResource::pair(&a, &b);

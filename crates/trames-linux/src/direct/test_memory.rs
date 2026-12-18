@@ -9,6 +9,7 @@ pub(super) struct Gate {
     pub(super) memory: Memory,
     pub(super) read_wait: Arc<PageWait>,
     pub(super) write_wait: Arc<PageWait>,
+    pub(super) check_wait: Option<Arc<PageWait>>,
     pub(super) probe: Option<Arc<Pty>>,
 }
 impl Gate {
@@ -19,6 +20,7 @@ impl Gate {
             memory,
             read_wait: Arc::default(),
             write_wait: Arc::default(),
+            check_wait: None,
             probe: None,
         };
         if !read {
@@ -56,6 +58,9 @@ impl CpuMemory for Gate {
         self.memory.write(address, bytes)
     }
     fn check(&self, address: u64, length: usize, access: Access) -> Result<(), MemoryError> {
+        if let Some(wait) = &self.check_wait {
+            self.fault(address, length, wait)?;
+        }
         self.memory.check(address, length, access)
     }
     fn check_translation(&self, address: u64) -> Result<(), MemoryError> {
@@ -83,5 +88,15 @@ impl CpuMemory for Gate {
     }
     fn exclusive_write(&mut self, _: u64, _: &[u8], _: Option<u128>) -> Result<bool, MemoryError> {
         unreachable!("copy test")
+    }
+}
+#[track_caller]
+pub(super) fn page_block(attempt: IoAttempt) -> PendingIo {
+    match attempt {
+        IoAttempt::Blocked(p) => p,
+        IoAttempt::Complete(r) => panic!("unexpected completion {r:?}"),
+        IoAttempt::SocketCheckpoint(_) => panic!("socket checkpoint"),
+        IoAttempt::ByteCheckpoint(_) => panic!("byte checkpoint"),
+        _ => panic!("expected page wait"),
     }
 }

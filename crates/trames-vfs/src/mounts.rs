@@ -42,6 +42,9 @@ fn hides_locked_child(mounts: &[Arc<Mount>], parent: &Arc<Mount>, key: &[u8]) ->
 }
 // This is an environment-wide setting applied separately to each mount table.
 pub(super) struct MountPolicy {
+    // Shared by mount namespaces and private path views. A partial /proc
+    // observation may omit RAM and cannot redefine a tmpfs percentage.
+    physical_bytes: AtomicU64,
     limit: core::sync::atomic::AtomicU32,
     groups: propagation::Groups,
     path_changes: AtomicU64,
@@ -52,6 +55,7 @@ pub(super) struct MountPolicy {
 impl Default for MountPolicy {
     fn default() -> Self {
         Self {
+            physical_bytes: AtomicU64::new(0),
             limit: core::sync::atomic::AtomicU32::new(policy::DEFAULT_MOUNT_MAX),
             groups: Default::default(),
             path_changes: AtomicU64::new(0),
@@ -84,6 +88,11 @@ impl Vfs {
     }
 }
 impl MountPolicy {
+    pub(super) fn report_memory(&self, bytes: usize) {
+        if bytes != 0 && self.physical_bytes.load(Ordering::Relaxed) != bytes as u64 {
+            self.physical_bytes.store(bytes as u64, Ordering::Relaxed);
+        }
+    }
     pub(super) fn get(&self) -> u32 {
         self.limit.load(Ordering::Relaxed)
     }
@@ -96,6 +105,13 @@ impl Vfs {
     // of the live registry, which also contains detached descriptor trees.
     fn mount_walk(&self) -> impl Iterator<Item = usize> + '_ {
         (0..8).chain(core::iter::once_with(|| 8..=self.mount_registry.borrow().len()).flatten())
+    }
+    fn tmpfs_memory(&self) -> u64 {
+        self.pseudo
+            .borrow()
+            .mount_policy
+            .physical_bytes
+            .load(Ordering::Relaxed)
     }
     pub(super) fn mount_limit(&self) -> usize {
         self.pseudo.borrow().mount_policy.get() as usize
@@ -2066,7 +2082,7 @@ impl Vfs {
                     let options: Vec<_> = parameters.values().map(Vec::as_slice).collect();
                     let options = options.join(&b',');
                     let (limit, nodes, mode, uid, gid) =
-                        tmpfs_options(&options, self.pseudo.borrow().runtime.memory_limit as u64)?;
+                        tmpfs_options(&options, self.tmpfs_memory())?;
                     tmpfs_mode = (mode != 0o1777).then_some(mode);
                     let mut fs = ram_filesystem(
                         limit,
@@ -3628,7 +3644,14 @@ mod boundary_tests {
     #[test]
     fn systemd_tmpfs_percentage_and_inode_suffix_are_lazy_limits() {
         let mut v = vfs();
-        v.pseudo.borrow_mut().runtime.memory_limit = 8usize << 30;
+        v.set_runtime_info(
+            1,
+            RuntimeInfo {
+                memory_limit: 8usize << 30,
+                ..Default::default()
+            },
+        );
+        v.set_runtime_info(1, RuntimeInfo::default());
         v.mount(
             None,
             b"/a",

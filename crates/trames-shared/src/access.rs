@@ -190,6 +190,7 @@ impl<const W: bool> Gate<W> {
             self.try_read()
         }
     }
+    #[track_caller]
     pub fn write(&self) -> Option<Writer<'_, W>> {
         #[cfg(feature = "hosted")]
         {
@@ -288,11 +289,33 @@ impl Operations {
         let _scope = Scope(key);
         Ok(f())
     }
+    /// Synchronous readiness and metadata snapshots have no task continuation.
+    /// They may wait for the current control turn to finish, never for data,
+    /// transport progress, or a syscall retry. Take this before backend locks.
+    #[inline]
+    #[must_use]
+    pub fn observe(&self) -> Option<Reader<'_, true>> {
+        #[cfg(feature = "hosted")]
+        {
+            self.read_recursive()
+        }
+        #[cfg(not(feature = "hosted"))]
+        {
+            if let Some(guard) = self.0.try_read() {
+                return Some(guard);
+            }
+            if self.covered() {
+                return None;
+            }
+            Some(crate::sync::wait_control(|signal| self.0.read_on(signal)))
+        }
+    }
     /// Synchronous entries are for private objects, admitted operations,
     /// and blocking Hosted callers. A Guest caller facing contention must
     /// enter with_data / with_control before its first observable effect.
     #[inline]
     #[must_use]
+    #[track_caller]
     pub fn read_recursive(&self) -> Option<Reader<'_, true>> {
         if let Some(guard) = self.0.try_read() {
             return Some(guard);
@@ -311,6 +334,7 @@ impl Operations {
     }
     #[inline]
     #[must_use]
+    #[track_caller]
     pub fn write(&self) -> Option<Writer<'_, true>> {
         if let Some(guard) = self.0.try_write() {
             return Some(guard);
@@ -427,6 +451,7 @@ mod tests {
         let wait = a
             .with_control(&signal, || {
                 assert!(a.write().is_none());
+                assert!(a.observe().is_none());
                 assert!(a.read_recursive().is_none());
                 assert!(b.write().is_some());
                 b.with_control(&signal, || {
@@ -456,6 +481,7 @@ mod tests {
         other.reset();
         a.with_data(&other, || {
             assert!(a.read_recursive().is_some());
+            assert!(a.observe().is_some());
             std::thread::scope(|s| {
                 s.spawn(|| {
                     a.with_data(&signal, || assert!(a.read_recursive().is_some()))

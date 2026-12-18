@@ -6,10 +6,15 @@ use crate::{NetError, Result};
 const TYPE_MASK: u32 = 15;
 const FLAGS: u32 = 0x800 | 0x80000;
 
-pub fn kind(family: u32, raw: u32) -> Result<u32> {
+pub fn validate_flags(raw: u32) -> Result<()> {
     if raw & !(TYPE_MASK | FLAGS) != 0 {
         return Err(NetError(22));
     }
+    Ok(())
+}
+
+pub fn kind(family: u32, raw: u32) -> Result<u32> {
+    validate_flags(raw)?;
     if !matches!(family, 1 | 2 | 10 | 16 | 17) {
         return Err(NetError(97));
     }

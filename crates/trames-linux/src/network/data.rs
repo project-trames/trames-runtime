@@ -85,7 +85,7 @@ struct ReceiveCopy {
 impl Prepared {
     /// Only a parked receive needs to revalidate its captured destinations.
     /// No guest header or send input is imported again after acceptance.
-    pub fn recheck(&self, memory: &impl CpuMemory) -> Result<()> {
+    pub fn recheck(&mut self, memory: &impl CpuMemory) -> Result<()> {
         if self.progress.partial().is_some() {
             return Ok(());
         }
@@ -104,33 +104,35 @@ impl Prepared {
         else {
             return Ok(());
         };
+        let mut check = |address, len| {
+            Linux::check_with_fault(memory, address, len, Access::Write, |fault| {
+                if let Some(pending) = self.pending.as_mut() {
+                    pending.copies.fault = Some(fault);
+                }
+            })
+        };
         match buffer {
-            Buffer::Scalar(pointer, size) => Linux::check(memory, *pointer, *size, Access::Write)?,
+            Buffer::Scalar(pointer, size) => check(*pointer, *size)?,
             Buffer::Vectored(vectors) => {
                 for &(pointer, size) in &vectors.parts {
-                    Linux::check(memory, pointer, size, Access::Write)?;
+                    check(pointer, size)?;
                 }
             }
             Buffer::RawVectors(parts, _) => {
                 for &(pointer, size) in parts {
                     if size != 0 {
-                        Linux::check(memory, pointer, size, Access::Write)?;
+                        check(pointer, size)?;
                     }
                 }
             }
         }
         if let Some(output) = message {
-            Linux::check(memory, output.header, 56, Access::Write)?;
-            Linux::check(memory, output.control, output.capacity, Access::Write)?;
+            check(output.header, 56)?;
+            check(output.control, output.capacity)?;
         }
         if let Some(output) = address {
-            Linux::check(memory, output.length_pointer, 4, Access::Write)?;
-            Linux::check(
-                memory,
-                output.pointer,
-                output.capacity.min(self.address_size),
-                Access::Write,
-            )?;
+            check(output.length_pointer, 4)?;
+            check(output.pointer, output.capacity.min(self.address_size))?;
         }
         Ok(())
     }

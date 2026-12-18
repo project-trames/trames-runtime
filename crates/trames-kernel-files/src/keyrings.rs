@@ -310,10 +310,14 @@ impl<N: Domain> Default for SessionKeys<N> {
 }
 impl<N: Domain> SessionKeys<N> {
     pub fn fork(&self) -> Self {
-        Self(Arc::new(N::Lock::new(self.0.guard().clone())))
+        let selected = self.0.guard().clone();
+        Self(Arc::new(N::Lock::new(selected)))
     }
     pub fn retire(&self) {
-        self.0.guard().take();
+        // Final ring destruction may detach watches and release quota.
+        // Finish the selection change before entering those objects.
+        let previous = self.0.guard().take();
+        drop(previous);
     }
     pub fn join(
         &self,
@@ -333,7 +337,9 @@ impl<N: Domain> SessionKeys<N> {
         let overrun = selection.is_none() && matches!(kind, Kind::Anonymous);
         let ring = registry.obtain(c, kind, overrun)?;
         let id = ring.id;
-        *selection = Some(ring);
+        let previous = selection.replace(ring);
+        drop(selection);
+        drop(previous);
         Ok(id as u64)
     }
     fn resolve(

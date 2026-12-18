@@ -272,17 +272,22 @@ impl Socket {
         {
             return Err(NetError(13));
         }
-        if self.network.0.mode == NetworkMode::Loopback && !self.own(v) {
-            return Err(NetError(13));
-        }
         if let Some(view) = self.network.0.routing.get() {
             let graph = view.graph.read().unwrap();
+            // Resolve the namespace route before applying the egress policy.
+            // An empty namespace has no route, even to a down loopback link.
             let (_, index, _) = graph.source_for(view.namespace, v, self.route_context())?;
+            if self.network.0.mode == NetworkMode::Loopback && !graph.own(view.namespace, v) {
+                return Err(NetError(13));
+            }
             return if WITH_MTU {
                 graph.link_mtu(view.namespace, index)
             } else {
                 Ok(0)
             };
+        }
+        if self.network.0.mode == NetworkMode::Loopback && !self.own(v) {
+            return Err(NetError(13));
         }
         if private_ip(v) && v != IpAddr::V4(v4(1)) && v != IpAddr::V6(v6(1)) {
             let i = self.network.0.fabric.0.borrow();

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Anonymous-resource ABI over the real shared Files domain.
 use crate::Linux;
-use trames_memory::{Access, CpuMemory};
+use trames_memory::{CpuMemory, MemoryError, PageFault, ADDRESS_LIMIT, PAGE_SIZE};
 use trames_vfs::{DescriptorFactory, Errno};
 pub(super) fn call(
     factory: &DescriptorFactory,
@@ -24,31 +24,81 @@ pub(super) fn call(
         198 => factory
             .socket(a[0] as u32, a[1] as u32, a[2] as u32)
             .map(u64::from),
-        199 => (|| {
-            Linux::check(memory, a[3], 8, Access::Write)?;
-            factory.local_pair_with_output(a[0] as u32, a[1] as u32, a[2] as u32, |fds| {
-                let mut bytes = [0; 8];
-                bytes[..4].copy_from_slice(&fds[0].to_le_bytes());
-                bytes[4..].copy_from_slice(&fds[1].to_le_bytes());
-                memory.write(a[3], &bytes).map_err(|_| Errno(14))
-            })?;
-            Ok(0)
-        })(),
+        59 | 199 => pair(factory, number, a, memory),
         19 => factory.eventfd(a[0] as u32, a[1] as u32).map(u64::from),
         26 => factory.inotify_init(a[0] as u32).map(u64::from),
         85 => factory.timerfd(a[0] as u32, a[1] as u32).map(u64::from),
-        59 => (|| {
-            factory.pipe_with_output(a[1] as u32, |fds| {
-                Linux::check(memory, a[0], 8, Access::Write)?;
-                let mut bytes = [0; 8];
-                bytes[..4].copy_from_slice(&fds[0].to_le_bytes());
-                bytes[4..].copy_from_slice(&fds[1].to_le_bytes());
-                memory.write(a[0], &bytes).map_err(|_| Errno(14))
-            })?;
-            Ok(0)
-        })(),
         _ => return None,
     })
+}
+
+/// Both descriptors stay reserved and invisible until the last output byte
+/// is committed. Dropping a suspended or failed call rolls both back.
+pub(super) struct Pair {
+    prepared: Option<trames_vfs::PreparedPair>,
+    address: u64,
+    copied: usize,
+}
+impl Pair {
+    pub(super) fn new(
+        factory: &DescriptorFactory,
+        number: u32,
+        a: [u64; 6],
+    ) -> Result<Self, Errno> {
+        let (prepared, address) = match number {
+            59 => (factory.prepare_pipe(a[1] as u32)?, a[0]),
+            199 => (
+                factory.prepare_local_pair(a[0] as u32, a[1] as u32, a[2] as u32)?,
+                a[3],
+            ),
+            _ => unreachable!(),
+        };
+        Ok(Self::from_prepared(prepared, address))
+    }
+    pub(super) fn from_prepared(prepared: trames_vfs::PreparedPair, address: u64) -> Self {
+        Self {
+            prepared: Some(prepared),
+            address,
+            copied: 0,
+        }
+    }
+    pub(super) fn progress(
+        &mut self,
+        memory: &mut impl CpuMemory,
+    ) -> Result<Result<u64, Errno>, PageFault> {
+        let numbers = self.prepared.as_ref().unwrap().numbers();
+        // A COW page may need the owning address space even for an aligned
+        // stack destination. Never turn that wait into a permanent EFAULT.
+        while self.copied < 8 {
+            let Some(at) = self
+                .address
+                .checked_add(self.copied as u64)
+                .filter(|&at| at < ADDRESS_LIMIT)
+            else {
+                return Ok(Err(Errno(14)));
+            };
+            let offset = self.copied % 4;
+            let count = (4 - offset).min((PAGE_SIZE - at % PAGE_SIZE) as usize);
+            let bytes = numbers[self.copied / 4].to_le_bytes();
+            match memory.write(at, &bytes[offset..offset + count]) {
+                Ok(()) => self.copied += count,
+                Err(MemoryError::Pending(wait)) => return Err(wait),
+                Err(_) => return Ok(Err(Errno(14))),
+            }
+        }
+        Ok(self.prepared.take().unwrap().publish().map(|_| 0))
+    }
+}
+
+pub(super) fn pair(
+    factory: &DescriptorFactory,
+    number: u32,
+    args: [u64; 6],
+    memory: &mut impl CpuMemory,
+) -> Result<u64, Errno> {
+    Pair::new(factory, number, args)?
+        .progress(memory)
+        .map_err(|_| Errno(14))?
 }
 
 impl Linux {

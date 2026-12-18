@@ -543,7 +543,7 @@ impl Vfs {
                 return Err(Errno(95));
             }
         } else if kind == Kind::Tmpfs {
-            let memory = self.pseudo.borrow().runtime.memory_limit as u64;
+            let memory = self.tmpfs_memory();
             let mut data = fs.borrow_mut();
             let capacity = Vfs::filesystem_capacity(&data);
             let (limit, nodes) = trames_kernel_files::tmpfs::Options::reconfigure(
@@ -606,7 +606,7 @@ impl Vfs {
             };
             match kind {
                 Kind::Tmpfs => {
-                    tmpfs_options(&option, self.pseudo.borrow().runtime.memory_limit as u64)?;
+                    tmpfs_options(&option, self.tmpfs_memory())?;
                 }
                 Kind::Ramfs | Kind::Debugfs => {
                     special::options(&option, 0o755, kind == Kind::Debugfs)?;
@@ -703,7 +703,7 @@ impl Vfs {
                 } else {
                     [key, b"=", value].concat()
                 };
-                tmpfs_options(&option, self.pseudo.borrow().runtime.memory_limit as u64)?;
+                tmpfs_options(&option, self.tmpfs_memory())?;
                 // Both size spellings set the same limit; the last call wins.
                 if key == b"size" {
                     state.parameters.remove(b"nr_blocks".as_slice());
@@ -798,7 +798,7 @@ impl Vfs {
                         )?;
                         (u64::MAX, usize::MAX, mode, uid, gid)
                     } else if ctx.kind == Kind::Tmpfs {
-                        tmpfs_options(&data, self.pseudo.borrow().runtime.memory_limit as u64)?
+                        tmpfs_options(&data, self.tmpfs_memory())?
                     } else {
                         (u64::MAX, usize::MAX, 0o755, None, None)
                     };
@@ -1397,7 +1397,15 @@ mod tests {
     #[test]
     fn tmpfs_default_quotas_match_for_mount_and_fsopen_and_survive_remount() {
         let mut v = Vfs::default();
-        v.pseudo.borrow_mut().runtime.memory_limit = (2 << 30) + 4096;
+        v.set_runtime_info(
+            1,
+            RuntimeInfo {
+                memory_limit: (2 << 30) + 4096,
+                ..Default::default()
+            },
+        );
+        // Task-only /proc reads replace the transient observation.
+        v.pseudo.borrow_mut().runtime = RuntimeInfo::default();
         for dir in [b"/legacy".as_slice(), b"/detached"] {
             v.mkdir_at(AT_FDCWD, dir, 0o755).unwrap();
         }
@@ -1568,7 +1576,13 @@ mod tests {
     fn descriptor_exhaustion_consumes_creation_and_reconfiguration_reaches_bind_aliases() {
         let mut v = Vfs::default();
         // Reconfiguring a finite mount requires an initial RAM budget.
-        v.pseudo.borrow_mut().runtime.memory_limit = 256 << 20;
+        v.set_runtime_info(
+            1,
+            RuntimeInfo {
+                memory_limit: 256 << 20,
+                ..Default::default()
+            },
+        );
         let ctx = v.fsopen(b"tmpfs", 1).unwrap();
         let alias = v.dup(ctx, 0, false).unwrap();
         v.close(ctx).unwrap();

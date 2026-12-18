@@ -250,10 +250,27 @@ impl Linux {
         count: usize,
         access: Access,
     ) -> Result<()> {
+        Self::check_with_fault(memory, address, count, access, |_| {})
+    }
+    /// Revalidating an accepted destination can encounter a new page wait.
+    /// Preserve it in the operation's continuation before translating errno.
+    #[inline]
+    pub(crate) fn check_with_fault(
+        memory: &impl CpuMemory,
+        address: u64,
+        count: usize,
+        access: Access,
+        on_wait: impl FnOnce(trames_memory::PageFault),
+    ) -> Result<()> {
         if address >= ADDRESS_LIMIT {
             return Err(Errno(14));
         }
-        memory.check(address, count, access).map_err(|_| Errno(14))
+        memory.check(address, count, access).map_err(|error| {
+            if let trames_memory::MemoryError::Pending(fault) = error {
+                on_wait(fault);
+            }
+            Errno(14)
+        })
     }
     /// Import an I/O buffer's address range without touching a lazy backing
     /// before the operation reaches its actual copy. Metadata uses read/write

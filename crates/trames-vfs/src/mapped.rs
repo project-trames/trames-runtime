@@ -546,7 +546,10 @@ impl MappingState {
 }
 pub(super) struct MappedData {
     state: Arc<MappingState>,
-    data: Arc<SharedCell<Box<FileData>>>,
+    // Mapping installs the backing once. PlainFile, SharedFile and the
+    // overlay provider already serialize byte changes and transactions.
+    // A metadata lookup must never borrow a second, exclusive I/O gate.
+    data: Arc<FileData>,
     pages: Arc<MetadataCell<BTreeMap<u64, alloc::sync::Weak<FilePage>>>>,
     pressure: trames_shared::Published<Arc<pressure::Provider>>,
     writers: Arc<Writers>,
@@ -575,29 +578,29 @@ impl MappedData {
     fn with_inode(data: FileData, stable: bool, inode: Option<trames_shared::LogicalSize>) -> Self {
         Self {
             state: MappingState::new(&data, stable, inode),
-            data: Arc::new(SharedCell::new(Box::new(data))),
+            data: Arc::new(data),
             pages: Arc::new(MetadataCell::new(BTreeMap::new())),
             pressure: trames_shared::Published::new(),
             writers: Arc::default(),
         }
     }
     pub(super) fn lower_links(&self) -> Option<u32> {
-        self.data.borrow().lower_links()
+        self.data.lower_links()
     }
     pub(super) fn source_node(&self) -> Option<NodeRef> {
-        self.data.borrow().source_node()
+        self.data.source_node()
     }
     pub(super) fn layer_mount(&self) -> Option<Arc<mounts::MountIdentity>> {
-        self.data.borrow().layer_mount()
+        self.data.layer_mount()
     }
     pub(super) fn capabilities(&self) -> Result<Option<file_caps::FileCaps>> {
-        self.data.borrow().capabilities()
+        self.data.capabilities()
     }
     pub(super) fn projection_caps(
         &self,
         caps: Option<file_caps::FileCaps>,
     ) -> Result<(Arc<file_data::PlainFile>, Option<file_caps::FileCaps>)> {
-        self.data.borrow().projection_caps(caps)
+        self.data.projection_caps(caps)
     }
     pub(super) fn edit_capabilities(
         &self,
@@ -613,7 +616,7 @@ impl MappedData {
         self.edit_capabilities_after_sync(caps, flags)
     }
     pub(super) fn has_writable_mappings(&self) -> bool {
-        self.has_writers() || self.data.borrow().has_writable_mappings()
+        self.has_writers() || self.data.has_writable_mappings()
     }
     pub(super) fn edit_capabilities_after_sync(
         &self,
@@ -623,31 +626,31 @@ impl MappedData {
         if caps.is_some() && self.has_writers() {
             return Err(Errno(16));
         }
-        self.data.borrow().edit_capabilities_after_sync(caps, flags)
+        self.data.edit_capabilities_after_sync(caps, flags)
     }
     pub(super) fn metadata(&self) -> Option<file_data::FileMeta> {
-        self.data.borrow().metadata()
+        self.data.metadata()
     }
     pub(super) fn activate_metadata(&self, meta: file_data::FileMeta) {
-        self.data.borrow().activate_metadata(meta);
+        self.data.activate_metadata(meta);
     }
     pub(super) fn patch_metadata(&self, before: file_data::FileMeta, after: file_data::FileMeta) {
-        self.data.borrow().patch_metadata(before, after);
+        self.data.patch_metadata(before, after);
     }
     pub(super) fn logical_size(&self) -> trames_shared::LogicalSize {
-        self.data.borrow().logical_size()
+        self.data.logical_size()
     }
     pub(super) fn bind_quota(&self, quota: &Arc<file_accounting::FileQuota>) -> Result<()> {
-        self.data.borrow().bind_quota(quota)
+        self.data.bind_quota(quota)
     }
     pub(super) fn register_storage(&self) {
-        self.data.borrow().register_storage();
+        self.data.register_storage();
     }
     pub(super) fn private_lease(&self, write: bool) -> Result<Option<storage::DiskLease>> {
-        self.data.borrow().private_lease(write)
+        self.data.private_lease(write)
     }
     pub(super) fn len(&self) -> u64 {
-        self.data.borrow().len()
+        self.data.len()
     }
     fn changed(&self) {
         self.state.changed(None);
@@ -656,8 +659,7 @@ impl MappedData {
         &self,
     ) -> Result<core::result::Result<storage::Validation, Arc<dyn trames_shared::ResourceWait>>>
     {
-        let data = self.data.borrow();
-        let mut validation = match data.begin_validation()? {
+        let mut validation = match self.data.begin_validation()? {
             Ok(validation) => validation,
             Err(wait) => return Ok(Err(wait)),
         };
@@ -670,7 +672,7 @@ impl MappedData {
         token: (u64, u64),
         source: &storage::DataVersion,
     ) -> Result<bool> {
-        Ok(token == self.state.domain() && source.matches(&self.data.borrow())?)
+        Ok(token == self.state.domain() && source.matches(&self.data)?)
     }
     pub(super) fn epoch_io_safe(&self, write: bool) -> bool {
         // FileMapping owns these pages across all VMs, hard links and retained
@@ -688,28 +690,28 @@ impl MappedData {
             // cannot dirty the inode. Only possible shared writers conflict.
             self.has_writers()
         };
-        !conflict && self.data.borrow().epoch_io_safe(write)
+        !conflict && self.data.epoch_io_safe(write)
     }
     pub(super) fn inode(&self) -> Option<u64> {
-        self.data.borrow().inode()
+        self.data.inode()
     }
     pub(super) fn blocks(&self) -> Result<u64> {
-        self.data.borrow().blocks()
+        self.data.blocks()
     }
     pub(super) fn orphan(&self, value: bool) {
-        self.data.borrow_mut().orphan(value);
+        self.data.orphan(value);
     }
     pub(super) fn plain_file(&self) -> Option<Arc<file_data::PlainFile>> {
-        match &**self.data.borrow() {
+        match self.data.as_ref() {
             FileData::Plain(p) => Some(p.clone()),
             _ => None,
         }
     }
     pub(super) fn tmpfs_file(&self) -> Option<Arc<file_data::PlainFile>> {
-        self.data.borrow().tmpfs_file()
+        self.data.tmpfs_file()
     }
     pub(super) fn shared_file(&self) -> Option<trames_shared::SharedFile> {
-        self.data.borrow().shared_file()
+        self.data.shared_file()
     }
     // Pin the affected pages before mapping, writeback or invalidation.
     // Never hold the weak index across provider calls.
@@ -761,10 +763,7 @@ impl MappedData {
         {
             return Ok(p);
         }
-        let source = match &**self.data.borrow() {
-            FileData::Plain(source) => Some(source.clone()),
-            _ => None,
-        };
+        let source = self.plain_file();
         let bytes = if let Some(source) = source {
             PageStorage::Deferred {
                 source,
@@ -781,7 +780,7 @@ impl MappedData {
                 state: Arc::downgrade(&self.state),
             }
         } else {
-            let data = self.data.borrow().read_at(offset, PAGE_SIZE as usize)?;
+            let data = self.data.read_at(offset, PAGE_SIZE as usize)?;
             if data.is_empty() {
                 PageStorage::zero()
             } else {
@@ -800,7 +799,7 @@ impl MappedData {
     }
     fn batch(&self, offset: u64, len: u64) -> Result<Vec<Arc<FilePage>>> {
         self.pages.borrow_mut().retain(|_, p| p.strong_count() != 0);
-        if self.shared_file().is_some() || matches!(&**self.data.borrow(), FileData::Plain(_)) {
+        if self.shared_file().is_some() || matches!(self.data.as_ref(), FileData::Plain(_)) {
             return (offset..offset + len)
                 .step_by(PAGE_SIZE as usize)
                 .map(|at| self.page(at))
@@ -809,7 +808,7 @@ impl MappedData {
         let mut result = Vec::new();
         for batch in (0..len).step_by(storage::MAX_TRANSFER) {
             let size = (len - batch).min(storage::MAX_TRANSFER as u64);
-            let bytes = self.data.borrow().read_at(offset + batch, size as usize)?;
+            let bytes = self.data.read_at(offset + batch, size as usize)?;
             for inside in (0..size).step_by(PAGE_SIZE as usize) {
                 let at = offset + batch + inside;
                 let existing = self
@@ -853,7 +852,7 @@ impl MappedData {
     }
     pub(super) fn read_into(&self, offset: u64, count: usize, out: &mut Vec<u8>) -> Result<()> {
         let before = out.len();
-        let result = self.data.borrow().read_into(offset, count, out);
+        let result = self.data.read_into(offset, count, out);
         let end = offset + (out.len() - before) as u64;
         for (&base, p) in self.pages.borrow().range((offset & !(PAGE_SIZE - 1))..end) {
             if let Some(storage) = p.upgrade().and_then(|page| page.resident()) {
@@ -869,7 +868,7 @@ impl MappedData {
     }
     pub(super) fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<usize> {
         let old_len = self.len();
-        let count = self.data.borrow_mut().write_at(offset, bytes)?;
+        let count = self.data.write_at(offset, bytes)?;
         let replaced = self.refresh_shared_pages();
         let end = offset + count as u64;
         for (&base, p) in self.pages.borrow().range((offset & !(PAGE_SIZE - 1))..end) {
@@ -931,7 +930,7 @@ impl MappedData {
             // into concurrently executable guest RAM or a held byte guard.
             let mut bytes = [0; PAGE_SIZE as usize];
             storage.copy_read(0, &mut bytes[..count]);
-            let written = match self.data.borrow_mut().write_at(offset, &bytes[..count]) {
+            let written = match self.data.write_at(offset, &bytes[..count]) {
                 Ok(written) => written,
                 Err(error) => {
                     page.dirty.store(true, Ordering::Relaxed);
@@ -956,7 +955,7 @@ impl MappedData {
     }
     pub(super) fn sync(&self, data_only: bool) -> Result<()> {
         self.flush_range(0, u64::MAX)?;
-        self.data.borrow().sync(data_only)
+        self.data.sync(data_only)
     }
     fn prepare_sync_operation(
         &self,
@@ -997,7 +996,7 @@ impl MappedData {
     }
     pub(super) fn sync_range(&self, offset: u64, length: u64, flags: u32) -> Result<()> {
         self.flush_requested_range(offset, length, flags)?;
-        self.data.borrow().sync_range(offset, length, flags)
+        self.data.sync_range(offset, length, flags)
     }
     pub(super) fn flush_requested_range(&self, offset: u64, length: u64, flags: u32) -> Result<()> {
         if flags & 2 != 0 {
@@ -1031,7 +1030,7 @@ impl MappedData {
             return Ok(());
         }
         let previous_length = self.len();
-        self.data.borrow_mut().truncate_after_sync(length)?;
+        self.data.truncate_after_sync(length)?;
         if length < previous_length {
             trames_memory::backing_invalidated();
         }
@@ -1072,7 +1071,7 @@ impl MappedData {
         Ok(())
     }
     pub(super) fn has_allocated_after(&self, length: u64) -> Result<bool> {
-        self.data.borrow().has_allocated_after(length)
+        self.data.has_allocated_after(length)
     }
     pub(super) fn begin_transaction(
         &self,
@@ -1082,7 +1081,7 @@ impl MappedData {
             Arc<dyn trames_shared::ResourceWait>,
         >,
     > {
-        self.data.borrow_mut().begin_transaction()
+        self.data.begin_transaction()
     }
 }
 #[derive(Clone)]
@@ -1976,7 +1975,7 @@ mod tests {
             };
             // Read original storage below its coherent mapping cache, before
             // VFS drop/sync could accidentally hide a missed writeback.
-            assert_eq!(data.data.borrow().read_at(0, 1).unwrap(), vec![expected]);
+            assert_eq!(data.data.read_at(0, 1).unwrap(), vec![expected]);
         }
     }
     #[test]

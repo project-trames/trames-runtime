@@ -18,7 +18,6 @@ struct Scan(BTreeMap<u32, (u32, Weak<u32>)>);
 struct Indexed {
     root: State,
     child: State,
-    direct: Numbers<u32>,
     nested: Numbers<u32>,
 }
 
@@ -51,11 +50,8 @@ impl Map for Scan {
 
 impl Map for Indexed {
     fn add(&mut self, _: u32, owner: Arc<u32>) {
-        let mut path = [
-            (&self.root, &mut self.direct),
-            (&self.child, &mut self.nested),
-        ];
-        publish(&mut path, *owner, || Ok(owner)).unwrap();
+        let mut path = [(&self.child, &mut self.nested)];
+        publish(&self.root, &mut path, *owner, || Ok(owner)).unwrap();
     }
     fn remove(&mut self, owner: &Arc<u32>) {
         self.nested.retire(**owner, owner);

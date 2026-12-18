@@ -667,6 +667,11 @@ fn explicit_static_routes_work_and_teardown_notifies_without_enabling_host_egres
     assert_eq!(&notification[20..24], &peer.to_le_bytes());
     let disabled = Network::new(NetworkMode::Loopback);
     let private = disabled.isolated().unwrap();
+    for kind in [1, 2] {
+        let socket = private.socket(2, kind, 0).unwrap();
+        assert_eq!(socket.connect(addr("127.0.0.1", 18000)), Err(NetError(101)));
+        assert_eq!(socket.connect(addr("192.0.2.1", 18000)), Err(NetError(101)));
+    }
     let br = bridge(&disabled, b"restricted");
     let i = pair(&disabled, &private, b"restricted-p", br);
     assign(&private, i, "192.0.2.99", 24);

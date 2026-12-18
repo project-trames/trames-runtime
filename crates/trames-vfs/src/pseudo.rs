@@ -1552,6 +1552,7 @@ impl Vfs {
             identities.retain(|key, _| entries.contains_key(key));
         }
         pseudo.enabled = true;
+        pseudo.mount_policy.report_memory(runtime.memory_limit);
         self.next_open.epoll_limits.initialize(runtime.memory_limit);
         self.next_open
             .user_limits

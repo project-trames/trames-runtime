@@ -197,7 +197,7 @@ pub(super) enum Accepted {
     WaitInput(Box<super::event_input::WaitInput>),
     EpollControl(Bytes),
     EpollControlWait(Box<trames_vfs::EpollControl>),
-    Pair(Pair),
+    Pair(crate::descriptor_create::Pair),
     Registration(Box<uring::Registration>),
     UringSetup(Box<uring::Setup>),
     UringEnter(Box<uring::EnterInput>),
@@ -229,41 +229,6 @@ impl Accepted {
             | Self::MmControl(_)
             | Self::Ioctl(_) => None,
         }
-    }
-}
-pub(super) struct Pair {
-    pair: Option<trames_vfs::PreparedPair>,
-    copy: file::FileCopyout,
-}
-impl Pair {
-    pub(super) fn new(pair: trames_vfs::PreparedPair, address: u64) -> Self {
-        let bytes = pair
-            .numbers()
-            .into_iter()
-            .flat_map(u32::to_le_bytes)
-            .collect();
-        let copy = file::FileCopyout::new(
-            &file::FileOutput::Buffer {
-                address,
-                capacity: 8,
-                query_size: false,
-                zero: false,
-            },
-            Ok(trames_vfs::FileValue::Bytes(bytes)),
-        );
-        Self {
-            pair: Some(pair),
-            copy,
-        }
-    }
-    pub(super) fn progress(
-        &mut self,
-        memory: &mut impl CpuMemory,
-    ) -> Result<Result<u64, Errno>, PageFault> {
-        Ok(self
-            .copy
-            .progress(memory)?
-            .and_then(|_| self.pair.take().unwrap().publish().map(|_| 0)))
     }
 }
 pub(super) struct ByteInput {

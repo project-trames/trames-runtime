@@ -20,7 +20,11 @@ def run(request, directory, session, emit, stop, deadline):
              '/opt/trames-release-qa/code-server-4.141.0-linux-'+('arm64' if architecture=='aarch64' else 'amd64')+'/bin/code-server']
     executable=next((p for p in choices if p and Path(p).is_file()),None)
     if not executable:return dict(status='blocked',reason='fixed code-server fixture required',assertions={})
-    project=directory/('TramesQA:'+request['token']);project.mkdir()
+    headless = request.get('driver') == 'code-server-headless'
+    # The desktop fixture is disposable. Keep the headless test's unique
+    # workspace on the persistent root for an independent post-boot read.
+    parent = Path('/root') if headless else directory
+    project=parent/('TramesQA:'+request['token']);project.mkdir(mode=0o700)
     initial='input-'+request['token']+'.txt'
     (project/initial).write_text('Trames QA workspace\n')
     userdata=directory/'user-data';(userdata/'User').mkdir(parents=True)
@@ -38,12 +42,18 @@ def run(request, directory, session, emit, stop, deadline):
         (directory/'stage.log').write_text(json.dumps(stages,indent=2))
     def wait(predicate,label):
         stage(label)
-        while time.monotonic()<deadline:
+        end = min(deadline - 5, time.monotonic() + 45) if headless else deadline
+        while time.monotonic()<end:
             if server.poll() is not None:raise RuntimeError('code-server exited before '+label)
             try:
                 value=predicate()
                 if value:return value
-            except (OSError,ValueError):pass
+            except (TimeoutError, ValueError):
+                # A timed-out Marionette frame cannot be resumed by sending
+                # another command. Preserve the failing operation and reply.
+                if label != 'code-server health':
+                    raise
+            except OSError:pass
             time.sleep(.2)
         raise TimeoutError(label)
 
@@ -59,10 +69,36 @@ def run(request, directory, session, emit, stop, deadline):
         try:
             wait(lambda:execute('return location.origin==='+json.dumps(url.rstrip('/'))+' && new URL(location.href).searchParams.get("folder")==='+json.dumps(str(project))+' && !!document.querySelector(".monaco-workbench")'),'real Monaco workbench')
             # Accept trust only for this newly generated, owned QA workspace.
-            trust_owned_workspace()
-            wait(lambda:execute('return document.body.innerText.includes('+json.dumps(initial)+')'),'opened workspace directory')
+            def directory_ready():
+                if trust_owned_workspace():
+                    return False
+                return execute('return document.body.innerText.includes('+json.dumps(initial)+')')
+            wait(directory_ready,'opened workspace directory')
             watched='watch-'+request['token']+'.txt';(project/watched).write_text('file watcher mutation\n')
             wait(lambda:execute('return document.body.innerText.includes('+json.dumps(watched)+')'),'real file watcher update')
+            if headless:
+                # Use browser input events for the edit and Save command.
+                # Read back through Linux, independently of Monaco's model.
+                def keys(*parts):
+                    actions = []
+                    for part in parts:
+                        actions.extend(dict(type='keyDown', value=c) for c in part)
+                        actions.extend(dict(type='keyUp', value=c) for c in reversed(part))
+                    client.command('WebDriver:PerformActions', {'actions': [
+                        {'type': 'key', 'id': 'qa-keyboard', 'actions': actions}]})
+                stage('open file')
+                row = element('.explorer-viewlet .monaco-list-row[aria-label="' + initial + '"]')
+                client.command('WebDriver:ElementClick', {'id': row})
+                def editor_ready():
+                    if trust_owned_workspace():
+                        return False
+                    return execute('return [...document.querySelectorAll(".monaco-editor .view-line")].some(l=>l.innerText.replaceAll("\\u00a0"," ").includes("Trames QA workspace"))')
+                wait(editor_ready, 'editor rendered')
+                line = element('.editor-instance .monaco-editor .view-line')
+                client.command('WebDriver:ElementClick', {'id': line})
+                wait(lambda:execute('return !!document.activeElement.closest(".monaco-editor")'), 'editor focused')
+                keys('\ue009a', *request['token'], '\ue009s')
+                wait(lambda:(project/initial).read_text() == request['token'], 'editor saved')
             actions=[{'type':'keyDown','value':'\ue009'},{'type':'keyDown','value':'\ue008'},{'type':'keyDown','value':'`'},
                      {'type':'keyUp','value':'`'},{'type':'keyUp','value':'\ue008'},{'type':'keyUp','value':'\ue009'}]
             client.command('WebDriver:PerformActions',{'actions':[{'type':'key','id':'qa-keyboard','actions':actions}]})
@@ -78,6 +114,10 @@ def run(request, directory, session, emit, stop, deadline):
             command='printf '+shlex.quote(request['token'])+' > '+shlex.quote(str(sentinel))+'; exit\n'
             client.command('WebDriver:ElementSendKeys',{'id':terminal,'text':command})
             wait(lambda:sentinel.is_file() and sentinel.read_text()==request['token'],'terminal command completed in guest')
+            if headless:
+                return dict(status='completed', assertions=dict(workbench=True, directory=True,
+                            file_watch=True, terminal=True, editor_saved=True, native_capture=False),
+                            stage_seconds=stages)
             execute('const c=document.createElement("canvas");c.width=400;c.height=240;c.style="position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);z-index:2147483647";document.body.append(c);const x=c.getContext("2d");x.fillStyle="rgb(22,163,74)";x.fillRect(0,0,400,240);x.fillStyle="rgb(213,57,169)";x.fillRect(0,0,100,120);x.fillStyle="rgb(38,139,210)";x.fillRect(300,120,100,120);return true;')
             stage('native workspace capture')
             emit('READY',dict(token=request['token'],kind='code-server'))
@@ -87,11 +127,13 @@ def run(request, directory, session, emit, stop, deadline):
                         stage_seconds=stages)
         except BaseException:
             try:
+                if headless:
+                    (directory/'workbench-focus.log').write_text(str(execute('return [document.activeElement.outerHTML.slice(0,400), [...document.querySelectorAll(".monaco-editor")].map(x=>x.className)]')))
                 (directory/'workbench-dom.log').write_text(str(execute('return document.body.innerText'))[-131072:])
             except Exception:pass
             # Do not request a host screenshot if the guest can no longer wait
             # for its acknowledgement. A late write masks the actual timeout.
-            if deadline-time.monotonic()<30:
+            if headless or deadline-time.monotonic()<30:
                 raise
             emit('READY',dict(token=request['token'],kind='diagnostic'))
             if select.select([sys.stdin],[],[],max(0, min(30, deadline-time.monotonic())))[0]:sys.stdin.readline()

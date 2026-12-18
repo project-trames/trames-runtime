@@ -307,7 +307,7 @@ impl Message {
                     state.active = Some(prepared);
                 }
                 if state.recheck {
-                    state.active.as_ref().unwrap().recheck(memory)?;
+                    state.active.as_mut().unwrap().recheck(memory)?;
                     state.recheck = false;
                 }
                 let mut transfer = || {
@@ -1165,6 +1165,54 @@ mod tests {
                 Ok(expected)
             );
             assert_eq!(calls, expected);
+        }
+    }
+    #[test]
+    fn parked_ip_receive_rechecks_new_page_wait_before_dequeue() {
+        for number in [207, 212, 243] {
+            let (v, fd, socket) = socket();
+            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let address = socket.local_addr().unwrap();
+            let d = DirectSyscalls::default().with_resources(v.descriptor_factory());
+            let mut m = crate::direct::test_memory::Gate::new(true, true);
+            m.memory = memory();
+            m.memory
+                .write_array(0x1300, 0x3000u64.to_le_bytes())
+                .unwrap();
+            let args = match number {
+                207 => [fd as u64, 0x3000, 3, 0, 0, 0],
+                243 => [fd as u64, 0x1000, 1, 0, 0, 0],
+                _ => [fd as u64, 0x1000, 0, 0, 0, 0],
+            };
+            let target: Arc<dyn IoWake> = Arc::new(Target);
+            let IoAttempt::SocketCheckpoint(call) = d
+                .start_socket_control(number, args, &mut m, 1, &Arc::downgrade(&target))
+                .unwrap()
+            else {
+                panic!("expected empty socket")
+            };
+            let old = call.socket_handle().unwrap();
+            let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            peer.send_to(b"abc", address).unwrap();
+            trames_net::wait(&[(old.clone(), 1)], Duration::from_secs(2)).unwrap();
+            m.check_wait = Some(m.read_wait.clone());
+            let checking = crate::direct::test_memory::page_block(d.retry_owned_socket(
+                call,
+                &mut m,
+                1,
+                &Arc::downgrade(&target),
+            ));
+            assert_eq!(old.recv(3, 2).unwrap().data, b"abc");
+            m.read_wait.finish();
+            assert!(checking.signal.ready());
+            let IoAttempt::Blocked(copying) = d.resume(checking, &mut m) else {
+                panic!("expected copy wait for {number}")
+            };
+            m.write_wait.finish();
+            assert!(
+                matches!(d.resume(copying,&mut m),IoAttempt::Complete(Ok(n)) if n == if number == 243 {1} else {3})
+            );
+            assert_eq!(m.memory.read_array::<3>(0x3000).unwrap(), *b"abc");
         }
     }
     #[test]

@@ -385,6 +385,7 @@ pub(super) fn word(index: usize) -> u64 {
 #[derive(Default)]
 struct Console {
     capture: trames_linux::CapturedOutput,
+    detached: bool,
     tty: Option<Arc<console::Device>>,
     commands: Option<(Arc<console::Device>, commands::Launch)>,
     service: Option<Arc<commands::Service>>,
@@ -416,13 +417,17 @@ impl trames_linux::GuestOutput for Console {
         Arc<trames_shared::Readiness>,
     )> {
         let Some(dev) = &self.tty else {
-            // A headless init still owns /dev/console. Share its capture
-            // endpoints with the resident PTY pump, including the input EOF.
+            // A resident manager keeps the console master open between
+            // independent exec clients. A finite capture still delivers EOF.
             return Some((
-                alloc::boxed::Box::new(trames_linux::CapturedOutput {
-                    stdin: self.capture.stdin.clone(),
-                    stdout: self.capture.stdout.clone(),
-                    stderr: self.capture.stderr.clone(),
+                alloc::boxed::Box::new(Self {
+                    detached: self.detached,
+                    capture: trames_linux::CapturedOutput {
+                        stdin: self.capture.stdin.clone(),
+                        stdout: self.capture.stdout.clone(),
+                        stderr: self.capture.stderr.clone(),
+                    },
+                    ..Default::default()
                 }),
                 Arc::default(),
             ));
@@ -447,7 +452,11 @@ impl trames_linux::GuestOutput for Console {
                 .receive(bytes)
                 .map_err(|e| io::Error::from_raw_os_error(e.0 as i32));
         }
-        self.capture.read_stdin(bytes)
+        let count = self.capture.read_stdin(bytes)?;
+        if self.detached && count == 0 && !bytes.is_empty() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        Ok(count)
     }
     fn stdin_ready(&mut self) -> io::Result<bool> {
         Ok(self
@@ -541,6 +550,7 @@ extern "C" fn start_session() -> ! {
             });
             let device = console::Device::attach(output.capture.stdin.clone());
             let resident = commands.is_some();
+            output.detached = resident && init.is_some();
             if let Some(launch) = commands {
                 output.commands = Some((device.expect("command device"), launch));
             } else {

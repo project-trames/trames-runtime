@@ -1650,23 +1650,11 @@ impl DirectSyscalls {
         args: [u64; 6],
         memory: &mut impl CpuMemory,
     ) -> Option<Result<u64, Errno>> {
-        let address = if number == 59 { args[0] } else { args[3] };
-        if number != 59 && memory.check(address, 8, Access::Write).is_err() {
-            return Some(Err(Errno(14)));
-        }
-        let factory = self.resources.as_ref()?;
-        let pair = if number == 59 {
-            factory.prepare_pipe(args[1] as u32)
-        } else {
-            factory.prepare_local_pair(args[0] as u32, args[1] as u32, args[2] as u32)
-        };
-        let mut pair = match pair {
-            Ok(_) if number == 59 && memory.check(address, 8, Access::Write).is_err() => {
-                return Some(Err(Errno(14)))
-            }
-            Ok(pair) => super::file_input::Pair::new(pair, address),
-            Err(error) => return Some(Err(error)),
-        };
+        let mut pair =
+            match crate::descriptor_create::Pair::new(self.resources.as_ref()?, number, args) {
+                Ok(pair) => pair,
+                Err(error) => return Some(Err(error)),
+            };
         match pair.progress(memory) {
             Ok(result) => Some(result),
             Err(fault) => {

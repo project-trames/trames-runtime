@@ -57,7 +57,7 @@ impl Page {
             ticket.done.store(true, Ordering::Relaxed);
         }
     }
-    fn step(&mut self, data: &SharedCell<Box<FileData>>, state: &MappingState) -> Result<()> {
+    fn step(&mut self, data: &FileData, state: &MappingState) -> Result<()> {
         let _resources = self.resources.as_ref().map(CgroupResourceContext::enter);
         if self.ticket.is_none() {
             let _admission = self.page.flush_admission.for_caller()?;
@@ -109,7 +109,7 @@ impl Page {
                 .load()
                 .copy_read(self.written, &mut bytes[self.written..count]);
             let scope = resource_io::Scope::enter();
-            let result = data.borrow_mut().write_at(
+            let result = data.write_at(
                 self.offset + self.written as u64,
                 &bytes[self.written..count],
             );
@@ -186,7 +186,7 @@ enum Step {
         backing: Box<DataSync>,
     },
     Mapped {
-        data: Arc<SharedCell<Box<FileData>>>,
+        data: Arc<FileData>,
         state: Arc<MappingState>,
         pages: PageQueue<Page>,
         backing: Box<DataSync>,
@@ -276,11 +276,7 @@ impl DataSync {
                         )
                     })
                     .collect(),
-                backing: Box::new(Self::capture_operation(
-                    &mapped.data.borrow(),
-                    operation,
-                    backend,
-                )?),
+                backing: Box::new(Self::capture_operation(&mapped.data, operation, backend)?),
             },
             FileData::Layer(layer) => Step::Layer {
                 node: layer.node.clone(),
@@ -394,12 +390,12 @@ impl Resource {
     pub(super) fn pressure(
         node: NodeRef,
         open: Arc<dyn Send + Sync>,
-        data: Arc<SharedCell<Box<FileData>>>,
+        data: Arc<FileData>,
         state: Arc<MappingState>,
         selected: PageQueue<(u64, Arc<FilePage>)>,
         group: Arc<trames_memory::MemoryCgroup>,
     ) -> Option<Self> {
-        let plain = match &**data.try_borrow()? {
+        let plain = match data.as_ref() {
             FileData::Plain(file) if file.private_disk() => file.clone(),
             _ => return None,
         };

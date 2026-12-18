@@ -911,7 +911,7 @@ impl Socket {
     /// Connected-native transport capability with the original live policy.
     /// Ordinary snapshots stay weak; accepted calls retain the actual socket.
     pub fn quiescent_tcp(&self) -> bool {
-        let _operation = self.operation.read_recursive();
+        let _operation = self.operation.observe();
         match &self.backend {
             SocketBackend::Native(s) => s.quiescent_tcp(),
             SocketBackend::Hybrid(s) => s.quiescent_tcp(),
@@ -919,7 +919,7 @@ impl Socket {
         }
     }
     pub fn idle_tcp(&self) -> bool {
-        let _operation = self.operation.read_recursive();
+        let _operation = self.operation.observe();
         match &self.backend {
             SocketBackend::Native(socket) => socket.idle_tcp(),
             SocketBackend::Hybrid(socket) => socket.idle_tcp(),
@@ -927,7 +927,7 @@ impl Socket {
         }
     }
     pub fn direct_control(&self) -> Option<DirectControl> {
-        let _operation = self.operation.read_recursive();
+        let _operation = self.operation.observe();
         let mut control = match &self.backend {
             SocketBackend::Native(s) => s.direct_control(),
             SocketBackend::Hybrid(s) => s.direct_control(),
@@ -968,7 +968,7 @@ impl Socket {
         self.timeouts.get()
     }
     pub fn poll_epoch(&self) -> Option<[u64; 2]> {
-        let _operation = self.operation.read_recursive();
+        let _operation = self.operation.observe();
         match &self.backend {
             SocketBackend::Packet(s) => Some(s.poll_epoch()),
             SocketBackend::Netlink(s) => Some(s.poll_epoch()),
@@ -979,7 +979,7 @@ impl Socket {
     }
     /// Timer of the original packet stack without duplicating native FDs.
     pub fn wait_delay(&self) -> Option<Duration> {
-        let _operation = self.operation.read_recursive();
+        let _operation = self.operation.observe();
         match &self.backend {
             SocketBackend::Packet(socket) => socket.wait_delay(),
             SocketBackend::Native(socket) => socket.dns_delay(),
@@ -1046,7 +1046,7 @@ impl Socket {
         self.changed.notify_atomic();
     }
     pub fn info(&self) -> Option<SocketInfo> {
-        let _operation = self.operation.read_recursive();
+        let _operation = self.operation.observe();
         let mut info = match &self.backend {
             SocketBackend::Hybrid(s) => Some(s.info()),
             SocketBackend::Virtual(s) => Some(s.info()),
@@ -1078,7 +1078,7 @@ impl Socket {
         if !matches!(self.kind, 1 | 2) {
             return Ok(None);
         }
-        let _operation = self.operation.read_recursive();
+        let _operation = self.operation.observe();
         match &self.backend {
             SocketBackend::Native(s) if self.kind == 2 => s.datagram_readable_bytes().map(Some),
             SocketBackend::Hybrid(s) if self.kind == 2 => s.datagram_readable_bytes().map(Some),
@@ -1110,7 +1110,7 @@ impl Socket {
         (!wait.ready()).then_some(wait)
     }
     pub fn linger(&self) -> Result<[u8; 8]> {
-        let _operation = self.operation.read_recursive();
+        let _operation = self.operation.observe();
         match &self.backend {
             SocketBackend::Native(s) => s.linger(),
             SocketBackend::Hybrid(s) => s.linger(),
@@ -1584,7 +1584,7 @@ impl Socket {
         read_recursive,
         recv(count: usize, flags: u32) -> Result<Received>
     );
-    delegate!(read_recursive, poll(events: u16) -> Result<u16>);
+    delegate!(observe, poll(events: u16) -> Result<u16>);
     delegate!(
         write,
         set_option(level: u32, name: u32, value: i32) -> Result<()>

@@ -7,7 +7,7 @@ use trames_shared::state::Catalog;
 
 pub(super) struct Provider {
     node: Weak<Inode>,
-    data: Arc<SharedCell<Box<FileData>>>,
+    data: Arc<FileData>,
     state: Arc<MappingState>,
     pages: Arc<MetadataCell<BTreeMap<u64, Weak<FilePage>>>>,
     originals: Catalog<Vec<Weak<dyn Send + Sync>>>,

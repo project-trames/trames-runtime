@@ -423,7 +423,7 @@ fn concurrent_mapping_writes_and_flushes_preserve_each_writers_final_bytes() {
         unreachable!()
     };
     assert_eq!(
-        data.data.borrow().read_at(0, 32).unwrap(),
+        data.data.read_at(0, 32).unwrap(),
         1024u64.to_le_bytes().repeat(4)
     );
 }
@@ -443,15 +443,15 @@ fn failed_writeback_keeps_dirty_bytes_for_retry() {
         .data_node()
         .unwrap();
     // A read-through overlay source rejects writes before copy-up.
-    let data = MappedData::new(FileData::Lower(node), true);
+    let mut data = MappedData::new(FileData::Lower(node), true);
     let page = data.page(0).unwrap();
     page.with_bytes(|storage| storage.copy_write(0, b"retained"))
         .unwrap();
     page.dirty.store(true, Ordering::Relaxed);
     assert_eq!(data.flush(0, &page), Err(Errno(30)));
     assert!(page.dirty.load(Ordering::Relaxed));
-    **data.data.borrow_mut() = FileData::memory(vec![0; PAGE_SIZE as usize]);
+    *Arc::get_mut(&mut data.data).unwrap() = FileData::memory(vec![0; PAGE_SIZE as usize]);
     data.flush(0, &page).unwrap();
     assert!(!page.dirty.load(Ordering::Relaxed));
-    assert_eq!(data.data.borrow().read_at(0, 8).unwrap(), b"retained");
+    assert_eq!(data.data.read_at(0, 8).unwrap(), b"retained");
 }

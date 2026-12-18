@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Run the same AArch64 socket ABI probes on Linux and the isolated Guest.
+// Run the same socket ABI probes on Linux and the isolated Guest.
 #include "arm_probe.h"
 struct address { unsigned short family, port; unsigned char ip[24]; };
 static struct address local(int family){
@@ -224,7 +224,18 @@ static int isolated(void){
     check(!bind(s,a) && !name(s,a,n) && !listen(s,0));
     check(connect(c,a)==-115 && connect(d,a)==-115 && connect(d,a)==-114);
     closefd(s);
+    // A real SYN retry need not finish synchronously with listener close.
+    struct pollfd fds[2]={{d,4,0},{c,4,0}};
+    for(int i=0;i<2;i++){
+        struct duration end={5,0};
+        check(six(73,&fds[i],1,&end,0,8,0)==1);
+        check(fds[i].ready&8);
+    }
     check(opt(d,1,4)==111 && opt(c,1,4)==104);
+    // A new network namespace has no route, even to loopback.
+    check(!call(97,0x40000000,0,0));
+    int offline=nb(2);
+    check(offline>=0 && connect(offline,a)==-101);
     return 0;
 }
 int main(int argc,char **argv){

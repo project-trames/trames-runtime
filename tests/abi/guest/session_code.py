@@ -38,7 +38,6 @@ CASES = {
 }
 
 HOME = '/root'
-WORKSPACE = HOME + '/workspace'
 
 
 def installation(folder, debian, package, amd64):
@@ -52,12 +51,13 @@ def installation(folder, debian, package, amd64):
     return filesystem(base) + filesystem(package)
 
 
-def cases(amd64):
+def cases(amd64, *, prefix='', home=HOME, config='/etc/config.yaml'):
+    workspace = home + '/workspace'
     arch = 'amd64' if amd64 else 'arm64'
-    root = '/code-server-' + VERSION.split()[0].decode() + '-linux-' + arch
+    root = prefix + '/code-server-' + VERSION.split()[0].decode() + '-linux-' + arch
     node = root + '/lib/node'
-    env = dict(ENV, HOME=HOME, TMPDIR='/tmp', SHELL='/bin/dash')
-    yield 'version', [node, root, '--version', '--config', '/etc/config.yaml'], env, b'', VERSION
+    env = dict(ENV, HOME=home, TMPDIR='/tmp', SHELL='/bin/dash')
+    yield 'version', [node, root, '--version', '--config', config], env, b'', VERSION
     for name, (args, expected) in CASES.items():
         if amd64 and name == 'javascript':
             expected = b'x64 42\n'
@@ -66,14 +66,14 @@ def cases(amd64):
         b'independent concurrent opens 512\n')
     sqlite = (HERE / 'arm_sqlite.js').read_text()
     for phase, expected in [('seed', b'commit and rollback ok\n'), ('verify', b'readback ok\n')]:
-        args = [node, '--no-warnings', '-e', sqlite, phase, WORKSPACE + '/probe.db']
+        args = [node, '--no-warnings', '-e', sqlite, phase, workspace + '/probe.db']
         yield 'sqlite-' + phase, args, env, b'', expected
     terminal = (HERE / 'arm_terminal.js').read_text()
-    yield 'terminal', [node, '-e', terminal, root, WORKSPACE], env, b'', b'terminal and watch ok\n'
+    yield 'terminal', [node, '-e', terminal, root, workspace], env, b'', b'terminal and watch ok\n'
     for transport in ('unix', *TCP):
-        argv, stdin, service = command('persist', transport, root=root, home=HOME)
+        argv, stdin, service = command('persist', transport, root=root, home=home, config=config)
         yield transport, argv, dict(service, CHECK_SHUTDOWN='1', TEST_READY_MS='120000', TEST_STAGES='1'), stdin, None
-        argv, stdin, check = command('check-persistence', transport, root=root, home=HOME)
+        argv, stdin, check = command('check-persistence', transport, root=root, home=home, config=config)
         argv[-1] += """
 assert.equal(require('node:fs').readFileSync(process.env.HOME + '/workspace/editor.txt', 'utf8'), '41\\n');
 const profile = process.env.HOME + '/.local/share/code-server/extensions/extensions.json';
@@ -85,6 +85,10 @@ console.log('workspace and extensions recovered');
 
 def verify(name, data, expected, committed):
     header, code, out, err = capture(data)
+    return verify_output(name, code, out, err, expected, committed, header)
+
+
+def verify_output(name, code, out, err, expected, committed, header=b''):
     if code or (expected is not None and (out != expected or err)):
         raise ValueError((name, code, out[-1600:], err[-1600:]))
     text = (out + b'\n' + err).decode(errors='replace')
@@ -102,7 +106,7 @@ def verify(name, data, expected, committed):
     for line in header.splitlines():
         if line.startswith((b'SCHEDULE ', b'DISK ')):
             print(name, line.decode(), flush=True)
-    print(name, header.decode().splitlines()[-1], text.strip(), flush=True)
+    print(name, header.decode().splitlines()[-1] if header else '', text.strip(), flush=True)
     return committed
 
 

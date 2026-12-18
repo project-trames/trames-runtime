@@ -856,11 +856,7 @@ impl Linux {
             return Ok(vfs.socket(a[0] as u32, a[1] as u32, a[2] as u32)? as u64);
         }
         if number == 199 {
-            Self::check(memory, a[3], 8, Access::Write)?;
-            let fds = vfs.socketpair(a[0] as u32, a[1] as u32, a[2] as u32)?;
-            let bytes: Vec<_> = fds.into_iter().flat_map(u32::to_le_bytes).collect();
-            memory.write(a[3], &bytes).map_err(|_| Errno(14))?;
-            return Ok(0);
+            return crate::descriptor_create::pair(&vfs.descriptor_factory(), 199, a, memory);
         }
         if let Some(socket) = vfs.local_socket(a[0] as u32)? {
             return Self::local_network_vfs(vfs, &socket, number, a, memory);

@@ -33,7 +33,7 @@ impl Socket {
     /// Existing native edge observers and packet-stack timer for one retained
     /// operation. Drain old edges before the deciding retry; no service thread.
     pub fn wait_interests(&self) -> (Vec<WaitSource>, Option<Duration>) {
-        let _operation = self.operation.read_recursive();
+        let _operation = self.operation.observe();
         let (mut native, fabric) = match &self.backend {
             SocketBackend::Native(s) => (vec![s.clone()], None),
             SocketBackend::Hybrid(s) => {

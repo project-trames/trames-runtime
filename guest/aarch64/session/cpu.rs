@@ -207,18 +207,13 @@ impl User {
             };
             let va = far & 0x00ff_ffff_ffff_ffff;
             faulted();
-            let result = match esr & 63 {
+            // Pending faults return to the scheduler. Keep the shared fatal
+            // report untouched even if a peer has already panicked.
+            match esr & 63 {
                 4..=7 | 12..=15 if va < 1 << 48 => tables.fault(view, va, access),
                 33 => Err(MemoryError::Alignment(va)),
                 _ => Err(MemoryError::Unmapped(va)),
-            };
-            if let Err(error) = result {
-                super::session::diagnostic(format_args!(
-                    "pc={:#x} esr={esr:#x} va={va:#x} {error:?}",
-                    self.0.pc
-                ));
-                return Err(error);
-            }
+            }?;
         }
     }
 }

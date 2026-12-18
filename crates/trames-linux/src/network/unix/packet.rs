@@ -140,17 +140,19 @@ impl<R: Clone + Default> PreparedPacket<R> {
         if self.send.is_some() {
             return Ok(());
         }
+        let check = |address, len| {
+            Linux::check_with_fault(memory, address, len, Access::Write, |fault| {
+                if let Some(pending) = self.pending.as_ref() {
+                    pending.lock().unwrap().copies.fault = Some(fault);
+                }
+            })
+        };
         for &(pointer, size) in &self.parts {
-            Linux::check(memory, pointer, size, Access::Write)?;
+            check(pointer, size)?;
         }
         if let Some(output) = &self.output {
-            Linux::check(memory, output.length_pointer, 4, Access::Write)?;
-            Linux::check(
-                memory,
-                output.pointer,
-                output.capacity.min(110),
-                Access::Write,
-            )?;
+            check(output.length_pointer, 4)?;
+            check(output.pointer, output.capacity.min(110))?;
         }
         Ok(())
     }

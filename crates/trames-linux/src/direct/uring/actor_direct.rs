@@ -12,7 +12,7 @@ use trames_vfs::DescriptorFactory;
 pub(super) struct Operation {
     pub(super) output: DescriptorFactory,
     ring: Weak<Uring>,
-    ordinary: Option<file_input::Pair>,
+    ordinary: Option<crate::descriptor_create::Pair>,
     progress: direct::Operation,
 }
 impl Drop for Operation {
@@ -126,7 +126,7 @@ pub(super) fn execute(
     });
     if s.opcode() == 62 && dest == 0 {
         if op.ordinary.is_none() {
-            op.ordinary = Some(file_input::Pair::new(
+            op.ordinary = Some(crate::descriptor_create::Pair::from_prepared(
                 context
                     .factory
                     .prepare_pipe(crate::uring::open_flags(s.op_flags()))?,

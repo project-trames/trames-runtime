@@ -2,6 +2,8 @@
 // Numbers in the shared freestanding probes use Linux asm-generic.
 // Bind constants at compile time so an unmapped syscall fails the build.
 enum {
+    nr_17 = 79, nr_34 = 258, nr_35 = 263, nr_38 = 264, // getcwd, mkdirat, unlinkat, renameat
+    nr_39 = 166, nr_40 = 165, nr_50 = 81, // umount2, mount, fchdir
     nr_19 = 290, nr_20 = 291, nr_21 = 233, nr_22 = 281, // eventfd2, epoll
     nr_23 = 32, nr_25 = 72, nr_29 = 16, nr_33 = 259, // dup, fcntl, ioctl, mknodat
     nr_30 = 251, nr_31 = 252, // ioprio_set, ioprio_get
@@ -25,11 +27,16 @@ enum {
     nr_179 = 99, // sysinfo
     nr_129 = 62, nr_134 = 13, nr_135 = 14, nr_172 = 39, // kill, rt_sigaction, rt_sigprocmask, getpid
     nr_198 = 41, nr_199 = 53, nr_200 = 49, nr_201 = 50, nr_202 = 43, nr_203 = 42, nr_204 = 51,
+    nr_205 = 52, nr_206 = 44, nr_207 = 45, nr_208 = 54, nr_209 = 55, nr_210 = 48,
+    nr_242 = 288, nr_243 = 299, nr_269 = 307, // accept4, recvmmsg, sendmmsg
     nr_211 = 46, nr_212 = 47, // sendmsg, recvmsg
+    nr_219 = 250, // keyctl
     nr_215 = 11, nr_220 = 56, nr_222 = 9, nr_226 = 10, nr_233 = 28,
     nr_221 = 59, nr_274 = 314, nr_275 = 315, // execve, sched_setattr, sched_getattr
     nr_260 = 61, nr_261 = 302, nr_279 = 319, // wait4, prlimit64, memfd_create
     nr_425 = 425, nr_426 = 426, nr_427 = 427, nr_435 = 435, nr_437 = 437,
+    nr_428 = 428, nr_429 = 429, nr_430 = 430, nr_431 = 431, // open_tree through fsconfig
+    nr_432 = 432, nr_433 = 433, nr_442 = 442, // fsmount, fspick, mount_setattr
     nr_424 = 424, nr_434 = 434, nr_438 = 438, // pidfds
 };
 static inline long amd64_call(long n, word a, word b, word c, word d, word e, word f) {

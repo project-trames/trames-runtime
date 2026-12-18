@@ -744,7 +744,7 @@ impl FileData {
         self.write_at(position, bytes)
             .map(|n| (n, position + n as u64))
     }
-    pub fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<usize> {
+    pub fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<usize> {
         match self {
             Self::Plain(data) => data.write_at(offset, bytes),
             Self::Mapped(data) => data.write_at(offset, bytes),
@@ -754,7 +754,7 @@ impl FileData {
         }
     }
     pub(super) fn begin_transaction(
-        &mut self,
+        &self,
     ) -> Result<
         core::result::Result<
             Option<trames_shared::FileTransactionLease>,
@@ -769,7 +769,7 @@ impl FileData {
             Self::Lower(_) => Ok(Ok(None)),
         }
     }
-    pub fn truncate(&mut self, length: u64) -> Result<()> {
+    pub fn truncate(&self, length: u64) -> Result<()> {
         match self {
             Self::Plain(data) => data.truncate(length),
             Self::Mapped(data) => data.truncate(length),
@@ -782,7 +782,7 @@ impl FileData {
     }
     /// The accepted resize already completed its original mapped writeback.
     /// Re-entering a nested provider must not start a second sync wave.
-    pub(super) fn truncate_after_sync(&mut self, length: u64) -> Result<()> {
+    pub(super) fn truncate_after_sync(&self, length: u64) -> Result<()> {
         match self {
             Self::Mapped(data) => data.truncate_after_sync(length),
             Self::Layer(file) => file.write(|data| data.truncate_after_sync(length)),
@@ -818,7 +818,7 @@ impl FileData {
             Self::Lower(_) | Self::Shared(_) => Ok(()),
         }
     }
-    pub fn orphan(&mut self, value: bool) {
+    pub fn orphan(&self, value: bool) {
         match self {
             Self::Plain(data) => data.orphan(value),
             Self::Mapped(data) => data.orphan(value),

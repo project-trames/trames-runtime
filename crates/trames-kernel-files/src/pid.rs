@@ -98,18 +98,19 @@ impl<T> Numbers<T> {
 }
 
 /// Validate the complete locked path before charging the birth resource.
-/// The first entry is the root. The commit closure must not reenter the maps,
+/// Hold root termination out with a shared loan and exclusively own each
+/// non-root map. The commit closure must not reenter the maps,
 /// wait or notify. Drop the returned owner only after releasing all guards.
 pub fn publish<T, G: DerefMut<Target = Numbers<T>>>(
-    path: &mut [(&State, G)],
+    root: &State,
+    nested: &mut [(&State, G)],
     global: u32,
     commit: impl FnOnce() -> Result<Arc<T>, u32>,
 ) -> Result<Arc<T>, u32> {
-    assert!(path.len() >= 2);
-    if path.iter().any(|(state, _)| state.dead()) {
+    assert!(!nested.is_empty());
+    if root.dead() || nested.iter().any(|(state, _)| state.dead()) {
         return Err(12);
     }
-    let nested = &mut path[1..];
     if nested.iter().any(|(_, map)| map.next >= i32::MAX as u32) {
         return Err(11);
     }
@@ -130,17 +131,16 @@ mod tests {
         let parent = State::default();
         let child = State::default();
         let mut path = [
-            (&root, &mut Numbers::<u32>::default()),
-            (&parent, &mut Numbers::default()),
+            (&parent, &mut Numbers::<u32>::default()),
             (&child, &mut Numbers::default()),
         ];
-        assert_eq!(publish(&mut path, 8, || Err(13)), Err(13));
-        assert_eq!(path[2].1.next_local(), 1);
-        path[2].1.next = i32::MAX as u32;
-        assert_eq!(publish(&mut path, 9, || unreachable!()), Err(11));
+        assert_eq!(publish(&root, &mut path, 8, || Err(13)), Err(13));
         assert_eq!(path[1].1.next_local(), 1);
+        path[1].1.next = i32::MAX as u32;
+        assert_eq!(publish(&root, &mut path, 9, || unreachable!()), Err(11));
+        assert_eq!(path[0].1.next_local(), 1);
         child.terminate();
-        assert_eq!(publish(&mut path, 10, || unreachable!()), Err(12));
+        assert_eq!(publish(&root, &mut path, 10, || unreachable!()), Err(12));
         assert!(path.iter().all(|(_, ids)| ids.global(1).is_none()));
     }
 }

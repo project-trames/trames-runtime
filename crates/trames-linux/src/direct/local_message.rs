@@ -1028,6 +1028,57 @@ mod tests {
         assert_eq!(v.read(carried, 8).unwrap(), 99u64.to_le_bytes());
     }
     #[test]
+    fn parked_unix_receive_rechecks_new_page_wait_before_dequeue() {
+        for (kind, number) in [(1, 212), (5, 212), (2, 207), (2, 243)] {
+            let mut v = Vfs::default();
+            let [tx, rx] = v.socketpair(1, kind, 0).unwrap();
+            let [carried, peer] = v.socketpair(1, 1, 0).unwrap();
+            let d = direct(&v);
+            let mut m = crate::direct::test_memory::Gate::new(true, true);
+            m.memory = memory();
+            m.memory.map(0x3000, 4096, Permissions::RW).unwrap();
+            m.memory
+                .write_array(0x1100, 0x3000u64.to_le_bytes())
+                .unwrap();
+            let target: Arc<dyn IoWake> = Arc::new(Target);
+            let args = match number {
+                207 => [rx as u64, 0x3000, 4, 0, 0, 0],
+                243 => [rx as u64, 0x1000, 1, 0, 0, 0],
+                _ => [rx as u64, 0x1000, 0, 0, 0, 0],
+            };
+            let pending = blocked(
+                d.start(number, args, &mut m, 1, &Arc::downgrade(&target), None)
+                    .unwrap(),
+            );
+            let mut outgoing = memory();
+            rights(&mut outgoing, &[carried]);
+            assert_eq!(
+                d.invoke(211, [tx as u64, 0x1000, 0, 0, 0, 0], &mut outgoing),
+                Some(Ok(4))
+            );
+            // A different execution view can require a page even though
+            // the original destination was resident when we parked.
+            m.check_wait = Some(m.read_wait.clone());
+            let checking = crate::direct::test_memory::page_block(d.resume(pending, &mut m));
+            assert_eq!(v.readable_bytes(rx).unwrap(), Some(4));
+            assert!(!checking.signal.ready());
+            m.read_wait.finish();
+            assert!(checking.signal.ready());
+            let copying = crate::direct::test_memory::page_block(d.resume(checking, &mut m));
+            assert_eq!(v.readable_bytes(rx).unwrap(), Some(0));
+            m.write_wait.finish();
+            assert!(
+                matches!(d.resume(copying,&mut m),IoAttempt::Complete(Ok(n)) if n == if number == 243 {1} else {4})
+            );
+            assert_eq!(m.memory.read_array::<4>(0x3000).unwrap(), *b"abcd");
+            if number != 207 {
+                let received = word(&m.memory, 0x1310);
+                v.write(received, b"still alive").unwrap();
+                assert_eq!(v.read(peer, 11).unwrap(), b"still alive");
+            }
+        }
+    }
+    #[test]
     fn parked_shared_unix_rights_receive_resumes_without_an_owner_checkpoint() {
         let mut v = Vfs::default();
         let [tx, rx] = v.socketpair(1, 1, 0).unwrap();

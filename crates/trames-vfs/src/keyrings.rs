@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Hosted object locks and namespace lifetime for the common keyring graph.
+//! Per-object locks and namespace lifetime for the common keyring graph.
 use crate::{UserNamespace, Vfs};
 use alloc::sync::Arc;
 pub use keyrings::{KeyOperation, KeyResult};
 use trames_kernel_files::keyrings::{self, Cell, Domain};
 use trames_shared::prelude::*;
-use trames_shared::sync::{Mutex, MutexGuard};
+use trames_shared::sync::{ControlMutex, MutexGuard};
 
 // One mutation may unlink the last key while holding several graph
 // guards. Publish bytes immediately, but allow reentrant readiness callbacks
@@ -47,14 +47,17 @@ impl<T> core::ops::DerefMut for Guard<'_, T> {
         &mut self.0
     }
 }
-pub struct Hosted<T>(Mutex<T>);
-impl<T> Cell<T> for Hosted<T> {
+// A last reference can disappear during task teardown on any executor.
+// These synchronous graph operations cannot return a syscall continuation.
+// Only wait for the current owner of the individual record.
+pub struct GraphCell<T>(ControlMutex<T>);
+impl<T> Cell<T> for GraphCell<T> {
     type Guard<'a>
         = Guard<'a, T>
     where
         T: 'a;
     fn new(value: T) -> Self {
-        Self(Mutex::new(value))
+        Self(ControlMutex::new(value))
     }
     fn guard(&self) -> Self::Guard<'_> {
         let guard = self.0.lock().unwrap();
@@ -62,13 +65,13 @@ impl<T> Cell<T> for Hosted<T> {
         Guard(guard, Flush)
     }
 }
-impl<T: Default> Default for Hosted<T> {
+impl<T: Default> Default for GraphCell<T> {
     fn default() -> Self {
         Self::new(T::default())
     }
 }
 impl Domain for UserNamespace {
-    type Lock<T> = Hosted<T>;
+    type Lock<T> = GraphCell<T>;
     type Watch = crate::pipe::KeySink;
     fn key_namespace_id(&self) -> u64 {
         self.id()
@@ -99,6 +102,40 @@ impl Vfs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_session_retirement_keeps_forked_ring_until_the_last_holder() {
+        let keys = KeyRegistry::default();
+        keys.set_limit(false, 1);
+        let user = Credentials::user(1000, 1000);
+        let session = SessionKeys::default();
+        let ring = session
+            .join(&keys, &user, Some(b"shared".to_vec()))
+            .unwrap();
+        let retained = session.fork();
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let barrier = &barrier;
+                let selection = session.clone();
+                let child = session.fork();
+                scope.spawn(move || {
+                    barrier.wait();
+                    selection.retire();
+                    child.retire();
+                });
+            }
+        });
+        assert_eq!(
+            session.join(&keys, &user, Some(b"other".to_vec())),
+            Err(Errno(122))
+        );
+        retained.retire();
+        assert_ne!(
+            session.join(&keys, &user, Some(b"other".to_vec())).unwrap(),
+            ring
+        );
+    }
 
     #[test]
     fn quota_charges_real_uid_and_releases_after_last_holder_exits() {

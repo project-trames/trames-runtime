@@ -20,6 +20,15 @@
 #define flags(d,a) attr(d,"",empty,a,32)
 #define info(d) call(44,d,stats,0)
 #define mk(d,p) call(34,d,p,0755)
+// Linux amd64 puts st_nlink before st_mode. Keep space for the entire
+// fstat output even in checks that compare only device and inode.
+#ifdef __x86_64__
+typedef word stat_record[18];
+enum { mode_word=3 };
+#else
+typedef word stat_record[16];
+enum { mode_word=2 };
+#endif
 static word stats[16];
 static char buf[24];
 
@@ -43,15 +52,15 @@ static int lifecycle(void){
     check(t>=0 && call(25,t,1,0)==1 && (call(25,t,3,0)&pathonly));
     closefd(c);
     check(!info(t) && stats[0]==0x1021994 && stats[2]==2 && (stats[10]&14)==14);
-    word node[16];
-    check(!call(80,t,node,0) && (node[2]&0777)==0710);
+    stat_record node;
+    check(!call(80,t,node,0) && (node[mode_word]&0777)==0710);
     check(open(cwd,"a/data",0)==-2);
     long x=open(t,"data",0xc2);
     check(x>=0 && call(64,x,"data",4)==4 && !call(80,x,node,0));
     check(attach(t,"absent")==-2 && !attach(t,"a"));
     long y=open(cwd,"a/data",0);
     check(y>=0 && call(63,y,buf,4)==4 && buf[0]=='d' && buf[3]=='a');
-    word after[16];
+    stat_record after;
     check(!call(80,y,after,0) && after[0]==node[0] && after[1]==node[1]);
     closefd(x);closefd(y);closefd(t);
     check(!unmount("a",0) && open(cwd,"a/data",0)==-2);
@@ -62,7 +71,7 @@ static int moves(void){
     check(a>=0 && b>=0 && !mk(a,"sub"));
     check(!move(b,"",a,"sub",4) && !mk(b,"inner"));
     check(!attach(a,"a") && open(cwd,"a/sub/inner",0)>=0);
-    check(move(cwd,"a",cwd,"a/sub/inner",0)==-22);
+    check(move(cwd,"a",cwd,"a/sub/inner",0)==-40);
     check(!move(cwd,"a",cwd,"b",0));
     check(open(cwd,"a/sub",0)==-2 && open(cwd,"b/sub/inner",0)>=0);
     check(!call(50,b,0,0) && call(17,buf,sizeof(buf),0)==7);
@@ -210,7 +219,7 @@ static int aliases(void){
     check(local>=0);
     closefd(local);
     long y=open(b,"x",2);
-    word first[16],second[16];
+    stat_record first,second;
     check(y>=0 && !call(80,x,first,0) && !call(80,y,second,0));
     check(first[0]==second[0] && first[1]==second[1]);
     long p=six(222,0,4096,3,1,x,0);

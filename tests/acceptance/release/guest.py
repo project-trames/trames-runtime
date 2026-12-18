@@ -210,6 +210,9 @@ def firefox(request, directory, workspace=None, *, timings=None):
     (profile / 'user.js').write_text(''.join(
         'user_pref(%s, %s);\n' % (json.dumps(k), json.dumps(v)) for k, v in prefs.items()))
     environment = browser_environment(directory)
+    headless = request['driver'] == 'code-server-headless'
+    if headless:
+        environment.update(MOZ_HEADLESS='1', MOZ_HEADLESS_WIDTH='1440', MOZ_HEADLESS_HEIGHT='900')
     process = None
     try:
         with (directory / 'firefox.stdout').open('wb') as stdout, (directory / 'firefox.stderr').open('wb') as stderr:
@@ -223,14 +226,15 @@ def firefox(request, directory, workspace=None, *, timings=None):
                         return dict(status='failed', reason='Firefox exited before local DOM/JS readiness', exit_code=process.returncode)
                     if time.monotonic() >= deadline:
                         return dict(status='timed_out', reason='Firefox local DOM/JS did not become ready')
-                emit('READY', dict(token=request['token'], title=report['title'], dom_loaded=True, pid=process.pid))
-                # The platform actor captures actual presented pixels, then acknowledges.
-                available, _, _ = select.select([sys.stdin], [], [], request.get('capture_timeout', 30))
-                if not available or sys.stdin.readline().strip() != 'CAPTURED:' + request['token']:
-                    return dict(status='failed', reason='missing native pixel capture acknowledgment')
-                # For the integrated workspace, a single monotonic budget covers
-                # browser startup, navigation, file watching, terminal and exit.
-                mark("capture_ack")
+                if not headless:
+                    emit('READY', dict(token=request['token'], title=report['title'], dom_loaded=True, pid=process.pid))
+                    # The platform actor captures actual presented pixels, then acknowledges.
+                    available, _, _ = select.select([sys.stdin], [], [], request.get('capture_timeout', 30))
+                    if not available or sys.stdin.readline().strip() != 'CAPTURED:' + request['token']:
+                        return dict(status='failed', reason='missing native pixel capture acknowledgment')
+                    # For the integrated workspace, a single monotonic budget covers
+                    # browser startup, navigation, file watching, terminal and exit.
+                    mark("capture_ack")
                 session_start = time.monotonic()
                 destination = url
                 captured.set()
@@ -396,10 +400,10 @@ def main(request):
     directory = Path(scratch).resolve()
     try:
         try:
-            if request['driver'] in ['code-server','micro']:
+            if request['driver'] in ['code-server','code-server-headless','micro']:
                 namespace={'__name__':'qa_code_server'}
                 exec(compile(request['module_source'],'qa_code_server.py','exec'),namespace)
-                if request['driver']=='code-server':
+                if request['driver'] in ('code-server', 'code-server-headless'):
                     result=firefox(request,directory,namespace['run'],timings=browser_times)
                 else:
                     result=namespace['run'](request,directory,Marionette,emit,stop,browser_environment)

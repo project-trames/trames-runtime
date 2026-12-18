@@ -63,12 +63,13 @@ def cases(folder, rootfs, amd64, *, pressure=False):
         yield 'shell-' + name, launch(root, ['/bin/sh', '-c', script], env, b''), expected
 
 
-def probe_root(program):
+def probe_root(program, directories=()):
     def entry(name, data=None):
         header = sized(name) + struct.pack('<QQQqQ', 0o755, 0, 0, 0, int(data is not None))
         return header if data is None else header + sized(data)
 
-    return (entry(b'bin') + entry(b'tmp') + entry(b'bin/probe', program.read_bytes()) +
+    return (b''.join(entry(d) for d in directories) + entry(b'bin') + entry(b'tmp') +
+            entry(b'bin/probe', program.read_bytes()) +
             entry(b'bin/broken', b'bad executable') + entry(b'sample', SAMPLE))
 
 

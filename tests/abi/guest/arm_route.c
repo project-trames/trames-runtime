@@ -128,7 +128,31 @@ static int batch(void){
     struct vector a={buf,sizeof buf/2},b={buf+8192,sizeof buf/2};
     struct replies in[2]={{.m={0,0,&a,1,0,0,0}},{.m={0,0,&b,1,0,0,0}}};
     check(four(243,fd,in,2,0)==2 && in[0].length>=24 && in[1].length>=20);
-    check((buf[1]&65535)==20 && (buf[8193]&65535)==3 && buf[8194]==57);
+    // A multipart response can span more datagrams than the first vector.
+    // Validate every record and the completion, including a split v4/v6 dump.
+    unsigned seen=0,done=0;
+    for(int i=0;!done;i++){
+        unsigned char *at=i==1?(void *)(buf+8192):(void *)buf;
+        long n=i<2?(long)in[i].length:recv(fd,0);
+        check(n>=16);
+        while(n){
+            struct header *h=(void *)at;
+            check(!done && n>=16 && h->size>=16 && h->size<=n && h->seq==57 && (h->flags&2));
+            if(h->type==3){
+                check(h->size>=20 && !*(int*)(h+1));
+                done=1;
+            }else{
+                check(h->type==20 && h->size>=24);
+                unsigned *data=(void *)(h+1);
+                if(data[1]==1 && (data[0]&255)==2)seen|=1;
+                if(data[1]==1 && (data[0]&255)==10)seen|=2;
+            }
+            unsigned step=(h->size+3)&~3u;
+            check(step<=n);
+            at+=step;n-=step;
+        }
+    }
+    check(seen==3 && recv(fd,0)==-11);
     return 0;
 }
 static int ancillary(void){

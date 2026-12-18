@@ -100,8 +100,8 @@ def volume(package, manifest, root):
                           ('node_modules/iconv-lite/encodings/',))
 
 
-def command(mode, transport='unix', *, root='/' + PREFIX, home='/tmp'):
-    argv = arguments(root, '/tmp/editor.sock', '/etc/config.yaml')
+def command(mode, transport='unix', *, root='/' + PREFIX, home='/tmp', config='/etc/config.yaml'):
+    argv = arguments(root, '/tmp/editor.sock', config)
     stdin = b''
     host = TCP.get(transport)
     if host:
