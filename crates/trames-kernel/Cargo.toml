@@ -18,8 +18,10 @@ guest-amd64 = ["trames-vfs?/guest-amd64"]
 
 # Only the freestanding device profile mixes caller-supplied seeds.
 guest-entropy = ["dep:sha2"]
+guest-crng = ["dep:rand_chacha"]
 
 [dependencies]
+rand_chacha = { version = "=0.3.1", default-features = false, optional = true }
 sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"], optional = true }
 trames-kernel-net = { path = "../trames-kernel-net" }
 trames-kernel-files = { path = "../trames-kernel-files" }

@@ -82,7 +82,7 @@ const ZEROED_HEAP: bool = true;
 pub(super) struct Local {
     pin: Preemption,
     pub(super) timer: core::sync::atomic::AtomicU64,
-    entropy: AtomicUsize,
+    last_seed: AtomicUsize,
     enters: AtomicUsize,
     faults: AtomicUsize,
     preemptions: AtomicUsize,
@@ -112,7 +112,7 @@ static LOCAL: [Local; CPUS] = [const {
     Local {
         pin: Preemption::new(),
         timer: core::sync::atomic::AtomicU64::new(0),
-        entropy: AtomicUsize::new(0),
+        last_seed: AtomicUsize::new(0),
         enters: AtomicUsize::new(0),
         faults: AtomicUsize::new(0),
         preemptions: AtomicUsize::new(0),
@@ -202,13 +202,29 @@ fn total(field: fn(&Local) -> &AtomicUsize) -> u64 {
 fn stack_top() -> usize {
     word(0) as usize + trames_guest_cpu() * word(17) as usize
 }
-pub(super) fn entropy_page() -> (usize, &'static AtomicUsize) {
-    let base = if CPUS == 1 {
-        HEADER + 4096
-    } else {
-        stack_top() + 4096
-    };
-    (base, &local().entropy)
+#[unsafe(no_mangle)]
+pub fn trames_guest_entropy(bytes: &mut [u8]) -> Result<(), trames_shared::entropy::Unavailable> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let last = &local().last_seed;
+    let now = time::counter();
+    let previous = last.load(Relaxed);
+    let due = previous != 0 && trames_kernel::entropy::reseed_due(previous as u64, now, time::frequency());
+    if due {
+        // The synchronous provider replaces this CPU's seed. No borrowed
+        // memory, lock or random output crosses the device boundary.
+        time::reseed();
+    }
+    if previous == 0 || due {
+        last.store(now.max(1) as usize, Relaxed);
+    }
+    let page = if CPUS == 1 { HEADER + 4096 } else { stack_top() + 4096 };
+    // SAFETY: the monitor seeds a different supervisor-only page for every
+    // CPU before releasing it. Only the owning CPU can call this synchronous,
+    // allocation-free routine. No scheduling, interrupt callback or monitor
+    // access can overlap the loan. A task never owns or forks this key.
+    trames_kernel::entropy::generate(unsafe { &mut *(page as *mut [u8; 32]) }, bytes)
 }
 unsafe extern "C" {
     fn leave_vm(a: u64, b: u64, c: u64, code: u64) -> !;
@@ -355,7 +371,7 @@ static ARRIVAL: trames_shared::spin::Idle = trames_shared::spin::Idle::new();
 fn report_cpu() {
     let cpu = local();
     // SAFETY: one private report page above this stack's upper guard
-    // and read-only entropy page. The monitor only reads it after join.
+    // and private RNG key page. The monitor only reads it after join.
     unsafe {
         ((stack_top() + 8192) as *mut [u64; 5]).write_volatile([
             trames_guest_cpu() as u64,

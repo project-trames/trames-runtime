@@ -198,7 +198,7 @@ def pack(kernel, user, memory=None):
         ram[start:start + size] = data[off:off + size]
     mapping(direct + 0x100000, 0x100000, rw)
     if cpus == 1:
-        mapping(direct + 0x101000, 0x101000, ro)
+        mapping(direct + 0x101000, 0x101000, rw)  # supervisor-only per-CPU RNG key
     if x86:
         mapping(direct + 0x2000, 0x2000, ro)
         mapping(direct + 0x110000, 0xfee00000, rw | 0x18)
@@ -214,7 +214,7 @@ def pack(kernel, user, memory=None):
         sp = top + cpu * STRIDE
         interval(sp - BLOCK, sp, rw)
         if cpus > 1:
-            interval(sp + PAGE, sp + 2 * PAGE, ro)
+            interval(sp + PAGE, sp + 2 * PAGE, rw)
             interval(sp + 2 * PAGE, sp + 3 * PAGE, rw)
     # Supervisor NX. The arena pins the input until the last reader
     # retires. Never donate the extra table pages in [prefix, heap).
@@ -253,7 +253,7 @@ def build(directory, amd64=False, cpus=1, *, scatter_probe=False, write_probe=Fa
     arch = "amd64" if amd64 else "aarch64"
     isa = "x86_64" if amd64 else "aarch64"
     args, _ = kernel_inputs('x86_64-unknown-none' if amd64 else 'aarch64-unknown-none-softfloat',
-                            ['--features', 'guest-amd64,guest-entropy' if amd64 else 'guest-entropy'], full=True)
+                            ['--features', 'guest-amd64,guest-crng' if amd64 else 'guest-crng'], full=True)
     if scatter_probe:
         args.extend(['--cfg', 'session_scatter_probe'])
     if write_probe:

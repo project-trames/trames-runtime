@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! One private provider page per execution CPU. Only an exhausted page rings
-//! the physical entropy device. No task-local cursor survives fork.
+//! Legacy bootstrap probe only. Session uses the common kernel RNG.
 use core::{arch::asm, sync::atomic::Ordering::Relaxed};
 use trames_kernel::entropy::{Supplement, BLOCK};
 
-#[cfg(not(session_boot))]
 pub(crate) static USED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 pub(crate) fn fill(
@@ -22,9 +20,6 @@ pub(crate) fn fill(
 }
 
 pub(crate) fn take<T>(seed: Supplement, max: usize, copy: impl FnOnce(&[u8]) -> T) -> (usize, T) {
-    #[cfg(session_boot)]
-    let (page, used) = crate::session::entropy_page();
-    #[cfg(not(session_boot))]
     let (page, used) = (crate::ENTROPY, &USED);
     let mut offset = used.load(Relaxed);
     if offset == 4096 {

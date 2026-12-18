@@ -105,6 +105,8 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3, full=Fal
         # SHA-256 for VFS and the optional guest entropy provider.
         expected.update(('sha2', 'cfg_if', 'cpufeatures', 'digest', 'block_buffer',
                          'crypto_common', 'generic_array', 'typenum', 'version_check'))
+    if any('guest-crng' in group.split(',') for group in features):
+        expected.update(('rand_chacha', 'rand_core', 'ppv_lite86', 'zerocopy'))
     if rebuild_core:
         expected.update(('core', 'alloc', 'compiler_builtins'))
     if libs != expected or not image:
@@ -163,6 +165,24 @@ def inspect_locals(image, nm, cpus):
         if kind == 1 and flags == 6 and base + file_bytes <= start and end <= base + size:
             return
     raise RuntimeError(f'CPU-local storage must be zero-filled, writable and non-executable: {image}')
+
+
+# Only the Session board has this I/O map. The small bootstrap and
+# instruction probes have different, deliberately instrumented contracts.
+def check_session_io(symbol, asm):
+    op, *operands = asm.split()
+    if op in ('vmcall', 'vmmcall', 'cpuid', 'monitor', 'mwait'):
+        raise RuntimeError(f'unexpected Session intercept in {symbol}: {asm}')
+    if not re.fullmatch(r'(?:in|out)s?[bwl]?', op):
+        return
+    if op == 'outl' and len(operands) == 2 and operands[0] == '%eax,':
+        port = operands[1]
+        if port == '%dx' and 'notify_net' in (symbol or ''):
+            return
+        if port.startswith('$') and int(port[1:], 0) in (0xf4, 0xf7, 0xf8, 0xf9, 0xfa):
+            # Terminal report, physical reseed, disk, console and graphics.
+            return
+    raise RuntimeError(f'unrecognized Session port in {symbol}: {asm}')
 
 
 def inspect_code(image, arch, *, guest=False, simd=False, avx=False, cpus=None):
@@ -226,6 +246,9 @@ def inspect_code(image, arch, *, guest=False, simd=False, avx=False, cpus=None):
             extended.append((symbol, asm.split()[0]))
         if '<unknown>' in asm or (not simd and forbidden.search(asm)):
             raise RuntimeError(f'unexpected instruction in {image}: {line}')
+        if guest and cpus is not None and arch == 'x86_64' and asm.startswith(
+                ('in', 'out', 'vm', 'cpuid', 'monitor', 'mwait')):
+            check_session_io(symbol, asm)
         if asm.split()[0] in ('svc', 'hvc', 'smc', 'syscall', 'sysenter', 'int'):
             # The CPL0 deferral probe enters the guest's own IST1 gate.
             if guest and symbol == 'dispatch' and asm.split() == ['int', '$0x40']:

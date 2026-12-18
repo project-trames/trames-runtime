@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from session_execution import decode
-from session_writes import verify_mm
+from session_writes import verify_internal, verify_mm
 from session_returns import verify as verify_returns
 from session_firefox_compare import observed
 from session_disk_trace import disk_phases
@@ -19,6 +19,17 @@ from arm_session_smp import verify_cpus
 
 
 class Measurements(unittest.TestCase):
+    def test_session_io_rejects_undeclared_ports_and_hypercalls(self):
+        from check import check_session_io
+        for port in ('0xf4', '0xf7', '0xf8', '0xf9', '0xfa'):
+            check_session_io('board', 'outl %eax, $' + port)
+        check_session_io('notify_net', 'outl %eax, %dx')
+        check_session_io('fault', 'invlpg (%rax)')
+        for op in ('vmcall', 'vmmcall', 'cpuid', 'outl %eax, $0xf5',
+                   'outl %eax, %dx', 'outb %al, $0xf9', 'inl %dx, %eax'):
+            with self.assertRaises(RuntimeError):
+                check_session_io('internal', op)
+
     @patch('builtins.print')
     def test_shared_mm_requires_concurrent_root_and_only_terminal_returns(self, _print):
         done = b'CAPTURE 0 0 0\n'
@@ -27,6 +38,12 @@ class Measurements(unittest.TestCase):
         arm = b'MONITOR cpu=0 returns=1\nMONITOR cpu=1 returns=1\n'
         kvm = b'KVM_RUN=1 exit=OUT\n'
         whpx = b'WHvRunVirtualProcessor=1 reason=2\n'
+        verify_internal(kvm * 2 + done, 2)
+        verify_internal(kvm + kvm.replace(b'=1', b'=2') + done, 2, reseed=True)
+        with self.assertRaises(ValueError):
+            verify_internal(kvm * 2 + done, 2, reseed=True)
+        with self.assertRaises(ValueError):
+            verify_internal(kvm.replace(b'=1', b'=17') + done, 1)
         verify_mm(single + kvm + done, 1)
         for report in (arm, kvm * 2, whpx * 2):
             verify_mm(shared + report + done, 2)

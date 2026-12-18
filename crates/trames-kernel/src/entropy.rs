@@ -10,6 +10,38 @@ use crate::user_access::Failure;
 use trames_execution::GuestAbi as _;
 use trames_memory::{CpuMemory, ADDRESS_LIMIT, PAGE_SIZE};
 
+/// Refresh from the physical source on the first request after a minute or
+/// a counter regression. No timer, polling or byte quota is involved.
+#[cfg(feature = "guest-crng")]
+pub fn reseed_due(previous: u64, ticks: u64, frequency: u64) -> bool {
+    ticks < previous || ticks - previous >= frequency.saturating_mul(60)
+}
+
+/// The first half-block replaces the CPU key before any output is exposed.
+/// The caller owns both buffers exclusively. Fail closed on an unseeded
+/// board. Nothing here depends on the user task, time or CPU number.
+#[cfg(feature = "guest-crng")]
+pub fn generate(key: &mut [u8; 32], output: &mut [u8]) -> Result<(), Unavailable> {
+    use rand_chacha::{
+        rand_core::{RngCore, SeedableRng},
+        ChaCha20Rng,
+    };
+    if output.is_empty() {
+        return Ok(());
+    }
+    if *key == [0; 32] {
+        return Err(Unavailable);
+    }
+    let mut generator = ChaCha20Rng::from_seed(*key);
+    generator.fill_bytes(key);
+    generator.fill_bytes(output);
+    // SAFETY: replace the full scratch generator (including buffered bytes)
+    // with an unused empty instance. It has no resources needing destruction.
+    const { assert!(!core::mem::needs_drop::<ChaCha20Rng>()) };
+    unsafe { core::ptr::write_volatile(&mut generator, ChaCha20Rng::from_seed([0; 32])) };
+    Ok(())
+}
+
 /// getrandom(2) checks flags and the address extent before touching user
 /// memory. A later fault returns the completed prefix. Deployment transfers
 /// may also stop at a provider boundary or suspend on a backing page.

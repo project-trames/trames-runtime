@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Verify joined hardware writes or shared-mm execution without monitor services."""
+"""Verify joined writes, shared-mm execution and local random output."""
 import argparse
 from pathlib import Path
 import re
@@ -12,14 +12,16 @@ from arm_session_check import capture
 from session_probes import build_probes
 
 
-def verify_mm(data, cpus):
-    """The final exit of each CPU is mandatory. Any earlier service is unexpected."""
+def verify_internal(data, cpus, *, reseed=False):
+    """One terminal return per CPU, plus the explicitly requested reseed test."""
     header, code, out, err = capture(data.replace(b'\r\n', b'\n'))
     if (code, out, err) != (0, b'', b''):
-        raise ValueError(('shared mm probe', code, out[:160], err[:160]))
-    concurrent, = re.findall(rb'^MM concurrent=(\d+)$', header, re.M)
-    if (int(concurrent) > 0) != (cpus > 1):
-        raise ValueError(('unexpected concurrent root use', cpus, concurrent))
+        raise ValueError(('internal probe', code, out[:160], err[:160]))
+    verify_monitor_returns(header, cpus, reseed=reseed)
+    return header
+
+
+def verify_monitor_returns(header, cpus, *, reseed=False):
     arm = re.findall(rb'^MONITOR cpu=(\d+) returns=(\d+)$', header, re.M)
     kvm = re.findall(rb'^KVM_RUN=(\d+) ', header, re.M)
     whpx = re.findall(rb'^WHvRunVirtualProcessor=(\d+) ', header, re.M)
@@ -28,8 +30,18 @@ def verify_mm(data, cpus):
     if arm and sorted(int(cpu) for cpu, _ in arm) != list(range(cpus)):
         raise ValueError(('missing or duplicate CPU', arm))
     entries = kvm or whpx or [count for _, count in arm]
-    if cpus < 1 or list(map(int, entries)) != [1] * cpus:
-        raise ValueError(('expected only terminal monitor returns', cpus, entries))
+    expected = [1] * cpus
+    if reseed and cpus > 0:
+        expected[0] += 1
+    if cpus < 1 or sorted(map(int, entries)) != sorted(expected):
+        raise ValueError(('unexpected monitor returns', expected, entries))
+
+
+def verify_mm(data, cpus):
+    header = verify_internal(data, cpus)
+    concurrent, = re.findall(rb'^MM concurrent=(\d+)$', header, re.M)
+    if (int(concurrent) > 0) != (cpus > 1):
+        raise ValueError(('unexpected concurrent root use', cpus, concurrent))
     print(header.decode().strip())
 
 
@@ -60,14 +72,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--amd64', action='store_true')
     parser.add_argument('--cpus', type=int, default=4)
-    parser.add_argument('--shared-mm', action='store_true',
-                        help='run CLONE_VM, COW and revocation without external services')
+    workload = parser.add_mutually_exclusive_group()
+    workload.add_argument('--shared-mm', action='store_true',
+                          help='run CLONE_VM, COW and revocation without external services')
+    workload.add_argument('--entropy', action='store_true',
+                          help='check local getrandom and fork without mid-run monitor returns')
+    workload.add_argument('--reseed', action='store_true',
+                          help='sleep 61 seconds and check one physical reseed')
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--image', type=Path)
     mode.add_argument('--monitor', type=Path)
     mode.add_argument('--verify', type=Path)
     args = parser.parse_args()
+
     def check(data):
+        if args.entropy or args.reseed:
+            return print(verify_internal(data, args.cpus, reseed=args.reseed).decode().strip())
         if args.shared_mm:
             return verify_mm(data, args.cpus)
         return verify(data)
@@ -78,12 +98,17 @@ def main():
         directory = Path(tmp)
         kernel = build(directory, args.amd64, args.cpus, write_probe=True)
         name = 'session_mm' if args.shared_mm else 'session_writes'
+        if args.entropy:
+            name = 'session_entropy'
+        if args.reseed:
+            name = 'session_reseed'
         user, = build_probes(directory, args.amd64, (name,))
         image = args.image or directory / 'writes.ram'
         image.write_bytes(pack(kernel, user))
         if args.monitor:
-            run = subprocess.run([args.monitor.resolve(), image, '--capture', '25'],
-                                 capture_output=True, timeout=30, check=True)
+            seconds = 90 if args.reseed else 25
+            run = subprocess.run([args.monitor.resolve(), image, '--capture', str(seconds)],
+                                 capture_output=True, timeout=seconds + 5, check=True)
             check(run.stdout)
 
 

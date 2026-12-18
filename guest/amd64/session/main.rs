@@ -7,14 +7,6 @@
 extern crate alloc;
 use core::arch::global_asm;
 
-#[path = "../../common/entropy.rs"]
-mod entropy;
-
-#[unsafe(no_mangle)]
-pub fn trames_guest_entropy(bytes: &mut [u8]) -> Result<(), trames_shared::entropy::Unavailable> {
-    entropy::fill(trames_kernel::entropy::Supplement::EMPTY, bytes)
-}
-
 const DIRECT: u64 = 0xffff_8000_0000_0000;
 #[path = "cpu.rs"]
 mod arch;

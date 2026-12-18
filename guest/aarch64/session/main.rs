@@ -7,14 +7,7 @@
 extern crate alloc;
 use core::arch::global_asm;
 
-#[path = "../../common/entropy.rs"]
-mod entropy;
 const ENDPOINT: u64 = DIRECT + 0x140000;
-#[unsafe(no_mangle)]
-pub fn trames_guest_entropy(bytes: &mut [u8]) -> Result<(), trames_shared::entropy::Unavailable> {
-    entropy::fill(trames_kernel::entropy::Supplement::EMPTY, bytes)
-}
-
 #[path = "../gic.rs"]
 mod gic;
 use session::finish;
@@ -77,6 +70,13 @@ mod time {
         // SAFETY: publish queued work before targeting the online CPU.
         unsafe {
             core::arch::asm!("dsb ishst", "msr ICC_SGI1R_EL1, {}", "isb", in(reg) command, options(nostack))
+        }
+    }
+    pub fn reseed() {
+        // SAFETY: the monitor completes this CPU's refill before resuming.
+        unsafe {
+            core::arch::asm!("dsb ish", "str {value:w}, [{port}]", "dmb ish",
+                value=in(reg) 1u32, port=in(reg) super::ENDPOINT + 0x30, options(nostack))
         }
     }
     pub fn notify_gpu(window: *mut u8) {
