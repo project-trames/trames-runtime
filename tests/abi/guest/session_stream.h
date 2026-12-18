@@ -252,7 +252,7 @@ static int net_pump(struct net_queue *q) {
     for (; n < q->ring.count; ++n) {
         if (q->tx ? !net_io(&net_outgoing, 1) : !net_receive()) break;
         struct net_buffer buf;
-        int ready = net_next(q, &buf);
+        int ready = net_next(q, &buf, NET_WAIT);
         if (ready < 0) net_invalid("descriptor");
         if (!ready) break;
         if (q->tx) {
@@ -300,7 +300,12 @@ static void net_close(void) {
 #ifdef SESSION_DISK
     if (net_owner) session_net_close(net_owner);
 #endif
-    if (net_port) fprintf(stderr, "Ethernet rx=%llu tx=%llu\n", net_rx.frames, net_tx.frames);
+#ifdef SESSION_NET_STATS
+    if (net_enabled())
+#else
+    if (net_port)
+#endif
+        fprintf(stderr, "Ethernet rx=%llu tx=%llu\n", net_rx.frames, net_tx.frames);
 #ifdef _WIN32
     if (net_port) { closesocket(net_fd); WSACloseEvent(net_socket_event); }
     CloseHandle(net_bell);

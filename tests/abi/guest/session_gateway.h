@@ -14,7 +14,7 @@ static void net_kick(void);
 static void gateway_receive(const unsigned char *data, size_t length) {
     if (length < 14 || length > NET_FRAME) net_invalid("gateway packet");
     struct net_buffer buf;
-    int ready = net_next(&net_rx, &buf);
+    int ready = net_next(&net_rx, &buf, NET_DROP);
     if (ready < 0) net_invalid("receive descriptor");
     // No receive buffers posted. Drop at the device rather than allowing
     // an idle guest to grow a host-side queue without bound.
@@ -24,17 +24,16 @@ static void gateway_receive(const unsigned char *data, size_t length) {
     net_complete(&net_rx, buf.id, NET_HEADER + (unsigned)length);
 }
 
-// Both directions publish once per batch. net_next arms empty queues with
-// the same recheck as the stream device. Bound the turn by the ring
-// depth so the CPU exit and console also get serviced.
+// Both directions publish once per batch. Only TX waits for descriptors.
+// RX retains no pending frame, so it stays suppressed for the whole grant.
+// Bound each turn by the ring depth to service CPU exit and console events.
 static int gateway_turn(void) {
     unsigned long long received = net_rx.frames;
     net_store(net_flags(&net_tx), 1);
-    net_store(net_flags(&net_rx), 1);
     unsigned n = 0;
     for (; n < net_tx.ring.count; ++n) {
         struct net_buffer buf;
-        int ready = net_next(&net_tx, &buf);
+        int ready = net_next(&net_tx, &buf, NET_WAIT);
         if (ready < 0) net_invalid("transmit descriptor");
         if (!ready) break;
         if (buf.data[0] || buf.data[1]) net_invalid("unnegotiated offload");

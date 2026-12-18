@@ -30,22 +30,27 @@ struct net_buffer {
     unsigned char *data;
     unsigned id, size;
 };
+static uint16_t *net_flags(struct net_queue *q) {
+    return (uint16_t *)(q->ring.base + q->ring.used);
+}
 static struct net_queue net_queue_at(struct net_layout r, unsigned tx) {
     r.base += tx * r.span;
     r.dma += tx * r.span;
     struct net_queue q = {r, tx, 0, 0};
+    // Before the first vCPU runs there is no pending frame. Only TX
+    // needs a doorbell, even if the device loop has not run yet.
+    if (!tx) net_store(net_flags(&q), 1);
     return q;
 }
-static uint16_t *net_flags(struct net_queue *q) {
-    return (uint16_t *)(q->ring.base + q->ring.used);
-}
-// Empty queues sleep with notifications enabled. Pair with the guest's
-// avail.idx release + fence + used.flags check to avoid a lost kick.
-static int net_next(struct net_queue *q, struct net_buffer *buf) {
+enum net_empty { NET_WAIT, NET_DROP };
+static int net_next(struct net_queue *q, struct net_buffer *buf, enum net_empty empty) {
     const struct net_layout *r = &q->ring;
     uint16_t *avail = (uint16_t *)(r->base + r->avail);
     uint16_t end = net_load(avail + 1);
     if (end == q->cursor) {
+        if (empty == NET_DROP) return 0;
+        // Only a waiting consumer arms notifications. Pair with the guest's
+        // avail.idx release + fence + used.flags check to avoid a lost kick.
         net_store(net_flags(q), 0);
         NET_FENCE();
         end = net_load(avail + 1);
