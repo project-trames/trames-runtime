@@ -12,6 +12,37 @@ static void *disk_device;
 static unsigned char *disk_windows;
 enum { DISK_WINDOW = 65536 };
 
+#ifdef SESSION_DISK_TRACE
+// Optional POSIX diagnostic. launchd may terminate the monitor without a
+// detach, so use a new shared file and publish complete records per lane.
+// The trace path is supplied by the test builder, never by the workload.
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+enum { DISK_RECORDS = 262144 };
+struct disk_record { uint64_t begin, end, op, requested; };
+struct disk_lane {
+    uint64_t used, dropped;
+    struct disk_record events[DISK_RECORDS];
+};
+static struct disk_lane *disk_trace;
+static uint64_t disk_time(void) {
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC, &t)) exit(2);
+    return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+static int trace_open(void) {
+    size_t size = session_cpus * sizeof *disk_trace;
+    int fd = open(SESSION_DISK_TRACE, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) return 0;
+    if (ftruncate(fd, size)) { close(fd); return 0; }
+    disk_trace = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    return disk_trace != MAP_FAILED;
+}
+#endif
+
 #ifdef SESSION_DISK_STATS
 // Monitor-only breakdown, one writer per lane. Bucket zero covers unknown
 // opcodes. Neither request validation nor device service depends on it.
@@ -83,6 +114,9 @@ static int disk_attach(void *ram) {
     uint64_t *h = (uint64_t *)ram + 0x100000 / 8;
     if (!disk_launch(ram, h)) return 0;
     if (session_cpus > (h[2] - 8192 - h[5]) / DISK_WINDOW) return 0;
+#ifdef SESSION_DISK_TRACE
+    if (!trace_open()) return 0;
+#endif
 #ifdef SESSION_DISK_STATS
     disk_stats = calloc(session_cpus, sizeof *disk_stats);
     if (!disk_stats) return 0;
@@ -100,16 +134,32 @@ static int disk_attach(void *ram) {
 static int disk_submit(unsigned cpu) {
     if (!disk_device || cpu >= session_cpus) return 0;
     unsigned char *window = disk_windows + (size_t)cpu * DISK_WINDOW;
-#ifdef SESSION_DISK_STATS
+#if defined(SESSION_DISK_STATS) || defined(SESSION_DISK_TRACE)
     // Fixed little-endian Packet layout in storage/provider/device.rs.
-    uint64_t op, bytes, error;
+    uint64_t op, bytes;
     memcpy(&op, window, sizeof op);
     memcpy(&bytes, window + 11 * 8, sizeof bytes);
+#endif
+#ifdef SESSION_DISK_STATS
+    uint64_t error;
     struct disk_sample *bucket = &disk_stats[cpu][op < DISK_OPS ? op : 0];
     bucket->calls++;
     bucket->requested += bytes;
 #endif
+#ifdef SESSION_DISK_TRACE
+    uint64_t begin = disk_time();
+#endif
     session_disk_submit(disk_device, window, DISK_WINDOW);
+#ifdef SESSION_DISK_TRACE
+    uint64_t end = disk_time();
+    struct disk_lane *lane = &disk_trace[cpu];
+    if (lane->used < DISK_RECORDS) {
+        lane->events[lane->used] = (struct disk_record){begin, end, op, bytes};
+        lane->used++;
+    } else {
+        lane->dropped++;
+    }
+#endif
 #ifdef SESSION_DISK_STATS
     memcpy(&error, window + 12 * 8, sizeof error);
     bucket->errors += error != 0;
@@ -119,6 +169,10 @@ static int disk_submit(unsigned cpu) {
 static void disk_detach(void) {
     if (disk_device) session_disk_close(disk_device);
     disk_device = NULL;
+#ifdef SESSION_DISK_TRACE
+    if (disk_trace && disk_trace != MAP_FAILED) munmap(disk_trace, session_cpus * sizeof *disk_trace);
+    disk_trace = NULL;
+#endif
 #ifdef SESSION_DISK_STATS
     if (!disk_stats) return;
     for (unsigned op = 0; op < DISK_OPS; ++op) {

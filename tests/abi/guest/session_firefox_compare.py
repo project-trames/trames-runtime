@@ -95,6 +95,9 @@ def run(args):
         for chunk in iter(lambda: runner.read(1 << 20), b''):
             digest.update(chunk)
     report['runner_sha256'] = digest.hexdigest()
+    if args.phases:
+        source = Path(__file__).with_name('arm_interactive.js').read_text()
+        report['phase_server_sha256'] = hashlib.sha256(source.encode()).hexdigest()
     (args.output / 'runs.json').write_text(json.dumps(report, indent=2))
     for i in range(args.rounds):
         for mode in (order if i % 2 == 0 else order[::-1]):
@@ -102,14 +105,18 @@ def run(args):
             output.mkdir()
             options = SimpleNamespace(runner=args.runner, environment=modes[mode],
                                       cpus=args.cpus, memory_mib=args.memory_mib,
-                                      hosted=mode == 'hosted', output=output, timeout=args.timeout)
+                                      hosted=mode == 'hosted', output=output, timeout=args.timeout,
+                                      phases=args.phases)
             status = dict(mode=mode, pair=i+1, directory=output.name, complete=False)
             report['trials'].append(status)
             print('starting', output.name, flush=True)
             began = time.monotonic()
             try:
                 with firefox.running(options) as live:
+                    status['start_s'] = time.monotonic() - began
                     observed(live, output, lambda: firefox.interactive(options, live), status)
+                    stopping = time.monotonic()
+                status['stop_s'] = time.monotonic() - stopping
                 status['complete'] = True
             except Exception:
                 status['error'] = traceback.format_exc()
@@ -134,6 +141,8 @@ def main():
     parser.add_argument('--hosted', help='stopped Hosted test environment, preconfigured resources')
     parser.add_argument('--guest', help='stopped Guest test environment with the same fixture')
     parser.add_argument('--hosted-first', action='store_true')
+    parser.add_argument('--phases', action='store_true',
+                        help='diagnostic run with Node and Marionette timing on both ends')
     parser.add_argument('--rounds', type=int, default=5)
     parser.add_argument('--cpus', type=int, default=4)
     parser.add_argument('--memory-mib', type=int, default=2048)

@@ -15,9 +15,9 @@ foreach ($image in $imagesToCopy) {
 New-Item -ItemType Directory -Force $Destination | Out-Null
 $monitor = Join-Path $Destination 'trames-monitor.exe'
 $source = Join-Path $root 'tests\abi\guest\whpx.c'
-$library = Join-Path $TargetDirectory 'debug\examples\session_disk.lib'
+$library = Join-Path $TargetDirectory 'release\examples\session_disk.lib'
 $object = Join-Path $TargetDirectory 'session-whpx.obj'
-cargo.exe build --manifest-path "$root\Cargo.toml" --target-dir $TargetDirectory --locked -p trames-vfs --example session_disk
+cargo.exe build --manifest-path "$root\Cargo.toml" --target-dir $TargetDirectory --release --locked -p trames-vfs --example session_disk
 if ($LASTEXITCODE) { throw 'Session disk provider build failed' }
 cl.exe /MD /DSESSION_DISK /DSESSION_PRODUCT /DSESSION_STREAM /DSESSION_CONSOLE /nologo /W4 /WX /O2 "/Fo$object" $source $library `
     WinHvPlatform.lib Advapi32.lib bcrypt.lib ntdll.lib ws2_32.lib userenv.lib kernel32.lib user32.lib gdi32.lib `

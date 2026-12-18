@@ -10,13 +10,68 @@ from unittest.mock import Mock, patch
 from session_execution import decode
 from session_returns import verify as verify_returns
 from session_firefox_compare import observed
-from session_firefox_report import metrics, paired, profile, summarize
+from session_disk_trace import disk_phases
+from session_firefox_report import metrics, paired, phase_metrics, profile, relay_frames, summarize
 from session_product_firefox import ExecChannel
 from session_mappings import cow_rows, verify_cow
 from arm_session_smp import verify_cpus
 
 
 class Measurements(unittest.TestCase):
+    def test_disk_trace_clips_overlaps_and_rejects_drops(self):
+        result = dict(phases=dict(start_ns=[1000, 1000], frames=[dict(end=2), dict(end=6)]),
+                      milestones_s=dict(burst=.001), exec_exit_s=.002)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'disk.bin'
+            stride = 16 + 262144*32
+            with path.open('wb') as f:
+                f.truncate(2*stride)
+                for i, (a, b) in enumerate([(2000, 6000), (4000, 8000)]):
+                    f.seek(i*stride)
+                    f.write(struct.pack('<6Q', 1, 0, a, b, 18, 4096))
+            data = disk_phases(path, 2, result)
+            self.assertEqual(data['new_session']['service_ms'], .006)
+            self.assertEqual(data['new_session']['service_by_op_ms'][18], .006)
+            self.assertEqual(data['new_session']['occupied_ms'], .004)
+            self.assertEqual(data['greeting']['requested'][18], 4096)
+            self.assertEqual(data['new_session']['calls'][18], 1)
+            self.assertEqual(data['new_session']['requests_4096'][18], 1)
+            with path.open('r+b') as f:
+                f.seek(stride+8)
+                f.write(struct.pack('<Q', 1))
+            with self.assertRaises(ValueError):
+                disk_phases(path, 2, result)
+
+    def test_split_marionette_frames_and_clock_bounds(self):
+        frames = [dict(command='greeting', sent=0, received=4, end=110),
+                  dict(command='WebDriver:NewSession', sent=5, received=3, begin=120, end=160)]
+        server = dict(connected=1, input=[[21, 2], [23, 3]],
+                      output=[[6, 1], [7, 3], [58, 3]])
+        trace = dict(frames=frames, server=server)
+        self.assertEqual(relay_frames(trace), (97, 102, [('WebDriver:NewSession', 35, 102)]))
+        for chunks in ([[21, 4]], [[21, 6]], [[21, 5], [22, 1]], [[23, 2], [21, 3]], [[8, 5]]):
+            with self.assertRaises(ValueError):
+                relay_frames(dict(trace, server=dict(server, input=chunks)))
+
+    def test_phase_report_preserves_keyboard_and_wheel_bounds(self):
+        commands = ['WebDriver:NewSession'] + ['WebDriver:PerformActions']*11 + ['Marionette:Quit']
+        frames = [dict(command='greeting', sent=0, received=1, end=110)]
+        server = dict(listening=1, spawning=2, spawned=3, connected=4, attempts=1,
+                      reads=[[100, 105, 1]]*220, input=[], output=[[9, 1]])
+        for i, command in enumerate(commands):
+            t = 20 + 100*i
+            frames.append(dict(command=command, sent=1, received=1, begin=t+100, end=t+130))
+            server['input'].append([t+2, 1])
+            server['output'].append([t+25, 1])
+        trace = dict(frames=frames, server=server)
+        data = phase_metrics(trace)
+        self.assertEqual(data['wheel_browser_ms'], .023)
+        self.assertEqual(data['keys_return_min_ms'], .004)
+        self.assertEqual(data['keys_return_max_ms'], .007)
+        frames[3]['command'] = 'WebDriver:Navigate'
+        with self.assertRaises(ValueError):
+            phase_metrics(trace)
+
     def test_return_series_requires_complete_traps_and_consistent_root_counts(self):
         times = struct.pack('<6Q', 4096, 8192, 4096, 4096, 1024, 3072)
         raw = b'CPU 0 entries=10540 faults=5 preempt=10 idle=0\nCAPTURE 0 48 0\n' + times
@@ -65,6 +120,22 @@ class Measurements(unittest.TestCase):
             self.assertEqual(row['child_signals'], [dict(pid=172, signal=9)])
             for field in ('firefox_signal', 'firefox_exit', 'oom_kill'):
                 self.assertNotIn(field, row)
+
+    def test_completed_trial_keeps_child_signal_out_of_medians(self):
+        trial = dict(mode='guest', pair=1, directory='.', complete=True,
+                     application=True, survived=True, observer_exit=0)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder/'browser.log').write_text('process 10 exited on signal 15\nFIREFOX_EXIT 0 null\n')
+            (folder/'result.json').write_text('{"version":"test","burst":{}}')
+            for name in ('before.txt', 'after.txt'):
+                (folder/name).write_text('pgsteal_direct 0\n')
+            with patch('arm_interactive.verify_browser'), patch('session_firefox_report.metrics',
+                                                               return_value={'ready_s': 4}):
+                row, = summarize(folder, dict(trials=[trial]), False)
+            self.assertEqual(row['child_signals'], [dict(pid=10, signal=15)])
+            self.assertEqual(row['firefox_exit'], 0)
+            self.assertEqual(set(paired([row], 1, ['guest'])), {'ready_s', 'pgsteal_direct'})
 
     def test_failed_browser_retains_signal_and_only_original_session_deltas(self):
         trial = dict(mode='guest', pair=1, directory='.', complete=False,

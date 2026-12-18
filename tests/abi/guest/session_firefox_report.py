@@ -19,6 +19,78 @@ def percentile(values, q):
     return sorted(values)[math.ceil(q * len(values)) - 1]
 
 
+def relay_frames(trace):
+    """Match complete frames by byte count, with no assumption of equal clock origins."""
+    server, frames = trace['server'], trace['frames']
+    if not frames or frames[0]['command'] != 'greeting' or frames[0]['sent'] != 0:
+        raise ValueError('missing greeting')
+
+    def ends(chunks, sizes):
+        it = iter(chunks)
+        previous = server['connected']
+        ends = []
+        for size in sizes:
+            if size <= 0:
+                raise ValueError('empty frame')
+            while size:
+                stamp, n = next(it, (0, 0))
+                # No pipelining. The next request requires the previous reply.
+                if stamp < previous or not 0 < n <= size:
+                    raise ValueError('missing, merged or out-of-order stream data')
+                size -= n
+                previous = stamp
+            ends.append(stamp)
+        if next(it, None) is not None:
+            raise ValueError('extra stream data')
+        return ends
+
+    requests = ends(server['input'], [f['sent'] for f in frames[1:]])
+    responses = ends(server['output'], [f['received'] for f in frames])
+    # host_begin <= node_input + offset <= node_output + offset <= host_end
+    # Intersect all bounds. Never assume a symmetric round trip.
+    lower, upper = 0, frames[0]['end'] - responses[0]
+    rows = []
+    for i, f in enumerate(frames[1:]):
+        begin, end = f['begin'], f['end']
+        a, b = requests[i], responses[i+1]
+        if not (frames[i]['end'] <= begin <= end and responses[i] <= a <= b):
+            raise ValueError('non-sequential request')
+        lower = max(lower, begin - a)
+        upper = min(upper, end - b)
+        rows.append((f['command'], b-a, end-b))
+    if lower > upper:
+        raise ValueError('inconsistent host and Node clocks')
+    return lower, upper, rows
+
+
+def phase_metrics(trace):
+    server = trace['server']
+    lower, upper, rows = relay_frames(trace)
+    steps = [server[k] for k in ('listening', 'spawning', 'spawned', 'connected')]
+    if steps[0] < 0 or steps != sorted(steps) or server['attempts'] < 1:
+        raise ValueError('invalid startup markers')
+    reads = server['reads']
+    if len(reads) != 220 or any(not 0 <= a <= b or n <= 0 for a, b, n in reads):
+        raise ValueError('expected four pages and 216 image reads')
+    if not rows or rows[0][0] != 'WebDriver:NewSession' or rows[-1][0] != 'Marionette:Quit':
+        raise ValueError('incomplete browser session')
+    actions = [r for r in rows if r[0] == 'WebDriver:PerformActions']
+    if len(actions) != 11:
+        raise ValueError('expected one keyboard and ten wheel commands')
+    metrics = dict(exec_to_node_min_ms=lower/1000, exec_to_node_max_ms=upper/1000,
+                   node_to_spawn_ms=steps[1]/1000, spawn_ms=(steps[2]-steps[1])/1000,
+                   spawn_to_connect_ms=(steps[3]-steps[2])/1000,
+                   connect_to_greeting_ms=(server['output'][0][0]-steps[3])/1000,
+                   connect_attempts=server['attempts'],
+                   fixture_read_ms=sum(b-a for a, b, _ in reads)/1000)
+    for name, samples in [('session', rows[:1]), ('keys', actions[:1]), ('wheel', actions[1:])]:
+        metrics[name + '_browser_ms'] = statistics.median(b for _, b, _ in samples)/1000
+        residual = statistics.median(r for _, _, r in samples)
+        metrics[name + '_return_min_ms'] = (residual-upper)/1000
+        metrics[name + '_return_max_ms'] = (residual-lower)/1000
+    return metrics
+
+
 def metrics(result):
     burst = result['burst']
     start, end = burst['start'], burst['finish']
@@ -36,6 +108,14 @@ def metrics(result):
                all_ms=end-start, tail_ms=end-last,
                gap_ms=max(b-a for a, b in zip(times, times[1:])),
                response_to_callback_p95_ms=percentile([t-responses[i] for i, t in done.items()], .95))
+    stamps = result['milestones_s']
+    if 'connected' in stamps:
+        row.update(exec_to_greeting_s=stamps['connected'],
+                   new_session_s=stamps['ready']-stamps['connected'],
+                   input_page_s=stamps['loaded input']-stamps['ready'],
+                   input_s=stamps['input ok']-stamps['loaded input'])
+    if 'exec_exit_s' in result:
+        row['burst_to_exit_s'] = result['exec_exit_s']-stamps['burst']
     for name, phase in zip(('first', 'repeat'), result['scroll']['passes']):
         frames = phase['frames']
         gaps = [b-a for a, b in zip(frames, frames[1:])]
@@ -68,7 +148,7 @@ def memory(directory):
     return delta
 
 
-def incomplete(folder, trial):
+def outcomes(folder, trial):
     row = {k: trial[k] for k in ('application', 'survived', 'observer_exit') if k in trial}
     # An interrupted snapshot or a replacement session cannot prove a delta.
     if trial.get('survived') and trial.get('observer_exit') == 0:
@@ -116,9 +196,8 @@ def summarize(directory, runs, sampled):
     for trial in runs['trials']:
         row = {k: trial[k] for k in ('mode', 'pair', 'complete')}
         folder = directory / trial['directory']
-        if not row['complete']:
-            row.update(incomplete(folder, trial))
-        else:
+        row.update(outcomes(folder, trial))
+        if row['complete']:
             if not trial['application'] or not trial['survived'] or trial['observer_exit']:
                 raise ValueError('invalid completion')
             result = json.loads((folder / 'result.json').read_text())
@@ -127,7 +206,13 @@ def summarize(directory, runs, sampled):
             # Preserve stdout for the machine-readable report.
             with redirect_stdout(sys.stderr):
                 verify_browser(result, folder, (folder / 'browser.log').read_text(errors='replace').splitlines())
-            row.update(metrics(result), **memory(folder))
+            row.update(metrics(result))
+            if 'start_s' in trial:
+                row.update(start_s=trial['start_s'], stop_s=trial['stop_s'])
+            if ('phases' in result) != ('phase_server_sha256' in runs):
+                raise ValueError('diagnostic trace does not match the run configuration')
+            if 'phases' in result:
+                row.update(phase_metrics(result['phases']))
             row['version'] = result['version']
         rows.append(row)
     if len({row['version'] for row in rows if row['complete']}) > 1:
@@ -141,7 +226,12 @@ def paired(rows, rounds, order):
     if ([(r['pair'], r['mode']) for r in rows] != expected
             or not all(r['complete'] for r in rows)):
         return None
-    metrics = [k for k in rows[0] if k not in ('pair', 'mode', 'complete', 'version')]
+    # A successful parent can still have a killed child. Preserve diagnostics
+    # in each trial without averaging PIDs, exit statuses or signal lists.
+    metadata = {'pair', 'mode', 'complete', 'version', 'application', 'survived',
+                'observer_exit', 'firefox_pid', 'firefox_exit', 'firefox_signal',
+                'shutdown_timeout', 'shutdown_blockers', 'child_signals'}
+    metrics = [k for k in rows[0] if k not in metadata]
     summary = {}
     for key in metrics:
         if not all(key in r for r in rows):
@@ -211,19 +301,28 @@ if __name__ == '__main__':
     parser.add_argument('directory', type=Path)
     parser.add_argument('--kernel', type=Path)
     parser.add_argument('--trace', type=Path)
+    parser.add_argument('--disk-trace', type=Path, help='single stopped POSIX Guest run with --phases')
     parser.add_argument('--nm', default='nm')
     args = parser.parse_args()
     if bool(args.kernel) != bool(args.trace):
         parser.error('pass the ELF and trace together')
+    if args.disk_trace and args.trace:
+        parser.error('use separate disk and WHPX traces')
     manifest = json.loads((args.directory / 'runs.json').read_text())
     rows = summarize(args.directory, manifest, bool(args.trace))
     report = dict(trials=rows)
-    if args.trace:
+    if args.trace or args.disk_trace:
         trial, = manifest['trials']
         if trial['mode'] != 'guest' or not trial['complete']:
             parser.error('a trace requires one successful Guest run')
         result = json.loads((args.directory / trial['directory'] / 'result.json').read_text())
-        report['profile'] = profile(args.kernel, args.trace, result, args.nm, manifest['cpus'])
+        if args.disk_trace:
+            from session_disk_trace import disk_phases
+            if 'phases' not in result or 'start_ns' not in result['phases']:
+                parser.error('disk timing requires --phases and a POSIX host')
+            report['disk'] = disk_phases(args.disk_trace, manifest['cpus'], result)
+        else:
+            report['profile'] = profile(args.kernel, args.trace, result, args.nm, manifest['cpus'])
     else:
         order = manifest.get('order', [r['mode'] for r in rows if r['pair'] == 1])
         report['medians'] = paired(rows, manifest['rounds'], order) if rows else None

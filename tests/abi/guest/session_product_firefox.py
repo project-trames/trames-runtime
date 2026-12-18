@@ -117,6 +117,31 @@ class ExecChannel:
         self.process.stdin.flush()
 
 
+class MeasuredChannel(ExecChannel):
+    """The synchronous client sends one command after reading each whole reply."""
+    def __init__(self, process, start):
+        super().__init__(process)
+        self.start = start
+        self.frames = [dict(command='greeting', sent=0, begin=0, received=0)]
+
+    def now(self):
+        return round((time.monotonic() - self.start) * 1e6)
+
+    def sendall(self, data):
+        _, serial, command, _ = json.loads(data.split(b':', 1)[1])
+        if serial != len(self.frames):
+            raise ValueError('out-of-order Marionette request')
+        self.frames.append(dict(command=command, sent=len(data), received=0, begin=self.now()))
+        super().sendall(data)
+
+    def recv(self, size):
+        data = super().recv(size)
+        frame = self.frames[-1]
+        frame['end'] = self.now()
+        frame['received'] += len(data)
+        return data
+
+
 def interactive(args, live):
     from arm_interactive import exercise, verify_browser
     tests = Path(__file__).resolve().parents[2]
@@ -125,24 +150,42 @@ def interactive(args, live):
     output.mkdir(parents=True, exist_ok=True)
     log = output / 'browser.log'
     command = live + ['/usr/bin/env', '-i'] + ENV + ['/usr/bin/node', '/server.js', '--stdio']
+    phases = getattr(args, 'phases', False)
+    if phases:
+        # Use the same instrumented server on existing imported volumes.
+        source = Path(__file__).with_name('arm_interactive.js').read_text()
+        command[-2:] = ['-e', source, '--', '--stdio', '--phases']
     start = time.monotonic()
+    if phases and hasattr(time, 'CLOCK_MONOTONIC'):
+        # POSIX monitors use CLOCK_MONOTONIC. Python's monotonic clock on
+        # macOS can have a different origin. Keep the offset uncertainty.
+        anchor = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+        bracket = round((time.monotonic() - start) * 1e9)
     with log.open('wb') as console, subprocess.Popen(command, stdin=subprocess.PIPE,
                                                     stdout=subprocess.PIPE, stderr=console) as proc:
         # A single deadline covers startup, pipe I/O and graceful browser exit.
         watchdog = threading.Timer(args.timeout, proc.kill)
         watchdog.start()
         try:
-            client = marionette(None, connection=ExecChannel(proc))
+            channel = MeasuredChannel(proc, start) if phases else ExecChannel(proc)
+            client = marionette(None, connection=channel)
             result = exercise(None, start, output, client=client, timeout=args.timeout,
                               correlate=bool(os.getenv('TRAMES_WHPX_SAMPLE_FILE')))
             if proc.wait():
                 raise RuntimeError(('interactive Firefox', proc.returncode))
+            result['exec_exit_s'] = time.monotonic() - start
         finally:
             watchdog.cancel()
             if proc.poll() is None:
                 proc.kill()
+    lines = log.read_text(errors='replace').splitlines()
+    if phases:
+        trace, = [line.split(' ', 1)[1] for line in lines if line.startswith('FIREFOX_PHASES ')]
+        result['phases'] = dict(frames=channel.frames, server=json.loads(trace))
+        if hasattr(time, 'CLOCK_MONOTONIC'):
+            result['phases']['start_ns'] = [anchor - bracket, anchor]
     (output / 'result.json').write_text(json.dumps(result))
-    verify_browser(result, output, log.read_text(errors='replace').splitlines())
+    verify_browser(result, output, lines)
     print('verified keyboard, wheel, both scroll passes, image burst and exit')
 
 
