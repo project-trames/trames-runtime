@@ -894,6 +894,9 @@ struct ManifestSnapshot {
     // True only for a current, durable manifest with no outstanding WAL.
     // Protected by the existing per-store checkpoint lease.
     checkpointed: bool,
+    // A successful lookup under the private mount lease excludes creation
+    // on first open. An absent or unverified name still needs a root sync.
+    wal_present: bool,
     wal_file: Option<LogFile>,
     scratch: Vec<u8>,
     operations: Vec<journal::Op>,

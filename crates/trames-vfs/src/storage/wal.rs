@@ -320,8 +320,10 @@ pub(super) fn replay(bytes: &mut Vec<u8>, wal: &[u8]) -> Result<usize> {
 pub(super) fn recover(disk: &DiskStore, bytes: &mut Vec<u8>) -> Result<()> {
     // Even a torn nonempty log needs a fresh checkpoint.
     let journal = disk.io.metadata(Key::Journal)?;
+    let present = disk.exclusive_data && journal.is_some();
     let Some(wal) = journal.filter(|bytes| !bytes.is_empty()) else {
         let mut snapshot = ManifestSnapshot::new(journal::Image::decode(bytes)?);
+        snapshot.wal_present = present;
         snapshot.checkpointed = bytes[8..12] == 5u32.to_le_bytes();
         *disk.checkpoint.acquire()? = Some(snapshot);
         return Ok(());
@@ -336,7 +338,9 @@ pub(super) fn recover(disk: &DiskStore, bytes: &mut Vec<u8>) -> Result<()> {
         replay(bytes, &wal)?;
         journal::Image::decode(bytes)?
     };
-    *disk.checkpoint.acquire()? = Some(ManifestSnapshot::new(image));
+    let mut snapshot = ManifestSnapshot::new(image);
+    snapshot.wal_present = present;
+    *disk.checkpoint.acquire()? = Some(snapshot);
     // open_disk publishes a fresh sequenced checkpoint before guest mutations.
     Ok(())
 }

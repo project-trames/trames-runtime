@@ -100,9 +100,55 @@ pub enum Single<'a> {
     Sync(bool),
 }
 
+/// A sync failure after a successful resize leaves a usable cursor. A
+/// failed resize or seek does not. The common VFS owns retry and rollback.
+pub enum Position {
+    Ready(u64),
+    Unsynced(u64, Errno),
+    Unknown(Errno),
+}
+
 pub trait RecordIo: Write + Seek + Send + Sync {
+    fn resize_at(&mut self, end: u64, sync: bool) -> Position {
+        resize_at(self, end, sync)
+    }
     fn set_len(&self, length: u64) -> io::Result<()>;
     fn sync_all(&self) -> io::Result<()>;
+}
+
+fn resize_at(file: &mut (impl RecordIo + ?Sized), end: u64, sync: bool) -> Position {
+    use super::host_errno;
+    use trames_shared::io::SeekFrom;
+    match file
+        .set_len(end)
+        .and_then(|()| file.seek(SeekFrom::Start(end)))
+    {
+        Ok(n) if n == end => {}
+        Ok(_) => return Position::Unknown(Errno(5)),
+        Err(e) => return Position::Unknown(host_errno(e)),
+    }
+    if sync {
+        if let Err(e) = file.sync_all() {
+            return Position::Unsynced(end, host_errno(e));
+        }
+    }
+    Position::Ready(end)
+}
+
+fn open_journal(
+    store: &(impl Store + ?Sized),
+    clear: bool,
+) -> Result<(Box<dyn RecordIo>, Position)> {
+    let mut file = store.record(Key::Journal)?;
+    let position = if clear {
+        file.resize_at(0, true)
+    } else {
+        Position::Ready(
+            file.seek(trames_shared::io::SeekFrom::End(0))
+                .map_err(super::host_errno)?,
+        )
+    };
+    Ok((file, position))
 }
 
 /// All methods refer to the same retained store. Commit, rollback, I/O
@@ -164,6 +210,10 @@ pub trait Store: Send + Sync {
     /// Journal opens preserve existing bytes. All temporary names require
     /// exclusive creation. Reject all other keys.
     fn record(&self, key: Key) -> Result<Box<dyn RecordIo>>;
+    /// Append at EOF or truncate, rewind and sync after a durable checkpoint.
+    fn open_journal(&self, clear: bool) -> Result<(Box<dyn RecordIo>, Position)> {
+        open_journal(self, clear)
+    }
     fn remove(&self, key: Key) -> Result<()>;
     fn link(&self, from: Key, to: Key) -> Result<()>;
     fn rename(&self, from: Key, to: Key) -> Result<()>;

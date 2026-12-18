@@ -550,6 +550,53 @@ mod physical {
     }
 
     #[test]
+    fn private_journal_name_and_cursor_survive_append_abort_reset_and_reopen() {
+        for missing in [false, true] {
+            let dir = Store::new();
+            let mut v = Vfs::open_disk(&dir.0, Default::default()).unwrap();
+            v.import_file(b"/data", b"contents".to_vec()).unwrap();
+            v.sync().unwrap();
+            drop(v);
+            let path = dir.0.join("manifest.wal");
+            if missing {
+                fs::remove_file(&path).unwrap();
+            }
+            let mut v = Vfs::open_store(Box::new(remote(&dir, false).unwrap()), Default::default())
+                .unwrap();
+            let fd = v.open_at(AT_FDCWD, b"/data", 2, 0).unwrap();
+            let disk = v.fs.borrow().disk.clone().unwrap();
+            disk.take_sync_trace();
+            v.chmod_fd(fd, 0o600).unwrap();
+            v.sync_fd(fd, false).unwrap();
+            let expected: &[&str] = if missing {
+                &["wal", "directory"]
+            } else {
+                &["wal"]
+            };
+            assert_eq!(disk.take_sync_trace(), expected);
+            let before = fs::read(&path).unwrap();
+            assert!(!before.is_empty());
+            disk.wal_failures.store(1, Ordering::Relaxed);
+            assert_eq!(v.chmod_fd(fd, 0o620), Err(Errno(5)));
+            assert_eq!(fs::read(&path).unwrap(), before);
+            v.chmod_fd(fd, 0o640).unwrap();
+            v.sync_fd(fd, false).unwrap();
+            let appended = fs::read(&path).unwrap();
+            assert!(appended.starts_with(&before) && appended.len() > before.len());
+            assert_eq!(disk.take_sync_trace(), ["wal"]);
+            v.sync().unwrap();
+            assert!(fs::read(&path).unwrap().is_empty());
+            v.chmod_fd(fd, 0o644).unwrap();
+            v.sync_fd(fd, false).unwrap();
+            assert!(fs::read(&path).unwrap().starts_with(journal::MAGIC));
+            drop(disk);
+            drop(v);
+            let v = Vfs::open_disk(&dir.0, Default::default()).unwrap();
+            assert_eq!(v.node(b"/data").unwrap().borrow().mode & 0o777, 0o644);
+        }
+    }
+
+    #[test]
     fn full_volume_preserves_cached_bytes_and_truncate_refunds_across_boots() {
         let dir = Store::new();
         let r = remote(&dir, true).unwrap();

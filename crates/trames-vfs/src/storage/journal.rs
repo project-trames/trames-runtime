@@ -605,6 +605,7 @@ impl ManifestSnapshot {
         Self {
             image,
             checkpointed: false,
+            wal_present: false,
             wal_file: None,
             scratch: Vec::with_capacity(512),
             operations: Vec::with_capacity(8),
@@ -724,12 +725,20 @@ impl DiskStore {
         }
         Ok(())
     }
-    fn journal_file<'a>(&self, state: &'a mut ManifestSnapshot) -> Result<&'a mut LogFile> {
-        if state.wal_file.is_none() {
-            state.wal_file = Some(LogFile::open(self.io.record(Key::Journal)?)?);
+    fn prepare_journal(&self, state: &mut ManifestSnapshot, clear: bool) -> Result<()> {
+        if let Some(log) = state.wal_file.as_mut() {
+            return if clear { log.clear() } else { Ok(()) };
+        }
+        let (file, position) = self.io.open_journal(clear)?;
+        if !state.wal_present {
             self.directory_generation.fetch_add(1, Ordering::Relaxed);
         }
-        Ok(state.wal_file.as_mut().unwrap())
+        // Install before reporting a failed reset. An uncertain cursor must
+        // stop subsequent publication, even on the very first open.
+        state
+            .wal_file
+            .insert(LogFile::new(file))
+            .positioned(position, true)
     }
     pub(super) fn flush_journal(&self, state: &mut ManifestSnapshot) -> Result<()> {
         if state.wal_file.as_ref().is_some_and(LogFile::failed) {
@@ -802,7 +811,7 @@ impl DiskStore {
         }
         self.sync_directory()?;
         let state = state.as_mut().unwrap();
-        self.journal_file(state)?.clear()?;
+        self.prepare_journal(state, true)?;
         self.wal_bytes.store(0, Ordering::Relaxed);
         self.wal_records.store(0, Ordering::Relaxed);
         self.sync_directory()?;
@@ -836,7 +845,7 @@ impl DiskStore {
             &mut state.scratch,
         )?;
         let permit = cgroup::admit_io(state.scratch.len() as u64, true).map_err(host_errno)?;
-        self.journal_file(state)?;
+        self.prepare_journal(state, false)?;
         let undo = state
             .image
             .apply(state.operations.drain(..), sequence, next, limits)?;

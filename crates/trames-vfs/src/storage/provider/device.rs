@@ -48,7 +48,26 @@ const BATCH_IO: u64 = 1;
 // return the original boolean. Old guests never receive extended replies.
 const STREAM_IO: u64 = 1 << 32;
 const ORDERED_SYNC: u64 = 1 << 33;
-const OPTIONAL: u64 = STREAM_IO | ORDERED_SYNC;
+const JOURNAL_IO: u64 = 1 << 34;
+const OPTIONAL: u64 = STREAM_IO | ORDERED_SYNC | JOURNAL_IO;
+// Journal replies carry a handle (zero for resize), an explicit completion
+// stage and either the resulting cursor or a nonzero errno.
+const POSITIONED: u64 = JOURNAL_IO;
+const UNSYNCED: u64 = JOURNAL_IO | 1;
+const UNCERTAIN: u64 = JOURNAL_IO | 2;
+
+fn position(tag: u64, value: u64, expected: Option<u64>, sync: bool) -> Position {
+    match (tag, value) {
+        (POSITIONED, end) if end <= i64::MAX as u64 && expected.is_none_or(|n| n == end) => {
+            Position::Ready(end)
+        }
+        (UNSYNCED, 1..=0xffff_ffff) if sync => {
+            Position::Unsynced(expected.unwrap_or(0), Errno(value as u32))
+        }
+        (UNCERTAIN, 1..=0xffff_ffff) => Position::Unknown(Errno(value as u32)),
+        _ => Position::Unknown(Errno(5)),
+    }
+}
 const SYNC_BOTH_DISCARD_TEMP: u64 = 2;
 
 fn decode_info(key: Key, [kind, length, blocks]: [u64; 3]) -> Result<Option<Info>> {
@@ -175,10 +194,12 @@ pub struct Remote {
     batch: bool,
     streams: bool,
     ordered_sync: bool,
+    journal_io: bool,
 }
 struct Lease {
     channel: Arc<dyn Channel>,
     id: u64,
+    journal_io: bool,
 }
 impl Remote {
     pub fn attach(channel: Arc<dyn Channel>, initialize: bool) -> Result<Self> {
@@ -202,6 +223,7 @@ impl Remote {
         Ok(Self {
             batch,
             streams,
+            journal_io: flags & JOURNAL_IO != 0,
             ordered_sync: !initialize && flags & ORDERED_SYNC != 0,
             channel,
             write_sync: write_sync != 0,
@@ -232,6 +254,7 @@ impl Remote {
         mut consume: impl FnMut(&[u8], u64) -> Result<()>,
     ) -> Result<()> {
         let mut cursor = Lease {
+            journal_io: false,
             channel: self.channel.clone(),
             id: 0,
         };
@@ -257,6 +280,7 @@ impl Remote {
             return Err(Errno(5));
         }
         Ok(Lease {
+            journal_io: false,
             channel: self.channel.clone(),
             id,
         })
@@ -432,6 +456,23 @@ impl Store for Remote {
     fn record(&self, key: Key) -> Result<Box<dyn RecordIo>> {
         Ok(Box::new(self.lease(Request::key(RECORD, key))?))
     }
+    fn open_journal(&self, clear: bool) -> Result<(Box<dyn RecordIo>, Position)> {
+        if !self.journal_io {
+            return super::open_journal(self, clear);
+        }
+        let mut request = Request::key(RECORD, Key::Journal);
+        request.args = [JOURNAL_IO, clear as u64, 0];
+        let [id, tag, n] = self.call(request)?;
+        if id == 0 {
+            return Err(Errno(5));
+        }
+        let lease = Lease {
+            channel: self.channel.clone(),
+            id,
+            journal_io: true,
+        };
+        Ok((Box::new(lease), position(tag, n, clear.then_some(0), clear)))
+    }
     fn remove(&self, key: Key) -> Result<()> {
         self.call(Request::key(REMOVE, key)).map(drop)
     }
@@ -564,6 +605,21 @@ impl Seek for Lease {
     }
 }
 impl RecordIo for Lease {
+    fn resize_at(&mut self, end: u64, sync: bool) -> Position {
+        if !self.journal_io {
+            return super::resize_at(self, end, sync);
+        }
+        let r = Request {
+            handle: self.id,
+            args: [end, JOURNAL_IO, sync as u64],
+            ..Request::new(SET_LEN)
+        };
+        match self.channel.exchange(r, Payload::None) {
+            Ok([0, tag, n]) => position(tag, n, Some(end), sync),
+            Ok(_) => Position::Unknown(Errno(5)),
+            Err(e) => Position::Unknown(e),
+        }
+    }
     fn set_len(&self, len: u64) -> io::Result<()> {
         self.call(SET_LEN, [len, 0, 0]).map(drop).map_err(error)
     }
@@ -637,6 +693,7 @@ mod tests {
                 short,
             });
             let lease = Lease {
+                journal_io: false,
                 channel: channel.clone(),
                 id: 1,
             };
@@ -798,6 +855,83 @@ mod tests {
                     if ordered { 1 } else { (stop + 1).min(4) }
                 );
             }
+        }
+    }
+
+    struct JournalProbe {
+        calls: AtomicUsize,
+        uncertain: bool,
+    }
+    impl Channel for JournalProbe {
+        fn max_payload(&self) -> usize {
+            127
+        }
+        fn exchange(&self, r: Request, _: Payload<'_>) -> Result<[u64; 3]> {
+            let step = self.calls.fetch_add(1, Relaxed);
+            match step {
+                0 => {
+                    assert_eq!(r.op, FEATURES);
+                    Ok([VERSION, OPTIONAL, 0])
+                }
+                1 => {
+                    assert_eq!(
+                        (r.op, r.args, decode(r.key)?),
+                        (RECORD, [JOURNAL_IO, 0, 0], Key::Journal)
+                    );
+                    Ok([6, POSITIONED, 17])
+                }
+                2 => {
+                    assert_eq!((r.op, r.args, r.handle), (SET_LEN, [17, JOURNAL_IO, 0], 6));
+                    // The rollback must restore the original cursor, not just
+                    // the length. An acknowledgement for a different byte is unsafe.
+                    Ok([0, POSITIONED, if self.uncertain { 16 } else { 17 }])
+                }
+                3 if !self.uncertain => {
+                    assert_eq!((r.op, r.args, r.handle), (SET_LEN, [0, JOURNAL_IO, 1], 6));
+                    Ok([0, UNSYNCED, 28])
+                }
+                4 if !self.uncertain => {
+                    assert_eq!((r.op, r.handle), (SYNC, 6));
+                    Ok([0; 3])
+                }
+                _ => {
+                    assert_eq!((r.op, r.handle), (CLOSE, 6));
+                    Ok([0; 3])
+                }
+            }
+        }
+    }
+    #[test]
+    fn failed_journal_durability_retries_only_sync_and_unknown_cursor_stops_publication() {
+        use crate::storage::LogFile;
+        for uncertain in [true, false] {
+            let channel = Arc::new(JournalProbe {
+                calls: AtomicUsize::new(0),
+                uncertain,
+            });
+            let disk = Remote::attach(channel.clone(), false).unwrap();
+            let (file, outcome) = disk.open_journal(false).unwrap();
+            let mut log = LogFile::new(file);
+            log.positioned(outcome, true).unwrap();
+            let fail = AtomicUsize::new(0);
+            assert_eq!(log.append(4, |_| Err(Errno(28)), &fail), Err(Errno(28)));
+            if uncertain {
+                assert!(log.failed());
+                assert_eq!(log.clear(), Err(Errno(5)));
+                assert_eq!(log.flush(), Err(Errno(5)));
+                assert_eq!(
+                    log.append(1, |_| panic!("write after bad cursor"), &fail),
+                    Err(Errno(5))
+                );
+            } else {
+                assert_eq!(log.clear(), Err(Errno(28)));
+                assert!(!log.failed());
+                log.clear().unwrap();
+                log.clear().unwrap();
+                assert!(!log.flush().unwrap());
+            }
+            drop(log);
+            assert_eq!(channel.calls.load(Relaxed), if uncertain { 4 } else { 6 });
         }
     }
 }

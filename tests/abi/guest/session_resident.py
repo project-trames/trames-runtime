@@ -17,10 +17,11 @@ from session_writes import monitor_returns
 CASES = ('init', *(mode + n for mode in 'orwesm' for n in ('1', '128')))
 
 
-def prepare(folder, kernel, amd64):
-    def entry(name, payload):
-        return sized(name) + struct.pack('<QQQqQ', 0o755, 0, 0, 0, 1) + sized(payload)
+def entry(name, payload):
+    return sized(name) + struct.pack('<QQQqQ', 0o755, 0, 0, 0, 1) + sized(payload)
 
+
+def prepare(folder, kernel, amd64):
     probe, = build_probes(folder, amd64, ['session_resident'])
     root = entry(b'probe', probe.read_bytes()) + entry(b'data', b'O' * 4096)
     for name in CASES:
@@ -96,20 +97,61 @@ def recovery_cases(volume):
             raise ValueError(('incomplete recovery', name))
 
 
-def verify_recovery(results, cpus):
+def verify_recovery(results, cpus, *, journal=False):
     for name in ('discard', 'torn', 'clean'):
         returns, counts = account(name, results[name], cpus)
         if name == 'torn':
-            # Keep the object barrier separate from manifest publication.
-            # The current provider also syncs the root after opening the log.
-            if (not {7, 10, 14, 16, 17} <= counts.keys() or counts.get(8) != (2, 0, 0)
-                    or counts.get(12) != (3, 0, 0)):
+            # Object and manifest publication still need distinct barriers.
+            # Older monitors use separate resize, rewind and sync requests.
+            if (not {7, 10, 14, 17} <= counts.keys() or counts.get(8) != (2, 0, 0)
+                    or counts.get(12, (0,))[0] not in (2, 3)):
                 raise ValueError(('missing recovery publication', counts))
+            if journal and (counts.keys() & {15, 16} or counts[12][0] != 2):
+                raise ValueError(('redundant journal reset', counts))
         elif (counts.get(12) != (1, 0, 0)
               or counts.get(8, (0,))[0] != int(name == 'discard')
               or counts.keys() & {1, 7, 10, 14, 16, 17}):
             raise ValueError(('unexpected recovery requests', name, counts))
         print(name, 'disk returns', returns)
+
+
+JOURNAL_CASES = ('jinit', 'existing', 'missing', 'reopen', 'reread')
+
+
+def journal_images(folder, kernel, amd64):
+    probe, = build_probes(folder, amd64, ['session_journal'])
+    root = entry(b'probe', probe.read_bytes()) + entry(b'data', b'O' * 4096)
+    for name in JOURNAL_CASES:
+        init = name == 'jinit'
+        args = ['/probe'] if init else ['/probe', 'read' if name in ('reopen', 'reread') else 'write']
+        boot = launch(root if init else b'', args, [], b'', reopen=not init)
+        yield name, pack(kernel, boot)
+
+
+def verify_journal(results, cpus):
+    samples = {}
+    for name in JOURNAL_CASES:
+        returns, counts = account(name, results[name], cpus)
+        if 15 in counts:
+            raise ValueError(('standalone seek', name, counts))
+        if name == 'jinit' and 16 in counts:
+            raise ValueError(('standalone initial reset', counts))
+        if name in ('existing', 'missing'):
+            if counts.get(16) != (2, 0, 0) or counts.get(10) != (2, 0, 0):
+                raise ValueError(('expected two checkpoints', name, counts))
+            samples[name] = counts
+        # Rename changes ctime, so the first read can persist atime.
+        # The identical next boot has no reason to republish.
+        if name == 'reread' and counts.keys() & {7, 10, 14, 16, 17}:
+            raise ValueError(('unexpected clean restart write', counts))
+        print(name, 'disk returns', returns)
+    existing = samples['existing'].copy()
+    missing = samples['missing'].copy()
+    # Mount and two manifest publications must sync their directories.
+    # Only creation needs the fourth barrier. All other calls must match.
+    if (existing.pop(12, None) != (3, 0, 0) or missing.pop(12, None) != (4, 0, 0)
+            or missing != existing):
+        raise ValueError(('journal creation should add one directory sync', samples))
 
 
 def main():
@@ -121,7 +163,10 @@ def main():
     parser.add_argument('--streamed', action='store_true', help='require single-window volume reads')
     parser.add_argument('--ordered', action='store_true',
                         help='also require a single ordered mount barrier')
+    parser.add_argument('--journal', action='store_true',
+                        help='also require positioned journal I/O and test checkpoints')
     args = parser.parse_args()
+    args.ordered |= args.journal
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         image = folder / 'boot.ram'
@@ -137,7 +182,19 @@ def main():
             for name in recovery_cases(folder / 'disk'):
                 results[name] = subprocess.check_output(
                     [args.monitor, image, '--capture', '20', '--disk', folder / 'disk'], timeout=30)
-            verify_recovery(results, args.cpus)
+            verify_recovery(results, args.cpus, journal=args.journal)
+        if args.journal:
+            disk = folder / 'journal'
+            for name, data in journal_images(folder, args.kernel, args.amd64):
+                image.write_bytes(data)
+                flag = '--init-disk' if name == 'jinit' else '--disk'
+                if name == 'missing':
+                    (disk / 'manifest.wal').unlink()
+                results[name] = subprocess.check_output(
+                    [args.monitor, image, '--capture', '20', flag, disk], timeout=30)
+                if (disk / 'manifest.wal').stat().st_size:
+                    raise ValueError(('uncleared journal', name))
+            verify_journal(results, args.cpus)
 
 
 if __name__ == '__main__':

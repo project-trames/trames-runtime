@@ -41,6 +41,14 @@ impl Metadata {
         ))
     }
 }
+fn positioned(id: u64, result: Position) -> [u64; 3] {
+    match result {
+        Position::Ready(end) => [id, POSITIONED, end],
+        Position::Unsynced(_, e) => [id, UNSYNCED, e.0.into()],
+        Position::Unknown(e) => [id, UNCERTAIN, e.0.into()],
+    }
+}
+
 enum Handle {
     Reader(Mutex<Box<dyn Read + Send>>),
     Record(Mutex<Box<dyn RecordIo>>),
@@ -283,7 +291,18 @@ impl Device {
                 ))
             }
             READER => return self.insert(Handle::Reader(Mutex::new(self.store.read(key()?)?))),
-            RECORD => return self.insert(Handle::Record(Mutex::new(self.store.record(key()?)?))),
+            RECORD if a == JOURNAL_IO => {
+                if b > 1 || c != 0 || r.handle != 0 || r.target != [0; 3] || key()? != Key::Journal
+                {
+                    return Err(Errno(22));
+                }
+                let (file, result) = self.store.open_journal(b != 0)?;
+                let [id, _, _] = self.insert(Handle::Record(Mutex::new(file)))?;
+                return Ok(positioned(id, result));
+            }
+            RECORD if r.args == [0; 3] => {
+                return self.insert(Handle::Record(Mutex::new(self.store.record(key()?)?)))
+            }
             REMOVE => self.store.remove(key()?)?,
             LINK => self.store.link(key()?, decode(r.target)?)?,
             RENAME => self.store.rename(key()?, decode(r.target)?)?,
@@ -318,6 +337,20 @@ impl Device {
                     .get(&r.handle)
                     .cloned()
                     .ok_or(Errno(9))?;
+                if r.op == SET_LEN && (b != 0 || c != 0) {
+                    if b != JOURNAL_IO
+                        || c > 1
+                        || a > i64::MAX as u64
+                        || r.key != [0; 3]
+                        || r.target != [0; 3]
+                    {
+                        return Err(Errno(22));
+                    }
+                    let Handle::Record(file) = h.as_ref() else {
+                        return Err(Errno(9));
+                    };
+                    return Ok(positioned(0, file.lock().resize_at(a, c == 1)));
+                }
                 let n = match (r.op, h.as_ref()) {
                     (NEXT, Handle::Scan(scan)) if data.len() >= 24 => {
                         keys_window(&mut scan.lock(), data)?
