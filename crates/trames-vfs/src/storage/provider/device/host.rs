@@ -69,6 +69,21 @@ impl Device {
         self.handles.write().insert(id, h);
         Ok([id, 0, 0])
     }
+    fn info_words(&self, key: Key) -> Result<[u64; 3]> {
+        Ok(match self.store.info(key)? {
+            None => [0; 3],
+            Some(Info {
+                length,
+                reserved: Some(end),
+                ..
+            }) => [3, length, end],
+            Some(Info { length, blocks, .. }) => [
+                1 + blocks.is_some() as u64,
+                length,
+                blocks.unwrap_or_default(),
+            ],
+        })
+    }
     fn execute(&self, r: Request, data: &mut [u8]) -> Result<[u64; 3]> {
         let [a, b, c] = r.args;
         let key = || decode(r.key);
@@ -76,7 +91,12 @@ impl Device {
             Key::Data(i) => Ok(i),
             _ => Err(Errno(22)),
         };
-        if !data.is_empty() && !matches!(r.op, READ | WRITE | READ_AT | WRITE_AT | NEXT) {
+        if !data.is_empty()
+            && !matches!(
+                r.op,
+                READ | WRITE | READ_AT | WRITE_AT | NEXT | DATA_INFO | READ_ONCE | WRITE_ONCE
+            )
+        {
             return Err(Errno(22));
         }
         let done = Ok([0; 3]);
@@ -105,20 +125,35 @@ impl Device {
                     self.store.installing() as u64,
                 ])
             }
-            INFO => {
-                return Ok(match self.store.info(key()?)? {
-                    None => [0; 3],
-                    Some(Info {
-                        length,
-                        reserved: Some(end),
-                        ..
-                    }) => [3, length, end],
-                    Some(Info { length, blocks, .. }) => [
-                        1 + blocks.is_some() as u64,
-                        length,
-                        blocks.unwrap_or_default(),
-                    ],
-                })
+            EXTENSIONS => return Ok([BATCH_IO, 0, 0]),
+            INFO => return self.info_words(key()?),
+            DATA_INFO if !data.is_empty() && data.len().is_multiple_of(24) => {
+                for slot in data.chunks_exact_mut(24) {
+                    let ino = u64::from_le_bytes(slot[..8].try_into().unwrap());
+                    let words = self.info_words(Key::Data(ino))?;
+                    for (dst, word) in slot.chunks_exact_mut(8).zip(words) {
+                        dst.copy_from_slice(&word.to_le_bytes());
+                    }
+                }
+                return Ok([data.len() as u64, 0, 0]);
+            }
+            READ_ONCE | WRITE_ONCE | SYNC_ONCE if r.handle == 0 && b == 0 && c == 0 => {
+                let write = match r.op {
+                    READ_ONCE => false,
+                    WRITE_ONCE => true,
+                    SYNC_ONCE if a <= 1 => self.store.sync_needs_write(),
+                    _ => return Err(Errno(22)),
+                };
+                let file = self.store.open_object(inode()?, write)?;
+                let n = match r.op {
+                    READ_ONCE => file.read_at(data, a).map_err(host_errno)?,
+                    WRITE_ONCE => file.write_at(data, a).map_err(host_errno)?,
+                    _ => {
+                        file.sync(a == 1)?;
+                        0
+                    }
+                };
+                return Ok([n as u64, 0, 0]);
             }
             VISIT => return self.insert(Handle::Scan(Mutex::new(Box::new(self.store.keys()?)))),
             CREATE => {

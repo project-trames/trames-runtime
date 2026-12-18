@@ -10,7 +10,9 @@ static const char *disk_path;
 static bool disk_create;
 static void *disk_device;
 static unsigned char *disk_windows;
-enum { DISK_WINDOW = 65536 };
+// One full 64 KiB VFS transfer plus the packet header, rounded to
+// board pages. Keep the original stride when RAM is tight.
+static size_t disk_stride;
 
 #ifdef SESSION_DISK_TRACE
 // Optional POSIX diagnostic. launchd may terminate the monitor without a
@@ -46,7 +48,7 @@ static int trace_open(void) {
 #ifdef SESSION_DISK_STATS
 // Monitor-only breakdown, one writer per lane. Bucket zero covers unknown
 // opcodes. Neither request validation nor device service depends on it.
-enum { DISK_OPS = 27 };
+enum { DISK_OPS = 32 };
 struct disk_sample { uint64_t calls, requested, errors; };
 static struct disk_sample (*disk_stats)[DISK_OPS];
 #endif
@@ -113,7 +115,10 @@ static int disk_attach(void *ram) {
     if (!disk_path) return 1;
     uint64_t *h = (uint64_t *)ram + 0x100000 / 8;
     if (!disk_launch(ram, h)) return 0;
-    if (session_cpus > (h[2] - 8192 - h[5]) / DISK_WINDOW) return 0;
+    if (!session_cpus || h[2] < 8192 || h[5] > h[2] - 8192) return 0;
+    uint64_t room = (h[2] - 8192 - h[5]) / session_cpus;
+    if (room < 65536) return 0;
+    disk_stride = room >= 65536 + 4096 ? 65536 + 4096 : 65536;
 #ifdef SESSION_DISK_TRACE
     if (!trace_open()) return 0;
 #endif
@@ -126,14 +131,14 @@ static int disk_attach(void *ram) {
     disk_windows = (unsigned char *)ram + h[5];
     h[23] = session_disk_version();
     h[24] = h[5];
-    h[25] = DISK_WINDOW;
+    h[25] = disk_stride;
     h[26] = disk_create;
-    h[5] += (uint64_t)session_cpus * DISK_WINDOW;
+    h[5] += (uint64_t)session_cpus * disk_stride;
     return 1;
 }
 static int disk_submit(unsigned cpu) {
     if (!disk_device || cpu >= session_cpus) return 0;
-    unsigned char *window = disk_windows + (size_t)cpu * DISK_WINDOW;
+    unsigned char *window = disk_windows + (size_t)cpu * disk_stride;
 #if defined(SESSION_DISK_STATS) || defined(SESSION_DISK_TRACE)
     // Fixed little-endian Packet layout in storage/provider/device.rs.
     uint64_t op, bytes;
@@ -149,7 +154,7 @@ static int disk_submit(unsigned cpu) {
 #ifdef SESSION_DISK_TRACE
     uint64_t begin = disk_time();
 #endif
-    session_disk_submit(disk_device, window, DISK_WINDOW);
+    session_disk_submit(disk_device, window, disk_stride);
 #ifdef SESSION_DISK_TRACE
     uint64_t end = disk_time();
     struct disk_lane *lane = &disk_trace[cpu];

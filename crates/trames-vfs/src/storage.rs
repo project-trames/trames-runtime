@@ -220,7 +220,8 @@ impl DiskObject {
             .sync_range(offset, length, flags)
     }
     pub(super) fn sync_content(&self, data_only: bool) -> Result<()> {
-        self.open(self.backing.sync_needs_write())?
+        self.backing
+            .access(self.backing.sync_needs_write(), Some(0))?
             .sync(data_only)?;
         self.backing.sync_caps()?;
         // A data-only barrier need not persist all metadata. A later full
@@ -235,6 +236,47 @@ impl DiskObject {
 // the provider or exposing a native descriptor to common mapping code.
 pub(super) type DiskLease = Arc<dyn provider::ObjectIo>;
 
+// One byte operation can borrow the already pinned descriptor, own a
+// temporary lease, or transfer just its inode number for a single device
+// window. Only retained leases may enter the inode's weak handle cache.
+pub(super) enum Access<'a> {
+    Pinned(&'a dyn provider::ObjectIo),
+    Open(DiskLease),
+    Direct(&'a dyn StoreIo, u64),
+}
+impl Access<'_> {
+    fn file(&self) -> &dyn provider::ObjectIo {
+        match self {
+            Self::Pinned(f) => *f,
+            Self::Open(f) => f.as_ref(),
+            Self::Direct(..) => unreachable!(),
+        }
+    }
+    pub(super) fn read_at(&self, b: &mut [u8], offset: u64) -> trames_shared::io::Result<usize> {
+        if let Self::Direct(store, ino) = self {
+            return store
+                .single(*ino, provider::Single::Read(offset, b))
+                .map_err(provider::error);
+        }
+        self.file().read_at(b, offset)
+    }
+    pub(super) fn write_at(&self, b: &[u8], offset: u64) -> trames_shared::io::Result<usize> {
+        if let Self::Direct(store, ino) = self {
+            return store
+                .single(*ino, provider::Single::Write(offset, b))
+                .map_err(provider::error);
+        }
+        self.file().write_at(b, offset)
+    }
+    fn sync(&self, data_only: bool) -> Result<()> {
+        if let Self::Direct(store, ino) = self {
+            return store
+                .single(*ino, provider::Single::Sync(data_only))
+                .map(drop);
+        }
+        self.file().sync(data_only)
+    }
+}
 impl DiskBacking {
     fn store(&self) -> Result<&dyn StoreIo> {
         self._store
@@ -286,6 +328,14 @@ impl DiskBacking {
     }
     // Submitted durability jobs revalidate and open a fresh handle.
     pub(super) fn sync_independent(&self, data_only: bool) -> Result<()> {
+        if let Some(store) = &self._store {
+            if store.io.single_limit() != 0 {
+                return store
+                    .io
+                    .single(self.inode, provider::Single::Sync(data_only))
+                    .map(drop);
+            }
+        }
         self.open(self.sync_needs_write())?.sync(data_only)
     }
     pub(super) fn private_lease(&self, write: bool) -> Result<Option<DiskLease>> {
@@ -295,8 +345,14 @@ impl DiskBacking {
         self.handle(write).map(Some)
     }
     pub(super) fn handle(&self, write: bool) -> Result<DiskLease> {
+        let Access::Open(file) = self.access(write, None)? else {
+            unreachable!()
+        };
+        Ok(file)
+    }
+    pub(super) fn access(&self, write: bool, single: Option<usize>) -> Result<Access<'_>> {
         let Some(store) = &self._store else {
-            return self.open(write);
+            return self.open(write).map(Access::Open);
         };
         // Only pin a weak handle and detach the birth marker under the
         // inode gate. Opening or closing a provider handle can leave the VM.
@@ -314,7 +370,13 @@ impl DiskBacking {
             drop(retired);
         }
         if let Some(file) = cached {
-            return Ok(file);
+            return Ok(Access::Open(file));
+        }
+        if let Some(n) = single {
+            let limit = store.io.single_limit();
+            if limit != 0 && n <= limit {
+                return Ok(Access::Direct(store.io.as_ref(), self.inode));
+            }
         }
 
         // Another opener may publish while this request is in the device.
@@ -329,7 +391,7 @@ impl DiskBacking {
             }
             winner
         });
-        Ok(winner.unwrap_or(file))
+        Ok(Access::Open(winner.unwrap_or(file)))
     }
     /// Prepare a zero-cost account before publishing the first size.
     /// The backing keeps it alive even after the final OFD closes if
@@ -858,8 +920,8 @@ impl DiskStore {
             }),
         }))
     }
-    fn load(self: &Arc<Self>, inode: u64) -> Result<FileData> {
-        let info = self.io.info(Key::Data(inode))?.ok_or(Errno(2))?;
+    fn load(self: &Arc<Self>, inode: u64, info: Option<provider::Info>) -> Result<FileData> {
+        let info = info.ok_or(Errno(2))?;
         let length = info.length;
         let allocated = info.blocks.unwrap_or_default().saturating_mul(512);
         let preallocated_on_load = if let Some(end) = info.reserved {
@@ -1219,12 +1281,67 @@ fn decode(disk: &Arc<DiskStore>, data: &[u8]) -> Result<Filesystem> {
     }
     let mut nodes = BTreeMap::new();
     let mut used = 0u64;
+    let window = disk.io.info_window();
+    type Fields = (u64, u32, u32, u32, [Timestamp; 3]);
+    let mut pending = Vec::<Fields>::new();
+    // Inode::new registers file data, caches the file type and publishes
+    // metadata. Construct it only once, with the final content in place.
+    let mut insert = |(ino, mode, uid, gid, times): Fields, content: Content| -> Result<()> {
+        if let Content::File(b) = &content {
+            used = used
+                .checked_add(b.len())
+                .filter(|&v| v <= limits.file_bytes)
+                .ok_or(Errno(28))?;
+        }
+        if nodes
+            .insert(
+                ino,
+                Arc::new(Inode::new(Node {
+                    identity: 0,
+                    record_locks: trames_shared::Published::new(),
+                    whole_locks: trames_shared::Published::new(),
+                    notifications: inotify::Marks::default(),
+                    path_hint: Default::default(),
+                    device: 0xfd01,
+                    content,
+                    mode,
+                    uid,
+                    gid,
+                    volatile: false,
+                    inode: ino,
+                    links: 0,
+                    times,
+                    xattrs: BTreeMap::new(),
+                    seals: None,
+                })),
+            )
+            .is_some()
+        {
+            return Err(Errno(22));
+        }
+        Ok(())
+    };
+    let flush = |pending: &mut Vec<Fields>,
+                 insert: &mut dyn FnMut(Fields, Content) -> Result<()>|
+     -> Result<()> {
+        let mut records = pending.iter();
+        disk.io
+            .data_info(&mut pending.iter().map(|r| r.0), &mut |ino, info| {
+                let fields = records.next().filter(|r| r.0 == ino).ok_or(Errno(5))?;
+                insert(*fields, Content::File(disk.load(ino, info)?))
+            })?;
+        if records.next().is_some() {
+            return Err(Errno(5));
+        }
+        pending.clear();
+        Ok(())
+    };
     for _ in 0..count {
         let ino = d.u64()?;
         let mode = d.u32()?;
         let (uid, gid) = (d.u32()?, d.u32()?);
         let kind = d.take(4)?;
-        if ino == 0 || ino >= next_inode || nodes.contains_key(&ino) || kind[1..] != [0, 0, 0] {
+        if ino == 0 || ino >= next_inode || kind[1..] != [0, 0, 0] {
             return Err(Errno(22));
         }
         let mut times = [Timestamp::default(); 3];
@@ -1249,7 +1366,20 @@ fn decode(disk: &Arc<DiskStore>, data: &[u8]) -> Result<Filesystem> {
         }
         let (content, type_) = match kind[0] {
             0 => (Content::Directory, 0o40000),
-            1 => (Content::File(disk.load(ino)?), 0o100000),
+            1 if mode & !0o7777 == 0o100000 => {
+                if window > 1 {
+                    pending.try_reserve(1).map_err(|_| Errno(12))?;
+                    pending.push((ino, mode, uid, gid, times));
+                    if pending.len() == window {
+                        flush(&mut pending, &mut insert)?;
+                    }
+                    continue;
+                }
+                (
+                    Content::File(disk.load(ino, disk.io.info(Key::Data(ino))?)?),
+                    0o100000,
+                )
+            }
             2 => (Content::Null, 0o20000),
             3 => (Content::Terminal, 0o20000),
             4 => (Content::Symlink(target), 0o120000),
@@ -1267,33 +1397,10 @@ fn decode(disk: &Arc<DiskStore>, data: &[u8]) -> Result<Filesystem> {
         if mode & !0o7777 != type_ {
             return Err(Errno(22));
         }
-        if let Content::File(b) = &content {
-            used = used
-                .checked_add(b.len())
-                .filter(|&v| v <= limits.file_bytes)
-                .ok_or(Errno(28))?;
-        }
-        nodes.insert(
-            ino,
-            Arc::new(Inode::new(Node {
-                identity: 0,
-                record_locks: trames_shared::Published::new(),
-                whole_locks: trames_shared::Published::new(),
-                notifications: inotify::Marks::default(),
-                path_hint: Default::default(),
-                device: 0xfd01,
-                content,
-                mode,
-                uid,
-                gid,
-                volatile: false,
-                inode: ino,
-                links: 0,
-                times,
-                xattrs: BTreeMap::new(),
-                seals: None,
-            })),
-        );
+        insert((ino, mode, uid, gid, times), content)?;
+    }
+    if !pending.is_empty() {
+        flush(&mut pending, &mut insert)?;
     }
     if version >= 4 {
         let count = d.u32()? as usize;

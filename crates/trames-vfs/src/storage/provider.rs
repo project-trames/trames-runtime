@@ -93,6 +93,13 @@ pub struct Info {
     pub reserved: Option<u64>,
 }
 
+/// A single operation on a private inode with no retained provider handle.
+pub enum Single<'a> {
+    Read(u64, &'a mut [u8]),
+    Write(u64, &'a [u8]),
+    Sync(bool),
+}
+
 pub trait RecordIo: Write + Seek + Send + Sync {
     fn set_len(&self, length: u64) -> io::Result<()>;
     fn sync_all(&self) -> io::Result<()>;
@@ -110,6 +117,29 @@ pub trait Store: Send + Sync {
     }
     /// Missing names return None. Reject all non-regular objects.
     fn info(&self, key: Key) -> Result<Option<Info>>;
+    /// Preferred number of file records per metadata request.
+    fn info_window(&self) -> usize {
+        1
+    }
+    /// In-order metadata walk over the unpublished volume. No provider
+    /// lock may be held while calling the visitor.
+    fn data_info(
+        &self,
+        inodes: &mut dyn Iterator<Item = u64>,
+        visit: &mut dyn FnMut(u64, Option<Info>) -> Result<()>,
+    ) -> Result<()> {
+        for ino in inodes {
+            visit(ino, self.info(Key::Data(ino))?)?;
+        }
+        Ok(())
+    }
+    /// Zero means a retained open is always required.
+    fn single_limit(&self) -> usize {
+        0
+    }
+    fn single(&self, _inode: u64, _op: Single<'_>) -> Result<usize> {
+        Err(Errno(95))
+    }
     /// Stream validated, regular object names. Do not hold a gate over
     /// the callback, which can read other objects in this store.
     fn visit(&self, visit: &mut dyn FnMut(Key) -> Result<()>) -> Result<()>;
@@ -137,6 +167,24 @@ pub trait ObjectIo: Send + Sync {
     fn reserve(&self, offset: u64, end: u64) -> Result<()>;
     fn sync_range(&self, offset: u64, length: u64, flags: u32) -> Result<()>;
     fn sync(&self, data_only: bool) -> Result<()>;
+}
+
+pub(super) fn error(e: Errno) -> io::Error {
+    use io::ErrorKind::*;
+    io::Error::new(
+        match e.0 {
+            2 => NotFound,
+            4 => Interrupted,
+            12 => OutOfMemory,
+            13 => PermissionDenied,
+            17 => AlreadyExists,
+            22 => InvalidInput,
+            27 => FileTooLarge,
+            28 => StorageFull,
+            _ => Other,
+        },
+        e,
+    )
 }
 
 pub mod device;

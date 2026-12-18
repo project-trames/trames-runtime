@@ -21,7 +21,7 @@ impl Channel for Board {
         let capacity = self.max_payload();
         let len = match &payload {
             Payload::None => 0,
-            Payload::Read(b) => b.len(),
+            Payload::Read(b) | Payload::Exchange(b) => b.len(),
             Payload::Write(b) => b.len(),
         };
         if len > capacity {
@@ -35,7 +35,9 @@ impl Channel for Board {
         // The monitor only accesses this CPU's window while it is stopped.
         unsafe {
             let data = header.add(1).cast::<u8>();
-            if let Payload::Write(src) = &payload {
+            if let Payload::Exchange(src) = &payload {
+                core::ptr::copy_nonoverlapping(src.as_ptr(), data, len);
+            } else if let Payload::Write(src) = &payload {
                 core::ptr::copy_nonoverlapping(src.as_ptr(), data, len);
             }
             header.write_volatile(Packet {
@@ -49,7 +51,7 @@ impl Channel for Board {
             if reply.error != 0 {
                 return Err(Errno(u32::try_from(reply.error).unwrap_or(5)));
             }
-            if let Payload::Read(dst) = &mut payload {
+            if let Payload::Read(dst) | Payload::Exchange(dst) = &mut payload {
                 let n = reply.reply[0];
                 if n > len as u64 {
                     return Err(Errno(5));

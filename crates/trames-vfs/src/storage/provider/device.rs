@@ -36,6 +36,33 @@ const CLOSE: u64 = 23;
 const FEATURES: u64 = 24;
 const SPACE: u64 = 25;
 const PUBLISH_INSTALL: u64 = 26;
+// Optional extension to the existing board ABI. Old monitors reject the
+// discovery request before any mutation. Never retry a submitted operation.
+const EXTENSIONS: u64 = 27;
+const DATA_INFO: u64 = 28;
+const READ_ONCE: u64 = 29;
+const WRITE_ONCE: u64 = 30;
+const SYNC_ONCE: u64 = 31;
+const BATCH_IO: u64 = 1;
+
+fn decode_info(key: Key, [kind, length, blocks]: [u64; 3]) -> Result<Option<Info>> {
+    match kind {
+        0 if length == 0 && blocks == 0 => Ok(None),
+        1 | 2 => Ok(Some(Info {
+            length,
+            blocks: (kind == 2).then_some(blocks),
+            reserved: None,
+        })),
+        3 if matches!(key, Key::Data(_)) && length <= blocks && blocks <= i64::MAX as u64 => {
+            Ok(Some(Info {
+                length,
+                blocks: None,
+                reserved: Some(blocks),
+            }))
+        }
+        _ => Err(Errno(5)),
+    }
+}
 
 type Encoded = [u64; 3];
 fn encode(key: Key) -> Encoded {
@@ -86,7 +113,7 @@ pub struct Request {
 impl Request {
     #[cfg(test)]
     pub(crate) fn reopens_object(&self) -> bool {
-        self.op == OPEN
+        matches!(self.op, OPEN | READ_ONCE | WRITE_ONCE | SYNC_ONCE)
     }
     pub fn is_install_publication(&self) -> bool {
         self.op == PUBLISH_INSTALL
@@ -116,6 +143,8 @@ pub enum Payload<'a> {
     None,
     Read(&'a mut [u8]),
     Write(&'a [u8]),
+    /// Initialized request slots are overwritten by an equal-size response.
+    Exchange(&'a mut [u8]),
 }
 pub trait Channel: Send + Sync {
     /// Negotiated transfer granularity, independent of the size of an I/O.
@@ -129,6 +158,7 @@ pub trait Channel: Send + Sync {
 pub struct Remote {
     channel: Arc<dyn Channel>,
     write_sync: bool,
+    batch: bool,
 }
 struct Lease {
     channel: Arc<dyn Channel>,
@@ -144,7 +174,13 @@ impl Remote {
         if version != VERSION || write_sync > 1 || staging != u64::from(initialize) {
             return Err(Errno(71));
         }
+        let batch = match channel.exchange(Request::new(EXTENSIONS), Payload::None) {
+            Ok([features, _, _]) => features & BATCH_IO != 0,
+            Err(Errno(22)) => false,
+            Err(e) => return Err(e),
+        };
         Ok(Self {
+            batch,
             channel,
             write_sync: write_sync != 0,
         })
@@ -177,27 +213,84 @@ impl Store for Remote {
         })
     }
     fn info(&self, key: Key) -> Result<Option<Info>> {
-        let [kind, length, blocks] = self.call(Request::key(INFO, key))?;
-        match kind {
-            0 => Ok(None),
-            1 | 2 => Ok(Some(Info {
-                length,
-                blocks: (kind == 2).then_some(blocks),
-                reserved: None,
-            })),
-            3 if matches!(key, Key::Data(_)) && length <= blocks && blocks <= i64::MAX as u64 => {
-                Ok(Some(Info {
-                    length,
-                    blocks: None,
-                    reserved: Some(blocks),
-                }))
+        decode_info(key, self.call(Request::key(INFO, key))?)
+    }
+    fn info_window(&self) -> usize {
+        if self.batch {
+            self.channel.max_payload() / 24
+        } else {
+            1
+        }
+    }
+    fn data_info(
+        &self,
+        inodes: &mut dyn Iterator<Item = u64>,
+        visit: &mut dyn FnMut(u64, Option<Info>) -> Result<()>,
+    ) -> Result<()> {
+        let slots = self.info_window();
+        let mut ids = alloc::vec::Vec::new();
+        let mut bytes = alloc::vec::Vec::new();
+        while let Some(ino) = inodes.next() {
+            if slots == 1 {
+                visit(ino, self.info(Key::Data(ino))?)?;
+                continue;
             }
+            ids.clear();
+            for id in core::iter::once(ino).chain((&mut *inodes).take(slots - 1)) {
+                ids.try_reserve(1).map_err(|_| Errno(12))?;
+                ids.push(id);
+            }
+            let size = ids.len() * 24;
+            bytes.clear();
+            bytes.try_reserve_exact(size).map_err(|_| Errno(12))?;
+            bytes.resize(size, 0);
+            for (slot, id) in bytes.chunks_exact_mut(24).zip(&ids) {
+                slot[..8].copy_from_slice(&id.to_le_bytes());
+            }
+            let reply = self
+                .channel
+                .exchange(Request::new(DATA_INFO), Payload::Exchange(&mut bytes))?;
+            if reply != [size as u64, 0, 0] {
+                return Err(Errno(5));
+            }
+            for (&id, slot) in ids.iter().zip(bytes.chunks_exact(24)) {
+                let words = core::array::from_fn(|i| {
+                    u64::from_le_bytes(slot[i * 8..i * 8 + 8].try_into().unwrap())
+                });
+                visit(id, decode_info(Key::Data(id), words)?)?;
+            }
+        }
+        Ok(())
+    }
+    fn single_limit(&self) -> usize {
+        if self.batch {
+            self.channel.max_payload()
+        } else {
+            0
+        }
+    }
+    fn single(&self, inode: u64, op: Single<'_>) -> Result<usize> {
+        let (code, arg, len, payload) = match op {
+            Single::Read(offset, buf) => (READ_ONCE, offset, buf.len(), Payload::Read(buf)),
+            Single::Write(offset, buf) => (WRITE_ONCE, offset, buf.len(), Payload::Write(buf)),
+            Single::Sync(data_only) => (SYNC_ONCE, data_only as u64, 0, Payload::None),
+        };
+        if !self.batch || len > self.single_limit() {
+            return Err(Errno(22));
+        }
+        let mut request = Request::key(code, Key::Data(inode));
+        request.args[0] = arg;
+        match self.channel.exchange(request, payload)? {
+            [n, 0, 0] if n <= len as u64 => Ok(n as usize),
             _ => Err(Errno(5)),
         }
     }
     fn visit(&self, visit: &mut dyn FnMut(Key) -> Result<()>) -> Result<()> {
         let scan = self.lease(Request::new(VISIT))?;
-        let mut bytes = [0u8; 24 * 64];
+        let size = self.channel.max_payload() / 24 * 24;
+        let mut bytes = alloc::vec::Vec::new();
+        bytes.try_reserve_exact(size).map_err(|_| Errno(12))?;
+        bytes.resize(size, 0);
         loop {
             let n = scan.transfer(NEXT, 0, Payload::Read(&mut bytes))?;
             if n == 0 {
@@ -258,23 +351,6 @@ impl Store for Remote {
     }
 }
 
-fn error(e: Errno) -> io::Error {
-    use io::ErrorKind::*;
-    io::Error::new(
-        match e.0 {
-            2 => NotFound,
-            4 => Interrupted,
-            12 => OutOfMemory,
-            13 => PermissionDenied,
-            17 => AlreadyExists,
-            22 => InvalidInput,
-            27 => FileTooLarge,
-            28 => StorageFull,
-            _ => Other,
-        },
-        e,
-    )
-}
 impl Lease {
     fn call(&self, op: u64, args: [u64; 3]) -> Result<u64> {
         self.channel
@@ -290,6 +366,7 @@ impl Lease {
     }
     fn transfer(&self, op: u64, offset: u64, mut p: Payload<'_>) -> Result<usize> {
         let limit = match &p {
+            Payload::Exchange(_) => return Err(Errno(22)),
             Payload::None => 0,
             Payload::Read(b) => b.len(),
             Payload::Write(b) => b.len(),
@@ -301,7 +378,7 @@ impl Lease {
             let bytes = match &mut p {
                 Payload::Read(dst) => Payload::Read(&mut dst[done..done + n]),
                 Payload::Write(src) => Payload::Write(&src[done..done + n]),
-                Payload::None => unreachable!(),
+                Payload::None | Payload::Exchange(_) => unreachable!(),
             };
             let Some(at) = offset.checked_add(done as u64) else {
                 break;
@@ -441,5 +518,98 @@ mod tests {
             assert_eq!(lease.write_at(&data, 8192).unwrap(), expected);
             assert_eq!(channel.completed.load(Ordering::Relaxed), expected);
         }
+    }
+
+    use core::sync::atomic::Ordering::Relaxed;
+
+    struct Probe {
+        legacy: bool,
+        calls: AtomicUsize,
+    }
+    impl Channel for Probe {
+        fn max_payload(&self) -> usize {
+            127
+        }
+        fn exchange(&self, r: Request, payload: Payload<'_>) -> Result<[u64; 3]> {
+            match (r.op, payload) {
+                (FEATURES, Payload::None) => Ok([VERSION, 0, 0]),
+                (EXTENSIONS, Payload::None) if self.legacy => Err(Errno(22)),
+                (EXTENSIONS, Payload::None) => Ok([BATCH_IO, 0, 0]),
+                (INFO, Payload::None) if self.legacy => {
+                    self.calls.fetch_add(1, Relaxed);
+                    Ok([2, r.key[1], 1])
+                }
+                (DATA_INFO, Payload::Exchange(buf)) if !self.legacy => {
+                    assert!(buf.len() <= self.max_payload());
+                    self.calls.fetch_add(1, Relaxed);
+                    for slot in buf.chunks_exact_mut(24) {
+                        let id = u64::from_le_bytes(slot[..8].try_into().unwrap());
+                        if id == 99 {
+                            return Ok([0; 3]);
+                        }
+                        slot[..8].copy_from_slice(&2u64.to_le_bytes());
+                        slot[8..16].copy_from_slice(&id.to_le_bytes());
+                        slot[16..].copy_from_slice(&1u64.to_le_bytes());
+                    }
+                    Ok([buf.len() as u64, 0, 0])
+                }
+                (WRITE_ONCE, Payload::Write(bytes)) => {
+                    self.calls.fetch_add(1, Relaxed);
+                    match r.args[0] {
+                        0 => Ok([bytes.len() as u64 - 1, 0, 0]),
+                        1 => Err(Errno(28)),
+                        _ => Ok([bytes.len() as u64 + 1, 0, 0]),
+                    }
+                }
+                (SYNC_ONCE, Payload::None) => {
+                    self.calls.fetch_add(1, Relaxed);
+                    Err(Errno(5))
+                }
+                _ => panic!("unexpected device request {}", r.op),
+            }
+        }
+    }
+    fn probe(legacy: bool) -> (Arc<Probe>, Remote) {
+        let channel = Arc::new(Probe {
+            legacy,
+            calls: AtomicUsize::new(0),
+        });
+        let disk = Remote::attach(channel.clone(), false).unwrap();
+        (channel, disk)
+    }
+    #[test]
+    fn metadata_batches_preserve_order_and_reject_incomplete_replies() {
+        for legacy in [true, false] {
+            let (channel, disk) = probe(legacy);
+            let mut seen = 0;
+            disk.data_info(&mut (1..=13).rev(), &mut |ino, info| {
+                assert_eq!(ino, 13 - seen);
+                assert_eq!(info.unwrap().length, ino);
+                seen += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(seen, 13);
+            assert_eq!(channel.calls.load(Relaxed), if legacy { 13 } else { 3 });
+            if legacy {
+                assert_eq!(disk.single_limit(), 0);
+            } else {
+                assert_eq!(
+                    disk.data_info(&mut (98..=99), &mut |_, _| panic!("partial reply")),
+                    Err(Errno(5))
+                );
+            }
+        }
+    }
+    #[test]
+    fn one_shot_completion_never_replays_a_mutation() {
+        let (channel, disk) = probe(false);
+        let write = |offset| disk.single(41, Single::Write(offset, b"abc"));
+        assert_eq!(write(0), Ok(2));
+        assert_eq!(write(1), Err(Errno(28)));
+        assert_eq!(write(2), Err(Errno(5)));
+        assert_eq!(disk.single(41, Single::Sync(true)), Err(Errno(5)));
+        assert_eq!(disk.single(41, Single::Write(0, &[0; 128])), Err(Errno(22)));
+        assert_eq!(channel.calls.load(Relaxed), 4);
     }
 }

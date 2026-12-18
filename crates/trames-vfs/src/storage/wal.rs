@@ -350,15 +350,16 @@ fn recover_missing_creations(
 ) -> Result<()> {
     let base_next = u64::from_le_bytes(base[24..32].try_into().map_err(|_| Errno(22))?);
     let mut missing = alloc::collections::BTreeSet::new();
-    for (ino, node) in &image.nodes {
-        if *ino >= base_next
-            && node.fixed[12] == 1
-            && node.references > 0
-            && disk.io.info(Key::Data(*ino))?.is_none()
-        {
-            missing.insert(*ino);
+    let mut created = image
+        .nodes
+        .range(base_next..)
+        .filter_map(|(&ino, node)| (node.fixed[12] == 1 && node.references > 0).then_some(ino));
+    disk.io.data_info(&mut created, &mut |ino, info| {
+        if info.is_none() {
+            missing.insert(ino);
         }
-    }
+        Ok(())
+    })?;
     if missing.is_empty() {
         return Ok(());
     }

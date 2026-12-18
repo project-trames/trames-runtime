@@ -457,7 +457,7 @@ mod physical {
             let mut staging;
             let buf = match payload {
                 Payload::None => &mut [][..],
-                Payload::Read(buf) => buf,
+                Payload::Read(buf) | Payload::Exchange(buf) => buf,
                 Payload::Write(buf) => {
                     staging = buf.to_vec();
                     &mut staging
@@ -479,6 +479,74 @@ mod physical {
     fn remote(dir: &Store, create: bool) -> Result<Remote> {
         Remote::attach(Arc::new(Local(Device::open(&dir.0, None, create)?)), create)
     }
+    #[test]
+    fn full_volume_preserves_cached_bytes_and_truncate_refunds_across_boots() {
+        let dir = Store::new();
+        let r = remote(&dir, true).unwrap();
+        let mut v = Vfs::open_store(Box::new(r.clone()), Default::default()).unwrap();
+        v.set_storage_limits(StorageLimits {
+            file_bytes: 8,
+            ..StorageLimits::disk()
+        })
+        .unwrap();
+        let fd = v.open_at(AT_FDCWD, b"/note", 0x42, 0o600).unwrap();
+        v.write(fd, b"x\n").unwrap();
+        v.truncate_fd(fd, 8).unwrap();
+        v.close(fd).unwrap();
+        v.sync().unwrap();
+        r.publish_install().unwrap();
+        drop(v);
+        let mut v =
+            Vfs::open_store(Box::new(remote(&dir, false).unwrap()), Default::default()).unwrap();
+        let fd = v.open_at(AT_FDCWD, b"/note", 2, 0).unwrap();
+        let before = b"x\n\0\0\0\0\0\0";
+        assert_eq!(v.pread(fd, 16, 0).unwrap(), before);
+        assert_eq!(v.pwrite(fd, b"refused", 8), Err(Errno(28)));
+        assert_eq!(v.pread(fd, 16, 0).unwrap(), before);
+        v.truncate_fd(fd, 2).unwrap();
+        assert_eq!(v.pwrite(fd, b"ok\n", 2), Ok(3));
+        v.close(fd).unwrap();
+        v.sync().unwrap();
+        drop(v);
+        let mut v = Vfs::open_disk(&dir.0, Default::default()).unwrap();
+        assert_eq!(v.allocated_bytes(), 5);
+        let fd = v.open_at(AT_FDCWD, b"/note", 0, 0).unwrap();
+        assert_eq!(v.read(fd, 16).unwrap(), b"x\nok\n");
+    }
+
+    #[test]
+    fn unpinned_io_and_mixed_metadata_allow_reentry() {
+        use provider::Single;
+        let dir = Store::new();
+        let disk = remote(&dir, true).unwrap();
+        for ino in 1..=13 {
+            if ino == 6 {
+                continue;
+            }
+            drop(disk.create_object(ino).unwrap());
+            assert_eq!(disk.single(ino, Single::Write(ino, b"xyz")), Ok(3));
+            disk.single(ino, Single::Sync(ino % 2 == 0)).unwrap();
+        }
+        let mut seen = 0;
+        disk.data_info(&mut (1..=13), &mut |ino, info| {
+            seen += 1;
+            assert_eq!(ino, seen);
+            if ino == 6 {
+                assert!(info.is_none());
+            } else {
+                assert_eq!(info.unwrap().length, ino + 3);
+                let mut buf = [0; 5];
+                assert_eq!(disk.single(ino, Single::Read(ino, &mut buf)), Ok(3));
+                assert_eq!(&buf[..3], b"xyz");
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, 13);
+        assert_eq!(disk.single(6, Single::Write(0, b"missing")), Err(Errno(2)));
+        assert!(disk.info(Key::Data(6)).unwrap().is_none());
+    }
+
     #[test]
     fn private_store_lease_follows_handles_and_preserves_deleted_data() {
         let dir = Store::new();

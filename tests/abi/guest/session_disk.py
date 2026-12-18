@@ -8,7 +8,8 @@ import struct
 import subprocess
 import tempfile
 
-from arm_session import filesystem, launch, pack
+from arm_session import filesystem, launch, pack, sized
+from session_probes import build_probes
 from arm_session_check import capture
 
 
@@ -16,6 +17,20 @@ SEED = r'''
 set -ex
 mkdir /persist
 cd /persist
+/session_store
+mkdir -p work/sub
+umask 077
+printf 'hidden\n' >private
+printf 'payload\n' >work/sub/file
+ln work/sub/file copy
+ln -s sub/file work/relative
+mv work tree
+printf 'via\n' >>tree/relative
+printf 'x\n' >note
+truncate -s 8 note
+sync -d note
+sync .
+sync -f .
 printf '%s\n' original >one
 ln one alias
 ln -s alias via
@@ -45,6 +60,25 @@ echo seeded
 REOPEN = r'''
 set -ex
 cd /persist
+/session_store reopen
+test "$(stat -c '%a:%s' private)" = 600:7
+test "$(cat private private)" = "$(printf 'hidden\nhidden')"
+test "$(readlink tree/relative)" = sub/file
+test "$(cat copy)" = "$(printf 'payload\nvia')"
+test "$(stat -c '%h' copy)" = 2
+rm -r tree
+printf 'x\n\0\0\0\0\0\0' | cmp - note
+truncate -s 2 note
+exec 3>>note
+echo linux >&3
+echo arm >&3
+exec 3>&-
+mv note renamed
+echo second >other
+mv -f other private
+dd if=data of=span bs=65536 count=4
+dd if=span of=big bs=32768
+sync -d big
 test "$(stat -c '%s' large)" = 18253615104
 rm large
 test "$(cat via)" = changed
@@ -63,6 +97,18 @@ set -ex
 cd /persist
 test "$(cat via)" = "$(printf 'changed\nnext')"
 test "$(cat moved)" = replacement
+/session_store verify
+test ! -e tree
+test ! -e other
+test ! -e note
+test "$(cat renamed)" = "$(printf 'x\nlinux\narm')"
+test "$(cat private)" = second
+test "$(stat -c '%h:%s' copy)" = 1:12
+test "$(stat -c '%s' big)" = 262144
+cmp span big
+dd if=big bs=16 skip=16383 of=tail
+dd if=/dev/zero bs=16 count=1 | cmp - tail
+test "$(dd if=big bs=16 skip=16384 | wc -c)" -eq 0
 test ! -e old
 test ! -e large
 test "$(stat -c '%h' alias)" = 1
@@ -74,9 +120,14 @@ DIGEST = hashlib.sha256(bytes(2097152) + b'z').hexdigest().encode()
 
 
 def prepare(kernel, rootfs, directory):
+    with kernel.open('rb') as f:
+        f.seek(18)
+        machine, = struct.unpack('<H', f.read(2))
+    probe, = build_probes(directory, machine == 62, ('session_store',))
+    executable = sized(b'session_store') + struct.pack('<QQQqQ', 0o755, 0, 0, 0, 1) + sized(probe.read_bytes())
     for name, script in CASES:
         seed = name == 'seeded'
-        root = filesystem(rootfs) if seed else b''
+        root = filesystem(rootfs) + executable if seed else b''
         image = launch(root, ['/bin/sh', '-c', script], ['PATH=/bin:/usr/bin:/sbin:/usr/sbin'],
                        b'', reopen=not seed)
         (directory / (name + '.ram')).write_bytes(pack(kernel, image, 512 << 20))

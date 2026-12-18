@@ -36,6 +36,8 @@
 
 [第 424 批按失效地址回收](../validation/common-kernel-session-targeted-reclaim-20261218.md)。通用内核在原地址空间定向检查失效映射，分块登记并发撤销。2,049 个驻留页中一次撤销只查一个地址。四核 HVF 的 2 GiB 浏览器完成，1 GiB 仍因 SIGKILL 失败。
 
+[第 433 批通用卷恢复与单次磁盘请求](../validation/common-kernel-session-storage-20261218.md)。HVF 同镜像三次启动的磁盘请求由 13,362 降至 5,089，同步请求保持一致。KVM、WHPX 恢复通过。Firefox 新协议两轮就绪为 8.903 和 8.554 秒，仍慢于 Hosted。旧协议对照有一次退出超时，复测通过，保留追踪。
+
 [第 432 批 Firefox 分段对照](../validation/common-kernel-session-phases-20261218.md)。HVF 两轮当前 Hosted 就绪均为 4.312 秒，Guest 为 8.496 和 9.608 秒。主要差距在建立浏览器会话。两端监视器改用 Release 设备库。迁移前 Hosted 两次在突发图片页出现子进程 SIGBUS。KVM 的 eventfd 写读在 16 对中有 14 对变慢。继续检查同步、写回和内核执行耗时，保留 Hosted 默认。
 
 [第 431 批寄存器与 SIMD 交接](../validation/common-kernel-session-registers-20261218.md)。AArch64 移除 528B 临时 FP 复制与通用寄存器二次复制；amd64 接入内核魔数 `TRAMAVX1`、KVM/WHPX AVX 能力协商、纯 AVX1 YMM0–15 交接及每核 TLS MSR 缓存，修复 `fork` 后 `ptrace` 写入 COW 页误报 `EFAULT`，清理旧板 `lose_q31`/`clobber_q`/`lose_xmm14`。四核 HVF、非 AVX KVM、AVX/非 AVX WHPX 及原生 Linux 全部通过（含 YMM14/XMM14/Q31 三边界故障注入），HVF `getpid`/`gettid` 快 8.3%–9.4%，WHPX 开启 AVX 后 `getpid`/`gettid` 仍快 9.6%–10.2%。

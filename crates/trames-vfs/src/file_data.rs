@@ -916,12 +916,10 @@ impl Bytes {
                 Ok(())
             }
             Self::Disk(d) => {
-                let opened;
                 let file = if let Some(cache) = cache {
-                    cache.file(&d.backing, false)?
+                    storage::Access::Pinned(cache.file(&d.backing, false)?)
                 } else {
-                    opened = d.open(false)?;
-                    opened.as_ref()
+                    d.backing.access(false, Some(count))?
                 };
                 let permit = if d.backing._store.is_some() {
                     cgroup::admit_io(count as u64, false).map_err(storage::host_errno)?
@@ -970,12 +968,10 @@ impl Bytes {
                     d.revoke_caps()?;
                     d.backing.mark_dirty(1);
                 }
-                let opened;
                 let file = if let Some(cache) = cache {
-                    cache.file(&d.backing, true)?
+                    storage::Access::Pinned(cache.file(&d.backing, true)?)
                 } else {
-                    opened = d.open(true)?;
-                    opened.as_ref()
+                    d.backing.access(true, Some(bytes.len()))?
                 };
                 let permit = if d.backing._store.is_some() {
                     cgroup::admit_io(bytes.len() as u64, true).map_err(storage::host_errno)?
