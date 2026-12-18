@@ -50,3 +50,25 @@ python3 tests/abi/guest/session_writes.py --entropy --cpus 4 --monitor "$MONITOR
 python3 tests/abi/guest/session_writes.py --reseed --cpus 4 --monitor "$MONITOR"
 cargo test --locked -p trames-kernel --features guest-crng --test guest_entropy
 ```
+
+## 外部能力已启用时的内部执行
+
+在 `efadc28a` 的四核 AArch64 诊断内核上，用 [session_internal.py](../../tests/abi/guest/session_internal.py) 验证 HVF。监视器编入原 GPU、显示、流式以太网与终端接口。使用本机已有的 GPU 后端静态库，未提交该二进制或工作区里其他 Vulkan 改动。测试客户端只使用本机回环地址，保持已连接且不发送输入。监视器退出后检查连接确实建立、没有外发字节，逐项核对 GPU、显示和网络报告。
+
+| 启用的能力 | 内部用例通过数 | 中途返回 |
+|---|---:|---:|
+| GPU | 6 / 6 | 0 |
+| GPU、显示 | 6 / 6 | 0 |
+| GPU、显示、终端 | 5 / 5 | 0 |
+| GPU、显示、网卡 | 6 / 6 | 0 |
+| GPU、显示、网卡、终端 | 5 / 5 | 0 |
+
+28 次均只收到每核一次终止通知。随机输出、Unix 描述符、线程、超时和解除映射覆盖全部组合。短调用与信号用例会向标准输出写结果，接入终端会产生实际外部 I/O，因此仅在其余三种组合运行。额外返回、缺少网卡报告、GPU 请求或显示帧数非零的四项反例均被拒绝。
+
+内核 SHA-256 为 `4b07478b7e4433055b45412534e30a1425ddcadc327b9051166fa469b881c1e2`。监视器 SHA-256 为 `7a8c686a899023fa619337340f797eccf52cffd4ffd138227c5b22e339845354`。使用带写入诊断的内核和启用 SESSION_BOOT、SESSION_GPU、SESSION_STREAM、SESSION_CONSOLE 的监视器复现。
+
+```sh
+python3 tests/abi/guest/session_internal.py "$KERNEL" --monitor "$MONITOR"
+```
+
+上述组合未覆盖持久磁盘、真实外部请求期间的通知以及其他后端的设备组合。对外设请求仍需区分实际 I/O 和本可由 Guest 本地完成的工作。未新增驱动。
