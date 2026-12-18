@@ -264,17 +264,20 @@ impl DisplayPort for Port {
         if rights.is_empty() {
             return Ok(self.exchange(true, &mut [0; 16], bytes)?.0);
         }
-        let mut pending = if let Some(saved) = self.pending.take() {
-            saved
-        } else {
+        // The bridge retries the same packet until a positive send. Keep
+        // completed exports across a busy later file or pool refresh as
+        // well as socket backpressure. Never publish a second lease for
+        // an already exported prefix.
+        let mut pending = self.pending.take().unwrap_or_default();
+        let mut prepared = pending.tokens.len();
+        let result = (|| {
             let device = DISPLAY.get().ok_or_else(|| err(19))?;
-            let mut saved = Pending::default();
-            for right in rights {
+            for right in &rights[prepared / 8..] {
                 let token = match right {
                     DisplayRight::File(file) => {
                         let handle = device.export(self.handle.0, file)?;
                         let token = handle.0;
-                        saved.handles.push(handle);
+                        pending.handles.push(handle);
                         token
                     }
                     DisplayRight::PipeWriter(p) => {
@@ -285,19 +288,19 @@ impl DisplayPort for Port {
                     }
                     DisplayRight::Image(_) => return Err(err(95)),
                 };
-                saved.tokens.extend_from_slice(&token.to_le_bytes());
+                pending.tokens.extend_from_slice(&token.to_le_bytes());
+                prepared = pending.tokens.len();
             }
-            saved
-        };
-        let mut a = [0; 16];
-        a[0] = rights.len() as u64;
-        pending.tokens.extend_from_slice(bytes);
-        let result = self.exchange(true, &mut a, &pending.tokens);
-        if result
-            .as_ref()
-            .is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock)
-        {
-            pending.tokens.truncate(rights.len() * 8);
+            let mut a = [0; 16];
+            a[0] = rights.len() as u64;
+            pending.tokens.extend_from_slice(bytes);
+            self.exchange(true, &mut a, &pending.tokens)
+        })();
+        if result.as_ref().is_err_and(|e| {
+            e.kind() == io::ErrorKind::WouldBlock
+                || trames_shared::ResourcePending::detail(e).is_some()
+        }) {
+            pending.tokens.truncate(prepared);
             self.pending.replace(Some(pending));
         }
         Ok(result?.0)

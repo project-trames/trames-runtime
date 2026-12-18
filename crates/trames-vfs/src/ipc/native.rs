@@ -24,6 +24,60 @@ struct Outgoing {
     #[cfg(not(target_os = "none"))]
     leases: Vec<trames_shared::ExportLease>,
     registered: bool,
+    resource: Option<SendWait>,
+}
+struct SendWait {
+    wait: Arc<dyn trames_shared::ResourceWait>,
+    _subscriptions: Vec<IoSubscription>,
+}
+impl Outgoing {
+    // The AF_UNIX receive has already consumed this packet. A shared-file
+    // pin or resize can suspend before the device accepts its first byte.
+    // This wait belongs to the bridge, never the syscall that woke it.
+    fn advance(
+        &mut self,
+        signal: &Arc<IoSignal>,
+        send: impl FnOnce(&[u8], &[Right]) -> io::Result<usize>,
+    ) -> Result<bool> {
+        if self.resource.as_ref().is_some_and(|r| !r.wait.ready()) {
+            return Ok(false);
+        }
+        self.resource = None;
+        match send(&self.bytes[self.done..], &self.fds) {
+            Ok(0) => Err(Errno(32)),
+            Ok(count) if count <= self.bytes.len() - self.done => {
+                self.done += count;
+                self.fds.clear();
+                Ok(true)
+            }
+            Ok(_) => Err(Errno(5)),
+            Err(error) => {
+                if let Some(pending) = trames_shared::ResourcePending::detail(&error) {
+                    // Resource progress is not stream progress. The adapter
+                    // owns any prepared grants until send or cancellation.
+                    let wait = pending.wait.clone();
+                    let subscriptions = wait.subscribe(signal);
+                    self.resource = Some(SendWait {
+                        wait: wait.clone(),
+                        _subscriptions: subscriptions,
+                    });
+                    // A release may have raced the subscription. The bridge
+                    // owns its continuation through the deciding recheck.
+                    if wait.ready() {
+                        signal.notify();
+                    }
+                    Ok(false)
+                } else if error.kind() == io::ErrorKind::WouldBlock {
+                    Ok(false)
+                } else {
+                    Err(io_errno(error))
+                }
+            }
+        }
+    }
+    fn wants_write(&self) -> bool {
+        self.registered && self.resource.is_none()
+    }
 }
 struct Incoming {
     bytes: Vec<u8>,
@@ -524,6 +578,7 @@ impl Connection {
                             #[cfg(not(target_os = "none"))]
                             leases: Vec::new(),
                             registered: false,
+                            resource: None,
                         };
                         pending
                             .fds
@@ -595,23 +650,11 @@ impl Connection {
                 self.command_wait = None;
             }
             packet.registered = true;
-            match self
-                .native
-                .send_msg(&packet.bytes[packet.done..], &packet.fds)
-            {
-                Ok(0) => return Err(Errno(32)),
-                Ok(count) => {
-                    if count > packet.bytes.len() - packet.done {
-                        return Err(Errno(5));
-                    }
-                    packet.done += count;
-                    packet.fds.clear();
-                    if packet.done == packet.bytes.len() {
-                        self.outgoing = None;
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) => return Err(io_errno(e)),
+            if !packet.advance(signal, |bytes, fds| self.native.send_msg(bytes, fds))? {
+                break;
+            }
+            if packet.done == packet.bytes.len() {
+                self.outgoing = None;
             }
         }
         for _ in 0..16 {
@@ -695,7 +738,7 @@ impl Connection {
             signal,
         )?;
         self.write.update(
-            self.outgoing.as_ref().is_some_and(|p| p.registered),
+            self.outgoing.as_ref().is_some_and(Outgoing::wants_write),
             &self.native,
             true,
             &events,
@@ -912,6 +955,119 @@ mod tests {
                 trames_shared::time::Instant::now() + core::time::Duration::from_secs(2),
             ))
             .unwrap();
+    }
+    #[derive(Default)]
+    struct FileBusy {
+        ready: core::sync::atomic::AtomicBool,
+        changes: Arc<trames_shared::Readiness>,
+    }
+    impl trames_shared::ResourceWait for FileBusy {
+        fn ready(&self) -> bool {
+            self.ready.load(Ordering::Acquire)
+        }
+        fn subscribe(&self, signal: &Arc<IoSignal>) -> Vec<IoSubscription> {
+            vec![self.changes.subscribe(signal)]
+        }
+    }
+    fn outgoing(file: &SharedFile) -> Outgoing {
+        Outgoing {
+            bytes: b"buffer".to_vec(),
+            fds: vec![file.duplicate_fd().unwrap()],
+            done: 0,
+            leases: Vec::new(),
+            registered: true,
+            resource: None,
+        }
+    }
+    #[test]
+    fn busy_export_keeps_the_connection_and_original_right_until_resource_wakes() {
+        let mut vfs = Vfs::default();
+        let services = Services::new(&vfs, Server::new().unwrap()).unwrap();
+        let (fd, bridge, native) = test_bridge(&mut vfs, &services);
+        let mut connection = bridge.state.take().unwrap();
+        let file = SharedFile::anonymous().unwrap();
+        file.write_at(0, b"pixels").unwrap();
+        let mut packet = outgoing(&file);
+        let wait = Arc::new(FileBusy::default());
+        let scope = crate::resource_io::Scope::enter();
+        assert!(!packet
+            .advance(&bridge.signal, |_, _| {
+                Err(trames_shared::ResourcePending::io_error(wait.clone()))
+            })
+            .unwrap());
+        assert!(scope.finish().is_none());
+        assert!(!packet.wants_write());
+        assert!(!packet
+            .advance(&bridge.signal, |_, _| panic!("premature retry"))
+            .unwrap());
+        assert_eq!((packet.done, packet.fds.len()), (0, 1));
+        connection.outgoing = Some(packet);
+        bridge.state.replace(Some(connection));
+        // Neither a readable socket nor a new local send completes a file wait.
+        native.send_msg(b"in", &[]).unwrap();
+        bridge.drive();
+        assert_eq!(vfs.read(fd, 2).unwrap(), b"in");
+        let mut bytes = [0; 16];
+        let mut rights = VecDeque::new();
+        assert_eq!(
+            native.rcv_msg(&mut bytes, &mut rights).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        wait.ready.store(true, Ordering::Release);
+        wait.changes.notify_atomic();
+        assert_eq!(native.rcv_msg(&mut bytes, &mut rights).unwrap(), 6);
+        assert_eq!(&bytes[..6], b"buffer");
+        assert_eq!(rights.len(), 1);
+        assert_eq!(
+            SharedFile::import(rights.pop_front().unwrap())
+                .unwrap()
+                .key(),
+            file.key()
+        );
+        assert_eq!(vfs.write(fd, b"next").unwrap(), 4);
+        assert_eq!(native.rcv_msg(&mut bytes, &mut rights).unwrap(), 4);
+        assert_eq!(&bytes[..4], b"next");
+        assert!(rights.is_empty());
+    }
+
+    #[test]
+    fn send_rechecks_raced_release_and_never_replays_rights_after_short_write() {
+        let (_executor, target) = executor();
+        let signal = IoSignal::new(1, Arc::downgrade(&target));
+        let file = SharedFile::anonymous().unwrap();
+        let mut packet = outgoing(&file);
+        let wait = Arc::new(FileBusy::default());
+        wait.ready.store(true, Ordering::Release);
+        assert!(!packet
+            .advance(&signal, |_, _| Err(
+                trames_shared::ResourcePending::io_error(wait.clone())
+            ))
+            .unwrap());
+        assert!(signal.ready());
+        signal.reset();
+        assert!(!packet
+            .advance(&signal, |_, _| Err(io::ErrorKind::WouldBlock.into()))
+            .unwrap());
+        assert!(packet.wants_write());
+        assert!(packet
+            .advance(&signal, |bytes, fds| {
+                assert_eq!(bytes, b"buffer");
+                assert_eq!(fds.len(), 1);
+                Ok(2)
+            })
+            .unwrap());
+        wait.ready.store(false, Ordering::Release);
+        assert!(!packet
+            .advance(&signal, |bytes, fds| {
+                assert_eq!(bytes, b"ffer");
+                assert!(fds.is_empty());
+                Err(trames_shared::ResourcePending::io_error(wait.clone()))
+            })
+            .unwrap());
+        assert_eq!(packet.done, 2);
+        drop(packet);
+        wait.changes.notify_atomic();
+        assert!(!signal.ready());
     }
     #[test]
     fn native_bridges_run_on_calling_workers_and_existing_idle_executor_without_owner_pump() {
