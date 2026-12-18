@@ -109,7 +109,10 @@ impl Batch {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::{batchable_prefix, next_batch_item, word, BATCH_BYTE_LIMIT};
+    use crate::transport::{
+        batchable_item, batchable_prefix, next_batch_item, word, BATCH_BYTE_LIMIT, CLIENT_ID_BIT,
+        DMA_BATCH_BYTE_LIMIT,
+    };
 
     #[test]
     fn batch_encodes_prefix_and_tail_within_limits() {
@@ -145,10 +148,10 @@ mod tests {
         let mut b = Batch::default();
         let args = [1u64; 16];
         for _ in 0..MAX_BATCH_ITEMS {
-            assert!(b.push(49, &args, &[], BATCH_BYTE_LIMIT));
+            assert!(b.push(49, &args, &[], DMA_BATCH_BYTE_LIMIT));
         }
-        assert!(!b.fits(0, BATCH_BYTE_LIMIT));
-        assert!(!b.push(49, &args, &[], BATCH_BYTE_LIMIT));
+        assert!(!b.fits(0, DMA_BATCH_BYTE_LIMIT));
+        assert!(!b.push(49, &args, &[], DMA_BATCH_BYTE_LIMIT));
         // Tail that exceeds capacity leaves batch intact for a prefix-only flush.
         assert!(b.take_with_tail(&[0; 16], b.bytes.len()).is_none());
         assert_eq!(b.len(), MAX_BATCH_ITEMS);
@@ -162,9 +165,20 @@ mod tests {
 
     #[test]
     fn batchable_allowlist_excludes_barriers_and_capabilities() {
-        for allowed in [12, 15, 18, 38, 39, 40, 41, 46, 49, 50, 53, 219, 276, 277] {
+        for allowed in [12, 15, 16, 18, 33, 38, 39, 40, 41, 46, 49, 50, 53, 63, 219, 250, 276, 277] {
             assert!(batchable_prefix(allowed), "op {allowed} should be allowed");
         }
+        let mut client_buf = [0u64; 16];
+        client_buf[15] = CLIENT_ID_BIT | 1;
+        assert!(batchable_item(11, &client_buf));
+        assert!(batchable_item(127, &client_buf));
+        assert!(!batchable_item(11, &[0u64; 16]));
+        assert!(!batchable_item(127, &[0u64; 16]));
+        client_buf[3] = 0x1000;
+        assert!(!batchable_item(11, &client_buf));
+        client_buf[3] = 0;
+        client_buf[5] = 0x1000;
+        assert!(!batchable_item(127, &client_buf));
         for barrier in [
             1, 2, 8, 9, 14, 17, 19, 20, 27, 48, 51, 52, 56, 70, 90, 91, 110, 111, 120, 201, 202,
             240, 251, 259, 271,

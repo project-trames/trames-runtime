@@ -14,7 +14,14 @@ impl Backend {
             return self.remove(a[1], Kind::BufferView);
         }
         self.room(1)?;
-        output(m, a[5], 8)?;
+        let client_id = a[15];
+        if client_id != 0 {
+            if a[5] != 0 || client_id & object_table::CLIENT_ID_BIT == 0 {
+                return invalid();
+            }
+        } else {
+            output(m, a[5], 8)?;
+        }
         let buffer = self.object(a[1], Kind::Buffer)?;
         let dev = &buffer.device;
         let size = graphics::vertex_size(a[2])
@@ -55,8 +62,19 @@ impl Backend {
             .range(a[4]);
         let raw = unsafe { dev.native.create_buffer_view(&info, None) }?;
         let flags = buffer.flags;
-        let id = self.put(Kind::BufferView, raw.as_raw(), vec![buffer], range, flags);
-        self.publish(m, a[5], id)
+        let id = self.put_at(
+            client_id,
+            Kind::BufferView,
+            raw.as_raw(),
+            vec![buffer],
+            range,
+            flags,
+        )?;
+        if client_id == 0 {
+            self.publish(m, a[5], id)
+        } else {
+            Ok(())
+        }
     }
     pub(super) fn sampler_call(
         &mut self,

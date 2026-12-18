@@ -50,6 +50,8 @@ const BATCH_POLL_PLAN: u64 = 15;
 const MAPPING_PLAN: u64 = 1;
 const CALL_BATCH: u64 = 2;
 const DIRECT_DMA: u64 = 4;
+const CLIENT_IDS: u64 = 8;
+const CLIENT_ID_BIT: u64 = 1 << 63;
 const DMA_FLAG: u64 = 1 << 63;
 const DMA_OUT_WRITTEN: u64 = 1;
 const DMA_DESC_BYTES: usize = 32;
@@ -57,7 +59,7 @@ const RECEIVING: u64 = 3;
 const DONE: u64 = 1;
 const PENDING: u64 = 2;
 const NEED_MAPPINGS: u64 = 4;
-const MAX_BATCH_ITEMS: usize = 64;
+const MAX_BATCH_ITEMS: usize = 512;
 #[cfg(any(target_os = "none", test))]
 const BATCH_BYTE_LIMIT: usize = 60 * 1024;
 #[cfg(any(target_os = "none", test))]
@@ -133,6 +135,7 @@ pub(super) fn batchable_prefix(op: u64) -> bool {
         || matches!(
             op,
             12 | 15
+                | 16
                 | 18
                 | 22
                 | 24
@@ -150,6 +153,7 @@ pub(super) fn batchable_prefix(op: u64) -> bool {
                 | 53
                 | 55
                 | 61
+                | 63
                 | 65
                 | 67
                 | 69
@@ -168,6 +172,19 @@ pub(super) fn batchable_prefix(op: u64) -> bool {
                 | 276
                 | 277
         )
+}
+
+/// Validates whether a batch prefix item (op + args) is permitted.
+/// Client-assigned handle creators (`11` CreateBuffer, `127` CreateBufferView)
+/// are permitted only when carrying a `CLIENT_ID_BIT` handle in `args[15]` and
+/// a cleared output pointer so they produce zero guest output in the batch.
+#[cfg(any(not(target_os = "none"), test))]
+pub(super) fn batchable_item(op: u64, args: &[u64; 16]) -> bool {
+    match op {
+        11 => args[3] == 0 && args[15] & CLIENT_ID_BIT != 0,
+        127 => args[5] == 0 && args[15] & CLIENT_ID_BIT != 0,
+        _ => batchable_prefix(op),
+    }
 }
 
 #[cfg(any(target_os = "none", test))]

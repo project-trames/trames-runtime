@@ -479,7 +479,9 @@ impl Service {
             p.context = id;
             p.args[0] = MAPPING_PLAN
                 | CALL_BATCH
+                | CLIENT_IDS
                 | if self.ram.is_some() { DIRECT_DMA } else { 0 };
+            p.args[2] = self.budget.max_allocation();
             p.finish(0);
             return;
         }
@@ -588,7 +590,7 @@ impl Service {
                 p.finish(INVALID);
                 return None;
             };
-            if !batchable_prefix(item.op) || !validate_records(item.payload) {
+            if !batchable_item(item.op, &item.args) || !validate_records(item.payload) {
                 p.finish(INVALID);
                 return None;
             }
@@ -1087,7 +1089,8 @@ mod tests {
         let mut p = packet(OPEN, 0);
         service.submit(&mut Lane::default(), &mut p, &mut [0; 8]);
         assert_eq!((p.status, p.value), (DONE, 0));
-        assert_eq!(p.args[0], MAPPING_PLAN | CALL_BATCH);
+        assert_eq!(p.args[0], MAPPING_PLAN | CALL_BATCH | CLIENT_IDS);
+        assert!(p.args[2] > 0);
         let ctx = p.context;
 
         let mut lane = Lane::default();
@@ -1232,7 +1235,11 @@ mod tests {
         let mut open = packet(OPEN, 0);
         service.submit(&mut Lane::default(), &mut open, &mut [0; 64]);
         assert_eq!((open.status, open.value), (DONE, 0));
-        assert_eq!(open.args[0], MAPPING_PLAN | CALL_BATCH | DIRECT_DMA);
+        assert_eq!(
+            open.args[0],
+            MAPPING_PLAN | CALL_BATCH | DIRECT_DMA | CLIENT_IDS
+        );
+        assert!(open.args[2] > 0);
         let ctx = open.context;
 
         // 2. Out-of-bounds DMA upload offset is rejected with INVALID in 1 call.

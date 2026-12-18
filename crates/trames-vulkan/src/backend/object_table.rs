@@ -3,6 +3,8 @@
 //! additional banks avoid imposing a million-object ceiling on host-managed use.
 use super::{Arc, BTreeMap, Ordering, DOMAIN};
 use alloc::vec::Vec;
+use std::collections::HashMap;
+pub(super) const CLIENT_ID_BIT: u64 = 1u64 << 63;
 const INDEX_BITS: u32 = 20;
 const CAPACITY: usize = 1 << INDEX_BITS;
 const GENERATIONS: u32 = (1 << (32 - INDEX_BITS)) - 1;
@@ -18,7 +20,7 @@ struct Bank<T> {
 fn domain() -> u64 {
     let value = DOMAIN.fetch_add(1, Ordering::Relaxed);
     assert!(
-        value > 0 && value <= u32::MAX as u64,
+        value > 0 && value < (1u64 << 31),
         "native handle domain exhausted"
     );
     value
@@ -103,6 +105,7 @@ enum Store<T> {
 }
 pub(super) struct ObjectTable<T> {
     store: Store<T>,
+    client: HashMap<u64, Arc<T>>,
     len: usize,
 }
 impl<T> Default for ObjectTable<T> {
@@ -129,8 +132,17 @@ impl<T> ObjectTable<T> {
                     objects: BTreeMap::new(),
                 }
             },
+            client: HashMap::new(),
             len: 0,
         }
+    }
+    pub(super) fn insert_at(&mut self, id: u64, object: Arc<T>) -> bool {
+        if id & CLIENT_ID_BIT == 0 || self.client.contains_key(&id) {
+            return false;
+        }
+        self.client.insert(id, object);
+        self.len += 1;
+        true
     }
     pub(super) fn insert(&mut self, object: Arc<T>) -> u64 {
         let id = match &mut self.store {
@@ -175,6 +187,9 @@ impl<T> ObjectTable<T> {
         id
     }
     pub(super) fn get(&self, id: &u64) -> Option<&Arc<T>> {
+        if *id & CLIENT_ID_BIT != 0 {
+            return self.client.get(id);
+        }
         match &self.store {
             Store::Tree { objects, .. } => objects.get(id),
             Store::Slab { first, others, .. } => {
@@ -189,6 +204,9 @@ impl<T> ObjectTable<T> {
     }
     #[cfg(target_vendor = "apple")]
     pub(super) fn get_mut(&mut self, id: &u64) -> Option<&mut Arc<T>> {
+        if *id & CLIENT_ID_BIT != 0 {
+            return self.client.get_mut(id);
+        }
         match &mut self.store {
             Store::Tree { objects, .. } => objects.get_mut(id),
             Store::Slab { first, others, .. } => {
@@ -202,14 +220,18 @@ impl<T> ObjectTable<T> {
         }
     }
     pub(super) fn remove(&mut self, id: &u64) -> Option<Arc<T>> {
-        let value = match &mut self.store {
-            Store::Tree { objects, .. } => objects.remove(id),
-            Store::Slab { first, others, .. } => {
-                let domain = *id >> 32;
-                if domain == first.domain {
-                    first.remove(*id)
-                } else {
-                    others.get_mut(&domain)?.remove(*id)
+        let value = if *id & CLIENT_ID_BIT != 0 {
+            self.client.remove(id)
+        } else {
+            match &mut self.store {
+                Store::Tree { objects, .. } => objects.remove(id),
+                Store::Slab { first, others, .. } => {
+                    let domain = *id >> 32;
+                    if domain == first.domain {
+                        first.remove(*id)
+                    } else {
+                        others.get_mut(&domain)?.remove(*id)
+                    }
                 }
             }
         };
@@ -219,6 +241,7 @@ impl<T> ObjectTable<T> {
         value
     }
     pub(super) fn clear(&mut self) {
+        self.client.clear();
         match &mut self.store {
             Store::Tree { objects, .. } => objects.clear(),
             Store::Slab { first, others, .. } => {
@@ -241,8 +264,9 @@ impl<T> ObjectTable<T> {
             Store::Tree { objects, .. } => (Some(objects), None, None),
             Store::Slab { first, others, .. } => (None, Some(first), Some(others)),
         };
-        tree.into_iter()
-            .flat_map(|t| t.values())
+        self.client
+            .values()
+            .chain(tree.into_iter().flat_map(|t| t.values()))
             .chain(
                 first
                     .into_iter()
@@ -256,6 +280,9 @@ impl<T> ObjectTable<T> {
             )
     }
     pub(super) fn retain(&mut self, mut keep: impl FnMut(&u64, &mut Arc<T>) -> bool) {
+        let before_client = self.client.len();
+        self.client.retain(|id, o| keep(id, o));
+        self.len -= before_client - self.client.len();
         match &mut self.store {
             Store::Tree { objects, .. } => {
                 let before = objects.len();
@@ -336,5 +363,28 @@ mod tests {
         assert!(table.get(&last).is_none());
         table.clear();
         assert!(table.is_empty());
+    }
+    #[test]
+    fn client_assigned_handles_stay_disjoint_and_reject_collisions() {
+        for slab in [false, true] {
+            let mut table = ObjectTable::new(slab);
+            let host_id = table.insert(Arc::new(1));
+            assert_eq!(host_id & CLIENT_ID_BIT, 0);
+            assert!(!table.insert_at(42, Arc::new(2)));
+            let cid = CLIENT_ID_BIT | 1;
+            assert!(table.insert_at(cid, Arc::new(3)));
+            assert!(!table.insert_at(cid, Arc::new(4)));
+            assert_eq!(**table.get(&cid).unwrap(), 3);
+            assert_eq!(table.len, 2);
+            assert_eq!(*table.remove(&cid).unwrap(), 3);
+            assert!(table.get(&cid).is_none());
+            assert_eq!(table.len, 1);
+            assert!(table.insert_at(CLIENT_ID_BIT | 2, Arc::new(5)));
+            table.retain(|id, _| *id == host_id);
+            assert_eq!(table.len, 1);
+            assert!(table.get(&(CLIENT_ID_BIT | 2)).is_none());
+            table.clear();
+            assert!(table.is_empty());
+        }
     }
 }

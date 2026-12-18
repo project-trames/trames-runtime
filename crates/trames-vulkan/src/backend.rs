@@ -805,6 +805,18 @@ impl Backend {
             .ok_or(Failure::Vk(vk::Result::ERROR_UNKNOWN))
     }
     fn put(&mut self, kind: Kind, raw: u64, deps: Vec<Arc<Object>>, size: u64, flags: u32) -> u64 {
+        self.put_at(0, kind, raw, deps, size, flags)
+            .expect("host-allocated object handle is unique")
+    }
+    fn put_at(
+        &mut self,
+        requested: u64,
+        kind: Kind,
+        raw: u64,
+        deps: Vec<Arc<Object>>,
+        size: u64,
+        flags: u32,
+    ) -> Result<u64> {
         let object = Arc::new_cyclic(|weak| Object {
             self_weak: if kind == Kind::CommandBuffer {
                 weak.clone()
@@ -856,6 +868,12 @@ impl Backend {
             budget: self.budget.clone(),
             _count: Some(self.live_objects.lease()),
         });
+        if requested != 0 {
+            if !self.objects.insert_at(requested, object) {
+                return invalid();
+            }
+            return Ok(requested);
+        }
         let parent = if matches!(kind, Kind::CommandBuffer | Kind::DescriptorSet) {
             object.deps.borrow().first().cloned()
         } else {
@@ -866,9 +884,9 @@ impl Backend {
             object.pool_slot.set(children.len());
             let id = self.objects.insert(object);
             children.push(id);
-            id
+            Ok(id)
         } else {
-            self.objects.insert(object)
+            Ok(self.objects.insert(object))
         }
     }
     fn remove_mapping(&mut self, id: u64) -> Option<Mapping> {
@@ -2487,7 +2505,14 @@ impl Backend {
             )?,
             11 => {
                 self.room(1)?;
-                output(m, a[3], 8)?;
+                let client_id = a[15];
+                if client_id != 0 {
+                    if a[3] != 0 || client_id & object_table::CLIENT_ID_BIT == 0 {
+                        return invalid();
+                    }
+                } else {
+                    output(m, a[3], 8)?;
+                }
                 if a[1] == 0 || a[1] > self.budget.max_allocation() {
                     return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.into());
                 }
@@ -2533,9 +2558,11 @@ impl Backend {
                     info = info.push_next(&mut external);
                 }
                 let raw = unsafe { d.create_buffer(&info, None) }?;
-                let id = self.put(Kind::Buffer, raw.as_raw(), vec![], a[1], a[2] as u32);
+                let id = self.put_at(client_id, Kind::Buffer, raw.as_raw(), vec![], a[1], a[2] as u32)?;
                 self.objects[&id].host_import.set(host_import);
-                write(m, a[3], &id.to_le_bytes())?;
+                if client_id == 0 {
+                    write(m, a[3], &id.to_le_bytes())?;
+                }
             }
             12 => {
                 self.address_resources.remove(&a[1]);

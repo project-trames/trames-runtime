@@ -9,7 +9,7 @@ use crate::{
     Budget, Buffers, Device, Graph, Job, JobSubscription, Request, Submission, SurfaceLease,
     TransferMetrics,
 };
-use alloc::{borrow::Cow, sync::Arc};
+use alloc::{borrow::Cow, collections::BTreeMap, sync::Arc};
 use core::{
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
@@ -17,6 +17,7 @@ use core::{
 use trames_memory::MemoryError;
 use trames_shared::collections::CatalogMap;
 use trames_shared::state::{Catalog, Slot};
+use trames_shared::sync::Mutex;
 use trames_shared::{time::Instant, IoSignal, Readiness};
 
 pub trait Channel: Send + Sync {
@@ -123,10 +124,79 @@ impl Device for Connector {
             plans: p.args[0] & MAPPING_PLAN != 0,
             batching: p.args[0] & CALL_BATCH != 0,
             direct_dma: p.args[0] & DIRECT_DMA != 0,
+            client_ids: p.args[0] & CLIENT_IDS != 0,
+            max_alloc: p.args[2],
+            next_client_id: AtomicU64::new(1),
             batch: Slot::default(),
             devices: Catalog::new(Default::default()),
+            local: Mutex::new(LocalState::default()),
         }))))
     }
+}
+const BASE_BUFFER_USAGE: u32 = 0x1ff;
+const BUFFER_USAGE_TEXEL: u32 = 0x4 | 0x8;
+const BUFFER_USAGE_BDA: u32 = 0x20000;
+
+fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+#[derive(Clone, Copy)]
+struct MemMeta {
+    size: u64,
+    mem_type: u8,
+    alloc_flags: u32,
+    external: bool,
+}
+#[derive(Clone, Copy)]
+struct BufMeta {
+    size: u64,
+    usage: u32,
+    bound: bool,
+}
+#[derive(Clone, Copy)]
+struct ImgMeta {
+    bound: bool,
+    req: Option<(u64, u64, u32)>,
+}
+#[derive(Clone, Copy)]
+struct TexelMeta {
+    elem_gcd: u64,
+    max_range: u64,
+}
+struct DeviceCache {
+    mems: BTreeMap<u64, MemMeta>,
+    buffers: BTreeMap<u64, BufMeta>,
+    images: BTreeMap<u64, ImgMeta>,
+    buf_reqs: BTreeMap<u32, (u64, u32)>,
+    texel_formats: BTreeMap<(u64, u32), TexelMeta>,
+    texel_offset_gcd: u64,
+    has_update_after_bind: bool,
+    allowed_buffer_usage: u32,
+}
+impl Default for DeviceCache {
+    fn default() -> Self {
+        Self {
+            mems: BTreeMap::new(),
+            buffers: BTreeMap::new(),
+            images: BTreeMap::new(),
+            buf_reqs: BTreeMap::new(),
+            texel_formats: BTreeMap::new(),
+            texel_offset_gcd: 0,
+            has_update_after_bind: false,
+            allowed_buffer_usage: BASE_BUFFER_USAGE,
+        }
+    }
+}
+#[derive(Default)]
+struct LocalState {
+    devices: BTreeMap<u64, DeviceCache>,
+    format_props: BTreeMap<(u64, u64), [u8; 12]>,
+    image_format_props: BTreeMap<(u64, u64, u64, u64, u64, u64), (u64, [u8; 32])>,
 }
 #[derive(Clone, Default)]
 struct Memory {
@@ -137,13 +207,226 @@ struct Session {
     plans: bool,
     batching: bool,
     direct_dma: bool,
+    client_ids: bool,
+    max_alloc: u64,
+    next_client_id: AtomicU64,
     batch: Slot<Batch>,
     devices: Catalog<CatalogMap<u64, Memory>>,
+    local: Mutex<LocalState>,
     device: Connector,
     fences: fences::Facts,
     id: u64,
 }
 impl Session {
+    fn alloc_client_id(&self) -> Option<u64> {
+        let seq = self.next_client_id.fetch_add(1, Ordering::Relaxed);
+        (seq > 0 && seq < CLIENT_ID_BIT).then_some(CLIENT_ID_BIT | seq)
+    }
+    fn has_update_after_bind(&self, device: u64) -> bool {
+        self.local
+            .lock()
+            .unwrap()
+            .devices
+            .get(&device)
+            .is_some_and(|d| d.has_update_after_bind)
+    }
+    fn push_batch_item(
+        &self,
+        op: u64,
+        args: &[u64; 16],
+        data: &[u8],
+        metrics: &mut TransferMetrics,
+    ) -> Result<bool, u64> {
+        let limit = self.batch_limit();
+        if !Batch::item_fits(data.len(), limit) {
+            return Ok(false);
+        }
+        let mut batch = self.take_batch();
+        if !batch.fits(data.len(), limit) {
+            self.store_batch(batch);
+            self.flush_prefix(metrics)?;
+            batch = self.take_batch();
+        }
+        let pushed = batch.push(op, args, data, limit);
+        self.store_batch(batch);
+        Ok(pushed)
+    }
+    fn try_local_query(
+        &self,
+        op: u64,
+        a: &[u64; 16],
+        m: &mut dyn Buffers,
+    ) -> Result<Option<u64>, MemoryError> {
+        match op {
+            58 => {
+                let cached = self
+                    .local
+                    .lock()
+                    .unwrap()
+                    .format_props
+                    .get(&(a[0], a[1]))
+                    .copied();
+                if let Some(bytes) = cached {
+                    m.write(a[2], &bytes)?;
+                    return Ok(Some(0));
+                }
+            }
+            59 if a[7] == 0 && a[8] == 0 => {
+                let key = (a[0], a[1], a[2], a[3], a[4], a[5]);
+                let cached = self
+                    .local
+                    .lock()
+                    .unwrap()
+                    .image_format_props
+                    .get(&key)
+                    .copied();
+                if let Some((res, bytes)) = cached {
+                    m.check(a[6], 32, trames_memory::Access::Write)?;
+                    if res == 0 {
+                        m.write(a[6], &bytes)?;
+                    }
+                    return Ok(Some(res));
+                }
+            }
+            13 if a[0] != 0 => {
+                let req = {
+                    let local = self.local.lock().unwrap();
+                    local.devices.get(&a[0]).and_then(|dev| {
+                        let buf = dev.buffers.get(&a[1])?;
+                        let &(align, type_bits) = dev.buf_reqs.get(&buf.usage)?;
+                        let size = buf.size.checked_next_multiple_of(align)?;
+                        Some((size, align, type_bits))
+                    })
+                };
+                if let Some((size, align, type_bits)) = req {
+                    let mut bytes = [0u8; 24];
+                    bytes[..8].copy_from_slice(&size.to_le_bytes());
+                    bytes[8..16].copy_from_slice(&align.to_le_bytes());
+                    bytes[16..20].copy_from_slice(&type_bits.to_le_bytes());
+                    m.write(a[2], &bytes)?;
+                    return Ok(Some(0));
+                }
+            }
+            _ => (),
+        }
+        Ok(None)
+    }
+    fn try_defer_client_create(
+        &self,
+        op: u64,
+        a: &[u64; 16],
+        m: &mut dyn Buffers,
+        metrics: &mut TransferMetrics,
+    ) -> Result<Option<u64>, MemoryError> {
+        if !self.client_ids || !self.batching || a[0] == 0 || a[15] != 0 {
+            return Ok(None);
+        }
+        match op {
+            11 => {
+                if a[4] != 0 || a[1] == 0 || a[1] > self.max_alloc || a[2] == 0 {
+                    return Ok(None);
+                }
+                let allowed = {
+                    let local = self.local.lock().unwrap();
+                    local
+                        .devices
+                        .get(&a[0])
+                        .map_or(BASE_BUFFER_USAGE, |d| d.allowed_buffer_usage)
+                };
+                if a[2] & !u64::from(allowed) != 0 {
+                    return Ok(None);
+                }
+                m.check(a[3], 8, trames_memory::Access::Write)?;
+                let Some(id) = self.alloc_client_id() else {
+                    return Ok(None);
+                };
+                let mut batch_args = *a;
+                batch_args[3] = 0;
+                batch_args[15] = id;
+                match self.push_batch_item(11, &batch_args, &[], metrics) {
+                    Ok(true) => (),
+                    Ok(false) => return Ok(None),
+                    Err(err) => {
+                        if err == LOST {
+                            self.fences.forget(a[0]);
+                        }
+                        return Ok(Some(err));
+                    }
+                }
+                m.write(a[3], &id.to_le_bytes())?;
+                self.local
+                    .lock()
+                    .unwrap()
+                    .devices
+                    .entry(a[0])
+                    .or_default()
+                    .buffers
+                    .insert(
+                        id,
+                        BufMeta {
+                            size: a[1],
+                            usage: a[2] as u32,
+                            bound: false,
+                        },
+                    );
+                Ok(Some(0))
+            }
+            127 => {
+                let eligible = {
+                    let local = self.local.lock().unwrap();
+                    local.devices.get(&a[0]).is_some_and(|dev| {
+                        let Some(buf) = dev.buffers.get(&a[1]) else {
+                            return false;
+                        };
+                        if !buf.bound || buf.usage & BUFFER_USAGE_TEXEL == 0 {
+                            return false;
+                        }
+                        let Some(tm) = dev.texel_formats.get(&(a[2], buf.usage)) else {
+                            return false;
+                        };
+                        let offset_align = if dev.texel_offset_gcd == 0 {
+                            256
+                        } else {
+                            dev.texel_offset_gcd
+                        };
+                        let range = if a[4] == u64::MAX {
+                            buf.size.saturating_sub(a[3])
+                        } else {
+                            a[4]
+                        };
+                        range > 0
+                            && range <= tm.max_range
+                            && a[3].is_multiple_of(offset_align)
+                            && range.is_multiple_of(tm.elem_gcd)
+                            && a[3].checked_add(range).is_some_and(|end| end <= buf.size)
+                    })
+                };
+                if !eligible {
+                    return Ok(None);
+                }
+                m.check(a[5], 8, trames_memory::Access::Write)?;
+                let Some(id) = self.alloc_client_id() else {
+                    return Ok(None);
+                };
+                let mut batch_args = *a;
+                batch_args[5] = 0;
+                batch_args[15] = id;
+                match self.push_batch_item(127, &batch_args, &[], metrics) {
+                    Ok(true) => (),
+                    Ok(false) => return Ok(None),
+                    Err(err) => {
+                        if err == LOST {
+                            self.fences.forget(a[0]);
+                        }
+                        return Ok(Some(err));
+                    }
+                }
+                m.write(a[5], &id.to_le_bytes())?;
+                Ok(Some(0))
+            }
+            _ => Ok(None),
+        }
+    }
     fn bell(&self) -> &Bell {
         &self.device.bells[self.id as usize % 64]
     }
@@ -278,6 +561,30 @@ impl Session {
             15 => self
                 .devices
                 .with_snapshot(|d| d.get(&a[0]).is_some_and(|m| m.sizes.contains_key(&a[1]))),
+            16 => {
+                let local = self.local.lock().unwrap();
+                local.devices.get(&a[0]).is_some_and(|dev| {
+                    let Some(mem) = dev.mems.get(&a[2]) else {
+                        return false;
+                    };
+                    let Some(buf) = dev.buffers.get(&a[1]) else {
+                        return false;
+                    };
+                    let Some(&(align, type_bits)) = dev.buf_reqs.get(&buf.usage) else {
+                        return false;
+                    };
+                    !mem.external
+                        && !buf.bound
+                        && a[3].is_multiple_of(align)
+                        && (type_bits & (1u32 << mem.mem_type)) != 0
+                        && buf
+                            .size
+                            .checked_next_multiple_of(align)
+                            .and_then(|s| a[3].checked_add(s))
+                            .is_some_and(|end| end <= mem.size)
+                        && (buf.usage & BUFFER_USAGE_BDA == 0 || mem.alloc_flags & 2 != 0)
+                })
+            }
             18 => {
                 let map = self
                     .devices
@@ -295,7 +602,28 @@ impl Session {
                 snapshot.mapped_range(map, op, a)?;
                 true
             }
-            33 | 216 | 250 => !self.has_active_mappings(a[0]),
+            33 | 216 | 250 => {
+                !self.has_active_mappings(a[0]) || !self.has_update_after_bind(a[0])
+            }
+            63 => {
+                let local = self.local.lock().unwrap();
+                local.devices.get(&a[0]).is_some_and(|dev| {
+                    let Some(mem) = dev.mems.get(&a[2]) else {
+                        return false;
+                    };
+                    let Some(img) = dev.images.get(&a[1]) else {
+                        return false;
+                    };
+                    let Some((size, align, type_bits)) = img.req else {
+                        return false;
+                    };
+                    !mem.external
+                        && !img.bound
+                        && a[3].is_multiple_of(align)
+                        && (type_bits & (1u32 << mem.mem_type)) != 0
+                        && a[3].checked_add(size).is_some_and(|end| end <= mem.size)
+                })
+            }
             38 => a[2] & !7 == 0,
             40 | 53 => a[2] & !1 == 0,
             49 => self.fences.can_batch_destroy(a[0], a[1]),
@@ -324,7 +652,41 @@ impl Session {
         }
         self.store_batch(batch);
         match op {
+            12 => {
+                if let Some(dev) = self.local.lock().unwrap().devices.get_mut(&a[0]) {
+                    dev.buffers.remove(&a[1]);
+                }
+            }
             15 | 18 => self.committed(op, a, &[]),
+            16 => {
+                if let Some(buf) = self
+                    .local
+                    .lock()
+                    .unwrap()
+                    .devices
+                    .get_mut(&a[0])
+                    .and_then(|dev| dev.buffers.get_mut(&a[1]))
+                {
+                    buf.bound = true;
+                }
+            }
+            61 => {
+                if let Some(dev) = self.local.lock().unwrap().devices.get_mut(&a[0]) {
+                    dev.images.remove(&a[1]);
+                }
+            }
+            63 => {
+                if let Some(img) = self
+                    .local
+                    .lock()
+                    .unwrap()
+                    .devices
+                    .get_mut(&a[0])
+                    .and_then(|dev| dev.images.get_mut(&a[1]))
+                {
+                    img.bound = true;
+                }
+            }
             49 => self.fences.defer_destroy(a[0], a[1]),
             50 => self.fences.defer_reset(a, &snapshot.data),
             _ => (),
@@ -390,47 +752,214 @@ impl Session {
         })
     }
     fn committed(&self, op: u64, a: &[u64; 16], reply: &[u8]) {
-        if !matches!(op, 9 | 14 | 15 | 17 | 18) {
-            return;
+        if matches!(op, 9 | 14 | 15 | 17 | 18) {
+            self.devices.edit(|devices| {
+                if op == 9 {
+                    devices.remove(&a[0]);
+                    return;
+                }
+                if op == 14 && devices.get(&a[0]).is_none() {
+                    devices.insert(a[0], Memory::default());
+                }
+                let Some(mem) = devices.get_mut(&a[0]) else {
+                    return;
+                };
+                match op {
+                    14 => {
+                        if let Some(id) = record(reply).and_then(|(_, b, _)| word(b, 0)) {
+                            mem.sizes.insert(id, a[1]);
+                        }
+                    }
+                    15 | 18 => {
+                        mem.active.remove(&a[1]);
+                        if op == 15 {
+                            mem.sizes.remove(&a[1]);
+                        }
+                    }
+                    17 => {
+                        if let Some(&size) = mem.sizes.get(&a[1]) {
+                            mem.active.insert(
+                                a[1],
+                                Mapping {
+                                    address: a[4],
+                                    offset: a[2],
+                                    len: a[3].min(size.saturating_sub(a[2])),
+                                },
+                            );
+                        }
+                    }
+                    _ => (),
+                }
+            });
         }
-        self.devices.edit(|devices| {
-            if op == 9 {
-                devices.remove(&a[0]);
-                return;
+        let mut local = self.local.lock().unwrap();
+        match op {
+            9 => {
+                local.devices.remove(&a[0]);
             }
-            if op == 14 && devices.get(&a[0]).is_none() {
-                devices.insert(a[0], Memory::default());
+            11 if a[4] == 0 => {
+                if let Some(id) = record(reply).and_then(|(_, b, _)| word(b, 0)) {
+                    let dev = local.devices.entry(a[0]).or_default();
+                    dev.allowed_buffer_usage |= a[2] as u32;
+                    dev.buffers.insert(
+                        id,
+                        BufMeta {
+                            size: a[1],
+                            usage: a[2] as u32,
+                            bound: false,
+                        },
+                    );
+                }
             }
-            let Some(mem) = devices.get_mut(&a[0]) else {
-                return;
-            };
-            match op {
-                14 => {
-                    if let Some(id) = record(reply).and_then(|(_, b, _)| word(b, 0)) {
-                        mem.sizes.insert(id, a[1]);
+            12 => {
+                if let Some(dev) = local.devices.get_mut(&a[0]) {
+                    dev.buffers.remove(&a[1]);
+                }
+            }
+            13 => {
+                if let Some(bytes) = record(reply).map(|(_, b, _)| b).filter(|b| b.len() == 24) {
+                    let r_size = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+                    let r_align = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+                    let r_bits = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+                    if r_align > 0 && r_align.is_power_of_two() && r_align <= 4096 {
+                        if let Some(dev) = local.devices.get_mut(&a[0]) {
+                            if let Some(&buf) = dev.buffers.get(&a[1]) {
+                                if buf.size.checked_next_multiple_of(r_align) == Some(r_size) {
+                                    dev.buf_reqs.insert(buf.usage, (r_align, r_bits));
+                                }
+                            }
+                        }
                     }
                 }
-                15 | 18 => {
-                    mem.active.remove(&a[1]);
-                    if op == 15 {
-                        mem.sizes.remove(&a[1]);
-                    }
-                }
-                17 => {
-                    if let Some(&size) = mem.sizes.get(&a[1]) {
-                        mem.active.insert(
-                            a[1],
-                            Mapping {
-                                address: a[4],
-                                offset: a[2],
-                                len: a[3].min(size.saturating_sub(a[2])),
-                            },
-                        );
-                    }
-                }
-                _ => (),
             }
-        });
+            14 => {
+                if let Some(id) = record(reply).and_then(|(_, b, _)| word(b, 0)) {
+                    local.devices.entry(a[0]).or_default().mems.insert(
+                        id,
+                        MemMeta {
+                            size: a[1],
+                            mem_type: a[2] as u8,
+                            alloc_flags: a[4] as u32,
+                            external: a[7] != 0,
+                        },
+                    );
+                }
+            }
+            15 => {
+                if let Some(dev) = local.devices.get_mut(&a[0]) {
+                    dev.mems.remove(&a[1]);
+                }
+            }
+            16 => {
+                if let Some(buf) = local
+                    .devices
+                    .get_mut(&a[0])
+                    .and_then(|dev| dev.buffers.get_mut(&a[1]))
+                {
+                    buf.bound = true;
+                }
+            }
+            23 if a[4] & 2 != 0 => {
+                local.devices.entry(a[0]).or_default().has_update_after_bind = true;
+            }
+            58 => {
+                if let Some(bytes) = record(reply).map(|(_, b, _)| b).filter(|b| b.len() == 12) {
+                    if local.format_props.len() < 512 {
+                        let mut arr = [0u8; 12];
+                        arr.copy_from_slice(bytes);
+                        local.format_props.insert((a[0], a[1]), arr);
+                    }
+                }
+            }
+            59 if a[7] == 0 && a[8] == 0 => {
+                if let Some(bytes) = record(reply).map(|(_, b, _)| b).filter(|b| b.len() == 32) {
+                    if local.image_format_props.len() < 1024 {
+                        let mut arr = [0u8; 32];
+                        arr.copy_from_slice(bytes);
+                        local
+                            .image_format_props
+                            .insert((a[0], a[1], a[2], a[3], a[4], a[5]), (0, arr));
+                    }
+                }
+            }
+            60 if a[8] != u64::MAX - 1 && a[8] != u64::MAX - 2 => {
+                if let Some(id) = record(reply).and_then(|(_, b, _)| word(b, 0)) {
+                    local.devices.entry(a[0]).or_default().images.insert(
+                        id,
+                        ImgMeta {
+                            bound: false,
+                            req: None,
+                        },
+                    );
+                }
+            }
+            61 => {
+                if let Some(dev) = local.devices.get_mut(&a[0]) {
+                    dev.images.remove(&a[1]);
+                }
+            }
+            62 => {
+                if let Some(bytes) = record(reply).map(|(_, b, _)| b).filter(|b| b.len() == 24) {
+                    let r_size = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+                    let r_align = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+                    let r_bits = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+                    if r_align > 0 && r_align.is_power_of_two() {
+                        if let Some(img) = local
+                            .devices
+                            .get_mut(&a[0])
+                            .and_then(|dev| dev.images.get_mut(&a[1]))
+                        {
+                            img.req = Some((r_size, r_align, r_bits));
+                        }
+                    }
+                }
+            }
+            63 => {
+                if let Some(img) = local
+                    .devices
+                    .get_mut(&a[0])
+                    .and_then(|dev| dev.images.get_mut(&a[1]))
+                {
+                    img.bound = true;
+                }
+            }
+            127 => {
+                if let Some(dev) = local.devices.get_mut(&a[0]) {
+                    if let Some(&buf) = dev.buffers.get(&a[1]) {
+                        let range = if a[4] == u64::MAX {
+                            buf.size.saturating_sub(a[3])
+                        } else {
+                            a[4]
+                        };
+                        if range > 0 {
+                            dev.texel_offset_gcd = if a[3] != 0 {
+                                let base = if dev.texel_offset_gcd == 0 {
+                                    256
+                                } else {
+                                    dev.texel_offset_gcd
+                                };
+                                gcd(base, a[3])
+                            } else if dev.texel_offset_gcd == 0 {
+                                256
+                            } else {
+                                dev.texel_offset_gcd
+                            };
+                            dev.texel_formats
+                                .entry((a[2], buf.usage))
+                                .and_modify(|tm| {
+                                    tm.elem_gcd = gcd(tm.elem_gcd, range);
+                                    tm.max_range = tm.max_range.max(range);
+                                })
+                                .or_insert(TexelMeta {
+                                    elem_gcd: range,
+                                    max_range: range.max(65536),
+                                });
+                        }
+                    }
+                }
+            }
+            _ => (),
+        }
     }
     fn release(&self, action: u64, job: u64) {
         let _ = self
@@ -452,6 +981,15 @@ impl Graph for Remote {
         None
     }
     fn invoke(&self, r: &mut Request<'_>, m: &mut dyn Buffers) -> Result<Submission, MemoryError> {
+        if let Some(value) = self.0.try_local_query(r.operation, &r.args, m)? {
+            return Ok(Submission::Complete(value));
+        }
+        if let Some(value) =
+            self.0
+                .try_defer_client_create(r.operation, &r.args, m, r.metrics)?
+        {
+            return Ok(Submission::Complete(value));
+        }
         let channel = &self.0.device.channel;
         let mut snapshot = Snapshot {
             data: Vec::new(),
@@ -604,7 +1142,23 @@ impl Graph for Remote {
         let targets = self.0.fences.begin(r.operation, &r.args, command_slice);
         let pending = p.status == PENDING && p.job != 0;
         if p.status == DONE && p.value == 0 {
-            self.0.committed(p.operation, &p.args, &reply)
+            self.0.committed(p.operation, &p.args, &reply);
+        } else if p.status == DONE
+            && p.operation == 59
+            && p.args[7] == 0
+            && p.args[8] == 0
+            && p.value != LOST
+            && p.value != OOM
+        {
+            let mut local = self.0.local.lock().unwrap();
+            if local.image_format_props.len() < 1024 {
+                local.image_format_props.insert(
+                    (
+                        p.args[0], p.args[1], p.args[2], p.args[3], p.args[4], p.args[5],
+                    ),
+                    (p.value, [0u8; 32]),
+                );
+            }
         }
         let result = if pending {
             None
