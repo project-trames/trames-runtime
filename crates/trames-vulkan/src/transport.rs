@@ -8,7 +8,7 @@ use core::mem::size_of;
 #[cfg(not(target_os = "none"))]
 mod host;
 #[cfg(not(target_os = "none"))]
-pub use host::{Lane, Service};
+pub use host::{GuestRam, Lane, Service};
 #[cfg(any(test, target_os = "none"))]
 mod batch;
 #[cfg(any(test, target_os = "none"))]
@@ -49,6 +49,10 @@ const BATCH_POLL: u64 = 14;
 const BATCH_POLL_PLAN: u64 = 15;
 const MAPPING_PLAN: u64 = 1;
 const CALL_BATCH: u64 = 2;
+const DIRECT_DMA: u64 = 4;
+const DMA_FLAG: u64 = 1 << 63;
+const DMA_OUT_WRITTEN: u64 = 1;
+const DMA_DESC_BYTES: usize = 32;
 const RECEIVING: u64 = 3;
 const DONE: u64 = 1;
 const PENDING: u64 = 2;
@@ -56,6 +60,8 @@ const NEED_MAPPINGS: u64 = 4;
 const MAX_BATCH_ITEMS: usize = 64;
 #[cfg(any(target_os = "none", test))]
 const BATCH_BYTE_LIMIT: usize = 60 * 1024;
+#[cfg(any(target_os = "none", test))]
+const DMA_BATCH_BYTE_LIMIT: usize = 256 * 1024;
 const LOST: u64 = (-4i64) as u64;
 #[cfg(not(target_os = "none"))]
 const INVALID: u64 = (-13i64) as u64;
@@ -206,6 +212,32 @@ fn next_batch_item(data: &[u8]) -> Option<(BatchItem<'_>, &[u8])> {
     Some((BatchItem { op, args, payload }, tail))
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DmaDesc {
+    in_offset: u64,
+    in_len: u64,
+    out_offset: u64,
+    out_cap: u64,
+}
+impl DmaDesc {
+    #[cfg(any(target_os = "none", test))]
+    fn write_to(self, dst: &mut [u8]) {
+        dst[0..8].copy_from_slice(&self.in_offset.to_le_bytes());
+        dst[8..16].copy_from_slice(&self.in_len.to_le_bytes());
+        dst[16..24].copy_from_slice(&self.out_offset.to_le_bytes());
+        dst[24..32].copy_from_slice(&self.out_cap.to_le_bytes());
+    }
+    #[cfg(not(target_os = "none"))]
+    fn read_from(src: &[u8]) -> Option<Self> {
+        Some(Self {
+            in_offset: word(src, 0)?,
+            in_len: word(src, 8)?,
+            out_offset: word(src, 16)?,
+            out_cap: word(src, 24)?,
+        })
+    }
+}
+
 /// A turn transfers at most one window in each direction. Large requests
 /// wrap the window only after the other endpoint has consumed that part.
 /// The driver sees one immutable command, and is never replayed to drain
@@ -217,23 +249,86 @@ impl Packet {
         input: &[u8],
         limit: usize,
         window: &mut [u8],
+        notify: impl FnMut(&mut Self, &mut [u8]),
+    ) -> Result<Vec<u8>, i32> {
+        self.transfer_dma(input, 0, limit, window, |_, _| None, notify)
+    }
+
+    /// Like `transfer`, but uses single-exit Direct DMA descriptors whenever
+    /// the payload exceeds the fixed window and `dma_offset` validates the
+    /// Guest supervisor buffer in contiguous RAM.
+    pub fn transfer_dma(
+        &mut self,
+        input: &[u8],
+        expected_out: usize,
+        limit: usize,
+        window: &mut [u8],
+        dma_offset: impl Fn(*const u8, usize) -> Option<u64>,
         mut notify: impl FnMut(&mut Self, &mut [u8]),
     ) -> Result<Vec<u8>, i32> {
         if input.len() > limit || input.len() as u64 != self.input || window.is_empty() {
             return Err(-1);
         }
-        let mut at = 0;
-        loop {
-            let n = window.len().min(input.len() - at);
-            window[..n].copy_from_slice(&input[at..at + n]);
-            self.offset = at as u64;
-            notify(self, window);
-            at += n;
-            if self.status != RECEIVING {
-                break;
+        let mut pre_out = Vec::new();
+        let out_dma = if expected_out > window.len()
+            && expected_out <= limit
+            && window.len() >= DMA_DESC_BYTES
+            && pre_out.try_reserve_exact(expected_out).is_ok()
+        {
+            pre_out.resize(expected_out, 0);
+            dma_offset(pre_out.as_ptr(), pre_out.len())
+        } else {
+            None
+        };
+        let in_dma = if input.len() > window.len() && window.len() >= DMA_DESC_BYTES {
+            dma_offset(input.as_ptr(), input.len())
+        } else {
+            None
+        };
+        let used_dma_call = in_dma.is_some()
+            || (out_dma.is_some()
+                && input
+                    .len()
+                    .checked_add(DMA_DESC_BYTES)
+                    .is_some_and(|n| n <= window.len()));
+        if used_dma_call {
+            let desc = DmaDesc {
+                in_offset: in_dma.unwrap_or(0),
+                in_len: if in_dma.is_some() {
+                    input.len() as u64
+                } else {
+                    0
+                },
+                out_offset: out_dma.unwrap_or(0),
+                out_cap: if out_dma.is_some() {
+                    pre_out.len() as u64
+                } else {
+                    0
+                },
+            };
+            desc.write_to(&mut window[..DMA_DESC_BYTES]);
+            if in_dma.is_none() && !input.is_empty() {
+                window[DMA_DESC_BYTES..DMA_DESC_BYTES + input.len()].copy_from_slice(input);
             }
-            if at == input.len() {
-                return Err(-4);
+            let base_action = self.action;
+            self.action = base_action | DMA_FLAG;
+            self.offset = 0;
+            notify(self, window);
+            self.action = base_action;
+        } else {
+            let mut at = 0;
+            loop {
+                let n = window.len().min(input.len() - at);
+                window[..n].copy_from_slice(&input[at..at + n]);
+                self.offset = at as u64;
+                notify(self, window);
+                at += n;
+                if self.status != RECEIVING {
+                    break;
+                }
+                if at == input.len() {
+                    return Err(-4);
+                }
             }
         }
         if self.version != VERSION
@@ -243,17 +338,53 @@ impl Packet {
             return Err(-4);
         }
         let total = self.output as usize;
+        if used_dma_call && out_dma.is_some() && self.offset == DMA_OUT_WRITTEN {
+            if total > pre_out.len() {
+                return Err(-4);
+            }
+            pre_out.truncate(total);
+            return Ok(pre_out);
+        }
+        drop(pre_out);
         let mut out = Vec::new();
         out.try_reserve_exact(total).map_err(|_| -1)?;
-        while out.len() < total {
-            if !out.is_empty() {
-                let mut drain = *self;
-                drain.action = DRAIN;
-                drain.offset = out.len() as u64;
-                notify(&mut drain, window);
-                if drain.status != DONE || drain.value != 0 || drain.output != self.output {
-                    return Err(-4);
+        if total != 0 {
+            let first = window.len().min(total);
+            out.extend_from_slice(&window[..first]);
+            if first < total && window.len() >= DMA_DESC_BYTES {
+                let rem = total - first;
+                out.resize(total, 0);
+                if let Some(off) = dma_offset(out[first..].as_ptr(), rem) {
+                    DmaDesc {
+                        in_offset: 0,
+                        in_len: 0,
+                        out_offset: off,
+                        out_cap: rem as u64,
+                    }
+                    .write_to(&mut window[..DMA_DESC_BYTES]);
+                    let mut drain = *self;
+                    drain.action = DRAIN | DMA_FLAG;
+                    drain.offset = first as u64;
+                    notify(&mut drain, window);
+                    if drain.status != DONE
+                        || drain.value != 0
+                        || drain.output != self.output
+                        || drain.offset != DMA_OUT_WRITTEN
+                    {
+                        return Err(-4);
+                    }
+                    return Ok(out);
                 }
+                out.truncate(first);
+            }
+        }
+        while out.len() < total {
+            let mut drain = *self;
+            drain.action = DRAIN;
+            drain.offset = out.len() as u64;
+            notify(&mut drain, window);
+            if drain.status != DONE || drain.value != 0 || drain.output != self.output {
+                return Err(-4);
             }
             let n = window.len().min(total - out.len());
             out.extend_from_slice(&window[..n]);

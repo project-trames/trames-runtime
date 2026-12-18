@@ -2,7 +2,7 @@
 //! Per-session command batch buffer for Guest-to-Host Vulkan transport.
 //! Buffers zero-output prefix calls in order and flushes them piggybacked on
 //! the next barrier call (or automatically when capacity is reached).
-use super::{append_batch_item, Vec, BATCH_BYTE_LIMIT, MAX_BATCH_ITEMS};
+use super::{append_batch_item, Vec, MAX_BATCH_ITEMS};
 
 #[derive(Default)]
 pub(super) struct Batch {
@@ -26,13 +26,8 @@ impl Batch {
         self.bytes.clear();
     }
 
-    fn effective_limit(capacity: usize) -> usize {
-        capacity.min(BATCH_BYTE_LIMIT)
-    }
-
     /// True if a single item of `data_len` bytes can fit in a fresh batch.
-    pub(super) fn item_fits(data_len: usize, capacity: usize) -> bool {
-        let limit = Self::effective_limit(capacity);
+    pub(super) fn item_fits(data_len: usize, limit: usize) -> bool {
         8usize
             .checked_add(18 * 8)
             .and_then(|n| n.checked_add(data_len))
@@ -40,11 +35,10 @@ impl Batch {
     }
 
     /// True if appending an item of `data_len` bytes fits in the current batch.
-    pub(super) fn fits(&self, data_len: usize, capacity: usize) -> bool {
+    pub(super) fn fits(&self, data_len: usize, limit: usize) -> bool {
         if self.count >= MAX_BATCH_ITEMS {
             return false;
         }
-        let limit = Self::effective_limit(capacity);
         let header = if self.count == 0 { 8 } else { 0 };
         self.bytes
             .len()
@@ -55,11 +49,10 @@ impl Batch {
     }
 
     /// Append a prefix item to the batch. Returns false if capacity or allocation fails.
-    pub(super) fn push(&mut self, op: u64, args: &[u64; 16], data: &[u8], capacity: usize) -> bool {
-        if !self.fits(data.len(), capacity) {
+    pub(super) fn push(&mut self, op: u64, args: &[u64; 16], data: &[u8], limit: usize) -> bool {
+        if !self.fits(data.len(), limit) {
             return false;
         }
-        let limit = Self::effective_limit(capacity);
         if self.count == 0 {
             if self.bytes.try_reserve(8).is_err() {
                 return false;
@@ -116,7 +109,7 @@ impl Batch {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::{batchable_prefix, next_batch_item, word};
+    use crate::transport::{batchable_prefix, next_batch_item, word, BATCH_BYTE_LIMIT};
 
     #[test]
     fn batch_encodes_prefix_and_tail_within_limits() {

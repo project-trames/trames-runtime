@@ -5,12 +5,19 @@ use std::{
     collections::BTreeMap,
     sync::{
         atomic::{AtomicU64, AtomicU8, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, Weak,
     },
 };
 use trames_memory::{Access, CpuMemory, MemoryError, ADDRESS_LIMIT};
 use trames_shared::time::Instant;
 use trames_shared::{IoSignal, IoWake};
+
+/// Bounded, revocable access to Guest supervisor heap RAM during a synchronous
+/// doorbell exit. No reference or pointer into VM memory survives a call.
+pub trait GuestRam: Send + Sync {
+    fn read_range(&self, offset: u64, dst: &mut [u8]) -> bool;
+    fn write_range(&self, offset: u64, src: &[u8]) -> bool;
+}
 
 /// The backend gets an immutable input image and an ordered write log. Even
 /// a malformed list cannot access RAM outside the stopped CPU's window.
@@ -157,10 +164,16 @@ impl Lane {
 
 // The driver can notify during subscribe or the deciding poll. Publish
 // exactly once, and only if that poll actually left a job pending.
+struct InlineJob {
+    binding: Weak<Binding>,
+    job: u64,
+    require_clean: bool,
+}
 struct JobWake {
     events: Arc<dyn trames_wayland::device::Events>,
     token: u64,
     state: AtomicU8,
+    inline: Option<InlineJob>,
 }
 impl JobWake {
     const FIRED: u8 = 1;
@@ -171,6 +184,39 @@ impl JobWake {
             (previous, bit),
             (Self::FIRED, Self::ARMED) | (Self::ARMED, Self::FIRED)
         ) {
+            if let Some(inline) = &self.inline {
+                if self.events.supports_completion() {
+                    if let Some(binding) = inline.binding.upgrade() {
+                        let call = binding.context.prepare_job(inline.job);
+                        if let Some(mut lease) = call.try_lock() {
+                            if !inline.require_clean || lease.clean_device() != u64::MAX {
+                                if !binding.jobs.lock().unwrap().contains_key(&inline.job) {
+                                    return;
+                                }
+                                let mut empty = Image {
+                                    input: &[],
+                                    output: Vec::new(),
+                                    capacity: 0,
+                                };
+                                if let Ok(Some(value)) = lease.poll(&mut empty, inline.job) {
+                                    if empty.output.is_empty() {
+                                        let clean = lease.clean_device();
+                                        let removed =
+                                            binding.jobs.lock().unwrap().remove(&inline.job);
+                                        let won = removed.is_some();
+                                        drop(lease);
+                                        drop(removed);
+                                        if won {
+                                            self.events.post_done(self.token, value, clean);
+                                        }
+                                        return;
+                                    }
+                                }
+                            }
+                        };
+                    }
+                }
+            }
             self.events.post(self.token);
         }
     }
@@ -181,6 +227,7 @@ impl IoWake for JobWake {
     }
 }
 struct PendingJob {
+    op: u64,
     // IoSignal holds only a weak reference to its wake target.
     wake: Option<Arc<JobWake>>,
     _signal: Arc<IoSignal>,
@@ -202,6 +249,7 @@ impl Drop for Binding {
 pub struct Service {
     pub display: Option<trames_wayland::device::Device>,
     pub events: Option<Arc<dyn trames_wayland::device::Events>>,
+    pub ram: Option<Arc<dyn GuestRam>>,
     budget: Budget,
     graphics: bool,
     next: AtomicU64,
@@ -222,6 +270,7 @@ impl Service {
             graphics: true,
             display: None,
             events: None,
+            ram: None,
             irq,
             next: AtomicU64::new(1),
             bindings: Default::default(),
@@ -248,6 +297,93 @@ impl Service {
             return;
         }
         let limit = self.budget.limit();
+        let dma = p.action & DMA_FLAG != 0;
+        if dma {
+            let Some(ram) = &self.ram else {
+                return;
+            };
+            if data.len() < DMA_DESC_BYTES {
+                p.finish(INVALID);
+                return;
+            }
+            let Some(desc) = DmaDesc::read_from(&data[..DMA_DESC_BYTES]) else {
+                p.finish(INVALID);
+                return;
+            };
+            let action = p.action & !DMA_FLAG;
+            if action == DRAIN {
+                if lane.sent == 0 || p.offset != lane.sent as u64 || lane.owner != p.context {
+                    return;
+                }
+                let remaining = lane.bytes.len().saturating_sub(lane.sent);
+                if desc.out_offset == 0
+                    || desc.out_cap < remaining as u64
+                    || !ram.write_range(desc.out_offset, &lane.bytes[lane.sent..])
+                {
+                    p.finish(INVALID);
+                    return;
+                }
+                p.output = lane.bytes.len() as u64;
+                p.offset = DMA_OUT_WRITTEN;
+                *lane = Lane::default();
+                p.finish(0);
+                return;
+            }
+            *lane = Lane::default();
+            p.offset = 0;
+            p.action = action;
+            if p.input > limit {
+                p.finish(OOM);
+                return;
+            }
+            let mut output = Vec::new();
+            if desc.in_offset != 0 {
+                if desc.in_len != p.input {
+                    p.finish(INVALID);
+                    return;
+                }
+                let len = match usize::try_from(desc.in_len) {
+                    Ok(len) => len,
+                    Err(_) => {
+                        p.finish(OOM);
+                        return;
+                    }
+                };
+                let mut owned = Vec::new();
+                if owned.try_reserve_exact(len).is_err() {
+                    p.finish(OOM);
+                    return;
+                }
+                owned.resize(len, 0);
+                if !ram.read_range(desc.in_offset, &mut owned) {
+                    p.finish(INVALID);
+                    return;
+                }
+                self.dispatch(p, &owned, &mut output);
+            } else {
+                let inline_cap = data.len() - DMA_DESC_BYTES;
+                if desc.in_len != 0 || p.input > inline_cap as u64 {
+                    p.finish(INVALID);
+                    return;
+                }
+                let end = DMA_DESC_BYTES + p.input as usize;
+                self.dispatch(p, &data[DMA_DESC_BYTES..end], &mut output);
+            }
+            if desc.out_offset != 0 && output.len() as u64 <= desc.out_cap {
+                if output.is_empty() || ram.write_range(desc.out_offset, &output) {
+                    p.output = output.len() as u64;
+                    p.offset = DMA_OUT_WRITTEN;
+                    return;
+                }
+                p.finish(INVALID);
+                p.output = 0;
+                return;
+            }
+            lane.bytes = output;
+            lane.owner = p.context;
+            lane.copy_reply(p, data);
+            return;
+        }
         if p.action == DRAIN {
             if lane.sent == 0 || p.offset != lane.sent as u64 || lane.owner != p.context {
                 return;
@@ -341,7 +477,9 @@ impl Service {
                 };
             self.bindings.lock().unwrap().insert(id, entry);
             p.context = id;
-            p.args[0] = MAPPING_PLAN | CALL_BATCH;
+            p.args[0] = MAPPING_PLAN
+                | CALL_BATCH
+                | if self.ram.is_some() { DIRECT_DMA } else { 0 };
             p.finish(0);
             return;
         }
@@ -508,7 +646,7 @@ impl Service {
     }
     fn dispatch_call(
         &self,
-        binding: &Binding,
+        binding: &Arc<Binding>,
         p: &mut Packet,
         image: &mut Image<'_>,
         check_plan: bool,
@@ -563,7 +701,7 @@ impl Service {
         match result {
             Ok(Invocation::Pending(id)) => {
                 let token = core::mem::replace(&mut p.job, id);
-                self.advance(binding, p, image, token);
+                self.advance(binding, op, p, image, token);
             }
             Ok(Invocation::Complete(value)) => {
                 if value == 0 {
@@ -582,7 +720,7 @@ impl Service {
     }
     fn dispatch_poll(
         &self,
-        binding: &Binding,
+        binding: &Arc<Binding>,
         p: &mut Packet,
         image: &mut Image<'_>,
         check_plan: bool,
@@ -604,24 +742,36 @@ impl Service {
             let old = binding.jobs.lock().unwrap().remove(&p.job);
             let Some(old) = old else { return };
             let token = old.wake.as_ref().map_or(0, |wake| wake.token);
+            let op = old.op;
             drop(old);
             self.polls.fetch_add(1, Ordering::Relaxed);
-            self.advance_leased(binding, lease, p, image, token);
+            self.advance_leased(binding, op, lease, p, image, token);
             return;
         }
         let old = binding.jobs.lock().unwrap().remove(&p.job);
         let Some(old) = old else { return };
         let token = old.wake.as_ref().map_or(0, |wake| wake.token);
+        let op = old.op;
         drop(old);
         self.polls.fetch_add(1, Ordering::Relaxed);
-        self.advance(binding, p, image, token);
+        self.advance(binding, op, p, image, token);
     }
+    #[cfg(test)]
     fn subscribe(&self, context: u64, token: u64) -> (Arc<IoSignal>, Option<Arc<JobWake>>) {
+        self.subscribe_job(context, token, None)
+    }
+    fn subscribe_job(
+        &self,
+        context: u64,
+        token: u64,
+        inline: Option<InlineJob>,
+    ) -> (Arc<IoSignal>, Option<Arc<JobWake>>) {
         if let Some(events) = self.events.as_ref().filter(|_| token != 0) {
             let wake = Arc::new(JobWake {
                 events: events.clone(),
                 token,
                 state: AtomicU8::new(0),
+                inline,
             });
             let target: Arc<dyn IoWake> = wake.clone();
             return (IoSignal::new(0, Arc::downgrade(&target)), Some(wake));
@@ -631,20 +781,33 @@ impl Service {
             None,
         )
     }
-    fn advance(&self, binding: &Binding, p: &mut Packet, image: &mut Image<'_>, token: u64) {
+    fn advance(
+        &self,
+        binding: &Arc<Binding>,
+        op: u64,
+        p: &mut Packet,
+        image: &mut Image<'_>,
+        token: u64,
+    ) {
         let call = binding.context.prepare_job(p.job);
         let lease = call.lock();
-        self.advance_leased(binding, lease, p, image, token);
+        self.advance_leased(binding, op, lease, p, image, token);
     }
     fn advance_leased(
         &self,
-        binding: &Binding,
+        binding: &Arc<Binding>,
+        op: u64,
         mut lease: crate::context::Lease<'_>,
         p: &mut Packet,
         image: &mut Image<'_>,
         token: u64,
     ) {
-        let (signal, wake) = self.subscribe(p.context, token);
+        let inline = matches!(op, 2 | 9 | 201 | 202).then(|| InlineJob {
+            binding: Arc::downgrade(binding),
+            job: p.job,
+            require_clean: matches!(op, 201 | 202),
+        });
+        let (signal, wake) = self.subscribe_job(p.context, token, inline);
         let subscription = lease.subscribe_compile(p.job, &signal);
         match lease.poll(image, p.job) {
             Ok(Some(value)) => {
@@ -663,19 +826,24 @@ impl Service {
                         .as_nanos()
                         .min(u128::from(u64::MAX - 1)) as u64;
                 }
+                let is_compile = u64::from(lease.is_compile(p.job));
                 binding.jobs.lock().unwrap().insert(
                     p.job,
                     PendingJob {
+                        op,
                         wake: wake.clone(),
                         _signal: signal,
                         _subscription: subscription,
                     },
                 );
+                // Release the graph lease before arming JobWake so an immediate
+                // inline completion never contends with or deadlocks this thread.
+                drop(lease);
                 if let Some(wake) = wake {
                     wake.arrive(JobWake::ARMED);
                 }
                 p.status = PENDING;
-                p.value = u64::from(lease.is_compile(p.job));
+                p.value = is_compile;
             }
             Err(_) => p.finish(INVALID),
         }
@@ -1006,5 +1174,177 @@ mod tests {
             .unwrap();
         assert_eq!((p.status, p.value), (NEED_MAPPINGS, 0));
         assert_eq!(out, plan);
+    }
+
+    struct MockRam {
+        base: usize,
+        size: usize,
+        floor: usize,
+    }
+    impl GuestRam for MockRam {
+        fn read_range(&self, offset: u64, dst: &mut [u8]) -> bool {
+            let Ok(start) = usize::try_from(offset) else {
+                return false;
+            };
+            if start < self.floor || start.checked_add(dst.len()).is_none_or(|e| e > self.size) {
+                return false;
+            }
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    core::ptr::with_exposed_provenance::<u8>(self.base + start),
+                    dst.as_mut_ptr(),
+                    dst.len(),
+                );
+            }
+            true
+        }
+        fn write_range(&self, offset: u64, src: &[u8]) -> bool {
+            let Ok(start) = usize::try_from(offset) else {
+                return false;
+            };
+            if start < self.floor || start.checked_add(src.len()).is_none_or(|e| e > self.size) {
+                return false;
+            }
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    src.as_ptr(),
+                    core::ptr::with_exposed_provenance_mut::<u8>(self.base + start),
+                    src.len(),
+                );
+            }
+            true
+        }
+    }
+
+    #[test]
+    fn direct_dma_transfers_large_uploads_and_downloads_without_fragmentation() {
+        let mut backing = vec![0u8; 512 * 1024];
+        let base = backing.as_mut_ptr().expose_provenance();
+        let ram = Arc::new(MockRam {
+            base,
+            size: backing.len(),
+            floor: 4096,
+        });
+
+        // 1. OPEN advertises DIRECT_DMA iff Service has GuestRam.
+        let mut service = device();
+        service.ram = Some(ram.clone());
+        let mut open = packet(OPEN, 0);
+        service.submit(&mut Lane::default(), &mut open, &mut [0; 64]);
+        assert_eq!((open.status, open.value), (DONE, 0));
+        assert_eq!(open.args[0], MAPPING_PLAN | CALL_BATCH | DIRECT_DMA);
+        let ctx = open.context;
+
+        // 2. Out-of-bounds DMA upload offset is rejected with INVALID in 1 call.
+        let mut lane = Lane::default();
+        let mut window = [0u8; 64];
+        let mut bad = packet(CALL | DMA_FLAG, ctx);
+        bad.input = 4096;
+        DmaDesc {
+            in_offset: 1024, // below floor
+            in_len: 4096,
+            out_offset: 0,
+            out_cap: 0,
+        }
+        .write_to(&mut window);
+        service.submit(&mut lane, &mut bad, &mut window);
+        assert_eq!((bad.status, bad.value), (DONE, INVALID));
+
+        // 3. Large upload (> window) + unpredicted large download (> window) in 2 exits.
+        let input_len = 80 * 1024;
+        let reply_len = 96 * 1024;
+        for (i, b) in backing[8192..8192 + input_len].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(31).wrapping_add(7);
+        }
+        let expected_in = backing[8192..8192 + input_len].to_vec();
+        let expected_out: Vec<u8> = (0..reply_len).map(|i| (i as u8).wrapping_mul(13)).collect();
+        let mut exits = 0usize;
+        let mut p2 = packet(CALL, ctx);
+        p2.input = input_len as u64;
+        let got = p2
+            .transfer_dma(
+                &expected_in,
+                0,
+                DMA_BATCH_BYTE_LIMIT,
+                &mut window,
+                |ptr, len| {
+                    if ptr == expected_in.as_ptr() && len == expected_in.len() {
+                        Some(8192)
+                    } else {
+                        Some(ptr.expose_provenance() as u64)
+                    }
+                },
+                |pkt, win| {
+                    exits += 1;
+                    if pkt.action == CALL | DMA_FLAG {
+                        let desc = DmaDesc::read_from(win).unwrap();
+                        assert_eq!(desc.in_len as usize, input_len);
+                        let mut read_in = vec![0u8; input_len];
+                        assert!(ram.read_range(desc.in_offset, &mut read_in));
+                        assert_eq!(read_in, expected_in);
+                        lane.bytes = expected_out.clone();
+                        lane.sent = 0;
+                        pkt.output = expected_out.len() as u64;
+                        let n = win.len().min(lane.bytes.len());
+                        win[..n].copy_from_slice(&lane.bytes[..n]);
+                        lane.sent = n;
+                        pkt.finish(0);
+                    } else if pkt.action == DRAIN | DMA_FLAG {
+                        let desc = DmaDesc::read_from(win).unwrap();
+                        let rem = &lane.bytes[lane.sent..];
+                        assert_eq!(desc.out_cap as usize, rem.len());
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                rem.as_ptr(),
+                                core::ptr::with_exposed_provenance_mut::<u8>(
+                                    desc.out_offset as usize,
+                                ),
+                                rem.len(),
+                            );
+                        }
+                        lane.sent = lane.bytes.len();
+                        pkt.offset = DMA_OUT_WRITTEN;
+                        pkt.output = lane.bytes.len() as u64;
+                        pkt.finish(0);
+                    } else {
+                        panic!("unexpected action {:#x}", pkt.action);
+                    }
+                },
+            )
+            .unwrap();
+        assert_eq!(exits, 2);
+        assert_eq!(got, expected_out);
+
+        // 4. Pre-sized large download completes in 1 exit (DMA_OUT_WRITTEN).
+        let mut exits = 0usize;
+        let mut p3 = packet(CALL, ctx);
+        p3.input = 0;
+        let got_single = p3
+            .transfer_dma(
+                &[],
+                reply_len,
+                DMA_BATCH_BYTE_LIMIT,
+                &mut window,
+                |ptr, _len| Some(ptr.expose_provenance() as u64),
+                |pkt, win| {
+                    exits += 1;
+                    assert_eq!(pkt.action, CALL | DMA_FLAG);
+                    let desc = DmaDesc::read_from(win).unwrap();
+                    assert_eq!(desc.out_cap as usize, reply_len);
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            expected_out.as_ptr(),
+                            core::ptr::with_exposed_provenance_mut::<u8>(desc.out_offset as usize),
+                            reply_len,
+                        );
+                    }
+                    pkt.offset = DMA_OUT_WRITTEN;
+                    pkt.output = reply_len as u64;
+                    pkt.finish(0);
+                },
+            )
+            .unwrap();
+        assert_eq!(exits, 1);
+        assert_eq!(got_single, expected_out);
     }
 }

@@ -2,18 +2,37 @@
 //! One token namespace for GPU jobs, display endpoints and grant retirement.
 //! Registration precedes submission. A late event cannot name a new owner.
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use trames_shared::{collections::CatalogMap, io, state::Catalog, Readiness};
 
 #[derive(Default)]
 pub(super) struct Bell {
     epoch: AtomicU64,
+    done: AtomicBool,
+    value: AtomicU64,
+    clean_device: AtomicU64,
     pub(super) ready: Arc<Readiness>,
 }
 impl Bell {
     pub(super) fn signal(&self) {
         self.epoch.fetch_add(1, Ordering::Release);
         self.ready.notify_atomic();
+    }
+    pub(super) fn complete(&self, value: u64, clean_device: u64) {
+        self.value.store(value, Ordering::Relaxed);
+        self.clean_device.store(clean_device, Ordering::Relaxed);
+        self.done.store(true, Ordering::Release);
+        self.signal();
+    }
+    pub(super) fn take_completion(&self) -> Option<(u64, u64)> {
+        if self.done.swap(false, Ordering::Acquire) {
+            Some((
+                self.value.load(Ordering::Relaxed),
+                self.clean_device.load(Ordering::Relaxed),
+            ))
+        } else {
+            None
+        }
     }
     pub(super) fn generation(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
@@ -65,6 +84,13 @@ impl Events {
             return false;
         };
         bell.signal();
+        true
+    }
+    pub fn complete(&self, id: u64, value: u64, clean_device: u64) -> bool {
+        let Some(bell) = self.live.with_snapshot(|r| r.get(&id).cloned()) else {
+            return false;
+        };
+        bell.complete(value, clean_device);
         true
     }
 }
@@ -134,5 +160,20 @@ mod tests {
         assert!(!events.deliver(u64::MAX - 1));
         assert_eq!(events.grant().unwrap(), u64::MAX - 1);
         assert!(events.register::<1>().is_err());
+    }
+
+    #[test]
+    fn completion_payload_is_consumed_once_and_respects_cancellation() {
+        let events = Arc::new(Events::default());
+        let job = events.register::<1>().unwrap();
+        let token = job.first();
+        assert_eq!(job.bell().take_completion(), None);
+        assert!(events.complete(token, 0, 77));
+        assert_eq!(job.generation(0), 1);
+        assert_eq!(job.bell().take_completion(), Some((0, 77)));
+        assert_eq!(job.bell().take_completion(), None);
+
+        drop(job);
+        assert!(!events.complete(token, 0, 88));
     }
 }

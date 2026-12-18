@@ -21,6 +21,12 @@ use trames_shared::{
 pub trait Events: Send + Sync {
     fn post(&self, token: u64);
     fn overflow(&self, out: &mut Vec<u8>) -> io::Result<()>;
+    fn supports_completion(&self) -> bool {
+        false
+    }
+    fn post_done(&self, token: u64, _value: u64, _clean_device: u64) {
+        self.post(token);
+    }
 }
 #[derive(Clone)]
 struct Destination(Arc<dyn Events>, u64);

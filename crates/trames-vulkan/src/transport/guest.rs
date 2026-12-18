@@ -22,6 +22,14 @@ use trames_shared::{time::Instant, IoSignal, Readiness};
 pub trait Channel: Send + Sync {
     fn capacity(&self) -> usize;
     fn exchange(&self, p: &mut Packet, input: &[u8]) -> Result<Vec<u8>, i32>;
+    fn exchange_dma(
+        &self,
+        p: &mut Packet,
+        input: &[u8],
+        _expected_out: usize,
+    ) -> Result<Vec<u8>, i32> {
+        self.exchange(p, input)
+    }
 }
 use super::events::Bell;
 
@@ -114,6 +122,7 @@ impl Device for Connector {
             id: p.context,
             plans: p.args[0] & MAPPING_PLAN != 0,
             batching: p.args[0] & CALL_BATCH != 0,
+            direct_dma: p.args[0] & DIRECT_DMA != 0,
             batch: Slot::default(),
             devices: Catalog::new(Default::default()),
         }))))
@@ -127,6 +136,7 @@ struct Memory {
 struct Session {
     plans: bool,
     batching: bool,
+    direct_dma: bool,
     batch: Slot<Batch>,
     devices: Catalog<CatalogMap<u64, Memory>>,
     device: Connector,
@@ -136,6 +146,35 @@ struct Session {
 impl Session {
     fn bell(&self) -> &Bell {
         &self.device.bells[self.id as usize % 64]
+    }
+    fn batch_limit(&self) -> usize {
+        self.device.channel.capacity().min(if self.direct_dma {
+            DMA_BATCH_BYTE_LIMIT
+        } else {
+            BATCH_BYTE_LIMIT
+        })
+    }
+    fn exchange(
+        &self,
+        p: &mut Packet,
+        input: &[u8],
+        expected_out: usize,
+    ) -> Result<Vec<u8>, i32> {
+        if self.direct_dma {
+            self.device.channel.exchange_dma(p, input, expected_out)
+        } else {
+            self.device.channel.exchange(p, input)
+        }
+    }
+    fn expected_output(&self, op: u64, a: &[u64; 16]) -> usize {
+        if !self.direct_dma || op != 17 {
+            return 0;
+        }
+        self.devices.with_snapshot(|devices| {
+            let size = devices.get(&a[0])?.sizes.get(&a[1]).copied()?;
+            let len = a[3].min(size.saturating_sub(a[2]));
+            usize::try_from(len.saturating_add(16)).ok()
+        }).unwrap_or(0)
     }
     fn has_active_mappings(&self, device: u64) -> bool {
         self.devices
@@ -194,7 +233,7 @@ impl Session {
         let mut p = Packet::new(BATCH, self.id, 0);
         p.input = payload.len() as u64;
         metrics.upload_bytes += p.input;
-        let Ok(_) = self.device.channel.exchange(&mut p, &payload) else {
+        let Ok(_) = self.exchange(&mut p, &payload, 0) else {
             return Err(LOST);
         };
         if p.status != DONE {
@@ -234,7 +273,7 @@ impl Session {
         if !self.batching || !batchable_prefix(op) || a[0] == 0 {
             return Ok(None);
         }
-        let capacity = self.device.channel.capacity();
+        let limit = self.batch_limit();
         let eligible = match op {
             15 => self
                 .devices
@@ -249,7 +288,7 @@ impl Session {
                 let est = map.len.saturating_add(16);
                 if usize::try_from(est)
                     .ok()
-                    .is_none_or(|n| !Batch::item_fits(n, capacity))
+                    .is_none_or(|n| !Batch::item_fits(n, limit))
                 {
                     return Ok(None);
                 }
@@ -265,11 +304,11 @@ impl Session {
             277 => a[3] > 0 && a[3] <= 8192,
             _ => true,
         };
-        if !eligible || !Batch::item_fits(snapshot.data.len(), capacity) {
+        if !eligible || !Batch::item_fits(snapshot.data.len(), limit) {
             return Ok(None);
         }
         let mut batch = self.take_batch();
-        if !batch.fits(snapshot.data.len(), capacity) {
+        if !batch.fits(snapshot.data.len(), limit) {
             self.store_batch(batch);
             if let Err(err) = self.flush_prefix(metrics) {
                 if err == LOST {
@@ -279,7 +318,7 @@ impl Session {
             }
             batch = self.take_batch();
         }
-        if !batch.push(op, a, &snapshot.data, capacity) {
+        if !batch.push(op, a, &snapshot.data, limit) {
             self.store_batch(batch);
             return Ok(Some(OOM));
         }
@@ -525,7 +564,8 @@ impl Graph for Remote {
         p.action = action;
         p.input = payload.len() as u64;
         r.metrics.upload_bytes += p.input;
-        let mut reply = match channel.exchange(&mut p, &payload) {
+        let expected_out = self.0.expected_output(r.operation, &r.args);
+        let mut reply = match self.0.exchange(&mut p, &payload, expected_out) {
             Ok(data) => data,
             Err(e) => {
                 self.0.fences.forget(r.args[0]);
@@ -548,7 +588,7 @@ impl Graph for Remote {
             }
             p.input = snapshot.data.len() as u64;
             r.metrics.upload_bytes += p.input;
-            reply = match channel.exchange(&mut p, &snapshot.data) {
+            reply = match self.0.exchange(&mut p, &snapshot.data, expected_out) {
                 Ok(data) => data,
                 Err(e) => {
                     self.0.fences.forget(r.args[0]);
@@ -672,6 +712,26 @@ impl Job for Ticket {
         if id == 0 {
             return Ok(Some(LOST));
         }
+        // If the shared wakeup ring already delivered a zero-output completion,
+        // retire the ticket locally without an extra POLL VM exit.
+        if let Some((value, clean_device)) = self.bell().take_completion() {
+            if self.id.swap(0, Ordering::AcqRel) == 0 {
+                return Ok(Some(LOST));
+            }
+            let mut p = Packet::new(POLL, self.session.id, 0);
+            p.status = DONE;
+            p.value = value;
+            p.deadline_ns = clean_device;
+            self.session.fences.response(
+                (self.op, &self.args),
+                &p,
+                &[],
+                &[],
+                &self.targets,
+                true,
+            );
+            return Ok(Some(value));
+        }
         // The host subscribed before its own deciding poll. Until this
         // job is signalled or its timer expires no new exit is needed.
         let generation = self.bell().generation();
@@ -727,7 +787,7 @@ impl Job for Ticket {
         }
         p.input = payload.len() as u64;
         metrics.upload_bytes += p.input;
-        let Ok(mut reply) = self.session.device.channel.exchange(&mut p, &payload) else {
+        let Ok(mut reply) = self.session.exchange(&mut p, &payload, 0) else {
             self.session.fences.forget(self.args[0]);
             return Ok(Some(LOST));
         };
@@ -740,7 +800,7 @@ impl Job for Ticket {
             p = Packet::new(POLL, self.session.id, id);
             p.input = snapshot.data.len() as u64;
             metrics.upload_bytes += p.input;
-            let Ok(data) = self.session.device.channel.exchange(&mut p, &snapshot.data) else {
+            let Ok(data) = self.session.exchange(&mut p, &snapshot.data, 0) else {
                 self.session.fences.forget(self.args[0]);
                 return Ok(Some(LOST));
             };

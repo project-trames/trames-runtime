@@ -5,6 +5,8 @@ extern uint64_t session_gpu_version(void);
 extern void *session_gpu_open(size_t, void (*)(uint32_t));
 extern uint64_t session_gpu_display(void *, void *, size_t);
 extern void session_gpu_events(void *, void *);
+extern void session_gpu_ring(void *, void *);
+extern uint64_t session_gpu_memory(void *, void *, size_t, size_t);
 extern void *session_gpu_lane(void);
 extern void session_gpu_free(void *);
 extern void session_gpu_submit(void *, void *, void *, size_t);
@@ -20,17 +22,19 @@ static int gpu_vm;
 #endif
 static uint64_t *gpu_ready;
 static void gpu_irq(uint32_t slot) {
-    // Legacy hints and token event groups share a physical IRQ,
-    // but never invalidate each other's subscriptions.
-    uint64_t *summary = gpu_ready + (slot >= 64 ? 3 : 0);
-    uint64_t bit = UINT64_C(1) << (slot & 63);
-    // A nonempty bitmap already has an interrupt in flight. A racing
-    // exchange to zero makes this publication responsible for the next one.
+    // Legacy hints (0..63) and token event groups (64..127) share a physical
+    // IRQ through summary bitmaps; WakeRing (128) coalesces via its own state.
+    if (slot < 128) {
+        uint64_t *summary = gpu_ready + (slot >= 64 ? 3 : 0);
+        uint64_t bit = UINT64_C(1) << (slot & 63);
+        // A nonempty bitmap already has an interrupt in flight. A racing
+        // exchange to zero makes this publication responsible for the next one.
 #ifdef _WIN32
-    if (InterlockedOr64((volatile LONG64 *)summary, (LONG64)bit)) return;
+        if (InterlockedOr64((volatile LONG64 *)summary, (LONG64)bit)) return;
 #else
-    if (__atomic_fetch_or(summary, bit, __ATOMIC_RELEASE)) return;
+        if (__atomic_fetch_or(summary, bit, __ATOMIC_RELEASE)) return;
 #endif
+    }
 #ifdef _WIN32
     WHV_INTERRUPT_CONTROL irq = {0};
     irq.Type = WHvX64InterruptTypeFixed;
@@ -81,21 +85,27 @@ static int gpu_attach(void *ram) {
     const char *setting = getenv("TRAMES_SESSION_DISPLAY");
     int display = setting && !strcmp(setting, "1");
 #endif
+    // Reserve event page (4 KiB), per-CPU windows, and shared WakeRing (8 KiB).
+    if (limit - h[5] < 12288 + (uint64_t)session_cpus * gpu_stride) return 0;
     // One shared event page, including for compute without a display.
     // Keep word 37 exclusive to display for older Guest images.
     h[39] = h[5];
     h[5] += 4096;
     session_gpu_events(gpu_device, (unsigned char *)ram + h[39]);
-    if (display) {
-        h[37] = h[39];
-        h[36] = session_gpu_display(gpu_device, ram, (size_t)h[2]);
-        if (!h[36]) return 0;
-    }
     gpu_windows = (unsigned char *)ram + h[5];
     h[32] = session_gpu_version();
     h[33] = h[5];
     h[34] = gpu_stride;
     h[5] += session_cpus * gpu_stride;
+    h[40] = h[5];
+    h[5] += 8192;
+    session_gpu_ring(gpu_device, (unsigned char *)ram + h[40]);
+    if (!session_gpu_memory(gpu_device, ram, (size_t)h[2], (size_t)h[5])) return 0;
+    if (display) {
+        h[37] = h[39];
+        h[36] = session_gpu_display(gpu_device, ram, (size_t)h[2]);
+        if (!h[36]) return 0;
+    }
     return 1;
 }
 #ifdef SESSION_GPU_JOB_PROBE
