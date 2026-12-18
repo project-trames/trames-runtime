@@ -56,6 +56,7 @@ class ScrollTest(unittest.TestCase):
                            decoded=[[1, 530], [0, 4300]])
         self.report["passes"][0].update(before=0, after=1)
         images = self.result()["images"]
+        self.assertEqual(images["first_decode_ms"], 530)
         self.assertEqual(images["first_decoded"], 1)
         self.assertAlmostEqual(images["first_per_second"], 1000 / 3400)
         self.assertEqual(images["response_to_decode_median_ms"], 1965)
@@ -103,6 +104,8 @@ class ScrollTest(unittest.TestCase):
         self.assertEqual(first["pause_in_longest_gap_ns"], 80_000_000)
         p = first["presentation"]
         self.assertEqual(p["acks"], 3)
+        self.assertEqual(p["ack_interval_p95_ns"], 2_298_000_000)
+        self.assertEqual(p["ack_gaps_over_500ms"], 1)
         self.assertEqual(p["in_flight_ns"], 11_000_000)
         self.assertEqual(p["in_longest_gap"]["acks"], 2)
         self.assertEqual(p["in_longest_gap"]["applying_ns"], 5_000_000)
@@ -173,6 +176,19 @@ class ScrollTest(unittest.TestCase):
         self.report["decoded"].pop()
         self.assertNotIn("response_to_decode_ns", gap())
 
+    def test_live_covers_use_observed_time_and_net_change(self):
+        self.report.update(live=True, baseline={"at_ms": 32000, "covers": 16,
+                                                "first_response_ms": 1920},
+                           first={"at_ms": 46000, "covers": 9})
+        aligned = self.result()
+        self.assertNotIn("images", aligned)
+        self.assertEqual(aligned["homepage"], {
+            "first_image_response_ms": 1920, "baseline_covers_per_second": .5,
+            "scroll_net_covers_per_second": -.5})
+        self.report["first"]["at_ms"] = 31000
+        with self.assertRaises(ValueError):
+            self.result()
+
     def test_wheel_excludes_pending_frames_and_later_actions(self):
         events = self.timed_frames()
         report = {"origin": 11000, "valid": True, "wheels": [[100, 149], [2000, 2010]],
@@ -183,6 +199,38 @@ class ScrollTest(unittest.TestCase):
         report["wheels"].pop()
         with self.assertRaises(ValueError):
             tools["wheel_timings"](report, events)
+
+    def test_marker_requires_control_and_fresh_matching_scene(self):
+        events = self.timed_frames()
+        for row, color in zip(events, [1, 1, 2, 1]):
+            row["timing"]["marker"] = color
+        report = {"origin": 11000, "valid": True, "wheels": [[151, 151], [3800, 3900]],
+                  "actions_us": [[11_151_200, 12_900_000], [14_780_000, 14_890_000]]}
+        events[2]["scene"] = {"submitted_us": 13_440_000}
+
+        def measure():
+            return tools["wheel_timings"](report, events)
+
+        first, second = measure()
+        self.assertEqual(first["marker_sequence"], 2)
+        self.assertEqual(first["marker_submit_us"], 2_288_800)
+        self.assertEqual(first["marker_ack_us"], 2_298_800)
+        self.assertEqual(second["marker_ack_us"], 220_000)
+        self.samples[4]["pauses_ns"] = [[4_770_000_000, 70_000_000],
+                                        [4_790_000_000, 80_000_000]]
+        timed = tools["wheel_timings"](report, events, samples=self.samples)[1]
+        self.assertEqual(timed["pause_to_dom_ns"], 20_000_000)
+        self.assertEqual(timed["pause_dom_to_marker_ns"], 70_000_000)
+        self.samples[4]["pause_lost"] = 1
+        with self.assertRaises(ValueError):
+            tools["wheel_timings"](report, events, samples=self.samples)
+        events[2]["scene"]["submitted_us"] = 11_080_000
+        self.assertIsNone(measure()[0]["marker_ack_us"])
+        events[2]["timing"]["marker"] = 0
+        self.assertTrue(all(r["marker_ack_us"] is None for r in measure()))
+        events[2]["timing"]["marker"] = 3
+        with self.assertRaises(ValueError):
+            measure()
 
 
 if __name__ == "__main__":

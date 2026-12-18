@@ -30,6 +30,8 @@
 
 [第 424 批按失效地址回收](../validation/common-kernel-session-targeted-reclaim-20261218.md)。通用内核在原地址空间定向检查失效映射，分块登记并发撤销。2,049 个驻留页中一次撤销只查一个地址。四核 HVF 的 2 GiB 浏览器完成，1 GiB 仍因 SIGKILL 失败。
 
+[第 436 批窗口测量 · Hosted 基线](../validation/common-kernel-window-20261218.md)。WHPX 上 Alpine 和 Debian 分别匹配 10 次滚轮变色帧。哔哩哔哩首页首次滚动的页面回调为 3.12 和 8.45 Hz，最长停顿 1.58 和 2.38 秒。已测到交换链提交确认，尚缺物理显示、Guest 窗口与同机对照。
+
 [第 435 批 Vulkan 提交与离屏读回](../validation/common-kernel-session-gpu-20261218.md)。四核 HVF、KVM、WHPX 的验收监控器通过计算调度、8 次批量提交、2,048 个值读回和跨窗口传输。HVF 项目版异步任务复查由 18 次降至 9 次。多请求合并、按依赖暂存、真实设备复位、窗口呈现和同机 Hosted 性能对照仍待验收。
 
 [第 434 批发行版应用和描述符生命周期](../validation/common-kernel-session-apps-20261218.md)。四核 HVF 上，Alpine 通过 Docker 重启和网桥端口回读，Debian 通过 systemd、Firefox ESR 无窗口编辑保存、终端及系统重启读回。通用收包和成对描述符写回可在缺页后恢复。HVF 和 KVM 各通过 36 项命名空间及密钥环探针。HVF 另有 7 项 uevent 失败，旧板清理和桌面性能验收仍未完成。
