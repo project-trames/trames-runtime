@@ -48,20 +48,31 @@ initial_fp:
 .endm
 
 .if !kernel_simd
-// In the integer kernel the live lanes belong to the outgoing user.
-// Enter these helpers only when cloning or transferring a whole task.
+// Session passes the task's vector bank directly. Its FP control and
+// status are 32-bit fields in the same Aarch64State. The boot harness
+// uses the earlier Vectors layout with two trailing 64-bit slots.
 .global snapshot_fp
 snapshot_fp:
     qpairs stp, x0
     mrs x9, fpcr
     mrs x10, fpsr
+.ifdef state_vectors
+    stur w9, [x0,#(state_control-state_vectors)]
+    stur w10, [x0,#(state_status-state_vectors)]
+.else
     str x9, [x0,#512]
     str x10, [x0,#520]
+.endif
     ret
 .global resume_fp
 resume_fp:
+.ifdef state_vectors
+    ldur w9, [x0,#(state_control-state_vectors)]
+    ldur w10, [x0,#(state_status-state_vectors)]
+.else
     ldr x9, [x0,#512]
     ldr x10, [x0,#520]
+.endif
     msr fpcr, x9
     msr fpsr, x10
     qpairs ldp, x0

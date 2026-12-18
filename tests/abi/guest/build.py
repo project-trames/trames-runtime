@@ -90,7 +90,6 @@ def main():
     parser.add_argument('--smp', action='store_true', help='boot a second vCPU for guest IPIs')
     parser.add_argument('--pause', action='store_true', help='test-only exit with a held futex bucket')
     parser.add_argument('--simd', action='store_true', help='enable SSE2 and save state on entry')
-    parser.add_argument('--negative', action='store_true', help='damage XMM14 or the upper half of YMM14 (requires --simd)')
     parser.add_argument('--overflow', action='store_true', help='fault on the main stack guard')
     programs = parser.add_mutually_exclusive_group()
     programs.add_argument('--sleep', action='store_true', help='run timed waits and idle wakeups')
@@ -117,13 +116,9 @@ def main():
         parser.error('--pause requires --smp --handoff')
     if options.arena_probe and not options.smp:
         parser.error('--arena-probe requires --smp')
-    if options.smp and (options.overflow or options.negative):
+    if options.smp and options.overflow:
         parser.error('failure probes require one processor')
-    if options.overflow and options.negative:
-        parser.error('choose one failure probe')
     simd = options.simd
-    if options.negative and not simd:
-        parser.error('--negative requires --simd')
     target = 'x86_64-unknown-none'
     if simd:
         # Keep the kernel code model, no red zone, same linker and panic policy.
@@ -146,10 +141,6 @@ def main():
     if options.overflow:
         args.extend(['--cfg', 'overflow_probe'])
         directory = directory / 'overflow'
-        directory.mkdir(exist_ok=True)
-    if options.negative:
-        args.extend(['--cfg', 'lose_xmm14'])
-        directory = directory / 'negative'
         directory.mkdir(exist_ok=True)
     if options.smp:
         directory = directory / 'smp'

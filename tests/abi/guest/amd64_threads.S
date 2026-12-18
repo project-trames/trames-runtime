@@ -32,6 +32,18 @@ wake_all:
     ret
 
 _start:
+    mov eax, 1
+    cpuid
+    and ecx, 0x18000000
+    cmp ecx, 0x18000000
+    jne 0f
+    xor ecx, ecx
+    xgetbv
+    and eax, 6
+    cmp eax, 6
+    jne 0f
+    mov byte ptr [rip+has_avx], 1
+0:
     mov r14d, [rip+mode]
     mov r15d, [rip+waves]
     mov r13d, 15
@@ -179,6 +191,17 @@ participate:
         movd xmm\n, eax
         pshufd xmm\n, xmm\n, 0
     .endr
+    cmp byte ptr [rip+has_avx], 0
+    je 4f
+    .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        lea eax, [r12+0x500+\n*16]
+        mov [rbx+16], eax
+        mov [rbx+20], eax
+        mov [rbx+24], eax
+        mov [rbx+28], eax
+        vinsertf128 ymm\n, ymm\n, [rbx+16], 1
+    .endr
+4:
     mov ebp, [rip+rounds]
 1:
     mov eax, 24
@@ -198,6 +221,23 @@ participate:
     not eax
     cmp eax, r12d
     jne fail
+    cmp byte ptr [rip+has_avx], 0
+    je 5f
+    .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        vmovdqu [rbx+16], ymm\n
+        lea eax, [r12+0x100+\n*16]
+        .irp j,0,4,8,12
+            cmp [rbx+16+\j], eax
+            jne fail
+        .endr
+        lea eax, [r12+0x500+\n*16]
+        .irp j,16,20,24,28
+            cmp [rbx+16+\j], eax
+            jne fail
+        .endr
+    .endr
+    jmp 6f
+5:
     .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
         lea eax, [r12+0x100+\n*16]
         movdqu [rbx+16], xmm\n
@@ -206,8 +246,13 @@ participate:
             jne fail
         .endr
     .endr
+6:
     dec ebp
     jnz 1b
+    cmp byte ptr [rip+has_avx], 0
+    je 7f
+    vzeroupper
+7:
     fistp dword ptr [rbx+32]
     cmp [rbx+32], r12d
     jne fail
@@ -260,6 +305,7 @@ delay: .quad 0, 1000000
 .bss
 ready: .zero 4
 go: .zero 4
+has_avx: .zero 4
 tids: .zero 64
 .balign 64
 tls: .zero 1024

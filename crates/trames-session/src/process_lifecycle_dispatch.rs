@@ -478,6 +478,10 @@ impl<C: Cpu> Lifecycle<C> {
                         }
                         _ => unreachable!("metadata copies own no structural mutation"),
                     }
+                } else if number == 117 {
+                    snapshot
+                        .io_routes
+                        .ptrace(&snapshot.io_signals, args, p.memory.owner_mut())
                 } else if number == 179 {
                     return Err(RuntimeError::Configuration(
                         "host-managed statistics require an original shared provider",

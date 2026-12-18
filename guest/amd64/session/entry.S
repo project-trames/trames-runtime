@@ -16,6 +16,9 @@ _start:
     cld
     movabs rax, offset high
     jmp rax
+    // The monitor may grant AVX only to a kernel with the YMM handoff.
+    .org 0xff0
+    .quad 0x5452414d41565831
 
 .macro gate n, dpl=0, ist=0
     lea rax, [rip + vector\n]
@@ -108,7 +111,7 @@ initial_fp:
     ud2
 
 // Always return to the original Rust caller before a scheduling decision.
-// RSP0 points to a 16-byte aligned set of three arguments followed by the
+// RSP0 points to a 16-byte aligned set of four arguments followed by the
 // callee-saved kernel registers. No kernel pointer is held in user state.
 .global enter_user
 enter_user:
@@ -118,11 +121,18 @@ enter_user:
     push r13
     push r14
     push r15
+    // Keep RSP0 16-byte aligned. No CPU-local pointer survives this call.
+    sub rsp, 8
+    push rcx
     push rdx
     push rsi
     push rdi
     mov gs:[rsp0], rsp
     call resume_fp
+    test rcx, rcx
+    jz 1f
+    call resume_ymm
+1:
     push 43
     push qword ptr [rdi + 56]
     mov eax, [rdi + 136]
@@ -241,7 +251,17 @@ save_user:
     add rsp, 48
     pop rsi
     add rsp, 8
+    pop rcx
+    add rsp, 8
+    test rcx, rcx
+    jz 1f
+    call snapshot_ymm
+1:
     call snapshot_fp
+.if register_probe
+    lea rsi, [rip + clean]
+    call resume_fp
+.endif
     pop r15
     pop r14
     pop r13
@@ -255,6 +275,20 @@ snapshot_fp:
     ret
 resume_fp:
     fxrstor64 [rsi]
+    ret
+// Keep XSAVE padding and supervisor state out of the task. Save just
+// YMM_Hi128 to the original 256-byte ABI bank and leave legacy SSE mode
+// clean before FXSAVE. AVX1 suffices, no AVX2 or compiler SIMD needed.
+snapshot_ymm:
+    .irp i,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+    vextractf128 [rcx + 16*\i], ymm\i, 1
+    .endr
+    vzeroupper
+    ret
+resume_ymm:
+    .irp i,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+    vinsertf128 ymm\i, ymm\i, [rcx + 16*\i], 1
+    .endr
     ret
 .global leave_vm
 leave_vm:

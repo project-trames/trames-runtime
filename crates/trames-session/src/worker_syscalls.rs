@@ -1081,7 +1081,12 @@ impl Snapshot {
                     memory,
                 )
             }
-            117 if trames_kernel::process_vm::trace_word(117, crate::profile::argument(cpu, 0)) => {
+            117 if trames_kernel::process_vm::trace_word(117, crate::profile::argument(cpu, 0))
+                || matches!(
+                    crate::profile::argument(cpu, 0),
+                    3 | 6 | 12 | 13 | 0x4201..=0x4205 | 0x420e
+                ) =>
+            {
                 return None
             }
             117 => self.io_routes.ptrace(

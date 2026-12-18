@@ -13,9 +13,9 @@ enum {
     nr_80 = 5, nr_84 = 277, nr_93 = 60, nr_101 = 35, // fstat, sync_file_range, exit, nanosleep
     nr_94 = 231, nr_95 = 247, nr_97 = 272, nr_98 = 202, // exit_group, waitid, unshare, futex
     nr_102 = 36, nr_103 = 38, // getitimer, setitimer
-    nr_113 = 228, // clock_gettime
+    nr_113 = 228, nr_117 = 101, // clock_gettime, ptrace
     nr_118 = 142, nr_119 = 144, nr_120 = 145, nr_121 = 143,
-    nr_122 = 203, nr_123 = 204, // sched_setaffinity, sched_getaffinity
+    nr_122 = 203, nr_123 = 204, nr_124 = 24, // sched_setaffinity, sched_getaffinity, sched_yield
     nr_125 = 146, nr_126 = 147, nr_127 = 148,
     nr_131 = 234, nr_136 = 127, nr_137 = 128, // tgkill, rt_sigpending, rt_sigtimedwait
     nr_140 = 141, nr_141 = 140, nr_146 = 105, nr_154 = 109,

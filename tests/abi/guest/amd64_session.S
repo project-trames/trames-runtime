@@ -31,7 +31,20 @@ _start:
     jne fail
 
     // Exercise both TLS bases, real signal delivery, sigreturn and the
-    // complete XMM bank across a syscall-free loop with timer preemption.
+    // complete XMM/YMM bank across 4096 syscalls, a demand page fault and
+    // a syscall-free loop with timer preemption.
+    mov eax, 1
+    cpuid
+    and ecx, 0x18000000
+    cmp ecx, 0x18000000
+    jne 0f
+    xor ecx, ecx
+    xgetbv
+    and eax, 6
+    cmp eax, 6
+    jne 0f
+    mov byte ptr [rip+has_avx], 1
+0:
     mov ax, 43
     mov fs, ax
     mov gs, ax
@@ -80,9 +93,49 @@ _start:
         movd xmm\i, eax
         pshufd xmm\i, xmm\i, 0
     .endr
+    cmp byte ptr [rip+has_avx], 0
+    je 4f
+    .irp i,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        mov eax, 0x201 + \i
+        mov dword ptr [rip+buffer], eax
+        mov dword ptr [rip+buffer+4], eax
+        mov dword ptr [rip+buffer+8], eax
+        mov dword ptr [rip+buffer+12], eax
+        vinsertf128 ymm\i, ymm\i, [rip+buffer], 1
+    .endr
+4:
+    // T1: 4096 getpid syscalls while the full vector bank is live.
+    mov ebp, 4096
+5:
     mov eax, 39
     syscall
-    mov edi, eax
+    test eax, eax
+    jle fail
+    dec ebp
+    jnz 5b
+    mov r12d, eax
+    // T2: demand-zero anonymous page fault while the full vector bank is live.
+    xor edi, edi
+    mov esi, 4096
+    mov edx, 3
+    mov r10d, 0x22
+    mov r8, -1
+    xor r9d, r9d
+    mov eax, 9
+    syscall
+    cmp rax, -4095
+    jae fail
+    mov r13, rax
+    mov dword ptr [r13], 0x5a5a1234
+    cmp dword ptr [r13], 0x5a5a1234
+    jne fail
+    mov rdi, r13
+    mov esi, 4096
+    mov eax, 11
+    syscall
+    test rax, rax
+    jne fail
+    mov edi, r12d
     mov esi, 10
     mov eax, 62
     syscall
@@ -110,6 +163,22 @@ _start:
     stmxcsr [rip+buffer]
     cmp dword ptr [rip+buffer], 0x3f80
     jne fail
+    cmp byte ptr [rip+has_avx], 0
+    je 6f
+    .irp i,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        vmovdqu [rip+buffer], ymm\i
+        .irp j,0,4,8,12
+            cmp dword ptr [rip+buffer+\j], 0x101 + \i
+            jne fail
+        .endr
+        .irp j,16,20,24,28
+            cmp dword ptr [rip+buffer+\j], 0x201 + \i
+            jne fail
+        .endr
+    .endr
+    vzeroupper
+    jmp 7f
+6:
     .irp i,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
         movdqu [rip+buffer], xmm\i
         .irp j,0,4,8,12
@@ -117,11 +186,20 @@ _start:
             jne fail
         .endr
     .endr
+7:
     xor edi, edi
     jmp done
 handler:
     mov byte ptr [rip+seen], 1
     fninit
+    cmp byte ptr [rip+has_avx], 0
+    je 8f
+    .irp i,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        vpxor xmm\i, xmm\i, xmm\i
+    .endr
+    vzeroupper
+    ret
+8:
     .irp i,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
         pxor xmm\i, xmm\i
     .endr
@@ -171,6 +249,8 @@ control:
     .long 0x3f80
 .bss
 seen:
+    .zero 1
+has_avx:
     .zero 1
 buffer:
     .zero 9000

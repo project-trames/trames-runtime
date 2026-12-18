@@ -30,6 +30,8 @@
 
 [第 424 批按失效地址回收](../validation/common-kernel-session-targeted-reclaim-20261218.md)。通用内核在原地址空间定向检查失效映射，分块登记并发撤销。2,049 个驻留页中一次撤销只查一个地址。四核 HVF 的 2 GiB 浏览器完成，1 GiB 仍因 SIGKILL 失败。
 
+[第 431 批寄存器与 SIMD 交接](../validation/common-kernel-session-registers-20261218.md)。AArch64 移除 528B 临时 FP 复制与通用寄存器二次复制；amd64 接入内核魔数 `TRAMAVX1`、KVM/WHPX AVX 能力协商、纯 AVX1 YMM0–15 交接及每核 TLS MSR 缓存，修复 `fork` 后 `ptrace` 写入 COW 页误报 `EFAULT`，清理旧板 `lose_q31`/`clobber_q`/`lose_xmm14`。四核 HVF、非 AVX KVM、AVX/非 AVX WHPX 及原生 Linux 全部通过（含 YMM14/XMM14/Q31 三边界故障注入），HVF `getpid`/`gettid` 快 8.3%–9.4%，WHPX 开启 AVX 后 `getpid`/`gettid` 仍快 9.6%–10.2%。
+
 [第 430 批同任务返回](../validation/common-kernel-session-returns-20261218.md)。统一分派继续处理系统调用，同任务在映射许可有效时复用已安装的用户页表。HVF、KVM 和 WHPX 四核各八对，getpid、gettid 和 eventfd 写读均加快。修复并发调试和读取 /proc 时任务退出引发的两处内核崩溃。Firefox 扩展关闭超时与跨部署性能仍待验证。
 
 [第 429 批多任务写时复制](../validation/common-kernel-session-cow-readers-20261218.md)。已休眠的同地址空间任务无需逐页会合。覆盖并发读者、休眠重入、分配失败、独立进程隔离和恢复写权。

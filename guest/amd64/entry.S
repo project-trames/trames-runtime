@@ -409,14 +409,6 @@ syscall_entry:
     jz 1f
     schedule_from_stack
 1:
-.if lose_xmm14
-    // Only the explicitly broken test image corrupts the saved user lane.
-.if user_avx
-    mov qword ptr [rsp + 576 + 14*16], 0
-.else
-    mov qword ptr [rsp + 160 + 14*16], 0
-.endif
-.endif
     leave_fp
     restore
     swapgs

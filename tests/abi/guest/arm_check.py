@@ -32,7 +32,7 @@ DENIED = {
 }
 
 
-def run(runner, image, selector=0, negative=False):
+def run(runner, image, selector=0):
     calls = 4096
     result = subprocess.run([runner, image], capture_output=True, text=True, timeout=8)
     out = result.stdout
@@ -47,10 +47,7 @@ def run(runner, image, selector=0, negative=False):
     output = bytes.fromhex(re.search(r'^OUTPUT (.*)$', out, re.M)[1])
     if not 0 < stack < 65536 or not ns:
         raise ValueError(out)
-    if negative:
-        if (code, count, faults, output) != (0x4d350063, calls + 10, 7, b''):
-            raise ValueError(f'missing Q31 failure: {out}')
-    elif selector == 6:
+    if selector == 6:
         if ((code, count, faults) != (0x4d350025, calls + 12 + 128 * 256, 7)
                 or not output.startswith(MESSAGE) or esr or pc or far):
             raise ValueError(f'bad timing result: {out[:300]}')
@@ -68,19 +65,18 @@ def run(runner, image, selector=0, negative=False):
     return ns, stack
 
 
-def threads(runner, image, path, negative=False, pause=False):
+def threads(runner, image, path, pause=False):
     token = b'M5thread' + struct.pack('<III', 8, 4, 0)
     data = bytearray(image.with_name('threads.ram').read_bytes())
     if len(data) != RAM or data.count(token) != 1:
         raise ValueError('bad thread image')
     offset = data.index(token) + 8
-    cases = [(1, 4, 1), (1, 4, 3)] if negative else [(1, 0, 1), (8, 4, 1), (1024, 2, 1),
-                                         (1, 1024, 1), (1, 0, 2)]
+    cases = [(1, 0, 1), (8, 4, 1), (1024, 2, 1),
+             (1, 1024, 1), (1, 0, 2)]
     if pause:
         cases = [(8192, 2, 1)]
     for waves, rounds, mode in cases:
-        struct.pack_into('<III', data, offset, waves, rounds, 1 if mode == 3 else mode)
-        struct.pack_into('<Q', data, 0x11f010, int(mode == 3))
+        struct.pack_into('<III', data, offset, waves, rounds, mode)
         path.write_bytes(data)
         command = [runner, path, '--pause'] if pause else [runner, path]
         result = subprocess.run(command, capture_output=True, text=True, timeout=8)
@@ -91,15 +87,7 @@ def threads(runner, image, path, negative=False, pause=False):
         tasks = tuple(map(int, re.search(r'^TASKS (.*)$', out, re.M)[1].split()))
         if not 0 < stack < 65536 or not ns:
             raise ValueError(out)
-        if negative:
-            # Per-return damage reaches the first child on its first
-            # ERET. Delayed damage reaches the first resumed waiter.
-            # All 15 children have been woken but the parent remains
-            # parked on clear_tid until the last even child exits.
-            expected = (95, (15, 17, 16, 15, 0)) if mode == 3 else (25, (15, 1, 0, 0, 0))
-            if (code, faults) != (0x4d350063, 16) or (calls, tasks) != expected:
-                raise ValueError(f'undetected cross-thread Q31 damage: {out}')
-        elif mode == 2:
+        if mode == 2:
             if (code, calls, faults, tasks) != (0xbad6, 8, 0, (0, 0, 1, 0, 0)):
                 raise ValueError(f'bad idle termination: {out}')
         else:
@@ -201,20 +189,18 @@ def pair(runner, image, path, hold=False, gic=False):
               sleeps, kicks, cpus[0][1], cpus[1][1], ns, flush=True)
 
 
-def preempt(runner, image, path, negative=False):
+def preempt(runner, image, path):
     data = bytearray(image.with_name('threads.ram').read_bytes())
     offset = data.index(b'M5thread') + 8
     # The ring needs all 16 participants. Even one full traversal after
     # startup is impossible with two CPUs and only voluntary scheduling.
-    cases = [(1, 8, 1, 8)] if negative else [
+    cases = [
         (1, None, 0, 0), (1, 8, 1, 64), (2, 8, 1, 64),
         (2, 0, 1024, 2), (2, 0, 64, 128),
     ]
     for n, mode, waves, rounds in cases:
         if mode is not None:
             struct.pack_into('<III', data, offset, waves, rounds, mode)
-            if negative:
-                struct.pack_into('<Q', data, 0x11f010, 2)
             path.write_bytes(data)
         flag = '--gic' if n == 1 else '--smp-gic'
         result = subprocess.run([runner, image if mode is None else path, flag],
@@ -236,10 +222,7 @@ def preempt(runner, image, path, negative=False):
                                              for c in cpus)):
             raise ValueError(f'host idle or missing CPU: {out}')
         arms, fired, slices, ipis, spurious, idle = [sum(r[j] for r in rows) for j in range(3, 9)]
-        if negative:
-            if code != 0x4d350063 or not slices or not switches:
-                raise ValueError(f'IRQ damage not detected: {out}')
-        elif mode is None:
+        if mode is None:
             if ((code, calls, faults, switches) != (0x4d350025, 4107, 7, 0)
                     or any((arms, fired, slices, ipis, spurious, idle))):
                 raise ValueError(f'unnecessary tick: {out}')
@@ -423,7 +406,7 @@ def exercise(args, directory):
             timers(None, native, directory / 'timers', native=True)
         print('native passed', flush=True)
     runner = args.runner.resolve()
-    images = [args.integer, args.simd, args.clobber, args.negative]
+    images = [args.integer, args.simd]
     data = [path.read_bytes() for path in images]
     if (any(len(b) != RAM or b.count(TOKEN) != 1 for b in data)
             or len({b[0x11f000:0x170000] for b in data}) != 1):
@@ -432,7 +415,7 @@ def exercise(args, directory):
     if len(set(thread_inputs)) != 1:
         raise ValueError('different thread programs')
     path = directory / 'test.ram'
-    for image, ram in zip(images[:3], data):
+    for image, ram in zip(images, data):
         ns, stack = run(runner, image)
         scratch = bytearray(ram)
         for selector in DENIED:
@@ -451,18 +434,13 @@ def exercise(args, directory):
             pressure(runner, image, path)
         if args.smp:
             pair(runner, image, path)
-        if args.hold and image != args.clobber:
+        if args.hold:
             probe = image.parent / 'pause' / image.name
             pair(runner, probe, path, hold=True)
             if args.preempt:
                 pair(runner, probe, path, hold=True, gic=True)
         if args.pause:
             threads(runner, image, path, pause=True)
-    run(runner, args.negative, negative=True)
-    threads(runner, args.negative, path, negative=True)
-    if args.preempt:
-        preempt(runner, args.negative, path, negative=True)
-    print('lost Q31 upper half detected', flush=True)
     if not args.samples:
         return
     times = [[], []]
@@ -494,7 +472,7 @@ if __name__ == '__main__':
     parser.add_argument('--smp', action='store_true', help='exercise migration, idle, concurrent walks and revocation')
     parser.add_argument('--pause', action='store_true', help='force EL0 and EL1 stops on the host')
     parser.add_argument('--samples', type=int, default=0)
-    for arg in ['runner', 'integer', 'simd', 'negative', 'clobber']:
+    for arg in ['runner', 'integer', 'simd']:
         parser.add_argument(arg, type=Path)
     with tempfile.TemporaryDirectory() as temp:
         exercise(parser.parse_args(), Path(temp))

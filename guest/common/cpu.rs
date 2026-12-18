@@ -524,13 +524,16 @@ impl Cpu<Abi> for User {
     }
     const FEATURES: <Abi as ExecutionArchitecture>::Features = arch::FEATURES;
     const FEATURE_NAMES: &'static str = arch::NAMES;
+    fn feature_names() -> &'static str {
+        arch::names()
+    }
     const EXACT_INSTRUCTIONS: bool = false;
     const NATIVE_POINTER_IMPORTS: bool = arch::POINTER_IMPORTS;
     // Memory takes a power-of-two translation window. ELF and UserAbi
     // separately exclude the final guard page of the amd64 Linux range.
     const VA_LIMIT: u64 = <Abi as trames_execution::GuestAbi>::ADDRESS_LIMIT.next_power_of_two();
     fn new(pc: u64, sp: u64) -> Self {
-        Self(Abi::initial_state(pc, sp))
+        Self(arch::initial_state(pc, sp))
     }
     fn sp(&self) -> u64 {
         self.0.stack_pointer()
@@ -619,8 +622,26 @@ impl Cpu<Abi> for User {
             engine.active = None;
             return SliceOutcome::Yield { instructions: 0 };
         }
+        // Test images only. Select one transfer boundary, never a Linux
+        // syscall number. A fresh assignment at the post-sleep PC excludes
+        // immediate returns, including the internal quantum renewal loop.
+        #[cfg(session_register_probe)]
+        if session::word(108) == 3
+            && engine.timer.quantum.is_none()
+            && self.0.program_counter() == session::word(109)
+        {
+            self.damage_vector();
+        }
         engine.timer.arm();
         let result = self.enter(view, engine);
+        #[cfg(session_register_probe)]
+        if matches!(
+            (session::word(108), &result),
+            (1, Ok(SliceOutcome::Syscall { .. }))
+        ) || (session::word(108) == 2 && engine.timer.expired)
+        {
+            self.damage_vector();
+        }
         // Only a synchronous syscall may reuse the root. The worker
         // always calls finish_execution before a checkpoint, blocked IO,
         // exit or migration, including failed or interrupted dispatch.

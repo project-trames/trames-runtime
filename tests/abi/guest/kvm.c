@@ -41,18 +41,88 @@ static int check(int result, const char *name) {
 }
 #define call(fd, op, arg) check(ioctl(fd, op, arg), #op)
 
-static void configure_cpuid(int kvm, int cpu, int avx) {
+static int kvm_detect_avx(int kvm) {
+    if (ioctl(kvm, KVM_CHECK_EXTENSION, KVM_CAP_XCRS) <= 0) return 0;
+    const unsigned max = 256;
+    struct kvm_cpuid2 *id = calloc(1, sizeof(*id) + max * sizeof(id->entries[0]));
+    if (!id) exit(2);
+    id->nent = max;
+    call(kvm, KVM_GET_SUPPORTED_CPUID, id);
+    int features = 0, state = 0;
+    for (unsigned i = 0; i < id->nent; ++i) {
+        const struct kvm_cpuid_entry2 *leaf = &id->entries[i];
+        if (leaf->function == 1 && leaf->index == 0)
+            features = (leaf->ecx & 0x14000000u) == 0x14000000u;
+        if (leaf->function == 13 && leaf->index == 0)
+            state = (leaf->eax & 7u) == 7u;
+    }
+    free(id);
+    return features && state;
+}
+
+static void configure_cpuid(int kvm, int cpu, int avx, int session) {
     const unsigned max = 256;
     struct kvm_cpuid2 *id = calloc(1, sizeof(*id) + max * sizeof(id->entries[0]));
     if (!id || (avx && !call(kvm, KVM_CHECK_EXTENSION, KVM_CAP_XCRS))) exit(2);
     id->nent = max;
     call(kvm, KVM_GET_SUPPORTED_CPUID, id);
     int features = 0, state = 0;
+    unsigned out = 0;
     for (unsigned i = 0; i < id->nent; ++i) {
-        const struct kvm_cpuid_entry2 *leaf = &id->entries[i];
-        if (leaf->function == 1) features = (leaf->ecx & 0x14000000) == 0x14000000;
-        if (leaf->function == 13 && leaf->index == 0) state = (leaf->eax & 7) == 7;
+        struct kvm_cpuid_entry2 leaf = id->entries[i];
+        if (leaf.function == 1 && leaf.index == 0) {
+            features = (leaf.ecx & 0x14000000u) == 0x14000000u;
+            if (session && !avx) {
+                // Hide FMA, XSAVE, OSXSAVE, AVX, F16C when baseline SSE2 is selected.
+                leaf.ecx &= ~0x3c001000u;
+            }
+        } else if (session && leaf.function == 7) {
+            if (leaf.index == 0) {
+                // Never expose XCR0 > 7 state (MPX, AVX-512, PKU, AMX).
+                uint32_t ebx_mask = (1u << 14) | (1u << 16) | (1u << 17) | (1u << 21) |
+                                    (1u << 26) | (1u << 27) | (1u << 28) | (1u << 30) | (1u << 31);
+                uint32_t ecx_mask = (1u << 1) | (1u << 3) | (1u << 4) | (1u << 6) |
+                                    (1u << 11) | (1u << 12) | (1u << 14);
+                uint32_t edx_mask = (1u << 2) | (1u << 3) | (1u << 8) | (1u << 22) |
+                                    (1u << 23) | (1u << 24) | (1u << 25);
+                if (!avx) {
+                    ebx_mask |= (1u << 5); // AVX2
+                    ecx_mask |= (1u << 9) | (1u << 10); // VAES, VPCLMULQDQ
+                }
+                leaf.ebx &= ~ebx_mask;
+                leaf.ecx &= ~ecx_mask;
+                leaf.edx &= ~edx_mask;
+            } else if (!avx) {
+                continue;
+            } else {
+                // Hide AMX/AVX10 subleaf extensions beyond YMM.
+                leaf.eax &= ~((1u << 21) | (1u << 22));
+                leaf.ebx = 0;
+                leaf.ecx = 0;
+                leaf.edx = 0;
+            }
+        } else if (leaf.function == 13) {
+            if (leaf.index == 0) state = (leaf.eax & 7u) == 7u;
+            if (session) {
+                if (!avx) continue;
+                if (leaf.index == 0) {
+                    leaf.eax = 7u;
+                    leaf.ebx = 832u;
+                    leaf.ecx = 832u;
+                    leaf.edx = 0u;
+                } else if (leaf.index == 1) {
+                    leaf.eax &= 0x7u;
+                    leaf.ebx = 832u;
+                    leaf.ecx = 0u;
+                    leaf.edx = 0u;
+                } else if (leaf.index > 2) {
+                    continue;
+                }
+            }
+        }
+        id->entries[out++] = leaf;
     }
+    id->nent = out;
     if (avx && (!features || !state)) { fputs("KVM lacks AVX state\n", stderr); exit(2); }
     call(cpu, KVM_SET_CPUID2, id);
     free(id);
@@ -67,7 +137,7 @@ struct processor {
     struct provider *provider;
 };
 
-static struct processor create_cpu(int kvm, int vm, void *ram, unsigned index, int session) {
+static struct processor create_cpu(int kvm, int vm, void *ram, unsigned index, int session, int avx) {
     int cpu = call(vm, KVM_CREATE_VCPU, index);
     int khz = call(cpu, KVM_GET_TSC_KHZ, 0);
     if (!khz) exit(2);
@@ -75,8 +145,7 @@ static struct processor create_cpu(int kvm, int vm, void *ram, unsigned index, i
     int size = call(kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
     struct kvm_run *run = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, cpu, 0);
     if (run == MAP_FAILED) exit(2);
-    int avx = !session && ((const uint64_t *)ram)[0x11f010 / 8] == 1;
-    if (avx || session) configure_cpuid(kvm, cpu, avx);
+    if (avx || session) configure_cpuid(kvm, cpu, avx, session);
     struct kvm_sregs s;
     call(cpu, KVM_GET_SREGS, &s);
     s.cs = (struct kvm_segment){.selector = 8, .type = 11, .s = 1, .present = 1,
@@ -168,6 +237,7 @@ int main(int argc, char **argv) {
     argc = net_options(argc, argv);
     if (argc < 0) return 2;
 #endif
+    argc = avx_options(argc, argv);
     int session = (argc == 3 || argc == 4) && strcmp(argv[2], "--capture") == 0;
     unsigned seconds = argc == 4 ? session_seconds(argv[3]) : 0;
     if (argc == 4 && !seconds) return 2;
@@ -209,8 +279,11 @@ int main(int argc, char **argv) {
     struct processor *cpus = calloc(count, sizeof *cpus);
     pthread_t *threads = calloc(count, sizeof *threads);
     if (!cpus || !threads) return 2;
+    int avx = session ? (session_kernel_avx(ram) && kvm_detect_avx(kvm))
+                      : (((const uint64_t *)ram)[0x11f010 / 8] == 1);
+    if (session) ((uint64_t *)ram)[0x100000 / 8 + 110] = (uint64_t)avx;
     for (unsigned i = 0; i < count; ++i) {
-        cpus[i] = create_cpu(kvm, vm, ram, i, session);
+        cpus[i] = create_cpu(kvm, vm, ram, i, session, avx);
         if (!i || session) cpus[i].provider = &provider;
     }
 #ifdef SESSION_VHOST

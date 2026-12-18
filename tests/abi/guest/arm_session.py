@@ -242,7 +242,8 @@ def pack(kernel, user, memory=None):
     return memoryview(ram)
 
 
-def build(directory, amd64=False, cpus=1, *, scatter_probe=False, write_probe=False):
+def build(directory, amd64=False, cpus=1, *, scatter_probe=False, write_probe=False,
+          register_probe=False):
     if cpus < 1:
         raise ValueError("unsupported CPU topology")
     # The original Session affinity and CPU-time arrays still support 32.
@@ -257,6 +258,8 @@ def build(directory, amd64=False, cpus=1, *, scatter_probe=False, write_probe=Fa
         args.extend(['--cfg', 'session_scatter_probe'])
     if write_probe:
         args.extend(['--cfg', 'session_write_probe'])
+    if register_probe:
+        args.extend(['--cfg', 'session_register_probe'])
     kernel = directory / 'kernel'
     base = AMD64_BASE if amd64 else ARM_BASE
     subprocess.run([*args, '-Cno-redzone=yes', '--cfg', 'session_boot', f'-Clink-arg=--defsym=trames_boot_cpus={cpus}',

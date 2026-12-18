@@ -4,10 +4,14 @@
 pub(crate) mod kernel_map;
 use super::{
     cpu::{Tables, Timer, User},
-    session::{self, Page},
+    session::{self, Page, CPUS},
     time, DIRECT,
 };
-use core::{arch::asm, mem::offset_of};
+use core::{
+    arch::asm,
+    mem::offset_of,
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
+};
 use trames_engine::{CpuFault, SliceOutcome};
 use trames_execution::{
     X86_64Abi, X86_64Exception, X86_64Features, X86_64RegisterFile, X86_64Registers,
@@ -17,6 +21,28 @@ use trames_kernel::signal::x86_64::{classify_exception, Exception};
 use trames_memory::{parallel::MappingRead, HardwareStorage, MemoryError};
 pub const FEATURES: X86_64Features = X86_64Features;
 pub const NAMES: &str = "fpu tsc msr pae cx8 cmov mmx fxsr sse sse2 syscall nx lm";
+// Set once by the monitor, before any vCPU is started. Older monitors
+// grant only the baseline, even on a machine with AVX instructions.
+fn avx() -> bool {
+    session::word(110) == 1
+}
+
+pub(super) fn initial_state(pc: u64, sp: u64) -> X86_64UserState {
+    let mut state = X86_64UserState::for_exec(pc, sp);
+    if avx() {
+        state.avx = Some(Default::default());
+    }
+    state
+}
+
+pub(super) fn names() -> &'static str {
+    if avx() {
+        "fpu tsc msr pae cx8 cmov mmx fxsr sse sse2 syscall nx lm xsave avx"
+    } else {
+        NAMES
+    }
+}
+
 pub const POINTER_IMPORTS: bool = false;
 pub const BRANCH: u64 = 7;
 pub const HARDWARE_DIRTY: bool = true;
@@ -98,7 +124,7 @@ const _: () = assert!(
 );
 
 unsafe extern "C" {
-    fn enter_user(regs: *mut X86_64Registers, fp: *mut u8, trap: *mut [u64; 4]);
+    fn enter_user(regs: *mut X86_64Registers, fp: *mut u8, trap: *mut [u64; 4], ymm: *mut u8);
 }
 fn base(msr: u32, value: u64) {
     // SAFETY: only canonical task FS and parked user GS bases.
@@ -118,22 +144,35 @@ fn selectors() -> (u16, u16) {
     unsafe { asm!("mov {0:x}, fs","mov {1:x}, gs",out(reg)fs,out(reg)gs,options(nostack,nomem)) }
     (fs, gs)
 }
-fn load_tls(state: &X86_64UserState) {
+static CACHED_FS_BASE: [AtomicU64; CPUS] = [const { AtomicU64::new(u64::MAX) }; CPUS];
+static CACHED_GS_BASE: [AtomicU64; CPUS] = [const { AtomicU64::new(u64::MAX) }; CPUS];
+
+fn load_tls(cpu: usize, state: &X86_64UserState) {
     let (fs, gs) = selectors();
+    let mut fs_cached = CACHED_FS_BASE[cpu].load(Relaxed);
+    let mut gs_cached = CACHED_GS_BASE[cpu].load(Relaxed);
     // SAFETY: only null or user-accessible data/readable-code segments
     // in this CPU's permanent GDT. Set hidden bases after the selectors.
     unsafe {
         if fs != state.fs_selector {
-            asm!("mov fs, {0:x}",in(reg)state.fs_selector,options(nostack))
+            asm!("mov fs, {0:x}",in(reg)state.fs_selector,options(nostack));
+            fs_cached = u64::MAX;
         }
         if gs != state.gs_selector {
             // Loading the selector also changes the hidden base. Switch
             // to the user bank only for this validated, IRQ-masked load.
-            asm!("swapgs", "mov gs, {0:x}", "swapgs", in(reg)state.gs_selector, options(nostack))
+            asm!("swapgs", "mov gs, {0:x}", "swapgs", in(reg)state.gs_selector, options(nostack));
+            gs_cached = u64::MAX;
         }
     }
-    base(0xc0000100, state.fs_base);
-    base(0xc0000102, state.gs_base);
+    if fs_cached != state.fs_base {
+        base(0xc0000100, state.fs_base);
+        CACHED_FS_BASE[cpu].store(state.fs_base, Relaxed);
+    }
+    if gs_cached != state.gs_base {
+        base(0xc0000102, state.gs_base);
+        CACHED_GS_BASE[cpu].store(state.gs_base, Relaxed);
+    }
 }
 fn user_selector(selector: u16) -> bool {
     matches!(selector & !3, 0 | 40 | 48)
@@ -156,6 +195,9 @@ impl User {
             state.fault_address,
             state.orig_rax,
         );
+        if state.avx.is_some() != avx() {
+            return Ok(SliceOutcome::Fault(CpuFault::Host("incompatible AVX state".into())));
+        }
         if !canonical(state.regs.rip)
             || !canonical(state.regs.rsp)
             || !user_selector(state.fs_selector)
@@ -173,7 +215,8 @@ impl User {
                 code: 128,
             })));
         }
-        load_tls(state);
+        let cpu = index();
+        load_tls(cpu, state);
         let outcome = self.resume(view, tables, timer, saved);
         // A segment load by the task can reset the hidden base even
         // when the selector value appears unchanged. Capture once on
@@ -182,6 +225,8 @@ impl User {
         (state.fs_selector, state.gs_selector) = selectors();
         state.fs_base = read_base(0xc0000100);
         state.gs_base = read_base(0xc0000102);
+        CACHED_FS_BASE[cpu].store(state.fs_base, Relaxed);
+        CACHED_GS_BASE[cpu].store(state.gs_base, Relaxed);
         outcome
     }
     fn resume(
@@ -194,9 +239,10 @@ impl User {
         let state = &mut self.0;
         loop {
             let mut trap = [0; 4];
-            // SAFETY: FXSAVE64 state is aligned and validated, kernel
-            // uses only integer registers. The CPU owns the frame until return.
-            unsafe { enter_user(&mut state.regs, state.fp.0.as_mut_ptr(), &mut trap) }
+            let ymm = state.avx.as_mut().map_or(core::ptr::null_mut(), |bank| bank.0.as_mut_ptr());
+            // SAFETY: the aligned FXSAVE64 prefix and optional unaligned
+            // YMM bank are disjoint and exclusively owned until return.
+            unsafe { enter_user(&mut state.regs, state.fp.0.as_mut_ptr(), &mut trap, ymm) }
             match trap[0] {
                 256 => {
                     state.orig_rax = state.regs.rax;
@@ -257,6 +303,21 @@ impl User {
                     ))))
                 }
             }
+        }
+    }
+}
+
+#[cfg(session_register_probe)]
+impl User {
+    pub(super) fn damage_vector(&mut self) {
+        if let Some(avx) = self.0.avx.as_mut() {
+            // Upper 64 bits of YMM14 in the 256-byte YMM_Hi128 bank.
+            let offset = 14 * 16 + 8;
+            avx.0[offset..offset + 8].fill(0);
+        } else {
+            // Low half of XMM14 in the FXSAVE64 legacy region.
+            let offset = 160 + 14 * 16;
+            self.0.fp.0[offset..offset + 8].fill(0);
         }
     }
 }

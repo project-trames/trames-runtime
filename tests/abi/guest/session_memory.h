@@ -4,6 +4,27 @@
 #define LOW_RAM (UINT64_C(3) << 30)
 #define HIGH_IPA (UINT64_C(4) << 30)
 #define BOARD_LAYOUT UINT64_C(0x54524d534d454d32)
+#if defined(__x86_64__) || defined(_M_X64)
+#define SESSION_AVX_MAGIC UINT64_C(0x5452414d41565831)
+static int avx_disabled = 0;
+static int avx_options(int argc, char **argv) {
+    int out = 1;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--no-avx") == 0) {
+            avx_disabled = 1;
+        } else {
+            argv[out++] = argv[i];
+        }
+    }
+    argv[out] = NULL;
+    return out;
+}
+static int session_kernel_avx(const void *ram) {
+    uint64_t magic = 0;
+    memcpy(&magic, (const unsigned char *)ram + 0x10ff0, sizeof magic);
+    return !avx_disabled && magic == SESSION_AVX_MAGIC;
+}
+#endif
 // --capture [seconds]. Preserve each standalone monitor's default,
 // but let a supervising runner provide the actual workload deadline.
 // A zero return rejects empty, signed, fractional and overflowing inputs.
@@ -66,8 +87,9 @@ static int read_session(void *ram, FILE *image, size_t size, uint64_t direct) {
     const uint64_t *h = (const uint64_t *)ram + 0x100000 / 8;
     size_t bytes = fread(ram, 1, 0x200000, image);
     if (bytes != 0x200000 || !valid_prefix(h, size)) return 0;
-    // Devices are granted by the monitor only, never by a packed image.
+    // Devices and CPU extensions are granted by the monitor only, never by a packed image.
     for (unsigned i = 19; i <= 31; ++i) if (h[i]) return 0;
+    if (h[110]) return 0;
     // Word 18 transfers the launch pages to the kernel after import.
     if (h[18] > 1 || (h[18] && (h[3] & 4095))) return 0;
     uint64_t linked;

@@ -1072,13 +1072,6 @@ fn restore_task(
     assert!(task.tid == tid && next.state & 31 == 0);
     if let Some(value) = result {
         next.x[0] = value;
-        // Negative image only: damage the saved high half of Q31 on
-        // delivery, even when exception entry and clone were correct.
-        #[cfg(lose_q31)]
-        // SAFETY: immutable supervisor-only fault injection selector.
-        if unsafe { (0x11f010 as *const u64).read() } == 1 {
-            slot.fp.lanes[63] = 0;
-        }
     }
     // SAFETY: this CPU owns the return frame. Peer entry hands us an
     // uninitialized buffer, so do not form a reference before this store.

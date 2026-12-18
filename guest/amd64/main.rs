@@ -63,7 +63,6 @@ global_asm!(
     ".set user_avx, {avx}",
     ".set fp_bytes, {fp_bytes}",
     ".set kernel_simd, {enabled}",
-    ".set lose_xmm14, {negative}",
     ".set overflow_probe, {overflow}",
     include_str!("entry.S"),
     yield_action = const Action::Yield as u32,
@@ -71,7 +70,6 @@ global_asm!(
     avx = const cfg!(user_avx) as u8,
     fp_bytes = const size_of::<FpImage>(),
     overflow = const cfg!(overflow_probe) as u8,
-    negative = const cfg!(lose_xmm14) as u8,
     initial_sp = const image::SP,
     enabled = const cfg!(kernel_simd) as u8,
 );

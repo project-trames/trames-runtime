@@ -20,6 +20,13 @@ pub const FEATURES: Features = Features {
     hwcap2: 0,
 };
 pub const NAMES: &str = "fp asimd";
+pub(super) fn initial_state(pc: u64, sp: u64) -> State {
+    use trames_execution::ExecutionArchitecture;
+    trames_kernel::GuestAbi::initial_state(pc, sp)
+}
+pub(super) fn names() -> &'static str {
+    NAMES
+}
 pub const POINTER_IMPORTS: bool = true;
 pub const BRANCH: u64 = 3;
 pub const HARDWARE_DIRTY: bool = false;
@@ -68,14 +75,15 @@ const _: () = assert!(
         && offset_of!(State, tpidr_el0) == 272
 );
 
-#[repr(C, align(16))]
-struct Fp {
-    q: [u128; 32],
-    control: u64,
-    status: u64,
+#[cfg(session_register_probe)]
+impl User {
+    pub(super) fn damage_vector(&mut self) {
+        self.0.vectors[31] &= u64::MAX as u128;
+    }
 }
+
 unsafe extern "C" {
-    fn enter_el0(state: *mut State, fp: *mut Fp, trap: *mut [u64; 2]);
+    fn enter_el0(state: *mut State, trap: *mut [u64; 2]);
 }
 
 pub fn sync_code() {
@@ -165,22 +173,16 @@ impl User {
         tables: &mut Tables,
         timer: &mut Timer,
     ) -> Result<SliceOutcome, MemoryError> {
-        let mut fp = Fp {
-            q: self.0.vectors,
-            control: self.0.fpcr.into(),
-            status: self.0.fpsr.into(),
-        };
         loop {
             let mut trap = [0; 2];
-            // SAFETY: assembly consumes the three exclusive images only for
+            // SAFETY: assembly uses only the two exclusive images during
             // this call. All registers are restored before resuming Rust.
-            unsafe { enter_el0(&mut self.0, &mut fp, &mut trap) }
+            unsafe { enter_el0(&mut self.0, &mut trap) }
             let [esr, far] = trap;
             if esr == u64::MAX {
                 if time::user_timer() {
                     timer.expired();
                 }
-                self.save(&fp);
                 return Ok(SliceOutcome::Yield { instructions: 0 });
             }
             let access = match esr >> 26 {
@@ -188,7 +190,6 @@ impl User {
                 0x24 if esr & 64 != 0 => Access::Write,
                 0x24 => Access::Read,
                 _ => {
-                    self.save(&fp);
                     return Ok(match esr >> 26 {
                         0x15 => SliceOutcome::Syscall { instructions: 0 },
                         0x3c => SliceOutcome::Fault(CpuFault::Trap {
@@ -216,14 +217,8 @@ impl User {
                     "pc={:#x} esr={esr:#x} va={va:#x} {error:?}",
                     self.0.pc
                 ));
-                self.save(&fp);
                 return Err(error);
             }
         }
-    }
-    fn save(&mut self, fp: &Fp) {
-        self.0.vectors = fp.q;
-        self.0.fpcr = fp.control as u32;
-        self.0.fpsr = fp.status as u32;
     }
 }

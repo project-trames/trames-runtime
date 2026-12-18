@@ -87,7 +87,7 @@ leave_vm:
     str w0, [x4]
     b .
 
-// x0 = Aarch64State, x1 = 528-byte vector scratch, x2 = ESR/FAR.
+// x0 = Aarch64State, x1 = ESR/FAR.
 // Return to the original Rust caller before selecting or parking any task.
 .global enter_el0
 enter_el0:
@@ -99,8 +99,7 @@ enter_el0:
     stp x27, x28, [sp,#64]
     stp x29, x30, [sp,#80]
     stp x0, x1, [sp,#96]
-    str x2, [sp,#112]
-    mov x0, x1
+    add x0, x0, #state_vectors
     bl resume_fp
     ldr x30, [sp,#96]
     ldr x9, [x30,#248]
@@ -118,23 +117,20 @@ enter_el0:
     ldr x30, [x30,#240]
     eret
 
+// Spill only LR to free a scratch register. The saved stack belongs to
+// this vCPU and contains the exclusive state pointer until this call returns.
 irq_entry:
-    sub sp, sp, #256
-    xpairs stp
-    mov x9, #-1
+    str x30, [sp,#112]
+    mov x30, #-1
     b save_user
 sync_entry:
-    sub sp, sp, #256
-    xpairs stp
-    mrs x9, esr_el1
+    str x30, [sp,#112]
+    mrs x30, esr_el1
 save_user:
-    stp x30, x9, [sp,#240]
-    ldr x0, [sp,#360]
-    bl snapshot_fp
-    ldr x30, [sp,#352]
-    xpairs ldp
+    str x30, [sp,#120]
+    ldr x30, [sp,#96]
     xpairs stp, x30
-    ldr x9, [sp,#240]
+    ldr x9, [sp,#112]
     mrs x10, sp_el0
     stp x9, x10, [x30,#240]
     mrs x9, elr_el1
@@ -144,11 +140,15 @@ save_user:
     str w9, [x30,#264]
     mrs x9, tpidr_el0
     str x9, [x30,#272]
-    ldr x10, [sp,#248]
-    add sp, sp, #256
-    ldr x9, [sp,#112]
+    ldr x10, [sp,#120]
+    ldr x9, [sp,#104]
     mrs x11, far_el1
     stp x10, x11, [x9]
+    add x0, x30, #state_vectors
+    bl snapshot_fp
+.if register_probe
+    bl initial_fp
+.endif
     clrex
     ldp x19, x20, [sp]
     ldp x21, x22, [sp,#16]

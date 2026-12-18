@@ -11,7 +11,8 @@ def build_probes(folder, amd64, names, *, assembly=()):
     tools = Path(subprocess.check_output(['rustc', '--print', 'target-libdir'],
                                          text=True).strip()).parent / 'bin'
     linker = folder / 'ld.lld'
-    linker.symlink_to(tools / 'rust-lld')
+    if not linker.exists():
+        linker.symlink_to(tools / 'rust-lld')
     images = tuple(folder / name for name in names)
     for image in images:
         sources = ([HERE / (image.name + '.S')] if image.name in assembly else

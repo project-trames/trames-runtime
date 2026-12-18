@@ -28,8 +28,16 @@ mod session;
 const DIRECT: u64 = 0xffff_0000_0000_0000;
 global_asm!(
     ".set kernel_simd, 0",
+    ".set state_vectors, {vectors}",
+    ".set state_control, {control}",
+    ".set state_status, {status}",
+    ".set register_probe, {probe}",
     include_str!("../registers.S"),
-    include_str!("entry.S")
+    include_str!("entry.S"),
+    vectors = const core::mem::offset_of!(trames_execution::Aarch64State, vectors),
+    control = const core::mem::offset_of!(trames_execution::Aarch64State, fpcr),
+    status = const core::mem::offset_of!(trames_execution::Aarch64State, fpsr),
+    probe = const cfg!(session_register_probe) as u8,
 );
 mod time {
     use super::{

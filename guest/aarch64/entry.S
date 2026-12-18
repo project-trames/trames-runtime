@@ -155,9 +155,6 @@ sync_entry:
     // User rounding and exceptions must not affect kernel execution.
     msr fpcr, xzr
     msr fpsr, xzr
-.if clobber_q
-    bl initial_fp
-.endif
 .endif
     cbnz x19, .Lirq
     mrs x1, esr_el1
@@ -197,21 +194,6 @@ sync_entry:
     ldr x10, [sp,#520]
     msr fpcr, x9
     msr fpsr, x10
-.if lose_q31
-    // Optionally isolate corruption to parked-task restore in switch_task.
-    mov x9, #0xf000
-    movk x9, #0x11, lsl #16
-    ldr x9, [x9,#16]
-    // Mode 2 isolates damage to an asynchronous IRQ return. x19
-    // is callee-saved up to this point, even across task selection.
-    cbz x9, 3f
-    cmp x9, #2
-    b.ne 2f
-    cbz x19, 2f
-3:
-    str xzr, [sp,#504] // negative control: lose only Q31's upper half
-2:
-.endif
     qpairs ldp
     add sp, sp, #528
 .endif

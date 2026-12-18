@@ -216,6 +216,7 @@ int main(int argc, char **argv) {
     argc = net_options(argc, argv);
     if (argc < 0) return 2;
 #endif
+    argc = avx_options(argc, argv);
     int session = (argc == 3 || argc == 4) && strcmp(argv[2], "--capture") == 0;
 #ifdef SESSION_DISK
     if (disk_command) {
@@ -240,17 +241,23 @@ int main(int argc, char **argv) {
         fread(ram, 1, RAM, image) != RAM || fgetc(image) != EOF || ferror(image))) return 2;
     fclose(image);
 
-    int avx = !session && ((const uint64_t *)ram)[0x11f010 / 8] == 1;
-    if (avx) {
-        UINT64 bits = 0;
-        UINT32 written = 0;
-        CHECK(WHvGetCapability(WHvCapabilityCodeProcessorXsaveFeatures, &bits,
-                               sizeof(bits), &written));
-        if (written != sizeof(bits) || (bits & 5) != 5) {
-            fputs("WHPX lacks AVX state\n", stderr);
-            return 2;
+    UINT64 xsave_caps = 0;
+    UINT32 written = 0;
+    int whpx_avx = 0;
+    {
+        HRESULT hr = WHvGetCapability(WHvCapabilityCodeProcessorXsaveFeatures, &xsave_caps,
+                                      sizeof(xsave_caps), &written);
+        if (SUCCEEDED(hr) && written == sizeof(xsave_caps) && (xsave_caps & 5) == 5) {
+            whpx_avx = 1;
         }
     }
+    int avx = session ? (session_kernel_avx(ram) && whpx_avx)
+                      : (((const uint64_t *)ram)[0x11f010 / 8] == 1);
+    if (!session && avx && !whpx_avx) {
+        fputs("WHPX lacks AVX state\n", stderr);
+        return 2;
+    }
+    if (session) ((UINT64 *)ram)[0x100000 / 8 + 110] = (UINT64)avx;
     WHV_PARTITION_HANDLE vm;
     UINT32 count = session ? session_cpus : (((UINT64 *)ram)[0x11f048 / 8] ? 2u : 1u);
     CHECK(WHvCreatePartition(&vm));

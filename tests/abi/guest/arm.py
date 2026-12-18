@@ -101,7 +101,7 @@ def pack(kernel, user):
     return ram
 
 
-def build(simd, negative, clobber, pause, arena_probe=False):
+def build(simd, pause, arena_probe=False):
     target = 'aarch64-unknown-none' if simd else 'aarch64-unknown-none-softfloat'
     # Bound EL1 code growth from inlining without borrowing either vCPU stack.
     args, directory = kernel_inputs(target, ['--features', 'guest-entropy'], rebuild_core=simd, opt_level=2)
@@ -110,14 +110,6 @@ def build(simd, negative, clobber, pause, arena_probe=False):
     if pause:
         args.extend(['--cfg', 'pause_probe'])
         directory = directory / 'pause'
-        directory.mkdir(exist_ok=True)
-    if clobber:
-        args.extend(['--cfg', 'clobber_q'])
-        directory = directory / 'clobber'
-        directory.mkdir(exist_ok=True)
-    if negative:
-        args.extend(['--cfg', 'lose_q31'])
-        directory = directory / 'negative'
         directory.mkdir(exist_ok=True)
     src = Path('guest/aarch64')
     if arena_probe:
@@ -155,13 +147,5 @@ if __name__ == '__main__':
     parser.add_argument('--arena-probe', action='store_true', help='test two-CPU resident allocation')
     parser.add_argument('--simd', action='store_true')
     parser.add_argument('--pause', action='store_true', help='test-only stop during zero-page promotion')
-    parser.add_argument('--negative', action='store_true', help='drop the upper half of Q31 on return')
-    parser.add_argument('--clobber', action='store_true', help='clear all vectors inside the exception handler')
     args = parser.parse_args()
-    if args.negative and not args.simd:
-        parser.error('--negative requires --simd')
-    if args.clobber and (not args.simd or args.negative):
-        parser.error('--clobber requires --simd without --negative')
-    if args.pause and (args.negative or args.clobber):
-        parser.error('--pause is a separate control image')
-    build(args.simd, args.negative, args.clobber, args.pause, args.arena_probe)
+    build(args.simd, args.pause, args.arena_probe)

@@ -23,4 +23,4 @@ mod cpu;
 #[path = "../../common/session.rs"]
 mod session;
 mod time;
-global_asm!(".set boot_cpus, {n}", include_str!("entry.S"), n = const session::CPUS);
+global_asm!(".set boot_cpus, {n}", ".set register_probe, {probe}", include_str!("entry.S"), n = const session::CPUS, probe = const cfg!(session_register_probe) as u8);

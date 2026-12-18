@@ -60,13 +60,9 @@ fn boot_cpu() -> bool {
 
 global_asm!(
     ".set kernel_simd, {simd}",
-    ".set lose_q31, {negative}",
-    ".set clobber_q, {clobber}",
     include_str!("registers.S"),
     include_str!("entry.S"),
     endpoint = const ENDPOINT,
-    clobber = const cfg!(clobber_q) as u8,
-    negative = const cfg!(lose_q31) as u8,
     simd = const cfg!(kernel_simd) as u8,
 );
 

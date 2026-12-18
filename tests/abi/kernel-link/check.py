@@ -190,6 +190,7 @@ def inspect_code(image, arch, *, guest=False, simd=False, avx=False, cpus=None):
     exits = []
     extended = []
     switches = []
+    upper = []
     initial = []
     instructions = 0
     symbol = None
@@ -210,6 +211,10 @@ def inspect_code(image, arch, *, guest=False, simd=False, avx=False, cpus=None):
             continue
         if guest and symbol == 'initial_fp' and asm.split()[0] == restore:
             initial.append(asm)
+            continue
+        if guest and not simd and arch == 'x86_64' and cpus is not None and symbol in (
+                'snapshot_ymm', 'resume_ymm') and forbidden.search(asm):
+            upper.append((symbol, asm.split()[0]))
             continue
         if guest and not simd and symbol == 'snapshot_fp' and asm.split()[0] == save:
             switches.append(save)
@@ -239,6 +244,11 @@ def inspect_code(image, arch, *, guest=False, simd=False, avx=False, cpus=None):
             raise RuntimeError(f'unexpected ARM FP handoff: {saved}, {switches}')
         print(f'{arch}: inspected {instructions} instructions, no hypercalls')
         return
+    if guest and cpus is not None and arch == 'x86_64':
+        expected = ([('snapshot_ymm', 'vextractf128')] * 16 +
+                    [('snapshot_ymm', 'vzeroupper')] + [('resume_ymm', 'vinsertf128')] * 16)
+        if upper != expected:
+            raise RuntimeError(f'unexpected YMM transfer: {upper}')
     if guest and len(initial) != 1:
         raise RuntimeError(f'unexpected boot FP restore: {initial}')
     if guest and not simd and switches != [save, restore]:
