@@ -2,6 +2,8 @@
 
 2026-12-16 · 实施计划 · 代码基线 `19226a82` · 分支 `codex/common-kernel`
 
+**当前执行顺序**见[第 440 批提前自省](../validation/common-kernel-review-440-20261218.md)和[第 441–460 批实施计划](common-kernel-guest-devices-20261218.md)。Guest 在内核内完成线程交接，按地址空间管理硬件页表。宿主提供硬件、物理资源授权与外部设备。GPU 共用设备协议，按资源选择独显或统一内存路径。第 436 批的窗口验收和第 437–439 批的未完成项继续追踪。
+
 本计划落实[通用内核总方案第 4 节](trames-kernel-tramix-20261213.md#4-迁移规则)。从第 290 批之后调整开发顺序。保留 M0–M7 的产品目标、性能要求、硬件验收和发布规则。P0 与 P1 已开始，见[第 291 批记录](../validation/common-kernel-hosted-std-20261216.md)和[第 292 批记录](../validation/common-kernel-hosted-io-20261216.md)。以下阶段描述验收条件。
 
 ## 1. 最终交付

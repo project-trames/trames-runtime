@@ -1,0 +1,5 @@
+source,valid,phase,from_y,y,raf_hz,max_gap_ms,callbacks,first_response_ms,before,after,elapsed_ms,net_per_s
+a-fix-bili,False,1,0,2790.5,0.778,2669,10,19543,10,18,13847,0.578
+a-fix-bili,False,2,0,3840,0.394,5648,6,19543,18,35,18050,0.942
+c-fix-bili3,False,1,0,1923.5,0.892,2395,11,31261,10,11,12347,0.081
+c-fix-bili3,False,2,0,3637,0.586,4012,8,31261,11,28,15451,1.1
