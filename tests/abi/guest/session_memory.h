@@ -58,6 +58,9 @@ static size_t session_size(FILE *image, uint64_t limit) {
 // Cache the topology once before executing the trusted kernel. Later
 // writes to the report page cannot redirect a host refill or CPU report.
 static unsigned session_cpus = 1;
+#ifdef SESSION_GPU
+#include "session_gpu.h"
+#endif
 static size_t stack_base, stack_stride;
 static size_t cpu_top(unsigned cpu) { return stack_base + cpu * stack_stride; }
 static size_t entropy_page(unsigned cpu) { return session_cpus == 1 ? 0x101000 : cpu_top(cpu) + 4096; }
@@ -88,7 +91,7 @@ static int read_session(void *ram, FILE *image, size_t size, uint64_t direct) {
     size_t bytes = fread(ram, 1, 0x200000, image);
     if (bytes != 0x200000 || !valid_prefix(h, size)) return 0;
     // Devices and CPU extensions are granted by the monitor only, never by a packed image.
-    for (unsigned i = 19; i <= 31; ++i) if (h[i]) return 0;
+    for (unsigned i = 19; i <= 35; ++i) if (h[i]) return 0;
     if (h[110]) return 0;
     // Word 18 transfers the launch pages to the kernel after import.
     if (h[18] > 1 || (h[18] && (h[3] & 4095))) return 0;
@@ -111,6 +114,9 @@ static int read_session(void *ram, FILE *image, size_t size, uint64_t direct) {
         fgetc(image) != EOF || ferror(image)) return 0;
 #ifdef SESSION_DISK
     if (!disk_attach(ram)) return 0;
+#endif
+#ifdef SESSION_GPU
+    if (!gpu_attach(ram)) return 0;
 #endif
 #ifdef SESSION_CONSOLE
     return screen_reserve(ram);

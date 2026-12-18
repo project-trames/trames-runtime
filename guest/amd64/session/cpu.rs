@@ -27,6 +27,14 @@ fn avx() -> bool {
     session::word(110) == 1
 }
 
+pub(super) fn media_selectors(state: &X86_64UserState) -> (u64, u64) {
+    (state.regs.r10, state.regs.r11)
+}
+pub(super) fn media_slot(view: &MappingRead<'_>, pc: u64) -> Result<bool, MemoryError> {
+    use trames_execution::x86_64_native;
+    use trames_memory::CpuMemory;
+    Ok(x86_64_native::matches_bytes(pc, &x86_64_native::INSTRUCTION.to_le_bytes(), |at| view.fetch_u32(at)))
+}
 pub(super) fn initial_state(pc: u64, sp: u64) -> X86_64UserState {
     let mut state = X86_64UserState::for_exec(pc, sp);
     if avx() {
@@ -243,6 +251,12 @@ impl User {
             // SAFETY: the aligned FXSAVE64 prefix and optional unaligned
             // YMM bank are disjoint and exclusively owned until return.
             unsafe { enter_user(&mut state.regs, state.fp.0.as_mut_ptr(), &mut trap, ymm) }
+            if trap[0] == 6 && self.1 {
+                if let Some(call) = Self::media_call(state, view)? {
+                    (state.trap, state.error_code, state.fault_address, state.orig_rax) = saved;
+                    return Ok(call);
+                }
+            }
             match trap[0] {
                 256 => {
                     state.orig_rax = state.regs.rax;

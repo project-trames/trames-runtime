@@ -71,6 +71,11 @@ static void *serve_peer(void *arg) {
         if (address == ENDPOINT + 48) {
             refill(p);
         }
+#ifdef SESSION_GPU
+        else if (address == ENDPOINT + 0x110) {
+            if (!gpu_submit(p->index)) exit(2);
+        }
+#endif
 #ifdef SESSION_DISK
         else if (address == ENDPOINT + 0x108) {
             if (!disk_submit(p->index)) exit(2);

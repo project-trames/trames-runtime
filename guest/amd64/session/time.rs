@@ -25,6 +25,10 @@ pub fn interrupt(cpu: usize) {
     write(0x310, DESTINATION[cpu].load(Relaxed));
     write(0x300, 0x4000 | 65);
 }
+pub fn notify_gpu(window: *mut u8) {
+    // SAFETY: this board reserves the port for a synchronous device exit.
+    unsafe { asm!("out 0xfa, eax",in("eax") 1u32, in("rdi") window, options(nostack)) }
+}
 pub fn notify_disk() {
     // SAFETY: this board reserves the port for a synchronous device exit.
     unsafe { asm!("out 0xf8, eax",in("eax") 1u32, options(nostack)) }

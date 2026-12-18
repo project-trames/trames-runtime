@@ -192,14 +192,18 @@ static void *execute(void *arg) {
     while (exit_info->exit_reason == KVM_EXIT_IO) {
         int session = p->provider && p->provider->session;
         unsigned port = exit_info->io.port;
-        int disk = 0, screen = 0;
+        int disk = 0, screen = 0, gpu = 0;
+#ifdef SESSION_GPU
+        gpu = session && port == 0xfa;
+#endif
+
 #ifdef SESSION_CONSOLE
         screen = session && screen_port && port == 0xf9;
 #endif
 #ifdef SESSION_DISK
         disk = session && port == 0xf8;
 #endif
-        if (!disk && !screen && port != (session ? 0xf7u : 0xf6u)) break;
+        if (!gpu && !disk && !screen && port != (session ? 0xf7u : 0xf6u)) break;
         if (exit_info->io.direction != KVM_EXIT_IO_OUT || exit_info->io.count != 1 ||
             exit_info->io.size != 4) exit(2);
         uint32_t value;
@@ -208,6 +212,11 @@ static void *execute(void *arg) {
         if (screen) {
             if (value != 1) exit(2);
             screen_kick();
+        } else
+#endif
+#ifdef SESSION_GPU
+        if (gpu) {
+            if (value != 1 || !gpu_submit(p->index)) exit(2);
         } else
 #endif
 #ifdef SESSION_DISK
@@ -260,6 +269,10 @@ int main(int argc, char **argv) {
     int vm = call(kvm, KVM_CREATE_VM, 0);
     call(vm, KVM_CREATE_IRQCHIP, 0);
     struct provider provider = {.vm = vm};
+#ifdef SESSION_GPU
+    gpu_vm = vm;
+#endif
+
     provider.session = session;
     provider.ram = ram;
     size_t initial = session ? low_bytes(size) : initial_size(&provider, ram);
@@ -334,6 +347,9 @@ int main(int argc, char **argv) {
     free(threads);
     free(cpus);
     if (!join_injection(&provider)) return 2;
+#ifdef SESSION_GPU
+    gpu_detach();
+#endif
 #ifdef SESSION_DISK
     disk_detach();
 #endif

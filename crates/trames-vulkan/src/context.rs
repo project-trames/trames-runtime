@@ -132,7 +132,7 @@ impl PreparedCall<'_> {
         Some(lease)
     }
     #[cfg(not(target_os = "none"))]
-    fn lock(&self) -> Lease<'_> {
+    pub(crate) fn lock(&self) -> Lease<'_> {
         let surface = self.surface.as_ref().map(|parent| {
             parent
                 .lock()
@@ -384,6 +384,13 @@ impl Context {
         } else {
             None
         };
+        Ok(self.prepare_arguments(operation, arguments))
+    }
+    pub(crate) fn prepare_arguments(
+        &self,
+        operation: u64,
+        arguments: Option<[u64; 16]>,
+    ) -> PreparedCall<'_> {
         let context = if matches!(operation, 1 | 79 | 109) {
             Cow::Borrowed(self)
         } else {
@@ -392,13 +399,13 @@ impl Context {
         let surface = arguments
             .filter(|a| operation == 87 && a[1] >> 32 != context.0.domain)
             .map(|a| self.route(a[1] >> 32));
-        Ok(PreparedCall {
+        PreparedCall {
             owner: self,
             context,
             surface,
             operation,
             arguments,
-        })
+        }
     }
     pub fn prepare_job(&self, job: u64) -> PreparedCall<'_> {
         PreparedCall {

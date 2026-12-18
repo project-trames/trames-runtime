@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Private supervisor DMA windows. A doorbell hands the calling CPU's lane
+//! to the monitor until return. Driver jobs and contexts outlive the lane.
+//! No pointer, OS descriptor, or Rust object crosses the boundary.
+use alloc::vec::Vec;
+use core::mem::size_of;
+
+#[cfg(not(target_os = "none"))]
+mod host;
+#[cfg(not(target_os = "none"))]
+pub use host::{Lane, Service};
+#[cfg(target_os = "none")]
+mod guest;
+#[cfg(target_os = "none")]
+pub use guest::{Channel, Connector};
+
+pub const VERSION: u64 = 0x54524d53564b3032;
+const OPEN: u64 = 1;
+const CALL: u64 = 2;
+const POLL: u64 = 3;
+const CANCEL: u64 = 4;
+const CLOSE: u64 = 5;
+const DRAIN: u64 = 6;
+const RECEIVING: u64 = 3;
+const DONE: u64 = 1;
+const PENDING: u64 = 2;
+const LOST: u64 = (-4i64) as u64;
+#[cfg(not(target_os = "none"))]
+const INVALID: u64 = (-13i64) as u64;
+#[cfg(not(target_os = "none"))]
+const UNSUPPORTED: u64 = (-8i64) as u64;
+const OOM: u64 = (-1i64) as u64;
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Packet {
+    version: u64,
+    action: u64,
+    context: u64,
+    job: u64,
+    operation: u64,
+    args: [u64; 16],
+    offset: u64,
+    input: u64,
+    output: u64,
+    status: u64,
+    value: u64,
+    deadline_ns: u64,
+}
+pub const HEADER: usize = size_of::<Packet>();
+#[cfg(not(target_os = "none"))]
+impl Packet {
+    fn finish(&mut self, value: u64) {
+        self.status = DONE;
+        self.value = value;
+    }
+}
+
+fn word(data: &[u8], offset: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(
+        data.get(offset..offset.checked_add(8)?)?.try_into().ok()?,
+    ))
+}
+/// Records can be unaligned. Check the complete record before using its
+/// virtual address as an offset into the caller's own buffers.
+fn record(data: &[u8]) -> Option<(u64, &[u8], &[u8])> {
+    let address = word(data, 0)?;
+    let length = word(data, 8)?;
+    address.checked_add(length)?;
+    let (bytes, tail) = data
+        .get(16..)?
+        .split_at_checked(usize::try_from(length).ok()?)?;
+    Some((address, bytes, tail))
+}
+fn append(out: &mut Vec<u8>, capacity: usize, address: u64, len: usize) -> Option<&mut [u8]> {
+    address.checked_add(len as u64)?;
+    let needed = len.checked_add(16)?;
+    if needed > capacity.checked_sub(out.len())? {
+        return None;
+    }
+    out.try_reserve(needed).ok()?;
+    out.extend_from_slice(&address.to_le_bytes());
+    out.extend_from_slice(&(len as u64).to_le_bytes());
+    let at = out.len();
+    out.resize(at + len, 0);
+    Some(&mut out[at..])
+}
+
+/// A turn transfers at most one window in each direction. Large requests
+/// wrap the window only after the other endpoint has consumed that part.
+/// The driver sees one immutable command, and is never replayed to drain
+/// the result. Keep even the partial transaction on the original CPU.
+#[cfg(any(target_os = "none", test))]
+impl Packet {
+    pub fn transfer(
+        &mut self,
+        input: &[u8],
+        limit: usize,
+        window: &mut [u8],
+        mut notify: impl FnMut(&mut Self, &mut [u8]),
+    ) -> Result<Vec<u8>, i32> {
+        if input.len() > limit || input.len() as u64 != self.input || window.is_empty() {
+            return Err(-1);
+        }
+        let mut at = 0;
+        loop {
+            let n = window.len().min(input.len() - at);
+            window[..n].copy_from_slice(&input[at..at + n]);
+            self.offset = at as u64;
+            notify(self, window);
+            at += n;
+            if self.status != RECEIVING {
+                break;
+            }
+            if at == input.len() {
+                return Err(-4);
+            }
+        }
+        if self.version != VERSION
+            || !matches!(self.status, DONE | PENDING)
+            || self.output > limit as u64
+        {
+            return Err(-4);
+        }
+        let total = self.output as usize;
+        let mut out = Vec::new();
+        out.try_reserve_exact(total).map_err(|_| -1)?;
+        while out.len() < total {
+            if !out.is_empty() {
+                let mut drain = *self;
+                drain.action = DRAIN;
+                drain.offset = out.len() as u64;
+                notify(&mut drain, window);
+                if drain.status != DONE || drain.value != 0 || drain.output != self.output {
+                    return Err(-4);
+                }
+            }
+            let n = window.len().min(total - out.len());
+            out.extend_from_slice(&window[..n]);
+        }
+        Ok(out)
+    }
+}

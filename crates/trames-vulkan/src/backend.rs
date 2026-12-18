@@ -585,6 +585,7 @@ struct Compile {
 pub struct Backend {
     native_images: bool,
     native_pointer_imports: bool,
+    staged_only: bool,
     image_files: Option<Arc<dyn trames_graphics::ImageFds>>,
     completion: Arc<trames_shared::Readiness>,
     waits: BTreeMap<u64, completion::Wait>,
@@ -640,11 +641,18 @@ impl Backend {
     pub fn new() -> Self {
         Self::with_budget(crate::Budget::default())
     }
+    /// Staging devices cannot exchange file-backed memory or driver pointers.
+    pub(crate) fn staged(budget: crate::Budget) -> Self {
+        let mut backend = Self::with_budget(budget).with_native_pointer_imports(false);
+        backend.staged_only = true;
+        backend
+    }
     pub fn with_budget(budget: crate::Budget) -> Self {
         Self {
             budget,
             native_images: false,
             native_pointer_imports: true,
+            staged_only: false,
             image_files: None,
             domain: DOMAIN.fetch_add(1, Ordering::Relaxed),
             graphs: BTreeMap::new(),
@@ -2400,9 +2408,11 @@ impl Backend {
             200 => write(
                 m,
                 a[1],
-                &(u64::from(dev.host_alignment != 0)
+                &(u64::from(!self.staged_only && dev.host_alignment != 0)
                     | (u64::from(completion::available()) << 1)
-                    | (u64::from(self.virtual_wsi && completion::available()) << 2)
+                    | (u64::from(
+                        !self.staged_only && self.virtual_wsi && completion::available(),
+                    ) << 2)
                     | 8)
                 .to_le_bytes(),
             )?,
@@ -2441,7 +2451,8 @@ impl Backend {
                     return unsupported();
                 };
                 let usage = vk::BufferUsageFlags::from_raw(a[2] as u32);
-                let host_import = shared_memory::host_buffer_importable(dev, usage);
+                let host_import =
+                    !self.staged_only && shared_memory::host_buffer_importable(dev, usage);
                 let mut external = vk::ExternalMemoryBufferCreateInfo::default()
                     .handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
                 let mut info = vk::BufferCreateInfo::default()

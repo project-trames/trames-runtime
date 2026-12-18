@@ -24,6 +24,8 @@
 
 [第 424 批按失效地址回收](../validation/common-kernel-session-targeted-reclaim-20261218.md)。通用内核在原地址空间定向检查失效映射，分块登记并发撤销。2,049 个驻留页中一次撤销只查一个地址。四核 HVF 的 2 GiB 浏览器完成，1 GiB 仍因 SIGKILL 失败。
 
+[第 435 批 Vulkan 提交与离屏读回](../validation/common-kernel-session-gpu-20261218.md)。四核 HVF、KVM、WHPX 的验收监控器通过计算调度、8 次批量提交、2,048 个值读回和跨窗口传输。HVF 项目版异步任务复查由 18 次降至 9 次。多请求合并、按依赖暂存、真实设备复位、窗口呈现和同机 Hosted 性能对照仍待验收。
+
 [第 434 批发行版应用和描述符生命周期](../validation/common-kernel-session-apps-20261218.md)。四核 HVF 上，Alpine 通过 Docker 重启和网桥端口回读，Debian 通过 systemd、Firefox ESR 无窗口编辑保存、终端及系统重启读回。通用收包和成对描述符写回可在缺页后恢复。HVF 和 KVM 各通过 36 项命名空间及密钥环探针。HVF 另有 7 项 uevent 失败，旧板清理和桌面性能验收仍未完成。
 
 [第 433 批通用卷恢复与单次磁盘请求](../validation/common-kernel-session-storage-20261218.md)。HVF 同镜像三次启动的磁盘请求由 13,362 降至 5,089，同步请求保持一致。KVM、WHPX 恢复通过。Firefox 新协议两轮就绪为 8.903 和 8.554 秒，仍慢于 Hosted。旧协议对照有一次退出超时，复测通过，保留追踪。

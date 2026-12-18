@@ -89,7 +89,7 @@ impl Timer {
     }
 }
 #[derive(Default, Clone)]
-pub struct User(pub(crate) State);
+pub struct User(pub(crate) State, pub(crate) bool);
 // Memory owns its tables and hardware pins. Fork creates a new Space,
 // CLONE_VM reuses the original. Never carry a guard into user mode or allocation.
 // Each CPU returns to its own empty slot after detaching. A peer can
@@ -468,6 +468,16 @@ impl User {
         session::entered();
         self.execute(&view, tables, &mut engine.timer)
     }
+    // The original Session checks the complete executable stub before
+    // resolving authority. Consume the trap before changing signal state.
+    pub(crate) fn media_call(state: &State, view: &MappingRead<'_>) -> Result<Option<SliceOutcome>, MemoryError> {
+        let (module, function) = arch::media_selectors(state);
+        let pc = state.program_counter();
+        if module == trames_vulkan::PROFILE && function == 1 && arch::media_slot(view, pc)? {
+            return Ok(Some(SliceOutcome::NativeCall { instructions: 0, pc, module, function }));
+        }
+        Ok(None)
+    }
     fn failed(&self, error: MemoryError) -> SliceOutcome {
         SliceOutcome::Fault(CpuFault::Memory {
             pc: self.0.program_counter(),
@@ -533,7 +543,7 @@ impl Cpu<Abi> for User {
     // separately exclude the final guard page of the amd64 Linux range.
     const VA_LIMIT: u64 = <Abi as trames_execution::GuestAbi>::ADDRESS_LIMIT.next_power_of_two();
     fn new(pc: u64, sp: u64) -> Self {
-        Self(arch::initial_state(pc, sp))
+        Self(arch::initial_state(pc, sp), false)
     }
     fn sp(&self) -> u64 {
         self.0.stack_pointer()
@@ -554,7 +564,9 @@ impl Cpu<Abi> for User {
         self.0.clone_from(state)
     }
     fn set_native_calls(&mut self, _: bool) {}
-    fn set_vulkan_calls(&mut self, _: bool) {}
+    fn set_vulkan_calls(&mut self, enabled: bool) {
+        self.1 = enabled;
+    }
     fn clear_exclusive(&mut self) {}
     fn fault_retired(&self) -> u64 {
         0

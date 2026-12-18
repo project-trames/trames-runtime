@@ -17,3 +17,7 @@ trames-wayland = { path = "../trames-wayland" }
 
 [lints]
 workspace = true
+
+[[example]]
+name = "session_gpu"
+crate-type = ["staticlib"]

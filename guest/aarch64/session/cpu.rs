@@ -20,6 +20,13 @@ pub const FEATURES: Features = Features {
     hwcap2: 0,
 };
 pub const NAMES: &str = "fp asimd";
+pub(super) fn media_selectors(state: &State) -> (u64, u64) {
+    (state.x(16), state.x(17))
+}
+pub(super) fn media_slot(view: &MappingRead<'_>, pc: u64) -> Result<bool, MemoryError> {
+    use trames_memory::CpuMemory;
+    Ok(view.fetch_u32(pc)? == trames_accel::native::INSTRUCTION)
+}
 pub(super) fn initial_state(pc: u64, sp: u64) -> State {
     use trames_execution::ExecutionArchitecture;
     trames_kernel::GuestAbi::initial_state(pc, sp)
@@ -184,6 +191,11 @@ impl User {
                     timer.expired();
                 }
                 return Ok(SliceOutcome::Yield { instructions: 0 });
+            }
+            if esr >> 26 == 0 && self.1 {
+                if let Some(call) = Self::media_call(&self.0, view)? {
+                    return Ok(call);
+                }
             }
             let access = match esr >> 26 {
                 0x20 => Access::Execute,

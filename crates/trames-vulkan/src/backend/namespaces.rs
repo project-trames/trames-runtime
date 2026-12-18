@@ -52,6 +52,7 @@ impl Backend {
         graph.display = self.display.clone();
         graph.native_images = self.native_images;
         graph.native_pointer_imports = self.native_pointer_imports;
+        graph.staged_only = self.staged_only;
         graph.completion = self.completion.clone();
         graph.wayland.server = self.wayland.server.clone();
         graph

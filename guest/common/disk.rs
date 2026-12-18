@@ -71,7 +71,9 @@ pub(super) fn initialize() -> bool {
 pub(super) fn root() -> Result<(Vfs, Option<Remote>), Box<dyn core::error::Error>> {
     let start = word(24);
     let stride = word(25);
-    let limit = if word(27) != 0 {
+    let limit = if word(32) != 0 {
+        word(33)
+    } else if word(27) != 0 {
         word(28)
     } else if word(19) != 0 {
         word(20)

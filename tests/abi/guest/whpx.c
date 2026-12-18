@@ -95,7 +95,11 @@ static DWORD WINAPI execute(void *arg) {
         const WHV_X64_IO_PORT_ACCESS_CONTEXT *io = &p->stop.IoPortAccess;
         int session = p->provider && p->provider->session;
         int length = p->stop.VpContext.InstructionLength;
-        int screen = 0, bell = 0;
+        int screen = 0, bell = 0, gpu = 0;
+#ifdef SESSION_GPU
+        gpu = session && io->PortNumber == 0xfa;
+#endif
+
 #ifdef SESSION_CONSOLE
         screen = session && screen_port && io->PortNumber == 0xf9;
 #endif
@@ -106,7 +110,7 @@ static DWORD WINAPI execute(void *arg) {
         int disk = session && io->PortNumber == 0xf8;
         if (!disk)
 #endif
-        if (!screen && !bell && !p->pause && io->PortNumber != (session ? 0xf7 : 0xf6)) break;
+        if (!gpu && !screen && !bell && !p->pause && io->PortNumber != (session ? 0xf7 : 0xf6)) break;
         // The NIC uses OUT DX,EAX. All other devices use OUT imm8,EAX.
         if (!io->AccessInfo.IsWrite || io->AccessInfo.AccessSize != 4 ||
             io->AccessInfo.StringOp || io->AccessInfo.RepPrefix || length != (bell ? 1 : 2)) {
@@ -116,6 +120,11 @@ static DWORD WINAPI execute(void *arg) {
 #ifdef SESSION_STREAM
         if (bell || screen) {
             net_kick();
+        } else
+#endif
+#ifdef SESSION_GPU
+        if (gpu) {
+            if (io->Rax != 1 || !gpu_submit(p->index)) { p->hr = E_FAIL; return 1; }
         } else
 #endif
 #ifdef SESSION_DISK
@@ -280,6 +289,10 @@ int main(int argc, char **argv) {
     ((UINT64 *)ram)[0x11f038 / 8] = tsc_hz;
     struct provider provider = {0};
     provider.vm = vm;
+#ifdef SESSION_GPU
+    gpu_vm = vm;
+#endif
+
     provider.session = session;
     provider.ram = ram;
     size_t initial = session ? low_bytes(size) : initial_size(&provider, ram);
@@ -373,6 +386,9 @@ int main(int argc, char **argv) {
     free(peers);
     free(cpus);
     if (!join_injection(&provider)) return 2;
+#ifdef SESSION_GPU
+    gpu_detach();
+#endif
 #ifdef SESSION_DISK
     disk_detach();
 #endif

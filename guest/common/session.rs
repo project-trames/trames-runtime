@@ -14,6 +14,8 @@ mod commands;
 mod console;
 #[path = "disk.rs"]
 mod disk;
+#[path = "gpu.rs"]
+mod gpu;
 #[path = "init.rs"]
 mod init;
 #[path = "launch.rs"]
@@ -23,10 +25,11 @@ mod nic;
 #[path = "../../crates/trames-distro/src/systemd.rs"]
 mod systemd;
 pub(crate) fn devices_enabled() -> bool {
-    nic::enabled() || console::enabled()
+    nic::enabled() || console::enabled() || gpu::enabled()
 }
 pub(crate) fn device_interrupt() {
     console::interrupt();
+    gpu::interrupt();
     nic::interrupt();
 }
 use trames_shared::io;
@@ -537,7 +540,8 @@ extern "C" fn start_session() -> ! {
     }
     let status = board
         .boot(|| {
-            let options = RuntimeOptions::default();
+            let accelerator = gpu::attach();
+            let options = RuntimeOptions { vulkan_accelerator: accelerator.is_some(), ..Default::default() };
             let mut output = Console::default();
             let launch::Launch {
                 mut session,
@@ -548,6 +552,9 @@ extern "C" fn start_session() -> ! {
                 diagnostic(format_args!("{err}"));
                 finish(0xbad6)
             });
+            if let Some(device) = accelerator {
+                session.vulkan_display = trames_vulkan::Display::with_device(device);
+            }
             let device = console::Device::attach(output.capture.stdin.clone());
             let resident = commands.is_some();
             output.detached = resident && init.is_some();

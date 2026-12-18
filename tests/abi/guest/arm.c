@@ -287,6 +287,9 @@ static bool launch_device(unsigned char *ram, uint64_t address) {
 #ifdef SESSION_DISK
     if (address == ENDPOINT + 0x108) return disk_submit(0);
 #endif
+#ifdef SESSION_GPU
+    if (address == ENDPOINT + 0x110) return gpu_submit(0);
+#endif
     const size_t entropy = entropy_page(0);
 #else
     const size_t entropy = 0x132000;
@@ -524,6 +527,9 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
     } else
 #endif
     result = run_primary(ram, elapsed);
+#ifdef SESSION_GPU
+    gpu_detach();
+#endif
     CHECK(hv_vm_destroy());
     return result;
 }
@@ -650,6 +656,9 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
 #ifdef SESSION_BOOT
     start_peers(ram, vm, CALL(kvm, KVM_GET_VCPU_MMAP_SIZE, 0));
 #endif
+#ifdef SESSION_GPU
+    gpu_vm = vm;
+#endif
     create_gic(vm);
 #ifdef SESSION_VHOST
     int net = net_start(vm, ram);
@@ -710,6 +719,9 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
 #endif
     munmap(stop, size);
     close(cpu);
+#ifdef SESSION_GPU
+    gpu_detach();
+#endif
     close(vm);
     close(kvm);
     return value;

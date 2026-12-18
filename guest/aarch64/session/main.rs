@@ -79,6 +79,12 @@ mod time {
             core::arch::asm!("dsb ishst", "msr ICC_SGI1R_EL1, {}", "isb", in(reg) command, options(nostack))
         }
     }
+    pub fn notify_gpu(window: *mut u8) {
+        // SAFETY: the board completes this ordered write before EL1 resumes.
+        unsafe {
+            core::arch::asm!("dsb oshst","str wzr, [{}]", "dsb osh",in(reg) super::ENDPOINT+0x110, in("x9") window, options(nostack))
+        }
+    }
     pub fn notify_disk() {
         // SAFETY: the board completes this ordered write before EL1 resumes.
         unsafe {
