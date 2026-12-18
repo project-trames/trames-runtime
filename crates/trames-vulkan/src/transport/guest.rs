@@ -22,35 +22,28 @@ pub trait Channel: Send + Sync {
     fn capacity(&self) -> usize;
     fn exchange(&self, p: &mut Packet, input: &[u8]) -> Result<Vec<u8>, i32>;
 }
-// Slots are notification hints only. Sharing a bit may cause an extra
-// recheck; it imposes no limit on contexts, pending jobs or CPU topology.
-#[derive(Default)]
-struct Bell {
-    epoch: AtomicU64,
-    ready: Arc<Readiness>,
-}
-impl Bell {
-    fn signal(&self) {
-        self.epoch.fetch_add(1, Ordering::Release);
-        self.ready.notify_atomic();
-    }
-    fn generation(&self) -> u64 {
-        self.epoch.load(Ordering::Acquire)
-    }
-}
+use super::events::Bell;
+
 #[derive(Clone)]
 pub struct Connector {
     channel: Arc<dyn Channel>,
     bells: Arc<[Bell; 64]>,
+    events: Arc<Events>,
+    job_events: bool,
     display: Arc<trames_shared::Published<alloc::sync::Weak<dyn Send + Sync>>>,
 }
 impl Connector {
-    pub fn new(channel: Arc<dyn Channel>) -> Self {
+    pub fn new(channel: Arc<dyn Channel>, job_events: bool) -> Self {
         Self {
             channel,
+            job_events,
+            events: Arc::default(),
             display: Default::default(),
             bells: Arc::new(core::array::from_fn(|_| Bell::default())),
         }
+    }
+    pub fn events(&self) -> &Arc<Events> {
+        &self.events
     }
     pub fn bind_display(&self, session: crate::DisplaySession) -> bool {
         self.display.set(Arc::downgrade(&session)).is_ok()
@@ -261,7 +254,23 @@ impl Graph for Remote {
         r.metrics.upload_bytes += p.input;
         // Capture before dispatch. A callback may already have fired by
         // the time Session subscribes and performs its deciding poll.
-        let observed = self.0.bell().generation();
+        // CALL.job is otherwise reserved for authenticated surfaces on
+        // 110/111. Only operations that can suspend need a subscription.
+        let route = if self.0.device.job_events
+            && matches!(r.operation, 2 | 9 | 27 | 70 | 201 | 202 | 251)
+        {
+            let Ok(route) = self.0.device.events.register::<1>() else {
+                return Ok(Submission::Complete(OOM));
+            };
+            p.job = route.first();
+            Some(route)
+        } else {
+            None
+        };
+        let observed = route
+            .as_ref()
+            .map_or_else(|| self.0.bell(), Routes::bell)
+            .generation();
         let reply = match channel.exchange(&mut p, &snapshot.data) {
             Ok(data) => data,
             Err(e) => return Ok(Submission::Complete(e as i64 as u64)),
@@ -290,6 +299,11 @@ impl Graph for Remote {
             }
         };
         Ok(Submission::Pending(Arc::new(Ticket {
+            wake: match route {
+                Some(route) if pending => Wake::Job(route),
+                None if pending => Wake::Legacy,
+                _ => Wake::Writeback(Bell::default()),
+            },
             observed: AtomicU64::new(observed),
             session: self.0.clone(),
             op: p.operation,
@@ -302,7 +316,14 @@ impl Graph for Remote {
         })))
     }
 }
+enum Wake {
+    Job(Routes<1>),
+    // A completed call may still be waiting for a guest output page.
+    Writeback(Bell),
+    Legacy,
+}
 struct Ticket {
+    wake: Wake,
     observed: AtomicU64,
     op: u64,
     args: [u64; 16],
@@ -314,6 +335,13 @@ struct Ticket {
     output: trames_shared::state::Slot<Option<Reply>>,
 }
 impl Ticket {
+    fn bell(&self) -> &Bell {
+        match &self.wake {
+            Wake::Job(route) => route.bell(),
+            Wake::Writeback(local) => local,
+            Wake::Legacy => self.session.bell(),
+        }
+    }
     fn publish(&self, mut output: Reply, m: &mut dyn Buffers) -> Result<Option<u64>, MemoryError> {
         // Only the context lease may poll. Take ownership before accessing
         // user memory, so cancellation never waits on a page under the gate.
@@ -326,7 +354,7 @@ impl Ticket {
 }
 impl Job for Ticket {
     fn subscribe(&self, signal: &Arc<IoSignal>) -> JobSubscription {
-        (self.session.bell().ready.subscribe(signal), None)
+        (self.bell().ready.subscribe(signal), None)
     }
     fn poll(
         &self,
@@ -343,8 +371,8 @@ impl Job for Ticket {
             return Ok(Some(LOST));
         }
         // The host subscribed before its own deciding poll. Until this
-        // context is signalled or its timer expires no new exit is needed.
-        let generation = self.session.bell().generation();
+        // job is signalled or its timer expires no new exit is needed.
+        let generation = self.bell().generation();
         if generation == self.observed.load(Ordering::Acquire)
             && self.deadline().is_none_or(|end| Instant::now() < end)
         {
@@ -393,7 +421,7 @@ impl Job for Ticket {
         // The last device reply can be in a poller's hands (id already
         // zero). Wake that subscriber even when the slot is empty.
         drop(self.output.take());
-        self.session.bell().signal();
+        self.bell().signal();
     }
     fn deadline(&self) -> Option<Instant> {
         let delay = self.delay.load(Ordering::Acquire);

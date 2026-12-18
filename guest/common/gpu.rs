@@ -3,7 +3,7 @@
 //! exposed to the other endpoint. Completion interrupts can be coalesced.
 use super::{time, trames_guest_cpu, word, CPUS, DIRECT, LOW};
 use alloc::{sync::Arc, vec::Vec};
-use trames_shared::Published;
+use trames_shared::{display_wire as wire, Published};
 use trames_vulkan::transport::{Channel, Connector, Packet, HEADER, VERSION};
 
 static DEVICE: Published<Arc<Connector>> = Published::new();
@@ -50,16 +50,29 @@ pub(super) fn interrupt() {
             }
             device.interrupt(ready);
         }
-        if word(37) != 0 {
+        let offset = word(37).max(word(39));
+        if offset != 0 {
             // SAFETY: attach validated the adjacent, exclusive event page
             // and the monitor owns the release side of summary word 38.
             let groups = unsafe { &*(super::HEADER as *const AtomicU64).add(38) };
             if groups.load(Ordering::Relaxed) != 0 {
                 let pending = groups.swap(0, Ordering::Acquire);
                 let page = unsafe {
-                    &*((DIRECT + word(37)) as *const trames_shared::display_wire::EventPage)
+                    &*((DIRECT + offset) as *const trames_shared::display_wire::EventPage)
                 };
-                super::display::events(page, pending);
+                let deliver = |id| {
+                    if !device.events().deliver(id) {
+                        super::display::release(id);
+                    }
+                };
+                page.take(pending, deliver);
+                if pending & (1 << wire::SPILL) != 0 {
+                    if let Ok((_, ids)) = device.display(wire::OVERFLOW, 0, &mut [0; 16], &[]) {
+                        for chunk in ids.chunks_exact(8) {
+                            deliver(u64::from_le_bytes(chunk.try_into().unwrap()));
+                        }
+                    }
+                }
             }
         }
     }
@@ -78,9 +91,12 @@ pub(super) fn attach() -> Option<Arc<Connector>> {
         word(5)
     };
     let end = start.checked_add(stride.checked_mul(CPUS as u64)?)?;
-    let page = word(37);
+    // Display and GPU negotiate independently but share one page.
+    let page = word(37).max(word(39));
     if page != 0
-        && (word(36) != trames_shared::display_wire::VERSION || page.checked_add(4096)? != start)
+        && ((word(37) != 0 && (word(36) != wire::VERSION || word(37) != page))
+            || (word(39) != 0 && word(39) != page)
+            || page.checked_add(4096)? != start)
     {
         return None;
     }
@@ -95,10 +111,13 @@ pub(super) fn attach() -> Option<Arc<Connector>> {
     {
         return None;
     }
-    let connector = Arc::new(Connector::new(Arc::new(Board {
-        start: (DIRECT + start) as usize,
-        stride: stride as usize,
-    })));
+    let connector = Arc::new(Connector::new(
+        Arc::new(Board {
+            start: (DIRECT + start) as usize,
+            stride: stride as usize,
+        }),
+        word(39) != 0,
+    ));
     DEVICE.set(connector.clone()).ok()?;
     Some(connector)
 }

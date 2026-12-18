@@ -20,7 +20,7 @@ static int gpu_vm;
 #endif
 static uint64_t *gpu_ready;
 static void gpu_irq(uint32_t slot) {
-    // GPU completions and display event groups share a physical IRQ,
+    // Legacy hints and token event groups share a physical IRQ,
     // but never invalidate each other's subscriptions.
     uint64_t *summary = gpu_ready + (slot >= 64 ? 3 : 0);
     uint64_t bit = UINT64_C(1) << (slot & 63);
@@ -81,12 +81,13 @@ static int gpu_attach(void *ram) {
     const char *setting = getenv("TRAMES_SESSION_DISPLAY");
     int display = setting && !strcmp(setting, "1");
 #endif
+    // One shared event page, including for compute without a display.
+    // Keep word 37 exclusive to display for older Guest images.
+    h[39] = h[5];
+    h[5] += 4096;
+    session_gpu_events(gpu_device, (unsigned char *)ram + h[39]);
     if (display) {
-        // The lane sizing above leaves space for this control page.
-        // Only the monitor selects its offset, before any vCPU can run.
-        h[37] = h[5];
-        h[5] += 4096;
-        session_gpu_events(gpu_device, (unsigned char *)ram + h[37]);
+        h[37] = h[39];
         h[36] = session_gpu_display(gpu_device, ram, (size_t)h[2]);
         if (!h[36]) return 0;
     }
@@ -97,8 +98,14 @@ static int gpu_attach(void *ram) {
     h[5] += session_cpus * gpu_stride;
     return 1;
 }
+#ifdef SESSION_GPU_JOB_PROBE
+#include "session_gpu_jobs.h"
+#endif
 static int gpu_submit(unsigned cpu) {
     if (!gpu_device || cpu >= session_cpus) return 0;
+#ifdef SESSION_GPU_JOB_PROBE
+    if (job_probe((uint64_t *)(gpu_windows + cpu * gpu_stride))) return 1;
+#endif
     session_gpu_submit(gpu_device, gpu_lanes[cpu], gpu_windows + cpu * gpu_stride, gpu_stride);
     return 1;
 }

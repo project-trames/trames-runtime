@@ -4,7 +4,7 @@ use crate::{Backend, Budget, Context, Invocation, JobSubscription};
 use std::{
     collections::BTreeMap,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicU8, Ordering},
         Arc, Mutex,
     },
 };
@@ -145,11 +145,43 @@ impl Lane {
     }
 }
 
+// The driver can notify during subscribe or the deciding poll. Publish
+// exactly once, and only if that poll actually left a job pending.
+struct JobWake {
+    events: Arc<dyn trames_wayland::device::Events>,
+    token: u64,
+    state: AtomicU8,
+}
+impl JobWake {
+    const FIRED: u8 = 1;
+    const ARMED: u8 = 2;
+    fn arrive(&self, bit: u8) {
+        let previous = self.state.fetch_or(bit, Ordering::AcqRel);
+        if matches!(
+            (previous, bit),
+            (Self::FIRED, Self::ARMED) | (Self::ARMED, Self::FIRED)
+        ) {
+            self.events.post(self.token);
+        }
+    }
+}
+impl IoWake for JobWake {
+    fn wake_io(&self, _: &Arc<IoSignal>) {
+        self.arrive(Self::FIRED);
+    }
+}
+struct PendingJob {
+    // IoSignal holds only a weak reference to its wake target.
+    wake: Option<Arc<JobWake>>,
+    _signal: Arc<IoSignal>,
+    _subscription: JobSubscription,
+}
+
 struct Binding {
     context: Context,
     // A subscription owns its signal through completion. Only table edits
     // are serialized. Never call the driver with the table locked.
-    jobs: Mutex<BTreeMap<u64, (Arc<IoSignal>, JobSubscription)>>,
+    jobs: Mutex<BTreeMap<u64, PendingJob>>,
 }
 impl Drop for Binding {
     fn drop(&mut self) {
@@ -159,6 +191,7 @@ impl Drop for Binding {
 }
 pub struct Service {
     pub display: Option<trames_wayland::device::Device>,
+    pub events: Option<Arc<dyn trames_wayland::device::Events>>,
     budget: Budget,
     graphics: bool,
     next: AtomicU64,
@@ -178,6 +211,7 @@ impl Service {
             budget,
             graphics: true,
             display: None,
+            events: None,
             irq,
             next: AtomicU64::new(1),
             bindings: Default::default(),
@@ -254,6 +288,15 @@ impl Service {
         if p.action == DISPLAY {
             let value = match &self.display {
                 Some(device) => device.request(p.operation, p.context, &mut p.args, input, out),
+                None if p.operation == trames_shared::display_wire::OVERFLOW => {
+                    // The event page also serves compute-only sessions.
+                    self.events.as_ref().ok_or(19).and_then(|events| {
+                        events
+                            .overflow(out)
+                            .map(|()| 0)
+                            .map_err(|e| e.raw_os_error().unwrap_or(5))
+                    })
+                }
                 None => Err(19),
             };
             p.finish(value.unwrap_or_else(|errno| {
@@ -339,8 +382,8 @@ impl Service {
                 };
                 match result {
                     Ok(Invocation::Pending(id)) => {
-                        p.job = id;
-                        self.advance(&binding, p, &mut image);
+                        let token = core::mem::replace(&mut p.job, id);
+                        self.advance(&binding, p, &mut image, token);
                     }
                     Ok(Invocation::Complete(value)) => {
                         if value == 0 {
@@ -359,16 +402,15 @@ impl Service {
             }
             POLL | CANCEL => {
                 let old = binding.jobs.lock().unwrap().remove(&p.job);
-                if old.is_none() {
-                    return;
-                }
+                let Some(old) = old else { return };
+                let token = old.wake.as_ref().map_or(0, |wake| wake.token);
                 drop(old);
                 if p.action == CANCEL {
                     binding.context.abandon(p.job);
                     p.finish(0);
                 } else {
                     self.polls.fetch_add(1, Ordering::Relaxed);
-                    self.advance(&binding, p, &mut image);
+                    self.advance(&binding, p, &mut image, token);
                 }
             }
             _ => return,
@@ -381,10 +423,25 @@ impl Service {
         self.downloads.fetch_add(p.output, Ordering::Relaxed);
         *out = output;
     }
-    fn advance(&self, binding: &Binding, p: &mut Packet, image: &mut Image<'_>) {
+    fn subscribe(&self, context: u64, token: u64) -> (Arc<IoSignal>, Option<Arc<JobWake>>) {
+        if let Some(events) = self.events.as_ref().filter(|_| token != 0) {
+            let wake = Arc::new(JobWake {
+                events: events.clone(),
+                token,
+                state: AtomicU8::new(0),
+            });
+            let target: Arc<dyn IoWake> = wake.clone();
+            return (IoSignal::new(0, Arc::downgrade(&target)), Some(wake));
+        }
+        (
+            IoSignal::new((context % 64) as u32, Arc::downgrade(&self.irq)),
+            None,
+        )
+    }
+    fn advance(&self, binding: &Binding, p: &mut Packet, image: &mut Image<'_>, token: u64) {
         let call = binding.context.prepare_job(p.job);
         let mut lease = call.lock();
-        let signal = IoSignal::new((p.context % 64) as u32, Arc::downgrade(&self.irq));
+        let (signal, wake) = self.subscribe(p.context, token);
         let subscription = lease.subscribe_compile(p.job, &signal);
         match lease.poll(image, p.job) {
             Ok(Some(value)) => p.finish(value),
@@ -400,11 +457,17 @@ impl Service {
                         .as_nanos()
                         .min(u128::from(u64::MAX - 1)) as u64;
                 }
-                binding
-                    .jobs
-                    .lock()
-                    .unwrap()
-                    .insert(p.job, (signal, subscription));
+                binding.jobs.lock().unwrap().insert(
+                    p.job,
+                    PendingJob {
+                        wake: wake.clone(),
+                        _signal: signal,
+                        _subscription: subscription,
+                    },
+                );
+                if let Some(wake) = wake {
+                    wake.arrive(JobWake::ARMED);
+                }
                 p.status = PENDING;
                 p.value = u64::from(lease.is_compile(p.job));
             }
@@ -439,6 +502,67 @@ mod tests {
         assert_eq!((p.status, p.value), (DONE, 0));
         assert_ne!(p.context, 0);
         p.context
+    }
+
+    #[derive(Default)]
+    struct Queue(Mutex<Vec<u64>>);
+    impl trames_wayland::device::Events for Queue {
+        fn post(&self, token: u64) {
+            self.0.lock().unwrap().push(token);
+        }
+        fn overflow(&self, out: &mut Vec<u8>) -> std::io::Result<()> {
+            for token in self.0.lock().unwrap().drain(..) {
+                out.extend_from_slice(&token.to_le_bytes());
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn job_wake_requires_both_a_pending_reply_and_a_callback() {
+        let queue = Arc::new(Queue::default());
+        let mut service = device();
+        service.events = Some(queue.clone());
+        let (early, first) = service.subscribe(1, 11);
+        let (late, second) = service.subscribe(1, 12);
+        let (done, inline) = service.subscribe(65, 13);
+        let (cancelled, removed) = service.subscribe(65, 14);
+        early.notify();
+        done.notify();
+        drop(inline);
+        drop(removed);
+        cancelled.notify();
+        let second = second.unwrap();
+        second.arrive(JobWake::ARMED);
+        assert!(queue.0.lock().unwrap().is_empty());
+        first.unwrap().arrive(JobWake::ARMED);
+        late.notify();
+        late.notify();
+        second.arrive(JobWake::FIRED);
+        assert_eq!(*queue.0.lock().unwrap(), [11, 12]);
+        assert!(service.subscribe(1, 0).1.is_none());
+    }
+
+    #[test]
+    fn compute_only_overflow_can_fragment_without_granting_a_display() {
+        let mut service = device();
+        service.events = Some(Arc::new(Queue(Mutex::new(vec![10, 15, 18]))));
+        let mut p = packet(DISPLAY, 0);
+        p.operation = trames_shared::display_wire::OVERFLOW;
+        let mut lane = Lane::default();
+        let mut read = || {
+            p.input = 0;
+            p.offset = 0;
+            p.transfer(&[], 4096, &mut [0; 7], |p, window| {
+                service.submit(&mut lane, p, window)
+            })
+            .unwrap()
+        };
+        assert_eq!(read(), [10u64, 15, 18].map(u64::to_le_bytes).concat());
+        assert!(read().is_empty());
+        p.operation = trames_shared::display_wire::CONNECT;
+        service.submit(&mut lane, &mut p, &mut [0; 8]);
+        assert_eq!(p.value as i64, -19);
     }
 
     #[test]

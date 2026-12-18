@@ -10,7 +10,7 @@ use trames_shared::{
     LogicalSize, Mapping, Published, Readiness, SharedFile,
 };
 use trames_vfs::{DisplayDevice, DisplayPort, DisplayRight};
-use trames_vulkan::transport::Connector;
+use trames_vulkan::transport::{Connector, Routes};
 static DISPLAY: Published<Arc<Device>> = Published::new();
 
 pub(super) fn attach(
@@ -25,9 +25,7 @@ pub(super) fn attach(
     let link = super::gpu::connector().ok_or(trames_vfs::Errno(19))?;
     let device = Arc::new(Device {
         link,
-        next: AtomicU64::new(1),
         pins: Catalog::default(),
-        routes: Catalog::default(),
     });
     use trames_vfs::{Credentials, Errno, AT_FDCWD};
     let default = alloc::format!("/run/user/{uid}");
@@ -63,14 +61,10 @@ pub(super) fn attach(
     assert!(DISPLAY.set(device).is_ok());
     Ok(())
 }
-pub(super) fn events(page: &wire::EventPage, groups: u64) {
-    let Some(d) = DISPLAY.get() else { return };
-    page.take(groups, |id| d.deliver(id));
-    if groups & (1 << wire::SPILL) != 0 {
-        if let Ok((_, ids)) = d.link.display(wire::OVERFLOW, 0, &mut [0; 16], &[]) {
-            for chunk in ids.chunks_exact(8) {
-                d.deliver(u64::from_le_bytes(chunk.try_into().unwrap()));
-            }
+pub(super) fn release(id: u64) {
+    if let Some(d) = DISPLAY.get() {
+        if d.pins.with_snapshot(|pins| pins.contains_key(&id)) {
+            drop(d.pins.edit(|pins| pins.remove(&id)));
         }
     }
 }
@@ -87,9 +81,7 @@ pub(super) fn retire() {
 
 struct Device {
     link: Arc<Connector>,
-    next: AtomicU64,
     pins: Catalog<CatalogMap<u64, Arc<Grant>>>,
-    routes: Catalog<CatalogMap<u64, Arc<Notice>>>,
 }
 // Only changes to exported inodes advance this generation. Never map
 // pages, take a device gate or ring the doorbell inside a resize callback.
@@ -111,24 +103,6 @@ fn take_word(input: &mut &[u8]) -> io::Result<u64> {
     Ok(u64::from_le_bytes(n.try_into().unwrap()))
 }
 impl Device {
-    fn deliver(&self, id: u64) {
-        if let Some(route) = self.routes.with_snapshot(|r| r.get(&id).cloned()) {
-            route.epoch.fetch_add(1, Ordering::Release);
-            route.ready.notify_atomic();
-        } else if self.pins.with_snapshot(|pins| pins.contains_key(&id)) {
-            drop(self.pins.edit(|pins| pins.remove(&id)));
-        }
-        // Late notifications for closed ports cannot address a new object.
-    }
-
-    fn reserve(&self, count: u64) -> io::Result<u64> {
-        self.next
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                v.checked_add(count)
-            })
-            .map_err(|_| err(75))
-    }
-
     fn map(file: &SharedFile, size: usize) -> io::Result<(Option<Mapping>, Vec<u8>)> {
         let mut pages = Vec::new();
         if size != 0 {
@@ -182,7 +156,7 @@ impl Device {
         let revision = observer.revision();
         let size = file.len();
         args[0] = size as u64;
-        let id = self.reserve(1)?;
+        let id = self.link.events().grant()?;
         if super::word(37) != 0 {
             args[wire::EVENT] = id;
         }
@@ -249,56 +223,26 @@ struct Pending {
     handles: Vec<Handle>,
     tokens: Vec<u8>,
 }
-#[derive(Default)]
-struct Notice {
-    epoch: AtomicU64,
-    ready: Arc<Readiness>,
-}
-
-// Register before CONNECT or PIPE. Even a callback before the reply
-// reaches the initiating CPU advances the correct generation.
-struct Routes {
-    first: u64,
-    notices: [Arc<Notice>; 2],
-}
-impl Routes {
-    fn new() -> io::Result<Option<Self>> {
-        if super::word(37) == 0 {
-            return Ok(None);
-        }
-        let d = DISPLAY.get().ok_or_else(|| err(19))?;
-        let first = d.reserve(2)?;
-        let notices: [Arc<Notice>; 2] = Default::default();
-        d.routes.edit(|r| {
-            r.insert(first, notices[0].clone());
-            r.insert(first + 1, notices[1].clone());
-        });
-        Ok(Some(Self { first, notices }))
-    }
-}
-impl Drop for Routes {
-    fn drop(&mut self) {
-        if let Some(d) = DISPLAY.get() {
-            d.routes.edit(|r| {
-                r.remove(&self.first);
-                r.remove(&(self.first + 1));
-            });
-        }
-    }
+// Register before CONNECT or PIPE so even a callback before the reply
+// advances the correct generation.
+fn routes(link: &Connector) -> io::Result<Option<Routes<2>>> {
+    (super::word(37) != 0)
+        .then(|| link.events().register())
+        .transpose()
 }
 
 struct Port {
     handle: Handle,
-    routes: Option<Routes>,
+    routes: Option<Routes<2>>,
     blocked: [AtomicU64; 2],
     pending: Slot<Option<Pending>>,
     sizes: AtomicU64,
 }
 impl Port {
     fn open_reader(op: u64, args: &mut [u64; 16], link: &Arc<Connector>) -> io::Result<Stream> {
-        let routes = Routes::new()?;
+        let routes = routes(link)?;
         let before: [u64; wire::PORT_SLOTS] = if let Some(r) = &routes {
-            args[wire::EVENT] = r.first;
+            args[wire::EVENT] = r.first();
             [0; wire::PORT_SLOTS]
         } else {
             // Older monitors only return a slot after connection.
@@ -315,9 +259,9 @@ impl Port {
     }
     fn writer(id: u64, link: &Arc<Connector>) -> io::Result<Stream> {
         let handle = Handle(id, link.clone());
-        Ok(Self::open(handle, Routes::new()?, u64::MAX))
+        Ok(Self::open(handle, routes(link)?, u64::MAX))
     }
-    fn open(handle: Handle, routes: Option<Routes>, read_blocked: u64) -> Stream {
+    fn open(handle: Handle, routes: Option<Routes<2>>, read_blocked: u64) -> Stream {
         Arc::new(Self {
             handle,
             routes,
@@ -328,7 +272,7 @@ impl Port {
     }
     fn generation(&self, write: bool) -> u64 {
         match &self.routes {
-            Some(r) => r.notices[write as usize].epoch.load(Ordering::Acquire),
+            Some(r) => r.generation(write as usize),
             None => self.handle.1.generation(wire::slot(self.handle.0, write)),
         }
     }
@@ -341,7 +285,7 @@ impl Port {
         let Handle(id, link) = &self.handle;
         let before = self.generation(write);
         if let Some(r) = &self.routes {
-            args[wire::EVENT] = r.first + u64::from(write);
+            args[wire::EVENT] = r.first() + u64::from(write);
         }
         if self.blocked[write as usize].load(Ordering::Acquire) == before {
             return Err(err(11));
@@ -456,7 +400,7 @@ impl DisplayPort for Port {
     }
     fn changes(&self, write: bool) -> &Arc<Readiness> {
         match &self.routes {
-            Some(r) => &r.notices[write as usize].ready,
+            Some(r) => r.changes(write as usize),
             None => self.handle.1.changes(wire::slot(self.handle.0, write)),
         }
     }

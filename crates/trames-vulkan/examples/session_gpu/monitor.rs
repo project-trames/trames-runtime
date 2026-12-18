@@ -77,6 +77,7 @@ pub extern "C" fn session_gpu_open(bytes: usize, notify: extern "C" fn(u32)) -> 
 /// page remains exclusively reserved for events through session_gpu_close.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn session_gpu_events(device: &mut Monitor, page: *mut wire::EventPage) {
+    device.service.events = Some(device.irq.clone());
     device.irq.0.lock().unwrap().as_mut().unwrap().page = Some(page.expose_provenance());
 }
 #[unsafe(no_mangle)]

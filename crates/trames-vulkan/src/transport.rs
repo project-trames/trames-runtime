@@ -9,6 +9,10 @@ use core::mem::size_of;
 mod host;
 #[cfg(not(target_os = "none"))]
 pub use host::{Lane, Service};
+#[cfg(any(test, target_os = "none"))]
+mod events;
+#[cfg(any(test, target_os = "none"))]
+pub use events::{Events, Routes};
 #[cfg(target_os = "none")]
 mod guest;
 #[cfg(any(test, target_os = "none"))]
