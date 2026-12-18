@@ -742,6 +742,135 @@ mod physical {
         }
     }
     #[test]
+    fn private_descriptions_pin_the_inode_across_rename_unlink_and_reuse() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        struct Count(Local, AtomicUsize);
+        impl Channel for Count {
+            fn max_payload(&self) -> usize {
+                self.0.max_payload()
+            }
+            fn exchange(&self, request: Request, payload: Payload<'_>) -> Result<[u64; 3]> {
+                self.1.fetch_add(1, Relaxed);
+                self.0.exchange(request, payload)
+            }
+        }
+        let dir = Store::new();
+        {
+            let disk = remote(&dir, true).unwrap();
+            let mut v = Vfs::open_store(Box::new(disk.clone()), Default::default()).unwrap();
+            v.import_reader(b"/file", &mut &b"old"[..], true).unwrap();
+            v.sync().unwrap();
+            disk.publish_install().unwrap();
+        }
+        let channel = Arc::new(Count(
+            Local(Device::open(&dir.0, None, false).unwrap()),
+            AtomicUsize::new(0),
+        ));
+        let disk = Remote::attach(channel.clone(), false).unwrap();
+        let mut v = Vfs::open_store(Box::new(disk), Default::default()).unwrap();
+        let expected = v.stat_at(AT_FDCWD, b"/file").unwrap();
+        let calls = channel.1.load(Relaxed);
+        v.sync().unwrap();
+        assert_eq!(channel.1.load(Relaxed), calls, "republished a clean volume");
+        for flags in [0, 1, 2] {
+            let fd = v.open_at(AT_FDCWD, b"/file", flags, 0).unwrap();
+            assert_eq!(v.stat_fd(fd).unwrap(), expected);
+            v.close(fd).unwrap();
+        }
+        assert_eq!(channel.1.load(Relaxed), calls);
+        let fd = v.open_at(AT_FDCWD, b"/file", 2, 0).unwrap();
+        v.rename_at(AT_FDCWD, b"/file", AT_FDCWD, b"/renamed", 0)
+            .unwrap();
+        v.unlink_at(AT_FDCWD, b"/renamed", false).unwrap();
+        let other = v.open_at(AT_FDCWD, b"/file", 0x42, 0o600).unwrap();
+        assert_eq!(v.pwrite(other, b"new", 0), Ok(3));
+        v.sync().unwrap();
+        assert_eq!(v.pread(fd, 3, 0).unwrap(), b"old");
+        assert_eq!(v.pwrite(fd, b"OLD", 0), Ok(3));
+        assert_eq!(v.pread(fd, 3, 0).unwrap(), b"OLD");
+        v.close(fd).unwrap();
+        assert_eq!(v.pread(other, 3, 0).unwrap(), b"new");
+        v.close(other).unwrap();
+    }
+
+    #[test]
+    fn late_allocation_reports_and_failed_queries_cannot_poison_metadata() {
+        use std::sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+            mpsc, Mutex,
+        };
+        use std::time::Duration;
+        struct Gate {
+            device: Local,
+            calls: AtomicUsize,
+            fail: AtomicBool,
+            delay: AtomicBool,
+            entered: mpsc::Sender<()>,
+            resume: Mutex<mpsc::Receiver<()>>,
+        }
+        impl Channel for Gate {
+            fn max_payload(&self) -> usize {
+                self.device.max_payload()
+            }
+            fn exchange(&self, request: Request, payload: Payload<'_>) -> Result<[u64; 3]> {
+                self.calls.fetch_add(1, Relaxed);
+                if self.fail.swap(false, Relaxed) {
+                    return Err(Errno(5));
+                }
+                let reply = self.device.exchange(request, payload);
+                if self.delay.swap(false, Relaxed) {
+                    self.entered.send(()).unwrap();
+                    self.resume
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap();
+                }
+                reply
+            }
+        }
+        let dir = Store::new();
+        let (entered, waiting) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let gate = Arc::new(Gate {
+            device: Local(Device::open(&dir.0, None, true).unwrap()),
+            calls: AtomicUsize::new(0),
+            fail: AtomicBool::new(false),
+            delay: AtomicBool::new(false),
+            entered,
+            resume: Mutex::new(resume),
+        });
+        let store = DiskStore::from_provider(Box::new(Remote::attach(gate.clone(), true).unwrap()));
+        let data = store.create(17).unwrap();
+        let (backing, _) = data.disk_source().unwrap();
+        let _lease = backing.handle(true).unwrap();
+        let check_refresh = || {
+            let previous = gate.calls.load(Relaxed);
+            let blocks = data.blocks().unwrap();
+            assert_eq!(gate.calls.load(Relaxed), previous + 1);
+            assert_eq!(data.blocks(), Ok(blocks));
+            assert_eq!(gate.calls.load(Relaxed), previous + 1);
+        };
+        gate.fail.store(true, Relaxed);
+        assert_eq!(data.blocks(), Err(Errno(5)));
+        check_refresh();
+        data.write_at(0, &[1; 4096]).unwrap();
+        check_refresh();
+        data.sync(false).unwrap();
+        gate.delay.store(true, Relaxed);
+        let late = std::thread::spawn(move || backing.blocks());
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        data.truncate(0).unwrap();
+        release.send(()).unwrap();
+        late.join().unwrap().unwrap();
+        check_refresh();
+        let _ = data.reserve_keep_size(0, 8192);
+        check_refresh();
+        gate.fail.store(true, Relaxed);
+        assert!(data.write_at(0, b"x").is_err());
+        check_refresh();
+    }
+    #[test]
     fn import_keeps_one_lease_and_clean_filesystem_sync_does_not_reopen_objects() {
         use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
         struct Counter(Local, AtomicUsize);
@@ -781,9 +910,10 @@ mod physical {
         );
         assert_eq!(channel.1.swap(0, Relaxed), 1);
         drop(reader);
-        // Opening again must obtain a new lease. The just-published inode
-        // retains none. A subsequent write must reach the next sync.
+        // Opening alone is local. An explicit sync and the first sync
+        // following a write must still reach the device.
         let fd = v.open_at(AT_FDCWD, b"/many", 2, 0).unwrap();
+        assert_eq!(channel.1.load(Relaxed), 0);
         v.sync_fd(fd, false).unwrap();
         assert_ne!(channel.1.load(Relaxed), 0);
         assert_eq!(v.pwrite(fd, b"new", 0).unwrap(), 3);

@@ -148,6 +148,11 @@ pub(super) struct DiskObject {
 pub(super) struct FileHandles {
     entries: [Option<alloc::sync::Weak<dyn provider::ObjectIo>>; 2],
     newborn: bool,
+    // Guarded by the same short inode exchange as the weak handles. No
+    // provider call runs under the gate. A late metadata reply may satisfy
+    // its original caller but cannot resurrect a pre-mutation snapshot.
+    blocks: Option<u64>,
+    allocation_revision: u64,
 }
 impl FileHandles {
     fn cached(&self, write: bool) -> Option<DiskLease> {
@@ -216,13 +221,19 @@ impl DiskObject {
         self.backing.handle(write)
     }
     pub(super) fn sync_range(&self, offset: u64, length: u64, flags: u32) -> Result<()> {
-        self.open(self.backing.sync_needs_write())?
-            .sync_range(offset, length, flags)
+        let result = self
+            .open(self.backing.sync_needs_write())?
+            .sync_range(offset, length, flags);
+        self.backing.allocation_changed();
+        result
     }
     pub(super) fn sync_content(&self, data_only: bool) -> Result<()> {
-        self.backing
+        let result = self
+            .backing
             .access(self.backing.sync_needs_write(), Some(0))?
-            .sync(data_only)?;
+            .sync(data_only);
+        self.backing.allocation_changed();
+        result?;
         self.backing.sync_caps()?;
         // A data-only barrier need not persist all metadata. A later full
         // filesystem sync must still include this object.
@@ -316,18 +327,57 @@ impl DiskBacking {
             use std::os::unix::fs::MetadataExt;
             return Ok(host.metadata()?.blocks());
         }
-        let cached = self.files.with(|files| files.cached(false));
-        if let Some(file) = cached {
-            return file.blocks();
+        let (known, cached, revision) = self.files.with(|files| {
+            let handle = if files.blocks.is_none() {
+                files.cached(false)
+            } else {
+                None
+            };
+            (files.blocks, handle, files.allocation_revision)
+        });
+        if let Some(blocks) = known {
+            return Ok(blocks);
         }
-        let info = self.store()?.info(Key::Data(self.inode))?.ok_or(Errno(2))?;
-        match info.blocks {
-            Some(blocks) => Ok(blocks),
-            None => self.handle(false)?.blocks(),
+        let blocks = if let Some(file) = cached {
+            file.blocks()?
+        } else {
+            let info = self.store()?.info(Key::Data(self.inode))?.ok_or(Errno(2))?;
+            match info.blocks {
+                Some(blocks) => blocks,
+                None => self.handle(false)?.blocks()?,
+            }
+        };
+        if self.exclusive_data() {
+            self.files.with(|files| {
+                if files.allocation_revision == revision {
+                    files.blocks = Some(blocks);
+                }
+            });
+        }
+        Ok(blocks)
+    }
+    fn exclusive_data(&self) -> bool {
+        self._store
+            .as_ref()
+            .is_some_and(|store| store.exclusive_data)
+    }
+    // Even a failed transfer can change physical allocation. Invalidate
+    // after the provider has finished, including short writes and errors.
+    pub(super) fn allocation_changed(&self) {
+        if self.exclusive_data() {
+            self.files.with(|files| {
+                files.allocation_revision = files.allocation_revision.wrapping_add(1);
+                files.blocks = None;
+            });
         }
     }
     // Submitted durability jobs revalidate and open a fresh handle.
     pub(super) fn sync_independent(&self, data_only: bool) -> Result<()> {
+        let result = self.sync_provider(data_only);
+        self.allocation_changed();
+        result
+    }
+    fn sync_provider(&self, data_only: bool) -> Result<()> {
         if let Some(store) = &self._store {
             if store.io.single_limit() != 0 {
                 return store
@@ -342,7 +392,15 @@ impl DiskBacking {
         if self._store.is_none() {
             return Ok(None);
         }
-        self.handle(write).map(Some)
+        // The OFD already owns the inode. A private key cannot be removed
+        // until the last inode/mapping/job is gone. Keep any existing lease
+        // (including a newborn), but do not open a device merely to close it.
+        let single = self.exclusive_data().then_some(0);
+        match self.access(write, single)? {
+            Access::Open(file) => Ok(Some(file)),
+            Access::Direct(..) => Ok(None),
+            Access::Pinned(_) => unreachable!(),
+        }
     }
     pub(super) fn handle(&self, write: bool) -> Result<DiskLease> {
         let Access::Open(file) = self.access(write, None)? else {
@@ -829,6 +887,9 @@ impl FileData {
 
 struct ManifestSnapshot {
     image: journal::Image,
+    // True only for a current, durable manifest with no outstanding WAL.
+    // Protected by the existing per-store checkpoint lease.
+    checkpointed: bool,
     wal_file: Option<LogFile>,
     scratch: Vec<u8>,
     operations: Vec<journal::Op>,
@@ -861,10 +922,12 @@ pub(super) struct DiskStore {
     newborn: trames_shared::state::Slot<Option<(u64, DiskLease)>>,
     // Dropped after the retained journal and newborn handle.
     io: Box<dyn StoreIo>,
+    exclusive_data: bool,
 }
 impl DiskStore {
     fn from_provider(io: Box<dyn StoreIo>) -> Arc<Self> {
         Arc::new(Self {
+            exclusive_data: io.exclusive_data(),
             io,
             #[cfg(test)]
             root: None,
@@ -907,6 +970,7 @@ impl DiskStore {
                 files: trames_shared::state::Slot::new(FileHandles {
                     entries: [None, Some(Arc::downgrade(&file))],
                     newborn: true,
+                    ..Default::default()
                 }),
                 charge: trames_shared::Published::new(),
                 preallocated_on_load: 0,
@@ -935,7 +999,14 @@ impl DiskStore {
             capabilities: None,
             length,
             backing: Arc::new(DiskBacking {
-                files: trames_shared::state::Slot::new(Default::default()),
+                files: trames_shared::state::Slot::new(FileHandles {
+                    blocks: if self.exclusive_data {
+                        info.blocks
+                    } else {
+                        None
+                    },
+                    ..Default::default()
+                }),
                 charge: trames_shared::Published::new(),
                 preallocated_on_load,
                 dirty: Default::default(),
@@ -2197,7 +2268,13 @@ impl FilesystemSync {
                         // Private regular files track writes under their byte
                         // guard. Mappings and overlays still drain their pages.
                         FileData::Plain(file) => file.sync_dirty()?,
-                        _ => self.current = Some(mapped::DataSync::capture(data, false)?),
+                        _ => {
+                            self.current = Some(mapped::DataSync::capture_operation(
+                                data,
+                                mapped::SyncOperation::Dirty,
+                                true,
+                            )?)
+                        }
                     }
                 }
             }

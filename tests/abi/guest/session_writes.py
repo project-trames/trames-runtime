@@ -21,7 +21,7 @@ def verify_internal(data, cpus, *, reseed=False):
     return header
 
 
-def verify_monitor_returns(header, cpus, *, reseed=False):
+def monitor_returns(header, cpus):
     arm = re.findall(rb'^MONITOR cpu=(\d+) returns=(\d+)$', header, re.M)
     kvm = re.findall(rb'^KVM_RUN=(\d+) ', header, re.M)
     whpx = re.findall(rb'^WHvRunVirtualProcessor=(\d+) ', header, re.M)
@@ -30,10 +30,17 @@ def verify_monitor_returns(header, cpus, *, reseed=False):
     if arm and sorted(int(cpu) for cpu, _ in arm) != list(range(cpus)):
         raise ValueError(('missing or duplicate CPU', arm))
     entries = kvm or whpx or [count for _, count in arm]
+    if cpus < 1 or len(entries) != cpus or any(int(n) < 1 for n in entries):
+        raise ValueError(('invalid monitor records', cpus, entries))
+    return list(map(int, entries))
+
+
+def verify_monitor_returns(header, cpus, *, reseed=False):
+    entries = monitor_returns(header, cpus)
     expected = [1] * cpus
     if reseed and cpus > 0:
         expected[0] += 1
-    if cpus < 1 or sorted(map(int, entries)) != sorted(expected):
+    if sorted(entries) != sorted(expected):
         raise ValueError(('unexpected monitor returns', expected, entries))
 
 

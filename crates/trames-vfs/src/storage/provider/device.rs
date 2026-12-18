@@ -205,6 +205,11 @@ impl Remote {
     }
 }
 impl Store for Remote {
+    fn exclusive_data(&self) -> bool {
+        // The same grant holds the private volume lock from mount through
+        // final close. Legacy boards still require a retained open.
+        self.batch
+    }
     fn space(&self) -> Option<crate::VolumeSpace> {
         let [total_bytes, available_bytes, _] = self.call(Request::new(SPACE)).ok()?;
         (total_bytes > 0 && available_bytes <= total_bytes).then_some(crate::VolumeSpace {

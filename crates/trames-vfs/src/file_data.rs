@@ -764,7 +764,9 @@ impl PlainFile {
             Bytes::Disk(disk) => {
                 let backing = disk.open(true)?;
                 disk.backing.mark_dirty(1);
-                backing.reserve(offset, end)?;
+                let result = backing.reserve(offset, end);
+                disk.backing.allocation_changed();
+                result?;
             }
             Bytes::Tmpfs(file) => return file.allocate(offset, end),
         }
@@ -817,7 +819,9 @@ impl PlainFile {
             Bytes::Disk(d) => {
                 d.revoke_caps()?;
                 d.backing.mark_dirty(1);
-                d.open(true)?.set_len(length).map_err(storage::host_errno)?;
+                let result = d.open(true)?.set_len(length);
+                d.backing.allocation_changed();
+                result.map_err(storage::host_errno)?;
                 d.length = length;
             }
         }
@@ -979,6 +983,7 @@ impl Bytes {
                     None
                 };
                 let result = file.write_at(bytes, offset);
+                d.backing.allocation_changed();
                 let n = cgroup::complete_io(permit, result).map_err(storage::host_errno)?;
                 d.length = d.length.max(offset + n as u64);
                 Ok(n)

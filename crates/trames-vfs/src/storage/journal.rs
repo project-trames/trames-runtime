@@ -41,6 +41,7 @@ pub(super) enum Op {
         exchange: bool,
     },
 }
+#[derive(PartialEq, Eq)]
 pub(super) struct Image {
     pub(super) sequence: u64,
     pub(super) next_inode: u64,
@@ -603,6 +604,7 @@ impl ManifestSnapshot {
     pub(super) fn new(image: Image) -> Self {
         Self {
             image,
+            checkpointed: false,
             wal_file: None,
             scratch: Vec::with_capacity(512),
             operations: Vec::with_capacity(8),
@@ -773,12 +775,27 @@ impl DiskStore {
             return Err(Errno(5));
         }
         let image = Image::decode(&bytes)?;
+        // A mount and a filesystem sync both present a full snapshot. Only
+        // elide publication for an unchanged private manifest. Always drain
+        // dirty bytes, directory barriers and pending orphan reclamation.
+        if self.exclusive_data {
+            if let Some(current) = state
+                .as_mut()
+                .filter(|s| s.checkpointed && s.image == image)
+            {
+                self.sync_dirty_objects()?;
+                self.flush_journal(current)?;
+                self.wal_records.store(0, Ordering::Relaxed);
+                return Ok(());
+            }
+        }
         let permit = cgroup::admit_io(bytes.len() as u64, true).map_err(host_errno)?;
         self.sync_dirty_objects()?;
         self.commit_admitted(&bytes, permit)?;
         // Rename has committed this image. A directory-flush failure leaves
         // its sequence available for recovery against the retained old journal.
         if let Some(current) = state.as_mut() {
+            current.checkpointed = false;
             current.image = image;
         } else {
             *state = Some(ManifestSnapshot::new(image));
@@ -789,7 +806,9 @@ impl DiskStore {
         self.wal_bytes.store(0, Ordering::Relaxed);
         self.wal_records.store(0, Ordering::Relaxed);
         self.sync_directory()?;
-        self.reclaim_retired()
+        self.reclaim_retired()?;
+        state.checkpointed = true;
+        Ok(())
     }
     fn append_transaction(
         &self,
@@ -845,6 +864,7 @@ impl DiskStore {
                 return Err(error);
             }
         };
+        state.checkpointed = false;
         self.wal_bytes.store(end, Ordering::Relaxed);
         self.wal_records.fetch_add(1, Ordering::Relaxed);
         Ok(())

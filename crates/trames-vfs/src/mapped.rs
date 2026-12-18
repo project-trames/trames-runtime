@@ -962,7 +962,7 @@ impl MappedData {
         operation: SyncOperation,
     ) -> trames_shared::collections::PageQueue<(u64, Arc<FilePage>)> {
         let (start, end, write) = match operation {
-            SyncOperation::File(_) => (0, u64::MAX, true),
+            SyncOperation::File(_) | SyncOperation::Dirty => (0, u64::MAX, true),
             SyncOperation::Range {
                 offset,
                 length,

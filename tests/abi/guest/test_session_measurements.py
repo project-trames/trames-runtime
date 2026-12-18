@@ -31,6 +31,20 @@ class Measurements(unittest.TestCase):
                 check_session_io('internal', op)
 
     @patch('builtins.print')
+    def test_resident_file_returns_match_calls_and_reject_constant_writeback(self, _print):
+        from session_resident import CASES, verify
+        record = (b'KVM_RUN=2 exit=OUT\nDISK op=18 calls=1 requested=4096 errors=0\n'
+                  b'CAPTURE 0 0 0\n')
+        results = dict.fromkeys(CASES, record)
+        verify(results, 1)
+        for before, after in [(b'RUN=2', b'RUN=3'), (b'errors=0', b'errors=1'),
+                              (b'op=18', b'op=5'), (b'4096', b'8192')]:
+            with self.assertRaises(ValueError):
+                verify(dict(results, w128=record.replace(before, after)), 1)
+        with self.assertRaises(ValueError):
+            verify(dict.fromkeys(CASES, record.replace(b'op=18', b'op=31')), 1)
+
+    @patch('builtins.print')
     def test_shared_mm_requires_concurrent_root_and_only_terminal_returns(self, _print):
         done = b'CAPTURE 0 0 0\n'
         shared = b'MM concurrent=17\n'

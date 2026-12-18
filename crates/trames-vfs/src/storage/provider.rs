@@ -110,6 +110,13 @@ pub trait RecordIo: Write + Seek + Send + Sync {
 /// must retain its progress at the executor boundary, never replay a
 /// successful rename or short write.
 pub trait Store: Send + Sync {
+    /// This provider keeps the private data key valid until the VFS retires
+    /// the inode, and all allocation changes pass through the mounted VFS.
+    /// Open descriptions can then pin the inode alone until real I/O, and
+    /// reuse the last allocation report. Never opt in for shared host paths.
+    fn exclusive_data(&self) -> bool {
+        false
+    }
     /// Physical space is a reporting snapshot, independent of the logical
     /// byte quota. Sparse files need not occupy their entire logical size.
     fn space(&self) -> Option<crate::VolumeSpace> {

@@ -172,6 +172,9 @@ pub(crate) struct DataSync {
 pub(crate) struct Notifications(PageQueue<Page>);
 #[derive(Clone, Copy)]
 pub(crate) enum Operation {
+    /// Filesystem writeback drains mapped pages before testing the private
+    /// backing's dirty bit. An explicit fd sync still uses File.
+    Dirty,
     File(bool),
     Range {
         offset: u64,
@@ -270,7 +273,7 @@ impl DataSync {
                             offset,
                             page,
                             match operation {
-                                Operation::File(_) => true,
+                                Operation::File(_) | Operation::Dirty => true,
                                 Operation::Range { flags, .. } => flags & 2 != 0,
                             },
                         )
@@ -310,6 +313,7 @@ impl DataSync {
         }
         match &mut self.step {
             Step::Plain(data) => match self.operation {
+                Operation::Dirty => data.sync_dirty()?,
                 Operation::File(data_only) => data.sync(data_only)?,
                 Operation::Range {
                     offset,
