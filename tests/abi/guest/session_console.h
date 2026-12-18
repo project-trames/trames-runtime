@@ -54,6 +54,11 @@ static int screen_reserve(void *ram) {
     uint64_t size = 4096 + 3ull * screen_bytes;
     if (size > h[2]-8192-h[5] || (h[5] < LOW_RAM && size > LOW_RAM-h[5])) return 0;
     screen_area = (unsigned char *)ram + h[5];
+    // Input and event rings have independent backpressure. Zero is a
+    // legacy monitor, one means running and two requests a space wake.
+    uint32_t running = 1;
+    memcpy(screen_area + 64 * 9, &running, sizeof running);
+    memcpy(screen_area + 64 * 10, &running, sizeof running);
     h[27] = UINT64_C(0x54524d5354545931);
     h[28] = h[5];
     h[29] = screen_bytes;
@@ -180,7 +185,16 @@ static int screen_input(int *readable) {
             uint32_t tail = screen_load(index);
             char *ptr;
             unsigned size = screen_span(index, tail, &ptr);
-            if (!size) break;
+            if (!size) {
+                // Arm before rechecking head. If the consumer won the
+                // exchange its released head is now visible. Otherwise
+                // it observes the armed flag and kicks this pump.
+                unsigned wait = kind ? 10 : 9;
+                (void)screen_swap(wait, 2);
+                size = screen_span(index, tail, &ptr);
+                if (!size) break;
+                (void)screen_swap(wait, 1);
+            }
             if (!kind) {
                 int n = screen_io(ptr, size < value ? size : value, 0);
                 if (!n) { *readable = 1; break; }

@@ -5,7 +5,7 @@ use super::{time, word, DIRECT, LOW};
 use alloc::{sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{
     AtomicBool, AtomicU32,
-    Ordering::{AcqRel, Acquire, Release},
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 use trames_linux::TerminalEvent;
 use trames_shared::{IoSignal, IoSubscription, Published, Readiness};
@@ -15,6 +15,9 @@ const VERSION: u64 = 0x54524d5354545931;
 const INPUT: usize = 0;
 const OUTPUT: usize = 1;
 const EVENTS: usize = 2;
+const INPUT_WAIT: usize = 9;
+const EVENT_WAIT: usize = 10;
+const RUNNING: u32 = 1;
 static DEVICE: Published<Arc<Device>> = Published::new();
 
 pub(super) fn enabled() -> bool {
@@ -86,8 +89,31 @@ impl Device {
             self.size - offset,
         )
     }
-    fn advance(&self, index: usize, pos: u32, n: usize) {
-        self.field(index).store(pos.wrapping_add(n as u32), Release);
+    fn release_space(&self, ring: usize, next: u32) {
+        self.field(2 * ring).store(next, Release);
+        let wait = self.field(if ring == INPUT {
+            INPUT_WAIT
+        } else {
+            EVENT_WAIT
+        });
+        // A zero register identifies an older monitor that always needs
+        // a doorbell. Input consumption can stall at any byte on PTY space.
+        if wait.load(Relaxed) != 0 {
+            // The Session continues to dispatch pending terminal events
+            // independently of stdin capacity. Let it drain before waking
+            // a blocked producer, even across multiple dispatch turns.
+            if ring == EVENTS && self.field(2 * ring + 1).load(Acquire) != next {
+                return;
+            }
+            // Pair with the producer's arm and recheck even if it appeared
+            // to be running. A load-only fast path could miss its sleep.
+            if wait.swap(RUNNING, AcqRel) == RUNNING {
+                return;
+            }
+        }
+        self.kick();
+    }
+    fn kick(&self) {
         // Coalesce kicks until the monitor re-arms before inspecting queues.
         if self.field(8).swap(1, AcqRel) == 0 {
             time::notify_console();
@@ -108,7 +134,7 @@ impl Device {
         if n != 0 {
             // SAFETY: publication transfers these bytes to the sole consumer.
             unsafe { core::ptr::copy_nonoverlapping(src, bytes.as_mut_ptr(), n) }
-            self.advance(2 * ring, head, n);
+            self.release_space(ring, head.wrapping_add(n as u32));
         }
         Ok(n)
     }
@@ -140,7 +166,8 @@ impl Device {
         if n != 0 {
             // SAFETY: only the producer writes free bytes, never across wrap.
             unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, n) }
-            self.advance(3, tail, n);
+            self.field(3).store(tail.wrapping_add(n as u32), Release);
+            self.kick();
         }
         Ok(n)
     }
