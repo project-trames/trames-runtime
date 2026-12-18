@@ -146,3 +146,74 @@ fn arm_execution_returns_keep_their_pre_generic_layout() {
     assert_eq!(core::mem::size_of::<CpuFault>(), 32);
     assert_eq!(core::mem::size_of::<SliceOutcome>(), 40);
 }
+
+#[test]
+fn media_probe_keeps_logical_state_on_wait_and_hardware_state_on_real_ud() {
+    use alloc::sync::Arc;
+    use trames_execution::{
+        x86_64_native::{MediaCalls, VULKAN},
+        X86_64UserState,
+    };
+    let mut media = MediaCalls::default();
+    let mut state = X86_64UserState::for_exec(0x1fff, 0x3000);
+    state.regs.r10 = VULKAN;
+    state.regs.r11 = 1;
+    state.trap = 6;
+    let logical = (14, 7, 0xa000, 39);
+    let snapshot = |s: &X86_64UserState| (s.trap, s.error_code, s.fault_address, s.orig_rax);
+    let hardware = snapshot(&state);
+    assert!(x86_64_media_trap(&mut state, logical, media, |_| panic!())
+        .unwrap()
+        .is_none());
+    media.set(VULKAN, true);
+    let wait = Arc::new(trames_memory::PageWait::default());
+    for tail in [
+        Ok(0),
+        Err(MemoryError::Unmapped(0x2000)),
+        Err(wait.clone().fault(0x2000)),
+        Ok(0xc352540b),
+    ] {
+        let result = x86_64_media_trap(&mut state, logical, media, |at| match at {
+            0x1ffc => Ok(0x0f000000),
+            0x2000 => tail.clone(),
+            _ => panic!("unexpected fetch"),
+        });
+        assert_eq!(state.regs.rip, 0x1fff);
+        match tail {
+            Err(MemoryError::Pending(_)) => {
+                let Err(CpuFault::Memory {
+                    pc: 0x1fff,
+                    error: MemoryError::Pending(page),
+                }) = result
+                else {
+                    panic!("lost page wait")
+                };
+                assert!(Arc::ptr_eq(&page.wait, &wait));
+                assert_eq!(page.address, 0x2000);
+                assert_eq!(snapshot(&state), logical);
+                (
+                    state.trap,
+                    state.error_code,
+                    state.fault_address,
+                    state.orig_rax,
+                ) = hardware;
+            }
+            Ok(0xc352540b) => {
+                assert!(matches!(
+                    result,
+                    Ok(Some(SliceOutcome::NativeCall {
+                        pc: 0x1fff,
+                        module: VULKAN,
+                        function: 1,
+                        instructions: 0
+                    }))
+                ));
+                assert_eq!(snapshot(&state), logical);
+            }
+            _ => {
+                assert!(result.unwrap().is_none());
+                assert_eq!(snapshot(&state), hardware);
+            }
+        }
+    }
+}

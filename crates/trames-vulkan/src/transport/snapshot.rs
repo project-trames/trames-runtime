@@ -21,7 +21,59 @@ impl Snapshot<'_> {
         // Both the original poll ABI (118/119) and subscribed waits (201/202)
         // merge native writes with unsent application bytes. Even a download
         // needs the CPU image, or it could overwrite newer CPU writes.
-        matches!(op,17..=20|51|52|56|118..=120|201|202|222|223|259..=261|271)
+        matches!(op,17..=20|33|51|52|56|118..=120|201|202|216|222|223|250|259..=261|271)
+    }
+    /// Plans contain allocation-relative ranges, never pointers. For
+    /// vkCopyMemoryToImage the source is a region in the frozen command.
+    pub(super) fn planned(
+        &mut self,
+        op: u64,
+        args: &[u64; 16],
+        plan: &[u8],
+        lookup: impl Fn(u64) -> Option<Mapping>,
+    ) -> Result<(), MemoryError> {
+        use MemoryError::InvalidRange as Bad;
+        if !plan.len().is_multiple_of(32) {
+            return Err(Bad);
+        }
+        let commands = self.data.len();
+        for item in plan.chunks_exact(32) {
+            let id = word(item, 0).ok_or(Bad)?;
+            let region = word(item, 8).ok_or(Bad)?;
+            let start = word(item, 16).ok_or(Bad)?;
+            let len = word(item, 24).ok_or(Bad)?;
+            let (base, offset) = if id == 0 {
+                if op != 259 || region >= args[6] {
+                    return Err(Bad);
+                }
+                let index = region
+                    .checked_mul(104)
+                    .and_then(|n| n.checked_add(16))
+                    .ok_or(Bad)?;
+                let addr = word(
+                    &self.data[..commands],
+                    usize::try_from(index).map_err(|_| Bad)?,
+                )
+                .ok_or(Bad)?;
+                (addr, start)
+            } else {
+                let map = lookup(id).ok_or(Bad)?;
+                let at = start.checked_sub(map.offset).ok_or(Bad)?;
+                if region != 0 || at.checked_add(len).is_none_or(|end| end > map.len) {
+                    return Err(Bad);
+                }
+                (map.address, at)
+            };
+            let addr = base.checked_add(offset).ok_or(Bad)?;
+            addr.checked_add(len).ok_or(Bad)?;
+            self.array(addr, len, 1)?;
+        }
+        // Image overlays records in order. An alias into an argument array
+        // must not change the command graph between query and dispatch.
+        if commands != 0 && commands < self.data.len() {
+            self.data.rotate_left(commands);
+        }
+        Ok(())
     }
     pub(super) fn mapped_range(
         &mut self,
@@ -225,7 +277,7 @@ impl Snapshot<'_> {
             })?,
             257 => self.array(a[1], 6, 8)?,
             258 => self.array(a[7], a[8], 4)?,
-            260 => self.array(a[5], a[6], 104)?,
+            259 | 260 => self.array(a[5], a[6], 104)?,
             261 => self.array(a[7], a[8], 136)?,
             262 => self.array(a[1], a[2], 64)?,
             266 => self.rows(a[2], 1, Self::dependency)?,
@@ -436,6 +488,76 @@ mod tests {
         fn check(&self, _: u64, _: usize, _: Access) -> Result<(), MemoryError> {
             panic!()
         }
+    }
+    fn plan(words: &[u64]) -> Vec<u8> {
+        words.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+    #[test]
+    fn staging_clips_to_current_mapping_and_rejects_stale_or_malformed_plans() {
+        let mut m = Source::default();
+        // Only the requested subrange is readable. A whole map read fails.
+        m.words(408, &[12, 13]);
+        let map = Mapping {
+            address: 400,
+            offset: 64,
+            len: 32,
+        };
+        let make = || Snapshot {
+            memory: &m,
+            data: Vec::new(),
+            limit: 64,
+        };
+        let mut s = make();
+        let active = |id| (id == 3).then_some(map);
+        s.planned(51, &[0; 16], &plan(&[3, 0, 72, 16]), active)
+            .unwrap();
+        let (address, bytes, rest) = record(&s.data).unwrap();
+        assert_eq!((address, bytes.len(), rest.len()), (408, 16, 0));
+        for words in [
+            &[3, 0, 72][..],
+            &[4, 0, 72, 8],
+            &[3, 0, 63, 8],
+            &[3, 0, 80, 17],
+            &[3, 0, 72, u64::MAX],
+            &[3, 1, 72, 8],
+            &[0, 0, 72, 8],
+        ] {
+            assert_eq!(
+                make().planned(56, &[0; 16], &plan(words), active),
+                Err(MemoryError::InvalidRange)
+            );
+        }
+        let mut empty = make();
+        empty.planned(120, &[0; 16], &[], |_| panic!()).unwrap();
+        assert!(empty.data.is_empty());
+    }
+    #[test]
+    fn image_input_rows_use_frozen_regions_and_exclude_padding() {
+        let mut m = Source::default();
+        let mut region = [0; 13];
+        region[0] = 4096;
+        m.words(64, &region);
+        m.words(4104, &[22]);
+        m.words(4120, &[33]);
+        let mut s = Snapshot {
+            memory: &m,
+            data: Vec::new(),
+            limit: 256,
+        };
+        let mut a = [0; 16];
+        a[5] = 64;
+        a[6] = 1;
+        s.capture(259, &a).unwrap();
+        assert!(s.planned(259, &a, &plan(&[0, 1, 0, 8]), |_| None).is_err());
+        s.planned(259, &a, &plan(&[0, 0, 8, 8, 0, 0, 24, 8]), |_| None)
+            .unwrap();
+        let (first, _, tail) = record(&s.data).unwrap();
+        let (second, _, tail) = record(tail).unwrap();
+        let (command, header, tail) = record(tail).unwrap();
+        assert_eq!(
+            (first, second, command, word(header, 0), tail.len()),
+            (4104, 4120, 64, Some(4096), 0)
+        );
     }
     #[test]
     fn timeline_poll_and_notifications_preserve_the_cpu_side_of_coherent_mappings() {

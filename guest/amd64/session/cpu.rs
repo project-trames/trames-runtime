@@ -31,9 +31,8 @@ pub(super) fn media_selectors(state: &X86_64UserState) -> (u64, u64) {
     (state.regs.r10, state.regs.r11)
 }
 pub(super) fn media_slot(view: &MappingRead<'_>, pc: u64) -> Result<bool, MemoryError> {
-    use trames_execution::x86_64_native;
     use trames_memory::CpuMemory;
-    Ok(x86_64_native::matches_bytes(pc, &x86_64_native::INSTRUCTION.to_le_bytes(), |at| view.fetch_u32(at)))
+    trames_engine::x86_64_media_slot(pc, |at| view.fetch_u32(at))
 }
 pub(super) fn initial_state(pc: u64, sp: u64) -> X86_64UserState {
     let mut state = X86_64UserState::for_exec(pc, sp);

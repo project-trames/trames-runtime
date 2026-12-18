@@ -495,32 +495,15 @@ impl Executor {
                     }
                     return Ok(Outcome::Syscall { instructions: 0 });
                 }
-                // Only an enabled media selector and the exact UD2/TR slot
-                // become a native call. Resource/stub authorization is still
-                // owned by Runtime before effects; ordinary UD2 remains #UD.
-                if state.trap == 6
-                    && media.accepts(&state.regs)
-                    && trames_x86_64::native::matches_bytes(
-                        state.regs.rip,
-                        &trames_x86_64::native::INSTRUCTION.to_le_bytes(),
-                        |at| memory.fetch_u32(at),
-                    )
+                if let Some(call) =
+                    trames_engine::x86_64_media_trap(state, logical_fault, media, |at| {
+                        memory.fetch_u32(at)
+                    })?
                 {
-                    (
-                        state.trap,
-                        state.error_code,
-                        state.fault_address,
-                        state.orig_rax,
-                    ) = logical_fault;
                     if self.assignment {
                         self.budget = guard.take().map(|guard| (end, guard));
                     }
-                    return Ok(Outcome::NativeCall {
-                        instructions: 0,
-                        pc: state.regs.rip,
-                        module: state.regs.r10,
-                        function: state.regs.r11,
-                    });
+                    return Ok(call);
                 }
                 match classify_exception(state, self.machine.debug_status()) {
                     Some(Exception::PageFault { address, access }) => {

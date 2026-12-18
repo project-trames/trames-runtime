@@ -28,24 +28,22 @@ pub fn matches_bytes<E>(
     address: u64,
     expected: &[u8],
     mut fetch: impl FnMut(u64) -> Result<u32, E>,
-) -> bool {
+) -> Result<bool, E> {
     let mut done = 0;
     while done < expected.len() {
         let Some(at) = address.checked_add(done as u64) else {
-            return false;
+            return Ok(false);
         };
-        let Ok(word) = fetch(at & !3) else {
-            return false;
-        };
+        let word = fetch(at & !3)?;
         let bytes = word.to_le_bytes();
         let offset = (at & 3) as usize;
         let count = (4 - offset).min(expected.len() - done);
         if bytes[offset..offset + count] != expected[done..done + count] {
-            return false;
+            return Ok(false);
         }
         done += count;
     }
-    true
+    Ok(true)
 }
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MediaCalls(u8);
@@ -130,5 +128,37 @@ mod tests {
         regs.rdx = original.rdx;
         regs.rip = original.rip;
         assert_eq!(regs, original);
+    }
+    #[test]
+    fn matches_bytes_propagates_fetch_errors_and_handles_unaligned_spans() {
+        let mut bytes = [0u8; 32];
+        let stub = stub(VULKAN as u32, 1);
+        bytes[5..5 + stub.len()].copy_from_slice(&stub);
+        let read = |at: u64| -> Result<u32, &'static str> {
+            let i = usize::try_from(at).map_err(|_| "oob")?;
+            let slice = bytes.get(i..i + 4).ok_or("oob")?;
+            Ok(u32::from_le_bytes(slice.try_into().unwrap()))
+        };
+        assert_eq!(matches_bytes(5, &stub, read), Ok(true));
+        assert_eq!(matches_bytes(6, &stub, read), Ok(false));
+        assert_eq!(
+            matches_bytes(u64::MAX - 2, &[0x41, 0xba, 0x06, 0x00], |_| Ok::<
+                _,
+                &'static str,
+            >(
+                u32::from_le_bytes([0, 0x41, 0xba, 0x06])
+            )),
+            Ok(false)
+        );
+        assert_eq!(
+            matches_bytes(5, &stub, |at| {
+                if at == 16 {
+                    Err("pending")
+                } else {
+                    read(at)
+                }
+            }),
+            Err("pending")
+        );
     }
 }

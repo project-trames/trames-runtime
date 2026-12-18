@@ -972,8 +972,7 @@ impl<C: Cpu> Kernel<C> {
             if !accelerated(p, trames_audio::AUXV_KEY, trames_audio::PROFILE) {
                 return Err(trames_accel::native::Error::InvalidEntry);
             }
-            self.native
-                .authorize_stateful(&p.memory, pc, module, function)?;
+            crate::profile::authorize_native(&mut self.native, &p.memory, pc, module, function)?;
             let value = crate::devices::audio(
                 &p.audio_context(),
                 Some(&p.linux.vfs.native_events()),
@@ -992,8 +991,7 @@ impl<C: Cpu> Kernel<C> {
             if !accelerated(p, trames_video::AUXV_KEY, trames_video::PROFILE) {
                 return Err(trames_accel::native::Error::InvalidEntry);
             }
-            self.native
-                .authorize_stateful(&p.memory, pc, module, function)?;
+            crate::profile::authorize_native(&mut self.native, &p.memory, pc, module, function)?;
             let images = p.linux.vfs.image_fds();
             let value = crate::devices::video(
                 &p.video_context(),
@@ -1019,8 +1017,7 @@ impl<C: Cpu> Kernel<C> {
         if !accelerated(p, trames_vulkan::AUXV_KEY, trames_vulkan::PROFILE) {
             return Err(trames_accel::native::Error::InvalidEntry);
         }
-        self.native
-            .authorize_stateful(&p.memory, pc, module, function)?;
+        crate::profile::authorize_native(&mut self.native, &p.memory, pc, module, function)?;
         let backend = self.gpu_context(p);
         let call = backend
             .prepare(&p.memory, a[0], a[1], a[2])
@@ -1876,7 +1873,7 @@ impl<C: Cpu> Kernel<C> {
         p.linux.vfs.log(
             4,
             &format!(
-                "pid={pid} tgid={} {fault} comm={:?}",
+                "pid={pid} tgid={} {fault} disposition=fatal comm={:?}",
                 p.tgid,
                 String::from_utf8_lossy(&p.linux.command_name.get())
             ),
@@ -3835,9 +3832,12 @@ impl<C: Cpu> Kernel<C> {
                 }
                 match result {
                     Ok(Some(value)) => {
-                        p.cpu.set_syscall_result(value.value);
-                        crate::profile::restore_argument(&mut p.cpu, 1, u64::from(value.fallback));
-                        p.cpu.set_pc(pc + 4);
+                        crate::profile::complete_native(
+                            &mut p.cpu,
+                            pc,
+                            value.value,
+                            value.fallback,
+                        );
                         self.instructions += 1;
                         immediate_return = true;
                     }
@@ -3848,12 +3848,7 @@ impl<C: Cpu> Kernel<C> {
                             Error::Memory(error) => trames_engine::CpuFault::Memory { pc, error },
                             Error::InvalidEntry | Error::Checkpoint => {
                                 p.linux.vfs.log(4, &format!("pid={id} NativeCall rejected module={module:#x} function={function} pc={pc:#x} comm={:?}", String::from_utf8_lossy(&p.linux.command_name.get())));
-                                trames_engine::CpuFault::Trap {
-                                    pc,
-                                    instruction: trames_accel::native::INSTRUCTION,
-                                    signal: 4,
-                                    code: 1,
-                                }
+                                crate::profile::rejected_native(&mut p.cpu, pc)
                             }
                         };
                         self.synchronous_fault(id, p, &fault);
@@ -4865,7 +4860,7 @@ impl<C: Cpu> Kernel<C> {
             p.linux.vfs.log(
                 4,
                 &format!(
-                    "pid={} tgid={} {fault} comm={:?}",
+                    "pid={} tgid={} {fault} disposition=fatal comm={:?}",
                     done.pid,
                     p.tgid,
                     String::from_utf8_lossy(&p.linux.command_name.get())

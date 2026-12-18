@@ -111,6 +111,7 @@ impl Device for Connector {
             fences: fences::Facts::new(p.args[1]),
             device: self.clone(),
             id: p.context,
+            plans: p.args[0] & MAPPING_PLAN != 0,
             devices: Catalog::new(Default::default()),
         }))))
     }
@@ -121,6 +122,7 @@ struct Memory {
     active: CatalogMap<u64, Mapping>,
 }
 struct Session {
+    plans: bool,
     devices: Catalog<CatalogMap<u64, Memory>>,
     device: Connector,
     fences: fences::Facts,
@@ -130,12 +132,40 @@ impl Session {
     fn bell(&self) -> &Bell {
         &self.device.bells[self.id as usize % 64]
     }
-    fn mappings(&self, s: &mut Snapshot<'_>, op: u64, a: &[u64; 16]) -> Result<(), MemoryError> {
+    fn mappings(
+        &self,
+        s: &mut Snapshot<'_>,
+        op: u64,
+        a: &[u64; 16],
+        metrics: &mut TransferMetrics,
+    ) -> Result<(), MemoryError> {
         if !Snapshot::uses_mappings(op) {
             return Ok(());
         }
         self.devices.with_snapshot(|devices| {
-            let Some(mem) = devices.get(&a[0]) else {
+            let memory = devices.get(&a[0]);
+            if self.plans
+                && !matches!(op, 17..=20)
+                && (op == 259 || memory.is_some_and(|mem| !mem.active.is_empty()))
+            {
+                let mut p = Packet::new(PLAN, self.id, 0);
+                p.operation = op;
+                p.args = *a;
+                p.input = s.data.len() as u64;
+                metrics.upload_bytes += p.input;
+                let plan = self
+                    .device
+                    .channel
+                    .exchange(&mut p, &s.data)
+                    .map_err(|_| MemoryError::InvalidRange)?;
+                metrics.download_bytes += plan.len() as u64;
+                if p.status == DONE && p.value == 0 {
+                    return s.planned(op, a, &plan, |id| memory?.active.get(&id).copied());
+                }
+                // Query has no side effects. Malformed commands and monitors
+                // without a usable plan retain normal driver error handling.
+            }
+            let Some(mem) = memory else {
                 return Ok(());
             };
             if op == 17 {
@@ -149,7 +179,7 @@ impl Session {
                 if let Some(map) = mem.active.get(&a[1]) {
                     s.mapped_range(*map, op, a)?;
                 }
-            } else {
+            } else if !matches!(op, 33 | 216 | 250) || self.plans {
                 for (_, map) in &mem.active {
                     s.mapped_range(*map, op, a)?;
                 }
@@ -232,7 +262,7 @@ impl Graph for Remote {
         if let Some(value) = self.0.fences.local(r.operation, &r.args, &snapshot.data) {
             return Ok(Submission::Complete(value));
         }
-        match self.0.mappings(&mut snapshot, r.operation, &r.args) {
+        match self.0.mappings(&mut snapshot, r.operation, &r.args, r.metrics) {
             Err(MemoryError::InvalidRange) => return Ok(Submission::Complete(OOM)),
             result => result?,
         }
@@ -410,7 +440,8 @@ impl Job for Ticket {
             limit: self.session.device.channel.capacity(),
             data: Vec::new(),
         };
-        self.session.mappings(&mut snapshot, self.op, &self.args)?;
+        self.session
+            .mappings(&mut snapshot, self.op, &self.args, metrics)?;
         // An input page fault must not consume the only completion wake.
         self.observed.store(generation, Ordering::Release);
         p.input = snapshot.data.len() as u64;

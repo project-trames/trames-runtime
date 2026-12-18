@@ -54,6 +54,14 @@ int main(void) {
     VK(34,dev,family,2,PTR(&pool));
     VK(36,dev,pool,PTR(&cmd));
     VK(48,dev,0,PTR(&fence));
+    // Keep a second live allocation inaccessible. Reading it for any queue
+    // submit, completion poll or download would fault before reaching Vulkan.
+    word idle=0;
+    long guard=six(222,0,4096,3,0x22,-1,0);
+    check(guard>0);
+    VK(14,dev,4096,type,PTR(&idle));
+    VK(17,dev,idle,0,4096,(word)guard);
+    check(!call(226,guard,4096,0));
     for (unsigned round=0;round<8;round++) {
         if (round) {
             VK(50,dev,fence);
@@ -73,7 +81,11 @@ int main(void) {
         tape[n++]=FRAME(39,2); tape[n++]=dev; tape[n++]=cmd;
         VK(277,dev,cmd,PTR(tape),n);
         word submit[7]={0,0,0,PTR(&cmd),1,0,0};
-        VK(56,dev,queue,PTR(submit),1,fence);
+        if (round==5) {
+            VK(52,dev,queue,PTR(&cmd),1,fence);
+        } else {
+            VK(56,dev,queue,PTR(submit),1,fence);
+        }
         if (bridge & 2) {
             VK(201,dev,PTR(&fence),1,1,5000000000ul);
         } else {
@@ -89,12 +101,18 @@ int main(void) {
         }
         VK(51,dev,fence);
         if (round<=4) {
-            // First mapping is larger than the window. Later mappings
-            // cover just the buffer and remain live across submissions.
-            VK(17,dev,memory,0,round ? req[0] : ~0ul,PTR(mapped));
+            // Also protect a disjoint page in the very same allocation.
+            // Only the buffer binding can participate in rounds 5 through 7.
+            VK(17,dev,memory,0,round && round<4 ? req[0] : ~0ul,PTR(mapped));
+            if (round==4 && req[0]<=sizeof mapped-4096)
+                check(!call(226,&mapped[31744],4096,0));
         }
         for (unsigned i=0;i<FILLS;i++) check(mapped[i]==seed+i);
         if (!round) mapped[32767]=0xdecafbad;
+        if (round==7 && req[0]<=sizeof mapped-4096) {
+            check(!call(226,&mapped[31744],4096,3));
+            check(mapped[32767]==0xdecafbad);
+        }
         if (round<4 || round==7) VK(18,dev,memory);
         if (!round) {
             VK(17,dev,memory,0,~0ul,PTR(mapped));
@@ -102,6 +120,10 @@ int main(void) {
             VK(18,dev,memory);
         }
     }
+    check(!call(226,guard,4096,3));
+    VK(18,dev,idle);
+    VK(15,dev,idle);
+    check(!call(215,guard,4096,0));
     VK(49,dev,fence);
     VK(35,dev,pool);
     VK(28,dev,pipeline);

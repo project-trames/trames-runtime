@@ -17,8 +17,11 @@ def main():
     cli.add_argument('kernel', type=Path)
     cli.add_argument('image', type=Path)
     cli.add_argument('--monitor', type=Path)
-    cli.add_argument('--wayland', choices=('shm', 'vulkan'),
-                     help='exercise an XDG window with the monitor display grant')
+    mode = cli.add_mutually_exclusive_group()
+    mode.add_argument('--entry', action='store_true',
+                      help='exercise concurrent executable reads, split stubs and SIGILL')
+    mode.add_argument('--wayland', choices=('shm', 'vulkan'),
+                      help='exercise an XDG window with the monitor display grant')
     cli.add_argument('--memory-mib', type=int, default=512)
     args = cli.parse_args()
     with args.kernel.open('rb') as f:
@@ -27,6 +30,8 @@ def main():
         cli.error('expected an amd64 or AArch64 Session kernel')
     name = {None: 'session_gpu', 'shm': 'session_wayland',
             'vulkan': 'session_wayland_gpu'}[args.wayland]
+    if args.entry:
+        name = 'session_gpu_entry'
     with tempfile.TemporaryDirectory() as tmp:
         probe, = build_probes(Path(tmp), machine == 62, [name])
         image = pack(args.kernel, probe.read_bytes(), args.memory_mib << 20)
@@ -53,7 +58,7 @@ def main():
             raise SystemExit('incomplete Wayland scene or wrong SHM pixels')
     elif 'DISPLAY frames=' in result.stdout:
         raise SystemExit('unexpected display grant')
-    count = gpu if args.wayland else 8
+    count = gpu if args.wayland or args.entry else 8
     if not re.search(rf'^GPU exits=\d+ submit={count} tapes={count} polls=\d+ upload=\d+ download=\d+ lost=0$',
                      result.stdout, re.M):
         raise SystemExit('incomplete device report')

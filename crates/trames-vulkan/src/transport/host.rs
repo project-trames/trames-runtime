@@ -331,6 +331,7 @@ impl Service {
                 };
             self.bindings.lock().unwrap().insert(id, entry);
             p.context = id;
+            p.args[0] = MAPPING_PLAN;
             p.finish(0);
             return;
         }
@@ -359,6 +360,18 @@ impl Service {
         }
         self.uploads.fetch_add(p.input, Ordering::Relaxed);
         match p.action {
+            PLAN => {
+                // The caller holds its ordinary device lease. No graph lock,
+                // borrowed memory or job registration crosses this return.
+                let call = binding.context.prepare_arguments(p.operation, Some(p.args));
+                if let Some(plan) = call.mapping_inputs(&image, image.capacity) {
+                    image.output = plan;
+                    p.finish(0);
+                } else {
+                    // Leave error selection to the actual Vulkan operation.
+                    p.finish(UNSUPPORTED);
+                }
+            }
             CALL => {
                 let op = p.operation;
                 // No platform handles, host imports or display capability

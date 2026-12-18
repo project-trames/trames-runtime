@@ -23,6 +23,7 @@ mod completion;
 mod compute;
 mod core_commands;
 mod recording;
+mod staging;
 use recording::Recorder;
 mod object_cell;
 use object_cell::ObjectCell;
@@ -501,6 +502,14 @@ struct SubmitResources {
     semaphores: Vec<(u64, Arc<Object>)>,
     states: BTreeMap<u64, u8>,
     timeline_completion: Vec<(Arc<Object>, u64)>,
+}
+struct CapturedResources {
+    commands: Vec<Arc<Object>>,
+    descriptor_sets: Vec<Arc<Object>>,
+    coherent_scope: coherent::Scope,
+    resources: Vec<Arc<Object>>,
+    resource_ids: std::collections::HashSet<usize>,
+    capture: Option<summary::Holds>,
 }
 struct Submission {
     fence: Arc<Object>,
@@ -1030,33 +1039,13 @@ impl Backend {
         }
         Ok(())
     }
-    fn submit_native(
+    // Both device admission and transport planning must see the same current
+    // descriptor snapshots, secondary commands and device-address bindings.
+    fn capture_resources(
         &mut self,
-        m: &mut impl CpuMemory,
-        fence_id: u64,
-        dev: Arc<Device>,
-        resources: SubmitResources,
-        native_submit: impl FnOnce(vk::Fence) -> std::result::Result<(), vk::Result>,
-    ) -> Result<()> {
-        let SubmitResources {
-            commands,
-            semaphores,
-            states,
-            timeline_completion,
-        } = resources;
-        let fence = if fence_id != 0 {
-            let f = self.object(fence_id, Kind::Fence)?;
-            if f.acquisition.borrow().is_some()
-                || Self::fence_ready(&f)?
-                || f.pending_submissions.get() != 0
-            {
-                return invalid();
-            }
-            f
-        } else {
-            self.submission_fence(dev.clone())?
-        };
-        let mut extra: Vec<_> = semaphores.iter().map(|(_, s)| s.clone()).collect();
+        commands: Vec<Arc<Object>>,
+        mut extra: Vec<Arc<Object>>,
+    ) -> CapturedResources {
         self.address_resources.retain(|_, weak| {
             if let Some(resource) = weak.upgrade() {
                 extra.push(resource);
@@ -1098,6 +1087,52 @@ impl Backend {
                 summary::binding_scope(object, &mut coherent_scope);
             }
         }
+        CapturedResources {
+            commands,
+            descriptor_sets,
+            coherent_scope,
+            resources,
+            resource_ids,
+            capture,
+        }
+    }
+    fn submit_native(
+        &mut self,
+        m: &mut impl CpuMemory,
+        fence_id: u64,
+        dev: Arc<Device>,
+        resources: SubmitResources,
+        native_submit: impl FnOnce(vk::Fence) -> std::result::Result<(), vk::Result>,
+    ) -> Result<()> {
+        let SubmitResources {
+            commands,
+            semaphores,
+            states,
+            timeline_completion,
+        } = resources;
+        let fence = if fence_id != 0 {
+            let f = self.object(fence_id, Kind::Fence)?;
+            if f.acquisition.borrow().is_some()
+                || Self::fence_ready(&f)?
+                || f.pending_submissions.get() != 0
+            {
+                return invalid();
+            }
+            f
+        } else {
+            self.submission_fence(dev.clone())?
+        };
+        let CapturedResources {
+            commands,
+            descriptor_sets,
+            coherent_scope,
+            resources,
+            resource_ids,
+            capture,
+        } = self.capture_resources(
+            commands,
+            semaphores.iter().map(|(_, s)| s.clone()).collect(),
+        );
         self.coherent_sync_scope(m, &coherent_scope, true)?;
         native_submit(vk::Fence::from_raw(fence.raw))?;
         for c in &commands {

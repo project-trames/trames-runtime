@@ -36,6 +36,9 @@ const CANCEL: u64 = 4;
 const CLOSE: u64 = 5;
 const DRAIN: u64 = 6;
 const DISPLAY: u64 = 7;
+// OPEN advertises this optional query. Older monitors keep the full-image ABI.
+const PLAN: u64 = 8;
+const MAPPING_PLAN: u64 = 1;
 const RECEIVING: u64 = 3;
 const DONE: u64 = 1;
 const PENDING: u64 = 2;

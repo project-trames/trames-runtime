@@ -205,6 +205,59 @@ impl Backend {
         }
         (out.subresource_layout, size.size)
     }
+    fn image_packing(
+        &self,
+        image: &Object,
+        s: ImageShape,
+        x: &[u64],
+        flags: u64,
+    ) -> Result<(vk::ImageSubresourceLayers, Packing)> {
+        let sub = checked_region(s, &x[3..7], &x[7..10], &x[10..13])?;
+        let packing = if flags & 1 != 0 {
+            let (_, size) = self.host_layout(
+                image,
+                vk::ImageSubresource::default()
+                    .aspect_mask(sub.aspect_mask)
+                    .mip_level(sub.mip_level)
+                    .array_layer(sub.base_array_layer),
+            );
+            let row = size
+                .checked_mul(sub.layer_count as u64)
+                .ok_or(Failure::Vk(vk::Result::ERROR_OUT_OF_HOST_MEMORY))?;
+            Packing {
+                row,
+                rows: 1,
+                slices: 1,
+                pitch: row,
+                slice: row,
+            }
+        } else {
+            Packing::new(s, x)?
+        };
+        Ok((sub, packing))
+    }
+    pub(in crate::backend) fn image_inputs(
+        &self,
+        m: &impl CpuMemory,
+        a: [u64; 16],
+        image: &Arc<Object>,
+        mut emit: impl FnMut(u64, u64, u64) -> Result<()>,
+    ) -> Result<()> {
+        let dev = self.device(a[0])?;
+        if dev.compute_features & compute::HOST_IMAGE_COPY == 0
+            || image.flags & vk::ImageUsageFlags::HOST_TRANSFER_EXT.as_raw() == 0
+            || a[4] & !1 != 0
+        {
+            return unsupported();
+        }
+        let s = shape(image)?;
+        let wire = words64(m, a[5], bounded(a[6], 256)? * 13)?;
+        for (i, x) in wire.chunks_exact(13).enumerate() {
+            let (_, packing) = self.image_packing(image, s, x, a[4])?;
+            packing.spans(|offset, _, len| emit(i as u64, offset, len as u64))?;
+        }
+        Ok(())
+    }
     pub(in crate::backend) fn host_image_call(
         &mut self,
         m: &mut impl CpuMemory,
@@ -297,28 +350,7 @@ impl Backend {
         }
         let wire = words64(m, a[5], bounded(a[6], 256)? * 13)?;
         for x in wire.chunks_exact(13) {
-            let sub = checked_region(s, &x[3..7], &x[7..10], &x[10..13])?;
-            let packing = if a[4] & 1 != 0 {
-                let (_, size) = self.host_layout(
-                    &image,
-                    vk::ImageSubresource::default()
-                        .aspect_mask(sub.aspect_mask)
-                        .mip_level(sub.mip_level)
-                        .array_layer(sub.base_array_layer),
-                );
-                let row = size
-                    .checked_mul(sub.layer_count as u64)
-                    .ok_or(Failure::Vk(vk::Result::ERROR_OUT_OF_HOST_MEMORY))?;
-                Packing {
-                    row,
-                    rows: 1,
-                    slices: 1,
-                    pitch: row,
-                    slice: row,
-                }
-            } else {
-                Packing::new(s, x)?
-            };
+            let (sub, packing) = self.image_packing(&image, s, x, a[4])?;
             let mut bytes = scratch(packing.size())?;
             let address = |offset: u64| {
                 x[0].checked_add(offset)

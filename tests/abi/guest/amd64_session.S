@@ -17,6 +17,8 @@ _start:
     je execute
     cmp al, 'i'
     je illegal
+    cmp al, 'u'
+    je recover_illegal
     cmp al, 't'
     je breakpoint
     cmp al, 'd'
@@ -226,6 +228,60 @@ write:
     jmp fail
 illegal:
     ud2
+// A JIT can use a real #UD as a recoverable trap. Exercise an unaligned
+// UD2 across two RX pages and require a second delivery after sigreturn.
+recover_illegal:
+    mov edi, 4
+    lea rsi, [rip+ill_action]
+    xor edx, edx
+    mov r10d, 8
+    mov eax, 13
+    syscall
+    test rax, rax
+    jne fail
+    xor edi, edi
+    mov esi, 8192
+    mov edx, 3
+    mov r10d, 0x22
+    mov r8, -1
+    xor r9d, r9d
+    mov eax, 9
+    syscall
+    test rax, rax
+    js fail
+    mov rdi, rax
+    lea r12, [rax+4095]
+    mov word ptr [r12], 0x0b0f
+    mov byte ptr [r12+2], 0xc3
+    mov edx, 5
+    mov eax, 10
+    syscall
+    test rax, rax
+    jne fail
+    call r12
+    call r12
+    cmp byte ptr [rip+seen], 2
+    jne fail
+    xor edi, edi
+    jmp done
+ill_handler:
+    cmp edi, 4
+    jne fail
+    cmp dword ptr [rsi], 4
+    jne fail
+    cmp dword ptr [rsi+8], 2       // ILL_ILLOPN
+    jne fail
+    cmp [rsi+16], r12              // si_addr
+    jne fail
+    cmp [rdx+168], r12             // uc_mcontext.gregs[REG_RIP]
+    jne fail
+    cmp qword ptr [rdx+192], 0     // REG_ERR
+    jne fail
+    cmp qword ptr [rdx+200], 6     // REG_TRAPNO
+    jne fail
+    add qword ptr [rdx+168], 2
+    inc byte ptr [rip+seen]
+    ret
 breakpoint:
     int3
     jmp fail
@@ -241,6 +297,8 @@ done:
 .data
 action:
     .quad handler, 0x04000000, restorer, 0
+ill_action:
+    .quad ill_handler, 0x04000004, restorer, 0
 first:
     .long 111
 second:

@@ -1426,3 +1426,75 @@ fn hardware_windows_buffers_preserve_native_memory_types_and_map_bar() {
         ok(&mut b, &mut m, 12, &[device, buffer]);
     }
 }
+
+#[test]
+#[ignore = "requires a native Vulkan coherent-memory driver"]
+fn hardware_mapping_plans_follow_recording_lifetime_and_pending_readback() {
+    let (mut b, mut m, _) = setup();
+    let (dev, queue, family) = (b.device_id, b.queue_id, b.family as u64);
+    let (buf, mem, _) = host_buffer_memory(&mut b, &mut m, 4096, false);
+    m.map(0x6000, 4096, Permissions::RW).unwrap();
+    ok(&mut b, &mut m, 17, &[dev, mem, 0, 4096, 0x6000]);
+    ok(&mut b, &mut m, 34, &[dev, family, 2, OUT]);
+    let pool = word(&m);
+    ok(&mut b, &mut m, 36, &[dev, pool, OUT, 0]);
+    let command = word(&m);
+    ok(&mut b, &mut m, 38, &[dev, command, 0]);
+    ok(
+        &mut b,
+        &mut m,
+        46,
+        &[dev, command, buf, 0, 4096, 0x51515151],
+    );
+    ok(
+        &mut b,
+        &mut m,
+        44,
+        &[dev, command, 4096, 16384, 4096, 8192, 0, 0, 6],
+    );
+    ok(&mut b, &mut m, 39, &[dev, command]);
+    wire(&mut m, 0x4000, &[command, 1]);
+    wire(&mut m, 0x4100, &[0, 0, 0, 0x4000, 1, 0, 0, 0, 0]);
+    let mut args = [0; 16];
+    args[..4].copy_from_slice(&[dev, queue, 0x4100, 1]);
+    let expected: Vec<_> = [mem, 0, 0, 4096]
+        .into_iter()
+        .flat_map(u64::to_le_bytes)
+        .collect();
+    for op in [52, 56, 120, 271] {
+        let mut a = args;
+        if op == 52 {
+            a[2] = 0x4000;
+        }
+        assert_eq!(b.mapping_inputs(&m, op, a, 31), None);
+        assert_eq!(b.mapping_inputs(&m, op, a, 32).unwrap(), expected);
+    }
+    assert!(b.submissions.is_empty());
+    assert!(b.mapping_inputs(&m, 51, args, 32).unwrap().is_empty());
+    ok(&mut b, &mut m, 56, &args[..4]);
+    for op in [51, 119, 201, 202, 222] {
+        assert_eq!(b.mapping_inputs(&m, op, args, 32).unwrap(), expected);
+    }
+    assert_eq!(b.submissions.len(), 1);
+    let raw = b.submissions[0].fence.raw;
+    unsafe {
+        b.device.as_ref().unwrap().native.wait_for_fences(
+            &[vk::Fence::from_raw(raw)],
+            true,
+            10_000_000_000,
+        )
+    }
+    .unwrap();
+    b.collect();
+    b.coherent_download(&mut m).unwrap();
+    assert_eq!(read32(&m, 0x6000).unwrap(), 0x51515151);
+    assert!(b.mapping_inputs(&m, 51, args, 32).unwrap().is_empty());
+    ok(&mut b, &mut m, 40, &[dev, command, 0]);
+    ok(&mut b, &mut m, 38, &[dev, command, 0]);
+    ok(&mut b, &mut m, 39, &[dev, command]);
+    assert!(b.mapping_inputs(&m, 56, args, 32).unwrap().is_empty());
+    ok(&mut b, &mut m, 18, &[dev, mem]);
+    ok(&mut b, &mut m, 35, &[dev, pool]);
+    ok(&mut b, &mut m, 12, &[dev, buf]);
+    ok(&mut b, &mut m, 15, &[dev, mem]);
+}

@@ -79,6 +79,17 @@ pub struct PreparedCall<'a> {
     arguments: Option<[u64; 16]>,
 }
 impl PreparedCall<'_> {
+    #[cfg(not(target_os = "none"))]
+    pub(crate) fn mapping_inputs(&self, memory: &impl CpuMemory, limit: usize) -> Option<Vec<u8>> {
+        let args = self.arguments?;
+        let mut lease = self.lock();
+        lease
+            .backend
+            .as_mut()?
+            .0
+            .mapping_inputs(memory, self.operation, args, limit)
+    }
+
     pub fn try_recording(&self, memory: &mut impl CpuMemory) -> RecordingAdmission {
         let Some(args) = self.arguments else {
             return RecordingAdmission::Fallback;

@@ -209,7 +209,8 @@ pub(super) enum Event<C: Cpu> {
     #[cfg(all(test, trames_interpreter_conformance))]
     Idle,
 }
-pub(super) fn native_fault(
+pub(super) fn native_fault<C: Cpu>(
+    cpu: &mut C,
     error: trames_accel::native::Error,
     pc: u64,
     module: u64,
@@ -220,12 +221,7 @@ pub(super) fn native_fault(
         trames_accel::native::Error::Memory(error) => trames_engine::CpuFault::Memory { pc, error },
         trames_accel::native::Error::InvalidEntry => {
             *rejected = Some((pc, module, function));
-            trames_engine::CpuFault::Trap {
-                pc,
-                instruction: crate::profile::NATIVE_INSTRUCTION,
-                signal: 4,
-                code: 1,
-            }
+            crate::profile::rejected_native(cpu, pc)
         }
         trames_accel::native::Error::Checkpoint => {
             unreachable!("native checkpoint handled before fault delivery")
@@ -1059,7 +1055,7 @@ impl<C: Cpu> Starter<C> {
                                     }
                                     crate::gpu::Attempt::Complete(Err(error)) => {
                                         gpu_stats.native_error(call.pc, call.operation, &error);
-                                        let fault = native_fault(error, call.pc, trames_vulkan::PROFILE, 1, &mut rejected_native);
+                                        let fault = native_fault(&mut work.cpu, error, call.pc, trames_vulkan::PROFILE, 1, &mut rejected_native);
                                         if let Some(result) = resolve_fault(work.syscalls.as_ref(), fault, &mut parked, &mut fatal_fault) {
                                             break result;
                                         }
@@ -1496,7 +1492,7 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                         if *module == trames_vulkan::PROFILE {
                                             gpu_stats.native_error(*pc, args[0], &error);
                                         }
-                                        let fault = native_fault(error, *pc, *module, *function, &mut rejected_native);
+                                        let fault = native_fault(&mut work.cpu, error, *pc, *module, *function, &mut rejected_native);
                                         if let Some(result) = resolve_fault(work.syscalls.as_ref(), fault, &mut parked, &mut fatal_fault) {
                                             break result;
                                         }

@@ -63,7 +63,8 @@ def amd64_probes(directory):
     root = sized(b'probe') + struct.pack('<QQQqQ', 0o755, 0, 0, 0, 1) + sized(binary)
     probes = [('kernel-read', 'r', 139), ('kernel-write', 'w', 139), ('kernel-exec', 'x', 139),
               ('unmapped', 'm', 139), ('ro', 'p', 139), ('nx', 'n', 139), ('ud2', 'i', 132),
-              ('int3', 't', 133), ('divide', 'd', 136), ('preempt-fp', 's', 0)]
+              ('ud2-resume', 'u', 0), ('int3', 't', 133), ('divide', 'd', 136),
+              ('preempt-fp', 's', 0)]
     return root, [(name, ['/probe', arg], b'', b'', b'', code) for name, arg, code in probes]
 
 

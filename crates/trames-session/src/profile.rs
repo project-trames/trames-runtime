@@ -279,7 +279,37 @@ pub(crate) fn authorize_native(
     }
 }
 
+/// A candidate which failed final stub validation still executed the
+/// architectural illegal instruction. Only restore exception metadata on
+/// permanent rejection, never on a retry or an accepted native operation.
 #[cfg(not(feature = "guest-amd64"))]
-pub(crate) const NATIVE_INSTRUCTION: u32 = trames_accel::native::INSTRUCTION;
+pub(crate) fn rejected_native<C: Cpu>(_: &mut C, pc: u64) -> CpuFault {
+    CpuFault::Trap {
+        pc,
+        instruction: trames_accel::native::INSTRUCTION,
+        signal: 4,
+        code: 1,
+    }
+}
+
 #[cfg(feature = "guest-amd64")]
-pub(crate) const NATIVE_INSTRUCTION: u32 = trames_accel::native::AMD64_INSTRUCTION;
+pub(crate) fn rejected_native<C: Cpu>(cpu: &mut C, pc: u64) -> CpuFault {
+    use trames_kernel::signal::x86_64::{classify_exception, Exception};
+    let mut state = cpu.architectural_state();
+    state.regs.rip = pc;
+    state.trap = 6;
+    state.error_code = 0;
+    state.orig_rax = u64::MAX;
+    let Some(Exception::Signal(fault)) = classify_exception(&state, 0) else {
+        unreachable!("invalid opcode always delivers a signal");
+    };
+    cpu.restore_architectural_state(&state);
+    CpuFault::Exception(trames_execution::X86_64Exception {
+        pc,
+        vector: state.trap as u32,
+        error_code: state.error_code,
+        address: Some(fault.address),
+        signal: fault.signal,
+        code: fault.code,
+    })
+}

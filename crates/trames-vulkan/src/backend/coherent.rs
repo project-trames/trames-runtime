@@ -44,7 +44,7 @@ impl Builder {
     }
 }
 impl Scope {
-    fn map(&self) -> &Ranges {
+    pub(super) fn map(&self) -> &Ranges {
         self.0.as_deref().unwrap_or(&EMPTY_SCOPE)
     }
     fn map_mut(&mut self) -> &mut Ranges {
@@ -466,6 +466,13 @@ pub(super) fn synchronize(
     }
     Ok(metrics)
 }
+impl Mapping {
+    pub(super) fn intersection(&self, start: u64, end: u64) -> Option<(u64, u64)> {
+        let start = start.max(self.offset);
+        let end = end.min(self.offset + self.size);
+        (start < end).then(|| (start, end - start))
+    }
+}
 impl Backend {
     pub(super) fn record_transfer(&mut self, t: TransferMetrics) {
         self.transfers.merge(t);
@@ -488,12 +495,10 @@ impl Backend {
                 let Some(map) = self.mappings.get_mut(&memory) else {
                     continue;
                 };
-                let start = start.max(map.offset);
-                let end = end.min(map.offset + map.size);
-                if start >= end {
+                let Some((start, len)) = map.intersection(start, end) else {
                     continue;
-                }
-                let t = synchronize(map, m, start, end - start, up)?;
+                };
+                let t = synchronize(map, m, start, len, up)?;
                 self.record_transfer(t);
             }
         }
@@ -592,7 +597,7 @@ impl Backend {
         self.coherent_pending.extend(&scope);
         result
     }
-    fn coherent_producers(&self) -> Scope {
+    pub(super) fn coherent_producers(&self) -> Scope {
         let mut scope = Scope::default();
         for submission in &self.submissions {
             if !submission.commands_complete {

@@ -29,7 +29,7 @@ impl SyscallDiagnostics {
         self.log.diagnostic(
             4,
             &format!(
-                "pid={} tgid={tgid} {fault} comm={:?}",
+                "pid={} tgid={tgid} {fault} disposition=queued comm={:?}",
                 self.pid,
                 String::from_utf8_lossy(&name[..length])
             ),

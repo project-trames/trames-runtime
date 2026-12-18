@@ -352,16 +352,8 @@ pub(super) fn spans(
     invalid()
 }
 impl Backend {
-    pub(super) fn descriptor_pending(
-        &mut self,
-        m: &mut impl CpuMemory,
-        set: &Arc<Object>,
-        new: Vec<Arc<Object>>,
-    ) -> Result<()> {
-        if set.pending_submissions.get() == 0 {
-            return Ok(());
-        }
-        let (resources, scope) = if self.summaries {
+    fn descriptor_resources(&self, new: Vec<Arc<Object>>) -> (Vec<Arc<Object>>, coherent::Scope) {
+        if self.summaries {
             let mut scope = coherent::Scope::default();
             for resource in &new {
                 summary::binding_scope(resource, &mut scope);
@@ -371,7 +363,18 @@ impl Backend {
             let (resources, _) = resource_graph(new);
             let scope = coherent::Scope::resources(&resources);
             (resources, scope)
-        };
+        }
+    }
+    pub(super) fn descriptor_pending(
+        &mut self,
+        m: &mut impl CpuMemory,
+        set: &Arc<Object>,
+        new: Vec<Arc<Object>>,
+    ) -> Result<()> {
+        if set.pending_submissions.get() == 0 {
+            return Ok(());
+        }
+        let (resources, scope) = self.descriptor_resources(new);
         self.coherent_sync_scope(m, &scope, true)?;
         for submission in &mut self.submissions {
             if submission.commands_complete

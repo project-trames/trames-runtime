@@ -115,6 +115,7 @@ impl<C: Cpu> Lifecycle<C> {
                     job.work.control.refund(1);
                     job.pending_cpu = Some(crate::profile::SliceOutcome::Fault(
                         crate::workers::native_fault(
+                            &mut job.work.cpu,
                             error,
                             pc,
                             module,

@@ -363,10 +363,15 @@ impl Registry {
                 INSTRUCTION,
                 0xd65f03c0,
             ];
-            words
-                .into_iter()
-                .enumerate()
-                .all(|(i, word)| memory.fetch_u32(start + i as u64 * 4) == Ok(word))
+            for (i, word) in words.into_iter().enumerate() {
+                match memory.fetch_u32(start + i as u64 * 4) {
+                    Ok(actual) if actual == word => {}
+                    Ok(_) => return Ok(false),
+                    Err(error @ MemoryError::Pending(_)) => return Err(error),
+                    Err(_) => return Ok(false),
+                }
+            }
+            Ok(true)
         })
     }
     /// Layout is selected by a statically dispatched closure. ARM uses cache
@@ -377,7 +382,7 @@ impl Registry {
         pc: u64,
         module: u64,
         function: u64,
-        matches: impl FnOnce(u64) -> bool,
+        matches: impl FnOnce(u64) -> Result<bool, MemoryError>,
     ) -> Result<bool, Error> {
         let start = pc - 12;
         let Some(end) = pc.checked_add(4) else {
@@ -387,16 +392,19 @@ impl Registry {
         // addresses still identify the same original executable pages.
         let first_at = if CACHE_TAG == 0 { start } else { start & !3 };
         let last_at = if CACHE_TAG == 0 { end } else { end & !3 };
-        let Ok(first) = memory.instruction_page_identity(first_at) else {
-            return Ok(false);
+        let first = match memory.instruction_page_identity(first_at) {
+            Ok(id) => id,
+            Err(error @ MemoryError::Pending(_)) => return Err(Error::Memory(error)),
+            Err(_) => return Ok(false),
         };
         let last = if start / PAGE_SIZE == end / PAGE_SIZE {
             first
         } else {
-            let Ok(last) = memory.instruction_page_identity(last_at) else {
-                return Ok(false);
-            };
-            last
+            match memory.instruction_page_identity(last_at) {
+                Ok(id) => id,
+                Err(error @ MemoryError::Pending(_)) => return Err(Error::Memory(error)),
+                Err(_) => return Ok(false),
+            }
         };
         let key = CheckedStub {
             pc,
@@ -412,12 +420,16 @@ impl Registry {
             return Ok(true);
         }
         self.metrics.validation_misses = self.metrics.validation_misses.saturating_add(1);
-        let valid = matches(start);
+        let valid = matches(start)?;
         // Read-through backing versions may change during a fetch. Store only
         // a coherent observation; the next entry still checks the live tokens.
-        if memory.instruction_page_identity(first_at) != Ok(first)
-            || (start / PAGE_SIZE != end / PAGE_SIZE
-                && memory.instruction_page_identity(last_at) != Ok(last))
+        let same = |at, expected| match memory.instruction_page_identity(at) {
+            Ok(id) => Ok(id == expected),
+            Err(error @ MemoryError::Pending(_)) => Err(Error::Memory(error)),
+            Err(_) => Ok(false),
+        };
+        if !same(first_at, first)?
+            || (start / PAGE_SIZE != end / PAGE_SIZE && !same(last_at, last)?)
         {
             return Err(Error::Checkpoint);
         }
@@ -460,11 +472,15 @@ impl Registry {
             && (12..(1u64 << 47) - 4).contains(&pc);
         if !allowed
             || !self.valid_stub::<{ 1 << 63 }>(memory, pc, module, function, |start| {
-                trames_execution::x86_64_native::matches_bytes(
+                match trames_execution::x86_64_native::matches_bytes(
                     start,
                     &trames_execution::x86_64_native::stub(module as u32, function as u32),
                     |at| memory.fetch_u32(at),
-                )
+                ) {
+                    Ok(matched) => Ok(matched),
+                    Err(error @ MemoryError::Pending(_)) => Err(error),
+                    Err(_) => Ok(false),
+                }
             })?
         {
             self.metrics.rejected = self.metrics.rejected.saturating_add(1);
@@ -511,7 +527,10 @@ impl Registry {
         let valid = match self.valid(memory, pc, module, function) {
             Ok(valid) => valid,
             Err(error) => {
-                self.metrics.checkpoint_retries = self.metrics.checkpoint_retries.saturating_add(1);
+                if matches!(error, Error::Checkpoint) {
+                    self.metrics.checkpoint_retries =
+                        self.metrics.checkpoint_retries.saturating_add(1);
+                }
                 return Err(error);
             }
         };

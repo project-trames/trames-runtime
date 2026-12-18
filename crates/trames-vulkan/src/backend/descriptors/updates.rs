@@ -135,6 +135,48 @@ impl Scratch {
     }
 }
 impl Backend {
+    fn prepare_update(
+        &self,
+        memory: &impl CpuMemory,
+        record: &[u64; 9],
+        scratch: &mut Scratch,
+    ) -> Result<()> {
+        let mut args = [0; 16];
+        args[..8].copy_from_slice(&record[1..]);
+        match record[0] {
+            33 => self.prepare_descriptor_write(memory, args, scratch)?,
+            216 => self.prepare_descriptor_copy(args, scratch)?,
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+    // Preflight updates to sets still referenced by submissions. Keep copies
+    // ordered through the same scratch slots without updating native sets.
+    pub(in crate::backend) fn update_scope(
+        &self,
+        memory: &impl CpuMemory,
+        op: u64,
+        a: [u64; 16],
+    ) -> Result<coherent::Scope> {
+        let mut scratch = Scratch::default();
+        let mut records = [[0; 9]; 128];
+        let count = if op == 250 {
+            Self::read_updates(memory, a, &mut records)?
+        } else {
+            records[0][0] = op;
+            records[0][1..].copy_from_slice(&a[..8]);
+            1
+        };
+        scratch.track_sources = records[..count].iter().any(|r| r[0] == 216);
+        for record in &records[..count] {
+            self.prepare_update(memory, record, &mut scratch)?;
+        }
+        let mut scope = coherent::Scope::default();
+        for (_, (_, resources)) in scratch.pending {
+            scope.extend(&self.descriptor_resources(resources).1);
+        }
+        Ok(scope)
+    }
     fn descriptor_update(
         &mut self,
         memory: &mut impl CpuMemory,
@@ -150,13 +192,7 @@ impl Backend {
                 if record[0] == 33 && !scratch.copies.is_empty() {
                     scratch.finish(self, memory)?;
                 }
-                let mut args = [0; 16];
-                args[..8].copy_from_slice(&record[1..]);
-                match record[0] {
-                    33 => self.prepare_descriptor_write(memory, args, &mut scratch)?,
-                    216 => self.prepare_descriptor_copy(args, &mut scratch)?,
-                    _ => unreachable!(),
-                }
+                self.prepare_update(memory, record, &mut scratch)?;
                 if !enabled {
                     scratch.finish(self, memory)?;
                 }
@@ -172,8 +208,16 @@ impl Backend {
         m: &mut impl CpuMemory,
         a: [u64; 16],
     ) -> Result<()> {
-        let count = bounded(a[2], 128)?;
         let mut records = [[0; 9]; 128];
+        let count = Self::read_updates(m, a, &mut records)?;
+        self.descriptor_update(m, &records[..count])
+    }
+    fn read_updates(
+        m: &impl CpuMemory,
+        a: [u64; 16],
+        records: &mut [[u64; 9]; 128],
+    ) -> Result<usize> {
+        let count = bounded(a[2], 128)?;
         let bytes = unsafe {
             std::slice::from_raw_parts_mut(records.as_mut_ptr().cast::<u8>(), count * 72)
         };
@@ -186,7 +230,7 @@ impl Backend {
                 return invalid();
             }
         }
-        self.descriptor_update(m, &records[..count])
+        Ok(count)
     }
     pub(in crate::backend) fn write_descriptors(
         &mut self,

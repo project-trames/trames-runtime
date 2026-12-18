@@ -10,7 +10,9 @@ use trames_execution::{
 };
 use trames_memory::{parallel::View, Memory, MemoryError};
 mod native;
-pub use native::{DeferredNative, NativeCall, NativeHandler, NativeReturn};
+pub use native::{
+    x86_64_media_slot, x86_64_media_trap, DeferredNative, NativeCall, NativeHandler, NativeReturn,
+};
 
 /// Mapping rendezvous on the original worker. The caller has published writes
 /// and stopped its CPU; no guest byte borrow may survive this callback. A true

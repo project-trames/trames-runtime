@@ -36,3 +36,53 @@ unsafe impl<M> NativeHandler<M> for DeferredNative {
         None
     }
 }
+
+/// Only the UD2 itself has been executed. An inaccessible marker tail must
+/// not replace #UD with a data fault. A transient byte lease must instead
+/// suspend the original instruction, before any device effect.
+pub fn x86_64_media_slot(
+    pc: u64,
+    fetch: impl FnMut(u64) -> Result<u32, trames_memory::MemoryError>,
+) -> Result<bool, trames_memory::MemoryError> {
+    use trames_execution::x86_64_native::{matches_bytes, INSTRUCTION};
+    match matches_bytes(pc, &INSTRUCTION.to_le_bytes(), fetch) {
+        Err(error @ trames_memory::MemoryError::Pending(_)) => Err(error),
+        Err(_) => Ok(false),
+        matched => matched,
+    }
+}
+
+/// Hosted amd64 backends have already imported the hardware exception.
+/// Retain it only if this is a real #UD. The Guest checks the slot before
+/// importing the hardware trap and already has the original logical state.
+pub fn x86_64_media_trap(
+    state: &mut trames_execution::X86_64UserState,
+    logical: (u64, u64, u64, u64),
+    media: trames_execution::x86_64_native::MediaCalls,
+    fetch: impl FnMut(u64) -> Result<u32, trames_memory::MemoryError>,
+) -> Result<
+    Option<super::SliceOutcome<trames_execution::X86_64Abi>>,
+    super::CpuFault<trames_execution::X86_64Abi>,
+> {
+    if state.trap != 6 || !media.accepts(&state.regs) {
+        return Ok(None);
+    }
+    let pc = state.regs.rip;
+    let matched = x86_64_media_slot(pc, fetch);
+    if matches!(matched, Ok(false)) {
+        return Ok(None);
+    }
+    (
+        state.trap,
+        state.error_code,
+        state.fault_address,
+        state.orig_rax,
+    ) = logical;
+    matched.map_err(|error| super::CpuFault::Memory { pc, error })?;
+    Ok(Some(super::SliceOutcome::NativeCall {
+        instructions: 0,
+        pc,
+        module: state.regs.r10,
+        function: state.regs.r11,
+    }))
+}
