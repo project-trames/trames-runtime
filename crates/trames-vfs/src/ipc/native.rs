@@ -2,16 +2,26 @@
 //! Event-driven shared adapters between guest AF_UNIX and native services.
 //! Native threads receive only bytes, owned host FDs and host resource leases.
 use super::*;
-use trames_platform::fd::OwnedFd;
-use trames_shared::io;
-use trames_shared::{io::Read, io::Write};
-use trames_shared::{NativeSocket, SharedFile, MAX_BYTES_OUT, MAX_FDS_OUT};
-use trames_wayland::Server;
+use trames_shared::{collections::CatalogMap, io, io::Read, io::Write, state::Catalog, SharedFile};
+use trames_shared::{MAX_BYTES_OUT, MAX_FDS_OUT};
+#[cfg(not(target_os = "none"))]
+mod hosted;
+#[cfg(not(target_os = "none"))]
+use hosted::*;
+#[cfg(target_os = "none")]
+pub mod resident;
+#[cfg(target_os = "none")]
+use resident::*;
 
+enum Imported {
+    File(SharedFile),
+    Pipe(NativePipe),
+}
 struct Outgoing {
     bytes: Vec<u8>,
-    fds: Vec<OwnedFd>,
+    fds: Vec<Right>,
     done: usize,
+    #[cfg(not(target_os = "none"))]
     leases: Vec<trames_shared::ExportLease>,
     registered: bool,
 }
@@ -23,11 +33,14 @@ struct Incoming {
 struct Connection {
     local: Arc<LocalResource>,
     native: NativeSocket,
+    #[cfg(not(target_os = "none"))]
     token: u64,
     owner: (u32, u32),
     outgoing: Option<Outgoing>,
     incoming: Option<Incoming>,
+    #[cfg(not(target_os = "none"))]
     command_wait: Option<IoSubscription>,
+    #[cfg(not(target_os = "none"))]
     exports: Vec<(trames_shared::ExportLease, IoSubscription)>,
     relays: Vec<PipeRelay>,
     read: Interest,
@@ -55,7 +68,7 @@ impl IoWake for RelayWake {
 }
 // Endpoint ownership is shared; inode metadata remains an owner projection.
 // Keeping that anchor preserves the original unlink/inotify/node lifetime.
-struct PipeRelay<H = trames_shared::NativePipe> {
+struct PipeRelay<H = NativePipe> {
     host: H,
     wake: Option<Arc<RelayWake>>,
     waiting_host: bool,
@@ -136,10 +149,15 @@ struct Binding {
     xwm: bool,
     _subscription: IoSubscription,
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Registry {
-    bindings: Vec<Binding>,
-    connections: Vec<Arc<Bridge>>,
+    bindings: Vec<Arc<Binding>>,
+    // The entry pins its original connected channel. This identity is
+    // kernel-local and cannot be supplied or reused by the display peer.
+    connections: CatalogMap<usize, Arc<Bridge>>,
+}
+fn channel_key(local: &LocalResource) -> usize {
+    Arc::as_ptr(&local.channel.borrow()).addr()
 }
 /// Only registry membership is shared across connections. Transport progress,
 /// partial messages and resource destruction belong to the connection itself.
@@ -155,8 +173,10 @@ pub(crate) struct Services {
     signal: Arc<IoSignal>,
     #[cfg(unix)]
     host_signal: Arc<IoSignal>,
-    accepting: std::sync::Mutex<()>,
-    registry: std::sync::Mutex<Registry>,
+    accepting: Slot<Option<()>>,
+    registry: Catalog<Registry>,
+    #[cfg(target_os = "none")]
+    origin: trames_shared::time::Instant,
     #[cfg(unix)]
     executor: std::sync::Mutex<Option<(Arc<HostEvents>, HostSubscription)>>,
 }
@@ -172,45 +192,7 @@ struct Bridge {
     services: alloc::sync::Weak<Services>,
     signal: Arc<IoSignal>,
     _guest: IoSubscription,
-    state: std::sync::Mutex<Option<Connection>>,
-}
-#[derive(Default)]
-struct Interest {
-    subscription: Option<HostSubscription>,
-    #[cfg(windows)]
-    events: alloc::sync::Weak<HostEvents>,
-}
-impl Interest {
-    fn update(
-        &mut self,
-        needed: bool,
-        fd: impl trames_platform::fd::AsFd,
-        write: bool,
-        events: &Arc<HostEvents>,
-        signal: &Arc<IoSignal>,
-    ) -> Result<()> {
-        #[cfg(windows)]
-        if !alloc::sync::Weak::ptr_eq(&self.events, &Arc::downgrade(events)) {
-            self.subscription = None;
-            self.events = Arc::downgrade(events);
-        }
-        if !needed {
-            self.subscription = None;
-        } else if let Some(subscription) = &self.subscription {
-            subscription.rearm().map_err(io_errno)?;
-        } else {
-            self.subscription = Some(
-                events
-                    .subscribe(
-                        fd.as_fd().try_clone_to_owned().map_err(io_errno)?,
-                        write,
-                        signal,
-                    )
-                    .map_err(io_errno)?,
-            );
-        }
-        Ok(())
-    }
+    state: Slot<Option<Box<Connection>>>,
 }
 fn io_errno(e: io::Error) -> Errno {
     match e.kind() {
@@ -267,6 +249,7 @@ impl SharedOpenDescription {
 }
 impl Services {
     fn new(vfs: &Vfs, server: Server) -> Result<Arc<Self>> {
+        #[cfg(not(target_os = "none"))]
         let events = HostEvents::new().map_err(io_errno)?;
         Ok(Arc::new_cyclic(|me: &alloc::sync::Weak<Self>| Self {
             me: me.clone(),
@@ -283,85 +266,61 @@ impl Services {
             signal: IoSignal::new(0, me.clone()),
             #[cfg(unix)]
             host_signal: IoSignal::new(1, me.clone()),
-            accepting: std::sync::Mutex::new(()),
-            registry: std::sync::Mutex::default(),
+            accepting: Slot::new(Some(())),
+            registry: Catalog::default(),
+            #[cfg(target_os = "none")]
+            origin: trames_shared::time::Instant::now(),
             #[cfg(unix)]
             executor: std::sync::Mutex::default(),
         }))
     }
     fn accept(self: &Arc<Self>) {
         loop {
-            let Ok(guard) = self.accepting.try_lock() else {
+            if self.accepting.take().is_none() {
                 return;
-            };
-            loop {
-                self.signal.reset();
-                let bindings: Vec<_> = self
-                    .registry
-                    .lock()
-                    .unwrap()
-                    .bindings
-                    .iter()
-                    .map(|b| (b.local.clone(), b.xwm))
-                    .collect();
-                for (listener, xwm) in bindings {
-                    for local in listener.take_display_clients() {
-                        // Only this elected acceptor can append connections.
-                        // Drop the registry guard before creating OS resources.
-                        if self
-                            .registry
-                            .lock()
-                            .unwrap()
-                            .connections
-                            .try_reserve(1)
-                            .is_err()
-                        {
-                            continue;
-                        }
-                        let [pid, uid, gid] = local.peer_credentials();
-                        let connected = if xwm {
-                            self.server
-                                .connect_xwm(pid, uid, gid)
-                                .map(|socket| (0, socket))
-                        } else {
-                            self.server.connect(pid, uid, gid)
-                        };
-                        if let Ok((token, socket)) = connected {
-                            let bridge =
-                                Bridge::new(self, local, token, xwm, (uid, gid), socket.into());
-                            {
-                                let mut registry = self.registry.lock().unwrap();
-                                registry.connections.push(bridge.clone());
-                            }
-                            bridge.drive();
-                        }
+            }
+            self.signal.reset();
+            let bindings = self.registry.inspect(|r| r.bindings.clone());
+            for binding in bindings {
+                for local in binding.local.take_display_clients() {
+                    let [pid, uid, gid] = local.peer_credentials();
+                    let xwm = binding.xwm;
+                    if let Ok((token, socket)) = connect(&self.server, [pid, uid, gid], xwm) {
+                        let bridge = Bridge::publish(self, local, token, xwm, (uid, gid), socket);
+                        bridge.drive();
                     }
                 }
-                if !self.signal.ready() {
-                    break;
-                }
             }
-            drop(guard);
-            // A notification may have failed try_lock just before unlock.
+            self.accepting.replace(Some(()));
+            // A notification during accept is coalesced. A later one
+            // either takes the permit or is observed here.
             if !self.signal.ready() {
-                break;
+                return;
             }
         }
     }
+    fn publish(&self, bridge: &Arc<Bridge>) {
+        let key = channel_key(&bridge.local);
+        let old = self
+            .registry
+            .edit(|r| r.connections.insert(key, bridge.clone()));
+        debug_assert!(old.is_none());
+    }
     fn remove(&self, bridge: &Bridge) {
-        let retired = {
-            let mut registry = self.registry.lock().unwrap();
-            let Some(index) = registry
-                .connections
-                .iter()
-                .position(|b| core::ptr::eq(b.as_ref(), bridge))
-            else {
-                return;
-            };
-            registry.connections.swap_remove(index)
-        };
+        let key = channel_key(&bridge.local);
+        let retired = self.registry.edit(|r| {
+            if r.connections
+                .get(&key)
+                .is_some_and(|b| core::ptr::eq(b.as_ref(), bridge))
+            {
+                r.connections.remove(&key)
+            } else {
+                None
+            }
+        });
         drop(retired);
     }
+    #[cfg(not(target_os = "none"))]
     fn events(&self) -> Arc<HostEvents> {
         #[cfg(unix)]
         {
@@ -373,6 +332,8 @@ impl Services {
         }
     }
     fn dispatch(&self) {
+        #[cfg(target_os = "none")]
+        self.server.dispatch();
         #[cfg(windows)]
         {
             // The elected idle executor owns the attached IOCP wait. Before
@@ -435,7 +396,9 @@ impl trames_shared::ReadinessDriver for Services {
         // IOCPs cannot be nested. Re-register actual resources directly in the
         // existing executor. A concurrently pumping bridge observes the signal
         // on its deciding retry, including subscriptions made during this swap.
-        let bridges = self.registry.lock().unwrap().connections.clone();
+        let bridges: Vec<_> = self
+            .registry
+            .inspect(|r| r.connections.values().cloned().collect());
         for bridge in bridges {
             bridge.signal.notify();
         }
@@ -443,7 +406,7 @@ impl trames_shared::ReadinessDriver for Services {
     }
 }
 impl Bridge {
-    fn new(
+    fn publish(
         services: &Arc<Services>,
         local: Arc<LocalResource>,
         token: u64,
@@ -460,19 +423,10 @@ impl Bridge {
                 xwm,
                 services: Arc::downgrade(services),
                 signal,
-                state: std::sync::Mutex::new(Some(Connection {
-                    local: local.clone(),
-                    native,
-                    token,
-                    owner,
-                    outgoing: None,
-                    incoming: None,
-                    command_wait: None,
-                    exports: Vec::new(),
-                    relays: Vec::new(),
-                    read: Interest::default(),
-                    write: Interest::default(),
-                })),
+                // A close can notify as soon as the subscription exists.
+                // Only publish a runnable continuation after registry insertion,
+                // so even the first failing pump can retire its membership.
+                state: Slot::new(None),
             }
         });
         let driver: Arc<dyn trames_shared::ReadinessDriver> = services.clone();
@@ -482,46 +436,54 @@ impl Bridge {
             .resource
             .readiness
             .set_driver(Arc::downgrade(&driver));
+        services.publish(&bridge);
+        bridge.state.replace(Some(Box::new(Connection {
+            local: local.clone(),
+            native,
+            #[cfg(not(target_os = "none"))]
+            token,
+            owner,
+            outgoing: None,
+            incoming: None,
+            #[cfg(not(target_os = "none"))]
+            command_wait: None,
+            #[cfg(not(target_os = "none"))]
+            exports: Vec::new(),
+            relays: Vec::new(),
+            read: Interest::default(),
+            write: Interest::default(),
+        })));
         bridge
     }
     fn drive(&self) {
         loop {
-            let Ok(mut state) = self.state.try_lock() else {
+            let Some(mut connection) = self.state.take() else {
                 return;
             };
             let Some(services) = self.services.upgrade() else {
                 return;
             };
-            let mut failed = None;
+            // The caller owns the continuation. No registry, connection or
+            // queue guard can cross an allocation, device call or notification.
             loop {
                 self.signal.reset();
-                let Some(connection) = state.as_mut() else {
-                    break;
-                };
                 if let Err(error) = connection.pump(&services, &self.signal) {
-                    failed = Some(error);
-                    break;
+                    if error.0 != 32 {
+                        services.log.append(
+                            4,
+                            &format!("wayland bridge connection={} errno={}", self.token, error.0),
+                        );
+                    }
+                    services.remove(self);
+                    // Releasing an endpoint or a right may immediately reenter.
+                    drop(connection);
+                    return;
                 }
                 if !self.signal.ready() {
                     break;
                 }
             }
-            let retired = failed.and_then(|error| {
-                if error.0 != 32 {
-                    services.log.append(
-                        4,
-                        &format!("wayland bridge connection={} errno={}", self.token, error.0),
-                    );
-                }
-                state.take()
-            });
-            drop(state);
-            if retired.is_some() {
-                services.remove(self);
-                // Last endpoint/pipe/FD release can re-enter the same bridge.
-                drop(retired);
-                return;
-            }
+            self.state.replace(Some(connection));
             if !self.signal.ready() {
                 return;
             }
@@ -538,6 +500,7 @@ impl Connection {
         let server = &services.server;
         let importer = &services.importer;
         self.relays.retain_mut(PipeRelay::pump);
+        #[cfg(not(target_os = "none"))]
         self.exports.retain(|(lease, _)| !lease.claimed());
         for _ in 0..16 {
             if self.outgoing.is_none() {
@@ -554,63 +517,61 @@ impl Connection {
                         if packet.rights.len() > MAX_FDS_OUT {
                             return Err(Errno(90));
                         }
-                        let exported = packet
-                            .rights
-                            .iter()
-                            .map(|open| {
-                                if open.flags.get() & O_PATH != 0 {
-                                    return Err(Errno(9));
-                                }
-                                if let Some(end) = &open.pipe {
-                                    self.relays.try_reserve(1).map_err(|_| Errno(12))?;
-                                    if !end.write || end.read {
-                                        return Err(Errno(95));
-                                    }
-                                    let (reader, writer) =
-                                        trames_shared::NativePipe::pair().map_err(io_errno)?;
-                                    self.relays.push(PipeRelay::new(
-                                        reader,
-                                        end.pipe.clone(),
-                                        false,
-                                        end.metadata.clone(),
-                                    ));
-                                    return Ok((writer.into_fd(), None));
-                                }
-                                if !fd_can_read(open.flags.get()) {
-                                    return Err(Errno(9));
-                                }
-                                if let Some(image) = &open.native_image {
-                                    return image
-                                        .export()
-                                        .map(|(fd, lease)| (fd, Some(lease)))
-                                        .map_err(io_errno);
-                                }
-                                let node = open.node.as_ref().ok_or(Errno(95))?.borrow();
-                                let Content::File(data) = &node.content else {
-                                    return Err(Errno(95));
-                                };
-                                data.shared_file()
-                                    .ok_or(Errno(95))?
-                                    .export()
-                                    .map(|(fd, lease)| (fd, Some(lease)))
-                                    .map_err(io_errno)
-                            })
-                            .collect::<Result<Vec<_>>>()?;
-                        let (fds, leases): (Vec<_>, Vec<_>) = exported.into_iter().unzip();
-                        let leases = leases.into_iter().flatten().collect();
-                        self.outgoing = Some(Outgoing {
+                        let mut pending = Outgoing {
                             bytes: packet.data,
-                            fds,
                             done: 0,
-                            leases,
+                            fds: Vec::new(),
+                            #[cfg(not(target_os = "none"))]
+                            leases: Vec::new(),
                             registered: false,
-                        });
+                        };
+                        pending
+                            .fds
+                            .try_reserve(packet.rights.len())
+                            .map_err(|_| Errno(12))?;
+                        for open in packet.rights.iter() {
+                            let flags = open.flags.get();
+                            if flags & O_PATH != 0 {
+                                return Err(Errno(9));
+                            }
+                            if let Some(end) = &open.pipe {
+                                if !end.write || end.read {
+                                    return Err(Errno(95));
+                                }
+                                self.relays.try_reserve(1).map_err(|_| Errno(12))?;
+                                let (reader, writer) = pipe_pair(server)?;
+                                self.relays.push(PipeRelay::new(
+                                    reader,
+                                    end.pipe.clone(),
+                                    false,
+                                    end.metadata.clone(),
+                                ));
+                                pending.fds.push(writer);
+                            } else if !fd_can_read(flags) {
+                                return Err(Errno(9));
+                            } else if let Some(image) = &open.native_image {
+                                pending.image(image)?;
+                            } else {
+                                // Retain the inode resource, never a node guard,
+                                // while preparing a descriptor for the device.
+                                let file = {
+                                    let node = open.node.as_ref().ok_or(Errno(95))?.borrow();
+                                    let Content::File(data) = &node.content else {
+                                        return Err(Errno(95));
+                                    };
+                                    data.shared_file().ok_or(Errno(95))?
+                                };
+                                pending.file(file)?;
+                            }
+                        }
+                        self.outgoing = Some(pending);
                     }
                     Err(Errno(11)) => break,
                     Err(e) => return Err(e),
                 }
             }
             let packet = self.outgoing.as_mut().unwrap();
+            #[cfg(not(target_os = "none"))]
             if !packet.registered {
                 if !packet.leases.is_empty() {
                     self.exports
@@ -624,7 +585,7 @@ impl Connection {
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                             if self.command_wait.is_none() {
                                 self.command_wait = Some(server.subscribe_commands(signal));
-                                continue; // subscribe, then retry once before waiting
+                                continue;
                             }
                             break;
                         }
@@ -632,14 +593,17 @@ impl Connection {
                     }
                 }
                 self.command_wait = None;
-                packet.registered = true;
             }
+            packet.registered = true;
             match self
                 .native
                 .send_msg(&packet.bytes[packet.done..], &packet.fds)
             {
                 Ok(0) => return Err(Errno(32)),
                 Ok(count) => {
+                    if count > packet.bytes.len() - packet.done {
+                        return Err(Errno(5));
+                    }
                     packet.done += count;
                     packet.fds.clear();
                     if packet.done == packet.bytes.len() {
@@ -657,35 +621,36 @@ impl Connection {
                 match self.native.rcv_msg(&mut bytes, &mut fds) {
                     Ok(0) => return Err(Errno(32)),
                     Ok(count) => {
+                        if count > bytes.len() {
+                            return Err(Errno(5));
+                        }
                         bytes.truncate(count);
                         let mut rights = Vec::new();
                         for fd in fds {
-                            if trames_shared::NativePipe::is_pipe(&fd).map_err(io_errno)? {
-                                self.relays.try_reserve(1).map_err(|_| Errno(12))?;
-                                let host =
-                                    trames_shared::NativePipe::import(fd).map_err(io_errno)?;
-                                if !host.writable().map_err(io_errno)? {
-                                    return Err(Errno(95));
+                            match import(fd)? {
+                                Imported::File(file) => {
+                                    rights.push(importer.file_description(file, self.owner)?)
                                 }
-                                // The native peer has no guest task capabilities. Charge the
-                                // imported queue to the connecting Linux peer.
-                                let pipe = Pipe::charged(
-                                    importer.open_id(),
-                                    &importer.ids,
-                                    self.owner.0,
-                                    Default::default(),
-                                    0,
-                                )?;
-                                let open = SharedOpenDescription::pipe_description(
-                                    importer.open_id(),
-                                    self.owner,
-                                    pipe.clone(),
-                                    true,
-                                );
-                                rights.push(open);
-                                self.relays.push(PipeRelay::new(host, pipe, true, None));
-                            } else {
-                                rights.push(importer.file_description(fd, self.owner)?);
+                                Imported::Pipe(host) => {
+                                    self.relays.try_reserve(1).map_err(|_| Errno(12))?;
+                                    // The native peer has no guest task capabilities. Charge the
+                                    // imported queue to the connecting Linux peer.
+                                    let pipe = Pipe::charged(
+                                        importer.open_id(),
+                                        &importer.ids,
+                                        self.owner.0,
+                                        Default::default(),
+                                        0,
+                                    )?;
+                                    let open = SharedOpenDescription::pipe_description(
+                                        importer.open_id(),
+                                        self.owner,
+                                        pipe.clone(),
+                                        true,
+                                    );
+                                    rights.push(open);
+                                    self.relays.push(PipeRelay::new(host, pipe, true, None));
+                                }
                             }
                         }
                         self.incoming = Some(Incoming {
@@ -718,7 +683,10 @@ impl Connection {
                 Err(e) => return Err(e),
             }
         }
+        #[cfg(not(target_os = "none"))]
         let events = services.events();
+        #[cfg(target_os = "none")]
+        let events = ();
         self.read.update(
             self.incoming.is_none(),
             &self.native,
@@ -760,29 +728,30 @@ impl Connection {
 }
 
 impl DisplayService for Services {
+    #[cfg(target_os = "none")]
+    fn guest_clock_origin(&self) -> trames_shared::time::Instant {
+        self.origin
+    }
+    #[cfg(not(target_os = "none"))]
     fn server(&self) -> Server {
         self.server.clone()
     }
     fn bound(&self, path: &[u8]) -> bool {
         self.registry
-            .lock()
-            .unwrap()
-            .bindings
-            .iter()
-            .any(|binding| binding.path == path)
+            .inspect(|r| r.bindings.iter().any(|b| b.path == path))
     }
     fn bind(&self, path: Vec<u8>, local: Arc<LocalResource>, xwm: bool) -> Result<()> {
-        let subscription = local.subscribe(&self.signal);
-        {
-            let mut registry = self.registry.lock().unwrap();
-            registry.bindings.try_reserve(1).map_err(|_| Errno(12))?;
-            registry.bindings.push(Binding {
-                path,
-                local,
-                xwm,
-                _subscription: subscription,
-            });
-        }
+        let binding = Arc::new(Binding {
+            path,
+            _subscription: local.subscribe(&self.signal),
+            local,
+            xwm,
+        });
+        self.registry.edit(|r| {
+            r.bindings.try_reserve(1).map_err(|_| Errno(12))?;
+            r.bindings.push(binding.clone());
+            Ok(())
+        })?;
         // A client may have arrived between listen and registration.
         if let Some(owner) = self.me.upgrade() {
             owner.accept();
@@ -790,13 +759,9 @@ impl DisplayService for Services {
         Ok(())
     }
     fn local_token(&self, socket: &LocalResource) -> Result<u64> {
+        let key = channel_key(socket);
         self.registry
-            .lock()
-            .unwrap()
-            .connections
-            .iter()
-            .find(|c| !c.xwm && c.local.same_display_channel(socket))
-            .map(|c| c.token)
+            .inspect(|r| r.connections.get(&key).filter(|c| !c.xwm).map(|c| c.token))
             .ok_or(Errno(9))
     }
     fn surface_token(&self, file: &SharedFd) -> Result<u64> {
@@ -805,18 +770,11 @@ impl DisplayService for Services {
             return Err(Errno(19));
         };
         let shared = data.shared_file().ok_or(Errno(95))?;
-        let key = shared.key();
         drop(node);
-        Ok(self
-            .server
-            .snapshot()
-            .wsi_connections
-            .get(&key)
-            .ok_or(Errno(11))?
-            .connection)
+        surface_token(&self.server, &shared)
     }
     fn connected(&self) -> bool {
-        !self.registry.lock().unwrap().connections.is_empty()
+        self.registry.inspect(|r| !r.connections.is_empty())
     }
     fn dispatch(&self) {
         Services::dispatch(self);
@@ -827,6 +785,7 @@ impl DisplayService for Services {
     }
 }
 impl Vfs {
+    #[cfg(not(target_os = "none"))]
     pub fn enable_wayland(&mut self, directory: &[u8]) -> Result<Server> {
         self.attach_display(directory, |vfs| {
             let server = Server::new().map_err(io_errno)?;
@@ -844,10 +803,9 @@ impl Importer {
     }
     fn file_description(
         &self,
-        fd: OwnedFd,
+        file: SharedFile,
         owner: (u32, u32),
     ) -> Result<Arc<SharedOpenDescription>> {
-        let file = SharedFile::import(fd).map_err(io_errno)?;
         crate::shared_account::install(&file, true)?;
         let mut fs = self.fs.borrow_mut();
         fs.admit_inode()?;
@@ -936,13 +894,7 @@ mod tests {
         let (socket, peer) = trames_platform::unix_net::UnixStream::pair().unwrap();
         socket.set_nonblocking(true).unwrap();
         peer.set_nonblocking(true).unwrap();
-        let bridge = Bridge::new(services, local, 1, false, (0, 0), socket.into());
-        services
-            .registry
-            .lock()
-            .unwrap()
-            .connections
-            .push(bridge.clone());
+        let bridge = Bridge::publish(services, local, 1, false, (0, 0), socket.into());
         bridge.drive();
         (guest, bridge, peer.into())
     }
@@ -983,7 +935,7 @@ mod tests {
             connections.push((fd, io, bridge, native));
         }
         // A stalled connection cannot hold up an unrelated connection's send.
-        let busy = connections[0].2.state.lock().unwrap();
+        let busy = connections[0].2.state.take().unwrap();
         std::thread::scope(|scope| {
             for (i, (_, io, _, _)) in connections.iter().enumerate() {
                 scope.spawn(move || assert_eq!(io.write(&[i as u8; 64]), Ok(64)));
@@ -995,7 +947,7 @@ mod tests {
             assert_eq!(native.rcv_msg(&mut bytes, &mut rights).unwrap(), 64);
             assert_eq!(&bytes[..64], &[i as u8; 64]);
         }
-        drop(busy);
+        connections[0].2.state.replace(Some(busy));
         connections[0].2.drive();
         assert_eq!(
             connections[0].3.rcv_msg(&mut bytes, &mut rights).unwrap(),
@@ -1017,15 +969,15 @@ mod tests {
             assert!(signals[i].ready());
             assert_eq!(io.read(64).unwrap(), vec![i as u8 + 10; 64]);
         }
-        assert_eq!(services.registry.lock().unwrap().connections.len(), 4);
+        assert_eq!(services.registry.inspect(|r| r.connections.len()), 4);
         for (fd, io, bridge, native) in connections {
             drop(io);
             vfs.close(fd).unwrap();
             // The byte capability owns no endpoint; registry removal is direct.
-            assert!(bridge.state.lock().unwrap().is_none());
+            assert!(bridge.state.with(|s| s.is_none()));
             assert_eq!(native.rcv_msg(&mut bytes, &mut rights).unwrap(), 0);
         }
-        assert!(services.registry.lock().unwrap().connections.is_empty());
+        assert!(!services.connected());
     }
     #[test]
     fn native_rights_and_clipboard_pipes_progress_without_owner_projections() {
@@ -1096,8 +1048,8 @@ mod tests {
         assert_eq!(reader.read(&mut bytes).unwrap(), 0);
         drop(io);
         vfs.close(fd).unwrap();
-        assert!(bridge.state.lock().unwrap().is_none());
-        assert!(services.registry.lock().unwrap().connections.is_empty());
+        assert!(bridge.state.with(|s| s.is_none()));
+        assert!(!services.connected());
     }
 
     #[cfg(windows)]
@@ -1142,7 +1094,7 @@ mod tests {
         #[cfg(unix)]
         {
             let size = 4096i32;
-            let state = bridge.state.lock().unwrap();
+            let state = bridge.state.take();
             // SAFETY: scoped integer socket option on the live retained socket.
             assert_eq!(
                 unsafe {
@@ -1156,14 +1108,14 @@ mod tests {
                 },
                 0
             );
-            drop(state);
+            bridge.state.replace(state);
         }
         let mut prefix = Vec::new();
         #[cfg(windows)]
         {
             // The native capability channel is larger than a typical Unix
             // SO_SNDBUF. Fill the real channel before testing guest backpressure.
-            let state = bridge.state.lock().unwrap();
+            let state = bridge.state.take();
             loop {
                 match state.as_ref().unwrap().native.send_msg(&[0x4a; 4096], &[]) {
                     Ok(n) => prefix.extend(core::iter::repeat_n(0x4a, n)),
@@ -1171,18 +1123,14 @@ mod tests {
                     other => panic!("{other:?}"),
                 }
             }
+            bridge.state.replace(state);
         }
         let payload: Vec<_> = (0..DEFAULT_BUFFER).map(|i| i as u8).collect();
         prefix.extend_from_slice(&payload);
         assert_eq!(io.write(&payload), Ok(payload.len()));
         assert!(bridge
             .state
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .outgoing
-            .is_some());
+            .with(|s| s.as_ref().unwrap().outgoing.is_some()));
         let mut received = Vec::new();
         let mut bytes = [0; MAX_BYTES_OUT];
         let mut rights = VecDeque::new();
@@ -1209,10 +1157,10 @@ mod tests {
             assert_eq!(native.send_msg(&packet, &[]).unwrap(), packet.len());
             wait_executor(&executor);
         }
-        let state = bridge.state.lock().unwrap();
+        let state = bridge.state.take();
         assert!(state.as_ref().unwrap().incoming.is_some());
         assert!(state.as_ref().unwrap().read.subscription.is_none());
-        drop(state);
+        bridge.state.replace(state);
         let reader = io.clone();
         let received = std::thread::spawn(move || {
             let mut received = Vec::new();
@@ -1224,9 +1172,10 @@ mod tests {
         .join()
         .unwrap();
         assert_eq!(received, vec![0x6d; DEFAULT_BUFFER + MAX_BYTES_OUT]);
-        let state = bridge.state.lock().unwrap();
+        let state = bridge.state.take();
         assert!(state.as_ref().unwrap().incoming.is_none());
         assert!(state.as_ref().unwrap().read.subscription.is_some());
+        bridge.state.replace(state);
     }
     struct Probe {
         calls: usize,

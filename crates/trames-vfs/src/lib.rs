@@ -155,6 +155,8 @@ pub use mounts::query::{MountQuery, MountQueryKind, UNIQUE_MOUNT_ID_BASE};
 use mounts::{Mount, PathArg};
 pub use mounts::{MountNamespace, ResolvedPath, CLONE_NEWNS};
 mod syscall_names;
+#[cfg(target_os = "none")]
+pub use ipc::{DisplayDevice, DisplayPort, DisplayRight};
 pub use ipc::{
     DisplayService, DisplaySession, LocalConnection, LocalDatagram, LocalOperation, LocalReceived,
     LocalResource, LocalRights, LocalSocket, SharedRights, WaylandAuth, WaylandGrant,

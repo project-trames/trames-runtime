@@ -16,8 +16,9 @@ mod datagram;
 pub use control::LocalConnection;
 pub use datagram::LocalDatagram;
 mod display;
-#[cfg(not(target_os = "none"))]
 mod native;
+#[cfg(target_os = "none")]
+pub use native::resident::{DisplayDevice, DisplayPort, DisplayRight};
 pub(super) mod ownership;
 #[cfg(test)]
 mod shared_graph_tests;

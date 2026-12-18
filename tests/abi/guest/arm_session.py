@@ -243,7 +243,7 @@ def pack(kernel, user, memory=None):
 
 
 def build(directory, amd64=False, cpus=1, *, scatter_probe=False, write_probe=False,
-          register_probe=False):
+          register_probe=False, display_probe=False):
     if cpus < 1:
         raise ValueError("unsupported CPU topology")
     # The original Session affinity and CPU-time arrays still support 32.
@@ -258,6 +258,8 @@ def build(directory, amd64=False, cpus=1, *, scatter_probe=False, write_probe=Fa
         args.extend(['--cfg', 'session_scatter_probe'])
     if write_probe:
         args.extend(['--cfg', 'session_write_probe'])
+    if display_probe:
+        args.extend(['--cfg', 'session_display_probe'])
     if register_probe:
         args.extend(['--cfg', 'session_register_probe'])
     kernel = directory / 'kernel'
@@ -296,6 +298,8 @@ if __name__ == '__main__':
     parser.add_argument('--memory-mib', type=int, help='RAM grant, defaults to fit the launch image')
     parser.add_argument('--product', action='store_true',
                         help='build an empty, reusable Session image for the native launcher')
+    parser.add_argument('--display-probe', action='store_true',
+                        help='run Linux SCM_RIGHTS and short transfers against the display fixture')
     parser.add_argument('--rootfs', type=Path)
     parser.add_argument('--env', action='append', default=[])
     parser.add_argument('--stdin', type=Path)
@@ -306,6 +310,14 @@ if __name__ == '__main__':
     out = args.output
     out.mkdir(parents=True, exist_ok=True)
     memory = None if args.memory_mib is None else args.memory_mib << 20
+    if args.display_probe:
+        if args.product or args.rootfs or args.env or args.stdin:
+            parser.error('--display-probe is a standalone test image')
+        from session_probes import build_probes
+        probe, = build_probes(out.resolve(), args.amd64, ['session_display'])
+        kernel = build(out, args.amd64, args.cpus, display_probe=True)
+        (out / 'session.ram').write_bytes(pack(kernel, probe.read_bytes(), memory))
+        sys.exit(0)
     if args.product:
         if not memory or args.rootfs or args.env or args.stdin:
             parser.error('--product requires --memory-mib and no launch arguments')

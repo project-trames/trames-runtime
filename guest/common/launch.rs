@@ -133,6 +133,15 @@ pub(super) fn load(
         (vfs, None)
     };
     super::nic::configure(&mut vfs)?;
+    #[cfg(session_display_probe)]
+    {
+        #[path = "../../tests/abi/guest/session_display.rs"]
+        mod display;
+        vfs.enable_display_device(
+            b"/run/user/0",
+            alloc::sync::Arc::new(display::Device::default()),
+        )?;
+    }
     if image.starts_with(b"\x7fELF") {
         return Ok(Launch {
             session: Runtime::load_with_options(image, &["init".into()], &[], vfs, options)?,

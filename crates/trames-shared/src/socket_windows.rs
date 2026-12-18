@@ -7,8 +7,7 @@ use trames_platform::{
     fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd},
     unix_net::UnixStream,
 };
-pub const MAX_FDS_OUT: usize = 28;
-pub const MAX_BYTES_OUT: usize = 4096;
+
 #[derive(Debug)]
 pub struct NativeSocket {
     stream: UnixStream,

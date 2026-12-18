@@ -16,10 +16,7 @@ use rustix::net::{
     SendAncillaryBuffer, SendAncillaryMessage, SendFlags,
 };
 
-/// Maximum number of FD that can be sent in a single socket message
-pub const MAX_FDS_OUT: usize = 28;
-/// Maximum number of bytes that can be sent in a single socket message
-pub const MAX_BYTES_OUT: usize = 4096;
+use crate::MAX_FDS_OUT;
 
 /*
  * NativeSocket

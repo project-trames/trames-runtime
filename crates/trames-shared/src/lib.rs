@@ -112,7 +112,11 @@ pub use trames_platform::NativePipe;
 #[cfg(feature = "hosted")]
 mod socket;
 #[cfg(feature = "hosted")]
-pub use socket::{NativeSocket, MAX_BYTES_OUT, MAX_FDS_OUT};
+pub use socket::NativeSocket;
+// Wire batch sizes of the existing Wayland backend. Independent of the
+// Linux descriptor limit and the capacity of an AF_UNIX receive queue.
+pub const MAX_FDS_OUT: usize = 28;
+pub const MAX_BYTES_OUT: usize = 4096;
 
 pub mod boottime;
 pub mod monotonic;
