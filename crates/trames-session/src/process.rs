@@ -4881,6 +4881,12 @@ impl<C: Cpu> Kernel<C> {
         if let Some((pc, module, function)) = done.rejected_native {
             p.linux.vfs.log(4,&format!("pid={} NativeCall rejected module={module:#x} function={function} pc={pc:#x} comm={:?}",done.pid,String::from_utf8_lossy(&p.linux.command_name.get())));
         }
+        if let Some((pc, operation, error)) = done.gpu.last_fault.as_deref() {
+            p.linux.vfs.log(
+                4,
+                &format!("pid={} Vulkan op={operation} pc={pc:#x} {error}", done.pid),
+            );
+        }
         if let Some((pc, operation, value)) = done.gpu.last_error {
             p.linux.vfs.log(
                 4,

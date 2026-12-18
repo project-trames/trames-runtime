@@ -20,8 +20,7 @@ mod backend;
 pub use backend::Backend;
 #[cfg(target_os = "none")]
 pub use backend::{
-    Buffers, Device, Display, DisplaySession, Graph, Job, Recording, Request, Submission,
-    SurfaceLease,
+    Device, Display, DisplaySession, Graph, Job, Recording, Request, Submission, SurfaceLease,
 };
 #[cfg(not(target_os = "none"))]
 pub type DisplaySession = trames_wayland::Server;
@@ -44,4 +43,8 @@ pub type JobSubscription = (
     Option<trames_shared::IoSubscription>,
 );
 
+#[cfg(any(test, target_os = "none"))]
+mod buffers;
+#[cfg(any(test, target_os = "none"))]
+pub use buffers::Buffers;
 pub mod transport;

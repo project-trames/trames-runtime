@@ -3578,6 +3578,41 @@ fn a_native_peer_runs_while_gpu_lock_is_held_and_stop_cancels_only_the_unstarted
     assert!(epoch.take(0).is_none());
 }
 #[test]
+fn resumed_gpu_bad_arguments_signal_the_process_without_retiring_the_call() {
+    let context = trames_vulkan::Context::new(trames_vulkan::Backend::new());
+    let control = Arc::new(Control::new(100));
+    let (mut work, _memory) = gpu_query_work(context, control.clone());
+    let snapshot = syscall_snapshot();
+    let signals = snapshot.io_signals.clone();
+    work.syscalls = Some(snapshot);
+    let pc = work.cpu.pc;
+    let mut job = crate::run_queue::Job::new(work, 1, 0, None);
+    // A deferred call reacquires the context after the application unmapped
+    // its argument block. No GPU effects have been accepted yet.
+    job.gpu_pending = Some(crate::gpu::Pending::new(crate::gpu::Call {
+        pc,
+        operation: 79,
+        args: [79, 0x8000_0000, 128],
+    }));
+    let epoch = crate::run_queue::Epoch::new(control.clone());
+    epoch.add(job);
+    epoch.assign(&[(1, 0)]);
+    let mut pool = Pool::new(1);
+    pool.ensure(0).unwrap();
+    pool.launch(0, epoch.clone()).unwrap();
+    assert!(matches!(
+        pool.event_timeout(Duration::from_secs(2)).unwrap(),
+        Some(Event::EpochStopped(0))
+    ));
+    let done = epoch.drain().pop().unwrap();
+    assert_eq!(signals.lifecycle().termination(), Some(11));
+    assert!(matches!(done.fatal_fault, Some(trames_engine::CpuFault::Memory { .. })));
+    assert_eq!(done.gpu.last_fault.map(|v| (v.0, v.1)), Some((pc, 79)));
+    assert_eq!((done.cpu.pc, done.instructions, done.chunks), (pc, 0, 0));
+    assert_eq!(control.budget.available(), 100);
+}
+
+#[test]
 fn adopted_gpu_completion_never_replays_or_retires_its_accepted_hlt_twice() {
     adopted_gpu_completion_never_replays_or_retires_its_accepted_hlt_twice_case(true);
 }

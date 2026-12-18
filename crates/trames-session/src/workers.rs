@@ -101,12 +101,20 @@ pub(super) struct GpuStats {
     pub transfers: trames_vulkan::TransferMetrics,
     pub errors: u64,
     pub last_error: Option<(u64, u64, u64)>,
+    pub last_fault: Option<Box<(u64, u64, trames_memory::MemoryError)>>,
     pub compiles: u64,
     pub waits: u64,
     pub wait_time: Duration,
     pub peer_instructions: u64,
 }
 impl GpuStats {
+    fn native_error(&mut self, pc: u64, op: u64, error: &trames_accel::native::Error) {
+        if let trames_accel::native::Error::Memory(error) = error {
+            if !matches!(error, trames_memory::MemoryError::Pending(_)) {
+                self.last_fault = Some(Box::new((pc, op, error.clone())));
+            }
+        }
+    }
     pub(super) fn record(
         &mut self,
         pc: u64,
@@ -131,6 +139,9 @@ impl GpuStats {
         self.transfers.merge(other.transfers);
         self.errors += other.errors;
         self.last_error = other.last_error.or(self.last_error);
+        if other.last_fault.is_some() {
+            self.last_fault = other.last_fault;
+        }
         self.compiles += other.compiles;
         self.waits += other.waits;
         self.wait_time += other.wait_time;
@@ -204,8 +215,8 @@ pub(super) fn native_fault(
     module: u64,
     function: u64,
     rejected: &mut Option<(u64, u64, u64)>,
-) -> SliceOutcome {
-    let fault = match error {
+) -> crate::profile::CpuFault {
+    match error {
         trames_accel::native::Error::Memory(error) => trames_engine::CpuFault::Memory { pc, error },
         trames_accel::native::Error::InvalidEntry => {
             *rejected = Some((pc, module, function));
@@ -217,10 +228,36 @@ pub(super) fn native_fault(
             }
         }
         trames_accel::native::Error::Checkpoint => {
-            unreachable!("GPU result cannot defer after effects")
+            unreachable!("native checkpoint handled before fault delivery")
         }
-    };
-    SliceOutcome::Fault(fault)
+    }
+}
+
+/// Resolve a user fault before it can escape to the session's backend error
+/// path. A resumed NativeCall has exactly the same fault semantics as an
+/// inline call. Neither path retires a failed instruction a second time.
+fn resolve_fault(
+    snapshot: Option<&crate::worker_syscalls::Snapshot>,
+    fault: crate::profile::CpuFault,
+    parked: &mut Option<crate::run_queue::WaitState>,
+    fatal: &mut Option<crate::profile::CpuFault>,
+) -> Option<SliceOutcome> {
+    if let Some(pending) = fault.pending_page() {
+        *parked = Some(crate::run_queue::WaitState::page(
+            crate::run_queue::PageWait::new(pending.wait.clone()),
+        ));
+        return Some(SliceOutcome::Yield { instructions: 0 });
+    }
+    match snapshot.and_then(|s| s.synchronous_fault(&fault)) {
+        Some(caught) => {
+            if !caught {
+                *fatal = Some(fault);
+            }
+            // Revisit signal delivery and group exit before entering user mode.
+            None
+        }
+        None => Some(SliceOutcome::Fault(fault)),
+    }
 }
 fn source_native<C: Cpu>(work: &Work<C>, epoch: Option<&crate::run_queue::Epoch<C>>) -> bool {
     epoch.is_some_and(|epoch| epoch.local_vm) && work.task.is_some() && work.syscalls.is_some()
@@ -1021,7 +1058,12 @@ impl<C: Cpu> Starter<C> {
                                         continue;
                                     }
                                     crate::gpu::Attempt::Complete(Err(error)) => {
-                                        break native_fault(error, call.pc, trames_vulkan::PROFILE, 1, &mut rejected_native);
+                                        gpu_stats.native_error(call.pc, call.operation, &error);
+                                        let fault = native_fault(error, call.pc, trames_vulkan::PROFILE, 1, &mut rejected_native);
+                                        if let Some(result) = resolve_fault(work.syscalls.as_ref(), fault, &mut parked, &mut fatal_fault) {
+                                            break result;
+                                        }
+                                        continue;
                                     }
                                     crate::gpu::Attempt::Blocked(pending) => {
                                         if !accepted && pending.compile.is_some() { instructions += 1; credit = credit.saturating_sub(1); }
@@ -1317,17 +1359,11 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                 && work.syscalls.as_ref().is_some_and(|s| s.io_signals.trace_step_stop(|| execution_state(&mut work.cpu, &mut engine))) {
                                 maintenance=true;break SliceOutcome::Yield {instructions:0};
                             }
-                            if let (SliceOutcome::Fault(fault),Some(snapshot)) = (&result,work.syscalls.as_ref()) {
-                                if let Some(pending) = fault.pending_page() {
-                                    parked = Some(crate::run_queue::WaitState::page(crate::run_queue::PageWait::new(pending.wait.clone())));
-                                    break SliceOutcome::Yield { instructions: 0 };
+                            if let SliceOutcome::Fault(fault) = result {
+                                if let Some(result) = resolve_fault(work.syscalls.as_ref(), fault, &mut parked, &mut fatal_fault) {
+                                    break result;
                                 }
-                                if let Some(caught) = snapshot.synchronous_fault(fault) {
-                                    if !caught {
-                                        fatal_fault=match result { SliceOutcome::Fault(fault)=>Some(fault), _=>unreachable!() };
-                                    }
-                                    continue;
-                                }
+                                continue;
                             }
                             if matches!(result, SliceOutcome::Syscall { .. }) {
                                 if stepping && fresh_entry { work.trace.observe_entry(); }
@@ -1457,32 +1493,14 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                         break result;
                                     }
                                     Err(error) => {
-                                        let fault = match error {
-                                            trames_accel::native::Error::Memory(error) => {
-                                                trames_engine::CpuFault::Memory { pc: *pc, error }
-                                            }
-                                            trames_accel::native::Error::InvalidEntry => {
-                                                rejected_native = Some((*pc, *module, *function));
-                                                trames_engine::CpuFault::Trap {
-                                                    pc: *pc,
-                                                    instruction: crate::profile::NATIVE_INSTRUCTION,
-                                                    signal: 4,
-                                                    code: 1,
-                                                }
-                                            }
-                                            trames_accel::native::Error::Checkpoint => {
-                                                unreachable!("handled checkpoint")
-                                            }
-                                        };
-                                        if let Some(pending) = fault.pending_page() {
-                                            parked = Some(crate::run_queue::WaitState::page(crate::run_queue::PageWait::new(pending.wait.clone())));
-                                            break SliceOutcome::Yield { instructions: 0 };
+                                        if *module == trames_vulkan::PROFILE {
+                                            gpu_stats.native_error(*pc, args[0], &error);
                                         }
-                                        if let Some(caught) = work.syscalls.as_ref().and_then(|s| s.synchronous_fault(&fault)) {
-                                            if !caught { fatal_fault = Some(fault); }
-                                            continue;
+                                        let fault = native_fault(error, *pc, *module, *function, &mut rejected_native);
+                                        if let Some(result) = resolve_fault(work.syscalls.as_ref(), fault, &mut parked, &mut fatal_fault) {
+                                            break result;
                                         }
-                                        break SliceOutcome::Fault(fault);
+                                        continue;
                                     }
                                 }
                             }
@@ -1558,7 +1576,9 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                         } else if let Some(epoch) = epoch.as_ref().filter(|epoch| epoch.source_session()) {
                             if matches!(outcome, Some(SliceOutcome::Yield { .. })) { yielded = true; }
                             else if let Some(SliceOutcome::Fault(trames_engine::CpuFault::Host(error))) = &outcome { epoch.fail_execution(crate::RuntimeError::Backend(error.clone())); }
-                            else { epoch.fail_execution(crate::RuntimeError::Arguments("unclassified source CPU failure")); }
+                            else if let Some(SliceOutcome::Fault(fault)) = &outcome {
+                                epoch.fail_execution(crate::RuntimeError::Backend(format!("pid {} escaped worker fault {fault}", work.pid)));
+                            }
                         } else {
                             #[cfg(all(test, trames_interpreter_conformance))]
                             work.control.handoff();

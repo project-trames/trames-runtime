@@ -30,6 +30,8 @@
 
 [第 424 批按失效地址回收](../validation/common-kernel-session-targeted-reclaim-20261218.md)。通用内核在原地址空间定向检查失效映射，分块登记并发撤销。2,049 个驻留页中一次撤销只查一个地址。四核 HVF 的 2 GiB 浏览器完成，1 GiB 仍因 SIGKILL 失败。
 
+[第 436 批 WHPX Zink 与工作线程故障](../validation/common-kernel-zink-whpx-20261218.md)。两套发行版均在真实 GPU 上完成 GLES 着色器绘制与 256 像素读回。已将等待 GPU 后恢复的用户故障接回 Linux 信号路径。浏览器端到端性能仍未通过验收，保留 Hosted 默认部署。
+
 [第 436 批 Windows Guest 原生窗口](../validation/common-kernel-whpx-desktop-20261218.md)。Alpine、Debian 在 WHPX 驻留环境中通过共享池扩容、WinUI 自动连接和 Vulkan 交换链确认。真实 Firefox 仍有断管和缺帧，两个发行版的 Zink 初始化均停在物理设备属性查询。尚未通过 Guest 桌面性能验收。
 
 [第 436 批 Guest 窗口与交换链](../validation/common-kernel-display-device-20261218.md)。HVF、KVM、WHPX 均在同一个 XDG 窗口完成三帧共享内存和一帧 Vulkan 的离屏呈现。尚需同步共享池扩容、接入桌面产品的原生窗口和输入，并测量真实 Firefox。Hosted 保持默认。

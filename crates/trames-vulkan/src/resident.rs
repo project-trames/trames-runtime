@@ -12,28 +12,13 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use trames_graphics::ImageFds;
-use trames_memory::{Access, CpuMemory, MemoryError};
+use trames_memory::{CpuMemory, MemoryError};
 use trames_shared::{collections::CatalogMap, state::Catalog, time::Instant, IoSignal, Readiness};
 
 const INITIALIZATION_FAILED: u64 = -3i64 as u64;
 const DEVICE_LOST: u64 = -4i64 as u64;
 
-pub trait Buffers {
-    fn read(&self, address: u64, out: &mut [u8]) -> Result<(), MemoryError>;
-    fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), MemoryError>;
-    fn check(&self, address: u64, len: usize, access: Access) -> Result<(), MemoryError>;
-}
-impl<M: CpuMemory> Buffers for M {
-    fn read(&self, address: u64, out: &mut [u8]) -> Result<(), MemoryError> {
-        CpuMemory::read(self, address, out)
-    }
-    fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), MemoryError> {
-        CpuMemory::write(self, address, bytes)
-    }
-    fn check(&self, address: u64, len: usize, access: Access) -> Result<(), MemoryError> {
-        CpuMemory::check(self, address, len, access)
-    }
-}
+use crate::Buffers;
 
 /// Preserve the original display identity alongside the VFS-issued token.
 pub type DisplaySession = Arc<dyn Send + Sync>;

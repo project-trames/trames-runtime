@@ -113,12 +113,14 @@ impl<C: Cpu> Lifecycle<C> {
                         _ => unreachable!(),
                     };
                     job.work.control.refund(1);
-                    job.pending_cpu = Some(crate::workers::native_fault(
-                        error,
-                        pc,
-                        module,
-                        function,
-                        &mut job.stats.rejected_native,
+                    job.pending_cpu = Some(crate::profile::SliceOutcome::Fault(
+                        crate::workers::native_fault(
+                            error,
+                            pc,
+                            module,
+                            function,
+                            &mut job.stats.rejected_native,
+                        ),
                     ));
                 }
             }

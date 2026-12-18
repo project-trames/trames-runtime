@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::*;
+use super::{
+    snapshot::{Mapping, Snapshot},
+    *,
+};
 use crate::{
     Budget, Buffers, Device, Graph, Job, JobSubscription, Request, Submission, SurfaceLease,
     TransferMetrics,
@@ -120,7 +123,7 @@ impl Device for Connector {
 #[derive(Clone, Default)]
 struct Memory {
     sizes: CatalogMap<u64, u64>,
-    active: CatalogMap<u64, (u64, u64)>,
+    active: CatalogMap<u64, Mapping>,
 }
 struct Session {
     devices: Catalog<CatalogMap<u64, Memory>>,
@@ -132,35 +135,27 @@ impl Session {
         &self.device.bells[self.id as usize % 64]
     }
     fn mappings(&self, s: &mut Snapshot<'_>, op: u64, a: &[u64; 16]) -> Result<(), MemoryError> {
-        if !matches!(
-            op,
-            17..=20 | 51 | 52 | 56 | 120 | 201 | 202 | 222 | 223 | 271
-        ) {
+        if !Snapshot::uses_mappings(op) {
             return Ok(());
         }
         self.devices.with_snapshot(|devices| {
             let Some(mem) = devices.get(&a[0]) else {
                 return Ok(());
             };
-            match op {
-                17 => {
-                    let Some(size) = mem.sizes.get(&a[1]) else {
-                        return Ok(());
-                    };
-                    let size = a[3].min(size.saturating_sub(a[2]));
+            if op == 17 {
+                if let Some(&size) = mem.sizes.get(&a[1]) {
+                    let len = a[3].min(size.saturating_sub(a[2]));
                     s.memory
-                        .check(a[4], size as usize, trames_memory::Access::Write)?;
-                    s.array(a[4], size, 1)?;
+                        .check(a[4], len as usize, trames_memory::Access::Write)?;
+                    s.array(a[4], len, 1)?;
                 }
-                18..=20 => {
-                    if let Some(&(address, len)) = mem.active.get(&a[1]) {
-                        s.array(address, len, 1)?
-                    }
+            } else if matches!(op, 18..=20) {
+                if let Some(map) = mem.active.get(&a[1]) {
+                    s.mapped_range(*map, op, a)?;
                 }
-                _ => {
-                    for (_, &(address, len)) in &mem.active {
-                        s.array(address, len, 1)?
-                    }
+            } else {
+                for (_, map) in &mem.active {
+                    s.mapped_range(*map, op, a)?;
                 }
             }
             Ok(())
@@ -195,8 +190,14 @@ impl Session {
                 }
                 17 => {
                     if let Some(&size) = mem.sizes.get(&a[1]) {
-                        mem.active
-                            .insert(a[1], (a[4], a[3].min(size.saturating_sub(a[2]))));
+                        mem.active.insert(
+                            a[1],
+                            Mapping {
+                                address: a[4],
+                                offset: a[2],
+                                len: a[3].min(size.saturating_sub(a[2])),
+                            },
+                        );
                     }
                 }
                 _ => (),
@@ -216,140 +217,6 @@ impl Drop for Session {
     }
 }
 struct Remote(Arc<Session>);
-
-/// Snapshot arrays before following any nested pointer. In particular the
-/// submission header cannot be changed between validation and marshalling.
-struct Snapshot<'a> {
-    data: Vec<u8>,
-    limit: usize,
-    memory: &'a dyn Buffers,
-}
-impl Snapshot<'_> {
-    fn array(&mut self, addr: u64, count: u64, stride: u64) -> Result<(), MemoryError> {
-        if count == 0 {
-            return Ok(());
-        }
-        let len = count.checked_mul(stride).ok_or(MemoryError::InvalidRange)?;
-        let bytes = append(&mut self.data, self.limit, addr, len as usize)
-            .ok_or(MemoryError::InvalidRange)?;
-        self.memory.read(addr, bytes)
-    }
-    fn capture(&mut self, op: u64, a: &[u64; 16]) -> Result<(), MemoryError> {
-        match op {
-            6 if a[2] != 0 => self.array(a[1], 1, 4)?,
-            8 => self.array(a[9], a[10], 24)?,
-            11 if a[4] == 1 => self.array(a[5], a[6], 4)?,
-            21 => self.array(a[1], a[2], 1)?,
-            23 | 212 => {
-                let first = self.data.len() + 16;
-                self.array(a[1], a[2], if a[5] == 6 { 48 } else { 32 })?;
-                if a[5] == 6 {
-                    for i in 0..a[2] as usize {
-                        let row = first + i * 48;
-                        let addr = word(&self.data, row + 40).ok_or(MemoryError::InvalidRange)?;
-                        if addr != 0 {
-                            self.array(
-                                addr,
-                                word(&self.data, row + 16).ok_or(MemoryError::InvalidRange)?,
-                                8,
-                            )?
-                        }
-                    }
-                }
-            }
-            25 => {
-                self.array(a[1], a[2], 8)?;
-                self.array(a[3], a[4], 24)?;
-            }
-            27 => {
-                let start = a[3] & 0x00ff_ffff_ffff_ffff;
-                let mut n = 0;
-                while n < 256 {
-                    let at = start + n;
-                    let len =
-                        (256 - n).min(trames_memory::PAGE_SIZE - at % trames_memory::PAGE_SIZE);
-                    self.array(at, len, 1)?;
-                    if self.data[self.data.len() - len as usize..].contains(&0) {
-                        break;
-                    }
-                    n += len;
-                }
-                self.array(a[5], a[6], 24)?;
-                self.array(a[7], a[8], 1)?;
-            }
-            29 => self.array(a[1], a[2], 16)?,
-            31 | 32 => {
-                self.array(a[2], a[3], 8)?;
-                if op == 31 && a[5] != 0 {
-                    self.array(a[5], a[3], 4)?
-                }
-            }
-            33 => self.array(a[6], a[4], 24)?,
-            42 => {
-                self.array(a[4], a[5], 8)?;
-                self.array(a[7], a[8], 4)?
-            }
-            45 => self.array(a[4], a[5], 24)?,
-            47 => self.array(a[5], a[4], 1)?,
-            250 => {
-                let first = self.data.len() + 16;
-                self.array(a[1], a[2], 72)?;
-                for i in 0..a[2] as usize {
-                    let row = first + i * 72;
-                    if word(&self.data, row) == Some(33) {
-                        let addr = word(&self.data, row + 56).ok_or(MemoryError::InvalidRange)?;
-                        let count = word(&self.data, row + 40).ok_or(MemoryError::InvalidRange)?;
-                        self.array(addr, count, 24)?;
-                    }
-                }
-            }
-            38 if a[3] != 0 => self.array(a[3], 6, 8)?,
-            85 | 86 | 89 if a[3] != 0 => self.array(a[2], 1, 4)?,
-            91 => self.array(a[4], a[5], 8)?,
-            112 => self.array(a[2], a[3], 1)?,
-            219 => self.array(a[2], a[3], 8)?,
-            50 | 201 => self.array(a[1], a[2], 8)?,
-            52 => self.array(a[2], a[3], 8)?,
-            56 | 120 | 271 => {
-                let stride = if op == 120 { 9 } else { 7 };
-                let first = self.data.len() + 16;
-                self.array(a[2], a[3], stride * 8)?;
-                for i in 0..a[3] {
-                    let mut r = [0; 9];
-                    for (j, v) in r[..stride as usize].iter_mut().enumerate() {
-                        *v = word(&self.data, first + 8 * ((i * stride) as usize + j))
-                            .ok_or(MemoryError::InvalidRange)?;
-                    }
-                    if op == 271 {
-                        self.array(r[1], r[2], 32)?;
-                        self.array(r[3], r[4], 16)?;
-                        self.array(r[5], r[6], 32)?;
-                    } else {
-                        self.array(r[0], r[1], 8)?;
-                        self.array(r[2], r[1], 4)?;
-                        self.array(r[3], r[4], 8)?;
-                        self.array(r[5], r[6], 8)?;
-                        if op == 120 {
-                            self.array(r[7], r[1], 8)?;
-                            self.array(r[8], r[6], 8)?
-                        }
-                    }
-                }
-            }
-            202 => {
-                self.array(a[1], a[3], 8)?;
-                self.array(a[2], a[3], 8)?;
-            }
-            276 => {
-                self.array(a[2], a[3], 136)?;
-                self.array(a[4], a[5], 1)?;
-            }
-            277 => self.array(a[2], a[3], 8)?,
-            _ => (),
-        }
-        Ok(())
-    }
-}
 
 fn apply(
     memory: &mut dyn Buffers,
