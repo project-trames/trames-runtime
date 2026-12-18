@@ -3,7 +3,8 @@
 param(
     [Parameter(Mandatory)][string]$Images,
     [Parameter(Mandatory)][string]$Destination,
-    [Parameter(Mandatory)][string]$TargetDirectory
+    [Parameter(Mandatory)][string]$TargetDirectory,
+    [string]$DesktopLibrary
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
@@ -15,11 +16,17 @@ foreach ($image in $imagesToCopy) {
 New-Item -ItemType Directory -Force $Destination | Out-Null
 $monitor = Join-Path $Destination 'trames-monitor.exe'
 $source = Join-Path $root 'tests\abi\guest\whpx.c'
-$library = Join-Path $TargetDirectory 'release\examples\session_disk.lib'
 $object = Join-Path $TargetDirectory 'session-whpx.obj'
-cargo.exe build --manifest-path "$root\Cargo.toml" --target-dir $TargetDirectory --release --locked -p trames-vfs --example session_disk
-if ($LASTEXITCODE) { throw 'Session disk provider build failed' }
-cl.exe /MD /DSESSION_DISK /DSESSION_PRODUCT /DSESSION_STREAM /DSESSION_CONSOLE /nologo /W4 /WX /O2 "/Fo$object" $source $library `
+$devices = @()
+if ($DesktopLibrary) {
+    $library = (Resolve-Path -LiteralPath $DesktopLibrary).Path
+    $devices = @('/DSESSION_GPU', '/DSESSION_DESKTOP')
+} else {
+    $library = Join-Path $TargetDirectory 'release\examples\session_disk.lib'
+    cargo.exe build --manifest-path "$root\Cargo.toml" --target-dir $TargetDirectory --release --locked -p trames-vfs --example session_disk
+    if ($LASTEXITCODE) { throw 'Session disk provider build failed' }
+}
+cl.exe @devices /MD /DSESSION_DISK /DSESSION_PRODUCT /DSESSION_STREAM /DSESSION_CONSOLE /nologo /W4 /WX /O2 "/Fo$object" $source $library `
     WinHvPlatform.lib Advapi32.lib bcrypt.lib ntdll.lib ws2_32.lib userenv.lib kernel32.lib user32.lib gdi32.lib `
     shell32.lib ole32.lib oleaut32.lib uuid.lib crypt32.lib secur32.lib iphlpapi.lib dnsapi.lib powrprof.lib `
     propsys.lib synchronization.lib /link /OPT:REF "/OUT:$monitor"

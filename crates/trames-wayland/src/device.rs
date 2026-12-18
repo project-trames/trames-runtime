@@ -7,7 +7,7 @@ use std::{
     io::{self, Read, Write},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex, OnceLock, Weak,
+        Arc, Mutex, OnceLock, RwLock, Weak,
     },
 };
 use trames_platform::fd::{AsFd, AsRawFd, OwnedFd};
@@ -77,25 +77,42 @@ struct Loans {
     signal: Arc<IoSignal>,
     retired: Mutex<Vec<u64>>,
     keys: Mutex<BTreeMap<Key, Key>>,
+    live: Mutex<BTreeMap<u64, Weak<Scatter>>>,
 }
 struct Scatter {
     id: u64,
     key: Key,
-    offsets: Vec<usize>,
+    client: u64,
+    pages: RwLock<Pages>,
     loans: Arc<Loans>,
+}
+struct Pages {
+    len: usize,
+    offsets: Vec<usize>,
 }
 impl Drop for Scatter {
     fn drop(&mut self) {
+        self.loans.live.lock().unwrap().remove(&self.id);
         self.loans.keys.lock().unwrap().remove(&self.key);
         self.loans.retired.lock().unwrap().push(self.id);
         self.loans.signal.notify();
     }
 }
+// Keep the native inode sparse. Never shrink its storage while earlier
+// native views exist. The grant itself is authoritative for all DMA reads.
+pub(crate) fn pool_contains(file: &SharedFile, end: usize) -> bool {
+    let Some(view) = file.attachment::<Arc<Scatter>>() else {
+        return end <= file.len();
+    };
+    let len = view.pages.read().unwrap().len;
+    end <= len && (end <= file.len() || file.set_len(len).is_ok())
+}
+
 impl ShmBuffer {
     /// A pool descriptor can precede the pixel writes by many frames. Read
     /// just the committed buffer on acquisition, never the entire pool on send.
     pub(crate) fn acquire_pixels(self: &Arc<Self>) -> io::Result<Arc<Self>> {
-        let Some(view) = self.file.attachment::<Scatter>() else {
+        let Some(view) = self.file.attachment::<Arc<Scatter>>() else {
             return Ok(self.clone());
         };
         let copy = SharedFile::anonymous()?;
@@ -106,9 +123,19 @@ impl ShmBuffer {
         // lease is returned. A later commit cannot overwrite this frame.
         unsafe {
             mapping.with_write(0, len, |dst| {
+                // A replacement acknowledges the old pins only once all
+                // frame reads using those offsets have finished.
+                let pages = view.pages.read().unwrap();
+                if self
+                    .offset
+                    .checked_add(len)
+                    .is_none_or(|end| end > pages.len)
+                {
+                    return Err(invalid());
+                }
                 view.loans
                     .memory
-                    .read_pages(&view.offsets, self.offset, dst)
+                    .read_pages(&pages.offsets, self.offset, dst)
             })?;
         }
         Ok(Arc::new(Self {
@@ -168,6 +195,7 @@ impl Device {
                 signal,
                 retired: Default::default(),
                 keys: Default::default(),
+                live: Default::default(),
             }),
             irq,
         }
@@ -305,7 +333,7 @@ impl Device {
                     })
                     .ok_or(io::ErrorKind::WouldBlock.into())
             }
-            wire::MAP => {
+            wire::MAP | wire::RESIZE => {
                 let entry = self.get(id)?;
                 let Resource::Client(token, _) = &entry.resource else {
                     return Err(invalid());
@@ -326,15 +354,41 @@ impl Device {
                     }
                     offsets.push(page);
                 }
+                let pages = Pages { len, offsets };
+                if op == wire::RESIZE {
+                    let live = self
+                        .loans
+                        .live
+                        .lock()
+                        .unwrap()
+                        .get(&a[1])
+                        .and_then(Weak::upgrade);
+                    // The last Wayland lease may have just retired. In
+                    // that case the completion IRQ owns pin reclamation.
+                    let Some(view) = live else { return Ok(0) };
+                    if view.client != id {
+                        return Err(invalid());
+                    }
+                    *view.pages.write().unwrap() = pages;
+                    return Ok(0);
+                }
                 let file = SharedFile::anonymous()?;
                 file.set_len(len)?;
                 let key = file.key();
-                file.attach(Scatter {
+                let mut live = self.loans.live.lock().unwrap();
+                if a[1] == 0 || live.contains_key(&a[1]) {
+                    return Err(invalid());
+                }
+                let view = Arc::new(Scatter {
                     id: a[1],
                     key,
-                    offsets,
+                    client: id,
+                    pages: RwLock::new(pages),
                     loans: self.loans.clone(),
-                })?;
+                });
+                live.insert(a[1], Arc::downgrade(&view));
+                drop(live);
+                file.attach(view)?;
                 self.loans.keys.lock().unwrap().insert(key, (a[2], a[3]));
                 let (_, lease) = file.export()?;
                 self.server.retain_exports(*token, vec![lease])?;
@@ -549,6 +603,36 @@ mod tests {
         let other = d
             .request(wire::CONNECT, 0, &mut [0; 16], &[], &mut out)
             .unwrap();
+        let file = match &d.get(export).unwrap().resource {
+            Resource::Export(_, file) => file.clone(),
+            _ => unreachable!(),
+        };
+        a[0] = 8192;
+        let valid = [4096u64.to_le_bytes(), 0u64.to_le_bytes()].concat();
+        assert!(!pool_contains(&file, 8192));
+        assert_eq!(
+            d.request(wire::RESIZE, other, &mut a, &valid, &mut out),
+            Err(22)
+        );
+        assert_eq!(
+            d.request(wire::RESIZE, client, &mut a, &[0; 8], &mut out),
+            Err(22)
+        );
+        assert_eq!(
+            d.request(wire::MAP, client, &mut a, &valid, &mut out),
+            Err(22)
+        );
+        assert_eq!(
+            d.request(wire::RESIZE, client, &mut a, &valid, &mut out),
+            Ok(0)
+        );
+        assert!(pool_contains(&file, 8192));
+        a[0] = 0;
+        assert_eq!(
+            d.request(wire::RESIZE, client, &mut a, &[], &mut out),
+            Ok(0)
+        );
+        assert!(!pool_contains(&file, 1));
         a[0] = 1;
         let data = [export.to_le_bytes().as_slice(), b"x"].concat();
         assert_eq!(

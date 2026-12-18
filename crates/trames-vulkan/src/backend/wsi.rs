@@ -243,17 +243,12 @@ impl Backend {
                     }
                     2u32.to_le_bytes().to_vec()
                 };
-                let capacity = read32(m, a[2])?;
-                output(m, a[2], 4)?;
-                if a[3] != 0 && capacity != 0 {
+                let count = enumeration_count(m, a[2], a[3], 1)?;
+                if a[3] != 0 && count != 0 {
                     write(m, a[3], &bytes)?;
                 }
-                write(
-                    m,
-                    a[2],
-                    &u32::from(a[3] == 0 || capacity != 0).to_le_bytes(),
-                )?;
-                if a[3] != 0 && capacity == 0 {
+                write(m, a[2], &(count as u32).to_le_bytes())?;
+                if count == 0 {
                     return Err(vk::Result::INCOMPLETE.into());
                 }
             }
@@ -400,18 +395,12 @@ impl Backend {
                     .swapchains
                     .get(&a[1])
                     .ok_or(Failure::Vk(vk::Result::ERROR_OUT_OF_DATE_KHR))?;
-                let capacity = read32(m, a[2])? as usize;
-                output(m, a[2], 4)?;
-                let count = if a[3] == 0 {
-                    chain.images.len()
-                } else {
-                    capacity.min(chain.images.len())
-                };
-                if a[3] != 0 {
+                let count = enumeration_count(m, a[2], a[3], chain.images.len())?;
+                if a[3] != 0 && count != 0 {
                     write_words(m, a[3], &chain.images[..count], count * 8)?;
                 }
                 write(m, a[2], &(count as u32).to_le_bytes())?;
-                if a[3] != 0 && count < chain.images.len() {
+                if count < chain.images.len() {
                     return Err(vk::Result::INCOMPLETE.into());
                 }
             }

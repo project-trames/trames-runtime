@@ -20,9 +20,32 @@ pub struct Foreground<'a> {
     cpus: Option<usize>,
     memory: Option<u64>,
     argv: &'a [String],
+    desktop: Option<Desktop>,
+}
+
+struct Desktop {
+    endpoint: std::path::PathBuf,
+    vulkan: bool,
+    environment: Vec<String>,
 }
 
 impl<'a> Foreground<'a> {
+    /// Only the native product may supply a presentation endpoint. This
+    /// path belongs to the monitor, never to the Linux launch environment.
+    pub fn desktop(
+        mut self,
+        endpoint: std::path::PathBuf,
+        vulkan: bool,
+        environment: Vec<String>,
+    ) -> Self {
+        self.desktop = Some(Desktop {
+            endpoint,
+            vulkan,
+            environment,
+        });
+        self
+    }
+
     pub fn parse(args: &'a [String]) -> Result<Self> {
         Self::options(args, false)
     }
@@ -61,6 +84,7 @@ impl<'a> Foreground<'a> {
                         pty: false,
                         cpus,
                         memory,
+                        desktop: None,
                         argv: &[],
                     });
                 }
@@ -79,6 +103,7 @@ impl<'a> Foreground<'a> {
                         pty,
                         cpus,
                         memory,
+                        desktop: None,
                         argv: &args[1..],
                     });
                 }
@@ -88,6 +113,14 @@ impl<'a> Foreground<'a> {
     }
 
     fn profile(&self, config: &Manifest, available: usize) -> Result<(usize, u64)> {
+        if let Some(desktop) = &self.desktop {
+            if !self.service || !config.display.windows || desktop.endpoint.as_os_str().is_empty() {
+                return Err("desktop requires a resident session with windows enabled".into());
+            }
+            if desktop.vulkan && !config.components.vulkan.resolve(true)? {
+                return Err("desktop cannot override a disabled Vulkan grant".into());
+            }
+        }
         if self.outbound && config.network.mode != NetworkMode::Host {
             return Err(
                 "Guest outbound access requires host networking in the instance configuration"
@@ -117,6 +150,28 @@ impl<'a> Foreground<'a> {
             cpus,
             mib.checked_mul(1 << 20).ok_or("Guest RAM size overflow")?,
         ))
+    }
+
+    fn configure_devices(&self, command: &mut Command) {
+        // An inherited diagnostic setting must never grant a device.
+        for name in [
+            "TRAMES_SESSION_GPU",
+            "TRAMES_SESSION_DISPLAY",
+            "TRAMES_SESSION_SCENE",
+            "TRAMES_SESSION_VULKAN",
+        ] {
+            command.env_remove(name);
+        }
+        if let Some(desktop) = &self.desktop {
+            command
+                .env("TRAMES_SESSION_GPU", "1")
+                .env("TRAMES_SESSION_DISPLAY", "1")
+                .env("TRAMES_SESSION_SCENE", &desktop.endpoint)
+                .env(
+                    "TRAMES_SESSION_VULKAN",
+                    if desktop.vulkan { "1" } else { "0" },
+                );
+        }
     }
 
     pub fn pty(&self) -> bool {
@@ -233,6 +288,7 @@ impl<'a> Foreground<'a> {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
+        self.configure_devices(&mut command);
         let link = (self.pty || self.service)
             .then(|| terminal::Link::new(&mut command, size))
             .transpose()?;
@@ -296,7 +352,7 @@ impl<'a> Foreground<'a> {
             b"TRAMESD3"
         }
         .to_vec();
-        let env = [
+        let mut env = vec![
             "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
             "LANG=C.UTF-8".into(),
             if self.pty || self.service {
@@ -310,6 +366,9 @@ impl<'a> Foreground<'a> {
             format!("LOGNAME={}", login.user),
             format!("SHELL={}", login.shell),
         ];
+        if let Some(desktop) = &self.desktop {
+            env.extend_from_slice(&desktop.environment);
+        }
         for n in [login.uid, login.gid, threads.unwrap_or(0)] {
             buf.extend(u64::from(n).to_le_bytes());
         }
@@ -364,6 +423,45 @@ mod tests {
 
     fn strings(s: &[&str]) -> Vec<String> {
         s.iter().map(|v| v.to_string()).collect()
+    }
+
+    #[test]
+    fn desktop_is_scoped_to_the_configured_service() {
+        let mut config = Manifest::new("alpine");
+        let args = strings(&["--offline", "--memory-mib", "512"]);
+        let desktop = |vulkan| {
+            Foreground::service(&args).unwrap().desktop(
+                "private.gui".into(),
+                vulkan,
+                strings(&["WAYLAND_DISPLAY=wayland-0"]),
+            )
+        };
+        config.display.windows = false;
+        assert!(desktop(false).profile(&config, 4).is_err());
+        config.display.windows = true;
+        config.components.vulkan = crate::environment::Switch::Enabled(false);
+        assert!(desktop(true).profile(&config, 4).is_err());
+        assert!(desktop(false).profile(&config, 4).is_ok());
+        let foreground = strings(&["--offline", "--memory-mib", "512", "--", "/bin/true"]);
+        assert!(Foreground::parse(&foreground)
+            .unwrap()
+            .desktop("private.gui".into(), false, vec![])
+            .profile(&config, 4)
+            .is_err());
+        let mut command = Command::new("monitor");
+        desktop(false).configure_devices(&mut command);
+        let vars: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+        let value = |key: &str| vars[std::ffi::OsStr::new(key)].unwrap().to_str().unwrap();
+        assert_eq!(value("TRAMES_SESSION_SCENE"), "private.gui");
+        assert_eq!(value("TRAMES_SESSION_VULKAN"), "0");
+        assert_eq!(value("TRAMES_SESSION_DISPLAY"), "1");
+        assert_eq!(value("TRAMES_SESSION_GPU"), "1");
+        drop(vars);
+        Foreground::service(&args)
+            .unwrap()
+            .configure_devices(&mut command);
+        assert_eq!(command.get_envs().count(), 4);
+        assert!(command.get_envs().all(|(_, v)| v.is_none()));
     }
 
     #[test]

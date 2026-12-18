@@ -93,6 +93,20 @@ class ScrollTest(unittest.TestCase):
                  "presented": True}
                 for i, t in enumerate((11_151_000, 11_152_000, 13_450_000, 15_000_000))]
 
+    def test_guest_frames_without_hosted_profile(self):
+        events = self.timed_frames()
+        result = summarize(self.report, None, None, events)
+        self.assertEqual(result["page_origin_unix_ns"], 10_000_000_000)
+        first = result["passes"][0]
+        self.assertEqual(first["presentation"]["acks"], 3)
+        self.assertNotIn("calls", first)
+        self.assertNotIn("pause_union_ns", first)
+        self.assertNotIn("outside_both_ns", first["presentation"]["gaps_over_500ms"][0])
+        with self.assertRaises(ValueError):
+            summarize(self.report, None, None, events[:-1])
+        with self.assertRaises(ValueError):
+            summarize(self.report, [], None, events)
+
     def test_clipped_concurrent_pauses_and_frame_intervals(self):
         events = self.timed_frames()
         self.samples[3]["pauses_ns"] = [[1_100_000_000, 100_000_000],

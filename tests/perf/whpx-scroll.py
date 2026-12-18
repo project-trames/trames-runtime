@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Align a Firefox scroll report with a single, closed WHPX profile.
+"""Align Firefox scroll reports with WinUI frames and optional WHPX samples.
+
+A Guest monitor has no Hosted vCPU profile. With --frames alone, align
+against the page time origin and omit all pause and vCPU statistics.
 
 For legacy profiles use the original Windows file's last write time. New
 profiles record their UTC origin. Page and host wall clocks must agree.
@@ -122,8 +125,9 @@ def frame_timeline(events, origin, results, window_id, phases, pauses, image_wai
             stats["before_queue_ns"] = covered(before_queue, start, end)
             for i, label in enumerate(stages):
                 stats[label + "_ns"] = covered(((r[i], r[i+1]) for r in scenes), start, end)
-            stats["outside_all_ns"] = end - start - covered(
-                pauses + in_flight + before_queue, start, end)
+            if pauses is not None:
+                stats["outside_all_ns"] = end - start - covered(
+                    pauses + in_flight + before_queue, start, end)
         return stats
 
     for result, phase in zip(results, phases):
@@ -167,14 +171,17 @@ def frame_timeline(events, origin, results, window_id, phases, pauses, image_wai
             long_gaps.append({
                 "gap_ns": [left, right],
                 **interval(left, right),
-                "pause_union_ns": covered(pauses, left, right),
-                "outside_both_ns": right - left - covered(pauses + in_flight, left, right),
             })
+            if pauses is not None:
+                long_gaps[-1].update(
+                    pause_union_ns=covered(pauses, left, right),
+                    outside_both_ns=right - left - covered(pauses + in_flight, left, right))
             if image_waits is not None:
                 gap = long_gaps[-1]
                 gap["response_to_decode_ns"] = covered(image_waits, left, right)
-                gap["outside_including_images_ns"] = right - left - covered(
-                    pauses + in_flight + before_queue + image_waits, left, right)
+                if pauses is not None:
+                    gap["outside_including_images_ns"] = right - left - covered(
+                        pauses + in_flight + before_queue + image_waits, left, right)
         result["presentation"]["gaps_over_500ms"] = long_gaps
 
 
@@ -278,9 +285,15 @@ def profile_timeline(samples, last_write_ns=None):
 def summarize(report, samples, last_write_ns, events=None, window_id=None):
     if not report["valid"] or len(report["passes"]) != 2:
         raise ValueError("expected a valid two-pass scroll report")
-    origin, elapsed, pauses = profile_timeline(samples, last_write_ns if events is None else None)
-    page = round(report["origin"] * 1_000_000) - origin
-    keys = [key for key in OPERATIONS if key in samples[0]["calls"]]
+    clock = round(report["origin"] * 1_000_000)
+    if samples is None:
+        if not events:
+            raise ValueError("expected a WHPX profile or WinUI frames")
+        origin, pauses = clock, None
+    else:
+        origin, elapsed, pauses = profile_timeline(samples, last_write_ns if events is None else None)
+        keys = [key for key in OPERATIONS if key in samples[0]["calls"]]
+    page = clock - origin
 
     def window(first, last):
         a, b = samples[first]["calls"], samples[last]["calls"]
@@ -298,23 +311,23 @@ def summarize(report, samples, last_write_ns, events=None, window_id=None):
     for phase in report["passes"]:
         start = page + round(phase["start"] * 1_000_000)
         end = start + round(phase["frames"][-1] * 1_000_000)
-        indices = [i for i, t in enumerate(elapsed) if start <= t <= end]
-        if len(indices) < 2 or start < elapsed[0] or end > elapsed[-1]:
-            raise ValueError("incomplete pass coverage, check clocks and last write time")
-        first, last = indices[0], indices[-1]
         frames = phase["frames"]
         _, left, right = max((b - a, a, b) for a, b in zip([0] + frames, frames))
         gap_start = start + round(left * 1_000_000)
         gap_end = start + round(right * 1_000_000)
+        result = {"pass_ns": [start, end], "longest_gap_ns": [gap_start, gap_end]}
+        results.append(result)
+        if samples is None:
+            continue
+        indices = [i for i, t in enumerate(elapsed) if start <= t <= end]
+        if len(indices) < 2 or start < elapsed[0] or end > elapsed[-1]:
+            raise ValueError("incomplete pass coverage, check clocks and last write time")
+        first, last = indices[0], indices[-1]
         before = max(i for i, t in enumerate(elapsed) if t <= gap_start)
         after = min(i for i, t in enumerate(elapsed) if t >= gap_end)
-        results.append({
-            "pass_ns": [start, end],
-            **window(first, last),
-            "longest_gap_ns": [gap_start, gap_end],
-            "enclosing_samples": window(before, after),
-        })
-    aligned = {"profile_origin_unix_ns": origin, "passes": results}
+        result.update(window(first, last), enclosing_samples=window(before, after))
+    key = "page_origin_unix_ns" if samples is None else "profile_origin_unix_ns"
+    aligned = {key: origin, "passes": results}
     if report.get("live"):
         # DOM images can leave the viewport and be removed during scroll.
         # Use net growth only, never count this as decoder throughput.
@@ -327,7 +340,7 @@ def summarize(report, samples, last_write_ns, events=None, window_id=None):
             "scroll_net_covers_per_second": (1000 * (first["covers"] - baseline["covers"])
                                               / (first["at_ms"] - baseline["at_ms"])),
         }
-    if "origin_unix_ns" in samples[0]:
+    if samples is not None and "origin_unix_ns" in samples[0]:
         aligned["pause_lost"] = sum(s["pause_lost"] for s in samples)
         for result in results:
             result["pause_union_ns"] = covered(pauses, *result["pass_ns"])
@@ -351,7 +364,7 @@ def summarize(report, samples, last_write_ns, events=None, window_id=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scroll", type=Path)
-    parser.add_argument("profile", type=Path, nargs="?", help="WHPX JSONL (optional for --wheel reports)")
+    parser.add_argument("profile", type=Path, nargs="?", help="WHPX JSONL (optional with --frames)")
     parser.add_argument("--last-write-ns", type=int, help="original profile mtime if copied")
     parser.add_argument("--frames", type=Path, help="TRAMES_FRAME_PROFILE JSONL from the same boot")
     parser.add_argument("--window", type=int, help="numeric window id in the frame profile")
@@ -364,8 +377,8 @@ if __name__ == "__main__":
             parser.error("wheel reports require --frames")
         data = wheel_timings(report, events, args.window, samples)
     else:
-        if args.profile is None:
-            parser.error("scroll reports require a WHPX profile")
-        data = summarize(report, samples, args.last_write_ns or args.profile.stat().st_mtime_ns,
-                         events, args.window)
+        if args.profile is None and events is None:
+            parser.error("scroll reports require --frames or a WHPX profile")
+        modified = args.last_write_ns or (args.profile.stat().st_mtime_ns if args.profile else None)
+        data = summarize(report, samples, modified, events, args.window)
     print(json.dumps(data, indent=2))

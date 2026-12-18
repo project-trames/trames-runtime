@@ -158,6 +158,25 @@ impl EthernetGateway {
         out
     }
 
+    /// Register the gateway alongside other devices on the owner's wait.
+    /// The owner services every queue after a wake, including timer expiry.
+    pub fn interest(&self, wait: &mut trames_shared::HostWait) -> io::Result<()> {
+        let mut inner = self.network.0.fabric.0.borrow_mut();
+        if let Some(delay) = Fabric::protocol_delay(&mut inner) {
+            if let Some(at) = Instant::now().checked_add(delay) {
+                wait.until(at);
+            }
+        }
+        if let Some((signal, expiry)) = inner.gateway.dns_wait() {
+            wait.until(expiry);
+            wait.watch(signal.receiver()?.as_fd(), false)?;
+        }
+        for (socket, events) in inner.gateway.waiters() {
+            socket.gateway_interest(wait, events)?;
+        }
+        Ok(())
+    }
+
     /// Wait on the device, native flows, resolver and protocol timers in
     /// a single OS wait. No periodic traffic or guest-side host wait.
     /// Returns true on shutdown descriptor readiness or hangup.

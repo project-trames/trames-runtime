@@ -1949,11 +1949,10 @@ impl Backend {
             }
             6 => {
                 let props = &self.physical_data().queues;
-                let capacity = read32(m, a[1])? as usize;
-                output(m, a[1], 4)?;
-                if a[2] != 0 {
-                    output(m, a[2], capacity.min(props.len()) * 24)?;
-                    for (i, q) in props.iter().take(capacity).enumerate() {
+                let count = enumeration_count(m, a[1], a[2], props.len())?;
+                if a[2] != 0 && count != 0 {
+                    output(m, a[2], count * 24)?;
+                    for (i, q) in props.iter().take(count).enumerate() {
                         let mut v = Vec::new();
                         for n in [
                             q.queue_flags.as_raw()
@@ -1972,16 +1971,7 @@ impl Backend {
                         write(m, a[2] + i as u64 * 24, &v)?;
                     }
                 }
-                write(
-                    m,
-                    a[1],
-                    &(if a[2] == 0 {
-                        props.len()
-                    } else {
-                        capacity.min(props.len())
-                    } as u32)
-                        .to_le_bytes(),
-                )?;
+                write(m, a[1], &(count as u32).to_le_bytes())?;
             }
             7 => {
                 let native = self.physical_data().features;
@@ -3370,6 +3360,16 @@ fn guest_string(m: &impl CpuMemory, address: u64, limit: usize) -> Result<Vec<u8
 fn write(m: &mut impl CpuMemory, p: u64, b: &[u8]) -> Result<()> {
     m.write(p, b)?;
     Ok(())
+}
+// With no output array Vulkan treats the count as write-only. A staged
+// request deliberately carries no snapshot of that uninitialized value.
+fn enumeration_count(m: &impl CpuMemory, count: u64, array: u64, total: usize) -> Result<usize> {
+    output(m, count, 4)?;
+    if array == 0 {
+        Ok(total)
+    } else {
+        Ok(total.min(read32(m, count)? as usize))
+    }
 }
 fn read32(m: &impl CpuMemory, p: u64) -> Result<u32> {
     let mut b = [0; 4];

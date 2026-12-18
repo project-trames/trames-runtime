@@ -77,6 +77,9 @@ static int present(void) {
     check(available==1);
     VK(1,PTR(&instance),2);
     VK(3,instance,PTR(&count),PTR(&physical));
+    count=0;
+    VK(6,physical,PTR(&count),0);
+    check(count && count<=256);
     count=256;
     VK(6,physical,PTR(&count),PTR(families));
     unsigned family=0;
@@ -91,15 +94,33 @@ static int present(void) {
     check(supported==1);
     VK(110,instance,display,7,PTR(&surface));
     VK(84,physical,surface,PTR(caps));
+    count=0;
+    VK(85,physical,surface,PTR(&count),0);
+    check(count);
+    count=0;
+    check(trames_vulkan_call(85,(word[16]){physical,surface,PTR(&count),PTR(formats)},128).value==5);
+    check(!count);
     count=2;
     VK(85,physical,surface,PTR(&count),PTR(formats));
     check(count && formats[0]==44);
+    count=0;
+    VK(86,physical,surface,PTR(&count),0);
+    check(count);
+    count=0;
+    check(trames_vulkan_call(86,(word[16]){physical,surface,PTR(&count),PTR(modes)},128).value==5);
+    check(!count);
     count=4;
     VK(86,physical,surface,PTR(&count),PTR(modes));
     check(count && modes[0]==2);
     VK(8,physical,family,PTR(&dev),1);
     VK(10,dev,family,0,PTR(&queue));
     VK(87,dev,surface,2,44,0,64,32,0x12,0,0,PTR(&chain));
+    count=0;
+    VK(89,dev,chain,PTR(&count),0);
+    check(count);
+    count=0;
+    check(trames_vulkan_call(89,(word[16]){dev,chain,PTR(&count),PTR(images)},128).value==5);
+    check(!count);
     count=4;
     VK(89,dev,chain,PTR(&count),PTR(images));
     check(count==2);
@@ -149,18 +170,20 @@ int main(void) {
     check(until(8) && serial);
     send_words(8, OP(3,4), serial);
     int file = call(279, "window", 0, 0);
-    enum { size = 5 * 4096, start = 4092, frame = 64 * 32 * 4 };
-    check(file >= 0 && !call(46, file, size, 0));
-    long addr = six(222, 0, size, 3, 1, file, 0);
-    check(addr > 0);
-    u32 pool[] = {5, OP(4,0), 10, size};
+    enum { initial = 3 * 4096, size = 5 * 4096, start = 4092, frame = 64 * 32 * 4 };
+    check(file >= 0 && !call(46, file, initial, 0));
+    u32 pool[] = {5, OP(4,0), 10, initial};
     struct rights right = {20,1,1,file};
     struct vector vec = {pool,sizeof pool};
     struct message msg = {0,0,&vec,1,&right,sizeof right,0};
     check(call(211, display, &msg, 0) == sizeof pool);
+    send_words(10, OP(8,0), 11, start, 64, 32, 256, 1, 1, OP(3,0), 3);
+    check(until(3));
+    check(!call(46, file, size, 0));
+    long addr = six(222, 0, size, 3, 1, file, 0);
+    check(addr > 0);
     closefd(file);
-    send_words(10, OP(8,0), 11, start, 64, 32, 256, 1,
-               10, OP(8,0), 12, start+frame, 64, 32, 256, 1,
+    send_words(10, OP(3,2), size, 10, OP(8,0), 12, start+frame, 64, 32, 256, 1,
                10, OP(2,1), 1, OP(3,0), 13);
     check(until(13));
     for (u32 i = 0; i < 3; ++i) {

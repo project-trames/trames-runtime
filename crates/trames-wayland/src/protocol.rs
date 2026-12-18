@@ -384,7 +384,7 @@ impl Dispatch<wl_shm::WlShm, ()> for State {
             wl_shm::Request::CreatePool { id, fd, size } => {
                 let file = trames_shared::SharedFile::import(fd);
                 match file {
-                    Ok(file) if size > 0 && (size as usize) <= file.len() => {
+                    Ok(file) if size > 0 && crate::device::pool_contains(&file, size as usize) => {
                         init.init(
                             id,
                             Mutex::new(Pool {
@@ -414,7 +414,10 @@ impl Dispatch<wl_shm_pool::WlShmPool, Mutex<Pool>> for State {
         match request {
             wl_shm_pool::Request::Destroy => {}
             wl_shm_pool::Request::Resize { size } => {
-                if size < 0 || (size as usize) < pool.size || (size as usize) > pool.file.len() {
+                if size < 0
+                    || (size as usize) < pool.size
+                    || !crate::device::pool_contains(&pool.file, size as usize)
+                {
                     r.post_error(1u32, "invalid pool resize");
                 } else {
                     pool.size = size as usize;
@@ -451,7 +454,11 @@ impl Dispatch<wl_shm_pool::WlShmPool, Mutex<Pool>> for State {
                     .and_then(|rows| rows.checked_mul(stride as usize))
                     .and_then(|n| n.checked_add(width as usize * 4));
                 let end = bytes.and_then(|n| (offset as usize).checked_add(n));
-                if !valid || end.is_none_or(|end| end > pool.size || end > pool.file.len()) {
+                if !valid
+                    || end.is_none_or(|end| {
+                        end > pool.size || !crate::device::pool_contains(&pool.file, end)
+                    })
+                {
                     r.post_error(1u32, "shared memory buffer exceeds pool");
                     return;
                 }

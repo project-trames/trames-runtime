@@ -105,6 +105,21 @@ pub(crate) fn wait_with_link(
 }
 
 impl Socket {
+    // The gateway owns these native flows. DNS interception belongs to
+    // the gateway itself and uses its own resolver notification above.
+    pub(crate) fn gateway_interest(
+        &self,
+        wait: &mut trames_shared::HostWait,
+        events: u16,
+    ) -> trames_shared::io::Result<()> {
+        for (mask, write) in [(1, false), (4, true)] {
+            if events & mask != 0 {
+                wait.watch(self.native.as_fd(), write)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn wait_event_fd(&self) -> trames_shared::io::Result<trames_platform::fd::OwnedFd> {
         self.native.poll_event_fd()
     }

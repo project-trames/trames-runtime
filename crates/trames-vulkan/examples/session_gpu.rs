@@ -5,78 +5,17 @@ use std::sync::{
     Arc, Mutex,
 };
 use trames_shared::{IoSignal, IoWake};
-use trames_vulkan::{
-    transport::{Lane, Packet, Service, HEADER, VERSION},
-    Budget,
-};
+#[path = "session_gpu/monitor.rs"]
+mod monitor;
+use monitor::Monitor;
 
-struct Interrupt(Mutex<Option<extern "C" fn(u32)>>);
-pub struct Monitor {
-    service: Service,
-    display: Option<Display>,
-    irq: Arc<Interrupt>,
+// Boot and teardown run on the same monitor owner thread. No presenter
+// state is exposed to the CPU threads or linked into the product.
+thread_local! {
+    static DISPLAY: std::cell::RefCell<Option<Display>> = const { std::cell::RefCell::new(None) };
 }
-impl IoWake for Interrupt {
-    fn wake_io(&self, signal: &Arc<IoSignal>) {
-        if let Some(notify) = *self.0.lock().unwrap() {
-            notify(signal.pid)
-        }
-    }
-}
-#[unsafe(no_mangle)]
-pub extern "C" fn session_gpu_version() -> u64 {
-    VERSION
-}
-#[unsafe(no_mangle)]
-pub extern "C" fn session_gpu_open(bytes: usize, notify: extern "C" fn(u32)) -> *mut Monitor {
-    let irq = Arc::new(Interrupt(Mutex::new(Some(notify))));
-    Box::into_raw(Box::new(Monitor {
-        display: None,
-        service: Service::new(Budget::for_guest_memory(bytes), irq.clone()),
-        irq,
-    }))
-}
-#[unsafe(no_mangle)]
-pub extern "C" fn session_gpu_lane() -> *mut Lane {
-    Box::into_raw(Box::default())
-}
-/// # Safety
-/// Destroy a lane once its owning CPU has joined.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn session_gpu_free(lane: *mut Lane) {
-    // SAFETY: monitor returns the unique allocation exactly once.
-    drop(unsafe { Box::from_raw(lane) })
-}
-/// # Safety
-/// Exactly one stopped CPU owns this lane. The mapping and device outlive
-/// this call, and size comes from the monitor's private allocation record.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn session_gpu_submit(
-    device: &Monitor,
-    lane: &mut Lane,
-    base: *mut Packet,
-    size: usize,
-) {
-    assert!(size >= HEADER);
-    // SAFETY: the stopped CPU relinquished this grant. Only the returned
-    // owned snapshots may outlive the synchronous dispatch.
-    unsafe {
-        let mut packet = base.read_volatile();
-        let data = std::slice::from_raw_parts_mut(base.add(1).cast(), size - HEADER);
-        device.service.submit(lane, &mut packet, data);
-        base.write_volatile(packet);
-    }
-}
-/// # Safety
-/// Called once after joining all vCPUs, before tearing down interrupts.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn session_gpu_close(device: *mut Monitor) {
-    // SAFETY: the monitor owns the Box returned by session_gpu_open.
-    let monitor = unsafe { Box::from_raw(device) };
-    // Wait for an in-flight IRQ and prevent a late producer using a dead VM.
-    *monitor.irq.0.lock().unwrap() = None;
-    if let Some(display) = &monitor.display {
-        *display.ram.base.write().unwrap() = None;
+fn detach() {
+    if let Some(display) = DISPLAY.take() {
         eprintln!(
             "DISPLAY frames={} first={:08x} last={:08x} gpu={} checksum={}",
             display.presenter.frames.load(Ordering::Relaxed),
@@ -86,72 +25,12 @@ pub unsafe extern "C" fn session_gpu_close(device: *mut Monitor) {
             display.presenter.checksum.load(Ordering::Relaxed)
         );
     }
-    let d = &monitor.service;
-    let n = |v: &std::sync::atomic::AtomicU64| v.load(Ordering::Relaxed);
-    eprintln!(
-        "GPU exits={} submit={} tapes={} polls={} upload={} download={} lost={}",
-        n(&d.calls),
-        n(&d.submissions),
-        n(&d.recordings),
-        n(&d.polls),
-        n(&d.uploads),
-        n(&d.downloads),
-        n(&d.lost)
-    );
 }
-
 // This monitor consumes the real composited scene offscreen. Desktop
 // embeddings use the same Server with their own platform presenter.
 struct Display {
-    ram: Arc<Ram>,
     presenter: Arc<Presenter>,
     _subscription: trames_shared::IoSubscription,
-}
-struct Ram {
-    base: std::sync::RwLock<Option<usize>>,
-    size: usize,
-}
-impl trames_wayland::device::Memory for Ram {
-    fn capacity(&self) -> usize {
-        self.size
-    }
-    fn read_pages(
-        &self,
-        pages: &[usize],
-        mut offset: usize,
-        mut dst: &mut [u8],
-    ) -> std::io::Result<()> {
-        // One revocation lease for the complete frame, including fragmented pools.
-        let guard = self.base.read().unwrap();
-        let base = guard.ok_or(std::io::ErrorKind::BrokenPipe)?;
-        while !dst.is_empty() {
-            let index = offset / 4096;
-            let page = *pages.get(index).ok_or(std::io::ErrorKind::InvalidData)?;
-            let start = page
-                .checked_add(offset % 4096)
-                .ok_or(std::io::ErrorKind::InvalidData)?;
-            let mut n = (4096 - offset % 4096).min(dst.len());
-            while n < dst.len() && pages.get((offset + n) / 4096).copied() == start.checked_add(n) {
-                n += 4096.min(dst.len() - n);
-            }
-            if start.checked_add(n).is_none_or(|end| end > self.size) {
-                return Err(std::io::ErrorKind::InvalidData.into());
-            }
-            // SAFETY: the read lease prevents VM teardown. The guest retains
-            // these DMA pages. No Rust reference into VM memory is formed,
-            // and the output belongs to one unpublished native frame.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    std::ptr::with_exposed_provenance::<u8>(base + start),
-                    dst.as_mut_ptr(),
-                    n,
-                );
-            }
-            dst = &mut dst[n..];
-            offset += n;
-        }
-        Ok(())
-    }
 }
 struct Presenter {
     server: trames_wayland::Server,
@@ -222,16 +101,10 @@ pub unsafe extern "C" fn session_gpu_display(
     ram: *mut u8,
     size: usize,
 ) -> u64 {
-    if ram.is_null() || monitor.display.is_some() {
-        return 0;
-    }
-    let Ok(server) = trames_wayland::Server::new() else {
+    // SAFETY: the monitor retains RAM through session_gpu_close.
+    let Ok(server) = (unsafe { monitor.attach(ram, size) }) else {
         return 0;
     };
-    let ram = Arc::new(Ram {
-        base: std::sync::RwLock::new(Some(ram.expose_provenance())),
-        size,
-    });
     let presenter = Arc::new(Presenter {
         server: server.clone(),
         start: std::time::Instant::now(),
@@ -246,15 +119,9 @@ pub unsafe extern "C" fn session_gpu_display(
     let target: Arc<dyn IoWake> = presenter.clone();
     let signal = IoSignal::new(0, Arc::downgrade(&target));
     let subscription = server.subscribe(&signal).retain_signal(signal);
-    monitor.service.display = Some(trames_wayland::device::Device::new(
-        server,
-        ram.clone(),
-        monitor.irq.clone(),
-    ));
-    monitor.display = Some(Display {
-        ram,
+    DISPLAY.set(Some(Display {
         presenter,
         _subscription: subscription,
-    });
+    }));
     trames_shared::display_wire::VERSION
 }

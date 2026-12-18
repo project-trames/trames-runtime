@@ -7,7 +7,7 @@ use trames_shared::{
     collections::CatalogMap,
     display_wire as wire, io,
     state::{Catalog, Slot},
-    Mapping, Published, Readiness, SharedFile,
+    LogicalSize, Mapping, Published, Readiness, SharedFile,
 };
 use trames_vfs::{DisplayDevice, DisplayPort, DisplayRight};
 use trames_vulkan::transport::Connector;
@@ -75,7 +75,17 @@ pub(super) fn retire() {
 struct Device {
     link: Arc<Connector>,
     next: AtomicU64,
-    pins: Catalog<CatalogMap<u64, Arc<Mapping>>>,
+    pins: Catalog<CatalogMap<u64, Arc<Grant>>>,
+}
+// Only changes to exported inodes advance this generation. Never map
+// pages, take a device gate or ring the doorbell inside a resize callback.
+static RESIZED: AtomicU64 = AtomicU64::new(0);
+struct Grant {
+    port: u64,
+    file: SharedFile,
+    size: LogicalSize,
+    sent: AtomicU64,
+    pin: Slot<Option<Mapping>>,
 }
 type Stream = Arc<dyn DisplayPort>;
 fn err(n: i32) -> io::Error {
@@ -87,19 +97,10 @@ fn take_word(input: &mut &[u8]) -> io::Result<u64> {
     Ok(u64::from_le_bytes(n.try_into().unwrap()))
 }
 impl Device {
-    fn export(&self, port: u64, file: &SharedFile) -> io::Result<Handle> {
-        let mut args = [0; 16];
-        let size = file.len();
-        args[0] = size as u64;
-        let id = self
-            .next
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
-            .map_err(|_| err(75))?;
-        args[1] = id;
-        (args[2], args[3]) = file.key();
+    fn map(file: &SharedFile, size: usize) -> io::Result<(Option<Mapping>, Vec<u8>)> {
         let mut pages = Vec::new();
         if size != 0 {
-            let map = Arc::new(file.map(0, size)?);
+            let map = file.map(0, size)?;
             pages
                 .try_reserve_exact(map.page_count() * 8)
                 .map_err(|_| err(12))?;
@@ -110,8 +111,60 @@ impl Device {
                     .ok_or_else(|| err(14))?;
                 pages.extend_from_slice(&offset.to_le_bytes());
             }
-            self.pins.edit(|pins| pins.insert(id, map.clone()));
+            return Ok((Some(map), pages));
         }
+        Ok((None, pages))
+    }
+    // The VFS owns a single writer per outgoing stream. An immutable
+    // catalog snapshot holds each loan through the reply, even if the
+    // compositor releases the last buffer on another CPU in the meantime.
+    fn refresh(&self, port: u64) -> io::Result<()> {
+        self.pins.with_snapshot(|pins| {
+            for (&id, grant) in pins.iter() {
+                if grant.port != port {
+                    continue;
+                }
+                let revision = grant.size.revision();
+                if revision == grant.sent.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let size = grant.file.len();
+                let (pin, pages) = Self::map(&grant.file, size)?;
+                let mut args = [0; 16];
+                args[0] = size as u64;
+                args[1] = id;
+                self.link.display(wire::RESIZE, port, &mut args, &pages)?;
+                drop(grant.pin.replace(pin));
+                grant.sent.store(revision, Ordering::Relaxed);
+            }
+            Ok(())
+        })
+    }
+    fn export(&self, port: u64, file: &SharedFile) -> io::Result<Handle> {
+        let mut args = [0; 16];
+        let observer = LogicalSize::new(0);
+        observer.follow(&file.logical_size()).map_err(|_| err(5))?;
+        observer.on_change(|| {
+            RESIZED.fetch_add(1, Ordering::Release);
+        });
+        let revision = observer.revision();
+        let size = file.len();
+        args[0] = size as u64;
+        let id = self
+            .next
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+            .map_err(|_| err(75))?;
+        args[1] = id;
+        (args[2], args[3]) = file.key();
+        let (pin, pages) = Self::map(file, size)?;
+        let grant = Arc::new(Grant {
+            port,
+            file: file.clone(),
+            size: observer,
+            sent: AtomicU64::new(revision),
+            pin: Slot::new(pin),
+        });
+        self.pins.edit(|pins| pins.insert(id, grant.clone()));
         match self.link.display(wire::MAP, port, &mut args, &pages) {
             Ok((token, _)) => Ok(Handle(token, self.link.clone())),
             Err(e) => {
@@ -158,6 +211,7 @@ struct Port {
     handle: Handle,
     blocked: [AtomicU64; 2],
     pending: Slot<Option<Pending>>,
+    sizes: AtomicU64,
 }
 impl Port {
     fn open(id: u64, link: &Arc<Connector>) -> Stream {
@@ -165,6 +219,7 @@ impl Port {
             handle: Handle(id, link.clone()),
             blocked: core::array::from_fn(|_| AtomicU64::new(u64::MAX)),
             pending: Slot::default(),
+            sizes: AtomicU64::new(RESIZED.load(Ordering::Relaxed)),
         })
     }
     fn exchange(
@@ -178,6 +233,13 @@ impl Port {
         let before = link.generation(slot);
         if self.blocked[write as usize].load(Ordering::Acquire) == before {
             return Err(err(11));
+        }
+        if write {
+            let sizes = RESIZED.load(Ordering::Acquire);
+            if self.sizes.load(Ordering::Relaxed) != sizes {
+                DISPLAY.get().ok_or_else(|| err(19))?.refresh(*id)?;
+                self.sizes.store(sizes, Ordering::Relaxed);
+            }
         }
         let result = link.display(
             if write { wire::SEND } else { wire::RECEIVE },

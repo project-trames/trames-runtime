@@ -304,7 +304,7 @@ impl Snapshot<'_> {
                 }
             }
             38 if a[3] != 0 => self.array(a[3], 6, 8)?,
-            85 | 86 | 89 => self.array(a[2], 1, 4)?,
+            85 | 86 | 89 if a[3] != 0 => self.array(a[2], 1, 4)?,
             91 => self.array(a[4], a[5], 8)?,
             112 => self.array(a[2], a[3], 1)?,
             219 => self.array(a[2], a[3], 8)?,

@@ -361,14 +361,8 @@ impl Backend {
                     vec![2u32, 1]
                 };
                 let total = if op == 85 { 1 } else { 2 };
-                let capacity = read32(m, a[2])? as usize;
-                let count = if a[3] == 0 {
-                    total
-                } else {
-                    total.min(capacity)
-                };
-                output(m, a[2], 4)?;
-                if a[3] != 0 && capacity != 0 {
+                let count = enumeration_count(m, a[2], a[3], total)?;
+                if a[3] != 0 && count != 0 {
                     let words = count * if op == 85 { 2 } else { 1 };
                     write(
                         m,
@@ -382,7 +376,7 @@ impl Backend {
                     )?;
                 }
                 write(m, a[2], &(count as u32).to_le_bytes())?;
-                if a[3] != 0 && capacity < total {
+                if count < total {
                     return Err(vk::Result::INCOMPLETE.into());
                 }
                 Ok(())
@@ -667,18 +661,12 @@ impl Backend {
             }
             89 => {
                 let chain = &self.wayland.chains[&a[1]];
-                let capacity = read32(m, a[2])? as usize;
-                output(m, a[2], 4)?;
-                let count = if a[3] == 0 {
-                    chain.images.len()
-                } else {
-                    capacity.min(chain.images.len())
-                };
-                if a[3] != 0 {
+                let count = enumeration_count(m, a[2], a[3], chain.images.len())?;
+                if a[3] != 0 && count != 0 {
                     write_words(m, a[3], &chain.images[..count], count * 8)?;
                 }
                 write(m, a[2], &(count as u32).to_le_bytes())?;
-                if a[3] != 0 && count < chain.images.len() {
+                if count < chain.images.len() {
                     return Err(vk::Result::INCOMPLETE.into());
                 }
             }

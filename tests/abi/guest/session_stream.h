@@ -65,14 +65,28 @@ static void net_irq(void) {
         exit(2);
     }
 }
+#ifdef SESSION_DESKTOP
+extern int session_desktop_wait(const void *, intptr_t, intptr_t, intptr_t);
+#endif
 static int net_wait(HANDLE cpu) {
 #ifdef SESSION_DISK
-    if (net_outbound) {
+#ifdef SESSION_DESKTOP
+    int desktop = gpu_device && screen_port && !net_port;
+#else
+    int desktop = 0;
+#endif
+    if (net_outbound || desktop) {
         HANDLE screen = NULL;
 #ifdef SESSION_CONSOLE
         if (screen_port && !screen_closed) screen = screen_socket_event;
 #endif
-        int active = session_net_wait(net_owner, (intptr_t)net_bell, (intptr_t)screen, (intptr_t)cpu);
+        int active;
+#ifdef SESSION_DESKTOP
+        if (desktop)
+            active = session_desktop_wait(net_owner, (intptr_t)net_bell, (intptr_t)screen, (intptr_t)cpu);
+        else
+#endif
+            active = session_net_wait(net_owner, (intptr_t)net_bell, (intptr_t)screen, (intptr_t)cpu);
         if (active < 0) net_error("gateway wait");
 #ifdef SESSION_CONSOLE
         if (active && screen) {

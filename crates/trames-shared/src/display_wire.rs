@@ -10,6 +10,7 @@ pub const PIPE: u64 = 5;
 pub const MAP: u64 = 6;
 pub const RETIRED: u64 = 7;
 pub const SURFACE: u64 = 8;
+pub const RESIZE: u64 = 9;
 pub const FILE: u64 = 1;
 pub const WRITER: u64 = 2;
 /// Slot zero also notifies retirement. Slots coalesce, never identify a resource.

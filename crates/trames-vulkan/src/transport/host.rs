@@ -160,6 +160,7 @@ impl Drop for Binding {
 pub struct Service {
     pub display: Option<trames_wayland::device::Device>,
     budget: Budget,
+    graphics: bool,
     next: AtomicU64,
     bindings: Mutex<BTreeMap<u64, Arc<Binding>>>,
     irq: Arc<dyn IoWake>,
@@ -175,6 +176,7 @@ impl Service {
     pub fn new(budget: Budget, irq: Arc<dyn IoWake>) -> Self {
         Self {
             budget,
+            graphics: true,
             display: None,
             irq,
             next: AtomicU64::new(1),
@@ -187,6 +189,11 @@ impl Service {
             polls: Default::default(),
             lost: Default::default(),
         }
+    }
+    /// A desktop may allow SHM surfaces while denying access to the
+    /// host graphics driver. Enforce this before allocating any context.
+    pub fn restrict_to_display(&mut self) {
+        self.graphics = false;
     }
     pub fn submit(&self, lane: &mut Lane, p: &mut Packet, data: &mut [u8]) {
         self.calls.fetch_add(1, Ordering::Relaxed);
@@ -253,6 +260,10 @@ impl Service {
                 out.clear();
                 (-i64::from(errno)) as u64
             }));
+            return;
+        }
+        if !self.graphics {
+            p.finish(UNSUPPORTED);
             return;
         }
         if p.action == OPEN {
@@ -428,6 +439,19 @@ mod tests {
         assert_eq!((p.status, p.value), (DONE, 0));
         assert_ne!(p.context, 0);
         p.context
+    }
+
+    #[test]
+    fn display_only_grant_never_opens_a_driver_context() {
+        let mut service = device();
+        service.restrict_to_display();
+        let mut p = packet(OPEN, 0);
+        service.submit(&mut Lane::default(), &mut p, &mut [0; 8]);
+        assert_eq!((p.status, p.value, p.context), (DONE, UNSUPPORTED, 0));
+        assert!(service.bindings.lock().unwrap().is_empty());
+        let mut p = packet(DISPLAY, 0);
+        service.submit(&mut Lane::default(), &mut p, &mut [0; 8]);
+        assert_eq!(p.value, (-19i64) as u64);
     }
 
     #[test]
