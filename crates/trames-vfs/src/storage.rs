@@ -897,6 +897,9 @@ struct ManifestSnapshot {
     // A successful lookup under the private mount lease excludes creation
     // on first open. An absent or unverified name still needs a root sync.
     wal_present: bool,
+    // A lost final acknowledgement can hide a committed rename. Neither
+    // image may be used for further publication or orphan reclamation.
+    uncertain: bool,
     wal_file: Option<LogFile>,
     scratch: Vec<u8>,
     operations: Vec<journal::Op>,
@@ -964,7 +967,10 @@ impl DiskStore {
         // their removal with a durable sweep, rechecking after admission.
         // An unrelated or hostile path is always subject to create_new.
         if self.objects.contains(inode) {
-            let _checkpoint = self.checkpoint.acquire()?;
+            let checkpoint = self.checkpoint.acquire()?;
+            if checkpoint.as_ref().is_some_and(ManifestSnapshot::failed) {
+                return Err(Errno(5));
+            }
             self.objects.reclaim(inode, |ino| self.remove_object(ino))?;
         }
         let file = self.io.create_object(inode)?;
@@ -1037,23 +1043,51 @@ impl DiskStore {
         Ok(())
     }
 
-    fn commit_admitted(&self, bytes: &[u8], permit: Option<cgroup::IoPermit>) -> Result<()> {
-        let tmp = Key::PendingManifest;
-        let mut file = self.io.record(tmp)?;
-        let before_rename = (|| {
-            io_write::write_all(&mut file, bytes, permit).map_err(host_errno)?;
-            file.sync_all().map_err(host_errno)?;
-            self.sync_objects()?;
-            self.io.rename(tmp, Key::Manifest)
-        })();
-        if let Err(e) = before_rename {
-            let _ = self.io.remove(tmp);
-            return Err(e);
+    fn commit_admitted(
+        &self,
+        state: &mut Option<ManifestSnapshot>,
+        bytes: &[u8],
+        permit: Option<cgroup::IoPermit>,
+    ) -> Result<Option<Errno>> {
+        use provider::Publication;
+        let objects = self.objects_generation.load(Ordering::Relaxed);
+        let sync_objects = self.objects_synced.load(Ordering::Relaxed) < objects;
+        let outcome = self.io.replace_manifest(bytes, sync_objects);
+        let prefix = match outcome {
+            Publication::NotStarted(e) => return Err(e),
+            Publication::Rejected(n, _) | Publication::Unknown(n, _) => n,
+            _ => bytes.len(),
+        };
+        if let Some(permit) = permit {
+            permit.complete(prefix as u64);
         }
-        // The caller records the new sequence before reporting directory
-        // durability failures. Rename is already the namespace commit point.
-        self.directory_generation.fetch_add(1, Ordering::Relaxed);
-        Ok(())
+        match outcome {
+            Publication::Rejected(_, e) => return Err(e),
+            Publication::Unknown(_, e) => {
+                if let Some(snapshot) = state {
+                    snapshot.uncertain = true;
+                }
+                return Err(e);
+            }
+            _ => {}
+        }
+        if sync_objects {
+            #[cfg(test)]
+            self.sync_trace.lock().unwrap().push("objects");
+            self.objects_synced.fetch_max(objects, Ordering::Relaxed);
+        }
+        let root = self.directory_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        if matches!(outcome, Publication::Durable) {
+            #[cfg(test)]
+            self.sync_trace.lock().unwrap().push("directory");
+            self.directory_synced.fetch_max(root, Ordering::Relaxed);
+        }
+        // Always publish the committed image before reporting a root error.
+        Ok(if let Publication::Unsynced(e) = outcome {
+            Some(e)
+        } else {
+            None
+        })
     }
     pub(super) fn sync_directory(&self) -> Result<()> {
         let generation = self.directory_generation.load(Ordering::Relaxed);

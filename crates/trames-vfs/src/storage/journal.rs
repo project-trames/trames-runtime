@@ -601,11 +601,15 @@ pub(super) fn replay_before(image: &mut Image, bytes: &[u8], before: Option<u64>
 }
 
 impl ManifestSnapshot {
+    pub(super) fn failed(&self) -> bool {
+        self.uncertain || self.wal_file.as_ref().is_some_and(LogFile::failed)
+    }
     pub(super) fn new(image: Image) -> Self {
         Self {
             image,
             checkpointed: false,
             wal_present: false,
+            uncertain: false,
             wal_file: None,
             scratch: Vec::with_capacity(512),
             operations: Vec::with_capacity(8),
@@ -741,7 +745,7 @@ impl DiskStore {
             .positioned(position, true)
     }
     pub(super) fn flush_journal(&self, state: &mut ManifestSnapshot) -> Result<()> {
-        if state.wal_file.as_ref().is_some_and(LogFile::failed) {
+        if state.failed() {
             return Err(Errno(5));
         }
         self.sync_objects()?;
@@ -776,11 +780,7 @@ impl DiskStore {
         {
             return Err(Errno(5));
         }
-        if state
-            .as_ref()
-            .and_then(|s| s.wal_file.as_ref())
-            .is_some_and(LogFile::failed)
-        {
+        if state.as_ref().is_some_and(ManifestSnapshot::failed) {
             return Err(Errno(5));
         }
         let image = Image::decode(&bytes)?;
@@ -800,7 +800,7 @@ impl DiskStore {
         }
         let permit = cgroup::admit_io(bytes.len() as u64, true).map_err(host_errno)?;
         self.sync_dirty_objects()?;
-        self.commit_admitted(&bytes, permit)?;
+        let root_error = self.commit_admitted(state, &bytes, permit)?;
         // Rename has committed this image. A directory-flush failure leaves
         // its sequence available for recovery against the retained old journal.
         if let Some(current) = state.as_mut() {
@@ -808,6 +808,9 @@ impl DiskStore {
             current.image = image;
         } else {
             *state = Some(ManifestSnapshot::new(image));
+        }
+        if let Some(error) = root_error {
+            return Err(error);
         }
         self.sync_directory()?;
         let state = state.as_mut().unwrap();
@@ -833,7 +836,7 @@ impl DiskStore {
         {
             return Err(Errno(5));
         }
-        if state.wal_file.as_ref().is_some_and(LogFile::failed) {
+        if state.failed() {
             return Err(Errno(5));
         }
         let sequence = state.image.sequence.checked_add(1).ok_or(Errno(75))?;

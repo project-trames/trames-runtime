@@ -50,6 +50,7 @@ fn positioned(id: u64, result: Position) -> [u64; 3] {
 }
 
 enum Handle {
+    Manifest(Mutex<Option<manifest::Pending>>),
     Reader(Mutex<Box<dyn Read + Send>>),
     Record(Mutex<Box<dyn RecordIo>>),
     Object(Arc<dyn ObjectIo>, bool),
@@ -192,6 +193,68 @@ impl Device {
             ],
         })
     }
+    // A cursor owns only the temporary file, never a caller pointer or an
+    // entire image. Detach it before physical I/O, including on the last chunk.
+    fn replace_manifest(&self, r: Request, bytes: &[u8]) -> Result<[u64; 3]> {
+        let [total, offset, objects] = r.args;
+        let end = offset.checked_add(bytes.len() as u64).ok_or(Errno(22))?;
+        if bytes.is_empty()
+            || total > i64::MAX as u64
+            || end > total
+            || objects > 1
+            || (offset == 0) != (r.handle == 0)
+            || r.key != [0; 3]
+            || r.target != [0; 3]
+        {
+            return Err(Errno(22));
+        }
+        let mut id = r.handle;
+        let mut pending = if id == 0 {
+            if end != total {
+                id = self
+                    .next
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                    .map_err(|_| Errno(75))?;
+            }
+            match manifest::Pending::begin(&self.store, total as usize, objects == 1) {
+                Ok(file) => file,
+                Err(e) => return Ok([NOT_STARTED, 0, e.0.into()]),
+            }
+        } else {
+            let mut handles = self.handles.write();
+            let Handle::Manifest(slot) = handles.get(&id).ok_or(Errno(9))?.as_ref() else {
+                return Err(Errno(9));
+            };
+            let file = slot.lock().take().ok_or(Errno(9))?;
+            handles.remove(&id);
+            drop(handles);
+            if file.written as u64 != offset
+                || file.total as u64 != total
+                || file.objects != (objects == 1)
+            {
+                file.abort(&self.store);
+                return Err(Errno(22));
+            }
+            file
+        };
+        if let Err(e) = pending.append(bytes) {
+            let n = pending.written as u64;
+            pending.abort(&self.store);
+            return Ok([REJECTED, n, e.0.into()]);
+        }
+        if end != total {
+            let handle = Arc::new(Handle::Manifest(Mutex::new(Some(pending))));
+            self.handles.write().insert(id, handle);
+            return Ok([MORE, end, id]);
+        }
+        if let Err(e) = pending.finish(&self.store) {
+            return Ok([REJECTED, end, e.0.into()]);
+        }
+        Ok(match self.store.sync_directory(Directory::Root) {
+            Ok(()) => [DURABLE, end, 0],
+            Err(e) => [RENAMED, end, e.0.into()],
+        })
+    }
     fn execute(&self, r: Request, data: &mut [u8]) -> Result<[u64; 3]> {
         let [a, b, c] = r.args;
         let key = || decode(r.key);
@@ -206,6 +269,7 @@ impl Device {
                     | READ_AT
                     | WRITE_AT
                     | NEXT
+                    | REPLACE_MANIFEST
                     | DATA_INFO
                     | READ_ONCE
                     | WRITE_ONCE
@@ -241,6 +305,7 @@ impl Device {
                     self.store.installing() as u64,
                 ])
             }
+            REPLACE_MANIFEST => return self.replace_manifest(r, data),
             EXTENSIONS => return Ok([BATCH_IO, 0, 0]),
             INFO => return self.info_words(key()?),
             DATA_INFO if !data.is_empty() && data.len().is_multiple_of(24) => {
@@ -327,7 +392,11 @@ impl Device {
             })?,
             CLOSE => {
                 let old = self.handles.write().remove(&r.handle);
-                drop(old.ok_or(Errno(9))?);
+                if let Handle::Manifest(slot) = old.ok_or(Errno(9))?.as_ref() {
+                    if let Some(file) = slot.lock().take() {
+                        file.abort(&self.store);
+                    }
+                }
             }
             NEXT | READ | WRITE | SEEK | SET_LEN | SYNC | READ_AT | WRITE_AT | BLOCKS | RESERVE
             | RANGE => {

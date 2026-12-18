@@ -2,9 +2,9 @@
 //! Native metadata admission retains original targets and published phases.
 use super::*;
 
-struct Store(PathBuf);
+pub(super) struct Store(pub(super) PathBuf);
 impl Store {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self(std::env::temp_dir().join(format!(
             "trames-metadata-origin-{}-{}",
             std::process::id(),
@@ -444,11 +444,11 @@ fn provider_and_path_open_share_the_original_volume_and_recovery_rules() {
     assert_eq!(restored.executable(b"/two").unwrap(), b"native bytes");
 }
 
-mod physical {
+pub(super) mod physical {
     use super::*;
     use provider::{device::*, Stage};
     use trames_shared::io::{Seek, SeekFrom};
-    struct Local(Device);
+    pub(in crate::storage) struct Local(pub(in crate::storage) Device);
     impl Channel for Local {
         fn max_payload(&self) -> usize {
             127

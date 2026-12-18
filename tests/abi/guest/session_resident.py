@@ -55,7 +55,7 @@ def verify(results, cpus, *, streamed=False, ordered=False):
         # A fixed cost on both sides would escape the repetition check.
         # RECORD, RENAME, WRITE, SET_LEN, SYNC, WRITE_AT and the one-shot
         # write/sync calls have no place in a clean read-only reboot.
-        if name != 'init' and counts.keys() & {7, 10, 14, 16, 17, 19, 30, 31}:
+        if name != 'init' and counts.keys() & {7, 10, 14, 16, 17, 19, 30, 31, 32}:
             raise ValueError(('unexpected clean-volume writeback', name, counts))
         # Both files and the directory fit in single windows. STREAM_IO
         # must not create a cursor or query EOF via an independent call.
@@ -97,20 +97,26 @@ def recovery_cases(volume):
             raise ValueError(('incomplete recovery', name))
 
 
-def verify_recovery(results, cpus, *, journal=False):
+def verify_recovery(results, cpus, *, journal=False, manifest=False):
     for name in ('discard', 'torn', 'clean'):
         returns, counts = account(name, results[name], cpus)
         if name == 'torn':
-            # Object and manifest publication still need distinct barriers.
-            # Older monitors use separate resize, rewind and sync requests.
-            if (not {7, 10, 14, 17} <= counts.keys() or counts.get(8) != (2, 0, 0)
-                    or counts.get(12, (0,))[0] not in (2, 3)):
+            # An ordered publication contains the root sync. The isolated
+            # object cleanup must still have a separate pre-publication sync.
+            if counts.get(8) != (2, 0, 0):
+                raise ValueError(('missing recovery cleanup', counts))
+            if 32 in counts:
+                if (counts[32][0] != 1 or counts.get(12) != (1, 0, 0)
+                        or counts.keys() & {10, 14, 15, 16, 17}):
+                    raise ValueError(('redundant recovery operations', counts))
+            elif (manifest or not {7, 10, 14, 17} <= counts.keys()
+                  or counts.get(12, (0,))[0] not in (2, 3)):
                 raise ValueError(('missing recovery publication', counts))
-            if journal and (counts.keys() & {15, 16} or counts[12][0] != 2):
+            elif journal and (counts.keys() & {15, 16} or counts[12][0] != 2):
                 raise ValueError(('redundant journal reset', counts))
         elif (counts.get(12) != (1, 0, 0)
               or counts.get(8, (0,))[0] != int(name == 'discard')
-              or counts.keys() & {1, 7, 10, 14, 16, 17}):
+              or counts.keys() & {1, 7, 10, 14, 16, 17, 32}):
             raise ValueError(('unexpected recovery requests', name, counts))
         print(name, 'disk returns', returns)
 
@@ -118,9 +124,13 @@ def verify_recovery(results, cpus, *, journal=False):
 JOURNAL_CASES = ('jinit', 'existing', 'missing', 'reopen', 'reread')
 
 
-def journal_images(folder, kernel, amd64):
+def journal_images(folder, kernel, amd64, *, wide=False):
     probe, = build_probes(folder, amd64, ['session_journal'])
     root = entry(b'probe', probe.read_bytes()) + entry(b'data', b'O' * 4096)
+    if wide:
+        # Directories enlarge the manifest without extra object-file traffic.
+        directory = struct.pack('<QQQqQ', 0o755, 0, 0, 0, 0)
+        root += b''.join(sized(f'd{i:048d}'.encode()) + directory for i in range(1536))
     for name in JOURNAL_CASES:
         init = name == 'jinit'
         args = ['/probe'] if init else ['/probe', 'read' if name in ('reopen', 'reread') else 'write']
@@ -128,28 +138,40 @@ def journal_images(folder, kernel, amd64):
         yield name, pack(kernel, boot)
 
 
-def verify_journal(results, cpus):
+def verify_journal(results, cpus, *, manifest=False, wide=False):
     samples = {}
     for name in JOURNAL_CASES:
         returns, counts = account(name, results[name], cpus)
-        if 15 in counts:
-            raise ValueError(('standalone seek', name, counts))
-        if name == 'jinit' and 16 in counts:
+        if 15 in counts or (manifest and 10 in counts):
+            raise ValueError(('standalone seek or rename', name, counts))
+        if name == 'jinit' and (16 in counts or (manifest and 32 not in counts)):
             raise ValueError(('standalone initial reset', counts))
         if name in ('existing', 'missing'):
-            if counts.get(16) != (2, 0, 0) or counts.get(10) != (2, 0, 0):
+            if counts.get(16) != (2, 0, 0):
+                raise ValueError(('expected two journal resets', name, counts))
+            if 32 in counts:
+                calls, size, _ = counts[32]
+                # Two snapshots of equal length. A full window uses a 17-page
+                # stride and a 16-word Packet on both Session ABIs.
+                window = 17 * 4096 - 16 * 8
+                chunks = (size // 2 + window - 1) // window
+                if (size % 2 or calls != 2 * chunks or (chunks > 1) != wide
+                        or counts.get(7) != (1, 0, 0) or 10 in counts):
+                    raise ValueError(('unexpected manifest windows', name, counts))
+            elif manifest or counts.get(10) != (2, 0, 0):
                 raise ValueError(('expected two checkpoints', name, counts))
             samples[name] = counts
         # Rename changes ctime, so the first read can persist atime.
         # The identical next boot has no reason to republish.
-        if name == 'reread' and counts.keys() & {7, 10, 14, 16, 17}:
+        if name == 'reread' and counts.keys() & {7, 10, 14, 16, 17, 32}:
             raise ValueError(('unexpected clean restart write', counts))
         print(name, 'disk returns', returns)
     existing = samples['existing'].copy()
     missing = samples['missing'].copy()
-    # Mount and two manifest publications must sync their directories.
-    # Only creation needs the fourth barrier. All other calls must match.
-    if (existing.pop(12, None) != (3, 0, 0) or missing.pop(12, None) != (4, 0, 0)
+    # The compound operation includes both publication barriers.
+    separate = 1 if 32 in existing else 3
+    if (existing.pop(12, None) != (separate, 0, 0)
+            or missing.pop(12, None) != (separate + 1, 0, 0)
             or missing != existing):
         raise ValueError(('journal creation should add one directory sync', samples))
 
@@ -165,7 +187,10 @@ def main():
                         help='also require a single ordered mount barrier')
     parser.add_argument('--journal', action='store_true',
                         help='also require positioned journal I/O and test checkpoints')
+    parser.add_argument('--manifest', action='store_true',
+                        help='require ordered single- and multi-window manifest writes')
     args = parser.parse_args()
+    args.journal |= args.manifest
     args.ordered |= args.journal
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
@@ -182,10 +207,12 @@ def main():
             for name in recovery_cases(folder / 'disk'):
                 results[name] = subprocess.check_output(
                     [args.monitor, image, '--capture', '20', '--disk', folder / 'disk'], timeout=30)
-            verify_recovery(results, args.cpus, journal=args.journal)
-        if args.journal:
-            disk = folder / 'journal'
-            for name, data in journal_images(folder, args.kernel, args.amd64):
+            verify_recovery(results, args.cpus, journal=args.journal, manifest=args.manifest)
+        if not args.journal:
+            return
+        for wide in ((False, True) if args.manifest else (False,)):
+            disk = folder / ('wide' if wide else 'journal')
+            for name, data in journal_images(folder, args.kernel, args.amd64, wide=wide):
                 image.write_bytes(data)
                 flag = '--init-disk' if name == 'jinit' else '--disk'
                 if name == 'missing':
@@ -194,7 +221,7 @@ def main():
                     [args.monitor, image, '--capture', '20', flag, disk], timeout=30)
                 if (disk / 'manifest.wal').stat().st_size:
                     raise ValueError(('uncleared journal', name))
-            verify_journal(results, args.cpus)
+            verify_journal(results, args.cpus, manifest=args.manifest, wide=wide)
 
 
 if __name__ == '__main__':

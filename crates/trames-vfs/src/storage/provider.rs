@@ -3,7 +3,9 @@
 //! address or Linux descriptor crosses this interface. The store lease
 //! remains live until the last open inode and its submitted work are gone.
 use crate::Errno;
+mod manifest;
 use alloc::{boxed::Box, format, string::String, sync::Arc, vec::Vec};
+pub use manifest::Publication;
 use trames_shared::io::{self, Read, Seek, Write};
 type Result<T> = core::result::Result<T, Errno>;
 
@@ -210,6 +212,12 @@ pub trait Store: Send + Sync {
     /// Journal opens preserve existing bytes. All temporary names require
     /// exclusive creation. Reject all other keys.
     fn record(&self, key: Key) -> Result<Box<dyn RecordIo>>;
+    /// One admitted record. The caller chooses whether object names need
+    /// a barrier before the rename. The report distinguishes a committed
+    /// rename from a successful parent-directory sync.
+    fn replace_manifest(&self, bytes: &[u8], objects: bool) -> Publication {
+        manifest::replace(self, bytes, objects)
+    }
     /// Append at EOF or truncate, rewind and sync after a durable checkpoint.
     fn open_journal(&self, clear: bool) -> Result<(Box<dyn RecordIo>, Position)> {
         open_journal(self, clear)

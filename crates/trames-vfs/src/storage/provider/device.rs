@@ -6,6 +6,8 @@ use trames_shared::io::SeekFrom;
 
 #[cfg(not(target_os = "none"))]
 mod host;
+#[cfg(test)]
+mod manifest_tests;
 #[cfg(not(target_os = "none"))]
 pub use host::Device;
 
@@ -49,7 +51,14 @@ const BATCH_IO: u64 = 1;
 const STREAM_IO: u64 = 1 << 32;
 const ORDERED_SYNC: u64 = 1 << 33;
 const JOURNAL_IO: u64 = 1 << 34;
-const OPTIONAL: u64 = STREAM_IO | ORDERED_SYNC | JOURNAL_IO;
+const MANIFEST_IO: u64 = 1 << 35;
+const OPTIONAL: u64 = STREAM_IO | ORDERED_SYNC | JOURNAL_IO | MANIFEST_IO;
+const REPLACE_MANIFEST: u64 = 32;
+const MORE: u64 = MANIFEST_IO;
+const NOT_STARTED: u64 = MANIFEST_IO | 1;
+const REJECTED: u64 = MANIFEST_IO | 2;
+const RENAMED: u64 = MANIFEST_IO | 3;
+const DURABLE: u64 = MANIFEST_IO | 4;
 // Journal replies carry a handle (zero for resize), an explicit completion
 // stage and either the resulting cursor or a nonzero errno.
 const POSITIONED: u64 = JOURNAL_IO;
@@ -194,6 +203,7 @@ pub struct Remote {
     batch: bool,
     streams: bool,
     ordered_sync: bool,
+    manifest_io: bool,
     journal_io: bool,
 }
 struct Lease {
@@ -224,6 +234,7 @@ impl Remote {
             batch,
             streams,
             journal_io: flags & JOURNAL_IO != 0,
+            manifest_io: flags & MANIFEST_IO != 0,
             ordered_sync: !initialize && flags & ORDERED_SYNC != 0,
             channel,
             write_sync: write_sync != 0,
@@ -455,6 +466,61 @@ impl Store for Remote {
     }
     fn record(&self, key: Key) -> Result<Box<dyn RecordIo>> {
         Ok(Box::new(self.lease(Request::key(RECORD, key))?))
+    }
+    fn replace_manifest(&self, bytes: &[u8], objects: bool) -> Publication {
+        if !self.manifest_io {
+            return manifest::replace(self, bytes, objects);
+        }
+        if bytes.is_empty() {
+            return Publication::NotStarted(Errno(22));
+        }
+        let mut cursor = Lease {
+            channel: self.channel.clone(),
+            id: 0,
+            journal_io: false,
+        };
+        let mut sent = 0;
+        for chunk in bytes.chunks(self.channel.max_payload()) {
+            let r = Request {
+                handle: cursor.id,
+                args: [bytes.len() as u64, sent as u64, objects as u64],
+                ..Request::new(REPLACE_MANIFEST)
+            };
+            // A completed exchange consumes its cursor unless it returns MORE.
+            // Never retry on an ambiguous transport or completion error.
+            let [tag, count, value] = match self.channel.exchange(r, Payload::Write(chunk)) {
+                Ok(reply) => reply,
+                Err(e) => return Publication::Unknown(sent, e),
+            };
+            let end = sent + chunk.len();
+            let full = count == end as u64;
+            let last = end == bytes.len();
+            let errno = || Errno(value as u32);
+            match (tag, value) {
+                (MORE, 1..) if full && !last && (cursor.id == 0 || cursor.id == value) => {
+                    cursor.id = value;
+                    sent = end;
+                    continue;
+                }
+                (NOT_STARTED, 1..=0xffff_ffff) if sent == 0 && count == 0 => {
+                    return Publication::NotStarted(errno())
+                }
+                (REJECTED, 1..=0xffff_ffff) if (sent as u64..=end as u64).contains(&count) => {
+                    cursor.id = 0;
+                    return Publication::Rejected(count as usize, errno());
+                }
+                (RENAMED, 1..=0xffff_ffff) if full && last => {
+                    cursor.id = 0;
+                    return Publication::Unsynced(errno());
+                }
+                (DURABLE, 0) if full && last => {
+                    cursor.id = 0;
+                    return Publication::Durable;
+                }
+                _ => return Publication::Unknown(sent, Errno(5)),
+            }
+        }
+        Publication::Unknown(sent, Errno(5))
     }
     fn open_journal(&self, clear: bool) -> Result<(Box<dyn RecordIo>, Position)> {
         if !self.journal_io {

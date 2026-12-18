@@ -48,7 +48,7 @@ static int trace_open(void) {
 #ifdef SESSION_DISK_STATS
 // Monitor-only breakdown, one writer per lane. Bucket zero covers unknown
 // opcodes. Neither request validation nor device service depends on it.
-enum { DISK_OPS = 32 };
+enum { DISK_OPS = 33 };
 struct disk_sample { uint64_t calls, requested, errors; };
 static struct disk_sample (*disk_stats)[DISK_OPS];
 #endif
