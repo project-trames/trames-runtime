@@ -10,6 +10,8 @@ mod host;
 #[cfg(not(target_os = "none"))]
 pub use host::{Lane, Service};
 #[cfg(any(test, target_os = "none"))]
+mod batch;
+#[cfg(any(test, target_os = "none"))]
 mod events;
 #[cfg(any(test, target_os = "none"))]
 mod fences;
@@ -36,12 +38,24 @@ const CANCEL: u64 = 4;
 const CLOSE: u64 = 5;
 const DRAIN: u64 = 6;
 const DISPLAY: u64 = 7;
-// OPEN advertises this optional query. Older monitors keep the full-image ABI.
+// OPEN advertises optional protocol extensions. Older monitors keep the legacy ABI.
 const PLAN: u64 = 8;
+const CALL_PLAN: u64 = 9;
+const POLL_PLAN: u64 = 10;
+const BATCH: u64 = 11;
+const BATCH_CALL: u64 = 12;
+const BATCH_CALL_PLAN: u64 = 13;
+const BATCH_POLL: u64 = 14;
+const BATCH_POLL_PLAN: u64 = 15;
 const MAPPING_PLAN: u64 = 1;
+const CALL_BATCH: u64 = 2;
 const RECEIVING: u64 = 3;
 const DONE: u64 = 1;
 const PENDING: u64 = 2;
+const NEED_MAPPINGS: u64 = 4;
+const MAX_BATCH_ITEMS: usize = 64;
+#[cfg(any(target_os = "none", test))]
+const BATCH_BYTE_LIMIT: usize = 60 * 1024;
 const LOST: u64 = (-4i64) as u64;
 #[cfg(not(target_os = "none"))]
 const INVALID: u64 = (-13i64) as u64;
@@ -105,6 +119,93 @@ fn append(out: &mut Vec<u8>, capacity: usize, address: u64, len: usize) -> Optio
     Some(&mut out[at..])
 }
 
+/// Operations that produce no guest-memory output, never suspend as PENDING,
+/// never carry display/image capabilities, and never introduce new coherent
+/// GPU producers. Both endpoints enforce this exact allowlist.
+pub(super) fn batchable_prefix(op: u64) -> bool {
+    crate::protocol::records_only(op)
+        || matches!(
+            op,
+            12 | 15
+                | 18
+                | 22
+                | 24
+                | 26
+                | 28
+                | 30
+                | 33
+                | 35
+                | 37
+                | 38
+                | 39
+                | 40
+                | 49
+                | 50
+                | 53
+                | 55
+                | 61
+                | 65
+                | 67
+                | 69
+                | 88
+                | 93
+                | 113
+                | 116
+                | 128
+                | 139
+                | 209
+                | 216
+                | 219
+                | 221
+                | 231
+                | 250
+                | 276
+                | 277
+        )
+}
+
+#[cfg(any(target_os = "none", test))]
+fn append_batch_item(
+    out: &mut Vec<u8>,
+    capacity: usize,
+    op: u64,
+    args: &[u64; 16],
+    data: &[u8],
+) -> bool {
+    let Some(needed) = data.len().checked_add(18 * 8) else {
+        return false;
+    };
+    if needed > capacity.saturating_sub(out.len()) || out.try_reserve(needed).is_err() {
+        return false;
+    }
+    out.extend_from_slice(&op.to_le_bytes());
+    for word in args {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    out.extend_from_slice(&(data.len() as u64).to_le_bytes());
+    out.extend_from_slice(data);
+    true
+}
+
+#[cfg(not(target_os = "none"))]
+pub(super) struct BatchItem<'a> {
+    pub(super) op: u64,
+    pub(super) args: [u64; 16],
+    pub(super) payload: &'a [u8],
+}
+
+#[cfg(not(target_os = "none"))]
+fn next_batch_item(data: &[u8]) -> Option<(BatchItem<'_>, &[u8])> {
+    let op = word(data, 0)?;
+    let mut args = [0u64; 16];
+    for (i, dst) in args.iter_mut().enumerate() {
+        *dst = word(data, 8 + i * 8)?;
+    }
+    let len = usize::try_from(word(data, 17 * 8)?).ok()?;
+    let (payload, tail) = data.get(18 * 8..)?.split_at_checked(len)?;
+    Some((BatchItem { op, args, payload }, tail))
+}
+
 /// A turn transfers at most one window in each direction. Large requests
 /// wrap the window only after the other endpoint has consumed that part.
 /// The driver sees one immutable command, and is never replayed to drain
@@ -136,7 +237,7 @@ impl Packet {
             }
         }
         if self.version != VERSION
-            || !matches!(self.status, DONE | PENDING)
+            || !matches!(self.status, DONE | PENDING | NEED_MAPPINGS)
             || self.output > limit as u64
         {
             return Err(-4);

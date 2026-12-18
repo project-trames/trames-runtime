@@ -98,6 +98,54 @@ impl Facts {
         }
     }
 
+    pub(super) fn is_clean(&self, device: u64) -> bool {
+        self.flags & FENCE_FACTS != 0 && self.device(device).is_some_and(|d| d.readable())
+    }
+    pub(super) fn can_batch_destroy(&self, device: u64, fence: u64) -> bool {
+        self.flags & FENCE_FACTS != 0
+            && self
+                .device(device)
+                .and_then(|d| d.get(fence))
+                .is_some()
+    }
+    pub(super) fn defer_destroy(&self, device: u64, fence: u64) {
+        if let Some(device) = self.device(device) {
+            device.fences.edit(|f| {
+                f.remove(&fence);
+            });
+        }
+    }
+    pub(super) fn can_batch_reset(&self, a: &[u64; 16], input: &[u8]) -> bool {
+        if self.flags & FENCE_FACTS == 0 || a[2] > 65536 {
+            return false;
+        }
+        let Some(device) = self.device(a[0]) else {
+            return false;
+        };
+        if a[2] == 0 {
+            return device
+                .get(a[1])
+                .is_some_and(|f| f.load(Relaxed) != IN_FLIGHT);
+        }
+        let Some(bytes) = list(a, input) else {
+            return false;
+        };
+        ids(bytes).all(|id| device.get(id).is_some_and(|f| f.load(Relaxed) != IN_FLIGHT))
+    }
+    pub(super) fn defer_reset(&self, a: &[u64; 16], input: &[u8]) {
+        let Some(device) = self.device(a[0]) else {
+            return;
+        };
+        device.fences.edit(|f| {
+            if a[2] == 0 {
+                f.insert(a[1], Arc::new(AtomicU8::new(IDLE)));
+            } else if let Some(bytes) = list(a, input) {
+                for id in ids(bytes) {
+                    f.insert(id, Arc::new(AtomicU8::new(IDLE)));
+                }
+            }
+        });
+    }
     pub(super) fn publishing(&self, device: u64) -> Option<Publication> {
         let device = self.device(device)?;
         device.publishing.fetch_add(1, Relaxed);
@@ -172,7 +220,13 @@ impl Facts {
         let success = p.status == DONE && p.value == 0;
         let device = match self.device(a[0]) {
             Some(device) => device,
-            None if op == 48 && success => {
+            None if (op == 48 && success)
+                || (delivered
+                    && p.status == DONE
+                    && p.deadline_ns == a[0]
+                    && a[0] != 0
+                    && a[0] != u64::MAX) =>
+            {
                 let device = Arc::new(Device::default());
                 self.devices
                     .edit(|devices| devices.insert(a[0], device.clone()));
@@ -346,5 +400,46 @@ mod tests {
             f.response((51, &a), &lost, &[], &[], &[], true);
             assert_eq!(f.local(51, &a, &[]), None);
         }
+    }
+    #[test]
+    fn deferred_fence_reset_destroy_and_clean_device_tracking() {
+        let f = Facts::new(FENCE_FACTS | FENCE_WAITS);
+        // Timeline-only device without any vkCreateFence still tracks clean_device.
+        assert!(!f.is_clean(42));
+        f.response((54, &args(&[42])), &reply(42), &[], &[], &[], true);
+        assert!(f.is_clean(42));
+        f.response((56, &args(&[42])), &reply(u64::MAX), &[], &[], &[], true);
+        assert!(!f.is_clean(42));
+        f.response((202, &args(&[42])), &reply(42), &[], &[], &[], true);
+        assert!(f.is_clean(42));
+
+        // Deferred reset/destroy require known non-in-flight fences.
+        create(&f, 42, 10, true);
+        create(&f, 42, 11, false);
+        assert!(f.can_batch_destroy(42, 10));
+        assert!(!f.can_batch_destroy(42, 99));
+        let pair = array(&[10, 11]);
+        let batch_reset = args(&[42, 0x1000, 2]);
+        assert!(f.can_batch_reset(&batch_reset, &pair));
+        assert!(f.can_batch_reset(&args(&[42, 10]), &[]));
+        assert!(!f.can_batch_reset(&args(&[42, 99]), &[]));
+
+        // In-flight fence cannot be deferred for reset.
+        let targets = f.begin(56, &args(&[42, 0, 0, 0, 11]), &[]);
+        assert!(targets.is_empty());
+        assert!(!f.can_batch_reset(&args(&[42, 11]), &[]));
+        assert!(!f.can_batch_reset(&batch_reset, &pair));
+
+        // Deferred single reset updates local status to NOT_READY and swaps generation.
+        let old_targets = f.begin(201, &args(&[42, 0x1000, 1, 1]), &array(&[10]));
+        f.defer_reset(&args(&[42, 10]), &[]);
+        assert_eq!(f.local(51, &args(&[42, 10]), &[]), Some(1));
+        f.response((201, &args(&[42, 0x1000, 1, 1])), &reply(42), &[], &[], &old_targets, true);
+        assert_eq!(f.local(51, &args(&[42, 10]), &[]), Some(1));
+
+        // Deferred destroy removes local status so queries flush to monitor.
+        f.defer_destroy(42, 10);
+        assert!(!f.can_batch_destroy(42, 10));
+        assert_eq!(f.local(51, &args(&[42, 10]), &[]), None);
     }
 }

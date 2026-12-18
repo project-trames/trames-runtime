@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::{
+    batch::Batch,
     reply::Reply,
     snapshot::{Mapping, Snapshot},
     *,
@@ -8,14 +9,14 @@ use crate::{
     Budget, Buffers, Device, Graph, Job, JobSubscription, Request, Submission, SurfaceLease,
     TransferMetrics,
 };
-use alloc::sync::Arc;
+use alloc::{borrow::Cow, sync::Arc};
 use core::{
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 use trames_memory::MemoryError;
 use trames_shared::collections::CatalogMap;
-use trames_shared::state::Catalog;
+use trames_shared::state::{Catalog, Slot};
 use trames_shared::{time::Instant, IoSignal, Readiness};
 
 pub trait Channel: Send + Sync {
@@ -112,6 +113,8 @@ impl Device for Connector {
             device: self.clone(),
             id: p.context,
             plans: p.args[0] & MAPPING_PLAN != 0,
+            batching: p.args[0] & CALL_BATCH != 0,
+            batch: Slot::default(),
             devices: Catalog::new(Default::default()),
         }))))
     }
@@ -123,6 +126,8 @@ struct Memory {
 }
 struct Session {
     plans: bool,
+    batching: bool,
+    batch: Slot<Batch>,
     devices: Catalog<CatalogMap<u64, Memory>>,
     device: Connector,
     fences: fences::Facts,
@@ -132,6 +137,161 @@ impl Session {
     fn bell(&self) -> &Bell {
         &self.device.bells[self.id as usize % 64]
     }
+    fn has_active_mappings(&self, device: u64) -> bool {
+        self.devices
+            .with_snapshot(|devices| devices.get(&device).is_some_and(|m| !m.active.is_empty()))
+    }
+    fn apply_plan(
+        &self,
+        s: &mut Snapshot<'_>,
+        op: u64,
+        a: &[u64; 16],
+        plan: &[u8],
+    ) -> Result<(), MemoryError> {
+        self.devices.with_snapshot(|devices| {
+            let memory = devices.get(&a[0]);
+            s.planned(op, a, plan, |id| memory?.active.get(&id).copied())
+        })
+    }
+    fn mappings_explicit(
+        &self,
+        s: &mut Snapshot<'_>,
+        op: u64,
+        a: &[u64; 16],
+    ) -> Result<(), MemoryError> {
+        self.devices.with_snapshot(|devices| {
+            let Some(mem) = devices.get(&a[0]) else {
+                return Ok(());
+            };
+            if op == 17 {
+                if let Some(&size) = mem.sizes.get(&a[1]) {
+                    let len = a[3].min(size.saturating_sub(a[2]));
+                    s.memory
+                        .check(a[4], len as usize, trames_memory::Access::Write)?;
+                    s.array(a[4], len, 1)?;
+                }
+            } else if matches!(op, 18..=20) {
+                if let Some(map) = mem.active.get(&a[1]) {
+                    s.mapped_range(*map, op, a)?;
+                }
+            }
+            Ok(())
+        })
+    }
+    fn take_batch(&self) -> Batch {
+        self.batch.with(core::mem::take)
+    }
+    fn store_batch(&self, batch: Batch) {
+        let old = self.batch.with(|b| core::mem::replace(b, batch));
+        drop(old);
+    }
+    fn flush_prefix(&self, metrics: &mut TransferMetrics) -> Result<(), u64> {
+        let mut batch = self.take_batch();
+        let payload = batch.take_prefix();
+        if payload.is_empty() {
+            return Ok(());
+        }
+        let mut p = Packet::new(BATCH, self.id, 0);
+        p.input = payload.len() as u64;
+        metrics.upload_bytes += p.input;
+        let Ok(_) = self.device.channel.exchange(&mut p, &payload) else {
+            return Err(LOST);
+        };
+        if p.status != DONE {
+            return Err(LOST);
+        }
+        if p.value != 0 {
+            return Err(p.value);
+        }
+        Ok(())
+    }
+    fn prepare_terminal<'a>(
+        &self,
+        single_action: u64,
+        batch_action: u64,
+        tail: &'a [u8],
+        metrics: &mut TransferMetrics,
+    ) -> Result<(u64, Cow<'a, [u8]>), u64> {
+        let capacity = self.device.channel.capacity();
+        let mut batch = self.take_batch();
+        if batch.is_empty() {
+            return Ok((single_action, Cow::Borrowed(tail)));
+        }
+        if let Some(combined) = batch.take_with_tail(tail, capacity) {
+            return Ok((batch_action, Cow::Owned(combined)));
+        }
+        self.store_batch(batch);
+        self.flush_prefix(metrics)?;
+        Ok((single_action, Cow::Borrowed(tail)))
+    }
+    fn try_defer(
+        &self,
+        op: u64,
+        a: &[u64; 16],
+        snapshot: &mut Snapshot<'_>,
+        metrics: &mut TransferMetrics,
+    ) -> Result<Option<u64>, MemoryError> {
+        if !self.batching || !batchable_prefix(op) || a[0] == 0 {
+            return Ok(None);
+        }
+        let capacity = self.device.channel.capacity();
+        let eligible = match op {
+            15 => self
+                .devices
+                .with_snapshot(|d| d.get(&a[0]).is_some_and(|m| m.sizes.contains_key(&a[1]))),
+            18 => {
+                let map = self
+                    .devices
+                    .with_snapshot(|d| d.get(&a[0]).and_then(|m| m.active.get(&a[1]).copied()));
+                let Some(map) = map else {
+                    return Ok(None);
+                };
+                let est = map.len.saturating_add(16);
+                if usize::try_from(est)
+                    .ok()
+                    .is_none_or(|n| !Batch::item_fits(n, capacity))
+                {
+                    return Ok(None);
+                }
+                snapshot.mapped_range(map, op, a)?;
+                true
+            }
+            33 | 216 | 250 => !self.has_active_mappings(a[0]),
+            38 => a[2] & !7 == 0,
+            40 | 53 => a[2] & !1 == 0,
+            49 => self.fences.can_batch_destroy(a[0], a[1]),
+            50 => self.fences.can_batch_reset(a, &snapshot.data),
+            276 => a[3] > 0 && a[3] <= 64 && a[5] >= 8 && a[5] <= 16384,
+            277 => a[3] > 0 && a[3] <= 8192,
+            _ => true,
+        };
+        if !eligible || !Batch::item_fits(snapshot.data.len(), capacity) {
+            return Ok(None);
+        }
+        let mut batch = self.take_batch();
+        if !batch.fits(snapshot.data.len(), capacity) {
+            self.store_batch(batch);
+            if let Err(err) = self.flush_prefix(metrics) {
+                if err == LOST {
+                    self.fences.forget(a[0]);
+                }
+                return Ok(Some(err));
+            }
+            batch = self.take_batch();
+        }
+        if !batch.push(op, a, &snapshot.data, capacity) {
+            self.store_batch(batch);
+            return Ok(Some(OOM));
+        }
+        self.store_batch(batch);
+        match op {
+            15 | 18 => self.committed(op, a, &[]),
+            49 => self.fences.defer_destroy(a[0], a[1]),
+            50 => self.fences.defer_reset(a, &snapshot.data),
+            _ => (),
+        }
+        Ok(Some(0))
+    }
     fn mappings(
         &self,
         s: &mut Snapshot<'_>,
@@ -140,6 +300,9 @@ impl Session {
         metrics: &mut TransferMetrics,
     ) -> Result<(), MemoryError> {
         if !Snapshot::uses_mappings(op) {
+            return Ok(());
+        }
+        if matches!(op, 51 | 118 | 119 | 201 | 202 | 222 | 223) && self.fences.is_clean(a[0]) {
             return Ok(());
         }
         self.devices.with_snapshot(|devices| {
@@ -239,6 +402,7 @@ impl Session {
 }
 impl Drop for Session {
     fn drop(&mut self) {
+        drop(self.take_batch());
         self.release(CLOSE, 0)
     }
 }
@@ -262,10 +426,44 @@ impl Graph for Remote {
         if let Some(value) = self.0.fences.local(r.operation, &r.args, &snapshot.data) {
             return Ok(Submission::Complete(value));
         }
-        match self.0.mappings(&mut snapshot, r.operation, &r.args, r.metrics) {
+        match self
+            .0
+            .try_defer(r.operation, &r.args, &mut snapshot, r.metrics)
+        {
+            Ok(Some(value)) => return Ok(Submission::Complete(value)),
+            Ok(None) => (),
             Err(MemoryError::InvalidRange) => return Ok(Submission::Complete(OOM)),
-            result => result?,
+            Err(error) => return Err(error),
         }
+        let command_len = snapshot.data.len();
+        let inline_plan = if Snapshot::uses_mappings(r.operation) {
+            if matches!(r.operation, 17..=20) {
+                match self.0.mappings_explicit(&mut snapshot, r.operation, &r.args) {
+                    Err(MemoryError::InvalidRange) => return Ok(Submission::Complete(OOM)),
+                    result => result?,
+                }
+                false
+            } else if matches!(r.operation, 51 | 118 | 119 | 201 | 202 | 222 | 223)
+                && self.0.fences.is_clean(r.args[0])
+            {
+                false
+            } else if r.operation != 259 && !self.0.has_active_mappings(r.args[0]) {
+                false
+            } else if self.0.batching {
+                true
+            } else {
+                match self
+                    .0
+                    .mappings(&mut snapshot, r.operation, &r.args, r.metrics)
+                {
+                    Err(MemoryError::InvalidRange) => return Ok(Submission::Complete(OOM)),
+                    result => result?,
+                }
+                false
+            }
+        } else {
+            false
+        };
         let mut p = Packet::new(CALL, self.0.id, 0);
         p.operation = r.operation;
         p.args = r.args;
@@ -286,8 +484,6 @@ impl Graph for Remote {
                 }
             }
         }
-        p.input = snapshot.data.len() as u64;
-        r.metrics.upload_bytes += p.input;
         // Capture before dispatch. A callback may already have fired by
         // the time Session subscribes and performs its deciding poll.
         // CALL.job is otherwise reserved for authenticated surfaces on
@@ -303,18 +499,69 @@ impl Graph for Remote {
         } else {
             None
         };
+        let route_token = p.job;
         let observed = route
             .as_ref()
             .map_or_else(|| self.0.bell(), Routes::bell)
             .generation();
-        let targets = self.0.fences.begin(r.operation, &r.args, &snapshot.data);
-        let reply = match channel.exchange(&mut p, &snapshot.data) {
+        let (action, payload) = match self.0.prepare_terminal(
+            if inline_plan { CALL_PLAN } else { CALL },
+            if inline_plan {
+                BATCH_CALL_PLAN
+            } else {
+                BATCH_CALL
+            },
+            &snapshot.data,
+            r.metrics,
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                if err == LOST {
+                    self.0.fences.forget(r.args[0]);
+                }
+                return Ok(Submission::Complete(err));
+            }
+        };
+        p.action = action;
+        p.input = payload.len() as u64;
+        r.metrics.upload_bytes += p.input;
+        let mut reply = match channel.exchange(&mut p, &payload) {
             Ok(data) => data,
             Err(e) => {
                 self.0.fences.forget(r.args[0]);
                 return Ok(Submission::Complete(e as i64 as u64));
             }
         };
+        if p.status == NEED_MAPPINGS {
+            // Prefix items (if any) have already committed on the host.
+            // Stage only the requested mapping ranges and issue the plain CALL.
+            r.metrics.download_bytes += reply.len() as u64;
+            match self.0.apply_plan(&mut snapshot, r.operation, &r.args, &reply) {
+                Err(MemoryError::InvalidRange) => return Ok(Submission::Complete(OOM)),
+                result => result?,
+            }
+            p = Packet::new(CALL, self.0.id, route_token);
+            p.operation = r.operation;
+            p.args = r.args;
+            if matches!(r.operation, 110 | 111) {
+                p.args[1] = 0;
+            }
+            p.input = snapshot.data.len() as u64;
+            r.metrics.upload_bytes += p.input;
+            reply = match channel.exchange(&mut p, &snapshot.data) {
+                Ok(data) => data,
+                Err(e) => {
+                    self.0.fences.forget(r.args[0]);
+                    return Ok(Submission::Complete(e as i64 as u64));
+                }
+            };
+        }
+        let command_slice = if snapshot.data.len() == command_len {
+            &snapshot.data[..]
+        } else {
+            &snapshot.data[snapshot.data.len() - command_len..]
+        };
+        let targets = self.0.fences.begin(r.operation, &r.args, command_slice);
         let pending = p.status == PENDING && p.job != 0;
         if p.status == DONE && p.value == 0 {
             self.0.committed(p.operation, &p.args, &reply)
@@ -327,12 +574,11 @@ impl Graph for Remote {
             Some(LOST)
         };
         let mut output = Reply::new(reply, result, r.metrics);
-        let input = snapshot.data;
         let copied = output.copy(m);
         self.0.fences.response(
             (r.operation, &r.args),
             &p,
-            &input,
+            command_slice,
             output.bytes(),
             &targets,
             copied.is_ok(),
@@ -434,22 +680,74 @@ impl Job for Ticket {
         {
             return Ok(None);
         }
-        let mut p = Packet::new(POLL, self.session.id, id);
         let mut snapshot = Snapshot {
             memory: m,
             limit: self.session.device.channel.capacity(),
             data: Vec::new(),
         };
-        self.session
-            .mappings(&mut snapshot, self.op, &self.args, metrics)?;
-        // An input page fault must not consume the only completion wake.
-        self.observed.store(generation, Ordering::Release);
-        p.input = snapshot.data.len() as u64;
+        let inline_plan = if Snapshot::uses_mappings(self.op) {
+            if matches!(self.op, 51 | 118 | 119 | 201 | 202 | 222 | 223)
+                && self.session.fences.is_clean(self.args[0])
+            {
+                false
+            } else if !self.session.has_active_mappings(self.args[0]) {
+                false
+            } else if self.session.batching {
+                true
+            } else {
+                self.session
+                    .mappings(&mut snapshot, self.op, &self.args, metrics)?;
+                false
+            }
+        } else {
+            false
+        };
+        let (action, payload) = match self.session.prepare_terminal(
+            if inline_plan { POLL_PLAN } else { POLL },
+            if inline_plan {
+                BATCH_POLL_PLAN
+            } else {
+                BATCH_POLL
+            },
+            &snapshot.data,
+            metrics,
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                if err == LOST {
+                    self.session.fences.forget(self.args[0]);
+                }
+                return Ok(Some(err));
+            }
+        };
+        let mut p = Packet::new(action, self.session.id, id);
+        if inline_plan {
+            p.operation = self.op;
+            p.args = self.args;
+        }
+        p.input = payload.len() as u64;
         metrics.upload_bytes += p.input;
-        let Ok(reply) = self.session.device.channel.exchange(&mut p, &snapshot.data) else {
+        let Ok(mut reply) = self.session.device.channel.exchange(&mut p, &payload) else {
             self.session.fences.forget(self.args[0]);
             return Ok(Some(LOST));
         };
+        if p.status == NEED_MAPPINGS {
+            // An input page fault must not consume the only completion wake.
+            metrics.download_bytes += reply.len() as u64;
+            self.session
+                .apply_plan(&mut snapshot, self.op, &self.args, &reply)?;
+            self.observed.store(generation, Ordering::Release);
+            p = Packet::new(POLL, self.session.id, id);
+            p.input = snapshot.data.len() as u64;
+            metrics.upload_bytes += p.input;
+            let Ok(data) = self.session.device.channel.exchange(&mut p, &snapshot.data) else {
+                self.session.fences.forget(self.args[0]);
+                return Ok(Some(LOST));
+            };
+            reply = data;
+        } else {
+            self.observed.store(generation, Ordering::Release);
+        }
         if p.status == PENDING {
             // Cancellation may have overtaken the rearm on another CPU.
             if self.id.load(Ordering::Acquire) == 0 {

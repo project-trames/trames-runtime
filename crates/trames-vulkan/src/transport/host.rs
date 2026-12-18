@@ -14,6 +14,16 @@ use trames_shared::{IoSignal, IoWake};
 
 /// The backend gets an immutable input image and an ordered write log. Even
 /// a malformed list cannot access RAM outside the stopped CPU's window.
+fn validate_records(mut tail: &[u8]) -> bool {
+    while !tail.is_empty() {
+        let Some((_, _, rest)) = record(tail) else {
+            return false;
+        };
+        tail = rest;
+    }
+    true
+}
+
 struct Image<'a> {
     input: &'a [u8],
     output: Vec<u8>,
@@ -331,7 +341,7 @@ impl Service {
                 };
             self.bindings.lock().unwrap().insert(id, entry);
             p.context = id;
-            p.args[0] = MAPPING_PLAN;
+            p.args[0] = MAPPING_PLAN | CALL_BATCH;
             p.finish(0);
             return;
         }
@@ -345,20 +355,37 @@ impl Service {
         let Some(binding) = self.bindings.lock().unwrap().get(&p.context).cloned() else {
             return;
         };
-        let mut image = Image {
-            input,
-            output: Vec::new(),
-            capacity: self.budget.limit() as usize,
-        };
-        let mut tail = image.input;
-        while !tail.is_empty() {
-            let Some((_, _, rest)) = record(tail) else {
-                p.finish(INVALID);
+        let capacity = self.budget.limit() as usize;
+        let is_batch = matches!(
+            p.action,
+            BATCH | BATCH_CALL | BATCH_CALL_PLAN | BATCH_POLL | BATCH_POLL_PLAN
+        );
+        let terminal_input = if is_batch {
+            let Some(tail) = self.run_prefix(&binding, p, input, p.action == BATCH, capacity)
+            else {
+                if p.status == DONE && p.value == LOST {
+                    self.lost.fetch_add(1, Ordering::Relaxed);
+                }
                 return;
             };
-            tail = rest;
-        }
+            tail
+        } else {
+            if !validate_records(input) {
+                p.finish(INVALID);
+                return;
+            }
+            input
+        };
         self.uploads.fetch_add(p.input, Ordering::Relaxed);
+        if p.action == BATCH {
+            p.finish(0);
+            return;
+        }
+        let mut image = Image {
+            input: terminal_input,
+            output: Vec::new(),
+            capacity,
+        };
         match p.action {
             PLAN => {
                 // The caller holds its ordinary device lease. No graph lock,
@@ -372,69 +399,20 @@ impl Service {
                     p.finish(UNSUPPORTED);
                 }
             }
-            CALL => {
-                let op = p.operation;
-                // No platform handles, host imports or display capability
-                // can be obtained by inserting an integer into a packet.
-                let authenticated = if matches!(op, 110 | 111) {
-                    let Some(display) = &self.display else {
-                        p.finish(UNSUPPORTED);
-                        return;
-                    };
-                    let grant = display.authenticate(p.job);
-                    p.job = 0;
-                    grant
-                } else {
-                    None
-                };
-                if matches!(op,240..=242|272..=275) || (op == 14 && p.args[7] != 0) {
-                    p.finish(UNSUPPORTED);
-                    return;
-                }
-                let call = binding.context.prepare_arguments(op, Some(p.args));
-                let result = match call.try_recording(&mut image) {
-                    crate::RecordingAdmission::Complete((result, _)) => result,
-                    _ => {
-                        let mut lease = call.lock();
-                        let result = call.invoke(&mut lease, &mut image, authenticated, None).0;
-                        if matches!(result, Ok(Invocation::Complete(_))) {
-                            p.deadline_ns = lease.clean_device();
-                        }
-                        result
-                    }
-                };
-                match result {
-                    Ok(Invocation::Pending(id)) => {
-                        let token = core::mem::replace(&mut p.job, id);
-                        self.advance(&binding, p, &mut image, token);
-                    }
-                    Ok(Invocation::Complete(value)) => {
-                        if value == 0 {
-                            if matches!(op, 52 | 56 | 120 | 271) {
-                                self.submissions.fetch_add(1, Ordering::Relaxed);
-                            }
-                            if matches!(op, 276 | 277) {
-                                self.recordings.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                        p.finish(value);
-                    }
-                    Ok(Invocation::Checkpoint) => p.finish(UNSUPPORTED),
-                    Err(_) => p.finish(INVALID),
-                }
+            CALL | BATCH_CALL | CALL_PLAN | BATCH_CALL_PLAN => {
+                let check_plan = matches!(p.action, CALL_PLAN | BATCH_CALL_PLAN);
+                self.dispatch_call(&binding, p, &mut image, check_plan);
             }
-            POLL | CANCEL => {
+            POLL | BATCH_POLL | POLL_PLAN | BATCH_POLL_PLAN => {
+                let check_plan = matches!(p.action, POLL_PLAN | BATCH_POLL_PLAN);
+                self.dispatch_poll(&binding, p, &mut image, check_plan);
+            }
+            CANCEL => {
                 let old = binding.jobs.lock().unwrap().remove(&p.job);
                 let Some(old) = old else { return };
-                let token = old.wake.as_ref().map_or(0, |wake| wake.token);
                 drop(old);
-                if p.action == CANCEL {
-                    binding.context.abandon(p.job);
-                    p.finish(0);
-                } else {
-                    self.polls.fetch_add(1, Ordering::Relaxed);
-                    self.advance(&binding, p, &mut image, token);
-                }
+                binding.context.abandon(p.job);
+                p.finish(0);
             }
             _ => return,
         }
@@ -445,6 +423,198 @@ impl Service {
         p.output = output.len() as u64;
         self.downloads.fetch_add(p.output, Ordering::Relaxed);
         *out = output;
+    }
+    fn run_prefix<'a>(
+        &self,
+        binding: &Binding,
+        p: &mut Packet,
+        input: &'a [u8],
+        expect_empty_tail: bool,
+        capacity: usize,
+    ) -> Option<&'a [u8]> {
+        let Some(count) = word(input, 0).and_then(|n| usize::try_from(n).ok()) else {
+            p.finish(INVALID);
+            return None;
+        };
+        if count == 0 || count > MAX_BATCH_ITEMS {
+            p.finish(INVALID);
+            return None;
+        }
+        let mut items = Vec::with_capacity(count);
+        let Some(mut cursor) = input.get(8..) else {
+            p.finish(INVALID);
+            return None;
+        };
+        for _ in 0..count {
+            let Some((item, rest)) = next_batch_item(cursor) else {
+                p.finish(INVALID);
+                return None;
+            };
+            if !batchable_prefix(item.op) || !validate_records(item.payload) {
+                p.finish(INVALID);
+                return None;
+            }
+            items.push(item);
+            cursor = rest;
+        }
+        if expect_empty_tail {
+            if !cursor.is_empty() {
+                p.finish(INVALID);
+                return None;
+            }
+        } else if !validate_records(cursor) {
+            p.finish(INVALID);
+            return None;
+        }
+        for item in items {
+            let mut item_image = Image {
+                input: item.payload,
+                output: Vec::new(),
+                capacity,
+            };
+            let call = binding.context.prepare_arguments(item.op, Some(item.args));
+            let result = match call.try_recording(&mut item_image) {
+                crate::RecordingAdmission::Complete((result, _)) => result,
+                _ => {
+                    let mut lease = call.lock();
+                    call.invoke(&mut lease, &mut item_image, None, None).0
+                }
+            };
+            match result {
+                Ok(Invocation::Complete(0)) if item_image.output.is_empty() => {
+                    if matches!(item.op, 276 | 277) {
+                        self.recordings.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                Ok(Invocation::Complete(0)) => {
+                    p.finish(INVALID);
+                    return None;
+                }
+                Ok(Invocation::Complete(err)) => {
+                    p.finish(err);
+                    return None;
+                }
+                Ok(Invocation::Pending(_) | Invocation::Checkpoint) => {
+                    p.finish(UNSUPPORTED);
+                    return None;
+                }
+                Err(_) => {
+                    p.finish(INVALID);
+                    return None;
+                }
+            }
+        }
+        Some(cursor)
+    }
+    fn dispatch_call(
+        &self,
+        binding: &Binding,
+        p: &mut Packet,
+        image: &mut Image<'_>,
+        check_plan: bool,
+    ) {
+        let op = p.operation;
+        // No platform handles, host imports or display capability
+        // can be obtained by inserting an integer into a packet.
+        let authenticated = if matches!(op, 110 | 111) {
+            let Some(display) = &self.display else {
+                p.finish(UNSUPPORTED);
+                return;
+            };
+            let grant = display.authenticate(p.job);
+            p.job = 0;
+            grant
+        } else {
+            None
+        };
+        if matches!(op, 240..=242 | 272..=275) || (op == 14 && p.args[7] != 0) {
+            p.finish(UNSUPPORTED);
+            return;
+        }
+        let call = binding.context.prepare_arguments(op, Some(p.args));
+        let result = if check_plan {
+            let mut lease = call.lock();
+            if let Some(plan) = lease.mapping_inputs(image, op, p.args, image.capacity) {
+                if !plan.is_empty() {
+                    image.output = plan;
+                    p.status = NEED_MAPPINGS;
+                    p.value = 0;
+                    return;
+                }
+            }
+            let result = call.invoke(&mut lease, image, authenticated, None).0;
+            if matches!(result, Ok(Invocation::Complete(_))) {
+                p.deadline_ns = lease.clean_device();
+            }
+            result
+        } else {
+            match call.try_recording(image) {
+                crate::RecordingAdmission::Complete((result, _)) => result,
+                _ => {
+                    let mut lease = call.lock();
+                    let result = call.invoke(&mut lease, image, authenticated, None).0;
+                    if matches!(result, Ok(Invocation::Complete(_))) {
+                        p.deadline_ns = lease.clean_device();
+                    }
+                    result
+                }
+            }
+        };
+        match result {
+            Ok(Invocation::Pending(id)) => {
+                let token = core::mem::replace(&mut p.job, id);
+                self.advance(binding, p, image, token);
+            }
+            Ok(Invocation::Complete(value)) => {
+                if value == 0 {
+                    if matches!(op, 52 | 56 | 120 | 271) {
+                        self.submissions.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if matches!(op, 276 | 277) {
+                        self.recordings.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                p.finish(value);
+            }
+            Ok(Invocation::Checkpoint) => p.finish(UNSUPPORTED),
+            Err(_) => p.finish(INVALID),
+        }
+    }
+    fn dispatch_poll(
+        &self,
+        binding: &Binding,
+        p: &mut Packet,
+        image: &mut Image<'_>,
+        check_plan: bool,
+    ) {
+        if check_plan {
+            if !binding.jobs.lock().unwrap().contains_key(&p.job) {
+                return;
+            }
+            let call = binding.context.prepare_job(p.job);
+            let mut lease = call.lock();
+            if let Some(plan) = lease.mapping_inputs(image, p.operation, p.args, image.capacity) {
+                if !plan.is_empty() {
+                    image.output = plan;
+                    p.status = NEED_MAPPINGS;
+                    p.value = 0;
+                    return;
+                }
+            }
+            let old = binding.jobs.lock().unwrap().remove(&p.job);
+            let Some(old) = old else { return };
+            let token = old.wake.as_ref().map_or(0, |wake| wake.token);
+            drop(old);
+            self.polls.fetch_add(1, Ordering::Relaxed);
+            self.advance_leased(binding, lease, p, image, token);
+            return;
+        }
+        let old = binding.jobs.lock().unwrap().remove(&p.job);
+        let Some(old) = old else { return };
+        let token = old.wake.as_ref().map_or(0, |wake| wake.token);
+        drop(old);
+        self.polls.fetch_add(1, Ordering::Relaxed);
+        self.advance(binding, p, image, token);
     }
     fn subscribe(&self, context: u64, token: u64) -> (Arc<IoSignal>, Option<Arc<JobWake>>) {
         if let Some(events) = self.events.as_ref().filter(|_| token != 0) {
@@ -463,7 +633,17 @@ impl Service {
     }
     fn advance(&self, binding: &Binding, p: &mut Packet, image: &mut Image<'_>, token: u64) {
         let call = binding.context.prepare_job(p.job);
-        let mut lease = call.lock();
+        let lease = call.lock();
+        self.advance_leased(binding, lease, p, image, token);
+    }
+    fn advance_leased(
+        &self,
+        binding: &Binding,
+        mut lease: crate::context::Lease<'_>,
+        p: &mut Packet,
+        image: &mut Image<'_>,
+        token: u64,
+    ) {
         let (signal, wake) = self.subscribe(p.context, token);
         let subscription = lease.subscribe_compile(p.job, &signal);
         match lease.poll(image, p.job) {
@@ -731,5 +911,100 @@ mod tests {
         assert!(m.read(127, &mut out).is_err());
         assert!(m.read(u64::MAX, &mut out).is_err());
         assert!(m.write(0, b"x").is_err());
+    }
+
+    #[test]
+    fn open_advertises_batch_and_host_validates_batch_prefixes() {
+        let service = device();
+        let mut p = packet(OPEN, 0);
+        service.submit(&mut Lane::default(), &mut p, &mut [0; 8]);
+        assert_eq!((p.status, p.value), (DONE, 0));
+        assert_eq!(p.args[0], MAPPING_PLAN | CALL_BATCH);
+        let ctx = p.context;
+
+        let mut lane = Lane::default();
+        let mut window = [0; 256];
+        // Empty / zero-count / truncated BATCH payloads are rejected as INVALID.
+        for bad_input in [
+            Vec::new(),
+            0u64.to_le_bytes().to_vec(),
+            (MAX_BATCH_ITEMS as u64 + 1).to_le_bytes().to_vec(),
+            1u64.to_le_bytes().to_vec(),
+        ] {
+            let mut b = packet(BATCH, ctx);
+            b.input = bad_input.len() as u64;
+            b.transfer(&bad_input, 4096, &mut window, |pkt, data| {
+                service.submit(&mut lane, pkt, data)
+            })
+            .unwrap();
+            assert_eq!((b.status, b.value), (DONE, INVALID));
+        }
+
+        // Disallowed op (e.g. 110 Wayland surface) in prefix is rejected before execution.
+        let mut bad_op = 1u64.to_le_bytes().to_vec();
+        assert!(append_batch_item(&mut bad_op, 4096, 110, &[0; 16], &[]));
+        let mut b = packet(BATCH, ctx);
+        b.input = bad_op.len() as u64;
+        b.transfer(&bad_op, 4096, &mut window, |pkt, data| {
+            service.submit(&mut lane, pkt, data)
+        })
+        .unwrap();
+        assert_eq!((b.status, b.value), (DONE, INVALID));
+
+        // Extra trailing bytes on prefix-only BATCH are rejected.
+        let mut trailing = 1u64.to_le_bytes().to_vec();
+        assert!(append_batch_item(&mut trailing, 4096, 49, &[0; 16], &[]));
+        trailing.extend_from_slice(&[1, 2, 3, 4]);
+        let mut b = packet(BATCH, ctx);
+        b.input = trailing.len() as u64;
+        b.transfer(&trailing, 4096, &mut window, |pkt, data| {
+            service.submit(&mut lane, pkt, data)
+        })
+        .unwrap();
+        assert_eq!((b.status, b.value), (DONE, INVALID));
+
+        // CALL_PLAN on unsupported op falls through to normal error in 1 exit.
+        let mut cp = packet(CALL_PLAN, ctx);
+        cp.operation = 240;
+        let before = service.calls.load(Ordering::Relaxed);
+        service.submit(&mut lane, &mut cp, &mut window);
+        assert_eq!((cp.status, cp.value), (DONE, UNSUPPORTED));
+        assert_eq!(service.calls.load(Ordering::Relaxed), before + 1);
+
+        // POLL_PLAN on unknown job returns LOST.
+        let mut pp = packet(POLL_PLAN, ctx);
+        pp.job = 999;
+        service.submit(&mut lane, &mut pp, &mut window);
+        assert_eq!((pp.status, pp.value), (DONE, LOST));
+    }
+
+    #[test]
+    fn packet_transfer_accepts_need_mappings_with_fragmented_plan() {
+        let mut p = packet(CALL_PLAN, 1);
+        let plan: Vec<u8> = (0u8..64).collect();
+        let mut window = [0u8; 16];
+        let mut lane = Lane::default();
+        let out = p
+            .transfer(&[], 4096, &mut window, |pkt, data| {
+                if pkt.action == DRAIN {
+                    pkt.output = lane.bytes.len() as u64;
+                    let n = data.len().min(lane.bytes.len() - lane.sent);
+                    data[..n].copy_from_slice(&lane.bytes[lane.sent..lane.sent + n]);
+                    lane.sent += n;
+                    pkt.finish(0);
+                } else {
+                    lane.bytes = plan.clone();
+                    lane.sent = 0;
+                    pkt.status = NEED_MAPPINGS;
+                    pkt.value = 0;
+                    pkt.output = lane.bytes.len() as u64;
+                    let n = data.len().min(lane.bytes.len());
+                    data[..n].copy_from_slice(&lane.bytes[..n]);
+                    lane.sent = n;
+                }
+            })
+            .unwrap();
+        assert_eq!((p.status, p.value), (NEED_MAPPINGS, 0));
+        assert_eq!(out, plan);
     }
 }

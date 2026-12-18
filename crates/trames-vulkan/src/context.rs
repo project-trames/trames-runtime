@@ -255,6 +255,20 @@ impl Lease<'_> {
     pub(crate) fn clean_device(&self) -> u64 {
         self.backend.as_ref().unwrap().0.clean_device()
     }
+    #[cfg(not(target_os = "none"))]
+    pub(crate) fn mapping_inputs(
+        &mut self,
+        memory: &impl CpuMemory,
+        op: u64,
+        args: [u64; 16],
+        limit: usize,
+    ) -> Option<Vec<u8>> {
+        self.backend
+            .as_mut()
+            .unwrap()
+            .0
+            .mapping_inputs(memory, op, args, limit)
+    }
     pub fn job_deadline(&self, job: u64) -> Option<Instant> {
         self.backend.as_ref().unwrap().0.job_deadline(job)
     }
