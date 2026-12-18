@@ -44,7 +44,7 @@ pub(super) struct Pending {
     pub call: Call,
     pub compile: Option<Compile>,
     signal: Option<Arc<IoSignal>>,
-    context_subscription: Option<Vec<IoSubscription>>,
+    resource_subscriptions: Option<Vec<IoSubscription>>,
     task_subscription: Option<trames_vulkan::JobSubscription>,
     peer_started: u64,
     deadline: Option<Instant>,
@@ -63,7 +63,7 @@ impl Pending {
             call,
             compile: None,
             signal: None,
-            context_subscription: None,
+            resource_subscriptions: None,
             task_subscription: None,
             peer_started: 0,
             deadline: None,
@@ -87,11 +87,7 @@ impl Pending {
                 .is_none_or(|deadline| Instant::now() < deadline)
     }
     pub fn deadline(&self) -> Option<Instant> {
-        if self.context_subscription.is_some() {
-            None
-        } else {
-            self.deadline
-        }
+        self.deadline
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     pub fn timed_for_test(deadline: Instant, pid: u32, target: &Weak<dyn IoWake>) -> Self {
@@ -159,7 +155,8 @@ impl Pending {
             let mut recording = call.try_recording(memory);
             if matches!(recording, trames_vulkan::RecordingAdmission::Busy) {
                 self.arm(pid, target);
-                self.context_subscription = Some(call.subscribe(self.signal()));
+                self.deadline = None;
+                self.resource_subscriptions = Some(call.subscribe(self.signal()));
                 recording = call.try_recording(memory);
             }
             match recording {
@@ -184,7 +181,8 @@ impl Pending {
             lease
         } else {
             self.arm(pid, target);
-            self.context_subscription = Some(call.subscribe(self.signal()));
+            self.deadline = None;
+            self.resource_subscriptions = Some(call.subscribe(self.signal()));
             let Some(lease) = call.try_lock() else {
                 return Attempt::Blocked(self);
             };
@@ -192,7 +190,7 @@ impl Pending {
         };
         // Do not wake ourselves on this lease's release. Only tasks still
         // waiting for the context subscribe to its unlock notification.
-        self.context_subscription = None;
+        self.resource_subscriptions = None;
         if self.compile.is_none() {
             // Compact records still carry the fd in their second word; only
             // resolve it when that word belongs to the declared wire extent.
@@ -249,6 +247,17 @@ impl Pending {
         stats.transfers.merge(transfers);
         match value {
             Ok(None) => Attempt::Blocked(self),
+            #[cfg(target_os = "none")]
+            Err(trames_memory::MemoryError::Pending(page)) => {
+                // The device already owns the operation. Keep both its
+                // cancellation wake and all page sources, then recheck.
+                self.deadline = page.wait.deadline();
+                self.resource_subscriptions = Some(page.wait.subscribe(self.signal()));
+                if page.wait.ready() {
+                    self.signal().notify();
+                }
+                Attempt::Blocked(self)
+            }
             value => {
                 stats.wait_time += compile.began.elapsed();
                 stats.peer_instructions +=

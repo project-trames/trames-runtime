@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::{
+    reply::Reply,
     snapshot::{Mapping, Snapshot},
     *,
 };
@@ -218,19 +219,6 @@ impl Drop for Session {
 }
 struct Remote(Arc<Session>);
 
-fn apply(
-    memory: &mut dyn Buffers,
-    mut data: &[u8],
-    metrics: &mut TransferMetrics,
-) -> Result<(), MemoryError> {
-    metrics.download_bytes += data.len() as u64;
-    while !data.is_empty() {
-        let (addr, bytes, rest) = record(data).ok_or(MemoryError::InvalidRange)?;
-        memory.write(addr, bytes)?;
-        data = rest;
-    }
-    Ok(())
-}
 impl Graph for Remote {
     fn surface(&self, _: u64) -> SurfaceLease {
         None
@@ -278,29 +266,40 @@ impl Graph for Remote {
             Ok(data) => data,
             Err(e) => return Ok(Submission::Complete(e as i64 as u64)),
         };
-        let job = if p.status == PENDING && p.job != 0 {
-            Some(Arc::new(Ticket {
-                observed: AtomicU64::new(observed),
-                session: self.0.clone(),
-                op: p.operation,
-                args: p.args,
-                id: AtomicU64::new(p.job),
-                compile: p.value != 0,
-                started: Instant::now(),
-                delay: AtomicU64::new(p.deadline_ns),
-            }))
-        } else {
-            None
-        };
+        let pending = p.status == PENDING && p.job != 0;
         if p.status == DONE && p.value == 0 {
             self.0.committed(p.operation, &p.args, &reply)
         }
-        apply(m, &reply, r.metrics)?;
-        Ok(match job {
-            Some(ticket) => Submission::Pending(ticket),
-            None if p.status == DONE => Submission::Complete(p.value),
-            _ => Submission::Complete(LOST),
-        })
+        let result = if pending {
+            None
+        } else if p.status == DONE {
+            Some(p.value)
+        } else {
+            Some(LOST)
+        };
+        let mut output = Reply::new(reply, result, r.metrics);
+        let deferred = match output.copy(m) {
+            Ok(Some(value)) => return Ok(Submission::Complete(value)),
+            Ok(None) => None,
+            Err(MemoryError::Pending(_)) => Some(output),
+            Err(error) => {
+                if pending {
+                    self.0.release(CANCEL, p.job);
+                }
+                return Err(error);
+            }
+        };
+        Ok(Submission::Pending(Arc::new(Ticket {
+            observed: AtomicU64::new(observed),
+            session: self.0.clone(),
+            op: p.operation,
+            args: p.args,
+            id: AtomicU64::new(if pending { p.job } else { 0 }),
+            compile: pending && p.value != 0,
+            started: Instant::now(),
+            delay: AtomicU64::new(if pending { p.deadline_ns } else { u64::MAX }),
+            output: deferred.into(),
+        })))
     }
 }
 struct Ticket {
@@ -312,6 +311,18 @@ struct Ticket {
     compile: bool,
     started: Instant,
     delay: AtomicU64,
+    output: trames_shared::state::Slot<Option<Reply>>,
+}
+impl Ticket {
+    fn publish(&self, mut output: Reply, m: &mut dyn Buffers) -> Result<Option<u64>, MemoryError> {
+        // Only the context lease may poll. Take ownership before accessing
+        // user memory, so cancellation never waits on a page under the gate.
+        let result = output.copy(m);
+        if matches!(result, Err(MemoryError::Pending(_))) {
+            drop(self.output.replace(Some(output)));
+        }
+        result
+    }
 }
 impl Job for Ticket {
     fn subscribe(&self, signal: &Arc<IoSignal>) -> JobSubscription {
@@ -322,6 +333,11 @@ impl Job for Ticket {
         m: &mut dyn Buffers,
         metrics: &mut TransferMetrics,
     ) -> Result<Option<u64>, MemoryError> {
+        if let Some(output) = self.output.take() {
+            if let Some(value) = self.publish(output, m)? {
+                return Ok(Some(value));
+            }
+        }
         let id = self.id.load(Ordering::Acquire);
         if id == 0 {
             return Ok(Some(LOST));
@@ -334,7 +350,6 @@ impl Job for Ticket {
         {
             return Ok(None);
         }
-        self.observed.store(generation, Ordering::Release);
         let mut p = Packet::new(POLL, self.session.id, id);
         let mut snapshot = Snapshot {
             memory: m,
@@ -342,6 +357,8 @@ impl Job for Ticket {
             data: Vec::new(),
         };
         self.session.mappings(&mut snapshot, self.op, &self.args)?;
+        // An input page fault must not consume the only completion wake.
+        self.observed.store(generation, Ordering::Release);
         p.input = snapshot.data.len() as u64;
         metrics.upload_bytes += p.input;
         let Ok(reply) = self.session.device.channel.exchange(&mut p, &snapshot.data) else {
@@ -358,8 +375,7 @@ impl Job for Ticket {
                 .as_nanos() as u64;
             self.delay
                 .store(elapsed.saturating_add(p.deadline_ns), Ordering::Release);
-            apply(m, &reply, metrics)?;
-            return Ok(None);
+            return self.publish(Reply::new(reply, None, metrics), m);
         }
         if self.id.swap(0, Ordering::AcqRel) == 0 || p.status != DONE {
             return Ok(Some(LOST));
@@ -367,15 +383,17 @@ impl Job for Ticket {
         if p.value == 0 {
             self.session.committed(self.op, &self.args, &reply)
         }
-        apply(m, &reply, metrics)?;
-        Ok(Some(p.value))
+        self.publish(Reply::new(reply, Some(p.value), metrics), m)
     }
     fn cancel(&self) {
         let id = self.id.swap(0, Ordering::AcqRel);
         if id != 0 {
             self.session.release(CANCEL, id);
-            self.session.bell().signal();
         }
+        // The last device reply can be in a poller's hands (id already
+        // zero). Wake that subscriber even when the slot is empty.
+        drop(self.output.take());
+        self.session.bell().signal();
     }
     fn deadline(&self) -> Option<Instant> {
         let delay = self.delay.load(Ordering::Acquire);
@@ -390,6 +408,10 @@ impl Job for Ticket {
 }
 impl Drop for Ticket {
     fn drop(&mut self) {
-        self.cancel()
+        // An ordinary completed job has no remote id or live subscribers.
+        let id = *self.id.get_mut();
+        if id != 0 {
+            self.session.release(CANCEL, id);
+        }
     }
 }

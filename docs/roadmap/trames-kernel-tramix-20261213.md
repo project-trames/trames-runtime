@@ -24,6 +24,8 @@
 
 [第 424 批按失效地址回收](../validation/common-kernel-session-targeted-reclaim-20261218.md)。通用内核在原地址空间定向检查失效映射，分块登记并发撤销。2,049 个驻留页中一次撤销只查一个地址。四核 HVF 的 2 GiB 浏览器完成，1 GiB 仍因 SIGKILL 失败。
 
+[第 436 批 Vulkan 结果写回](../validation/common-kernel-vulkan-reply-20261218.md)。首次写时复制能稳定复现一次取图执行两次。修复后 HVF、KVM、WHPX 的呈现用例均通过，Windows Dev 上两套 Firefox 各确认 10 次滚轮变色。哔哩哔哩首页均超出 150 秒时限，性能仍未达标。
+
 [第 436 批 Wayland 共享文件竞争](../validation/common-kernel-wayland-retry-20261218.md)。公共显示桥保留待发消息和文件描述符，等待原资源释放后重试。独立用例在原镜像第 5 轮触发 errno 11 断连，修复后分别通过 48 和 512 轮。Firefox 的持续呈现仍需单独验收。
 
 [第 436 批 WHPX Zink 与工作线程故障](../validation/common-kernel-zink-whpx-20261218.md)。两套发行版均在真实 GPU 上完成 GLES 着色器绘制与 256 像素读回。已将等待 GPU 后恢复的用户故障接回 Linux 信号路径。浏览器端到端性能仍未通过验收，保留 Hosted 默认部署。

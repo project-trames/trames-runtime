@@ -1,0 +1,104 @@
+{
+  "wheel": {
+    "milestones_s": {
+      "marionette_connected": 12.276,
+      "session_ready": 41.971,
+      "navigated": 60.851,
+      "scroll_report": 79.297,
+      "browser_exit": 82.548
+    },
+    "actions": [
+      {
+        "dom_us": 2662080,
+        "raf_us": 2681080,
+        "next_ack_us": 3153539,
+        "marker_ack_us": 3153539,
+        "marker_sequence": 69,
+        "marker_submit_us": 3129903
+      },
+      {
+        "dom_us": 659815,
+        "raf_us": 670815,
+        "next_ack_us": 1171114,
+        "marker_ack_us": 1171114,
+        "marker_sequence": 70,
+        "marker_submit_us": 1147983
+      },
+      {
+        "dom_us": 42973,
+        "raf_us": 42973,
+        "next_ack_us": 504875,
+        "marker_ack_us": 504875,
+        "marker_sequence": 71,
+        "marker_submit_us": 481108
+      },
+      {
+        "dom_us": 262023,
+        "raf_us": 263023,
+        "next_ack_us": 757589,
+        "marker_ack_us": 757589,
+        "marker_sequence": 73,
+        "marker_submit_us": 733407
+      },
+      {
+        "dom_us": 9880,
+        "raf_us": 9880,
+        "next_ack_us": 469454,
+        "marker_ack_us": 469454,
+        "marker_sequence": 74,
+        "marker_submit_us": 445200
+      },
+      {
+        "dom_us": 739422,
+        "raf_us": 740422,
+        "next_ack_us": 1220812,
+        "marker_ack_us": 1220812,
+        "marker_sequence": 75,
+        "marker_submit_us": 1195511
+      },
+      {
+        "dom_us": 17689,
+        "raf_us": 18689,
+        "next_ack_us": 493343,
+        "marker_ack_us": 493343,
+        "marker_sequence": 76,
+        "marker_submit_us": 470134
+      },
+      {
+        "dom_us": 11569,
+        "raf_us": 12569,
+        "next_ack_us": 481343,
+        "marker_ack_us": 481343,
+        "marker_sequence": 77,
+        "marker_submit_us": 457142
+      },
+      {
+        "dom_us": 32220,
+        "raf_us": 32220,
+        "next_ack_us": 485928,
+        "marker_ack_us": 485928,
+        "marker_sequence": 78,
+        "marker_submit_us": 463451
+      },
+      {
+        "dom_us": 7006,
+        "raf_us": 7006,
+        "next_ack_us": 473080,
+        "marker_ack_us": 473080,
+        "marker_sequence": 79,
+        "marker_submit_us": 446974
+      }
+    ]
+  },
+  "bilibili_diagnostic": {
+    "milestones_s": {
+      "marionette_connected": 12.48,
+      "session_ready": 43.49
+    },
+    "valid": false,
+    "deadline_s": 330,
+    "clean_exit_verified": false,
+    "passes": [],
+    "error": "WebDriver:Navigate EOF"
+  }
+}

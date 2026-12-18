@@ -12,6 +12,8 @@ pub use host::{Lane, Service};
 #[cfg(target_os = "none")]
 mod guest;
 #[cfg(any(test, target_os = "none"))]
+mod reply;
+#[cfg(any(test, target_os = "none"))]
 mod snapshot;
 #[cfg(target_os = "none")]
 pub use guest::{Channel, Connector};

@@ -126,7 +126,32 @@ static int present(void) {
     check(count==2);
     VK(54,dev,PTR(&acquired));
     VK(54,dev,PTR(&done));
-    VK(90,dev,chain,acquired,0,PTR(&index),0);
+    // The first write to this private page after fork is the result of
+    // acquiring an image. No second acquire can reuse this binary semaphore
+    // until the submit below consumes its signal.
+    long dst=six(222,0,4096,3,0x22,-1,0);
+    check(dst>0);
+    volatile u32 *slot=(volatile u32 *)dst;
+    *slot=~0u;
+    int gate[2];
+    check(!call(59,gate,0,0));
+    long child=six(220,17,0,0,0,0,0);
+    check(child>=0);
+    if (!child) {
+        closefd(gate[1]);
+        char byte;
+        check(!call(63,gate[0],&byte,1));
+        call(93,*slot!=~0u,0,0);
+        return 1;
+    }
+    closefd(gate[0]);
+    word result=trames_vulkan_call(90,(word[16]){dev,chain,acquired,0,PTR(slot)},128).value;
+    index=*slot;
+    closefd(gate[1]);
+    int status=-1;
+    check(four(260,child,&status,0,0)==child && !status);
+    check(!call(215,dst,4096,0));
+    check(!result);
     check(index<count);
     VK(34,dev,family,2,PTR(&pool));
     VK(36,dev,pool,PTR(&cmd));

@@ -358,7 +358,9 @@ impl Backend {
             return Ok(Some(DEVICE_LOST));
         };
         let result = job.poll(memory, &mut self.transfers);
-        if !matches!(result, Ok(None)) {
+        // A page wait suspends an already accepted operation. Keep its
+        // original ticket routable through scheduler handoffs.
+        if !matches!(result, Ok(None) | Err(MemoryError::Pending(_))) {
             self.jobs.remove(id);
         }
         result
