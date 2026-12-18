@@ -84,7 +84,7 @@ impl Backend {
                     .offset(v[7])
                     .size(v[8]),
             );
-            c.retain(buffer);
+            c.retain_read(buffer);
         }
         for v in descriptors::words(m, h[6], h[5], 14)?.chunks_exact(14) {
             let image = self.object(v[0], Kind::Image)?;

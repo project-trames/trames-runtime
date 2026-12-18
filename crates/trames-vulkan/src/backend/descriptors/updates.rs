@@ -21,7 +21,7 @@ pub(in crate::backend) struct Scratch {
     updates: Vec<Update>,
     latest: HashMap<Key, usize>,
     track_sources: bool,
-    pending: HashMap<usize, (Arc<Object>, Vec<Arc<Object>>)>,
+    pending: HashMap<usize, (Arc<Object>, Vec<Arc<Object>>, Vec<Arc<Object>>)>,
 }
 impl Scratch {
     pub(in crate::backend) fn payload_start(&self, ty: u32) -> usize {
@@ -57,11 +57,15 @@ impl Scratch {
     ) {
         let identity = Arc::as_ptr(&set) as usize;
         if set.pending_submissions.get() != 0 {
-            self.pending
+            let writable = set.deps.borrow()[1].layout().binding_writable(key.0);
+            let entry = self
+                .pending
                 .entry(identity)
-                .or_insert_with(|| (set.clone(), Vec::new()))
-                .1
-                .extend(slot.iter().flatten().cloned());
+                .or_insert_with(|| (set.clone(), Vec::new(), Vec::new()));
+            entry.1.extend(slot.iter().flatten().cloned());
+            if writable {
+                entry.2.extend(slot.iter().flatten().cloned());
+            }
         }
         if self.track_sources {
             self.latest
@@ -99,8 +103,8 @@ impl Scratch {
         self.pending.clear();
     }
     fn finish(&mut self, backend: &mut Backend, memory: &mut impl CpuMemory) -> Result<()> {
-        for (_, (set, resources)) in self.pending.drain() {
-            backend.descriptor_pending(memory, &set, resources)?;
+        for (_, (set, resources, writable)) in self.pending.drain() {
+            backend.descriptor_pending(memory, &set, resources, writable)?;
         }
         // All payload vectors have finished growing. Raw pointers refer only to
         // their initialized, owned elements and are consumed synchronously below.
@@ -172,7 +176,7 @@ impl Backend {
             self.prepare_update(memory, record, &mut scratch)?;
         }
         let mut scope = coherent::Scope::default();
-        for (_, (_, resources)) in scratch.pending {
+        for (_, (_, resources, _)) in scratch.pending {
             scope.extend(&self.descriptor_resources(resources).1);
         }
         Ok(scope)

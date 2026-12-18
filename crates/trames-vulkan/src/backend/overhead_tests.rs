@@ -999,7 +999,7 @@ fn hardware_descriptor_snapshot_keys_do_not_pin_stale_resources_and_reuse_unchan
         &[dev, command, pipeline, 0, 0x3200, 1, 0, 0, 0],
     );
     ok(&mut b, &mut m, 39, &[dev, command]);
-    let (_, _, _, holds) =
+    let (_, _, _, _, holds) =
         summary::Capture::new(vec![b.object(command, Kind::CommandBuffer).unwrap()]).into_parts();
     let snapshot = Arc::downgrade(
         &b.object(set, Kind::DescriptorSet)

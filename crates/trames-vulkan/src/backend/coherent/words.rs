@@ -78,6 +78,70 @@ fn commit(
     baseline[begin..end].copy_from_slice(&guest[begin..end]);
     Ok(())
 }
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn stream_load_wc(src: *const u8, dst: &mut [u8]) {
+    use std::arch::x86_64::{__m128i, _mm_storeu_si128, _mm_stream_load_si128};
+    let len = dst.len();
+    let mut at = 0usize;
+    let misalign = (src as usize) & 15;
+    let head = if misalign == 0 {
+        0
+    } else {
+        (16 - misalign).min(len)
+    };
+    while at < head {
+        dst[at] = unsafe { src.add(at).read_volatile() };
+        at += 1;
+    }
+    while at + 16 <= len {
+        // SAFETY: src.add(at) is 16-byte aligned within the retained native mapping.
+        // MOVNTDQA bursts full 64-byte fill-buffer lines from uncached WC VRAM
+        // without hurting normal Write-Back (HOST_CACHED) memory bandwidth.
+        let v = unsafe { _mm_stream_load_si128(src.add(at).cast::<__m128i>()) };
+        unsafe { _mm_storeu_si128(dst.as_mut_ptr().add(at).cast::<__m128i>(), v) };
+        at += 16;
+    }
+    while at < len {
+        dst[at] = unsafe { src.add(at).read_volatile() };
+        at += 1;
+    }
+}
+/// Copy `dst.len()` bytes from a retained native Vulkan mapping into owned RAM.
+/// Uses SSE4.1 `MOVNTDQA` on x86_64 so uncached WC PCIe VRAM reads run at GB/s
+/// instead of ~15 MB/s scalar transactions.
+pub(in crate::backend) unsafe fn read_native_chunk(src: *const u8, dst: &mut [u8]) {
+    let len = dst.len();
+    if len == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if len >= 16 && std::arch::is_x86_feature_detected!("sse4.1") {
+        // SAFETY: caller guarantees `src[..len]` is valid retained driver memory.
+        unsafe { stream_load_wc(src, dst) };
+        return;
+    }
+    let mut at = 0usize;
+    let misalign = (src as usize) & 7;
+    let head = if misalign == 0 {
+        0
+    } else {
+        (8 - misalign).min(len)
+    };
+    while at < head {
+        dst[at] = unsafe { src.add(at).read_volatile() };
+        at += 1;
+    }
+    while at + 8 <= len {
+        let v = unsafe { src.add(at).cast::<u64>().read_volatile() };
+        dst[at..at + 8].copy_from_slice(&v.to_ne_bytes());
+        at += 8;
+    }
+    while at < len {
+        dst[at] = unsafe { src.add(at).read_volatile() };
+        at += 1;
+    }
+}
 pub(super) fn download_changes(
     guest: &mut [u8],
     baseline: &mut [u8],
@@ -85,56 +149,75 @@ pub(super) fn download_changes(
     mut write: impl FnMut(usize, &[u8]) -> std::result::Result<(), MemoryError>,
 ) -> Result<usize> {
     let len = guest.len().min(baseline.len());
-    let (mut at, mut changed, mut run) = (0, 0, None);
-    while at < len {
-        let wide = len - at >= 8 && (unsafe { native.add(at) } as usize).is_multiple_of(8);
-        let n = if wide { 8 } else { 1 };
-        let mask = if wide && word(guest, at) == word(baseline, at) {
-            // SAFETY: aligned 8-byte span in the retained foreign allocation.
-            let value = unsafe { native.add(at).cast::<u64>().read_volatile() };
-            let difference = word(baseline, at) ^ value;
-            if difference == 0 {
-                0
+    let mut snap_buf = [0u8; trames_memory::PAGE_SIZE as usize];
+    let mut changed = 0usize;
+    let mut chunk_start = 0usize;
+    while chunk_start < len {
+        let chunk_len = (len - chunk_start).min(snap_buf.len());
+        let snap = &mut snap_buf[..chunk_len];
+        // SAFETY: native[chunk_start..chunk_start + chunk_len] is within the
+        // retained foreign mapping and disjoint from the stack snapshot buffer.
+        unsafe { read_native_chunk(native.add(chunk_start), snap) };
+        let g_slice = &mut guest[chunk_start..chunk_start + chunk_len];
+        let b_slice = &mut baseline[chunk_start..chunk_start + chunk_len];
+        // Fast path: if GPU wrote nothing in this chunk, every native byte still
+        // matches baseline, so neither CPU-owned nor GPU-owned bytes change.
+        if snap == b_slice {
+            chunk_start += chunk_len;
+            continue;
+        }
+        let (mut at, mut run) = (0usize, None);
+        while at < chunk_len {
+            let wide = chunk_len - at >= 8;
+            let n = if wide { 8 } else { 1 };
+            let mask = if wide && word(g_slice, at) == word(b_slice, at) {
+                let value = word(snap, at);
+                let difference = word(b_slice, at) ^ value;
+                if difference == 0 {
+                    0
+                } else {
+                    g_slice[at..at + 8].copy_from_slice(&snap[at..at + 8]);
+                    byte_mask(difference)
+                }
             } else {
-                guest[at..at + 8].copy_from_slice(&value.to_ne_bytes());
-                byte_mask(difference)
-            }
-        } else {
-            let mut mask = 0;
-            for i in 0..n {
-                if guest[at + i] == baseline[at + i] {
-                    let value = unsafe { native.add(at + i).read_volatile() };
-                    if value != baseline[at + i] {
-                        guest[at + i] = value;
+                let mut mask = 0;
+                for i in 0..n {
+                    if g_slice[at + i] == b_slice[at + i] && snap[at + i] != b_slice[at + i] {
+                        g_slice[at + i] = snap[at + i];
                         mask |= 1 << i;
                     }
                 }
-            }
-            mask
-        };
-        if mask == 0 {
-            if let Some(begin) = run.take() {
-                commit(guest, baseline, begin, at, &mut write)?;
-            }
-        } else if mask == u8::MAX {
-            // Every byte is GPU-owned and changed: extend the existing run
-            // directly, without eight per-byte branches or extra writes.
-            changed += 8;
-            run.get_or_insert(at);
-        } else {
-            changed += mask.count_ones() as usize;
-            for i in 0..n {
-                if mask & (1 << i) != 0 {
-                    run.get_or_insert(at + i);
-                } else if let Some(begin) = run.take() {
-                    commit(guest, baseline, begin, at + i, &mut write)?;
+                mask
+            };
+            if mask == 0 {
+                if let Some(begin) = run.take() {
+                    commit(g_slice, b_slice, begin, at, &mut |off, bytes| {
+                        write(chunk_start + off, bytes)
+                    })?;
+                }
+            } else if mask == u8::MAX {
+                changed += 8;
+                run.get_or_insert(at);
+            } else {
+                changed += mask.count_ones() as usize;
+                for i in 0..n {
+                    if mask & (1 << i) != 0 {
+                        run.get_or_insert(at + i);
+                    } else if let Some(begin) = run.take() {
+                        commit(g_slice, b_slice, begin, at + i, &mut |off, bytes| {
+                            write(chunk_start + off, bytes)
+                        })?;
+                    }
                 }
             }
+            at += n;
         }
-        at += n;
-    }
-    if let Some(begin) = run {
-        commit(guest, baseline, begin, len, &mut write)?;
+        if let Some(begin) = run {
+            commit(g_slice, b_slice, begin, chunk_len, &mut |off, bytes| {
+                write(chunk_start + off, bytes)
+            })?;
+        }
+        chunk_start += chunk_len;
     }
     Ok(changed)
 }
@@ -293,6 +376,18 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn read_native_chunk_preserves_unaligned_spans_and_all_lengths() {
+        let src: Vec<u8> = (0..4128).map(|i| (i as u8).wrapping_mul(37).wrapping_add(11)).collect();
+        for offset in 0..17usize {
+            for len in [0usize, 1, 7, 8, 15, 16, 17, 31, 32, 63, 64, 129, 4096] {
+                let mut dst = vec![0xaa; len];
+                unsafe { read_native_chunk(src.as_ptr().add(offset), &mut dst) };
+                assert_eq!(dst, &src[offset..offset + len], "offset={offset} len={len}");
             }
         }
     }

@@ -2819,7 +2819,7 @@ impl Recorder<'_> {
                         a[5] as u32,
                     );
                 }
-                command.retain(counts);
+                command.retain_read(counts);
             } else if dispatch {
                 device.native.cmd_dispatch_indirect(raw, source, a[3]);
             } else if indexed {
@@ -2836,7 +2836,7 @@ impl Recorder<'_> {
                     .cmd_draw_indirect(raw, source, a[3], count as u32, a[5] as u32);
             }
         }
-        command.retain(buffer);
+        command.retain_read(buffer);
         Ok(())
     }
 }
@@ -2970,7 +2970,7 @@ impl Recorder<'_> {
                         vk::Filter::from_raw(a[8] as i32),
                     );
                 }
-                c.retain(src);
+                c.retain_read(src);
                 c.retain(dst);
             }
             136 => {
@@ -3115,7 +3115,7 @@ impl Recorder<'_> {
                 }
                 // Old swapchain pools and regular image memory survive replacement,
                 // command-buffer reset and guest handle destruction until submission completion.
-                c.retain(src);
+                c.retain_read(src);
                 c.retain(dst);
             }
             114 => {
@@ -3479,8 +3479,13 @@ impl Recorder<'_> {
                         );
                     }
                 }
-                c.retain(image);
-                c.retain(buffer);
+                if op == 94 {
+                    c.retain(image);
+                    c.retain_read(buffer);
+                } else {
+                    c.retain_read(image);
+                    c.retain(buffer);
+                }
             }
             95 => {
                 if a[3] == 0 || a[2].checked_add(a[3]).is_none_or(|n| n > 16) {
@@ -3518,7 +3523,7 @@ impl Recorder<'_> {
                         .borrow_mut()
                         .vertices
                         .insert(a[2] as u32 + i as u32, (b.clone(), offsets[i]));
-                    c.retain(b);
+                    c.retain_read(b);
                 }
             }
             96 => {
@@ -3544,7 +3549,7 @@ impl Recorder<'_> {
                     );
                 }
                 c.recording.borrow_mut().index = Some((b.clone(), a[3], size));
-                c.retain(b);
+                c.retain_read(b);
             }
             75 => {
                 let mut words = [0u32; 6];

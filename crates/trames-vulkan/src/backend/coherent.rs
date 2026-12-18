@@ -5,7 +5,7 @@ use super::*;
 #[cfg(test)]
 mod bench;
 use trames_memory::PAGE_SIZE;
-mod words;
+pub(super) mod words;
 use words::{download, download_changes, upload};
 
 /// Validated native resource binding, in VkDeviceMemory coordinates. Opaque
@@ -67,6 +67,21 @@ impl Scope {
                     binding.offset,
                     binding.offset + binding.size,
                 );
+            }
+        }
+        scope
+    }
+    pub(super) fn writable_resources(objects: &[Arc<Object>]) -> Self {
+        let mut scope = Self::default();
+        for object in objects {
+            if let Some(binding) = object.memory_binding.get() {
+                if summary::object_gpu_writable(object) {
+                    scope.insert(
+                        binding.memory,
+                        binding.offset,
+                        binding.offset + binding.size,
+                    );
+                }
             }
         }
         scope
@@ -559,7 +574,7 @@ impl Backend {
         // Its initial copy cannot stand in for those producers' later writes.
         let mut scope = Scope::default();
         for submission in &self.submissions {
-            if let Some(ranges) = submission.coherent_scope.ranges(memory) {
+            if let Some(ranges) = submission.write_scope.ranges(memory) {
                 for &(start, end) in ranges {
                     scope.insert(memory, start, end);
                 }
@@ -591,7 +606,7 @@ impl Backend {
             trames_memory::external_memory_changed();
         }
         let result = self.coherent_sync_scope(m, &scope, false);
-        scope.downloaded(result.is_ok(), &self.coherent_producers());
+        scope.downloaded(result.is_ok(), &self.coherent_writers());
         // On failure, earlier baseline runs may already have committed. Retain
         // every outstanding interval so the remaining bytes can be retried.
         self.coherent_pending.extend(&scope);
@@ -602,6 +617,15 @@ impl Backend {
         for submission in &self.submissions {
             if !submission.commands_complete {
                 scope.extend(&submission.coherent_scope);
+            }
+        }
+        scope
+    }
+    pub(super) fn coherent_writers(&self) -> Scope {
+        let mut scope = Scope::default();
+        for submission in &self.submissions {
+            if !submission.commands_complete {
+                scope.extend(&submission.write_scope);
             }
         }
         scope

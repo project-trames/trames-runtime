@@ -365,15 +365,24 @@ impl Backend {
             (resources, scope)
         }
     }
+    fn descriptor_write_scope(&self, writable: &[Arc<Object>]) -> coherent::Scope {
+        let mut scope = coherent::Scope::default();
+        for resource in writable {
+            summary::write_binding_scope(resource, &mut scope);
+        }
+        scope
+    }
     pub(super) fn descriptor_pending(
         &mut self,
         m: &mut impl CpuMemory,
         set: &Arc<Object>,
         new: Vec<Arc<Object>>,
+        writable: Vec<Arc<Object>>,
     ) -> Result<()> {
         if set.pending_submissions.get() == 0 {
             return Ok(());
         }
+        let write_scope = self.descriptor_write_scope(&writable);
         let (resources, scope) = self.descriptor_resources(new);
         self.coherent_sync_scope(m, &scope, true)?;
         for submission in &mut self.submissions {
@@ -391,8 +400,9 @@ impl Backend {
                 }
             }
             submission.coherent_scope.extend(&scope);
+            submission.write_scope.extend(&write_scope);
         }
-        self.coherent_submitted(&scope);
+        self.coherent_submitted(&write_scope);
         Ok(())
     }
     pub(super) fn prepare_descriptor_copy(

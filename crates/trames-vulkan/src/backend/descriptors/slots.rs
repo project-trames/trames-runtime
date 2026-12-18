@@ -79,9 +79,13 @@ impl Slots {
         if let Some(snapshot) = &self.snapshot {
             return snapshot.clone();
         }
-        let snapshot = Arc::new(summary::DescriptorSnapshot::new(
-            self.resources().cloned().collect(),
-        ));
+        let all: Vec<_> = self.resources().cloned().collect();
+        let writable = if self.layout.layout().has_writable {
+            self.writable_resources().cloned().collect()
+        } else {
+            Vec::new()
+        };
+        let snapshot = Arc::new(summary::DescriptorSnapshot::new(all, writable));
         self.snapshot = Some(snapshot.clone());
         snapshot
     }
@@ -236,5 +240,34 @@ impl Slots {
                     .into_iter()
                     .flat_map(|slots| slots.values().flat_map(|s| s.iter().flatten())),
             )
+    }
+    pub(in crate::backend) fn writable_resources(&self) -> impl Iterator<Item = &Arc<Object>> {
+        let layout = self.layout.layout();
+        let (flat, sparse) = match &self.store {
+            Store::Flat(flat) => (Some(flat), None),
+            Store::Sparse { slots, .. } => (None, Some(slots)),
+        };
+        flat.into_iter()
+            .flat_map(move |flat| {
+                flat.active.iter().flat_map(move |&index| {
+                    let page = flat.pages[index].as_ref().unwrap();
+                    let base = index * PAGE;
+                    std::iter::successors(Some(page.mask), |m| {
+                        let next = m & (m - 1);
+                        (next != 0).then_some(next)
+                    })
+                    .filter(|m| *m != 0)
+                    .filter(move |mask| layout.slot_writable(base + mask.trailing_zeros() as usize))
+                    .flat_map(move |mask| {
+                        page.slots[mask.trailing_zeros() as usize].iter().flatten()
+                    })
+                })
+            })
+            .chain(sparse.into_iter().flat_map(move |slots| {
+                slots
+                    .iter()
+                    .filter(move |((binding, _), _)| layout.binding_writable(*binding))
+                    .flat_map(|(_, s)| s.iter().flatten())
+            }))
     }
 }

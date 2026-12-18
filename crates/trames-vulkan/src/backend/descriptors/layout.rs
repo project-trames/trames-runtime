@@ -38,19 +38,29 @@ pub(in crate::backend) struct Dynamic {
     pub slot_base: usize,
     pub range_base: usize,
 }
+pub(in crate::backend) fn descriptor_type_writable(ty: u32) -> bool {
+    // Only explicitly read-only Vulkan descriptor types are non-writable.
+    // Storage descriptors (3, 5, 7, 9) and any unknown extension stay writable.
+    !matches!(ty, 0 | 1 | 2 | 4 | 6 | 8 | 10 | 1000138000)
+}
 pub(in crate::backend) struct Layout {
     pub bindings: Bindings,
     pub dynamic: Box<[Dynamic]>,
     pub slots: usize,
     pub ranges: usize,
+    pub has_writable: bool,
 }
 impl Layout {
     pub(in crate::backend) fn new(metadata: BTreeMap<u32, Binding>) -> Result<Self> {
         let mut bindings: Vec<_> = metadata.into_iter().collect();
         let mut dynamic = Vec::new();
         let (mut slots, mut ranges) = (0usize, 0usize);
+        let mut has_writable = false;
         for (binding, b) in &mut bindings {
             b.slot_base = slots;
+            if descriptor_type_writable(b.ty) {
+                has_writable = true;
+            }
             slots = slots
                 .checked_add(b.count as usize)
                 .ok_or(Failure::Vk(vk::Result::ERROR_OUT_OF_HOST_MEMORY))?;
@@ -74,7 +84,24 @@ impl Layout {
             dynamic: dynamic.into_boxed_slice(),
             slots,
             ranges,
+            has_writable,
         })
+    }
+    pub(in crate::backend) fn binding_writable(&self, binding: u32) -> bool {
+        self.has_writable
+            && self
+                .bindings
+                .get(&binding)
+                .is_none_or(|b| descriptor_type_writable(b.ty))
+    }
+    pub(in crate::backend) fn slot_writable(&self, index: usize) -> bool {
+        if !self.has_writable {
+            return false;
+        }
+        let entries = &self.bindings.0;
+        let pos = entries.partition_point(|(_, b)| b.slot_base <= index);
+        pos.checked_sub(1)
+            .is_none_or(|i| descriptor_type_writable(entries[i].1.ty))
     }
     pub(in crate::backend) fn slot_count(&self, variable: u32) -> usize {
         self.bindings.0.last().map_or(0, |(_, last)| {
@@ -121,5 +148,25 @@ mod tests {
             ),
             (12, 66, 2)
         );
+        assert!(layout.has_writable);
+        assert!(!layout.binding_writable(3));
+        assert!(!layout.binding_writable(10));
+        assert!(layout.binding_writable(12));
+        assert!(!layout.binding_writable(90));
+        assert!(!layout.slot_writable(0));
+        assert!(!layout.slot_writable(65));
+        assert!(layout.slot_writable(66));
+        assert!(layout.slot_writable(68));
+        assert!(!layout.slot_writable(69));
+
+        let read_only = Layout::new(BTreeMap::from([
+            (0, binding(1, 4, 0)),
+            (1, binding(6, 2, 0)),
+            (2, binding(8, 1, 0)),
+        ]))
+        .unwrap();
+        assert!(!read_only.has_writable);
+        assert!(!read_only.binding_writable(0));
+        assert!(!read_only.slot_writable(0));
     }
 }

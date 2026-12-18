@@ -209,7 +209,7 @@ impl Backend {
                     .offset(v[5])
                     .size(v[6]),
             );
-            c.retain(buffer);
+            c.retain_read(buffer);
         }
         Ok(values)
     }

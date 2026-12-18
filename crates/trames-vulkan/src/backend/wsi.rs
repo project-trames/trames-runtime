@@ -508,6 +508,7 @@ impl Backend {
                     recyclable: false,
                     _capture: None,
                     coherent_scope: Default::default(),
+                    write_scope: Default::default(),
                 });
                 if let Err(error) = write(m, a[4], &index.to_le_bytes()) {
                     // Native acquisition happened: do not reuse an unpublished index.

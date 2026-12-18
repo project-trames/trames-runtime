@@ -252,7 +252,7 @@ impl Recorder<'_> {
                                 &regions[..count],
                             );
                         }
-                        c.retain(src);
+                        c.retain_read(src);
                         c.retain(dst);
                     }
                     46 => {

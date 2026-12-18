@@ -303,7 +303,7 @@ impl Recorder<'_> {
                         if a[8] != 0 {
                             r.vertex_strides.insert(index, strides[i]);
                         }
-                        c.retain(b);
+                        c.retain_read(b);
                     }
                 }
                 _ => return unsupported(),

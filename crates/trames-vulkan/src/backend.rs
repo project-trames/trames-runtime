@@ -362,18 +362,33 @@ impl Object {
         }
     }
     fn retain(&self, other: Arc<Object>) -> bool {
+        self.retain_inner(other, true)
+    }
+    fn retain_read(&self, other: Arc<Object>) -> bool {
+        self.retain_inner(other, false)
+    }
+    fn retain_inner(&self, other: Arc<Object>, writable: bool) -> bool {
         let descriptor = self.kind == Kind::CommandBuffer && other.kind == Kind::DescriptorSet;
+        let kind = other.kind;
         let mut deps = self.deps.borrow_mut();
         let position = deps.len();
-        let inserted = deps.insert(other);
-        if inserted && summary::retained(deps[position].kind) {
+        let inserted = deps.insert(other.clone());
+        if summary::retained(kind) {
             if let Some(holder) = &self.record_summary {
                 let mut holder = holder.borrow_mut();
-                let recording =
-                    holder.get_or_insert_with(|| Arc::new(summary::Recording::default()));
-                Arc::get_mut(recording)
-                    .expect("only recording commands mutate their summary")
-                    .retain(&deps[position], position);
+                if inserted {
+                    let recording =
+                        holder.get_or_insert_with(|| Arc::new(summary::Recording::default()));
+                    Arc::get_mut(recording)
+                        .expect("only recording commands mutate their summary")
+                        .retain(&deps[position], position, writable);
+                } else if writable {
+                    if let Some(recording) = holder.as_mut() {
+                        Arc::get_mut(recording)
+                            .expect("only recording commands mutate their summary")
+                            .mark_writable(&other);
+                    }
+                }
             }
         }
         if inserted && descriptor {
@@ -507,6 +522,7 @@ struct CapturedResources {
     commands: Vec<Arc<Object>>,
     descriptor_sets: Vec<Arc<Object>>,
     coherent_scope: coherent::Scope,
+    write_scope: coherent::Scope,
     resources: Vec<Arc<Object>>,
     resource_ids: std::collections::HashSet<usize>,
     capture: Option<summary::Holds>,
@@ -522,6 +538,7 @@ struct Submission {
     recyclable: bool,
     _capture: Option<summary::Holds>,
     coherent_scope: coherent::Scope,
+    write_scope: coherent::Scope,
 }
 impl Drop for Submission {
     fn drop(&mut self) {
@@ -1054,43 +1071,55 @@ impl Backend {
                 false
             }
         });
-        let (commands, descriptor_sets, mut coherent_scope, resources, resource_ids, capture) =
-            if self.summaries {
-                let (commands, sets, scope, capture) = summary::Capture::new(commands).into_parts();
-                (
-                    commands,
-                    sets,
-                    scope,
-                    extra,
-                    std::collections::HashSet::new(),
-                    Some(capture),
-                )
-            } else {
-                let mut roots = commands;
-                roots.extend(extra);
-                let (resources, ids) = resource_graph(roots);
-                let commands = resources
-                    .iter()
-                    .filter(|r| r.kind == Kind::CommandBuffer)
-                    .cloned()
-                    .collect();
-                let sets = resources
-                    .iter()
-                    .filter(|r| r.kind == Kind::DescriptorSet)
-                    .cloned()
-                    .collect();
-                let scope = coherent::Scope::resources(&resources);
-                (commands, sets, scope, resources, ids, None)
-            };
+        let (
+            commands,
+            descriptor_sets,
+            mut coherent_scope,
+            mut write_scope,
+            resources,
+            resource_ids,
+            capture,
+        ) = if self.summaries {
+            let (commands, sets, scope, write_scope, capture) =
+                summary::Capture::new(commands).into_parts();
+            (
+                commands,
+                sets,
+                scope,
+                write_scope,
+                extra,
+                std::collections::HashSet::new(),
+                Some(capture),
+            )
+        } else {
+            let mut roots = commands;
+            roots.extend(extra);
+            let (resources, ids) = resource_graph(roots);
+            let commands = resources
+                .iter()
+                .filter(|r| r.kind == Kind::CommandBuffer)
+                .cloned()
+                .collect();
+            let sets = resources
+                .iter()
+                .filter(|r| r.kind == Kind::DescriptorSet)
+                .cloned()
+                .collect();
+            let scope = coherent::Scope::resources(&resources);
+            let write_scope = coherent::Scope::writable_resources(&resources);
+            (commands, sets, scope, write_scope, resources, ids, None)
+        };
         if self.summaries {
             for object in &resources {
                 summary::binding_scope(object, &mut coherent_scope);
+                summary::write_binding_scope(object, &mut write_scope);
             }
         }
         CapturedResources {
             commands,
             descriptor_sets,
             coherent_scope,
+            write_scope,
             resources,
             resource_ids,
             capture,
@@ -1126,6 +1155,7 @@ impl Backend {
             commands,
             descriptor_sets,
             coherent_scope,
+            write_scope,
             resources,
             resource_ids,
             capture,
@@ -1146,7 +1176,7 @@ impl Backend {
             set.pending_submissions
                 .set(set.pending_submissions.get() + 1);
         }
-        self.coherent_submitted(&coherent_scope);
+        self.coherent_submitted(&write_scope);
         if fence_id != 0 {
             self.observe_fence(&fence);
         }
@@ -1155,6 +1185,7 @@ impl Backend {
             .set(fence.pending_submissions.get() + 1);
         self.submissions.push(Submission {
             coherent_scope,
+            write_scope,
             fence,
             commands,
             _resources: resources,
@@ -3257,7 +3288,7 @@ unsafe fn transfer_pages(
             .1
         } else {
             m.cpu_write_chunk(address, n, |bytes| unsafe {
-                std::ptr::copy_nonoverlapping(native.add(offset), bytes.as_mut_ptr(), n);
+                coherent::words::read_native_chunk(native.add(offset), bytes);
             })?
             .1
         };
