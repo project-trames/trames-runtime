@@ -142,6 +142,9 @@ static void report_memory(const uint64_t *h, size_t size) {
                (unsigned long long)h[106], (unsigned long long)h[107]);
     if (h[100] == UINT64_C(0x5452414d57525431))
         printf("MM concurrent=%llu\n", (unsigned long long)h[111]);
+    if (h[112] == UINT64_C(0x5452414d44494f31))
+        printf("DISK_PHASE startup=%llu running=%llu shutdown=%llu\n",
+               (unsigned long long)h[113], (unsigned long long)h[114], (unsigned long long)h[115]);
     if (h[97] || h[99])
         printf("KMAP mapped=%llu unmapped=%llu tables=%llu\n",
                (unsigned long long)h[97], (unsigned long long)h[98], (unsigned long long)h[99]);

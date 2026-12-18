@@ -107,6 +107,8 @@ pub(super) struct Local {
     pub(super) installs: AtomicUsize,
     #[cfg(session_write_probe)]
     pub(super) shared_roots: AtomicUsize,
+    #[cfg(session_write_probe)]
+    pub(super) disk_calls: AtomicUsize,
 }
 static LOCAL: [Local; CPUS] = [const {
     Local {
@@ -137,6 +139,8 @@ static LOCAL: [Local; CPUS] = [const {
         installs: AtomicUsize::new(0),
         #[cfg(session_write_probe)]
         shared_roots: AtomicUsize::new(0),
+        #[cfg(session_write_probe)]
+        disk_calls: AtomicUsize::new(0),
     }
 }; CPUS];
 
@@ -560,6 +564,10 @@ extern "C" fn start_session() -> ! {
             interrupt(cpu);
         }
     }
+    #[cfg(session_write_probe)]
+    let mut disk_start = 0;
+    #[cfg(session_write_probe)]
+    let mut disk_end = 0;
     let status = board
         .boot(|| {
             let accelerator = gpu::attach();
@@ -605,6 +613,10 @@ extern "C" fn start_session() -> ! {
                         finish(0xbad8)
                     });
             }
+            #[cfg(session_write_probe)]
+            {
+                disk_start = total(|cpu| &cpu.disk_calls);
+            }
             let status = match session.run(&mut output, u64::MAX) {
                 Ok(exit) => exit.code,
                 Err(trames_session::RuntimeError::Cancelled) if resident && init.is_none() => 0,
@@ -613,6 +625,10 @@ extern "C" fn start_session() -> ! {
                     finish(0xbad7)
                 }
             };
+            #[cfg(session_write_probe)]
+            {
+                disk_end = total(|cpu| &cpu.disk_calls);
+            }
             if let Some(service) = output.service.take() {
                 service.retire();
             }
@@ -675,6 +691,15 @@ extern "C" fn start_session() -> ! {
         // 108..110 are register test and CPU feature inputs.
         #[cfg(session_write_probe)]
         (HEADER as *mut u64).add(111).write(total(|cpu| &cpu.shared_roots));
+        #[cfg(session_write_probe)]
+        if disk::present() {
+            (HEADER as *mut u64).add(112).cast::<[u64; 4]>().write([
+                0x5452414d44494f31,
+                disk_start,
+                disk_end - disk_start,
+                total(|cpu| &cpu.disk_calls) - disk_end,
+            ]);
+        }
         // Versioned extension after the terminal register image. Unlike
         // per-CPU report pages this works on a one-CPU board too.
         (HEADER as *mut u64).add(72).cast::<[u64; 5]>().write([

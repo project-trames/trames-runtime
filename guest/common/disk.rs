@@ -46,6 +46,8 @@ impl Channel for Board {
                 error: 5,
                 reply: [0; 3],
             });
+            #[cfg(session_write_probe)]
+            super::LOCAL[cpu].disk_calls.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             time::notify_disk();
             let reply = header.read_volatile();
             if reply.error != 0 {

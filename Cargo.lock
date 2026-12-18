@@ -1227,6 +1227,7 @@ dependencies = [
  "trames-linux",
  "trames-memory",
  "trames-net",
+ "trames-platform",
  "trames-shared",
  "trames-vfs",
  "trames-video",

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Connect a KVM vhost-net monitor to an outbound gateway on a private Linux bridge."""
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import fcntl
 import os
 from pathlib import Path
@@ -42,7 +42,9 @@ def bridge():
         control.recv(1)
 
 
-def run(args):
+@contextmanager
+def isolated_pair():
+    """Keep both ends of a private test wire alive through monitor shutdown."""
     with ExitStack() as cleanup:
         parent, child = socket.socketpair()
         cleanup.enter_context(parent)
@@ -57,7 +59,14 @@ def run(args):
             cleanup.callback(os.close, fd)
         if marker != b'T' or len(fds) != 2:
             raise RuntimeError('TAP setup failed')
-        vm, gw = fds
+        yield tuple(fds)
+        parent.close()
+        if helper.wait(timeout=5):
+            raise RuntimeError(('TAP setup', helper.returncode))
+
+
+def run(args):
+    with isolated_pair() as (vm, gw), ExitStack() as cleanup:
         # Keep the gateway unprivileged when the wrapper is run via sudo.
         identity = {}
         if 'SUDO_UID' in os.environ and os.geteuid() == 0:
@@ -75,9 +84,8 @@ def run(args):
         except subprocess.TimeoutExpired:
             process.kill()
             raise
-        parent.close()
-        if helper.wait(timeout=5) or process.returncode or result.returncode:
-            raise RuntimeError((helper.returncode, process.returncode, result.returncode))
+        if process.returncode or result.returncode:
+            raise RuntimeError((process.returncode, result.returncode))
 
 
 if __name__ == '__main__':

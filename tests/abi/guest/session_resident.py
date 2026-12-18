@@ -37,6 +37,10 @@ def account(name, report, cpus):
     header, code, out, err = capture(report.replace(b'\r\n', b'\n'))
     if (code, out, err) != (0, b'', b''):
         raise ValueError((name, code, out[:160], err[:160]))
+    return disk_requests(name, header, cpus)
+
+
+def disk_requests(name, header, cpus):
     rows = re.findall(rb'^DISK op=(\d+) calls=(\d+) requested=(\d+) errors=(\d+)$',
                       header, re.M)
     counts = {int(op): (int(n), int(size), int(errors)) for op, n, size, errors in rows}

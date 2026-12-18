@@ -34,6 +34,7 @@ trames-kernel = { path = "../trames-kernel", default-features = false, features 
 workspace = true
 
 [dev-dependencies]
+trames-platform = { path = "../trames-platform" }
 trames-wayland = { path = "../trames-wayland" }
 
 # Matches tests/preemption.rs::native; other hosts must not enable the ARM
@@ -50,3 +51,8 @@ test = false
 name = "session-profile-codegen"
 path = "../../tests/abi/session-profile-codegen.rs"
 crate-type = ["lib"]
+
+[[example]]
+name = "session_devices"
+path = "../../tests/abi/guest/session_devices.rs"
+crate-type = ["staticlib"]
