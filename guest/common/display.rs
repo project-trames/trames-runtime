@@ -179,17 +179,27 @@ impl DisplayDevice for Device {
         let mut a = [0; 16];
         a[..3].copy_from_slice(&ids.map(u64::from));
         a[3] = u64::from(xwm);
-        let (id, _) = self.link.display(wire::CONNECT, 0, &mut a, &[])?;
-        Ok((a[0], Port::open(id, &self.link)))
+        let reader = Port::open_reader(wire::CONNECT, &mut a, &self.link)?;
+        Ok((a[0], reader))
     }
     fn pipe_pair(&self) -> io::Result<(Stream, Stream)> {
         let mut a = [0; 16];
-        let (id, _) = self.link.display(wire::PIPE, 0, &mut a, &[])?;
-        Ok((Port::open(id, &self.link), Port::open(a[0], &self.link)))
+        let reader = Port::open_reader(wire::PIPE, &mut a, &self.link)?;
+        Ok((reader, Port::open(a[0], &self.link, u64::MAX)))
     }
     fn surface_token(&self, file: &SharedFile) -> io::Result<u64> {
         let mut a = [0; 16];
-        (a[0], a[1]) = file.key();
+        let key = file.key();
+        // Only MAP can associate a local file with a compositor surface.
+        // Pins precede MAP and outlive host retirement. An absent key is
+        // conclusive, but a live grant still needs host authentication.
+        if !self
+            .pins
+            .with_snapshot(|pins| pins.iter().any(|(_, grant)| grant.file.key() == key))
+        {
+            return Err(err(11));
+        }
+        (a[0], a[1]) = key;
         Ok(self.link.display(wire::SURFACE, 0, &mut a, &[])?.0)
     }
     // Completion IRQs deliver changes directly to the subscribed endpoints.
@@ -214,10 +224,24 @@ struct Port {
     sizes: AtomicU64,
 }
 impl Port {
-    fn open(id: u64, link: &Arc<Connector>) -> Stream {
+    fn open_reader(op: u64, args: &mut [u64; 16], link: &Arc<Connector>) -> io::Result<Stream> {
+        // The host assigns the ID. Snapshot the possible read generations
+        // before opening so an IRQ during the call cannot be lost.
+        let before: [u64; wire::PORT_SLOTS] =
+            core::array::from_fn(|i| link.generation(wire::slot(i as u64, false)));
+        args[wire::READ_HINT] = wire::WATCH_READ;
+        let (id, _) = link.display(op, 0, args, &[])?;
+        let blocked = if args[wire::READ_HINT] == wire::READ_ARMED {
+            before[id as usize % wire::PORT_SLOTS]
+        } else {
+            u64::MAX
+        };
+        Ok(Self::open(id, link, blocked))
+    }
+    fn open(id: u64, link: &Arc<Connector>, read_blocked: u64) -> Stream {
         Arc::new(Self {
             handle: Handle(id, link.clone()),
-            blocked: core::array::from_fn(|_| AtomicU64::new(u64::MAX)),
+            blocked: [AtomicU64::new(read_blocked), AtomicU64::new(u64::MAX)],
             pending: Slot::default(),
             sizes: AtomicU64::new(RESIZED.load(Ordering::Relaxed)),
         })
@@ -241,6 +265,9 @@ impl Port {
                 self.sizes.store(sizes, Ordering::Relaxed);
             }
         }
+        if !write {
+            args[wire::READ_HINT] = wire::WATCH_READ;
+        }
         let result = link.display(
             if write { wire::SEND } else { wire::RECEIVE },
             *id,
@@ -248,11 +275,15 @@ impl Port {
             data,
         );
         // A completion can arrive on another CPU before we subscribe.
+        let waiting = match &result {
+            Ok(_) => !write && args[wire::READ_HINT] == wire::READ_ARMED,
+            Err(e) => e.raw_os_error() == Some(11),
+        };
         self.blocked[write as usize].store(
-            if result.is_ok() {
-                before.wrapping_sub(1)
-            } else {
+            if waiting {
                 before
+            } else {
+                before.wrapping_sub(1)
             },
             Ordering::Release,
         );
@@ -325,7 +356,9 @@ impl DisplayPort for Port {
                     }
                     DisplayRight::File(file)
                 }
-                wire::WRITER => DisplayRight::PipeWriter(Port::open(value, &self.handle.1)),
+                wire::WRITER => {
+                    DisplayRight::PipeWriter(Port::open(value, &self.handle.1, u64::MAX))
+                }
                 _ => return Err(err(5)),
             });
         }

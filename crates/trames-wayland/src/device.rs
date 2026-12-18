@@ -245,6 +245,25 @@ impl Device {
         }
         self.server.arm(watch.as_ref().unwrap())
     }
+    fn watch_empty(&self, id: u64, entry: &Entry, fd: impl AsFd, args: &mut [u64; 16]) {
+        if args[wire::READ_HINT] != wire::WATCH_READ {
+            return;
+        }
+        let mut descriptor = libc::pollfd {
+            fd: fd.as_fd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one live borrowed descriptor for a single readiness
+        // snapshot. Leave queued data, EOF and errors immediately readable.
+        // The existing level-triggered watch also observes arrivals between
+        // this check and registration. A failed hint cannot undo a read.
+        if unsafe { libc::poll(&mut descriptor, 1, 0) } == 0
+            && self.watch(id, entry, false, fd).is_ok()
+        {
+            args[wire::READ_HINT] = wire::READ_ARMED;
+        }
+    }
     fn transfer(
         &self,
         id: u64,
@@ -289,8 +308,11 @@ impl Device {
                 };
                 a[0] = token;
                 let port = self.insert(Resource::Client(token, stream.into()))?;
+                let client = self.get(port)?;
+                if let Resource::Client(_, socket) = &client.resource {
+                    self.watch_empty(port, &client, socket, a);
+                }
                 if token != 0 {
-                    let client = self.get(port)?;
                     self.clients
                         .lock()
                         .unwrap()
@@ -310,7 +332,12 @@ impl Device {
             wire::PIPE => {
                 let (r, w) = NativePipe::pair()?;
                 a[0] = self.insert(Resource::Writer(Mutex::new(w)))?;
-                self.insert(Resource::Reader(Mutex::new(r)))
+                let id = self.insert(Resource::Reader(Mutex::new(r)))?;
+                let entry = self.get(id)?;
+                if let Resource::Reader(pipe) = &entry.resource {
+                    self.watch_empty(id, &entry, &*pipe.lock().unwrap(), a);
+                }
+                Ok(id)
             }
             wire::RETIRED => {
                 let mut ids = self.loans.retired.lock().unwrap();
@@ -435,6 +462,20 @@ impl Device {
         };
         Ok(n as u64)
     }
+    fn received(
+        &self,
+        id: u64,
+        entry: &Entry,
+        fd: impl AsFd,
+        result: io::Result<usize>,
+        args: &mut [u64; 16],
+    ) -> io::Result<usize> {
+        let n = self.transfer(id, entry, false, fd.as_fd(), result)?;
+        if n != 0 {
+            self.watch_empty(id, entry, fd, args);
+        }
+        Ok(n)
+    }
     fn receive(&self, id: u64, a: &mut [u64; 16], out: &mut Vec<u8>) -> io::Result<u64> {
         let entry = self.get(id)?;
         let mut bytes = vec![0; (a[0] as usize).min(MAX_BYTES_OUT)];
@@ -443,17 +484,14 @@ impl Device {
         }
         let mut rights = VecDeque::new();
         let n = match &entry.resource {
-            Resource::Client(_, socket) => self.transfer(
-                id,
-                &entry,
-                false,
-                socket,
-                socket.rcv_msg(&mut bytes, &mut rights),
-            )?,
+            Resource::Client(_, socket) => {
+                let result = socket.rcv_msg(&mut bytes, &mut rights);
+                self.received(id, &entry, socket, result, a)?
+            }
             Resource::Reader(pipe) => {
                 let mut reader = pipe.lock().unwrap();
                 let result = reader.read(&mut bytes);
-                self.transfer(id, &entry, false, &*reader, result)?
+                self.received(id, &entry, &*reader, result, a)?
             }
             _ => return Err(invalid()),
         };
@@ -528,6 +566,45 @@ mod tests {
             d.request(wire::CLOSE, id, &mut [0; 16], &[], &mut Vec::new()),
             Ok(0)
         );
+    }
+    #[test]
+    fn reader_can_subscribe_on_open_and_drain_without_an_empty_read() {
+        let (d, rx) = fixture();
+        let mut a = [0; 16];
+        let mut out = Vec::new();
+        a[wire::READ_HINT] = wire::WATCH_READ;
+        let reader = d.request(wire::PIPE, 0, &mut a, &[], &mut out).unwrap();
+        let writer = a[0];
+        let slot = wire::slot(reader, false) as u32;
+        assert_eq!(a[wire::READ_HINT], wire::READ_ARMED);
+        for i in 0..8 {
+            assert_eq!(
+                d.request(wire::SEND, writer, &mut [0; 16], &[i, i + 1], &mut out),
+                Ok(2)
+            );
+            assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(slot));
+            for expected in [wire::WATCH_READ, wire::READ_ARMED] {
+                a[wire::READ_HINT] = wire::WATCH_READ;
+                a[0] = 1;
+                assert_eq!(
+                    d.request(wire::RECEIVE, reader, &mut a, &[], &mut out),
+                    Ok(1)
+                );
+                assert_eq!(a[wire::READ_HINT], expected);
+            }
+            assert_eq!(out, [i, i + 1]);
+            out.clear();
+        }
+        close(&d, writer);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(slot));
+        a[wire::READ_HINT] = wire::WATCH_READ;
+        a[0] = 64;
+        assert_eq!(
+            d.request(wire::RECEIVE, reader, &mut a, &[], &mut out),
+            Ok(0)
+        );
+        assert_ne!(a[wire::READ_HINT], wire::READ_ARMED);
+        close(&d, reader);
     }
     #[test]
     fn blocked_pipe_rearms_and_observes_the_last_writer() {
