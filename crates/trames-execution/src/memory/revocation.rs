@@ -20,6 +20,15 @@ const PARKED: u64 = u64::MAX;
 /// but cannot use them until refreshing its translations on re-entry.
 pub struct Actor(Arc<AtomicU64>);
 impl Actor {
+    pub fn new(epoch: u64) -> Self {
+        Self(Arc::new(AtomicU64::new(epoch)))
+    }
+    pub fn shared(&self) -> Arc<AtomicU64> {
+        self.0.clone()
+    }
+    pub fn ptr_eq(&self, other: &Arc<AtomicU64>) -> bool {
+        Arc::ptr_eq(&self.0, other)
+    }
     pub fn epoch(&self) -> u64 {
         self.0.load(Ordering::Relaxed)
     }

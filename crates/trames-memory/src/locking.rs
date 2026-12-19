@@ -17,21 +17,71 @@ impl LockedRanges {
         self.on_fault.remove(start, end);
     }
 }
+struct LocksInner {
+    ranges: Published<SingleWriter<LockedRanges>>,
+    // Conservative bounding box [min, max) for locked ranges; max == 0 when empty.
+    // Eliminates Gate spinlocks on all normal (unlocked) mapping edits and queries.
+    min: core::sync::atomic::AtomicU64,
+    max: core::sync::atomic::AtomicU64,
+}
+impl Default for LocksInner {
+    fn default() -> Self {
+        Self {
+            ranges: Published::default(),
+            min: core::sync::atomic::AtomicU64::new(u64::MAX),
+            max: core::sync::atomic::AtomicU64::new(0),
+        }
+    }
+}
+impl LocksInner {
+    fn compute_bounds(ranges: &LockedRanges) -> (u64, u64) {
+        match (
+            ranges.all.spans().first_key_value(),
+            ranges.all.spans().last_key_value(),
+        ) {
+            (Some((&a, _)), Some((_, &b))) => (a, b),
+            _ => (u64::MAX, 0),
+        }
+    }
+    fn store_bounds(&self, (min, max): (u64, u64)) {
+        self.min.store(min, Ordering::Release);
+        self.max.store(max, Ordering::Release);
+    }
+    #[inline]
+    fn may_overlap(&self, start: u64, end: u64) -> bool {
+        let max = self.max.load(Ordering::Acquire);
+        max != 0 && start < max && end > self.min.load(Ordering::Acquire)
+    }
+}
 #[derive(Default, Clone)]
-pub(super) struct Locks(Arc<Published<SingleWriter<LockedRanges>>>);
+pub(super) struct Locks(Arc<LocksInner>);
 impl Locks {
     fn read<T: Default>(&self, f: impl FnOnce(&LockedRanges) -> T) -> T {
-        self.0.get().map_or_else(T::default, |s| f(&s.read()))
+        self.0.ranges.get().map_or_else(T::default, |s| f(&s.read()))
     }
     pub(super) fn overlaps(&self, start: u64, end: u64) -> bool {
+        if !self.0.may_overlap(start, end) {
+            return false;
+        }
         self.read(|r| r.all.pieces(start, end).next().is_some())
     }
     pub(super) fn remove(&self, start: u64, end: u64) {
-        if let Some(s) = self.0.get() {
-            s.edit(|r| r.remove(start, end));
+        if !self.0.may_overlap(start, end) {
+            return;
+        }
+        if let Some(s) = self.0.ranges.get() {
+            let mut bounds = (u64::MAX, 0);
+            s.edit(|r| {
+                r.remove(start, end);
+                bounds = LocksInner::compute_bounds(r);
+            });
+            self.0.store_bounds(bounds);
         }
     }
     pub(super) fn moved(&self, old: u64, len: u64, new: u64, new_len: u64) -> LockedRanges {
+        if !self.0.may_overlap(old, old.saturating_add(len)) {
+            return LockedRanges::default();
+        }
         self.read(|r| {
             let mut moved = LockedRanges::default();
             for (source, dest) in [(&r.all, &mut moved.all), (&r.on_fault, &mut moved.on_fault)] {
@@ -53,7 +103,14 @@ impl Locks {
         new_len: u64,
         moved: LockedRanges,
     ) {
-        if let Some(s) = self.0.get() {
+        if moved.all.spans().is_empty()
+            && !self.0.may_overlap(old, old.saturating_add(len))
+            && !self.0.may_overlap(new, new.saturating_add(new_len))
+        {
+            return;
+        }
+        if let Some(s) = self.0.ranges.get() {
+            let mut bounds = (u64::MAX, 0);
             s.edit(|r| {
                 r.remove(old, old + len);
                 r.remove(new, new + new_len);
@@ -63,7 +120,9 @@ impl Locks {
                 for (&a, &b) in moved.on_fault.spans() {
                     r.on_fault.insert(a, b);
                 }
+                bounds = LocksInner::compute_bounds(r);
             });
+            self.0.store_bounds(bounds);
         }
     }
 }
@@ -71,6 +130,9 @@ impl Memory {
     pub fn locked_bytes_in(&self, start: u64, len: u64) -> u64 {
         if let Some(s) = &self.shared {
             return s.borrow().locked_bytes_in(start, len);
+        }
+        if !self.locks.0.may_overlap(start, start.saturating_add(len)) {
+            return 0;
         }
         self.locks.read(|r| {
             r.all
@@ -89,6 +151,13 @@ impl Memory {
     pub fn lock_mode_at(&self, address: u64) -> Option<bool> {
         if let Some(s) = &self.shared {
             return s.borrow().lock_mode_at(address);
+        }
+        if !self
+            .locks
+            .0
+            .may_overlap(address, address.saturating_add(1))
+        {
+            return None;
         }
         self.locks.read(|r| {
             r.all
@@ -111,8 +180,10 @@ impl Memory {
             self.locks.remove(start, end);
             return Ok(());
         };
+        let mut bounds = (u64::MAX, 0);
         self.locks
             .0
+            .ranges
             .get_or_publish(Default::default)
             .edit(|ranges| {
                 ranges.all.insert(start, end);
@@ -121,7 +192,9 @@ impl Memory {
                 } else {
                     ranges.on_fault.remove(start, end);
                 }
+                bounds = LocksInner::compute_bounds(ranges);
             });
+        self.locks.0.store_bounds(bounds);
         if !on_fault {
             self.populate_range(start, end - start)?;
         }
@@ -163,8 +236,9 @@ impl Memory {
                 let _ = self.set_range_lock(a, b - a, Some(on_fault));
             }
         } else if !future {
-            if let Some(ranges) = self.locks.0.get() {
+            if let Some(ranges) = self.locks.0.ranges.get() {
                 ranges.edit(|r| *r = Default::default());
+                self.locks.0.store_bounds((u64::MAX, 0));
             }
         }
     }

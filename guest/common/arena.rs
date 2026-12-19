@@ -137,7 +137,7 @@ impl Bin {
 #[inline]
 const fn bin_cap(bytes: usize) -> u16 {
     if bytes >= PAGE {
-        32
+        64
     } else {
         let n = 16384 / bytes;
         if n < 8 {
@@ -153,7 +153,7 @@ const fn bin_cap(bytes: usize) -> u16 {
 #[inline]
 const fn bin_refill(block: Block) -> usize {
     if block.bytes >= PAGE {
-        8
+        16
     } else {
         let half = (bin_cap(block.bytes) / 2) as usize;
         if half > block.capacity {
@@ -172,6 +172,7 @@ struct CpuCache {
     requests: u64,
     releases: u64,
     used_delta: isize,
+    page_group_hint: usize,
 }
 impl CpuCache {
     const fn new() -> Self {
@@ -180,6 +181,7 @@ impl CpuCache {
             requests: 0,
             releases: 0,
             used_delta: 0,
+            page_group_hint: usize::MAX,
         }
     }
 }
@@ -223,6 +225,7 @@ struct Pool {
     pages: usize,
     groups: *mut Group,
     summary: *mut Available,
+    chunk_summary: *mut Available,
     slots: *mut Slots,
     reserved: AtomicUsize,
     low: AtomicUsize,
@@ -300,10 +303,12 @@ impl Pool {
         while lo < pages {
             let n = lo + (pages - lo).div_ceil(2);
             let groups = n.div_ceil(WORD);
+            let chunks = groups.div_ceil(WORD);
+            let top = if chunks > 1 { chunks.div_ceil(WORD) } else { 0 };
             let need = size_of::<Self>()
                 + n * (PAGE + size_of::<Slots>())
                 + groups * size_of::<Group>()
-                + groups.div_ceil(WORD) * size_of::<Available>();
+                + (chunks + top) * size_of::<Available>();
             if need <= bytes {
                 lo = n;
             } else {
@@ -324,17 +329,24 @@ impl Pool {
         };
         let pool = metadata as *mut Self;
         let n = pages.div_ceil(WORD);
-        // SAFETY: all three arrays are 8-byte aligned. All-zero is valid
+        let chunks = n.div_ceil(WORD);
+        let top = if chunks > 1 { chunks.div_ceil(WORD) } else { 0 };
+        // SAFETY: all metadata arrays are 8-byte aligned. All-zero is valid
         // for the atomic indices. Initialize Slots lazily for slab pages
         // only, to leave RAM for large runs demand-zero on the monitor.
         const _: () = assert!(core::mem::align_of::<Pool>() >= 8);
         unsafe {
             let groups = pool.add(1).cast::<Group>();
             let summary = groups.add(n).cast::<Available>();
-            let slots = summary.add(n.div_ceil(WORD)).cast::<Slots>();
+            let chunk_summary = if top != 0 {
+                summary.add(chunks)
+            } else {
+                null_mut()
+            };
+            let slots = summary.add(chunks + top).cast::<Slots>();
             if !zeroed {
                 groups.write_bytes(0, n);
-                summary.write_bytes(0, n.div_ceil(WORD));
+                summary.write_bytes(0, chunks + top);
             }
             pool.write(Self {
                 next,
@@ -344,6 +356,7 @@ impl Pool {
                 pages,
                 groups,
                 summary,
+                chunk_summary,
                 slots,
                 reserved: AtomicUsize::new(0),
                 low: AtomicUsize::new(prefix / WORD),
@@ -366,6 +379,11 @@ impl Pool {
         debug_assert!(chunk < self.pages.div_ceil(WORD * WORD));
         // SAFETY: every group is covered by one summary bit.
         unsafe { &(*self.summary.add(chunk))[class] }
+    }
+    fn top_summary(&self, word: usize, class: usize) -> &AtomicU64 {
+        debug_assert!(!self.chunk_summary.is_null());
+        // SAFETY: every summary chunk is covered by one top_summary bit when chunks > 1.
+        unsafe { &(*self.chunk_summary.add(word))[class] }
     }
 
     // Return the first conflicting page, rolling back just our prefix.
@@ -526,8 +544,13 @@ impl Pool {
         refresh_hint(pages, 1 << (page % WORD), || {
             Self::partial(state.load(Acquire), block)
         });
-        let summary = self.summary(index / WORD, class);
+        let chunk = index / WORD;
+        let summary = self.summary(chunk, class);
         refresh_hint(summary, 1 << (index % WORD), || pages.load(Acquire) != 0);
+        if !self.chunk_summary.is_null() {
+            let top = self.top_summary(chunk / WORD, class);
+            refresh_hint(top, 1 << (chunk % WORD), || summary.load(Acquire) != 0);
+        }
     }
     fn pin_slot(&self, page: usize, block: Block) -> Option<usize> {
         let state = &self.group(page / WORD).state[page % WORD];
@@ -607,13 +630,25 @@ impl Pool {
         Some(self.base + page * PAGE)
     }
     #[cfg(any(session_boot, test))]
-    fn single_batch(&self, want: usize, cpu_hint: usize, out: &mut Bin) -> Option<usize> {
+    fn single_batch(
+        &self,
+        want: usize,
+        cpu_hint: usize,
+        group_hint: &mut usize,
+        out: &mut Bin,
+    ) -> Option<usize> {
         let cursor = &self.high;
         let groups = self.pages.div_ceil(WORD);
-        let mut group = cursor.load(Relaxed);
-        if groups > 1 && cpu_hint != 0 {
-            group = (group + groups - (cpu_hint % groups)) % groups;
-        }
+        let mut group = if *group_hint < groups {
+            *group_hint
+        } else {
+            let base = cursor.load(Relaxed);
+            if groups > 1 && cpu_hint != 0 {
+                (base + groups - ((cpu_hint * 17) % groups)) % groups
+            } else {
+                base
+            }
+        };
         for _ in 0..groups {
             let word = &self.group(group).pages;
             let valid = mask(0, (self.pages - group * WORD).min(WORD));
@@ -631,8 +666,12 @@ impl Pool {
                 }
                 match replace!(word, live, live | pick, Acquire) {
                     Ok(_) => {
-                        if (live | pick == valid) || (cpu_hint == 0 && cursor.load(Relaxed) != group)
-                        {
+                        *group_hint = if live | pick == valid {
+                            group.checked_sub(1).unwrap_or(groups - 1)
+                        } else {
+                            group
+                        };
+                        if cpu_hint == 0 && cursor.load(Relaxed) != group {
                             cursor.store(group, Relaxed);
                         }
                         account(&self.reserved, got * PAGE);
@@ -739,14 +778,12 @@ impl Pool {
     ) -> Option<usize> {
         let class = block.class;
         let chunks = self.pages.div_ceil(WORD * WORD);
-        let start_chunk = if chunks > 1 { cpu_hint % chunks } else { 0 };
         let grot = ((cpu_hint * 7) & 63) as u32;
         let prot = ((cpu_hint * 13) & 63) as u32;
-        for step in 0..chunks {
-            let chunk = (start_chunk + step) % chunks;
+        let try_chunk = |chunk: usize, out: &mut Bin| -> Option<usize> {
             let groups = self.summary(chunk, class).load(Acquire);
             if groups == 0 {
-                continue;
+                return None;
             }
             let mut rg = groups.rotate_right(grot);
             while rg != 0 {
@@ -763,6 +800,32 @@ impl Pool {
                     rp &= rp - 1;
                 }
                 rg &= rg - 1;
+            }
+            None
+        };
+        if !self.chunk_summary.is_null() {
+            let top_words = chunks.div_ceil(WORD);
+            let start_w = if top_words > 1 { cpu_hint % top_words } else { 0 };
+            let crot = ((cpu_hint * 5) & 63) as u32;
+            for step in 0..top_words {
+                let w = (start_w + step) % top_words;
+                let active = self.top_summary(w, class).load(Acquire);
+                if active == 0 {
+                    continue;
+                }
+                let mut rc = active.rotate_right(crot);
+                while rc != 0 {
+                    let cbit = (rc.trailing_zeros() + crot) & 63;
+                    let chunk = w * WORD + cbit as usize;
+                    if let Some(addr) = try_chunk(chunk, out) {
+                        return Some(addr);
+                    }
+                    rc &= rc - 1;
+                }
+            }
+        } else if chunks != 0 {
+            if let Some(addr) = try_chunk(0, out) {
+                return Some(addr);
             }
         }
         let page = self.single(false)?;
@@ -1123,16 +1186,18 @@ impl Arena {
                 Some(ptr as usize)
             } else {
                 let want = bin_refill(block);
+                let hint = &mut cache.page_group_hint;
                 let found = self
                     .pools()
-                    .find_map(|pool| pool.single_batch(want, cpu_hint, bin));
+                    .find_map(|pool| pool.single_batch(want, cpu_hint, hint, bin));
                 if found.is_some() {
                     found
                 } else {
                     self.drain_cache(cache);
                     let bin = &mut cache.bins[PAGE_CLASS];
+                    let hint = &mut cache.page_group_hint;
                     self.pools()
-                        .find_map(|pool| pool.single_batch(1, cpu_hint, bin))
+                        .find_map(|pool| pool.single_batch(1, cpu_hint, hint, bin))
                 }
             }
         } else {
