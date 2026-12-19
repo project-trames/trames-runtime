@@ -127,17 +127,24 @@ impl Vfs {
             .iter()
             .filter_map(|m| Some(m.propagation().shared?.id))
             .collect();
+        let mut shared_counts: trames_shared::collections::HashMap<u64, usize> =
+            trames_shared::collections::HashMap::default();
+        for m in &mounts {
+            if let Some(group) = m.propagation().shared {
+                *shared_counts.entry(group.id).or_default() += 1;
+            }
+        }
         let mut updates = Vec::with_capacity(selected.len());
         for mount in selected {
+            let own_shared = mount.propagation().shared.map(|g| g.id);
             let state = mount
                 .propagation()
                 .resolved(|g| alive.contains(&g.id))
                 .changed(
                     change,
                     |group| {
-                        mounts.iter().any(|m| {
-                            m.id != mount.id && m.propagation().shared.as_ref() == Some(group)
-                        })
+                        let count = shared_counts.get(&group.id).copied().unwrap_or(0);
+                        count > usize::from(own_shared == Some(group.id))
                     },
                     || self.pseudo.borrow().mount_policy.groups.allocate(),
                 )?;
@@ -188,6 +195,29 @@ impl Vfs {
         };
         let namespaces = namespace.0.borrow().admin.namespaces();
         normalize(&members(&namespaces));
+        let mut by_shared: trames_shared::collections::HashMap<
+            u64,
+            Vec<(MountNamespace, Arc<Mount>)>,
+        > = trames_shared::collections::HashMap::default();
+        let mut by_master: trames_shared::collections::HashMap<
+            u64,
+            Vec<(MountNamespace, Arc<Mount>, Option<u64>)>,
+        > = trames_shared::collections::HashMap::default();
+        for ns in &namespaces {
+            for mount in &ns.0.borrow().mounts {
+                let state = mount.propagation();
+                let shared_id = state.shared.as_ref().map(|g| g.id);
+                if let Some(id) = shared_id {
+                    by_shared.entry(id).or_default().push((ns.clone(), mount.clone()));
+                }
+                if let Some(master) = state.master.as_ref() {
+                    by_master
+                        .entry(master.id)
+                        .or_default()
+                        .push((ns.clone(), mount.clone(), shared_id));
+                }
+            }
+        }
         let mut pending = vec![(shared.id, 0)];
         let mut groups = BTreeSet::new();
         let mut seen = BTreeSet::from([parent.id]);
@@ -195,19 +225,19 @@ impl Vfs {
             if !groups.insert(peer) {
                 continue;
             }
-            for ns in &namespaces {
-                for mount in &ns.0.borrow().mounts {
-                    let state = mount.propagation();
-                    if state.shared.as_ref().is_some_and(|g| g.id == peer) {
-                        if seen.insert(mount.id) {
-                            result.push((ns.clone(), mount.clone(), upstream));
-                        }
-                    } else if state.master.as_ref().is_some_and(|g| g.id == peer) {
-                        if let Some(shared) = state.shared {
-                            pending.push((shared.id, peer));
-                        } else if seen.insert(mount.id) {
-                            result.push((ns.clone(), mount.clone(), peer));
-                        }
+            if let Some(peers) = by_shared.get(&peer) {
+                for (ns, mount) in peers {
+                    if seen.insert(mount.id) {
+                        result.push((ns.clone(), mount.clone(), upstream));
+                    }
+                }
+            }
+            if let Some(slaves) = by_master.get(&peer) {
+                for (ns, mount, slave_shared) in slaves {
+                    if let Some(shared_id) = slave_shared {
+                        pending.push((*shared_id, peer));
+                    } else if seen.insert(mount.id) {
+                        result.push((ns.clone(), mount.clone(), peer));
                     }
                 }
             }
@@ -303,6 +333,23 @@ impl Vfs {
             plans.push((namespace.clone(), added.clone()));
         }
         let mut covered = Vec::new();
+        let indexed_existing = recipients.len() > 1;
+        let mut existing_at = trames_shared::collections::HashMap::default();
+        if indexed_existing {
+            let mut visited_ns = trames_shared::collections::HashSet::default();
+            for (ns, ..) in &recipients {
+                let ns_id = ns.id();
+                if visited_ns.insert(ns_id) {
+                    for mount in &ns.0.borrow().mounts {
+                        if let Some(a) = mount.parent.borrow().as_ref() {
+                            if Arc::ptr_eq(&a.node, &attachment.node) {
+                                existing_at.insert((ns_id, a.parent.id), mount.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
         for (ns, parent, upstream, key) in recipients {
             let mut copies = BTreeMap::new();
             let less_privileged =
@@ -323,7 +370,12 @@ impl Vfs {
                 copies.insert(mount.id, copy);
             }
             let copy = copies[&root.id].clone();
-            if let Some(existing) = child_at(&ns, &parent, &attachment.node) {
+            let existing = if indexed_existing {
+                existing_at.get(&(ns.id(), parent.id)).cloned()
+            } else {
+                child_at(&ns, &parent, &attachment.node)
+            };
+            if let Some(existing) = existing {
                 // Moving from a slave to the same dentry on its master
                 // propagates back to the slot being vacated. The original
                 // must stay at the destination, not above this new copy.
@@ -331,7 +383,7 @@ impl Vfs {
                     covered.push((existing, copy.clone()));
                 }
             }
-            copy.parent.set(Some(Attachment {
+            copy.set_parent(Some(Attachment {
                 parent: parent.clone(),
                 node: attachment.node.clone(),
                 fuse_entry: attachment.fuse_entry.clone(),
@@ -365,7 +417,7 @@ impl Vfs {
             }
             for mount in added.iter().skip(1) {
                 let a = mount.parent.snapshot().ok_or(Errno(22))?;
-                copies[&mount.id].parent.set(Some(Attachment {
+                copies[&mount.id].set_parent(Some(Attachment {
                     parent: copies[&a.parent.id].clone(),
                     node: a.node,
                     fuse_entry: a.fuse_entry.clone(),
@@ -383,20 +435,18 @@ impl Vfs {
         let _publication = self.mount_registry.publishing(&admin, &publishing);
         self.reap_detached_mounts();
         let events = fuse::Entry::attach(entry.as_ref(), || {
-            for (_, mounts) in &plans {
-                self.register_mounts_unreaped(mounts)?;
-            }
+            self.register_mounts_unreaped(&publishing)?;
             for (mount, state) in added.iter().zip(states) {
                 mount.set_propagation(state);
             }
-            root.parent.set(Some(attachment));
+            root.set_parent(Some(attachment));
             // Apply superblock options after all fallible validation and before mount watchers wake.
             apply_options();
             // A propagated mount goes beneath the mount already visible at
             // that dentry. Keeping a single parent edge per mountpoint also lets
             // unmount uncover the original tree without losing its descendants.
             for (previous, below) in covered {
-                previous.parent.set(Some(Attachment {
+                previous.set_parent(Some(Attachment {
                     node: below.root.clone(),
                     fuse_entry: below
                         .root_entry
@@ -410,7 +460,15 @@ impl Vfs {
             if placement == Placement::Move {
                 changed.insert(namespace.id(), namespace.0.borrow().events.clone());
             }
+            let mut by_ns: BTreeMap<u64, (MountNamespace, Vec<Arc<Mount>>)> = BTreeMap::new();
             for (ns, mounts) in plans {
+                by_ns
+                    .entry(ns.id())
+                    .or_insert_with(|| (ns, Vec::new()))
+                    .1
+                    .extend(mounts);
+            }
+            for (_, (ns, mounts)) in by_ns {
                 ns.0.current.edit(|table| {
                     table.mounts.extend(mounts);
                     changed.insert(table.id, table.events.clone());
@@ -447,13 +505,107 @@ impl Vfs {
 
         // Every attachment removed from the source subtree can propagate
         // independently, including events crossing a nested shared mount.
+        // Group removed attachments by (parent shared group, mountpoint node)
+        // so large stacked subtrees (e.g. 65k self-binds) resolve each
+        // propagation group once instead of O(N^2).
         let mut candidates = BTreeMap::new();
+        let mut shared_queries: trames_shared::collections::HashMap<(u64, usize), Option<u64>> =
+            trames_shared::collections::HashMap::default();
         for source in &subtree {
             let a = source.parent.snapshot().ok_or(Errno(22))?;
-            for (peer_ns, parent, _) in self.propagation_parents(&a.parent)?.into_iter().skip(1) {
-                if let Some(peer) = child_at(&peer_ns, &parent, &a.node) {
-                    if !removed.contains_key(&peer.id) {
-                        candidates.insert(peer.id, (peer_ns, peer));
+            if let Some(shared) = a.parent.propagation().shared {
+                let key = (shared.id, Arc::as_ptr(&a.node) as usize);
+                shared_queries
+                    .entry(key)
+                    .and_modify(|skip| {
+                        if *skip != Some(a.parent.id) {
+                            *skip = None;
+                        }
+                    })
+                    .or_insert(Some(a.parent.id));
+            }
+        }
+        if !shared_queries.is_empty() {
+            let namespaces = ns.0.borrow().admin.namespaces();
+            normalize(&members(&namespaces));
+            let mut by_shared: trames_shared::collections::HashMap<
+                u64,
+                Vec<(MountNamespace, Arc<Mount>)>,
+            > = trames_shared::collections::HashMap::default();
+            let mut by_master: trames_shared::collections::HashMap<
+                u64,
+                Vec<(MountNamespace, Arc<Mount>, Option<u64>)>,
+            > = trames_shared::collections::HashMap::default();
+            let mut child_index: trames_shared::collections::HashMap<
+                (u64, u64, usize),
+                Arc<Mount>,
+            > = trames_shared::collections::HashMap::default();
+            for peer_ns in &namespaces {
+                let ns_id = peer_ns.id();
+                for mount in &peer_ns.0.borrow().mounts {
+                    let state = mount.propagation();
+                    let shared_id = state.shared.as_ref().map(|g| g.id);
+                    if let Some(id) = shared_id {
+                        by_shared
+                            .entry(id)
+                            .or_default()
+                            .push((peer_ns.clone(), mount.clone()));
+                    }
+                    if let Some(master) = state.master.as_ref() {
+                        by_master
+                            .entry(master.id)
+                            .or_default()
+                            .push((peer_ns.clone(), mount.clone(), shared_id));
+                    }
+                    if let Some(att) = mount.parent.borrow().as_ref() {
+                        child_index.insert(
+                            (ns_id, att.parent.id, Arc::as_ptr(&att.node) as usize),
+                            mount.clone(),
+                        );
+                    }
+                }
+            }
+            let mut group_targets: trames_shared::collections::HashMap<
+                u64,
+                Vec<(MountNamespace, Arc<Mount>)>,
+            > = trames_shared::collections::HashMap::default();
+            for ((group_id, node_ptr), skip_parent) in shared_queries {
+                let targets = group_targets.entry(group_id).or_insert_with(|| {
+                    let mut out = Vec::new();
+                    let mut pending = vec![group_id];
+                    let mut visited_groups = trames_shared::collections::HashSet::default();
+                    let mut seen_mounts = trames_shared::collections::HashSet::default();
+                    while let Some(peer) = pending.pop() {
+                        if !visited_groups.insert(peer) {
+                            continue;
+                        }
+                        if let Some(peers) = by_shared.get(&peer) {
+                            for (peer_ns, mount) in peers {
+                                if seen_mounts.insert(mount.id) {
+                                    out.push((peer_ns.clone(), mount.clone()));
+                                }
+                            }
+                        }
+                        if let Some(slaves) = by_master.get(&peer) {
+                            for (peer_ns, mount, slave_shared) in slaves {
+                                if let Some(shared_id) = slave_shared {
+                                    pending.push(*shared_id);
+                                } else if seen_mounts.insert(mount.id) {
+                                    out.push((peer_ns.clone(), mount.clone()));
+                                }
+                            }
+                        }
+                    }
+                    out
+                });
+                for (peer_ns, parent) in targets {
+                    if skip_parent == Some(parent.id) {
+                        continue;
+                    }
+                    if let Some(peer) = child_index.get(&(peer_ns.id(), parent.id, node_ptr)) {
+                        if !removed.contains_key(&peer.id) {
+                            candidates.insert(peer.id, (peer_ns.clone(), peer.clone()));
+                        }
                     }
                 }
             }
@@ -461,27 +613,48 @@ impl Vfs {
 
         // Postorder is determined by dependencies, independent of namespace
         // registry order. A peer with its own surviving submount stays put.
-        loop {
-            let before = candidates.len();
-            for id in candidates.keys().copied().collect::<Vec<_>>() {
-                let (ns, peer) = &candidates[&id];
-                let retains_submount =
-                    ns.0.borrow().mounts.iter().any(|child| {
-                        !removed.contains_key(&child.id)
-                            && child.parent.borrow().as_ref().is_some_and(|a| {
-                                a.parent.id == id && !Arc::ptr_eq(&a.node, &peer.root)
-                            })
-                    });
-                if retains_submount {
-                    continue;
+        if !candidates.is_empty() {
+            let mut submount_count: trames_shared::collections::HashMap<u64, usize> =
+                trames_shared::collections::HashMap::default();
+            let mut parent_of_nonroot: trames_shared::collections::HashMap<u64, u64> =
+                trames_shared::collections::HashMap::default();
+            let mut scanned_ns = trames_shared::collections::HashSet::default();
+            for (ns, _) in candidates.values() {
+                if scanned_ns.insert(ns.id()) {
+                    for child in &ns.0.borrow().mounts {
+                        if removed.contains_key(&child.id) {
+                            continue;
+                        }
+                        if let Some(att) = child.parent.borrow().as_ref() {
+                            if !Arc::ptr_eq(&att.node, &att.parent.root) {
+                                *submount_count.entry(att.parent.id).or_default() += 1;
+                                parent_of_nonroot.insert(child.id, att.parent.id);
+                            }
+                        }
+                    }
                 }
+            }
+            let mut ready: Vec<u64> = candidates
+                .keys()
+                .copied()
+                .filter(|id| submount_count.get(id).copied().unwrap_or(0) == 0)
+                .collect();
+            while let Some(id) = ready.pop() {
+                let Some((ns, peer)) = candidates.remove(&id) else {
+                    continue;
+                };
                 if !lazy && (peer.in_use() || peer.writers.active()) {
                     return Err(Errno(16));
                 }
-                removed.insert(id, candidates.remove(&id).unwrap());
-            }
-            if before == candidates.len() {
-                break;
+                removed.insert(id, (ns, peer));
+                if let Some(&parent_id) = parent_of_nonroot.get(&id) {
+                    if let Some(count) = submount_count.get_mut(&parent_id) {
+                        *count -= 1;
+                        if *count == 0 && candidates.contains_key(&parent_id) {
+                            ready.push(parent_id);
+                        }
+                    }
+                }
             }
         }
         if !lazy {
@@ -530,7 +703,7 @@ impl Vfs {
                         let next = a.parent.parent.snapshot();
                         link = next;
                     }
-                    child.parent.set(link);
+                    child.set_parent(link);
                 }
                 table.mounts.retain(|m| !removed.contains_key(&m.id));
             });

@@ -149,6 +149,7 @@ enum ByteOperation {
     Message(Arc<local_message::AcceptedMessage>),
     Signal(Arc<signal_read::SignalRead>),
     Tcp(Arc<trames_vfs::DirectTcpFd>),
+    TcpStream(Arc<trames_vfs::DirectTcpFd>, Arc<StreamWrite>),
 }
 struct PipeWrite {
     bytes: Vec<u8>,
@@ -196,7 +197,7 @@ impl RetainedByte {
     }
     fn tcp(&self) -> Option<Arc<trames_vfs::DirectTcpFd>> {
         match &self.operation {
-            ByteOperation::Tcp(tcp) => Some(tcp.clone()),
+            ByteOperation::Tcp(tcp) | ByteOperation::TcpStream(tcp, _) => Some(tcp.clone()),
             ByteOperation::Read(read) => read.lock().unwrap().original.tcp(),
             ByteOperation::Input(input) => input.lock().unwrap().original.tcp(),
             _ => None,
@@ -234,7 +235,7 @@ impl RetainedByte {
         if let ByteOperation::Input(input) = &self.operation {
             return input.lock().unwrap().original.partial_write();
         }
-        if let ByteOperation::Stream(write) = &self.operation {
+        if let ByteOperation::Stream(write) | ByteOperation::TcpStream(_, write) = &self.operation {
             let n = write.written();
             return (n != 0).then_some(n as u64);
         }
@@ -2695,6 +2696,7 @@ impl DirectSyscalls {
         let mut file = file;
         if memory.async_faults_possible()
             && matches!(number, 63 | 65 | 286)
+            && !file.fd.is_zero_device()
             && matches!(
                 file.operation,
                 ByteOperation::Plain | ByteOperation::Signal(_) | ByteOperation::Tcp(_)
@@ -2710,7 +2712,11 @@ impl DirectSyscalls {
             && matches!(number, 64 | 66 | 287)
             && matches!(
                 file.operation,
-                ByteOperation::Plain | ByteOperation::Stream(_) | ByteOperation::Pipe(_)
+                ByteOperation::Plain
+                    | ByteOperation::Stream(_)
+                    | ByteOperation::Pipe(_)
+                    | ByteOperation::Tcp(_)
+                    | ByteOperation::TcpStream(_, _)
             )
         {
             let original = file.clone();
@@ -2766,6 +2772,19 @@ impl DirectSyscalls {
             let result = write.progress(&file.fd, memory, &mut self.scratch.borrow_mut());
             if result == Err(Errno(11)) {
                 file.operation = ByteOperation::Stream(Arc::new(write));
+            }
+            Some(result)
+        } else if let Some(tcp) = match &file.operation {
+            ByteOperation::Tcp(tcp) if StreamWrite::accepts_tcp(tcp, number) => Some(tcp.clone()),
+            _ => None,
+        } {
+            let write = match StreamWrite::new(byte_number(number), args, memory, None) {
+                Ok(write) => write,
+                Err(error) => return self.complete_byte(&file, Err(error)),
+            };
+            let result = write.progress_tcp(&tcp, memory, &mut self.scratch.borrow_mut());
+            if result == Err(Errno(11)) {
+                file.operation = ByteOperation::TcpStream(tcp, Arc::new(write));
             }
             Some(result)
         } else if matches!(number, 63 | 65 | 286)
@@ -3304,6 +3323,16 @@ impl DirectSyscalls {
             if let Some(fd) = self.network.get(args[0] as u32) {
                 if memory.async_faults_possible() {
                     return None;
+                }
+                if StreamWrite::accepts_tcp(&fd, number) {
+                    match StreamWrite::new(number, args, memory, None) {
+                        Ok(write) if write.length() > 4096 => return None,
+                        Ok(_) => {}
+                        Err(error) => {
+                            self.complete(number, args, Err(error));
+                            return Some(Err(error));
+                        }
+                    }
                 }
                 return match self.transfer_tcp(&fd, number, args, memory) {
                     Err(Errno(11)) if !fd.nonblocking() => None,

@@ -420,6 +420,8 @@ impl Vfs {
                         && runtime_file.is_none()
                         && !(Self::cgroup_mount(&p)
                             && matches!(n.content, Content::Directory | Content::File(_)))
+                        && !(p.mount.as_ref().is_some_and(|m| m.devpts.is_some())
+                            && matches!(n.content, Content::Directory))
                         && !(node.proc_node.get().is_some()
                             && (flags & O_PATH != 0 || matches!(n.content, Content::Directory)))
                         && (n.volatile

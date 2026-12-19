@@ -535,6 +535,9 @@ impl DirectSyscalls {
         if let ByteOperation::Tcp(tcp) = &file.operation {
             return Some(self.transfer_tcp(tcp, number, args, memory));
         }
+        if let ByteOperation::TcpStream(tcp, write) = &file.operation {
+            return Some(write.progress_tcp(tcp, memory, &mut self.scratch.borrow_mut()));
+        }
         if let ByteOperation::Stream(write) = &file.operation {
             return Some(write.progress(&file.fd, memory, &mut self.scratch.borrow_mut()));
         }

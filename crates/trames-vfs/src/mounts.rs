@@ -349,6 +349,37 @@ impl MountParent {
         });
         drop(old);
     }
+    fn take_owner(&self) -> Option<Arc<Attachment>> {
+        self.owner.replace(None)
+    }
+}
+impl Drop for MountData {
+    fn drop(&mut self) {
+        let mut next = self.parent.replace(None);
+        while let Some(shared_att) = next {
+            next = match Arc::try_unwrap(shared_att) {
+                Ok(a) => match Arc::try_unwrap(a._parent) {
+                    Ok(data) => data.parent.replace(None),
+                    Err(_) => None,
+                },
+                Err(_) => None,
+            };
+        }
+    }
+}
+impl Drop for Mount {
+    fn drop(&mut self) {
+        let mut next = self.parent.take_owner();
+        while let Some(attachment) = next {
+            next = match Arc::try_unwrap(attachment) {
+                Ok(a) => match Arc::try_unwrap(a.parent) {
+                    Ok(parent) => parent.parent.take_owner(),
+                    Err(_) => None,
+                },
+                Err(_) => None,
+            };
+        }
+    }
 }
 impl SharedAttachment {
     fn from_owner(a: &Attachment) -> Self {
@@ -368,6 +399,7 @@ pub(super) struct Mount {
     pub shared: Arc<MountData>,
     pub namespace: Option<linux_namespace::NamespaceHandle>,
     pub parent: MountParent,
+    children: trames_shared::state::Slot<Vec<alloc::sync::Weak<Mount>>>,
 }
 impl core::ops::Deref for Mount {
     type Target = MountData;
@@ -376,6 +408,23 @@ impl core::ops::Deref for Mount {
     }
 }
 impl Mount {
+    pub(super) fn push_child(&self, child: &Arc<Self>) {
+        let weak = Arc::downgrade(child);
+        self.children.with(|list| {
+            if list.len() >= 16 {
+                list.retain(|w| w.strong_count() != 0 && !w.ptr_eq(&weak));
+            } else if let Some(pos) = list.iter().position(|w| w.ptr_eq(&weak)) {
+                list.remove(pos);
+            }
+            list.push(weak);
+        });
+    }
+    pub(super) fn set_parent(self: &Arc<Self>, attachment: Option<Attachment>) {
+        if let Some(a) = &attachment {
+            a.parent.push_child(self);
+        }
+        self.parent.set(attachment);
+    }
     pub(super) fn shared_resources(&self) -> Option<Arc<MountData>> {
         Some(self.shared.clone())
     }
@@ -441,6 +490,7 @@ impl Mount {
                 owner: init.parent.into_inner().map(Arc::new).into(),
                 shared: parent,
             },
+            children: Default::default(),
         }
     }
     // Overlay layers retain validated directory capabilities. Their
@@ -461,6 +511,7 @@ impl Mount {
                 owner: Default::default(),
                 shared: parent,
             },
+            children: Default::default(),
         })
     }
     /// A private Rc topology over shared resources. No owner Rc is retained.
@@ -468,46 +519,84 @@ impl Mount {
         shared: Arc<MountData>,
         cache: &mut BTreeMap<usize, Arc<Self>>,
     ) -> Arc<Self> {
-        let key = Arc::as_ptr(&shared) as usize;
-        if let Some(mount) = cache.get(&key) {
+        let root_key = Arc::as_ptr(&shared) as usize;
+        if let Some(mount) = cache.get(&root_key) {
             return mount.clone();
         }
-        let parent = shared.parent.load().as_ref().map(|a| Attachment {
-            parent: Self::query_projection(a._parent.clone(), cache),
-            node: a._node.clone(),
-            fallback: a._fallback.clone(),
-            fuse_entry: a._fuse_entry.clone(),
-        });
-        let mount = Arc::new(Self {
-            _layers: None,
-            _fuse: None,
-            parent: MountParent {
-                owner: parent.map(Arc::new).into(),
-                shared: shared.parent.clone(),
-            },
-            namespace: shared.namespace.clone(),
-            shared,
-        });
-        cache.insert(key, mount.clone());
-        mount
+        let mut chain: Vec<(usize, Arc<MountData>, Option<Arc<SharedAttachment>>)> = Vec::new();
+        let mut cur = shared;
+        loop {
+            let key = Arc::as_ptr(&cur) as usize;
+            if cache.contains_key(&key) {
+                break;
+            }
+            let att = cur.parent.load();
+            let next = att.as_ref().map(|a| a._parent.clone());
+            chain.push((key, cur, att));
+            let Some(next) = next else {
+                break;
+            };
+            cur = next;
+        }
+        for (key, data, att) in chain.into_iter().rev() {
+            let parent = att.as_ref().map(|a| Attachment {
+                parent: cache[&(Arc::as_ptr(&a._parent) as usize)].clone(),
+                node: a._node.clone(),
+                fallback: a._fallback.clone(),
+                fuse_entry: a._fuse_entry.clone(),
+            });
+            let parent_ref = parent.as_ref().map(|a| a.parent.clone());
+            let mount = Arc::new(Self {
+                _layers: None,
+                _fuse: None,
+                parent: MountParent {
+                    owner: parent.map(Arc::new).into(),
+                    shared: data.parent.clone(),
+                },
+                namespace: data.namespace.clone(),
+                shared: data,
+                children: Default::default(),
+            });
+            if let Some(p) = parent_ref {
+                p.push_child(&mount);
+            }
+            cache.insert(key, mount);
+        }
+        cache[&root_key].clone()
     }
     pub(super) fn resource_projection(shared: Arc<MountData>) -> Arc<Self> {
-        let parent = shared.parent.load().as_ref().map(|a| Attachment {
-            parent: Self::resource_projection(a._parent.clone()),
-            node: a._node.clone(),
-            fallback: a._fallback.clone(),
-            fuse_entry: a._fuse_entry.clone(),
-        });
-        Arc::new(Self {
-            _layers: None,
-            _fuse: None,
-            parent: MountParent {
-                owner: parent.map(Arc::new).into(),
-                shared: shared.parent.clone(),
-            },
-            namespace: shared.namespace.clone(),
-            shared,
-        })
+        let mut chain: Vec<(Arc<MountData>, Option<Arc<SharedAttachment>>)> = Vec::new();
+        let mut cur = shared;
+        loop {
+            let att = cur.parent.load();
+            let next = att.as_ref().map(|a| a._parent.clone());
+            chain.push((cur, att));
+            let Some(next) = next else {
+                break;
+            };
+            cur = next;
+        }
+        let mut built: Option<Arc<Self>> = None;
+        for (data, att) in chain.into_iter().rev() {
+            let parent = att.as_ref().map(|a| Attachment {
+                parent: built.take().expect("projected parent"),
+                node: a._node.clone(),
+                fallback: a._fallback.clone(),
+                fuse_entry: a._fuse_entry.clone(),
+            });
+            built = Some(Arc::new(Self {
+                _layers: None,
+                _fuse: None,
+                parent: MountParent {
+                    owner: parent.map(Arc::new).into(),
+                    shared: data.parent.clone(),
+                },
+                namespace: data.namespace.clone(),
+                shared: data,
+                children: Default::default(),
+            }));
+        }
+        built.expect("projected mount")
     }
 }
 pub(super) fn special_file(node: Option<&NodeRef>) -> bool {
@@ -1259,35 +1348,35 @@ impl Vfs {
             } else {
                 None
             };
-            let next = self
-                .mount_registry
-                .borrow()
-                .iter()
-                .rev()
-                .filter_map(alloc::sync::Weak::upgrade)
-                .find(|m| {
-                    (self.pseudo.borrow().enabled
-                        || !matches!(
-                            m.kind,
-                            Kind::Proc | Kind::Sysfs | Kind::Devpts | Kind::Cgroup
-                        ))
-                        && m.parent.borrow().as_ref().is_some_and(|a| {
-                            Arc::ptr_eq(&a.parent, current) && {
-                                if path.indexed_position.is_some() {
-                                    return indexed_node
-                                        .as_ref()
-                                        .is_some_and(|node| Arc::ptr_eq(node, &a.node));
-                                }
-                                #[cfg(all(feature = "hostfs", unix))]
-                                if current.fs.host.is_some() {
-                                    return native_node
-                                        .as_ref()
-                                        .is_some_and(|node| Arc::ptr_eq(node, &a.node));
-                                }
-                                a.key_view().as_ref() == path.key.as_slice()
+            let matches_child = |m: &Arc<Mount>| {
+                (self.pseudo.borrow().enabled
+                    || !matches!(
+                        m.kind,
+                        Kind::Proc | Kind::Sysfs | Kind::Devpts | Kind::Cgroup
+                    ))
+                    && m.parent.borrow().as_ref().is_some_and(|a| {
+                        Arc::ptr_eq(&a.parent, current) && {
+                            if path.indexed_position.is_some() {
+                                return indexed_node
+                                    .as_ref()
+                                    .is_some_and(|node| Arc::ptr_eq(node, &a.node));
                             }
-                        })
-                });
+                            #[cfg(all(feature = "hostfs", unix))]
+                            if current.fs.host.is_some() {
+                                return native_node
+                                    .as_ref()
+                                    .is_some_and(|node| Arc::ptr_eq(node, &a.node));
+                            }
+                            a.key_view().as_ref() == path.key.as_slice()
+                        }
+                    })
+            };
+            let next = current.children.with(|list| {
+                list.iter()
+                    .rev()
+                    .filter_map(alloc::sync::Weak::upgrade)
+                    .find(matches_child)
+            });
             let Some(next) = next else {
                 return Ok(path);
             };
@@ -1572,7 +1661,7 @@ impl Vfs {
             .then(|| old.admin.clone());
         for m in &mounts {
             if let Some(a) = m.parent.borrow().as_ref() {
-                copies[&m.id].parent.set(Some(Attachment {
+                copies[&m.id].set_parent(Some(Attachment {
                     parent: copies[&a.parent.id].clone(),
                     node: a.node.clone(),
                     fuse_entry: a.fuse_entry.clone(),
@@ -1988,29 +2077,50 @@ impl Vfs {
             devpts = m.devpts.clone();
             bind_origin = Some(m.clone());
             if flags & REC != 0 {
+                let mut children: trames_shared::collections::HashMap<u64, Vec<Arc<Mount>>> =
+                    trames_shared::collections::HashMap::default();
                 for child in &ns.0.borrow().mounts {
-                    if Arc::ptr_eq(child, m) {
-                        continue;
+                    if let Some(a) = child.parent.borrow().as_ref() {
+                        children
+                            .entry(a.parent.id)
+                            .or_default()
+                            .push(child.clone());
                     }
-                    let mut at = child.clone();
-                    for _ in 0..ns.0.borrow().mounts.len() {
-                        if at.propagation().unbindable {
-                            if at.inherited.load(Ordering::Relaxed) & LOCK_ATTACHMENT != 0 {
+                }
+                let mut queue = Vec::new();
+                if let Some(direct) = children.remove(&m.id) {
+                    for child in direct {
+                        let Some(a) = child.parent.snapshot() else {
+                            continue;
+                        };
+                        if !below(&a.key_view(), &source.key) {
+                            continue;
+                        }
+                        if child.propagation().unbindable {
+                            if child.inherited.load(Ordering::Relaxed) & LOCK_ATTACHMENT != 0 {
                                 return Err(Errno(1));
                             }
-                            break;
+                            continue;
                         }
-                        let Some(a) = at.parent.snapshot() else {
-                            break;
-                        };
-                        if Arc::ptr_eq(&a.parent, m) {
-                            let key = a.key_view();
-                            if below(&key, &source.key) {
-                                additions.push(child.clone());
+                        additions.push(child.clone());
+                        queue.push(child);
+                    }
+                }
+                let mut idx = 0;
+                while idx < queue.len() {
+                    let parent_id = queue[idx].id;
+                    idx += 1;
+                    if let Some(nested) = children.remove(&parent_id) {
+                        for child in nested {
+                            if child.propagation().unbindable {
+                                if child.inherited.load(Ordering::Relaxed) & LOCK_ATTACHMENT != 0 {
+                                    return Err(Errno(1));
+                                }
+                                continue;
                             }
-                            break;
+                            additions.push(child.clone());
+                            queue.push(child);
                         }
-                        at = a.parent;
                     }
                 }
             }
@@ -2255,7 +2365,7 @@ impl Vfs {
             }
             for m in &additions {
                 let a = m.parent.snapshot().ok_or(Errno(22))?;
-                copies[&m.id].parent.set(Some(Attachment {
+                copies[&m.id].set_parent(Some(Attachment {
                     parent: copies.get(&a.parent.id).ok_or(Errno(22))?.clone(),
                     node: a.node,
                     fuse_entry: a.fuse_entry.clone(),
@@ -2376,7 +2486,7 @@ impl Vfs {
         drop(table);
         let entry = link.fuse_entry.clone();
         fuse::Entry::attach(entry.as_ref(), || {
-            moved.parent.set(Some(link));
+            moved.set_parent(Some(link));
             Ok(())
         })?;
         events.changed();
@@ -2475,8 +2585,8 @@ impl Vfs {
         drop(table);
         fuse::Entry::attach_pair(new.fuse_entry.as_ref(), old.fuse_entry.as_ref(), || {
             ns.0.current.edit(|table| {
-                new_mount.parent.set(original_link);
-                previous.parent.set(Some(Attachment {
+                new_mount.set_parent(original_link);
+                previous.set_parent(Some(Attachment {
                     parent: old_mount.clone(),
                     node: old_node,
                     fuse_entry: old.fuse_entry.clone(),
@@ -2841,31 +2951,76 @@ pub(super) fn table_text(snapshot: &NamespaceSnapshot, info: bool, cgroup_root: 
         Default::default()
     };
     let mut text = String::new();
+    let max_steps = table.mounts.len();
+    let mut resolved: trames_shared::collections::HashMap<u64, Option<Vec<u8>>> =
+        trames_shared::collections::HashMap::with_capacity(max_steps);
+    resolved.insert(table.root.id, Some(b"/".to_vec()));
+    let view_root = snapshot
+        .root
+        .as_ref()
+        .and_then(|(m, n)| Some((m.upgrade()?, n.upgrade()?)));
+    let view_root_info = view_root.as_ref().and_then(|(root_mount, root_node)| {
+        let root_key = root_mount.key_of(root_node)?;
+        let root_path = mount_absolute(root_mount, &root_key, &table.root, max_steps)?;
+        Some((root_mount.clone(), root_key, root_path))
+    });
     for m in &table.mounts {
-        let Some(mut target) =
-            mount_absolute(m, &m.root_path_view(), &table.root, table.mounts.len())
-        else {
+        if !resolved.contains_key(&m.id) {
+            let mut chain: Vec<Arc<Mount>> = Vec::new();
+            let mut cur = m.clone();
+            let mut steps = 0usize;
+            let mut base_path: Option<Vec<u8>> = None;
+            while steps <= max_steps {
+                if let Some(cached) = resolved.get(&cur.id) {
+                    base_path = cached.clone();
+                    break;
+                }
+                chain.push(cur.clone());
+                let Some(a) = cur.parent.borrow() else {
+                    break;
+                };
+                cur = a.parent.clone();
+                steps += 1;
+            }
+            for node in chain.into_iter().rev() {
+                let next = base_path.and_then(|mut parent_abs| {
+                    let a = node.parent.borrow()?;
+                    let key = a.key_view();
+                    let base = a.parent.root_path_view();
+                    if !below(key.as_ref(), base.as_ref()) {
+                        return None;
+                    }
+                    let cut = if key.as_ref() == base.as_ref() || base.as_ref() != b"/" {
+                        base.len()
+                    } else {
+                        0
+                    };
+                    let seg = &key.as_ref()[cut..];
+                    if !seg.is_empty() {
+                        if parent_abs == b"/" {
+                            parent_abs.clear();
+                        }
+                        parent_abs.extend_from_slice(seg);
+                    }
+                    Some(parent_abs)
+                });
+                resolved.insert(node.id, next.clone());
+                base_path = next;
+            }
+        }
+        let Some(mut target) = resolved.get(&m.id).and_then(|p| p.clone()) else {
             continue;
         };
-        let view_root = snapshot
-            .root
-            .as_ref()
-            .and_then(|(m, n)| Some((m.upgrade()?, n.upgrade()?)));
         let mut filesystem_root = m.root_path();
-        if let Some((root_mount, root_node)) = view_root {
-            let Some(root_key) = root_mount.key_of(&root_node) else {
+        if view_root.is_some() {
+            let Some((root_mount, root_key, root_path)) = &view_root_info else {
                 continue;
             };
-            let Some(root_path) =
-                mount_absolute(&root_mount, &root_key, &table.root, table.mounts.len())
-            else {
-                continue;
-            };
-            if Arc::ptr_eq(m, &root_mount) {
+            if Arc::ptr_eq(m, root_mount) {
                 target = b"/".to_vec();
-                filesystem_root = root_key;
+                filesystem_root = root_key.clone();
             } else {
-                if !below(&target, &root_path) {
+                if !below(&target, root_path) {
                     continue;
                 }
                 if root_path != b"/" {
@@ -3561,6 +3716,44 @@ mod boundary_tests {
         );
         v.umount(b"/a", 0).unwrap();
         v.mount(None, b"/a", Some(b"tmpfs"), 0, None).unwrap();
+    }
+    #[test]
+    fn shared_self_bind_reaches_default_mount_limit_without_quadratic_blowup() {
+        let mut v = vfs();
+        v.mount(None, b"/a", Some(b"tmpfs"), 0, None).unwrap();
+        v.mkdir_at(AT_FDCWD, b"/a/sub", 0o755).unwrap();
+        v.mount(Some(b"/a/sub"), b"/a/sub", None, 4096, None)
+            .unwrap();
+        v.mount(None, b"/a/sub", None, 1 << 20, None).unwrap();
+        let start = std::time::Instant::now();
+        let mut steps = 0;
+        loop {
+            match v.mount(Some(b"/a/sub"), b"/a/sub", None, 4096, None) {
+                Ok(()) => steps += 1,
+                Err(Errno(28)) => break,
+                Err(other) => panic!("unexpected mount error at step {steps}: {other:?}"),
+            }
+            assert!(steps < 32, "expected exponential doubling to hit 100k limit");
+        }
+        assert!(steps >= 15);
+        let fd = v.open_at(AT_FDCWD, b"/proc/self/mountinfo", 0, 0).unwrap();
+        let mut total = 0usize;
+        loop {
+            let chunk = v.read(fd, 4096).unwrap();
+            if chunk.is_empty() {
+                break;
+            }
+            total += chunk.len();
+        }
+        v.close(fd).unwrap();
+        assert!(total > 100_000);
+        // Detaching the parent tmpfs unmounts the entire 65k-mount subtree at once.
+        v.umount(b"/a", 2).unwrap();
+        assert!(
+            start.elapsed() < core::time::Duration::from_secs(10),
+            "100k mount+read+umount took {:?}",
+            start.elapsed()
+        );
     }
     #[test]
     fn tmpfs_directory_links_and_hardlink_outside_bind_do_not_confuse_paths() {

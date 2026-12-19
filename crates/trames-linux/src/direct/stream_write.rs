@@ -160,4 +160,43 @@ impl StreamWrite {
             }
         }
     }
+
+    pub(super) fn accepts_tcp(tcp: &trames_vfs::DirectTcpFd, number: u32) -> bool {
+        matches!(number, 64 | 66) && !tcp.nonblocking()
+    }
+    pub(super) fn length(&self) -> usize {
+        self.length
+    }
+
+    pub(super) fn progress_tcp(
+        &self,
+        tcp: &trames_vfs::DirectTcpFd,
+        memory: &impl CpuMemory,
+        scratch: &mut Vec<u8>,
+    ) -> Result<u64, Errno> {
+        if !trames_vfs::fd_can_write(tcp.flags) {
+            return Err(Errno(9));
+        }
+        let mut offset = self.written();
+        loop {
+            let result = self.gather(memory, offset, scratch).and_then(|n| {
+                tcp.tcp
+                    .send(&scratch[..n], self.flags)
+                    .map_err(|e| Errno(e.0))
+            });
+            match result {
+                Ok(n) => {
+                    offset += n;
+                    if offset == self.length || n == 0 || tcp.nonblocking() {
+                        return Ok(offset as u64);
+                    }
+                    self.written.store(offset, Ordering::Relaxed);
+                }
+                Err(error) if offset != 0 && (error != Errno(11) || tcp.nonblocking()) => {
+                    return Ok(offset as u64);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
 }

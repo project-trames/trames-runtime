@@ -246,6 +246,16 @@ impl Endpoint {
     }
 
     pub(super) fn send_connected(&self, bytes: &[u8]) -> Result<usize> {
+        #[cfg(windows)]
+        let bytes = if bytes.len() > 4096 {
+            let cap = self
+                .send_buffer_size()
+                .unwrap_or(64 * 1024)
+                .clamp(4096, MAX_TRANSFER);
+            &bytes[..bytes.len().min(cap)]
+        } else {
+            bytes
+        };
         self.control()?
             .send_with_flags(bytes, send_flags())
             .map_err(from_io)

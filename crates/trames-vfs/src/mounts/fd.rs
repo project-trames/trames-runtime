@@ -1118,7 +1118,7 @@ impl Vfs {
                         continue;
                     }
                     let copy = copy_mount(child)?;
-                    copy.parent.set(Some(Attachment {
+                    copy.set_parent(Some(Attachment {
                         parent: members[index].clone(),
                         node: link.node,
                         fuse_entry: link.fuse_entry.clone(),
@@ -1198,7 +1198,7 @@ impl Vfs {
         if let Some(parent_tree) = parent_tree {
             let entry = link.fuse_entry.clone();
             fuse::Entry::attach(entry.as_ref(), || {
-                moved.parent.set(Some(link));
+                moved.set_parent(Some(link));
                 parent_tree
                     .members
                     .edit(|list| Arc::make_mut(list).extend(members.iter().cloned()));

@@ -1474,11 +1474,14 @@ impl DirectFd {
     pub fn is_eventfd(&self) -> bool {
         matches!(self.resource, ByteResource::Event(_))
     }
-    pub fn read_zero_device(&self, copy: impl FnOnce() -> Result<u64>) -> Option<Result<u64>> {
-        if !matches!(
+    pub fn is_zero_device(&self) -> bool {
+        matches!(
             self.resource,
             ByteResource::SimpleDevice(simple_device::Kind::Zero | simple_device::Kind::Full)
-        ) {
+        )
+    }
+    pub fn read_zero_device(&self, copy: impl FnOnce() -> Result<u64>) -> Option<Result<u64>> {
+        if !self.is_zero_device() {
             return None;
         }
         self._file.as_ref()?.open.read_zero_device(copy)

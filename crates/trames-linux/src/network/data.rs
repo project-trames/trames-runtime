@@ -59,11 +59,74 @@ struct MessageOutput {
     control: u64,
     capacity: usize,
 }
+enum StreamSource {
+    Scalar(u64),
+    Vector(Vec<(u64, usize)>),
+}
+fn gather_stream_chunk(
+    source: &StreamSource,
+    length: usize,
+    memory: &impl CpuMemory,
+    mut offset: usize,
+    size: usize,
+    scratch: &mut Vec<u8>,
+) -> Result<usize> {
+    Linux::io_scratch(scratch, size)?;
+    let mut copied = 0;
+    let mut index = match source {
+        StreamSource::Scalar(_) => 0,
+        StreamSource::Vector(parts) => parts.partition_point(|&(_, end)| end <= offset),
+    };
+    while copied < size {
+        let (base, start, end) = match source {
+            StreamSource::Scalar(addr) => (*addr, 0, length),
+            StreamSource::Vector(parts) => (
+                parts[index].0,
+                if index == 0 { 0 } else { parts[index - 1].1 },
+                parts[index].1,
+            ),
+        };
+        index += 1;
+        let count = (end - offset).min(size - copied);
+        if count == 0 {
+            continue;
+        }
+        let read = (|| {
+            let addr = base.checked_add((offset - start) as u64).ok_or(Errno(14))?;
+            let n = Linux::file_buffer_prefix(memory, addr, count, Access::Read)?;
+            memory
+                .read(addr, &mut scratch[copied..copied + n])
+                .map_err(|_| Errno(14))?;
+            Ok(n)
+        })();
+        match read {
+            Ok(n) => {
+                copied += n;
+                offset += n;
+                if n < count {
+                    break;
+                }
+            }
+            Err(_) if copied > 0 => break,
+            Err(error) => return Err(error),
+        }
+    }
+    if copied == 0 && size != 0 {
+        Err(Errno(14))
+    } else {
+        Ok(copied)
+    }
+}
 enum Transfer {
     Send {
         bytes: Vec<u8>,
         peer: Option<Vec<u8>>,
         info: Option<trames_net::DatagramControl>,
+    },
+    StreamSend {
+        source: StreamSource,
+        length: usize,
+        scratch: Vec<u8>,
     },
     Receive {
         buffer: Buffer,
@@ -138,7 +201,13 @@ impl Prepared {
     }
     /// Raw byte calls retain their original scalar/vector ABI, including its
     /// caps, empty records, error order and one-packet gather/scatter behavior.
-    pub fn raw(number: u32, a: [u64; 6], memory: &impl CpuMemory, flags: u32) -> Result<Self> {
+    pub fn raw(
+        number: u32,
+        a: [u64; 6],
+        memory: &impl CpuMemory,
+        flags: u32,
+        blocking_stream: bool,
+    ) -> Result<Self> {
         let read = matches!(number, 63 | 65);
         let transfer = if read {
             let buffer = if number == 63 {
@@ -151,6 +220,46 @@ impl Prepared {
                 buffer,
                 address: None,
                 message: None,
+            }
+        } else if blocking_stream && number == 64 && a[2] > crate::MAX_WRITE as u64 {
+            let length = a[2].min(trames_vfs::Vfs::MAX_RW_COUNT) as usize;
+            Linux::check(memory, a[1], crate::MAX_WRITE, Access::Read)?;
+            Transfer::StreamSend {
+                source: StreamSource::Scalar(a[1]),
+                length,
+                scratch: Vec::new(),
+            }
+        } else if blocking_stream && number == 66 {
+            if a[2] > 1024 {
+                return Err(Errno(22));
+            }
+            Linux::check(memory, a[1], a[2] as usize * 16, Access::Read)?;
+            let limit = trames_vfs::Vfs::MAX_RW_COUNT;
+            let mut parts = Linux::io_parts(a[2] as usize)?;
+            let mut total = 0u64;
+            for i in 0..a[2] {
+                let (addr, len) = Linux::iovec_at(memory, a[1] + 16 * i)?;
+                total = total
+                    .checked_add(len)
+                    .filter(|&n| n <= i64::MAX as u64)
+                    .ok_or(Errno(22))?;
+                parts.push((addr, total.min(limit) as usize));
+            }
+            let length = total.min(limit) as usize;
+            if length > crate::MAX_WRITE {
+                Transfer::StreamSend {
+                    source: StreamSource::Vector(parts),
+                    length,
+                    scratch: Vec::new(),
+                }
+            } else {
+                let mut bytes = Vec::new();
+                Linux::writev_transport_mode(a, memory, &mut bytes, false, |_| Ok(0))?;
+                Transfer::Send {
+                    bytes,
+                    peer: None,
+                    info: None,
+                }
             }
         } else {
             let mut bytes = Vec::new();
@@ -338,7 +447,7 @@ impl Prepared {
         mut send: impl FnMut(&[u8], u32, Option<&[u8]>) -> Result<usize>,
         packet: &mut Option<trames_net::Received>,
     ) -> Result<u64> {
-        match &self.transfer {
+        match &mut self.transfer {
             Transfer::Send { bytes, peer, info } => loop {
                 let remaining = &bytes[self.progress.offset()..];
                 let result = if let Some(info) = info {
@@ -358,6 +467,28 @@ impl Prepared {
                     Err(e) => return self.progress.failed(NetError(e.0)).map_err(net),
                 };
                 if let Some(total) = self.progress.sent(sent, bytes.len(), retained, || {
+                    socket.flags() & trames_vfs::O_NONBLOCK == 0 && socket.is_guest_tcp()
+                }) {
+                    return Ok(total);
+                }
+            },
+            Transfer::StreamSend {
+                source,
+                length,
+                scratch,
+            } => loop {
+                let offset = self.progress.offset();
+                let chunk_len = (*length - offset).min(crate::MAX_WRITE);
+                let gathered =
+                    match gather_stream_chunk(source, *length, memory, offset, chunk_len, scratch) {
+                        Ok(n) => n,
+                        Err(e) => return self.progress.failed(NetError(e.0)).map_err(net),
+                    };
+                let sent = match send(&scratch[..gathered], self.progress.flags(), None) {
+                    Ok(n) => n,
+                    Err(e) => return self.progress.failed(NetError(e.0)).map_err(net),
+                };
+                if let Some(total) = self.progress.sent(sent, *length, retained, || {
                     socket.flags() & trames_vfs::O_NONBLOCK == 0 && socket.is_guest_tcp()
                 }) {
                     return Ok(total);

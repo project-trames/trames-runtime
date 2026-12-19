@@ -60,7 +60,13 @@ impl Message {
                 None
             },
             state: Mutex::new(State {
-                active: Some(Prepared::raw(number, args, memory, flags)?),
+                active: Some(Prepared::raw(
+                    number,
+                    args,
+                    memory,
+                    flags,
+                    flags & trames_vfs::O_NONBLOCK == 0 && socket.is_guest_tcp(),
+                )?),
                 ..State::default()
             }),
         })
@@ -904,7 +910,13 @@ mod tests {
         for number in [63, 64, 65, 66] {
             let a = [fd as u64, u64::MAX, 1, 0, 0, 0];
             assert!(matches!(
-                Prepared::raw(number, a, &m, if matches!(number, 63 | 65) { 1 } else { 0 }),
+                Prepared::raw(
+                    number,
+                    a,
+                    &m,
+                    if matches!(number, 63 | 65) { 1 } else { 0 },
+                    false,
+                ),
                 Err(Errno(14))
             ));
         }

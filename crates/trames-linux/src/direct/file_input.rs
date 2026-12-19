@@ -269,6 +269,15 @@ impl ByteInput {
                         direct.local_identity,
                     )?));
                 }
+                if let ByteOperation::Tcp(tcp) = &file.operation {
+                    if StreamWrite::accepts_tcp(tcp, number) {
+                        let tcp = tcp.clone();
+                        file.operation = ByteOperation::TcpStream(
+                            tcp,
+                            Arc::new(StreamWrite::new(byte_number(number), args, &reader, None)?),
+                        );
+                    }
+                }
                 if file.fd.is_pipe()
                     && !file.fd.nonblocking()
                     && matches!(file.operation, ByteOperation::Plain)
@@ -302,6 +311,8 @@ impl ByteInput {
             Ok(()) => {
                 if let ByteOperation::Stream(write) = &file.operation {
                     Some(write.progress(&file.fd, &reader, &mut direct.scratch.borrow_mut()))
+                } else if let ByteOperation::TcpStream(tcp, write) = &file.operation {
+                    Some(write.progress_tcp(tcp, &reader, &mut direct.scratch.borrow_mut()))
                 } else if let ByteOperation::Pipe(write) = &file.operation {
                     Some(direct.transfer_pipe_write(&file.fd, write))
                 } else if let ByteOperation::Tcp(tcp) = &file.operation {

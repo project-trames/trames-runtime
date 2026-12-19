@@ -11,13 +11,32 @@ use trames_shared::state::Catalog;
 #[derive(Clone, Default)]
 struct Index {
     mounts: Arc<Vec<Weak<Mount>>>,
+    mounts_seen: Arc<trames_shared::collections::HashSet<usize>>,
+    mounts_sweep: usize,
     resources: Arc<Vec<Weak<MountIdentity>>>,
+    resources_seen: Arc<trames_shared::collections::HashSet<usize>>,
+    resources_sweep: usize,
 }
-fn extend<T>(entries: &mut Arc<Vec<Weak<T>>>, added: impl Iterator<Item = Weak<T>>) {
+fn extend<T>(
+    entries: &mut Arc<Vec<Weak<T>>>,
+    seen: &mut Arc<trames_shared::collections::HashSet<usize>>,
+    sweep: &mut usize,
+    added: impl ExactSizeIterator<Item = Weak<T>>,
+) {
     let entries = Arc::make_mut(entries);
-    entries.retain(|entry| entry.strong_count() != 0);
+    let seen = Arc::make_mut(seen);
+    let force_sweep = added.len() == 0;
+    if force_sweep || entries.len() >= *sweep {
+        entries.retain(|entry| entry.strong_count() != 0);
+        seen.clear();
+        seen.reserve(entries.len());
+        for old in entries.iter() {
+            seen.insert(Weak::as_ptr(old) as usize);
+        }
+        *sweep = entries.len().saturating_mul(2).max(64);
+    }
     for new in added {
-        if !entries.iter().any(|old| old.ptr_eq(&new)) {
+        if seen.insert(Weak::as_ptr(&new) as usize) {
             entries.push(new);
         }
     }
@@ -103,6 +122,11 @@ impl Registry {
         self.source.entries.inspect(|index| index.resources.clone())
     }
     pub(crate) fn register(&self, mounts: &[Arc<Mount>]) {
+        for m in mounts {
+            if let Some(a) = m.parent.borrow() {
+                a.parent.push_child(m);
+            }
+        }
         // Discard the local pin so a sole Hosted writer edits in place.
         *self.cache.borrow_mut() = None;
         self.observed.set(0);
@@ -110,9 +134,16 @@ impl Registry {
             |index| {
                 extend(
                     &mut index.resources,
+                    &mut index.resources_seen,
+                    &mut index.resources_sweep,
                     mounts.iter().map(|m| Arc::downgrade(&m.identity)),
                 );
-                extend(&mut index.mounts, mounts.iter().map(Arc::downgrade));
+                extend(
+                    &mut index.mounts,
+                    &mut index.mounts_seen,
+                    &mut index.mounts_sweep,
+                    mounts.iter().map(Arc::downgrade),
+                );
             },
             |_| {
                 self.source.revision.fetch_add(1, Ordering::Release);

@@ -11,11 +11,23 @@ pub(crate) struct MountFile {
     _namespace: Arc<MountTable>,
     _root: Option<(Arc<Mount>, NodeRef)>,
     _root_use: Option<MountUse>,
+    cached: trames_shared::state::Slot<Option<(u64, Vec<u8>, Arc<Vec<u8>>)>>,
 }
 impl MountFile {
-    fn text(&self, cgroup_root: &[u8]) -> Vec<u8> {
+    fn text(&self, cgroup_root: &[u8]) -> Arc<Vec<u8>> {
+        let generation = self.watch.peek(0).1[0];
+        if let Some(hit) = self.cached.with(|slot| {
+            slot.as_ref()
+                .filter(|(g, cg, _)| *g == generation && cg.as_slice() == cgroup_root)
+                .map(|(_, _, bytes)| bytes.clone())
+        }) {
+            return hit;
+        }
         let (snapshot, _lease) = self.snapshot.project();
-        table_text(&snapshot, self.info, cgroup_root)
+        let bytes = Arc::new(table_text(&snapshot, self.info, cgroup_root));
+        self.cached
+            .replace(Some((generation, cgroup_root.to_vec(), bytes.clone())));
+        bytes
     }
     pub fn read(&self, offset: u64, count: usize, cgroup_root: &[u8]) -> Vec<u8> {
         let text = self.text(cgroup_root);
@@ -62,6 +74,7 @@ impl Vfs {
             _namespace: namespace,
             _root: root,
             _root_use: root_use,
+            cached: Default::default(),
         }))
     }
 }
