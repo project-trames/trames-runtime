@@ -133,10 +133,9 @@ impl View {
         }
         if let Some(ranges) = self.snapshot.mapping.since(self.cached_tlb_epoch, epoch) {
             let affected = |base| ranges.iter().any(|range| range.contains(&base));
-            // Iterate the bounded software table, never the virtual range. An
-            // enormous munmap can contain only one reached software translation.
-            for row in self.translations.entries.iter() {
-                let entry = row.get();
+            // Iterate only dirty software table slots, never the full table or virtual range.
+            for slot in self.translations.dirty_slots() {
+                let entry = self.translations.entries[slot].get();
                 let base = entry.tag & !(PAGE_SIZE - 1);
                 if entry.tag & Translation::VALID != 0 && affected(base) {
                     self.clear_cached_page(base);

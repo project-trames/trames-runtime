@@ -122,8 +122,35 @@ impl Space {
             // Competing admissions converge on its published physical bytes.
             unsafe { view.admit_hardware_page(va, access, Page::export, Page::import) }?
         };
+        // Fault-around: speculatively collect up to 15 adjacent already-exported
+        // pages within the same 2 MiB leaf table (64 KiB window) before acquiring
+        // the exclusive page-table lock, cutting repeat/shared-lib #PF traps.
+        const FAULT_AROUND: usize = 15;
+        let mut extras: [Option<(u64, HardwareAdmission)>; FAULT_AROUND] =
+            [const { None }; FAULT_AROUND];
+        let mut extra_count = 0usize;
+        let base = va & !4095;
+        let leaf_end = (base & !((1u64 << 21) - 1)) + (1u64 << 21);
+        let prefault_access = if access == Access::Write {
+            Access::Read
+        } else {
+            access
+        };
+        let mut next = base.saturating_add(4096);
+        while extra_count < FAULT_AROUND && next < leaf_end {
+            // SAFETY: mapping read scope held; never allocates, charges, or triggers COW.
+            let Some(extra) =
+                (unsafe { view.try_admit_existing_hardware_page(next, prefault_access) })
+            else {
+                break;
+            };
+            extras[extra_count] = Some((next, extra));
+            extra_count += 1;
+            next = next.saturating_add(4096);
+        }
         let mut slot = self.tables.write_or_wait().map_err(busy(va))?;
-        slot.as_mut().expect("active root").map(va, access, grant)
+        let tables = slot.as_mut().expect("active root");
+        tables.map_batch(va, access, grant, prefault_access, &mut extras[..extra_count])
     }
 }
 
@@ -357,11 +384,14 @@ impl Tables {
         }
     }
 
-    fn map(
-        &mut self,
+    fn map_in_leaves(
+        leaves: &mut Leaves,
+        writes: &mut HardwareWrites,
+        pending: &AtomicBool,
         va: u64,
         access: Access,
         grant: HardwareAdmission,
+        skip_mapped: bool,
     ) -> Result<(), MemoryError> {
         let p = grant.info.permissions;
         if (!p.read && !p.execute) || (access == Access::Write && !grant.info.writable) {
@@ -370,15 +400,12 @@ impl Tables {
                 access,
             });
         }
-        let leaf = Self::leaf(
-            grant.owner.physical_address(),
-            p.read,
-            grant.info.writable,
-            p.execute,
-        );
-        let leaves = self.root.descend(va)?.descend(va)?.descend(va)?;
+        let key = va >> 12;
         let slot = leaves.slot(va);
-        if let Some(old) = leaves.children.get(&(va >> 12)) {
+        if let Some(old) = leaves.children.get(&key) {
+            if skip_mapped {
+                return Ok(());
+            }
             // No address replacement is legal under concurrent mapping
             // readers. Only a write promotion may change a live descriptor.
             // In particular, a late read fault cannot undo a peer's store.
@@ -389,13 +416,53 @@ impl Tables {
                 return Ok(());
             }
         }
+        let leaf = Self::leaf(
+            grant.owner.physical_address(),
+            p.read,
+            grant.info.writable,
+            p.execute,
+        );
         if !arch::HARDWARE_DIRTY && grant.write.as_ref().is_some_and(|w| w.needs_publication()) {
-            self.pending.store(true, Relaxed);
+            pending.store(true, Relaxed);
         }
-        self.writes.replace(va & !4095, grant.write);
-        leaves.children.entry(va >> 12).or_insert(grant.owner);
+        writes.replace(va & !4095, grant.write);
+        leaves.children.entry(key).or_insert(grant.owner);
         // SAFETY: physical pin and writer membership precede permission.
         unsafe { Self::install(slot, va, leaf, p.execute) };
+        Ok(())
+    }
+
+    fn map_batch(
+        &mut self,
+        va: u64,
+        access: Access,
+        grant: HardwareAdmission,
+        prefault_access: Access,
+        extras: &mut [Option<(u64, HardwareAdmission)>],
+    ) -> Result<(), MemoryError> {
+        let leaves = self.root.descend(va)?.descend(va)?.descend(va)?;
+        Self::map_in_leaves(
+            leaves,
+            &mut self.writes,
+            &self.pending,
+            va,
+            access,
+            grant,
+            false,
+        )?;
+        for item in extras.iter_mut() {
+            if let Some((next, extra)) = item.take() {
+                let _ = Self::map_in_leaves(
+                    leaves,
+                    &mut self.writes,
+                    &self.pending,
+                    next,
+                    prefault_access,
+                    extra,
+                    true,
+                );
+            }
+        }
         Ok(())
     }
 }

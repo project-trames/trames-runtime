@@ -97,32 +97,101 @@ impl Entry {
         })
     }
 }
+const HARDWARE_TRANSLATION_SLOTS: usize = 64;
+
 #[derive(Default)]
 pub(super) struct Table {
     pub(super) entries: Box<[Cell<Translation>]>,
     owners: core::cell::RefCell<Vec<Option<Arc<Frame>>>>,
+    dirty_entries: Box<[Cell<u64>]>,
+    dirty_owners: Box<[Cell<u64>]>,
 }
 impl Table {
     fn new(slots: usize) -> Self {
-        assert!(slots.is_power_of_two() && (256..=4096).contains(&slots));
+        assert!(slots.is_power_of_two() && (64..=4096).contains(&slots));
+        let words = slots >> 6;
         Self {
             entries: (0..slots).map(|_| Cell::new(Translation::EMPTY)).collect(),
             owners: core::cell::RefCell::new((0..slots).map(|_| None).collect()),
+            dirty_entries: (0..words).map(|_| Cell::new(0)).collect(),
+            dirty_owners: (0..words).map(|_| Cell::new(0)).collect(),
         }
     }
     #[inline(always)]
+    fn slot_index(&self, base: u64) -> usize {
+        ((base >> 12) ^ (base >> 22)) as usize & (self.entries.len() - 1)
+    }
+    #[inline(always)]
     pub(super) fn entry(&self, base: u64) -> &Cell<Translation> {
-        let slot = ((base >> 12) ^ (base >> 22)) as usize & (self.entries.len() - 1);
+        let slot = self.slot_index(base);
         // SAFETY: every live View owns a nonempty power-of-two table. The only
         // empty placeholder is installed during Drop, after all access ends.
         unsafe { self.entries.get_unchecked(slot) }
     }
+    #[inline(always)]
+    fn mark_entry(&self, base: u64) {
+        let slot = self.slot_index(base);
+        let word = &self.dirty_entries[slot >> 6];
+        word.set(word.get() | (1u64 << (slot & 63)));
+    }
+    pub(super) fn dirty_slots(&self) -> impl Iterator<Item = usize> + '_ {
+        self.dirty_entries.iter().enumerate().flat_map(|(w, cell)| {
+            let mut bits = cell.get();
+            core::iter::from_fn(move || {
+                if bits == 0 {
+                    return None;
+                }
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                Some((w << 6) | bit)
+            })
+        })
+    }
+    fn clear_owners(&mut self) {
+        let owners = self.owners.get_mut();
+        for (w, cell) in self.dirty_owners.iter_mut().enumerate() {
+            let mut bits = *cell.get_mut();
+            if bits == 0 {
+                continue;
+            }
+            *cell.get_mut() = 0;
+            let base = w << 6;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                owners[base | bit] = None;
+            }
+        }
+    }
     fn clear(&mut self) {
-        self.entries.fill(Cell::new(Translation::EMPTY));
-        self.owners.get_mut().fill(None);
+        for (w, cell) in self.dirty_entries.iter_mut().enumerate() {
+            let mut bits = *cell.get_mut();
+            if bits == 0 {
+                continue;
+            }
+            *cell.get_mut() = 0;
+            let base = w << 6;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                *self.entries[base | bit].get_mut() = Translation::EMPTY;
+            }
+        }
+        self.clear_owners();
     }
     fn replace_owner(&self, base: u64, owner: Option<Arc<Frame>>) -> Option<Arc<Frame>> {
-        let slot = ((base >> 12) ^ (base >> 22)) as usize & (self.entries.len() - 1);
+        let slot = self.slot_index(base);
+        let word = &self.dirty_owners[slot >> 6];
+        let mask = 1u64 << (slot & 63);
+        let bits = word.get();
+        if owner.is_none() && (bits & mask) == 0 {
+            return None;
+        }
+        if owner.is_some() {
+            word.set(bits | mask);
+        } else {
+            word.set(bits & !mask);
+        }
         core::mem::replace(&mut self.owners.borrow_mut()[slot], owner)
     }
 }
@@ -143,7 +212,7 @@ impl Snapshot {
             // Release their old exact owners now, before quota reclamation.
             let mut tables = self.tlbs.replace(Vec::new());
             for spare in &mut tables {
-                spare.table.owners.get_mut().fill(None);
+                spare.table.clear_owners();
             }
             drop(self.tlbs.replace(tables));
         }
@@ -168,9 +237,10 @@ impl Snapshot {
             }
             return retired.table;
         }
-        // Hardware execution keeps its original software metadata capacity.
+        // Hardware views only touch software translations on syscall copies;
+        // a 64-slot table fits in slab memory and clears in O(dirty).
         Table::new(if self.hardware {
-            TRANSLATION_SLOTS
+            HARDWARE_TRANSLATION_SLOTS
         } else {
             2048
         })
@@ -206,6 +276,7 @@ impl View {
                 self.retire_raw_page(old.tag & !(PAGE_SIZE - 1));
             }
         }
+        self.translations.mark_entry(base);
         row.set(entry);
     }
     pub(super) fn retire_tlb(&mut self) {

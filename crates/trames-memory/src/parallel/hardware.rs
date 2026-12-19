@@ -961,4 +961,56 @@ impl View {
             write,
         })
     }
+    /// Speculatively admit a neighbor page for hardware fault-around only if
+    /// it is already loaded, charged, and exported as live `HardwareStorage`.
+    /// Never allocates, charges quota, blocks on I/O, or triggers COW/UFFD.
+    ///
+    /// # Safety
+    /// Caller holds the mapping read scope and serializes leaf installation.
+    pub unsafe fn try_admit_existing_hardware_page(
+        &self,
+        address: u64,
+        access: Access,
+    ) -> Option<HardwareAdmission> {
+        if !self.hardware_mode
+            || access == Access::Write
+            || self.snapshot.userfaults.is_some()
+            || Memory::end(address, 1).is_err()
+        {
+            return None;
+        }
+        let base = address & !(PAGE_SIZE - 1);
+        let anon_frame;
+        let frame: &Frame = if let Some(&index) = self.snapshot.pages.get(&base) {
+            &self.snapshot.frames[index]
+        } else {
+            anon_frame = self.snapshot.anonymous.cached(base)?;
+            &anon_frame
+        };
+        if !frame.permissions.allows(access)
+            || frame.error.is_some()
+            || !frame.hardware_shared_export
+            || (frame.bytes.source.is_some() && frame.bytes.loaded.get().is_none())
+        {
+            return None;
+        }
+        let storage = if let Some(page) = frame.bytes.mutable() {
+            page.existing_live_hardware()?
+        } else {
+            frame.bytes.hardware_constant.get()?.existing_live_hardware()?
+        };
+        let writable = Self::hardware_writable(frame)
+            && !frame.hardware_track_writes
+            && frame.hardware_write_epoch.is_none();
+        if writable {
+            self.mark_hardware_frame(frame);
+        }
+        let info = Self::describe_hardware(frame, writable);
+        let write = writable.then(|| self.write_token(frame));
+        Some(HardwareAdmission {
+            owner: storage,
+            info,
+            write,
+        })
+    }
 }

@@ -371,6 +371,29 @@ impl MutablePage {
             self.export_hardware_with_mapping(allocate, |_| Err(crate::MemoryError::BackingIo(95)))
         }
     }
+    /// Return an already-exported live hardware storage handle without
+    /// allocating, charging, loading, or mutating the page.
+    pub(super) fn existing_live_hardware(
+        &self,
+    ) -> Option<alloc::sync::Arc<dyn crate::HardwareStorage>> {
+        let _regions = self.lock_regions(u64::MAX);
+        if let Bytes::Hardware(storage) | Bytes::ReadOnlyHardware(storage) = self.storage() {
+            if storage.is_live() {
+                #[cfg(all(
+                    feature = "native-code",
+                    target_arch = "aarch64",
+                    any(target_os = "linux", target_os = "android")
+                ))]
+                if let Some(native) = storage.fastmem_storage() {
+                    if native.has_software_exclusives() {
+                        return None;
+                    }
+                }
+                return Some(storage.clone());
+            }
+        }
+        None
+    }
     /// Export explicit file mappings through the same region and host-borrow gate.
     ///
     /// # Safety
