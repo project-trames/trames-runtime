@@ -162,6 +162,14 @@ pub fn prepare_for(vfs: &mut Vfs, memory_limit: usize, deployment: Deployment) -
         // Like shell mode, the local owner gets a root console without a guest
         // password. Keep the original service's TTY, lifetime and restart policy.
         file(vfs, b"/run/systemd/system/console-getty.service.d/50-trames.conf", b"[Service]\nExecStart=\nExecStart=/bin/sh -l\nEnvironment=HOME=/root TERM=xterm-256color LANG=C.UTF-8\n")?;
+        // A skipped unit leaves D-Bus waiting for login1 to acquire its name
+        // until the activation timeout. Mask only the activation alias in the
+        // boot tmpfs so callers get an immediate failure.
+        vfs.symlink_at(
+            b"/dev/null",
+            AT_FDCWD,
+            b"/run/systemd/system/dbus-org.freedesktop.login1.service",
+        )?;
         // The container's parent handles seats. A machine boot retains
         // the distribution's original login manager and console policy.
         file(
@@ -320,6 +328,12 @@ mod tests {
                     vfs.stat_at(AT_FDCWD, path).is_ok(),
                     deployment == Deployment::Container
                 );
+            }
+            let alias = b"/run/systemd/system/dbus-org.freedesktop.login1.service";
+            let target = vfs.readlink_at(AT_FDCWD, alias);
+            match deployment {
+                Deployment::Container => assert_eq!(target.unwrap(), b"/dev/null"),
+                Deployment::Machine => assert_eq!(target.unwrap_err(), trames_vfs::Errno(2)),
             }
             assert!(vfs.stat_at(AT_FDCWD, b"/dev/console").is_ok());
         }
