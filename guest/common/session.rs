@@ -402,6 +402,7 @@ fn secondary() -> ! {
     board.serve().unwrap();
     // SAFETY: serve has drained the lane. No further task will use this bank.
     unsafe { trames_shared::local::retire() }
+    arena::drain_local();
     report_cpu();
     time::offline()
 }
@@ -667,6 +668,7 @@ extern "C" fn start_session() -> ! {
             (HEADER as *mut u64).add(slot + 1).write(address);
         }
     }
+    arena::drain_local();
     let (capacity, reserved) = arena::usage();
     // SAFETY: boot CPU owns the result page through the terminal exit.
     unsafe {

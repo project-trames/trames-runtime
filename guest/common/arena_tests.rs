@@ -495,3 +495,151 @@ fn launch_never_releases_boot_tables_or_overlaps_metadata() {
         }
     }
 }
+
+#[test]
+fn cpu_cache_slab_page_drain_and_oom_reclaim() {
+    let grant = Grant::new(256 << 10);
+    let heap = Arena::new();
+    let cap = attach(&heap, &grant);
+    let mut cache = CpuCache::new();
+    for class in 0..CLASSES {
+        let layout = class_layout(class);
+        let mut ptrs = Vec::new();
+        for i in 0..80usize {
+            let p = heap.alloc_cached(layout, &mut cache, 0);
+            if p.is_null() {
+                break;
+            }
+            assert_eq!(p as usize % layout.align(), 0);
+            unsafe { p.write_bytes((i ^ class) as u8, layout.size()) };
+            ptrs.push((p, (i ^ class) as u8));
+        }
+        assert!(!ptrs.is_empty());
+        for (p, tag) in ptrs {
+            unsafe {
+                assert!(core::slice::from_raw_parts(p, layout.size())
+                    .iter()
+                    .all(|&b| b == tag));
+            }
+            heap.dealloc_cached(p, layout, &mut cache);
+        }
+    }
+    // Single 4 KiB pages cached and then reclaimed automatically on full-grant alloc.
+    let page = Layout::from_size_align(PAGE, PAGE).unwrap();
+    let mut pages = Vec::new();
+    for i in 0..48usize {
+        let p = heap.alloc_cached(page, &mut cache, 0);
+        if p.is_null() {
+            break;
+        }
+        unsafe { p.write_bytes(i as u8, PAGE) };
+        pages.push((p, i as u8));
+    }
+    for (p, tag) in pages {
+        unsafe {
+            assert!(core::slice::from_raw_parts(p, PAGE)
+                .iter()
+                .all(|&b| b == tag));
+        }
+        heap.dealloc_cached(p, page, &mut cache);
+    }
+    // Cache holds slabs/pages; requesting the entire grant triggers drain_cache + succeeds.
+    let full = Layout::from_size_align(cap, PAGE).unwrap();
+    let p = heap.alloc_cached(full, &mut cache, 0);
+    assert!(!p.is_null());
+    heap.dealloc_cached(p, full, &mut cache);
+    heap.drain_cache(&mut cache);
+    empty(&heap);
+}
+
+#[test]
+fn cpu_cache_concurrent_cross_cpu_handoff() {
+    let grant = Grant::new(8 << 20);
+    let heap = Arena::new();
+    attach(&heap, &grant);
+    let workers = 4usize;
+    let handoff: Vec<std::sync::Mutex<Vec<(usize, Layout, u8)>>> = (0..workers)
+        .map(|_| std::sync::Mutex::new(Vec::new()))
+        .collect();
+    std::thread::scope(|scope| {
+        for cpu in 0..workers {
+            let heap = &heap;
+            let handoff = &handoff;
+            scope.spawn(move || {
+                let mut cache = CpuCache::new();
+                let mut seed = (cpu as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15);
+                let mut local = Vec::new();
+                for round in 0..4000usize {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let size = match (seed >> 32) % 6 {
+                        0 => 16,
+                        1 => 48,
+                        2 => 128,
+                        3 => 512,
+                        4 => 2048,
+                        _ => PAGE,
+                    };
+                    let align = if size == PAGE { PAGE } else { 16 };
+                    let layout = Layout::from_size_align(size, align).unwrap();
+                    let p = heap.alloc_cached(layout, &mut cache, cpu);
+                    assert!(!p.is_null());
+                    let tag = ((round ^ cpu) & 0xff) as u8;
+                    unsafe { p.write_bytes(tag, size) };
+                    if round % 3 == 0 {
+                        let peer = (cpu + 1) % workers;
+                        handoff[peer].lock().unwrap().push((p as usize, layout, tag));
+                    } else {
+                        local.push((p, layout, tag));
+                    }
+                    if local.len() > 32 {
+                        let (q, ql, qtag) = local.swap_remove((seed as usize) % local.len());
+                        unsafe {
+                            assert!(core::slice::from_raw_parts(q, ql.size())
+                                .iter()
+                                .all(|&b| b == qtag));
+                        }
+                        heap.dealloc_cached(q, ql, &mut cache);
+                    }
+                    if round % 4 == 0 {
+                        let batch: Vec<_> = {
+                            let mut g = handoff[cpu].lock().unwrap();
+                            core::mem::take(&mut *g)
+                        };
+                        for (addr, ql, qtag) in batch {
+                            let q = addr as *mut u8;
+                            unsafe {
+                                assert!(core::slice::from_raw_parts(q, ql.size())
+                                    .iter()
+                                    .all(|&b| b == qtag));
+                            }
+                            heap.dealloc_cached(q, ql, &mut cache);
+                        }
+                    }
+                }
+                for (q, ql, qtag) in local {
+                    unsafe {
+                        assert!(core::slice::from_raw_parts(q, ql.size())
+                            .iter()
+                            .all(|&b| b == qtag));
+                    }
+                    heap.dealloc_cached(q, ql, &mut cache);
+                }
+                heap.drain_cache(&mut cache);
+            });
+        }
+    });
+    let mut cache = CpuCache::new();
+    for q in &handoff {
+        for (addr, ql, qtag) in q.lock().unwrap().drain(..) {
+            let p = addr as *mut u8;
+            unsafe {
+                assert!(core::slice::from_raw_parts(p, ql.size())
+                    .iter()
+                    .all(|&b| b == qtag));
+            }
+            heap.dealloc_cached(p, ql, &mut cache);
+        }
+    }
+    heap.drain_cache(&mut cache);
+    empty(&heap);
+}
