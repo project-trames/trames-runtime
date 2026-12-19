@@ -121,13 +121,23 @@ fn clone_legacy_sharing_tid_and_parentage() {
     for flags in [
         thread | CLONE_NEWPID,
         thread | CLONE_NEWUSER,
-        thread | CLONE_PIDFD,
         thread | 17,
         CLONE_NEWPID | 0x8000,
         0x2000,
     ] {
         assert_eq!(decode(flags).admit(unused, unused, unused).unwrap_err(), 22);
     }
+    let threaded = decode(thread | CLONE_PIDFD)
+        .admit(|| true, unused, unused)
+        .unwrap();
+    assert!(threaded.threaded);
+    assert_eq!((threaded.pidfd, threaded.parent_tid), (Some(0), None));
+    assert_eq!(
+        decode(thread | CLONE_PIDFD)
+            .admit(|| false, unused, unused)
+            .unwrap_err(),
+        22
+    );
     let plan = decode(CLONE_PIDFD | 17)
         .admit(unused, unused, unused)
         .unwrap();

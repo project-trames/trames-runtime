@@ -5693,7 +5693,7 @@ mod boundary_tests {
         for _ in 0..3 {
             assert_eq!(
                 k.syscall(1, &mut parent, 220, [17, 0, 0, 0, 0, 0], &mut output),
-                Err(Errno(11))
+                Err(Errno(12))
             );
             assert_eq!(k.processes.len(), 0);
             // The root still consumes one slot, failed construction consumes none.
@@ -5837,7 +5837,7 @@ mod boundary_tests {
         assert!(p.linux.vfs.credentials.user_namespace.is_initial());
     }
     #[test]
-    fn private_fork_quota_failure_returns_eagain_without_task_birth() {
+    fn private_fork_quota_failure_returns_enomem_without_task_birth() {
         let mut p = process();
         let mut k = kernel();
         p.memory = Memory::new(8 * PAGE_SIZE as usize);
@@ -5852,7 +5852,7 @@ mod boundary_tests {
         let mut output = CapturedOutput::default();
         assert_eq!(
             k.syscall(1, &mut p, 220, [17, 0, 0, 0, 0, 0], &mut output),
-            Err(Errno(11))
+            Err(Errno(12))
         );
         assert_eq!(k.processes.len(), tasks);
         assert_eq!(p.memory.instruction_identity(), identity);
