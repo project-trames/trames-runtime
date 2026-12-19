@@ -91,6 +91,8 @@ pub(super) struct Local {
     pin: Preemption,
     pub(super) timer: core::sync::atomic::AtomicU64,
     pub(super) poll_ticks: core::sync::atomic::AtomicU64,
+    polling: core::sync::atomic::AtomicBool,
+    poll_wake: core::sync::atomic::AtomicBool,
     pub(super) exec_state: core::sync::atomic::AtomicU8,
     last_seed: AtomicUsize,
     enters: AtomicUsize,
@@ -147,6 +149,8 @@ static LOCAL: [Local; CPUS] = [const {
         pin: Preemption::new(),
         timer: core::sync::atomic::AtomicU64::new(0),
         poll_ticks: core::sync::atomic::AtomicU64::new(0),
+        polling: core::sync::atomic::AtomicBool::new(false),
+        poll_wake: core::sync::atomic::AtomicBool::new(false),
         exec_state: core::sync::atomic::AtomicU8::new(EXEC_KERNEL),
         last_seed: AtomicUsize::new(0),
         enters: AtomicUsize::new(0),
@@ -518,6 +522,17 @@ impl CpuEvents for Events {
         if let Some(report) = idle_report(cpu) {
             report[11].fetch_add(1, Relaxed);
         }
+        // Dekker handshake with poll_idle: if the target vCPU is actively
+        // spinning, wake it in memory and skip the xAPIC IPI VM-exit.
+        LOCAL[cpu]
+            .poll_wake
+            .store(true, core::sync::atomic::Ordering::SeqCst);
+        if LOCAL[cpu]
+            .polling
+            .load(core::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
         exit_ipi_wake();
         interrupt(cpu)
     }
@@ -547,18 +562,31 @@ impl CpuEvents for Events {
         };
         let min_ticks = ns_to_ticks(IDLE_POLL_MIN_NS);
         let max_ticks = ns_to_ticks(IDLE_POLL_MAX_NS);
+        let me = local();
+        me.poll_wake.store(false, Relaxed);
+        me.polling
+            .store(true, core::sync::atomic::Ordering::SeqCst);
         loop {
             for _ in 0..16 {
-                if ready() {
+                if ready() || me.poll_wake.load(core::sync::atomic::Ordering::Acquire) {
+                    me.polling.store(false, Relaxed);
+                    me.poll_wake.store(false, Relaxed);
                     let next = budget.saturating_mul(2).clamp(min_ticks, max_ticks);
-                    local().poll_ticks.store(next, Relaxed);
+                    me.poll_ticks.store(next, Relaxed);
                     return true;
                 }
+                core::hint::spin_loop();
             }
-            core::hint::spin_loop();
             if time::counter().saturating_sub(start) >= effective {
+                me.polling
+                    .store(false, core::sync::atomic::Ordering::SeqCst);
+                if ready() || me.poll_wake.swap(false, core::sync::atomic::Ordering::SeqCst) {
+                    let next = budget.saturating_mul(2).clamp(min_ticks, max_ticks);
+                    me.poll_ticks.store(next, Relaxed);
+                    return true;
+                }
                 let shrunk = if budget <= min_ticks { 0 } else { budget / 2 };
-                local().poll_ticks.store(shrunk, Relaxed);
+                me.poll_ticks.store(shrunk, Relaxed);
                 return false;
             }
         }
