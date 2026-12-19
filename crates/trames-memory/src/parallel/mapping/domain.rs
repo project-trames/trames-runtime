@@ -8,9 +8,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 pub(crate) use trames_execution::memory::revocation::Actor;
-use trames_shared::{
-    prelude::*, state::Slot, IoSignal, IoSubscription, Readiness, ResourceWait,
-};
+use trames_shared::{prelude::*, state::Slot, IoSignal, IoSubscription, Readiness, ResourceWait};
 
 const HISTORY: usize = 8;
 
@@ -38,7 +36,11 @@ impl Journal {
         }
         oldest
     }
-    fn since_array(&self, previous: u64, current: u64) -> Option<([Option<Range<u64>>; HISTORY], usize)> {
+    fn since_array(
+        &self,
+        previous: u64,
+        current: u64,
+    ) -> Option<([Option<Range<u64>>; HISTORY], usize)> {
         let mut expected = previous.checked_add(1)?;
         let mut out: [Option<Range<u64>>; HISTORY] = [const { None }; HISTORY];
         let mut len = 0usize;
@@ -120,11 +122,7 @@ impl Publication {
             }
             if !j.retired.is_empty() {
                 let oldest = j.oldest();
-                while j
-                    .retired
-                    .front()
-                    .is_some_and(|(epoch, _)| *epoch <= oldest)
-                {
+                while j.retired.front().is_some_and(|(epoch, _)| *epoch <= oldest) {
                     if released_len == released.len() {
                         more = true;
                         break;
@@ -164,7 +162,7 @@ impl Publication {
             let mut grown = Vec::with_capacity(cap);
             let old = self.0.journal.with(|j| {
                 if j.actors.capacity() < cap {
-                    grown.extend(j.actors.drain(..));
+                    grown.append(&mut j.actors);
                     core::mem::replace(&mut j.actors, grown)
                 } else {
                     grown
@@ -209,7 +207,7 @@ impl Publication {
                 let mut grown = VecDeque::with_capacity(cap);
                 let old = self.0.journal.with(|j| {
                     if j.changes.capacity() < cap {
-                        grown.extend(j.changes.drain(..));
+                        grown.append(&mut j.changes);
                         core::mem::replace(&mut j.changes, grown)
                     } else {
                         grown
@@ -220,7 +218,7 @@ impl Publication {
                 let mut grown = VecDeque::with_capacity(cap);
                 let old = self.0.journal.with(|j| {
                     if j.retired.capacity() < cap {
-                        grown.extend(j.retired.drain(..));
+                        grown.append(&mut j.retired);
                         core::mem::replace(&mut j.retired, grown)
                     } else {
                         grown
@@ -264,11 +262,7 @@ impl Publication {
                     return;
                 }
                 let oldest = j.oldest();
-                while j
-                    .retired
-                    .front()
-                    .is_some_and(|(epoch, _)| *epoch <= oldest)
-                {
+                while j.retired.front().is_some_and(|(epoch, _)| *epoch <= oldest) {
                     if len == released.len() {
                         more = true;
                         break;

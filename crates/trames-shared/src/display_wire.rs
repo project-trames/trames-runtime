@@ -158,11 +158,13 @@ pub struct WakeRing {
 const _: () = assert!(core::mem::size_of::<WakeSlot>() == 32);
 const _: () = assert!(core::mem::size_of::<WakeRing>() == WAKE_RING_BYTES);
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct WakeRingFull;
+
 impl WakeRing {
     /// Called once by the Guest during device attach to opt into WakeRing delivery.
     pub fn activate(&self) {
-        self.active
-            .store(1, core::sync::atomic::Ordering::Release);
+        self.active.store(1, core::sync::atomic::Ordering::Release);
     }
 
     /// True once the Guest has activated WakeRing consumption.
@@ -172,8 +174,8 @@ impl WakeRing {
 
     /// Publish one item from the serialized host producer. Returns `Ok(notify)`
     /// where `notify` is true iff the producer must raise a physical IRQ, or
-    /// `Err(())` if the ring is full and the caller must spill to host memory.
-    pub fn push(&self, item: WakeItem) -> Result<bool, ()> {
+    /// `Err(WakeRingFull)` if the ring is full and the caller must spill to host memory.
+    pub fn push(&self, item: WakeItem) -> Result<bool, WakeRingFull> {
         use core::sync::atomic::{
             fence,
             Ordering::{Acquire, Relaxed, Release, SeqCst},
@@ -182,7 +184,7 @@ impl WakeRing {
         let tail = self.tail.load(Relaxed);
         let head = self.head.load(Acquire);
         if tail.wrapping_sub(head) >= WAKE_RING_SLOTS as u64 {
-            return Err(());
+            return Err(WakeRingFull);
         }
         let slot = &self.slots[(tail % WAKE_RING_SLOTS as u64) as usize];
         slot.token.store(item.token, Relaxed);
@@ -281,7 +283,7 @@ mod tests {
         for i in 1..WAKE_RING_SLOTS {
             assert_eq!(ring.push(WakeItem::wake(100 + i as u64)), Ok(false));
         }
-        assert_eq!(ring.push(WakeItem::wake(999)), Err(()));
+        assert_eq!(ring.push(WakeItem::wake(999)), Err(WakeRingFull));
         assert!(!ring.mark_spilled());
 
         let mut total = 0;

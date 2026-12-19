@@ -43,7 +43,7 @@ pub fn mapping_address_aarch64(address: u64) -> u64 {
 }
 #[no_mangle]
 pub fn mapping_permissions_aarch64(prot: u64) -> trames_memory::Permissions {
-    <Aarch64Abi as trames_linux::LinuxMemoryAbi>::permissions(prot)
+    <Aarch64Abi as trames_execution::memory::mapping::MappingAbi>::permissions(prot)
 }
 
 #[no_mangle]

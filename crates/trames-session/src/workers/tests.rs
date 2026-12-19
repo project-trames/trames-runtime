@@ -3606,7 +3606,10 @@ fn resumed_gpu_bad_arguments_signal_the_process_without_retiring_the_call() {
     ));
     let done = epoch.drain().pop().unwrap();
     assert_eq!(signals.lifecycle().termination(), Some(11));
-    assert!(matches!(done.fatal_fault, Some(trames_engine::CpuFault::Memory { .. })));
+    assert!(matches!(
+        done.fatal_fault,
+        Some(trames_engine::CpuFault::Memory { .. })
+    ));
     assert_eq!(done.gpu.last_fault.map(|v| (v.0, v.1)), Some((pc, 79)));
     assert_eq!((done.cpu.pc, done.instructions, done.chunks), (pc, 0, 0));
     assert_eq!(control.budget.available(), 100);

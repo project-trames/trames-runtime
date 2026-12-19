@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Optional manual diagnostics, excluded from production feature defaults.
-use trames_shared::prelude::*;
 #[cfg(all(unix, target_arch = "aarch64"))]
 mod signals {
     use crate::{mmu::benchmark::Windows, NativeCodeFixups};
     use core::hint::black_box;
+    use trames_shared::prelude::*;
     use trames_shared::time::Instant;
     macro_rules! sites {
         ($name:literal) => {

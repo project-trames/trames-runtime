@@ -2,6 +2,9 @@
 //! Owned synchronous driver arrays. Reused on the executing worker; no guest
 //! pointer or RefCell borrow survives the native update.
 use super::*;
+
+type PendingReferences = (Arc<Object>, Vec<Arc<Object>>, Vec<Arc<Object>>);
+
 use std::collections::HashMap;
 type Key = (usize, u32, u32);
 struct Update {
@@ -21,7 +24,7 @@ pub(in crate::backend) struct Scratch {
     updates: Vec<Update>,
     latest: HashMap<Key, usize>,
     track_sources: bool,
-    pending: HashMap<usize, (Arc<Object>, Vec<Arc<Object>>, Vec<Arc<Object>>)>,
+    pending: HashMap<usize, PendingReferences>,
 }
 impl Scratch {
     pub(in crate::backend) fn payload_start(&self, ty: u32) -> usize {

@@ -2,7 +2,6 @@
 use super::{tests::Fixture, *};
 use core::time::Duration;
 use std::os::fd::AsFd;
-use trames_shared::prelude::*;
 use trames_shared::time::Instant;
 
 fn events(v: &mut Vfs, fd: u32) -> Vec<(i32, u32, u32, Vec<u8>)> {

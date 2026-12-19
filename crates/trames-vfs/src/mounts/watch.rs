@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Mount-table events share the existing executor's resource subscriptions.
 use super::*;
+
+type CachedMountText = (u64, Vec<u8>, Arc<Vec<u8>>);
+
 use crate::readiness::ProcWatch;
 
 pub(crate) struct MountFile {
@@ -11,7 +14,7 @@ pub(crate) struct MountFile {
     _namespace: Arc<MountTable>,
     _root: Option<(Arc<Mount>, NodeRef)>,
     _root_use: Option<MountUse>,
-    cached: trames_shared::state::Slot<Option<(u64, Vec<u8>, Arc<Vec<u8>>)>>,
+    cached: trames_shared::state::Slot<Option<CachedMountText>>,
 }
 impl MountFile {
     fn text(&self, cgroup_root: &[u8]) -> Arc<Vec<u8>> {

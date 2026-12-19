@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Fixed ordinary/file-backed load work; both use canonical worker memory.
+#![recursion_limit = "512"]
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,

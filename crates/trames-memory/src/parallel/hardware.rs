@@ -997,7 +997,11 @@ impl View {
         let storage = if let Some(page) = frame.bytes.mutable() {
             page.existing_live_hardware()?
         } else {
-            frame.bytes.hardware_constant.get()?.existing_live_hardware()?
+            frame
+                .bytes
+                .hardware_constant
+                .get()?
+                .existing_live_hardware()?
         };
         let writable = Self::hardware_writable(frame)
             && !frame.hardware_track_writes

@@ -67,7 +67,7 @@ fn demand_interrupts_only_needed_eligible_expired_assignments() {
         1,
         "one inflight return covers one waiter"
     );
-    slots.unbind(0);
+    assert!(slots.unbind(0).is_some());
     service(&mut slots, now, [7].into_iter(), 7, false);
     assert_eq!(
         tokens
@@ -101,7 +101,7 @@ fn quantum_deadline_is_demand_driven_and_maintenance_is_one_shot() {
     assert_eq!(token.0.load(Ordering::Relaxed), 0);
     service(&mut slots, at, [1].into_iter(), 1, false);
     assert_eq!(token.0.load(Ordering::Relaxed), 1);
-    slots.unbind(0);
+    assert!(slots.unbind(0).is_some());
     slots.bind(0, at, token.clone());
     service(&mut slots, at, std::iter::empty(), 1, true);
     service(&mut slots, at, std::iter::empty(), 1, true);
@@ -120,13 +120,13 @@ fn armed_deadlines_coalesce_rebinds_and_idle_capacity_needs_no_owner_wake() {
             "the idle eligible slot absorbs the waiter and timer"
         );
         assert!(!slots.wake_if_earlier(needed));
-        slots.unbind(0);
+        assert!(slots.unbind(0).is_some());
     }
     slots.bind(0, now, Arc::new(Interrupt::default()));
     slots.bind(1, now, Arc::new(Interrupt::default()));
     slots.arm(Some(future));
     for _ in 0..1000 {
-        slots.unbind(1);
+        assert!(slots.unbind(1).is_some());
         slots.bind(1, now, Arc::new(Interrupt::default()));
         let needed = slots.deadline(std::iter::empty(), 3, Some(future));
         assert_eq!(needed, Some(future));

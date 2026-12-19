@@ -2558,7 +2558,14 @@ impl Backend {
                     info = info.push_next(&mut external);
                 }
                 let raw = unsafe { d.create_buffer(&info, None) }?;
-                let id = self.put_at(client_id, Kind::Buffer, raw.as_raw(), vec![], a[1], a[2] as u32)?;
+                let id = self.put_at(
+                    client_id,
+                    Kind::Buffer,
+                    raw.as_raw(),
+                    vec![],
+                    a[1],
+                    a[2] as u32,
+                )?;
                 self.objects[&id].host_import.set(host_import);
                 if client_id == 0 {
                     write(m, a[3], &id.to_le_bytes())?;

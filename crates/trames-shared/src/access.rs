@@ -376,7 +376,7 @@ mod tests {
         drop(wait);
         assert!(gate.try_read().is_some());
         assert!(gate.try_write().is_none());
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert!(std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
             first.try_exclusive(|| panic!("unwind a mapping edit"));
         }))
         .is_err());

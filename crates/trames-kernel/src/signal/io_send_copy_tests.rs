@@ -35,7 +35,7 @@ fn fixture() -> (Task, Task, IoRoutes, trames_vfs::Vfs, Faults) {
 #[test]
 fn pidfd_nonleader_requires_the_supported_thread_flag() {
     let (source, leader, routes, vfs, mut memory) = fixture();
-    let mut thread = Signals {
+    let thread = Signals {
         io_directory: routes.directory.clone(),
         ..Default::default()
     };

@@ -282,8 +282,10 @@ mod tests {
             v.close(fd).unwrap();
         }
         // A separate instance with the same numeric UID has its own policy.
-        let mut other = Vfs::default();
-        other.credentials = v.credentials.clone();
+        let mut other = Vfs {
+            credentials: v.credentials.clone(),
+            ..Vfs::default()
+        };
         other.pipe(0).unwrap();
         other.pipe(0).unwrap();
     }
@@ -291,8 +293,10 @@ mod tests {
     #[test]
     fn pipe_quota_rolls_back_failed_publication_and_concurrent_growth() {
         use trames_kernel_files::pipe::quota::Setting;
-        let mut v = Vfs::default();
-        v.credentials = Credentials::user(1001, 1001);
+        let mut v = Vfs {
+            credentials: Credentials::user(1001, 1001),
+            ..Vfs::default()
+        };
         let policy = v.next_open.pipe_limits();
         policy.write(Setting::Hard, b"16", 0).unwrap();
         v.set_descriptor_limit(4);

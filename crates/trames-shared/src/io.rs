@@ -193,8 +193,10 @@ mod guest {
         use super::*;
         #[test]
         fn raw_errors_and_custom_causes_are_disjoint() {
-            let raw: Result<()> = Err(Error::from_raw_os_error(11));
-            let raw = raw.unwrap_err();
+            fn failed_call() -> Result<()> {
+                Err(Error::from_raw_os_error(11))
+            }
+            let raw = failed_call().unwrap_err();
             assert_eq!(raw.raw_os_error(), Some(11));
             assert_eq!(raw.kind(), ErrorKind::WouldBlock);
             assert!(raw.get_ref().is_none());

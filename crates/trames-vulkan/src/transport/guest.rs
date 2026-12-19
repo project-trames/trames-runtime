@@ -437,12 +437,7 @@ impl Session {
             BATCH_BYTE_LIMIT
         })
     }
-    fn exchange(
-        &self,
-        p: &mut Packet,
-        input: &[u8],
-        expected_out: usize,
-    ) -> Result<Vec<u8>, i32> {
+    fn exchange(&self, p: &mut Packet, input: &[u8], expected_out: usize) -> Result<Vec<u8>, i32> {
         if self.direct_dma {
             self.device.channel.exchange_dma(p, input, expected_out)
         } else {
@@ -453,11 +448,13 @@ impl Session {
         if !self.direct_dma || op != 17 {
             return 0;
         }
-        self.devices.with_snapshot(|devices| {
-            let size = devices.get(&a[0])?.sizes.get(&a[1]).copied()?;
-            let len = a[3].min(size.saturating_sub(a[2]));
-            usize::try_from(len.saturating_add(16)).ok()
-        }).unwrap_or(0)
+        self.devices
+            .with_snapshot(|devices| {
+                let size = devices.get(&a[0])?.sizes.get(&a[1]).copied()?;
+                let len = a[3].min(size.saturating_sub(a[2]));
+                usize::try_from(len.saturating_add(16)).ok()
+            })
+            .unwrap_or(0)
     }
     fn has_active_mappings(&self, device: u64) -> bool {
         self.devices
@@ -602,9 +599,7 @@ impl Session {
                 snapshot.mapped_range(map, op, a)?;
                 true
             }
-            33 | 216 | 250 => {
-                !self.has_active_mappings(a[0]) || !self.has_update_after_bind(a[0])
-            }
+            33 | 216 | 250 => !self.has_active_mappings(a[0]) || !self.has_update_after_bind(a[0]),
             63 => {
                 let local = self.local.lock().unwrap();
                 local.devices.get(&a[0]).is_some_and(|dev| {
@@ -984,9 +979,9 @@ impl Graph for Remote {
         if let Some(value) = self.0.try_local_query(r.operation, &r.args, m)? {
             return Ok(Submission::Complete(value));
         }
-        if let Some(value) =
-            self.0
-                .try_defer_client_create(r.operation, &r.args, m, r.metrics)?
+        if let Some(value) = self
+            .0
+            .try_defer_client_create(r.operation, &r.args, m, r.metrics)?
         {
             return Ok(Submission::Complete(value));
         }
@@ -1015,7 +1010,10 @@ impl Graph for Remote {
         let command_len = snapshot.data.len();
         let inline_plan = if Snapshot::uses_mappings(r.operation) {
             if matches!(r.operation, 17..=20) {
-                match self.0.mappings_explicit(&mut snapshot, r.operation, &r.args) {
+                match self
+                    .0
+                    .mappings_explicit(&mut snapshot, r.operation, &r.args)
+                {
                     Err(MemoryError::InvalidRange) => return Ok(Submission::Complete(OOM)),
                     result => result?,
                 }
@@ -1114,7 +1112,10 @@ impl Graph for Remote {
             // Prefix items (if any) have already committed on the host.
             // Stage only the requested mapping ranges and issue the plain CALL.
             r.metrics.download_bytes += reply.len() as u64;
-            match self.0.apply_plan(&mut snapshot, r.operation, &r.args, &reply) {
+            match self
+                .0
+                .apply_plan(&mut snapshot, r.operation, &r.args, &reply)
+            {
                 Err(MemoryError::InvalidRange) => return Ok(Submission::Complete(OOM)),
                 result => result?,
             }
@@ -1276,14 +1277,9 @@ impl Job for Ticket {
             p.status = DONE;
             p.value = value;
             p.deadline_ns = clean_device;
-            self.session.fences.response(
-                (self.op, &self.args),
-                &p,
-                &[],
-                &[],
-                &self.targets,
-                true,
-            );
+            self.session
+                .fences
+                .response((self.op, &self.args), &p, &[], &[], &self.targets, true);
             return Ok(Some(value));
         }
         // The host subscribed before its own deciding poll. Until this

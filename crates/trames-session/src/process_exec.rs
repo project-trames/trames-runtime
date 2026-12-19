@@ -1948,8 +1948,10 @@ impl<C: Cpu> Preparation<C> {
         }
     }
 }
+type PendingImage<C> = Option<Box<Result<Image<C>, ImageError>>>;
+
 pub(crate) struct Pending<C: Cpu> {
-    result: trames_shared::state::Slot<Option<Box<Result<Image<C>, ImageError>>>>,
+    result: trames_shared::state::Slot<PendingImage<C>>,
     waiting: trames_shared::state::RetrySlot<Box<Retry>>,
     completion: trames_kernel::completion::Completion,
 }

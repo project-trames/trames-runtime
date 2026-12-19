@@ -700,7 +700,7 @@ pub(super) mod physical {
     }
     #[test]
     fn metadata_and_directory_windows_end_inline_and_cancel_on_failure() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+        use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
         struct Windows {
             local: Local,
             calls: AtomicUsize,
@@ -853,11 +853,9 @@ pub(super) mod physical {
     }
     #[test]
     fn concurrent_private_opens_publish_one_compatible_lease_without_waiting_on_io() {
-        use std::sync::{
-            atomic::{AtomicUsize, Ordering::Relaxed},
-            mpsc, Mutex,
-        };
-        use std::time::Duration;
+        use core::time::Duration;
+        use core::{sync::atomic::AtomicUsize, sync::atomic::Ordering::Relaxed};
+        use std::{sync::mpsc, sync::Mutex};
 
         struct Gate {
             device: Local,
@@ -934,7 +932,7 @@ pub(super) mod physical {
     }
     #[test]
     fn private_descriptions_pin_the_inode_across_rename_unlink_and_reuse() {
-        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
         struct Count(Local, AtomicUsize);
         impl Channel for Count {
             fn max_payload(&self) -> usize {
@@ -986,11 +984,11 @@ pub(super) mod physical {
 
     #[test]
     fn late_allocation_reports_and_failed_queries_cannot_poison_metadata() {
-        use std::sync::{
-            atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
-            mpsc, Mutex,
+        use core::time::Duration;
+        use core::{
+            sync::atomic::AtomicBool, sync::atomic::AtomicUsize, sync::atomic::Ordering::Relaxed,
         };
-        use std::time::Duration;
+        use std::{sync::mpsc, sync::Mutex};
         struct Gate {
             device: Local,
             calls: AtomicUsize,
@@ -1063,7 +1061,7 @@ pub(super) mod physical {
     }
     #[test]
     fn import_keeps_one_lease_and_clean_filesystem_sync_does_not_reopen_objects() {
-        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
         struct Counter(Local, AtomicUsize);
         impl Channel for Counter {
             fn max_payload(&self) -> usize {

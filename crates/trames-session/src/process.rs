@@ -167,14 +167,14 @@ enum State {
 pub(super) struct Continuation {
     started: Instant,
     outcome: Option<SliceOutcome>,
-    pending_entry: Option<Box<crate::profile::PendingEntry>>,
+    pending_entry: crate::profile::PendingSlot<crate::PendingEntry>,
     policy: seccomp::Seccomp,
     entry: Option<seccomp::EntryDecision>,
 }
 pub(crate) struct Process<C: Cpu> {
     cpu: C,
     pending_cpu: Option<SliceOutcome>,
-    pending_entry: Option<Box<crate::profile::PendingEntry>>,
+    pending_entry: crate::profile::PendingSlot<crate::PendingEntry>,
     last_cpu: usize,
     memory: Memory,
     linux: Linux,

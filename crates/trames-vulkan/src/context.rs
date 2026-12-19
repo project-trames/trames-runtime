@@ -548,7 +548,7 @@ impl Context {
         let graphs: Vec<_> = self
             .0
             .graphs
-            .inspect(|routes| routes.iter().map(|(_, g)| g.clone()).collect());
+            .inspect(|routes| routes.values().cloned().collect());
         for graph in graphs {
             graph.retire();
         }

@@ -38,7 +38,7 @@ impl Delivery {
         }
         let notify = match ring.push(item) {
             Ok(notify) => notify,
-            Err(()) => {
+            Err(_) => {
                 self.spill.extend_from_slice(&item.to_le_bytes());
                 ring.mark_spilled()
             }
@@ -68,10 +68,7 @@ impl Delivery {
 impl trames_wayland::device::Events for Interrupt {
     fn supports_completion(&self) -> bool {
         let state = self.0.lock().unwrap();
-        state
-            .as_ref()
-            .and_then(Delivery::active_ring)
-            .is_some()
+        state.as_ref().and_then(Delivery::active_ring).is_some()
     }
     fn post(&self, token: u64) {
         let mut state = self.0.lock().unwrap();
@@ -276,7 +273,11 @@ impl GuestRam for Ram {
         let Ok(start) = usize::try_from(offset) else {
             return false;
         };
-        if start < self.floor || start.checked_add(dst.len()).is_none_or(|end| end > self.size) {
+        if start < self.floor
+            || start
+                .checked_add(dst.len())
+                .is_none_or(|end| end > self.size)
+        {
             return false;
         }
         let guard = self.base.read().unwrap();
@@ -296,7 +297,11 @@ impl GuestRam for Ram {
         let Ok(start) = usize::try_from(offset) else {
             return false;
         };
-        if start < self.floor || start.checked_add(src.len()).is_none_or(|end| end > self.size) {
+        if start < self.floor
+            || start
+                .checked_add(src.len())
+                .is_none_or(|end| end > self.size)
+        {
             return false;
         }
         let guard = self.base.read().unwrap();

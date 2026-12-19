@@ -571,7 +571,7 @@ pub(super) struct Job<C: Cpu> {
     /// Guest code reached this exit during a bounded exclusive-mm window.
     /// Its syscall/native/fault handling still belongs to normal dispatch.
     pub pending_cpu: Option<SliceOutcome>,
-    pub pending_entry: Option<Box<crate::profile::PendingEntry>>,
+    pub pending_entry: crate::profile::PendingSlot<crate::PendingEntry>,
     pub pending_accounted: bool,
     /// A filtered syscall entry may defer before effects. Carry its
     /// decision to the owner instead of evaluating the same BPF entry twice.
@@ -3092,7 +3092,7 @@ impl<C: Cpu> Epoch<C> {
     pub fn source_lifecycle(&self) -> bool {
         self.lifecycle.get().is_some()
     }
-    #[cfg(test)]
+    #[cfg(all(test, trames_interpreter_conformance))]
     pub fn drain(&self) -> Vec<Done<C>> {
         let mut results = Vec::new();
         self.drain_into(|done| results.push(done));

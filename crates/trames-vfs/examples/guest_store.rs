@@ -3,6 +3,7 @@
 //! VFS owns the existing v4 lock, recovery, quota, objects and journal.
 #![recursion_limit = "512"]
 extern crate alloc;
+use std::panic::catch_unwind;
 #[path = "../../../guest/common/store_abi.rs"]
 mod abi;
 use abi::*;
@@ -70,7 +71,7 @@ impl Store {
         let cold = !fs.disk_child_names(directory, &[], 1)?.is_empty();
         let files = Vec::new();
         let mut nonce = [0; 8];
-        getrandom::fill(&mut nonce).map_err(|_| Errno(5))?;
+        trames_shared::entropy::fill(&mut nonce).map_err(|_| Errno(5))?;
         let epoch = u64::from_le_bytes(nonce).max(1);
         ram[COMPLETION..COMPLETION + 16].fill(0);
         ram[CONTROL..CONTROL + 8].copy_from_slice(&VERSION.to_le_bytes());
@@ -830,7 +831,7 @@ mod tests {
     impl Temp {
         fn new() -> Self {
             let mut tag = [0; 8];
-            getrandom::fill(&mut tag).unwrap();
+            trames_shared::entropy::fill(&mut tag).unwrap();
             let path =
                 std::env::temp_dir().join(format!("trames-object-{:x}", u64::from_le_bytes(tag)));
             std::fs::create_dir(&path).unwrap();

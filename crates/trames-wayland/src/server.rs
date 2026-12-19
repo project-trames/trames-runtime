@@ -205,8 +205,7 @@ impl Server {
                     read,
                     receiver,
                     output,
-                    notifications,
-                    commands,
+                    (notifications, commands),
                     resource_wake,
                     poll,
                 )
@@ -419,8 +418,7 @@ fn run(
     mut wake: UnixStream,
     receiver: mpsc::Receiver<Command>,
     output: Arc<Mutex<Snapshot>>,
-    changes: Arc<trames_shared::Readiness>,
-    command_space: Arc<trames_shared::Readiness>,
+    (changes, command_space): (Arc<trames_shared::Readiness>, Arc<trames_shared::Readiness>),
     resource_wake: Arc<dyn trames_shared::IoWake>,
     watches: Arc<crate::device::Watches>,
 ) {

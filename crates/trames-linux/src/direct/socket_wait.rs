@@ -883,7 +883,7 @@ impl DirectSyscalls {
         memory: &mut impl CpuMemory,
         pid: u32,
         target: &Weak<dyn IoWake>,
-    ) -> Result<(RetainedSocket, Result<u64, Errno>), IoAttempt> {
+    ) -> core::ops::ControlFlow<IoAttempt, (RetainedSocket, Result<u64, Errno>)> {
         #[cfg(target_os = "none")]
         let attempt = if let Some(turn) = call.turn() {
             let signal = IoSignal::new(pid, target.clone());
@@ -891,7 +891,7 @@ impl DirectSyscalls {
                 Ok(result) => result,
                 Err(binding) => {
                     let pending = self.socket_pending(call, signal, target);
-                    return Err(admission::blocked(pending, binding));
+                    return core::ops::ControlFlow::Break(admission::blocked(pending, binding));
                 }
             }
         } else {
@@ -900,12 +900,12 @@ impl DirectSyscalls {
         #[cfg(not(target_os = "none"))]
         let attempt = call.attempt(memory, self.paths.as_ref());
         let Some(result) = attempt else {
-            return Err(self.socket_path_work(call, memory, pid, target));
+            return core::ops::ControlFlow::Break(self.socket_path_work(call, memory, pid, target));
         };
         if let Some(fault) = call.take_fault() {
-            return Err(self.park_socket_page(call, fault, pid, target));
+            return core::ops::ControlFlow::Break(self.park_socket_page(call, fault, pid, target));
         }
-        Ok((call, result))
+        core::ops::ControlFlow::Continue((call, result))
     }
     pub fn start_retained_socket(
         &self,
@@ -915,8 +915,8 @@ impl DirectSyscalls {
         target: &Weak<dyn IoWake>,
     ) -> IoAttempt {
         let (call, result) = match self.first_socket_attempt(call, memory, pid, target) {
-            Ok(done) => done,
-            Err(attempt) => return attempt,
+            core::ops::ControlFlow::Continue(done) => done,
+            core::ops::ControlFlow::Break(attempt) => return attempt,
         };
         if call.pipe_signal() {
             return IoAttempt::SocketCheckpoint(call);
@@ -1120,8 +1120,8 @@ impl DirectSyscalls {
         target: &Weak<dyn IoWake>,
     ) -> IoAttempt {
         let (call, result) = match self.first_socket_attempt(call, memory, pid, target) {
-            Ok(done) => done,
-            Err(attempt) => return attempt,
+            core::ops::ControlFlow::Continue(done) => done,
+            core::ops::ControlFlow::Break(attempt) => return attempt,
         };
         if !call.waits(&result) {
             return self.finish_socket_attempt(call, result, memory, pid, target);

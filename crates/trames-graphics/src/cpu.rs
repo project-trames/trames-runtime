@@ -119,7 +119,8 @@ impl Plane {
             #[cfg(not(target_os = "none"))]
             let page = {
                 let slot = &mut cache[(offset / PAGE_SIZE) as usize];
-                let page = slot.upgrade().unwrap_or_else(|| {
+
+                slot.upgrade().unwrap_or_else(|| {
                     // SAFETY: the native allocation and plane geometry were checked
                     // at adoption; all aliases use this one canonical page cache.
                     let page = if let Some(mapping) = &self.mapping {
@@ -139,8 +140,7 @@ impl Plane {
                     };
                     *slot = Arc::downgrade(&page);
                     page
-                });
-                page
+                })
             };
             result.push(Arc::new(Page {
                 plane: self.clone(),

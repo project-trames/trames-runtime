@@ -13,7 +13,7 @@ parser.add_argument('--amd64', type=Path, required=True)
 parser.add_argument('--out', type=Path, required=True)
 args = parser.parse_args()
 report = {}
-for arch, root, size in [('arm', args.arm, 0), ('amd64', args.amd64, 8)]:
+for arch, root, size in [('arm', args.arm, 8), ('amd64', args.amd64, 8)]:
     files = list(root.rglob('session_profile_codegen-*.ll'))
     assert files, arch
     artifact = max(files, key=lambda p: p.stat().st_mtime)
@@ -36,4 +36,4 @@ for arch, root, size in [('arm', args.arm, 0), ('amd64', args.amd64, 8)]:
     report[arch] = {'sha256': hashlib.sha256(artifact.read_bytes()).hexdigest(),
                     'context_bytes': size, 'user_factory_verified': True}
 args.out.write_text(json.dumps(report, indent=2) + '\n')
-print('Actual Session factory: ARM aliases direct read with ZST; amd64 retains native pointer rules.')
+print('Actual Session factory: ARM aliases direct read with one pending pointer; amd64 retains native pointer rules.')

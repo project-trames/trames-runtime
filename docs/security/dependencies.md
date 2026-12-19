@@ -118,11 +118,14 @@ that every entry is linked into each product. Project-owned packages are exclude
 | polling | 3.11.0 | Apache-2.0 OR MIT | MIT | Main |
 | portable-atomic | 1.15.0 | Apache-2.0 OR MIT | MIT | Auxiliary only |
 | portable-atomic-util | 0.2.7 | Apache-2.0 OR MIT | MIT | Auxiliary only |
+| ppv-lite86 | 0.2.21 | MIT OR Apache-2.0 | MIT | Main |
 | proc-macro2 | 1.0.107 | MIT OR Apache-2.0 | MIT | Main |
 | quick-xml | 0.41.0 | MIT | MIT | Main |
 | quote | 1.0.47 | MIT OR Apache-2.0 | MIT | Main |
 | r-efi | 5.3.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | MIT | Main |
 | r-efi | 6.0.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | MIT | Main |
+| rand_chacha | 0.3.1 | MIT OR Apache-2.0 | MIT | Main |
+| rand_core | 0.6.4 | MIT OR Apache-2.0 | MIT | Main |
 | raw-window-handle | 0.5.2 | MIT OR Apache-2.0 OR Zlib | MIT | Auxiliary only |
 | raw-window-handle | 0.6.2 | MIT OR Apache-2.0 OR Zlib | MIT | Auxiliary only |
 | redox_syscall | 0.5.18 | MIT | MIT | Main |

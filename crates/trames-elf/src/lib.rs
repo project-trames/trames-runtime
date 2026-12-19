@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Statically selected ELF64 loading; the guest interpreter performs dynamic relocation.
 #![no_std]
+#![cfg_attr(test, recursion_limit = "512")]
 extern crate alloc;
 use alloc::vec::Vec;
 #[cfg(test)]

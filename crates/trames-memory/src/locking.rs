@@ -57,7 +57,10 @@ impl LocksInner {
 pub(super) struct Locks(Arc<LocksInner>);
 impl Locks {
     fn read<T: Default>(&self, f: impl FnOnce(&LockedRanges) -> T) -> T {
-        self.0.ranges.get().map_or_else(T::default, |s| f(&s.read()))
+        self.0
+            .ranges
+            .get()
+            .map_or_else(T::default, |s| f(&s.read()))
     }
     pub(super) fn overlaps(&self, start: u64, end: u64) -> bool {
         if !self.0.may_overlap(start, end) {
@@ -152,11 +155,7 @@ impl Memory {
         if let Some(s) = &self.shared {
             return s.borrow().lock_mode_at(address);
         }
-        if !self
-            .locks
-            .0
-            .may_overlap(address, address.saturating_add(1))
-        {
+        if !self.locks.0.may_overlap(address, address.saturating_add(1)) {
             return None;
         }
         self.locks.read(|r| {

@@ -39,6 +39,15 @@ mod gpu;
 mod proc_views;
 mod process;
 mod profile;
+/// A task can be suspended inside at most one accepted syscall. The
+/// ordinary resident path does not allocate a continuation.
+pub(crate) enum PendingEntry {
+    Futex(crate::futex_entry::Call),
+    Sleep(trames_kernel::clock::sleep::Sleep),
+    #[cfg(feature = "guest-amd64")]
+    ArchPrctl(trames_kernel::x86_64::ArchPrctl),
+}
+
 mod retired_memory;
 mod run_queue;
 mod signal_actions;

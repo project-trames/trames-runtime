@@ -4,11 +4,10 @@
 //! platforms recognize this optional private-store extension. Old readers
 //! reject the extra root directory rather than exposing bytes beyond EOF.
 use super::*;
+use alloc::collections::BTreeMap;
+use core::sync::atomic::AtomicU64;
 use provider::ObjectIo;
-use std::{
-    collections::BTreeMap,
-    sync::{atomic::AtomicU64, RwLock},
-};
+use std::sync::RwLock;
 use trames_platform::fs::FileExt;
 
 pub(super) const DIR: &str = "reservations-v1";

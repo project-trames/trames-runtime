@@ -187,7 +187,9 @@ impl Memory {
             }
             let set_changed = deltas.iter().any(|(&id, &(_, delta))| {
                 let old_count = cache.snapshot.backings.layouts.get(&id).map_or(0, |e| e.1);
-                let new_count = old_count.checked_add_signed(delta).expect("indexed layout count");
+                let new_count = old_count
+                    .checked_add_signed(delta)
+                    .expect("indexed layout count");
                 (old_count == 0) != (new_count == 0)
             });
             if !set_changed {
@@ -207,7 +209,10 @@ impl Memory {
                     continue;
                 }
                 if let Some(entry) = layouts.get_mut(&id) {
-                    let next = entry.1.checked_add_signed(delta).expect("indexed old layout");
+                    let next = entry
+                        .1
+                        .checked_add_signed(delta)
+                        .expect("indexed old layout");
                     if next == 0 {
                         layouts.remove(&id);
                     } else {

@@ -92,7 +92,7 @@ fn resource_tags_follow_last_accepted_io_on_completion_or_task_cancel() {
         if cancel {
             l.cancel_uring(&mut m, 7);
         } else {
-            for byte in [b'a', b'b'] {
+            for byte in *b"ab" {
                 l.vfs.write(writer, &[byte]).unwrap();
                 l.progress_uring(&mut m, 7);
                 if byte == b'a' {

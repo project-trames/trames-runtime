@@ -153,7 +153,7 @@ pub(super) struct Done<C: Cpu> {
     pub transfer: Option<Box<trames_linux::PendingIo>>,
     pub task: Option<crate::process::tasks::Handle<C>>,
     pub thread_exit: Option<i32>,
-    pub pending_entry: Option<Box<crate::profile::PendingEntry>>,
+    pub pending_entry: crate::profile::PendingSlot<crate::PendingEntry>,
     pub trace: crate::syscall_trace::Trace,
     pub fatal_fault: Option<crate::profile::CpuFault>,
     pub exit_groups: Vec<Arc<trames_kernel::task_control::Group>>,

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! One accepted syscall dispatcher over the caller's actual CPU and memory.
 //! Both warm View execution and cold original-mm custody use this same body.
-use crate::profile::{Cpu, PendingEntry, SliceOutcome};
+use crate::profile::{Cpu, SliceOutcome};
 use crate::run_queue::{Epoch, Job, WaitState};
+use crate::PendingEntry;
 use alloc::sync::Arc;
 use core::time::Duration;
 use trames_memory::CpuMemory;
@@ -1909,7 +1910,7 @@ fn execute_user<C: Cpu>(
                 && snapshot.seccomp.mode() == 0
                 && matches!(crate::profile::number(&work.cpu), 215 | 222 | 226 | 233)
             {
-                if let Some(engine) = engine.as_deref_mut() {
+                if let Some(engine) = engine {
                     C::detach_user_mappings(engine);
                 }
             }

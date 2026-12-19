@@ -4,6 +4,9 @@
 //! thread, guest-wide pause, host mount or polling bus participates.
 pub(super) use super::groups::{Group, Groups};
 use super::*;
+
+type SlaveMount = (MountNamespace, Arc<Mount>, Option<u64>);
+
 use alloc::collections::BTreeSet;
 use trames_kernel_files::mount::propagation::{Change, REC};
 use trames_shared::state::Slot;
@@ -199,22 +202,24 @@ impl Vfs {
             u64,
             Vec<(MountNamespace, Arc<Mount>)>,
         > = trames_shared::collections::HashMap::default();
-        let mut by_master: trames_shared::collections::HashMap<
-            u64,
-            Vec<(MountNamespace, Arc<Mount>, Option<u64>)>,
-        > = trames_shared::collections::HashMap::default();
+        let mut by_master: trames_shared::collections::HashMap<u64, Vec<SlaveMount>> =
+            trames_shared::collections::HashMap::default();
         for ns in &namespaces {
             for mount in &ns.0.borrow().mounts {
                 let state = mount.propagation();
                 let shared_id = state.shared.as_ref().map(|g| g.id);
                 if let Some(id) = shared_id {
-                    by_shared.entry(id).or_default().push((ns.clone(), mount.clone()));
+                    by_shared
+                        .entry(id)
+                        .or_default()
+                        .push((ns.clone(), mount.clone()));
                 }
                 if let Some(master) = state.master.as_ref() {
-                    by_master
-                        .entry(master.id)
-                        .or_default()
-                        .push((ns.clone(), mount.clone(), shared_id));
+                    by_master.entry(master.id).or_default().push((
+                        ns.clone(),
+                        mount.clone(),
+                        shared_id,
+                    ));
                 }
             }
         }
@@ -532,10 +537,8 @@ impl Vfs {
                 u64,
                 Vec<(MountNamespace, Arc<Mount>)>,
             > = trames_shared::collections::HashMap::default();
-            let mut by_master: trames_shared::collections::HashMap<
-                u64,
-                Vec<(MountNamespace, Arc<Mount>, Option<u64>)>,
-            > = trames_shared::collections::HashMap::default();
+            let mut by_master: trames_shared::collections::HashMap<u64, Vec<SlaveMount>> =
+                trames_shared::collections::HashMap::default();
             let mut child_index: trames_shared::collections::HashMap<
                 (u64, u64, usize),
                 Arc<Mount>,
@@ -552,10 +555,11 @@ impl Vfs {
                             .push((peer_ns.clone(), mount.clone()));
                     }
                     if let Some(master) = state.master.as_ref() {
-                        by_master
-                            .entry(master.id)
-                            .or_default()
-                            .push((peer_ns.clone(), mount.clone(), shared_id));
+                        by_master.entry(master.id).or_default().push((
+                            peer_ns.clone(),
+                            mount.clone(),
+                            shared_id,
+                        ));
                     }
                     if let Some(att) = mount.parent.borrow().as_ref() {
                         child_index.insert(

@@ -479,11 +479,12 @@ impl Prepared {
             } => loop {
                 let offset = self.progress.offset();
                 let chunk_len = (*length - offset).min(crate::MAX_WRITE);
-                let gathered =
-                    match gather_stream_chunk(source, *length, memory, offset, chunk_len, scratch) {
-                        Ok(n) => n,
-                        Err(e) => return self.progress.failed(NetError(e.0)).map_err(net),
-                    };
+                let gathered = match gather_stream_chunk(
+                    source, *length, memory, offset, chunk_len, scratch,
+                ) {
+                    Ok(n) => n,
+                    Err(e) => return self.progress.failed(NetError(e.0)).map_err(net),
+                };
                 let sent = match send(&scratch[..gathered], self.progress.flags(), None) {
                     Ok(n) => n,
                     Err(e) => return self.progress.failed(NetError(e.0)).map_err(net),

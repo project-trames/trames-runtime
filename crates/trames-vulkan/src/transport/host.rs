@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 use crate::{Backend, Budget, Context, Invocation, JobSubscription};
-use std::{
-    collections::BTreeMap,
-    sync::{
-        atomic::{AtomicU64, AtomicU8, Ordering},
-        Arc, Mutex, Weak,
-    },
-};
+use alloc::{collections::BTreeMap, sync::Arc, sync::Weak};
+use core::{sync::atomic::AtomicU64, sync::atomic::AtomicU8, sync::atomic::Ordering};
+use std::sync::Mutex;
 use trames_memory::{Access, CpuMemory, MemoryError, ADDRESS_LIMIT};
 use trames_shared::time::Instant;
 use trames_shared::{IoSignal, IoWake};
@@ -105,10 +101,10 @@ impl CpuMemory for Image<'_> {
             _ => Err(MemoryError::InvalidRange),
         }
     }
-    fn check_translation(&self, address: u64) -> std::result::Result<(), MemoryError> {
+    fn check_translation(&self, address: u64) -> core::result::Result<(), MemoryError> {
         Err(MemoryError::Unmapped(address))
     }
-    fn fetch_u32(&self, _: u64) -> std::result::Result<u32, MemoryError> {
+    fn fetch_u32(&self, _: u64) -> core::result::Result<u32, MemoryError> {
         Err(MemoryError::InvalidRange)
     }
     fn instruction_identity(&self) -> (u64, u64, u64) {
@@ -117,7 +113,7 @@ impl CpuMemory for Image<'_> {
     fn instruction_page_identity(
         &self,
         _: u64,
-    ) -> std::result::Result<(u64, u64, u64), MemoryError> {
+    ) -> core::result::Result<(u64, u64, u64), MemoryError> {
         Err(MemoryError::InvalidRange)
     }
     fn atomic_update<T>(
@@ -125,10 +121,10 @@ impl CpuMemory for Image<'_> {
         _: u64,
         _: usize,
         _: impl FnOnce(&mut [u8]) -> (T, bool),
-    ) -> std::result::Result<T, MemoryError> {
+    ) -> core::result::Result<T, MemoryError> {
         Err(MemoryError::InvalidRange)
     }
-    fn exclusive_read(&mut self, _: u64, _: &mut [u8]) -> std::result::Result<u128, MemoryError> {
+    fn exclusive_read(&mut self, _: u64, _: &mut [u8]) -> core::result::Result<u128, MemoryError> {
         Err(MemoryError::InvalidRange)
     }
     fn exclusive_write(
@@ -136,7 +132,7 @@ impl CpuMemory for Image<'_> {
         _: u64,
         _: &[u8],
         _: Option<u128>,
-    ) -> std::result::Result<bool, MemoryError> {
+    ) -> core::result::Result<bool, MemoryError> {
         Err(MemoryError::InvalidRange)
     }
 }
@@ -420,7 +416,7 @@ impl Service {
                 p.status = RECEIVING;
                 return;
             }
-            let input = std::mem::take(&mut lane.bytes);
+            let input = core::mem::take(&mut lane.bytes);
             lane.header = None;
             self.dispatch(p, &input, &mut output);
         } else {
@@ -886,7 +882,7 @@ mod tests {
         fn post(&self, token: u64) {
             self.0.lock().unwrap().push(token);
         }
-        fn overflow(&self, out: &mut Vec<u8>) -> std::io::Result<()> {
+        fn overflow(&self, out: &mut Vec<u8>) -> trames_shared::io::Result<()> {
             for token in self.0.lock().unwrap().drain(..) {
                 out.extend_from_slice(&token.to_le_bytes());
             }

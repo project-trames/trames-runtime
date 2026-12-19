@@ -135,7 +135,10 @@ mod tests {
         assert!(b.is_empty());
         assert_eq!(word(&combined, 0), Some(2));
         let (item1, rest) = next_batch_item(&combined[8..]).unwrap();
-        assert_eq!((item1.op, item1.args, item1.payload), (50, a1, &b"abcd"[..]));
+        assert_eq!(
+            (item1.op, item1.args, item1.payload),
+            (50, a1, &b"abcd"[..])
+        );
         let (item2, tail) = next_batch_item(rest).unwrap();
         assert_eq!(
             (item2.op, item2.args, item2.payload, tail),
@@ -165,7 +168,9 @@ mod tests {
 
     #[test]
     fn batchable_allowlist_excludes_barriers_and_capabilities() {
-        for allowed in [12, 15, 16, 18, 33, 38, 39, 40, 41, 46, 49, 50, 53, 63, 219, 250, 276, 277] {
+        for allowed in [
+            12, 15, 16, 18, 33, 38, 39, 40, 41, 46, 49, 50, 53, 63, 219, 250, 276, 277,
+        ] {
             assert!(batchable_prefix(allowed), "op {allowed} should be allowed");
         }
         let mut client_buf = [0u64; 16];

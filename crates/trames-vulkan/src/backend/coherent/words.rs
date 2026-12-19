@@ -382,7 +382,9 @@ mod tests {
 
     #[test]
     fn read_native_chunk_preserves_unaligned_spans_and_all_lengths() {
-        let src: Vec<u8> = (0..4128).map(|i| (i as u8).wrapping_mul(37).wrapping_add(11)).collect();
+        let src: Vec<u8> = (0..4128)
+            .map(|i| (i as u8).wrapping_mul(37).wrapping_add(11))
+            .collect();
         for offset in 0..17usize {
             for len in [0usize, 1, 7, 8, 15, 16, 17, 31, 32, 63, 64, 129, 4096] {
                 let mut dst = vec![0xaa; len];

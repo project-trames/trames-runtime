@@ -2081,10 +2081,7 @@ impl Vfs {
                     trames_shared::collections::HashMap::default();
                 for child in &ns.0.borrow().mounts {
                     if let Some(a) = child.parent.borrow().as_ref() {
-                        children
-                            .entry(a.parent.id)
-                            .or_default()
-                            .push(child.clone());
+                        children.entry(a.parent.id).or_default().push(child.clone());
                     }
                 }
                 let mut queue = Vec::new();
@@ -3725,7 +3722,7 @@ mod boundary_tests {
         v.mount(Some(b"/a/sub"), b"/a/sub", None, 4096, None)
             .unwrap();
         v.mount(None, b"/a/sub", None, 1 << 20, None).unwrap();
-        let start = std::time::Instant::now();
+        let start = trames_shared::time::Instant::now();
         let mut steps = 0;
         loop {
             match v.mount(Some(b"/a/sub"), b"/a/sub", None, 4096, None) {
@@ -3733,7 +3730,10 @@ mod boundary_tests {
                 Err(Errno(28)) => break,
                 Err(other) => panic!("unexpected mount error at step {steps}: {other:?}"),
             }
-            assert!(steps < 32, "expected exponential doubling to hit 100k limit");
+            assert!(
+                steps < 32,
+                "expected exponential doubling to hit 100k limit"
+            );
         }
         assert!(steps >= 15);
         let fd = v.open_at(AT_FDCWD, b"/proc/self/mountinfo", 0, 0).unwrap();

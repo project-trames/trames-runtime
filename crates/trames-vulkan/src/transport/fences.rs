@@ -102,11 +102,7 @@ impl Facts {
         self.flags & FENCE_FACTS != 0 && self.device(device).is_some_and(|d| d.readable())
     }
     pub(super) fn can_batch_destroy(&self, device: u64, fence: u64) -> bool {
-        self.flags & FENCE_FACTS != 0
-            && self
-                .device(device)
-                .and_then(|d| d.get(fence))
-                .is_some()
+        self.flags & FENCE_FACTS != 0 && self.device(device).and_then(|d| d.get(fence)).is_some()
     }
     pub(super) fn defer_destroy(&self, device: u64, fence: u64) {
         if let Some(device) = self.device(device) {
@@ -434,7 +430,14 @@ mod tests {
         let old_targets = f.begin(201, &args(&[42, 0x1000, 1, 1]), &array(&[10]));
         f.defer_reset(&args(&[42, 10]), &[]);
         assert_eq!(f.local(51, &args(&[42, 10]), &[]), Some(1));
-        f.response((201, &args(&[42, 0x1000, 1, 1])), &reply(42), &[], &[], &old_targets, true);
+        f.response(
+            (201, &args(&[42, 0x1000, 1, 1])),
+            &reply(42),
+            &[],
+            &[],
+            &old_targets,
+            true,
+        );
         assert_eq!(f.local(51, &args(&[42, 10]), &[]), Some(1));
 
         // Deferred destroy removes local status so queries flush to monitor.

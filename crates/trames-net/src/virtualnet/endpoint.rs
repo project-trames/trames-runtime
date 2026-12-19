@@ -3,9 +3,9 @@
 //! fabric node. No guest fd, pointer or socket registry crosses the link.
 use super::*;
 use crate::ethernet::{Frame, Mac};
-use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use trames_platform::fd::{AsFd, BorrowedFd};
+use trames_shared::io::{self, Read, Write};
 
 const ROUTER: Mac = [2, 0x54, 0x72, 0x61, 0, 1];
 const FRAME: usize = packet::MTU + 14;

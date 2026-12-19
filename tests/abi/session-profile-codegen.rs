@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Compile the actual private Session adapter, independently for each profile.
 #![allow(dead_code)]
+extern crate alloc;
 pub use trames_session::{RuntimeError, RuntimeOptions};
 #[path = "../../crates/trames-session/src/profile.rs"]
 mod profile;
@@ -25,7 +26,7 @@ pub fn baseline_session_user_read(
 }
 #[no_mangle]
 pub fn session_context_bytes() -> usize {
-    std::mem::size_of::<profile::ContextCalls>()
+    std::mem::size_of::<profile::PendingSlot<trames_kernel::clock::sleep::Sleep>>()
 }
 #[no_mangle]
 pub fn session_native_wire(number: u32) -> bool {

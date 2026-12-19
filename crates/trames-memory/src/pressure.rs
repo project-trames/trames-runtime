@@ -500,8 +500,8 @@ impl MemoryPressure {
     fn scans(&self) -> Vec<Arc<MmControl>> {
         let reports: Vec<_> = self.reports.inspect(|reports| {
             reports
-                .iter()
-                .filter_map(|(_, report)| report.upgrade())
+                .values()
+                .filter_map(|report| report.upgrade())
                 .map(MemoryReport)
                 .collect()
         });
