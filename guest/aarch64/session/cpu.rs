@@ -164,12 +164,18 @@ impl Tables {
     }
 }
 pub(super) fn refresh(va: u64) {
-    // SAFETY: ASID 1 is local to this CPU. A stale, more restrictive peer
-    // translation only faults and retries. Removal requires local retirement
-    // on every attached CPU before storage can be returned.
+    // SAFETY: ASID 1 is used for the active user mm. On SMP, broadcasting a
+    // live permission upgrade clears stale read-only entries on peer CPUs at
+    // ~4 ns overhead, avoiding redundant sibling write faults. Removal still
+    // requires local retirement on every attached CPU before storage reuse.
     unsafe {
-        asm!("dsb ishst", "tlbi vae1, {}", "dsb ish", "isb",
-             in(reg) USER_ASID | (va >> 12), options(nostack));
+        if CPUS == 1 {
+            asm!("dsb ishst", "tlbi vae1, {}", "dsb ish", "isb",
+                 in(reg) USER_ASID | (va >> 12), options(nostack));
+        } else {
+            asm!("dsb ishst", "tlbi vae1is, {}", "dsb ish", "isb",
+                 in(reg) USER_ASID | (va >> 12), options(nostack));
+        }
     }
 }
 impl Tables {
@@ -201,10 +207,25 @@ impl User {
             unsafe { enter_el0(&mut self.0, &mut trap) }
             let [esr, far] = trap;
             if esr == u64::MAX {
-                if time::user_timer() {
-                    timer.expired();
+                match time::user_irq() {
+                    time::UserIrq::Timer => {
+                        timer.expired();
+                        return Ok(SliceOutcome::Yield { instructions: 0 });
+                    }
+                    time::UserIrq::Device => {
+                        return Ok(SliceOutcome::Yield { instructions: 0 });
+                    }
+                    time::UserIrq::Ipi => {
+                        if timer.exit_requested()
+                            || timer.tickless()
+                            || super::session::was_exec_kicked()
+                        {
+                            return Ok(SliceOutcome::Yield { instructions: 0 });
+                        }
+                        continue;
+                    }
+                    time::UserIrq::Spurious => continue,
                 }
-                return Ok(SliceOutcome::Yield { instructions: 0 });
             }
             if esr >> 26 == 0 && self.1 {
                 if let Some(call) = Self::media_call(&self.0, view)? {

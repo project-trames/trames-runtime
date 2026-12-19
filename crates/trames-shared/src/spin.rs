@@ -184,6 +184,23 @@ impl Idle {
         self.0.fetch_or(Self::PENDING, AcqRel) == Self::WAITING
     }
 
+    #[inline]
+    pub fn has_pending(&self) -> bool {
+        self.0.load(Acquire) & Self::PENDING != 0
+    }
+
+    /// Wait with an optional bounded adaptive poll before arming `WAITING` and
+    /// entering architectural sleep. If `poll` observes `PENDING` before
+    /// `WAITING` is set, the producer skips the hardware IPI and this CPU
+    /// skips `WFI`/`HLT` altogether.
+    #[must_use]
+    pub fn wait_with_poll(&self, poll: impl FnOnce(&Self) -> bool, sleep: impl FnOnce()) -> bool {
+        if self.has_pending() || poll(self) {
+            return self.0.swap(0, Acquire) & Self::PENDING != 0;
+        }
+        self.wait(sleep)
+    }
+
     /// Enter with interrupts masked, after finding no work. The architecture
     /// must atomically enable interrupts and sleep (or observe an interrupt
     /// already pending), then restore the mask. No object guard spans this

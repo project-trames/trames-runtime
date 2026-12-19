@@ -31,6 +31,16 @@ pub trait CpuEvents: Send + Sync {
     fn current(&self) -> usize;
     fn interrupt(&self, cpu: usize);
     fn sleep(&self, deadline: Option<Instant>, reason: IdleReason);
+    /// Optional bounded adaptive poll before entering architectural idle.
+    /// Returns `true` if `ready()` became true within the poll budget.
+    fn poll_idle(
+        &self,
+        _deadline: Option<Instant>,
+        _reason: IdleReason,
+        _ready: &dyn Fn() -> bool,
+    ) -> bool {
+        false
+    }
 }
 type Work = Box<dyn FnOnce() + Send>;
 type Jobs = Records<Slot<Option<Work>>>;
@@ -164,10 +174,14 @@ impl Driver {
         &self.resident.lanes[self.cpu]
     }
     fn idle(&self, deadline: Option<Instant>, reason: IdleReason) {
-        let _ = self
-            .lane()
-            .idle
-            .wait(|| self.resident.events.sleep(deadline, reason));
+        let _ = self.lane().idle.wait_with_poll(
+            |idle| {
+                self.resident
+                    .events
+                    .poll_idle(deadline, reason, &|| idle.has_pending())
+            },
+            || self.resident.events.sleep(deadline, reason),
+        );
     }
     fn run(&self, device: bool) -> bool {
         if self.in_device.load(Relaxed) || (!device && self.in_turn.load(Relaxed)) {

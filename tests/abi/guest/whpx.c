@@ -266,15 +266,24 @@ int main(int argc, char **argv) {
         fputs("WHPX lacks AVX state\n", stderr);
         return 2;
     }
-    if (session) ((UINT64 *)ram)[0x100000 / 8 + 110] = (UINT64)avx;
     WHV_PARTITION_HANDLE vm;
     UINT32 count = session ? session_cpus : (((UINT64 *)ram)[0x11f048 / 8] ? 2u : 1u);
     CHECK(WHvCreatePartition(&vm));
     CHECK(WHvSetPartitionProperty(vm, WHvPartitionPropertyCodeProcessorCount,
                                   &count, sizeof(count)));
-    WHV_X64_LOCAL_APIC_EMULATION_MODE apic = WHvX64LocalApicEmulationModeXApic;
-    CHECK(WHvSetPartitionProperty(vm, WHvPartitionPropertyCodeLocalApicEmulationMode,
-                                  &apic, sizeof(apic)));
+    UINT64 x2apic_cap = 0;
+    WHV_X64_LOCAL_APIC_EMULATION_MODE apic =
+        session ? WHvX64LocalApicEmulationModeX2Apic : WHvX64LocalApicEmulationModeXApic;
+    HRESULT apic_hr = WHvSetPartitionProperty(
+        vm, WHvPartitionPropertyCodeLocalApicEmulationMode, &apic, sizeof(apic));
+    if (session && SUCCEEDED(apic_hr)) {
+        x2apic_cap = 2;
+    } else {
+        apic = WHvX64LocalApicEmulationModeXApic;
+        CHECK(WHvSetPartitionProperty(vm, WHvPartitionPropertyCodeLocalApicEmulationMode,
+                                      &apic, sizeof(apic)));
+    }
+    if (session) ((UINT64 *)ram)[0x100000 / 8 + 110] = (UINT64)avx | x2apic_cap;
     CHECK(WHvSetupPartition(vm));
     UINT64 interrupt_hz = 0;
     UINT32 bytes = 0;
@@ -396,6 +405,37 @@ int main(int argc, char **argv) {
         end = sample();
         report(ram, start, end);
         report_extent(&provider);
+    }
+    if (session && ((const uint64_t *)((const unsigned char *)ram + 0x100000))[116] ==
+                       UINT64_C(0x5452414d45585431)) {
+        for (UINT32 i = 0; i < count; ++i) {
+            WHV_PROCESSOR_INTERCEPT_COUNTERS ic = {0};
+            WHV_PROCESSOR_APIC_COUNTERS ac = {0};
+            UINT32 written = 0;
+            if (SUCCEEDED(WHvGetVirtualProcessorCounters(
+                    vm, i, WHvProcessorCounterSetIntercepts, &ic, sizeof(ic), &written))) {
+                printf("WHPX_INTERCEPT cpu=%u msr=%llu io=%llu hlt=%llu cpuid=%llu "
+                       "gpa_fault=%llu other=%llu\n",
+                       i,
+                       (unsigned long long)ic.MsrAccesses.Count,
+                       (unsigned long long)ic.IoInstructions.Count,
+                       (unsigned long long)ic.HaltInstructions.Count,
+                       (unsigned long long)ic.CpuidInstructions.Count,
+                       (unsigned long long)ic.PageInvalidations.Count,
+                       (unsigned long long)ic.OtherIntercepts.Count);
+            }
+            if (SUCCEEDED(WHvGetVirtualProcessorCounters(
+                    vm, i, WHvProcessorCounterSetApic, &ac, sizeof(ac), &written))) {
+                printf("WHPX_APIC cpu=%u mmio=%llu eoi=%llu tpr=%llu send_ipi=%llu "
+                       "self_ipi=%llu\n",
+                       i,
+                       (unsigned long long)ac.MmioAccessCount,
+                       (unsigned long long)ac.EoiAccessCount,
+                       (unsigned long long)ac.TprAccessCount,
+                       (unsigned long long)ac.SentIpiCount,
+                       (unsigned long long)ac.SelfIpiCount);
+            }
+        }
     }
     for (UINT32 i = 0; i < count; ++i) {
         CHECK(WHvDeleteVirtualProcessor(vm, i));

@@ -26,6 +26,12 @@ pub trait MemoryPause {
     fn can_extend_slice(&self) -> bool {
         false
     }
+    /// Earliest global scheduler/timer/protocol deadline when no idle slot
+    /// is available to service it. Returns `None` when an idle slot owns
+    /// deadlines or no timed waiter exists.
+    fn maintenance_deadline(&self) -> Option<trames_shared::time::Instant> {
+        None
+    }
 }
 
 #[derive(Default, Clone, Copy, Debug)]
@@ -174,6 +180,10 @@ pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + '
     /// worker's existing pending bit is authoritative, including requests
     /// before CPU entry. Hosted engines bind per-assignment handles instead.
     const MAPPING_IPI: Option<fn(usize)> = None;
+    /// Optional lightweight kick when a running slot transitions from
+    /// uncontended to contended, allowing tickless-alone Guest CPUs to
+    /// omit the periodic quantum timer until another task needs the slot.
+    const PREEMPT_IPI: Option<fn(usize)> = None;
     fn bind_worker_pending(
         _engine: &mut Self::Engine,
         _pending: &alloc::sync::Arc<core::sync::atomic::AtomicBool>,
@@ -208,6 +218,14 @@ pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + '
         _: &mut Self::Engine,
     ) -> Result<Option<alloc::sync::Arc<dyn ExecutionInterrupt>>, CpuFault<A>> {
         Ok(None)
+    }
+    /// Optional pre-allocated per-slot interrupt handle for resident Guest
+    /// backends. Bound inline under the existing domain/control entry locks,
+    /// avoiding extra lock round-trips per task slice.
+    fn resident_interrupt(
+        _: &mut Self::Engine,
+    ) -> Option<alloc::sync::Arc<dyn ExecutionInterrupt>> {
+        None
     }
     /// Begin one worker assignment before binding its interrupt. A backend may
     /// retain a bounded execution budget across short syscall returns. Direct

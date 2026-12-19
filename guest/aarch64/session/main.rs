@@ -113,39 +113,73 @@ mod time {
         use core::sync::atomic::Ordering::Relaxed;
         let programmed = &session::local().timer;
         if programmed.load(Relaxed) != next {
+            if next == 0 {
+                session::exit_timer_cancel();
+            } else {
+                session::exit_timer_write();
+            }
             gic::program(next);
             programmed.store(next, Relaxed);
         }
     }
-    pub fn user_timer() -> bool {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum UserIrq {
+        Timer,
+        Ipi,
+        Device,
+        Spurious,
+    }
+    pub fn user_irq() -> UserIrq {
         wake(true)
     }
-    fn wake(user: bool) -> bool {
+    fn wake(user: bool) -> UserIrq {
         let id = gic::acknowledge();
-        arm(0);
         match id {
-            gic::TIMER => gic::complete(id),
+            gic::TIMER => {
+                arm(0);
+                session::exit_timer_fire();
+                session::exit_eoi();
+                gic::complete(id);
+                UserIrq::Timer
+            }
             gic::SGI => {
+                if !user {
+                    arm(0);
+                }
+                session::exit_ipi_recv();
+                session::exit_eoi();
                 gic::complete(id);
                 if user {
                     session::user_ipi();
                 }
+                UserIrq::Ipi
             }
             32 if session::devices_enabled() => {
+                arm(0);
+                session::exit_eoi();
                 gic::complete(id);
                 if user {
                     session::user_device();
                 }
                 session::device_interrupt();
+                UserIrq::Device
             }
-            1020..=1023 => (),
+            1020..=1023 => {
+                if !user {
+                    arm(0);
+                }
+                UserIrq::Spurious
+            }
             _ => finish(0xbada),
         }
-        id == gic::TIMER
     }
     pub fn sleep(at: u64) {
         arm(at);
+        #[cfg(session_exit_probe)]
+        let start = counter();
         gic::idle();
+        #[cfg(session_exit_probe)]
+        session::exit_idle_ticks(counter().saturating_sub(start));
         wake(false);
     }
     pub fn frequency() -> u64 {

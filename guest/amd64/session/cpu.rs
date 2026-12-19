@@ -24,7 +24,7 @@ pub const NAMES: &str = "fpu tsc msr pae cx8 cmov mmx fxsr sse sse2 syscall nx l
 // Set once by the monitor, before any vCPU is started. Older monitors
 // grant only the baseline, even on a machine with AVX instructions.
 fn avx() -> bool {
-    session::word(110) == 1
+    session::word(110) & 1 != 0
 }
 
 pub(super) fn media_selectors(state: &X86_64UserState) -> (u64, u64) {
@@ -147,12 +147,14 @@ unsafe extern "C" {
     fn enter_user(regs: *mut X86_64Registers, fp: *mut u8, trap: *mut [u64; 4], ymm: *mut u8);
 }
 fn base(msr: u32, value: u64) {
+    session::exit_msr_write();
     // SAFETY: only canonical task FS and parked user GS bases.
     unsafe {
         asm!("wrmsr",in("ecx")msr,in("eax")value as u32,in("edx")(value>>32) as u32,options(nostack))
     }
 }
 fn read_base(msr: u32) -> u64 {
+    session::exit_msr_read();
     let (lo, hi): (u32, u32);
     // SAFETY: only task FS and the user GS parked by SWAPGS.
     unsafe { asm!("rdmsr",in("ecx")msr,out("eax")lo,out("edx")hi,options(nostack)) }
@@ -275,9 +277,11 @@ impl User {
                     return Ok(SliceOutcome::Syscall { instructions: 0 });
                 }
                 64 => {
-                    time::wake();
-                    timer.expired();
-                    return Ok(SliceOutcome::Yield { instructions: 0 });
+                    if time::handle_user_timer() {
+                        timer.expired();
+                        return Ok(SliceOutcome::Yield { instructions: 0 });
+                    }
+                    continue;
                 }
                 66 => {
                     time::acknowledge();
@@ -288,9 +292,13 @@ impl User {
                 65 => {
                     // A wake racing the end of HLT can arrive in user mode.
                     // It is not a timer expiry. Preserve the current deadline.
+                    session::exit_ipi_recv();
                     time::acknowledge();
                     session::user_ipi();
-                    if timer.exit_requested() {
+                    if timer.exit_requested()
+                        || timer.tickless()
+                        || session::was_exec_kicked()
+                    {
                         return Ok(SliceOutcome::Yield { instructions: 0 });
                     }
                     continue;

@@ -28,23 +28,83 @@ const QUANTUM: Duration = Duration::from_nanos(trames_kernel::placement::FAIR_QU
 // every 16 ms even if all local scheduling checks permit continuation.
 const RESIDENCY: Duration = Duration::from_millis(16);
 
+struct CpuInterrupt {
+    cpu: usize,
+    exit: AtomicBool,
+}
+impl trames_engine::ExecutionInterrupt for CpuInterrupt {
+    fn request_exit(&self) {
+        self.exit.store(true, core::sync::atomic::Ordering::Release);
+        session::kick_user(self.cpu, false);
+    }
+    fn request_memory_exit(&self) {
+        self.exit.store(true, core::sync::atomic::Ordering::Release);
+        session::kick_user(self.cpu, true);
+    }
+}
+
 #[derive(Default)]
 pub struct Timer {
     assigned: bool,
     // The original execution lease owns this bit. Only the scheduler
     // clears it when admitting the next job on this resident worker.
     pending: Option<Arc<AtomicBool>>,
+    interrupt: Option<Arc<CpuInterrupt>>,
     quantum: Option<Instant>,
     deadline: Option<Instant>,
     end: Option<Instant>,
     expired: bool,
+    tickless: bool,
 }
 impl Timer {
     pub(crate) fn exit_requested(&self) -> bool {
-        self.assigned && self.pending.as_ref().is_some_and(|bit| bit.load(Relaxed))
+        self.assigned
+            && (self.pending.as_ref().is_some_and(|bit| bit.load(Relaxed))
+                || self
+                    .interrupt
+                    .as_ref()
+                    .is_some_and(|ir| ir.exit.load(core::sync::atomic::Ordering::Acquire)))
     }
-    fn arm(&mut self) {
+    pub(crate) fn tickless(&self) -> bool {
+        self.tickless
+    }
+    /// Prepare hardware timer and publish user-execution state before user entry.
+    /// Returns `false` if an asynchronous exit request was already observed.
+    fn arm(&mut self, precise: bool, pause: Option<&dyn trames_engine::MemoryPause>) -> bool {
         self.expired = false;
+        #[cfg(session_register_probe)]
+        let force_timer = session::word(108) == 2;
+        #[cfg(not(session_register_probe))]
+        let force_timer = false;
+        let try_tickless = !force_timer
+            && !precise
+            && self.assigned
+            && self.deadline.is_none()
+            && !trames_shared::io_pending()
+            && pause.is_some_and(|p| p.can_extend_slice());
+        if try_tickless {
+            session::enter_exec_state(session::EXEC_USER_TICKLESS);
+            if self.exit_requested() {
+                session::leave_exec_state();
+                return false;
+            }
+            let p = pause.unwrap();
+            if !trames_shared::io_pending() && p.can_extend_slice() {
+                self.tickless = true;
+                match p.maintenance_deadline() {
+                    Some(at) => time::arm(deadline_ticks(at)),
+                    None => time::arm(0),
+                }
+                return true;
+            }
+            // Became contended or gained pending I/O between checks; fall back to armed quantum.
+        }
+        self.tickless = false;
+        session::enter_exec_state(session::EXEC_USER_ARMED);
+        if self.exit_requested() {
+            session::leave_exec_state();
+            return false;
+        }
         let quantum = *self.quantum.get_or_insert_with(|| {
             let now = Instant::now();
             self.end = Some(now + RESIDENCY);
@@ -53,6 +113,7 @@ impl Timer {
         time::arm(deadline_ticks(
             self.deadline.map_or(quantum, |at| at.min(quantum)),
         ));
+        true
     }
 
     pub(crate) fn expired(&mut self) {
@@ -64,6 +125,7 @@ impl Timer {
         // A latched interrupt can yield before the next arm(). Consume
         // this expiry exactly once so that yield cannot renew it again.
         if !self.assigned
+            || self.tickless
             || !core::mem::take(&mut self.expired)
             || self.exit_requested()
             || self.deadline.is_some()
@@ -143,30 +205,49 @@ impl User {
 }
 fn mapping_ipi(cpu: usize) {
     // Resident::dispatch uses the scheduler slot as the hardware CPU.
-    if cpu != session::trames_guest_cpu() {
-        #[cfg(session_write_probe)]
-        session::local().mapping_kicks.fetch_add(1, Relaxed);
-        time::interrupt(cpu);
-    }
+    session::kick_user(cpu, true);
+}
+fn preempt_ipi(cpu: usize) {
+    session::kick_tickless(cpu);
 }
 
 impl Cpu<Abi> for User {
     type Engine = Engine;
     const MAPPING_IPI: Option<fn(usize)> = if CPUS == 1 { None } else { Some(mapping_ipi) };
+    const PREEMPT_IPI: Option<fn(usize)> = if CPUS == 1 { None } else { Some(preempt_ipi) };
     fn bind_worker_pending(engine: &mut Engine, pending: &Arc<AtomicBool>) {
         engine.timer.pending = Some(pending.clone());
+    }
+    fn resident_interrupt(
+        engine: &mut Engine,
+    ) -> Option<Arc<dyn trames_engine::ExecutionInterrupt>> {
+        engine.timer.assigned = true;
+        let cpu = session::trames_guest_cpu();
+        let handle = engine
+            .timer
+            .interrupt
+            .get_or_insert_with(|| {
+                Arc::new(CpuInterrupt {
+                    cpu,
+                    exit: AtomicBool::new(false),
+                })
+            })
+            .clone();
+        handle.exit.store(false, Relaxed);
+        Some(handle)
     }
     fn begin_execution(
         engine: &mut Engine,
     ) -> Result<Option<Arc<dyn trames_engine::ExecutionInterrupt>>, CpuFault> {
-        engine.timer.assigned = true;
-        Ok(None)
+        Ok(Self::resident_interrupt(engine))
     }
     fn finish_execution(engine: &mut Engine) {
+        session::leave_exec_state();
         time::arm(0);
         engine.active = None;
         engine.timer = Timer {
             pending: engine.timer.pending.take(),
+            interrupt: engine.timer.interrupt.take(),
             ..Timer::default()
         };
     }
@@ -262,13 +343,17 @@ impl Cpu<Abi> for User {
         &mut self,
         engine: &mut Engine,
         memory: &mut Option<Box<View>>,
-        budget: u64,
+        _budget: u64,
         precise: bool,
         pause: &mut dyn trames_engine::MemoryPause,
     ) -> SliceOutcome {
         loop {
-            let outcome =
-                self.run_parallel(engine, memory.as_deref_mut().expect("active view"), budget);
+            let outcome = self.run_inner(
+                engine,
+                memory.as_deref_mut().expect("active view"),
+                precise,
+                Some(pause),
+            );
             // A timer yield has already detached the root before renew()
             // consults the scheduler. A syscall instead returns to the
             // regular worker with complete registers and no View borrow.
@@ -281,6 +366,17 @@ impl Cpu<Abi> for User {
         }
     }
     fn run_parallel(&mut self, engine: &mut Engine, view: &mut View, _: u64) -> SliceOutcome {
+        self.run_inner(engine, view, true, None)
+    }
+}
+impl User {
+    fn run_inner(
+        &mut self,
+        engine: &mut Engine,
+        view: &mut View,
+        precise: bool,
+        pause: Option<&dyn trames_engine::MemoryPause>,
+    ) -> SliceOutcome {
         // IRQs remain masked until user entry. An earlier request is
         // latched here. A later one either interrupts user mode or is
         // observed by the worker on its ordinary return to the kernel.
@@ -298,8 +394,12 @@ impl Cpu<Abi> for User {
         {
             self.damage_vector();
         }
-        engine.timer.arm();
+        if !engine.timer.arm(precise, pause) {
+            engine.active = None;
+            return SliceOutcome::Yield { instructions: 0 };
+        }
         let result = self.enter(view, engine);
+        session::leave_exec_state();
         #[cfg(session_register_probe)]
         if matches!(
             (session::word(108), &result),

@@ -1,31 +1,77 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Absolute TSC deadlines with a one-shot, divisor-one xAPIC timer.
+//! Absolute TSC deadlines with lazy reprogramming and optional x2APIC / TSC-deadline mode.
+//! Capability bits in monitor-supplied HEADER word 110:
+//!   bit 1 (2): x2APIC MSR interface available
+//!   bit 2 (4): IA32_TSC_DEADLINE (MSR 0x6e0) timer mode available
 use super::{
     session::{self, CPUS},
     DIRECT,
 };
 use core::{
     arch::asm,
-    sync::atomic::{AtomicU32, Ordering::Relaxed},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
 };
 
 const APIC: u64 = DIRECT + 0x110000;
+const MSR_IA32_APIC_BASE: u32 = 0x1b;
+const MSR_IA32_TSC_DEADLINE: u32 = 0x6e0;
+const MSR_X2APIC_ID: u32 = 0x802;
+const MSR_X2APIC_EOI: u32 = 0x80b;
+const MSR_X2APIC_SVR: u32 = 0x80f;
+const MSR_X2APIC_ICR: u32 = 0x830;
+const MSR_X2APIC_LVT_TIMER: u32 = 0x832;
+const MSR_X2APIC_INIT_COUNT: u32 = 0x838;
+const MSR_X2APIC_DIV_CONF: u32 = 0x83e;
+
+static USE_X2APIC: AtomicBool = AtomicBool::new(false);
+static USE_TSC_DEADLINE: AtomicBool = AtomicBool::new(false);
 
 fn write(reg: u64, n: u32) {
     // SAFETY: supervisor-only uncached local APIC page.
     unsafe { ((APIC + reg) as *mut u32).write_volatile(n) }
 }
+#[inline(always)]
+fn wrmsr(msr: u32, value: u64) {
+    // SAFETY: validated x2APIC / TSC-deadline MSRs in CPL0.
+    unsafe {
+        asm!(
+            "wrmsr",
+            in("ecx") msr,
+            in("eax") value as u32,
+            in("edx") (value >> 32) as u32,
+            options(nostack),
+        )
+    }
+}
+#[inline(always)]
+fn rdmsr(msr: u32) -> u64 {
+    let (lo, hi): (u32, u32);
+    // SAFETY: validated APIC MSRs in CPL0.
+    unsafe {
+        asm!("rdmsr", in("ecx") msr, out("eax") lo, out("edx") hi, options(nostack))
+    }
+    (u64::from(hi) << 32) | u64::from(lo)
+}
+
 // Capture hardware APIC IDs before the common online rendezvous.
 // Neither KVM nor WHPX needs to deliver scheduler events on our behalf.
 static DESTINATION: [AtomicU32; CPUS] = [const { AtomicU32::new(0) }; CPUS];
 // Cache the last ICR-high destination programmed on each CPU so repeated IPIs
-// to the same target skip the 0x310 xAPIC MMIO trap.
+// to the same target skip the 0x310 xAPIC MMIO trap (unused in x2APIC mode).
 static LAST_DEST: [AtomicU32; CPUS] = [const { AtomicU32::new(u32::MAX) }; CPUS];
+// Actual hardware timer deadline currently ticking on each CPU (0 = stopped).
+// Decoupled from `session::local().timer` (desired deadline) so `arm(0)` on
+// slice exit can skip hardware disarm traps and reprogram lazily.
+static ARMED: [AtomicU64; CPUS] = [const { AtomicU64::new(0) }; CPUS];
 
 pub fn interrupt(cpu: usize) {
     // Only this vCPU programs its ICR, with local interrupts masked.
-    // Both supported virtual xAPICs accept the ICR write synchronously.
+    // Both supported virtual local APICs accept the ICR write synchronously.
     let dest = DESTINATION[cpu].load(Relaxed);
+    if USE_X2APIC.load(Relaxed) {
+        wrmsr(MSR_X2APIC_ICR, (u64::from(dest) << 32) | 0x4000 | 65);
+        return;
+    }
     let me = session::trames_guest_cpu();
     if LAST_DEST[me].load(Relaxed) != dest {
         write(0x310, dest);
@@ -40,19 +86,19 @@ pub fn reseed() {
 }
 pub fn notify_gpu(window: *mut u8) {
     // SAFETY: this board reserves the port for a synchronous device exit.
-    unsafe { asm!("out 0xfa, eax",in("eax") 1u32, in("rdi") window, options(nostack)) }
+    unsafe { asm!("out 0xfa, eax", in("eax") 1u32, in("rdi") window, options(nostack)) }
 }
 pub fn notify_disk() {
     // SAFETY: this board reserves the port for a synchronous device exit.
-    unsafe { asm!("out 0xf8, eax",in("eax") 1u32, options(nostack)) }
+    unsafe { asm!("out 0xf8, eax", in("eax") 1u32, options(nostack)) }
 }
 pub fn notify_console() {
     // SAFETY: write-only board doorbell for the shared console.
-    unsafe { asm!("out 0xf9,eax",in("eax") 1u32,options(nostack)) }
+    unsafe { asm!("out 0xf9,eax", in("eax") 1u32, options(nostack)) }
 }
 pub fn notify_net(queue: u16) {
     // SAFETY: board-owned 32-bit queue doorbells, outside user I/O access.
-    unsafe { asm!("out dx, eax",in("dx") 0xe0u16+4*queue, in("eax") 0u32, options(nostack)) }
+    unsafe { asm!("out dx, eax", in("dx") 0xe0u16 + 4 * queue, in("eax") 0u32, options(nostack)) }
 }
 pub fn offline() -> ! {
     crate::arch::kernel_map::park();
@@ -61,14 +107,47 @@ pub fn offline() -> ! {
     unsafe { asm!("out 0xf4, eax", "ud2", in("eax") result, options(noreturn)) }
 }
 pub fn init() {
-    if CPUS > 1 {
-        // SAFETY: local APIC ID is in the high byte of the read-only ID register.
-        let id = unsafe { ((APIC + 0x20) as *const u32).read_volatile() };
-        DESTINATION[session::trames_guest_cpu()].store(id & 0xff00_0000, Relaxed);
+    let caps = super::session::word(110);
+    let x2apic = (caps & 2) != 0;
+    let tsc_dl = (caps & 4) != 0;
+    let cpu = session::trames_guest_cpu();
+    if cpu == 0 {
+        USE_X2APIC.store(x2apic, Relaxed);
+        USE_TSC_DEADLINE.store(tsc_dl, Relaxed);
     }
-    write(0xf0, 0x1ff);
-    write(0x3e0, 0xb);
-    write(0x320, 64);
+    if x2apic {
+        let base = rdmsr(MSR_IA32_APIC_BASE);
+        if base & 0xc00 != 0xc00 {
+            wrmsr(MSR_IA32_APIC_BASE, base | 0xc00);
+        }
+        if CPUS > 1 {
+            DESTINATION[cpu].store(rdmsr(MSR_X2APIC_ID) as u32, Relaxed);
+        }
+        wrmsr(MSR_X2APIC_SVR, 0x1ff);
+        if tsc_dl {
+            wrmsr(MSR_X2APIC_LVT_TIMER, 0x40000 | 64);
+            // SAFETY: serialize LVT Timer mode switch before any TSC_DEADLINE write.
+            unsafe { asm!("mfence", options(nostack)) };
+        } else {
+            wrmsr(MSR_X2APIC_DIV_CONF, 0xb);
+            wrmsr(MSR_X2APIC_LVT_TIMER, 64);
+        }
+    } else {
+        if CPUS > 1 {
+            // SAFETY: local APIC ID is in the high byte of the read-only ID register.
+            let id = unsafe { ((APIC + 0x20) as *const u32).read_volatile() };
+            DESTINATION[cpu].store(id & 0xff00_0000, Relaxed);
+        }
+        write(0xf0, 0x1ff);
+        if tsc_dl {
+            write(0x320, 0x40000 | 64);
+            // SAFETY: serialize LVT Timer mode switch before any TSC_DEADLINE write.
+            unsafe { asm!("mfence", options(nostack)) };
+        } else {
+            write(0x3e0, 0xb);
+            write(0x320, 64);
+        }
+    }
 }
 pub fn frequency() -> u64 {
     super::session::word(11)
@@ -84,63 +163,157 @@ pub fn counter() -> u64 {
     u64::from(hi) << 32 | u64::from(lo)
 }
 
+fn program_hw(cpu: usize, at: u64) {
+    if at == 0 {
+        super::session::exit_timer_cancel();
+    } else {
+        super::session::exit_timer_write();
+    }
+    if USE_TSC_DEADLINE.load(Relaxed) {
+        wrmsr(MSR_IA32_TSC_DEADLINE, at);
+    } else {
+        let ticks = if at == 0 {
+            0
+        } else {
+            let delta = u128::from(at.saturating_sub(counter()));
+            (delta * u128::from(super::session::word(12)))
+                .div_ceil(u128::from(frequency()))
+                .clamp(1, u32::MAX.into()) as u32
+        };
+        if USE_X2APIC.load(Relaxed) {
+            wrmsr(MSR_X2APIC_INIT_COUNT, u64::from(ticks));
+        } else {
+            write(0x380, ticks);
+        }
+    }
+    ARMED[cpu].store(at, Relaxed);
+}
+
+fn lazy_slack_ticks() -> u64 {
+    // Allow keeping an existing hardware deadline up to 1 fair quantum early
+    // to avoid a write on rapid task switches; longer sleeps reprogram cleanly.
+    ((u128::from(frequency()) * u128::from(trames_kernel::placement::FAIR_QUANTUM_NS))
+        / 1_000_000_000) as u64
+}
+
 pub fn arm(at: u64) {
-    if super::session::local().timer.load(Relaxed) == at {
+    let cpu = session::trames_guest_cpu();
+    super::session::local().timer.store(at, Relaxed);
+    if at == 0 {
+        // Lazy disarm: leave any in-flight hardware deadline ticking rather
+        // than taking an immediate APIC trap. Stale expirations are filtered
+        // in handle_user_timer() / sleep().
         return;
     }
-    let ticks = if at == 0 {
-        0
-    } else {
-        let delta = u128::from(at.saturating_sub(counter()));
-        (delta * u128::from(super::session::word(12)))
-            .div_ceil(u128::from(frequency()))
-            .clamp(1, u32::MAX.into()) as u32
-    };
-    write(0x380, ticks);
-    super::session::local().timer.store(at, Relaxed);
+    let hw = ARMED[cpu].load(Relaxed);
+    if hw != 0 && hw <= at && at.saturating_sub(hw) <= lazy_slack_ticks() {
+        return;
+    }
+    program_hw(cpu, at);
 }
-pub fn wake() {
-    super::session::local().timer.store(0, Relaxed);
-    acknowledge();
-}
+
 pub fn acknowledge() {
-    write(0xb0, 0);
+    super::session::exit_eoi();
+    if USE_X2APIC.load(Relaxed) {
+        wrmsr(MSR_X2APIC_EOI, 0);
+    } else {
+        write(0xb0, 0);
+    }
 }
+
+/// Handle a vector-64 timer interrupt delivered in user mode.
+/// Returns `true` for a genuine deadline expiration, or `false` if the
+/// hardware interrupt was a lazy-disarm leftover (reprogrammed if needed).
+pub fn handle_user_timer() -> bool {
+    let cpu = session::trames_guest_cpu();
+    ARMED[cpu].store(0, Relaxed);
+    acknowledge();
+    let desired = super::session::local().timer.load(Relaxed);
+    if desired == 0 {
+        super::session::exit_timer_stale();
+        return false;
+    }
+    if counter() < desired {
+        super::session::exit_timer_stale();
+        program_hw(cpu, desired);
+        return false;
+    }
+    super::session::local().timer.store(0, Relaxed);
+    super::session::exit_timer_fire();
+    true
+}
+
 pub fn sleep(at: u64) {
-    arm(at);
+    let cpu = session::trames_guest_cpu();
+    if at == 0 {
+        super::session::local().timer.store(0, Relaxed);
+        // Before indefinite HLT, disarm any leftover hardware timer so an
+        // idle vCPU is not woken needlessly. Under tickless-alone, ARMED is
+        // usually already 0 so this rarely traps.
+        if ARMED[cpu].load(Relaxed) != 0 {
+            program_hw(cpu, 0);
+        }
+    } else {
+        arm(at);
+    }
     let previous = crate::arch::kernel_map::park();
-    // Clear the per-CPU idle-vector bitmask in the GS bank (offset 224),
-    // wait with interrupts enabled, then collect which vector(s) woke us
-    // without trapping to read xAPIC ISR (0x120).
-    let fired: u32;
-    // SAFETY: STI's interrupt shadow covers HLT. Vectors 64/65/66 set bits
-    // 0/1/2 in gs:[224] and return via IRETQ to CLI when CPL0 was interrupted.
-    unsafe {
-        asm!(
-            "mov dword ptr gs:[224], 0",
-            "sti",
-            "hlt",
-            "cli",
-            "mov {fired:e}, dword ptr gs:[224]",
-            fired = out(reg) fired,
-            options(nostack),
-        )
+    loop {
+        #[cfg(session_exit_probe)]
+        let start = counter();
+        // Clear the per-CPU idle-vector bitmask in the GS bank (offset 224),
+        // wait with interrupts enabled, then collect which vector(s) woke us
+        // without trapping to read xAPIC ISR (0x120).
+        let fired: u32;
+        // SAFETY: STI's interrupt shadow covers HLT. Vectors 64/65/66 set bits
+        // 0/1/2 in gs:[224] and return via IRETQ to CLI when CPL0 was interrupted.
+        unsafe {
+            asm!(
+                "mov dword ptr gs:[224], 0",
+                "sti",
+                "hlt",
+                "cli",
+                "mov {fired:e}, dword ptr gs:[224]",
+                fired = out(reg) fired,
+                options(nostack),
+            )
+        }
+        #[cfg(session_exit_probe)]
+        super::session::exit_idle_ticks(counter().saturating_sub(start));
+        for _ in 0..fired.count_ones() {
+            acknowledge();
+        }
+        if fired & 1 != 0 {
+            ARMED[cpu].store(0, Relaxed);
+        }
+        // Filter stale or early lazy timer wakes without leaving HLT unless
+        // an IPI/device also arrived or the requested deadline actually elapsed.
+        if fired == 1 {
+            if at == 0 {
+                super::session::exit_timer_stale();
+                continue;
+            }
+            if counter() < at {
+                super::session::exit_timer_stale();
+                program_hw(cpu, at);
+                continue;
+            }
+            super::session::exit_timer_fire();
+            super::session::local().timer.store(0, Relaxed);
+            break;
+        }
+        if fired & 1 != 0 {
+            super::session::exit_timer_fire();
+        }
+        if fired & 2 != 0 {
+            super::session::exit_ipi_recv();
+        }
+        // Peer IPI or device beat an armed deadline: keep the hardware timer
+        // lazily armed (zero disarm trap) and clear only the logical deadline.
+        super::session::local().timer.store(0, Relaxed);
+        if session::devices_enabled() && (fired & 4 != 0) {
+            session::device_interrupt();
+        }
+        break;
     }
     crate::arch::kernel_map::resume(previous);
-    // If vector 64 (one-shot timer) fired, the APIC timer count is already 0,
-    // so skip the redundant 0x380 MMIO disarm trap. Only disarm when a peer
-    // IPI or device beat an armed deadline.
-    if fired & 1 != 0 {
-        super::session::local().timer.store(0, Relaxed);
-    } else if at != 0 && (CPUS > 1 || session::devices_enabled()) {
-        arm(0);
-    } else {
-        super::session::local().timer.store(0, Relaxed);
-    }
-    for _ in 0..fired.count_ones() {
-        acknowledge();
-    }
-    if session::devices_enabled() && (fired & 4 != 0) {
-        session::device_interrupt();
-    }
 }

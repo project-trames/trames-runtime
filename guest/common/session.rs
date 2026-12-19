@@ -16,6 +16,9 @@ mod console;
 mod display;
 #[path = "disk.rs"]
 mod disk;
+#[cfg(session_exit_bench)]
+#[path = "exit_bench.rs"]
+mod exit_bench;
 #[path = "gpu.rs"]
 mod gpu;
 #[path = "init.rs"]
@@ -78,10 +81,17 @@ const BOOT_CPUS: NonZeroUsize = NonZeroUsize::new(CPUS).unwrap();
 const PARALLEL_HEAP: bool = CPUS > 1;
 const ZEROED_HEAP: bool = true;
 
+pub(crate) const EXEC_KERNEL: u8 = 0;
+pub(crate) const EXEC_USER_ARMED: u8 = 1;
+pub(crate) const EXEC_USER_TICKLESS: u8 = 2;
+pub(crate) const EXEC_USER_KICKED: u8 = 3;
+
 #[repr(align(128))]
 pub(super) struct Local {
     pin: Preemption,
     pub(super) timer: core::sync::atomic::AtomicU64,
+    pub(super) poll_ticks: core::sync::atomic::AtomicU64,
+    pub(super) exec_state: core::sync::atomic::AtomicU8,
     last_seed: AtomicUsize,
     enters: AtomicUsize,
     faults: AtomicUsize,
@@ -109,11 +119,35 @@ pub(super) struct Local {
     pub(super) shared_roots: AtomicUsize,
     #[cfg(session_write_probe)]
     pub(super) disk_calls: AtomicUsize,
+    #[cfg(session_exit_probe)]
+    pub(super) timer_writes: AtomicUsize,
+    #[cfg(session_exit_probe)]
+    pub(super) timer_cancels: AtomicUsize,
+    #[cfg(session_exit_probe)]
+    pub(super) timer_fires: AtomicUsize,
+    #[cfg(session_exit_probe)]
+    pub(super) timer_stale: AtomicUsize,
+    #[cfg(session_exit_probe)]
+    pub(super) ipi_wake: AtomicUsize,
+    #[cfg(session_exit_probe)]
+    pub(super) ipi_map: AtomicUsize,
+    #[cfg(session_exit_probe)]
+    pub(super) ipi_recv: AtomicUsize,
+    #[cfg(session_exit_probe)]
+    pub(super) idle_ticks: core::sync::atomic::AtomicU64,
+    #[cfg(session_exit_probe)]
+    pub(super) eoi_count: AtomicUsize,
+    #[cfg(session_exit_probe)]
+    pub(super) msr_reads: AtomicUsize,
+    #[cfg(session_exit_probe)]
+    pub(super) msr_writes: AtomicUsize,
 }
 static LOCAL: [Local; CPUS] = [const {
     Local {
         pin: Preemption::new(),
         timer: core::sync::atomic::AtomicU64::new(0),
+        poll_ticks: core::sync::atomic::AtomicU64::new(0),
+        exec_state: core::sync::atomic::AtomicU8::new(EXEC_KERNEL),
         last_seed: AtomicUsize::new(0),
         enters: AtomicUsize::new(0),
         faults: AtomicUsize::new(0),
@@ -141,6 +175,28 @@ static LOCAL: [Local; CPUS] = [const {
         shared_roots: AtomicUsize::new(0),
         #[cfg(session_write_probe)]
         disk_calls: AtomicUsize::new(0),
+        #[cfg(session_exit_probe)]
+        timer_writes: AtomicUsize::new(0),
+        #[cfg(session_exit_probe)]
+        timer_cancels: AtomicUsize::new(0),
+        #[cfg(session_exit_probe)]
+        timer_fires: AtomicUsize::new(0),
+        #[cfg(session_exit_probe)]
+        timer_stale: AtomicUsize::new(0),
+        #[cfg(session_exit_probe)]
+        ipi_wake: AtomicUsize::new(0),
+        #[cfg(session_exit_probe)]
+        ipi_map: AtomicUsize::new(0),
+        #[cfg(session_exit_probe)]
+        ipi_recv: AtomicUsize::new(0),
+        #[cfg(session_exit_probe)]
+        idle_ticks: core::sync::atomic::AtomicU64::new(0),
+        #[cfg(session_exit_probe)]
+        eoi_count: AtomicUsize::new(0),
+        #[cfg(session_exit_probe)]
+        msr_reads: AtomicUsize::new(0),
+        #[cfg(session_exit_probe)]
+        msr_writes: AtomicUsize::new(0),
     }
 }; CPUS];
 
@@ -194,8 +250,138 @@ pub(super) fn user_ipi() {
 pub(super) fn user_device() {
     local().user_devices.fetch_add(1, Relaxed);
 }
+#[inline(always)]
+pub(crate) fn enter_exec_state(state: u8) {
+    local()
+        .exec_state
+        .store(state, core::sync::atomic::Ordering::SeqCst);
+}
+#[inline(always)]
+pub(crate) fn leave_exec_state() {
+    local()
+        .exec_state
+        .store(EXEC_KERNEL, core::sync::atomic::Ordering::Release);
+}
+#[inline(always)]
+pub(crate) fn was_exec_kicked() -> bool {
+    local()
+        .exec_state
+        .load(core::sync::atomic::Ordering::Acquire)
+        == EXEC_USER_KICKED
+}
+/// Send at most one coalesced IPI to a remote CPU currently executing in user mode.
+/// If the target is in kernel mode (will check pending/ready before entry) or was
+/// already kicked for this user entry, skip the IPI.
+pub(crate) fn kick_user(cpu: usize, mapping: bool) {
+    if CPUS == 1 || cpu == trames_guest_cpu() || cpu >= CPUS {
+        return;
+    }
+    let slot = &LOCAL[cpu].exec_state;
+    let mut cur = slot.load(core::sync::atomic::Ordering::Acquire);
+    loop {
+        if cur != EXEC_USER_ARMED && cur != EXEC_USER_TICKLESS {
+            return;
+        }
+        match slot.compare_exchange_weak(
+            cur,
+            EXEC_USER_KICKED,
+            core::sync::atomic::Ordering::SeqCst,
+            core::sync::atomic::Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                if mapping {
+                    #[cfg(session_write_probe)]
+                    local().mapping_kicks.fetch_add(1, Relaxed);
+                    exit_ipi_map();
+                } else {
+                    exit_ipi_wake();
+                }
+                interrupt(cpu);
+                return;
+            }
+            Err(next) => cur = next,
+        }
+    }
+}
+/// Send at most one coalesced IPI to a remote CPU currently in tickless-alone mode.
+pub(crate) fn kick_tickless(cpu: usize) {
+    if CPUS == 1 || cpu == trames_guest_cpu() || cpu >= CPUS {
+        return;
+    }
+    if LOCAL[cpu]
+        .exec_state
+        .compare_exchange(
+            EXEC_USER_TICKLESS,
+            EXEC_USER_KICKED,
+            core::sync::atomic::Ordering::SeqCst,
+            core::sync::atomic::Ordering::Relaxed,
+        )
+        .is_ok()
+    {
+        exit_ipi_wake();
+        interrupt(cpu);
+    }
+}
 pub(super) fn faulted() {
     local().faults.fetch_add(1, Relaxed);
+}
+#[inline(always)]
+pub(crate) fn exit_timer_write() {
+    #[cfg(session_exit_probe)]
+    local().timer_writes.fetch_add(1, Relaxed);
+}
+#[inline(always)]
+pub(crate) fn exit_timer_cancel() {
+    #[cfg(session_exit_probe)]
+    local().timer_cancels.fetch_add(1, Relaxed);
+}
+#[inline(always)]
+pub(crate) fn exit_timer_fire() {
+    #[cfg(session_exit_probe)]
+    local().timer_fires.fetch_add(1, Relaxed);
+}
+#[inline(always)]
+#[allow(dead_code)]
+pub(crate) fn exit_timer_stale() {
+    #[cfg(session_exit_probe)]
+    local().timer_stale.fetch_add(1, Relaxed);
+}
+#[inline(always)]
+pub(crate) fn exit_ipi_wake() {
+    #[cfg(session_exit_probe)]
+    local().ipi_wake.fetch_add(1, Relaxed);
+}
+#[inline(always)]
+pub(crate) fn exit_ipi_map() {
+    #[cfg(session_exit_probe)]
+    local().ipi_map.fetch_add(1, Relaxed);
+}
+#[inline(always)]
+pub(crate) fn exit_ipi_recv() {
+    #[cfg(session_exit_probe)]
+    local().ipi_recv.fetch_add(1, Relaxed);
+}
+#[cfg(session_exit_probe)]
+#[inline(always)]
+pub(crate) fn exit_idle_ticks(ticks: u64) {
+    local().idle_ticks.fetch_add(ticks, Relaxed);
+}
+#[inline(always)]
+pub(crate) fn exit_eoi() {
+    #[cfg(session_exit_probe)]
+    local().eoi_count.fetch_add(1, Relaxed);
+}
+#[inline(always)]
+#[allow(dead_code)]
+pub(crate) fn exit_msr_read() {
+    #[cfg(session_exit_probe)]
+    local().msr_reads.fetch_add(1, Relaxed);
+}
+#[inline(always)]
+#[allow(dead_code)]
+pub(crate) fn exit_msr_write() {
+    #[cfg(session_exit_probe)]
+    local().msr_writes.fetch_add(1, Relaxed);
 }
 fn total(field: fn(&Local) -> &AtomicUsize) -> u64 {
     LOCAL
@@ -310,6 +496,19 @@ fn idle_report(cpu: usize) -> Option<&'static [core::sync::atomic::AtomicU64; 12
     Some(unsafe { &*(base as *const _) })
 }
 
+// Adaptive idle poll bounds (P5): starts at 0 so idle CPUs never spin;
+// grows only after short peer wakeups, capped at 40 us, and resets to 0
+// immediately on any sleep > 40 us or after consecutive misses.
+const IDLE_POLL_MIN_NS: u64 = 4_000;
+const IDLE_POLL_MAX_NS: u64 = 40_000;
+fn ns_to_ticks(ns: u64) -> u64 {
+    ((u128::from(time::frequency()) * u128::from(ns)) / 1_000_000_000)
+        .max(1) as u64
+}
+fn poll_eligible(reason: IdleReason) -> bool {
+    CPUS > 1 && matches!(reason, IdleReason::Executor | IdleReason::Queue { .. })
+}
+
 struct Events;
 impl CpuEvents for Events {
     fn current(&self) -> usize {
@@ -319,48 +518,108 @@ impl CpuEvents for Events {
         if let Some(report) = idle_report(cpu) {
             report[11].fetch_add(1, Relaxed);
         }
+        exit_ipi_wake();
         interrupt(cpu)
+    }
+    fn poll_idle(
+        &self,
+        deadline: Option<Instant>,
+        reason: IdleReason,
+        ready: &dyn Fn() -> bool,
+    ) -> bool {
+        if !poll_eligible(reason) {
+            return false;
+        }
+        let budget = local().poll_ticks.load(Relaxed);
+        if budget == 0 {
+            return false;
+        }
+        let start = time::counter();
+        let effective = match deadline {
+            Some(at) => {
+                let until = deadline_ticks(at);
+                if until <= start {
+                    return false;
+                }
+                budget.min(until - start)
+            }
+            None => budget,
+        };
+        let min_ticks = ns_to_ticks(IDLE_POLL_MIN_NS);
+        let max_ticks = ns_to_ticks(IDLE_POLL_MAX_NS);
+        loop {
+            for _ in 0..16 {
+                if ready() {
+                    let next = budget.saturating_mul(2).clamp(min_ticks, max_ticks);
+                    local().poll_ticks.store(next, Relaxed);
+                    return true;
+                }
+            }
+            core::hint::spin_loop();
+            if time::counter().saturating_sub(start) >= effective {
+                let shrunk = if budget <= min_ticks { 0 } else { budget / 2 };
+                local().poll_ticks.store(shrunk, Relaxed);
+                return false;
+            }
+        }
     }
     fn sleep(&self, deadline: Option<Instant>, reason: IdleReason) {
         // An untimed idle is valid even on a single execution slot.
         // Hardware interrupts wake it. Only the monitor owns test deadlines.
         let sequence = local().waits.fetch_add(1, Relaxed) + 1;
         let until = deadline.map_or(0, deadline_ticks);
-        let Some(r) = idle_report(trames_guest_cpu()) else {
-            return time::sleep(until);
+        let sleep_start = if poll_eligible(reason) {
+            time::counter()
+        } else {
+            0
         };
-        let (kind, queue) = match reason {
-            IdleReason::Executor => (1, [0; 5]),
-            IdleReason::Control => (2, [0; 5]),
-            IdleReason::Resource => (3, [0; 5]),
-            IdleReason::Queue {
-                running,
-                sleeping,
-                ready,
-                contended,
-                completing,
-            } => (
-                4,
-                [
+        if let Some(r) = idle_report(trames_guest_cpu()) {
+            let (kind, queue) = match reason {
+                IdleReason::Executor => (1, [0; 5]),
+                IdleReason::Control => (2, [0; 5]),
+                IdleReason::Resource => (3, [0; 5]),
+                IdleReason::Queue {
                     running,
                     sleeping,
-                    ready as u64,
+                    ready,
                     contended,
-                    completing as u64,
-                ],
-            ),
-        };
-        r[1].store(sequence as u64, Relaxed);
-        r[2].store(time::counter(), Relaxed);
-        r[3].store(until, Relaxed);
-        r[4].store(local().enters.load(Relaxed) as u64, Relaxed);
-        r[5].store(r[11].load(Relaxed), Relaxed);
-        for (dst, value) in r[6..11].iter().zip(queue) {
-            dst.store(value, Relaxed);
+                    completing,
+                } => (
+                    4,
+                    [
+                        running,
+                        sleeping,
+                        ready as u64,
+                        contended,
+                        completing as u64,
+                    ],
+                ),
+            };
+            r[1].store(sequence as u64, Relaxed);
+            r[2].store(time::counter(), Relaxed);
+            r[3].store(until, Relaxed);
+            r[4].store(local().enters.load(Relaxed) as u64, Relaxed);
+            r[5].store(r[11].load(Relaxed), Relaxed);
+            for (dst, value) in r[6..11].iter().zip(queue) {
+                dst.store(value, Relaxed);
+            }
+            r[0].store(kind, core::sync::atomic::Ordering::Release);
+            time::sleep(until);
+            r[0].store(0, core::sync::atomic::Ordering::Release);
+        } else {
+            time::sleep(until);
         }
-        r[0].store(kind, core::sync::atomic::Ordering::Release);
-        time::sleep(until);
-        r[0].store(0, core::sync::atomic::Ordering::Release);
+        if poll_eligible(reason) {
+            let slept = time::counter().saturating_sub(sleep_start);
+            let min_ticks = ns_to_ticks(IDLE_POLL_MIN_NS);
+            let max_ticks = ns_to_ticks(IDLE_POLL_MAX_NS);
+            let next = if slept <= max_ticks {
+                slept.clamp(min_ticks, max_ticks)
+            } else {
+                0
+            };
+            local().poll_ticks.store(next, Relaxed);
+        }
     }
 }
 use time::interrupt;
@@ -389,6 +648,8 @@ fn report_cpu() {
 fn secondary() -> ! {
     #[cfg(session_scatter_probe)]
     arena::scatter_probe::run(trames_guest_cpu());
+    #[cfg(session_exit_bench)]
+    exit_bench::secondary();
     use core::sync::atomic::Ordering::AcqRel;
     if ONLINE.fetch_add(1, AcqRel) + 1 == CPUS && ARRIVAL.notify() {
         interrupt(0);
@@ -551,6 +812,8 @@ extern "C" fn start_session() -> ! {
     };
     #[cfg(session_scatter_probe)]
     arena::scatter_probe::run(0);
+    #[cfg(session_exit_bench)]
+    exit_bench::primary();
     let mut key = [0; 16];
     trames_shared::entropy::fill(&mut key).unwrap();
     assert!(trames_kernel::hash::initialize(key));
@@ -700,6 +963,26 @@ extern "C" fn start_session() -> ! {
                 disk_start,
                 disk_end - disk_start,
                 total(|cpu| &cpu.disk_calls) - disk_end,
+            ]);
+        }
+        #[cfg(session_exit_probe)]
+        {
+            let idle_ticks: u64 = LOCAL.iter().map(|cpu| cpu.idle_ticks.load(Relaxed)).sum();
+            let freq = time::frequency().max(1);
+            let idle_ns = ((idle_ticks as u128 * 1_000_000_000) / freq as u128) as u64;
+            (HEADER as *mut u64).add(116).cast::<[u64; 12]>().write([
+                0x5452414d45585431,
+                total(|cpu| &cpu.timer_writes),
+                total(|cpu| &cpu.timer_cancels),
+                total(|cpu| &cpu.timer_fires),
+                total(|cpu| &cpu.timer_stale),
+                total(|cpu| &cpu.ipi_wake),
+                total(|cpu| &cpu.ipi_map),
+                total(|cpu| &cpu.ipi_recv),
+                idle_ns,
+                total(|cpu| &cpu.eoi_count),
+                total(|cpu| &cpu.msr_reads),
+                total(|cpu| &cpu.msr_writes),
             ]);
         }
         // Versioned extension after the terminal register image. Unlike

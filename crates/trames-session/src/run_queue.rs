@@ -1451,13 +1451,21 @@ impl<C: Cpu> Epoch<C> {
     }
     fn refresh_ready(&self, q: &Queues<C>) {
         let free = self.active_slots() & !q.running_slots;
-        self.idle_slots.store(free, Ordering::Relaxed);
+        self.idle_slots.store(free, Ordering::Release);
         let contended = if q.running_slots == 0 || self.host_pause.load(Ordering::Relaxed) {
             0
         } else {
             trames_kernel::placement::cover(q.targets(), free, q.running_slots).contended
         };
-        self.ready_slots.store(contended, Ordering::Relaxed);
+        let prev = self.ready_slots.swap(contended, Ordering::AcqRel);
+        if let Some(kick) = C::PREEMPT_IPI {
+            let mut newly = contended & !prev;
+            while newly != 0 {
+                let slot = newly.trailing_zeros() as usize;
+                newly &= newly - 1;
+                kick(slot);
+            }
+        }
     }
     fn returned_slot(&self, q: &mut Queues<C>, slot: usize) {
         q.running -= 1;
@@ -1514,7 +1522,7 @@ impl<C: Cpu> Epoch<C> {
         began: Instant,
         interrupt: Arc<dyn trames_engine::ExecutionInterrupt>,
     ) {
-        if C::EXACT_INSTRUCTIONS {
+        if C::EXACT_INSTRUCTIONS || C::PREEMPT_IPI.is_some() {
             return;
         }
         self.preemption_slots.lock().bind(slot, began, interrupt);
@@ -1526,7 +1534,7 @@ impl<C: Cpu> Epoch<C> {
         }
     }
     pub fn unbind_execution(&self, slot: usize) {
-        if !C::EXACT_INSTRUCTIONS {
+        if !C::EXACT_INSTRUCTIONS && C::PREEMPT_IPI.is_none() {
             let previous = self.preemption_slots.lock().unbind(slot);
             drop(previous);
         }

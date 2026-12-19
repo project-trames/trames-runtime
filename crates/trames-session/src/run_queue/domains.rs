@@ -71,15 +71,24 @@ impl Domain {
         let guard = self.enter(slot, Arc::new(AtomicBool::new(false)))?;
         guard.bind_interrupt(interrupt).then_some(guard)
     }
+    #[cfg(test)]
     pub fn enter(
         self: &Arc<Self>,
         slot: usize,
         pending: Arc<AtomicBool>,
     ) -> Option<ExecutionGuard> {
-        self.enter_inner(slot, pending, false)
+        self.enter_inner(slot, pending, false, None)
+    }
+    pub fn enter_with_interrupt(
+        self: &Arc<Self>,
+        slot: usize,
+        pending: Arc<AtomicBool>,
+        interrupt: Option<Arc<dyn trames_engine::ExecutionInterrupt>>,
+    ) -> Option<ExecutionGuard> {
+        self.enter_inner(slot, pending, false, interrupt)
     }
     pub fn enter_scoped(self: &Arc<Self>, slot: usize) -> ExecutionGuard {
-        self.enter_inner(slot, Arc::new(AtomicBool::new(false)), true)
+        self.enter_inner(slot, Arc::new(AtomicBool::new(false)), true, None)
             .expect("owned mapping execution")
     }
     fn enter_inner(
@@ -87,10 +96,18 @@ impl Domain {
         slot: usize,
         pending: Arc<AtomicBool>,
         scoped: bool,
+        interrupt: Option<Arc<dyn trames_engine::ExecutionInterrupt>>,
     ) -> Option<ExecutionGuard> {
         let mut active = self.interrupts.lock();
         let host_paused = self.host_pause.load(Ordering::Relaxed);
-        let lease = Active::enter(&pending, scoped, self.paused(), host_paused)?;
+        let mut lease = Active::enter(&pending, scoped, self.paused(), host_paused)?;
+        if let Some(interrupt) = interrupt {
+            let (previous, ready) = lease.bind(interrupt, self.paused());
+            drop(previous);
+            if !ready {
+                return None;
+            }
+        }
         assert!(
             active.insert(slot, lease).is_none(),
             "one running job per worker"

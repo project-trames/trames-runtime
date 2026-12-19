@@ -32,6 +32,43 @@ static void expired(union sigval value) {
 }
 #endif
 
+#ifdef KVM_GET_STATS_FD
+static void dump_kvm_vcpu_stats(unsigned index, int cpu_fd) {
+    int fd = ioctl(cpu_fd, KVM_GET_STATS_FD, 0);
+    if (fd < 0) return;
+    struct kvm_stats_header hdr;
+    if (pread(fd, &hdr, sizeof(hdr), 0) != (ssize_t)sizeof(hdr)) {
+        close(fd);
+        return;
+    }
+    size_t desc_size = sizeof(struct kvm_stats_desc) + hdr.name_size;
+    size_t desc_bytes = desc_size * hdr.num_desc;
+    unsigned char *descs = malloc(desc_bytes);
+    uint64_t *vals = calloc(hdr.num_desc, sizeof(uint64_t));
+    if (descs && vals &&
+        pread(fd, descs, desc_bytes, hdr.desc_offset) == (ssize_t)desc_bytes &&
+        pread(fd, vals, hdr.num_desc * sizeof(uint64_t), hdr.data_offset) ==
+            (ssize_t)(hdr.num_desc * sizeof(uint64_t))) {
+        printf("KVM_STATS cpu=%u", index);
+        for (uint32_t i = 0; i < hdr.num_desc; ++i) {
+            const struct kvm_stats_desc *d = (const struct kvm_stats_desc *)(descs + i * desc_size);
+            if (d->size != 1) continue;
+            const char *name = d->name;
+            if (!strcmp(name, "exits") || !strcmp(name, "halt_exits") ||
+                !strcmp(name, "irq_exits") || !strcmp(name, "mmio_exits") ||
+                !strcmp(name, "io_exits") || !strcmp(name, "pf_taken") ||
+                !strcmp(name, "pf_fixed") || !strcmp(name, "signal_exits") ||
+                !strcmp(name, "halt_successful_poll") || !strcmp(name, "halt_attempted_poll")) {
+                printf(" %s=%llu", name, (unsigned long long)vals[i]);
+            }
+        }
+        putchar('\n');
+    }
+    free(descs);
+    free(vals);
+    close(fd);
+}
+#endif
 static int check(int result, const char *name) {
     if (result < 0) {
         perror(name);
@@ -41,23 +78,28 @@ static int check(int result, const char *name) {
 }
 #define call(fd, op, arg) check(ioctl(fd, op, arg), #op)
 
-static int kvm_detect_avx(int kvm) {
-    if (ioctl(kvm, KVM_CHECK_EXTENSION, KVM_CAP_XCRS) <= 0) return 0;
+static uint64_t kvm_detect_features(int kvm) {
     const unsigned max = 256;
     struct kvm_cpuid2 *id = calloc(1, sizeof(*id) + max * sizeof(id->entries[0]));
     if (!id) exit(2);
     id->nent = max;
     call(kvm, KVM_GET_SUPPORTED_CPUID, id);
-    int features = 0, state = 0;
+    int avx_feat = 0, avx_state = 0;
+    uint64_t caps = 0;
     for (unsigned i = 0; i < id->nent; ++i) {
         const struct kvm_cpuid_entry2 *leaf = &id->entries[i];
-        if (leaf->function == 1 && leaf->index == 0)
-            features = (leaf->ecx & 0x14000000u) == 0x14000000u;
+        if (leaf->function == 1 && leaf->index == 0) {
+            avx_feat = (leaf->ecx & 0x14000000u) == 0x14000000u;
+            if (leaf->ecx & (1u << 21)) caps |= 2; // x2APIC
+            if (leaf->ecx & (1u << 24)) caps |= 4; // TSC-Deadline
+        }
         if (leaf->function == 13 && leaf->index == 0)
-            state = (leaf->eax & 7u) == 7u;
+            avx_state = (leaf->eax & 7u) == 7u;
     }
     free(id);
-    return features && state;
+    if (avx_feat && avx_state && ioctl(kvm, KVM_CHECK_EXTENSION, KVM_CAP_XCRS) > 0)
+        caps |= 1;
+    return caps;
 }
 
 static void configure_cpuid(int kvm, int cpu, int avx, int session) {
@@ -292,9 +334,10 @@ int main(int argc, char **argv) {
     struct processor *cpus = calloc(count, sizeof *cpus);
     pthread_t *threads = calloc(count, sizeof *threads);
     if (!cpus || !threads) return 2;
-    int avx = session ? (session_kernel_avx(ram) && kvm_detect_avx(kvm))
+    uint64_t kvm_caps = kvm_detect_features(kvm);
+    int avx = session ? (session_kernel_avx(ram) && ((kvm_caps & 1) != 0))
                       : (((const uint64_t *)ram)[0x11f010 / 8] == 1);
-    if (session) ((uint64_t *)ram)[0x100000 / 8 + 110] = (uint64_t)avx;
+    if (session) ((uint64_t *)ram)[0x100000 / 8 + 110] = (uint64_t)avx | (kvm_caps & 6);
     for (unsigned i = 0; i < count; ++i) {
         cpus[i] = create_cpu(kvm, vm, ram, i, session, avx);
         if (!i || session) cpus[i].provider = &provider;
@@ -335,6 +378,11 @@ int main(int argc, char **argv) {
         uint32_t code = result_of(&cpus[i]);
         if (session ? !session_stop(i, code, ram) : !report_smp(ram, code)) return 1;
     }
+#ifdef KVM_GET_STATS_FD
+    if (session && ((const uint64_t *)(ram + 0x100000))[116] == UINT64_C(0x5452414d45585431)) {
+        for (unsigned i = 0; i < count; ++i) dump_kvm_vcpu_stats(i, cpus[i].cpu);
+    }
+#endif
 #ifdef SESSION_VHOST
     net_stop(net);
 #endif

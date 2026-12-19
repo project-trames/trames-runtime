@@ -672,9 +672,30 @@ impl<C: Cpu> Starter<C> {
                     let mut yielded = false;
                     let mut vm_checkpoint = false;
                     let mut memory_policy_checkpoint = false;
-                    let mut interrupt_prepared = false;
-                    let execution_guard = domain.as_ref().and_then(|domain| domain.enter(index, barrier_pending.clone()));
-                    let control_lease = work.syscalls.as_ref().map(|s|s.io_signals.lifecycle().enter(&s.io_signals,work.pid));
+                    let resident_interrupt = C::resident_interrupt(&mut engine);
+                    let mut interrupt_prepared = resident_interrupt.is_some();
+                    let execution_guard = domain.as_ref().and_then(|domain| {
+                        domain.enter_with_interrupt(
+                            index,
+                            barrier_pending.clone(),
+                            resident_interrupt.clone(),
+                        )
+                    });
+                    let (control_lease, control_ready) = match work.syscalls.as_ref() {
+                        Some(s) => {
+                            let (lease, ready) = s.io_signals.lifecycle().enter_with_interrupt(
+                                &s.io_signals,
+                                work.pid,
+                                resident_interrupt,
+                            );
+                            (Some(lease), ready)
+                        }
+                        None => (None, true),
+                    };
+                    if interrupt_prepared && (!control_ready || work.syscalls.as_ref().is_some_and(|s| s.frozen())) {
+                        // Defer to the ordinary maintenance yield at slice entry.
+                        interrupt_prepared = false;
+                    }
 
                     if let Some(snapshot) = &work.syscalls {
                         snapshot.direct.swap_scratch(&mut direct_scratch);

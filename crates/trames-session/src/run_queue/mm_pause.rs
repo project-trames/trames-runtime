@@ -106,6 +106,13 @@ impl<C: Cpu> trames_engine::MemoryPause for Pause<'_, C> {
             && !domain.interrupted()
             && (self.continuation)()
     }
+    fn maintenance_deadline(&self) -> Option<Instant> {
+        let epoch = self.epoch?;
+        if epoch.idle_slots.load(Ordering::Acquire) != 0 {
+            return None;
+        }
+        epoch.preemption_hint()
+    }
     #[cfg(target_os = "none")]
     fn pause(&mut self, _: &mut Option<Box<View>>) -> bool {
         // A resident CPU cannot park its native engine frame. Decline the

@@ -469,7 +469,9 @@ static uint32_t run_primary(unsigned char *ram, uint64_t *elapsed) {
     drain();
 #endif
 #ifdef SESSION_BOOT
-    join_peers(ram, (uint32_t)value, returns);
+    uint64_t exec_ns = 0, wfi_ns = 0;
+    sample_hvf_vcpu(cpu, &exec_ns, &wfi_ns);
+    join_peers(ram, (uint32_t)value, returns, exec_ns, wfi_ns);
 #endif
     CHECK(hv_vcpu_destroy(cpu));
     return (uint32_t)value;
@@ -721,7 +723,7 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
     drain();
 #endif
 #ifdef SESSION_BOOT
-    join_peers(ram, value, returns);
+    join_peers(ram, value, returns, 0, 0);
 #endif
 #ifdef SESSION_VHOST
     net_stop(net);

@@ -145,6 +145,15 @@ static void report_memory(const uint64_t *h, size_t size) {
     if (h[112] == UINT64_C(0x5452414d44494f31))
         printf("DISK_PHASE startup=%llu running=%llu shutdown=%llu\n",
                (unsigned long long)h[113], (unsigned long long)h[114], (unsigned long long)h[115]);
+    if (h[116] == UINT64_C(0x5452414d45585431))
+        printf("EXITS timer_write=%llu timer_cancel=%llu timer_fire=%llu timer_stale=%llu "
+               "ipi_wake=%llu ipi_map=%llu ipi_recv=%llu idle_ns=%llu eoi=%llu msr_rd=%llu msr_wr=%llu\n",
+               (unsigned long long)h[117], (unsigned long long)h[118],
+               (unsigned long long)h[119], (unsigned long long)h[120],
+               (unsigned long long)h[121], (unsigned long long)h[122],
+               (unsigned long long)h[123], (unsigned long long)h[124],
+               (unsigned long long)h[125], (unsigned long long)h[126],
+               (unsigned long long)h[127]);
     if (h[97] || h[99])
         printf("KMAP mapped=%llu unmapped=%llu tables=%llu\n",
                (unsigned long long)h[97], (unsigned long long)h[98], (unsigned long long)h[99]);

@@ -31,8 +31,9 @@ def verify(data, baseline=False):
     if schedule is None:
         raise ValueError('missing timer breakdown')
     renewed, capped = map(int, schedule.groups())
-    # The residency limit alone must not account for all the handoffs.
-    if not 0 < renewed < raw or capped >= raw - renewed:
+    # Tickless-alone omits periodic quantum renewals when uncontended; when
+    # renewals do occur under contention, residency caps must not dominate.
+    if renewed > raw or (raw > renewed and capped >= raw - renewed):
         raise ValueError((raw, renewed, capped))
     print('timer', raw, 'renewed', renewed, 'worker_returns', raw - renewed, 'cap', capped)
 

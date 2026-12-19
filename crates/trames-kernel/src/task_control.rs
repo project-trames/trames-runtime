@@ -309,6 +309,40 @@ impl Group {
             held: None,
         }
     }
+    /// Enter the control lease and optionally bind a pre-allocated interrupt
+    /// handle under the same lock acquisition. Returns `(lease, ready)`.
+    pub fn enter_with_interrupt(
+        self: &Arc<Self>,
+        task: &Arc<IoTask>,
+        pid: u32,
+        interrupt: Option<InterruptTarget>,
+    ) -> (Lease, bool) {
+        let weak = Arc::downgrade(task);
+        let (pending, ready) = {
+            let mut state = self.state.lock().unwrap();
+            state.group.enter(task, pid);
+            if let Some(interrupt) = interrupt {
+                let result = state.group.bind_interrupt(pid, &weak, interrupt);
+                let ready = result.is_ok() && (!self.stopped() || !task.job_stopped());
+                let pending = result.ok().and_then(|binding| binding.pending);
+                (pending, ready)
+            } else {
+                (None, true)
+            }
+        };
+        if let Some(target) = pending {
+            target.request_exit();
+        }
+        (
+            Lease {
+                group: self.clone(),
+                pid,
+                task: weak,
+                held: None,
+            },
+            ready,
+        )
+    }
     /// Publish membership and the original task's kernel hold together.
     /// No stop observer can acknowledge a new member between these updates.
     pub fn publish_hold(&self, pid: u32, task: &Arc<IoTask>, held: bool) {

@@ -5,6 +5,8 @@
 struct peer {
     unsigned index;
     uint64_t returns;
+    uint64_t exec_ns;
+    uint64_t wfi_ns;
     unsigned char *ram;
     pthread_t thread;
 #ifndef __APPLE__
@@ -12,6 +14,25 @@ struct peer {
     struct kvm_run *stop;
 #endif
 };
+#ifdef __APPLE__
+static uint64_t mach_ticks_to_ns(uint64_t ticks) {
+    mach_timebase_info_data_t tb = {0};
+    mach_timebase_info(&tb);
+    return tb.denom ? (uint64_t)((__uint128_t)ticks * tb.numer / tb.denom) : ticks;
+}
+static void sample_hvf_vcpu(hv_vcpu_t cpu, uint64_t *exec_ns, uint64_t *wfi_ns) {
+    uint64_t ticks = 0;
+    *exec_ns = 0;
+    *wfi_ns = 0;
+    if (hv_vcpu_get_exec_time(cpu, &ticks) == HV_SUCCESS)
+        *exec_ns = mach_ticks_to_ns(ticks);
+    if (__builtin_available(macOS 27.0, *)) {
+        ticks = 0;
+        if (hv_vcpu_get_wait_for_interrupt_time(cpu, &ticks) == HV_SUCCESS)
+            *wfi_ns = mach_ticks_to_ns(ticks);
+    }
+}
+#endif
 static struct peer *peers;
 static pthread_mutex_t startup = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t ready = PTHREAD_COND_INITIALIZER;
@@ -103,6 +124,7 @@ static void *serve_peer(void *arg) {
 #endif
     }
 #ifdef __APPLE__
+    sample_hvf_vcpu(cpu, &p->exec_ns, &p->wfi_ns);
     CHECK(hv_vcpu_destroy(cpu));
 #endif
     return NULL;
@@ -136,12 +158,16 @@ static void start_peers(unsigned char *ram, int vm, int size) {
     release_peers();
 #endif
 }
-static void join_peers(unsigned char *ram, uint32_t code, uint64_t returns) {
+static void join_peers(unsigned char *ram, uint32_t code, uint64_t returns,
+                       uint64_t exec_ns, uint64_t wfi_ns) {
     // Count successful monitor returns, including one terminal doorbell per
     // CPU. This deliberately does not claim to count hidden EL2 transitions.
     const uint64_t *header = (const uint64_t *)(ram + 0x100000);
     const bool probe = header[100] == UINT64_C(0x5452414d57525431);
+    const bool exit_probe = header[116] == UINT64_C(0x5452414d45585431);
     if (probe) printf("MONITOR cpu=0 returns=%llu\n", (unsigned long long)returns);
+    if (exit_probe) printf("HVF_EXEC cpu=0 exec_ns=%llu wfi_ns=%llu\n",
+                           (unsigned long long)exec_ns, (unsigned long long)wfi_ns);
     if (session_cpus == 1) { (void)report_cpus(ram); return; }
     if (code > 255) {
         if (code == 0xbad1) {
@@ -157,6 +183,8 @@ static void join_peers(unsigned char *ram, uint32_t code, uint64_t returns) {
         struct peer *p = &peers[i - 1];
         if (pthread_join(p->thread, NULL)) exit(2);
         if (probe) printf("MONITOR cpu=%u returns=%llu\n", i, (unsigned long long)p->returns);
+        if (exit_probe) printf("HVF_EXEC cpu=%u exec_ns=%llu wfi_ns=%llu\n", i,
+                               (unsigned long long)p->exec_ns, (unsigned long long)p->wfi_ns);
 #ifndef __APPLE__
         munmap(p->stop, p->size);
         close(p->cpu);
