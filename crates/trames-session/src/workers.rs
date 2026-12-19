@@ -611,9 +611,12 @@ impl<C: Cpu> Starter<C> {
         }
         let (send, receive) = mpsc::channel::<Command<C>>();
         let run=self.runner(index, move || receive.recv().ok());
-        let join = thread::Builder::new()
-            .name(format!("trames-cpu-{index}"))
-            .spawn(run)?;
+        let mut builder = thread::Builder::new().name(format!("trames-cpu-{index}"));
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        {
+            builder = builder.stack_size(8 * 1024 * 1024);
+        }
+        let join = builder.spawn(run)?;
         *slot = Some(Worker::<C> {
             send,
             join,
