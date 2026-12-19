@@ -9,6 +9,7 @@
 .set descriptor, gdt + 56
 .set gdtr, gdt + 72
 .set idtr, gdtr + 10
+.set idle_irq, 224
 .section .text.boot,"ax"
 .global _start
 _start:
@@ -173,21 +174,30 @@ syscall_entry:
     jmp save_user
 vector255:
     iretq
+idle66:
+    or dword ptr gs:[idle_irq], 4
+    iretq
+idle65:
+    or dword ptr gs:[idle_irq], 2
+    iretq
+idle64:
+    or dword ptr gs:[idle_irq], 1
+    iretq
 vector66:
     test byte ptr [rsp+8], 3
-    jz vector255
+    jz idle66
     push 0
     push 66
     jmp stopped
 vector65:
     test byte ptr [rsp+8], 3
-    jz vector255
+    jz idle65
     push 0
     push 65
     jmp stopped
 vector64:
     test byte ptr [rsp+8], 3
-    jz vector255
+    jz idle64
     push 0
     push 64
     jmp stopped

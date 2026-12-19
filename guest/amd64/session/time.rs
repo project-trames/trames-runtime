@@ -18,11 +18,19 @@ fn write(reg: u64, n: u32) {
 // Capture hardware APIC IDs before the common online rendezvous.
 // Neither KVM nor WHPX needs to deliver scheduler events on our behalf.
 static DESTINATION: [AtomicU32; CPUS] = [const { AtomicU32::new(0) }; CPUS];
+// Cache the last ICR-high destination programmed on each CPU so repeated IPIs
+// to the same target skip the 0x310 xAPIC MMIO trap.
+static LAST_DEST: [AtomicU32; CPUS] = [const { AtomicU32::new(u32::MAX) }; CPUS];
 
 pub fn interrupt(cpu: usize) {
     // Only this vCPU programs its ICR, with local interrupts masked.
     // Both supported virtual xAPICs accept the ICR write synchronously.
-    write(0x310, DESTINATION[cpu].load(Relaxed));
+    let dest = DESTINATION[cpu].load(Relaxed);
+    let me = session::trames_guest_cpu();
+    if LAST_DEST[me].load(Relaxed) != dest {
+        write(0x310, dest);
+        LAST_DEST[me].store(dest, Relaxed);
+    }
     write(0x300, 0x4000 | 65);
 }
 pub fn reseed() {
@@ -101,22 +109,38 @@ pub fn acknowledge() {
 pub fn sleep(at: u64) {
     arm(at);
     let previous = crate::arch::kernel_map::park();
-    // SAFETY: STI's interrupt shadow covers HLT. Timer entry returns
-    // to CLI when the interrupted context was already CPL0.
-    unsafe { asm!("sti", "hlt", "cli", options(nostack)) }
-    crate::arch::kernel_map::resume(previous);
-    // An IPI can beat a deadline. Cancel the outstanding timer so the
-    // next task cannot inherit it after the software cache is cleared.
-    if CPUS > 1 || session::devices_enabled() {
-        arm(0);
+    // Clear the per-CPU idle-vector bitmask in the GS bank (offset 224),
+    // wait with interrupts enabled, then collect which vector(s) woke us
+    // without trapping to read xAPIC ISR (0x120).
+    let fired: u32;
+    // SAFETY: STI's interrupt shadow covers HLT. Vectors 64/65/66 set bits
+    // 0/1/2 in gs:[224] and return via IRETQ to CLI when CPL0 was interrupted.
+    unsafe {
+        asm!(
+            "mov dword ptr gs:[224], 0",
+            "sti",
+            "hlt",
+            "cli",
+            "mov {fired:e}, dword ptr gs:[224]",
+            fired = out(reg) fired,
+            options(nostack),
+        )
     }
-    // CPL0 resumes directly from the idle gate. Read the in-service
-    // bit before EOI, while maskable interrupts are still disabled.
-    // SAFETY: local xAPIC read-only ISR for vectors 64..95.
-    let net = session::devices_enabled()
-        && unsafe { ((APIC + 0x120) as *const u32).read_volatile() } & 4 != 0;
-    wake();
-    if net {
+    crate::arch::kernel_map::resume(previous);
+    // If vector 64 (one-shot timer) fired, the APIC timer count is already 0,
+    // so skip the redundant 0x380 MMIO disarm trap. Only disarm when a peer
+    // IPI or device beat an armed deadline.
+    if fired & 1 != 0 {
+        super::session::local().timer.store(0, Relaxed);
+    } else if at != 0 && (CPUS > 1 || session::devices_enabled()) {
+        arm(0);
+    } else {
+        super::session::local().timer.store(0, Relaxed);
+    }
+    for _ in 0..fired.count_ones() {
+        acknowledge();
+    }
+    if session::devices_enabled() && (fired & 4 != 0) {
         session::device_interrupt();
     }
 }

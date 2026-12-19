@@ -56,6 +56,14 @@ pub(crate) fn park() -> u64 {
     SEEN[trames_guest_cpu()].swap(u64::MAX, SeqCst)
 }
 pub(crate) fn resume(previous: u64) {
-    SEEN[trames_guest_cpu()].store(0, SeqCst);
-    refresh(previous);
+    let cpu = trames_guest_cpu();
+    SEEN[cpu].store(0, SeqCst);
+    let epoch = EPOCH.load(SeqCst);
+    if previous != epoch {
+        // SAFETY: reload the live CR3 without changing its root or flags.
+        unsafe { asm!("mov {0}, cr3", "mov cr3, {0}", out(reg) _, options(nostack)) }
+    }
+    if epoch != 0 {
+        SEEN[cpu].store(epoch, SeqCst);
+    }
 }
