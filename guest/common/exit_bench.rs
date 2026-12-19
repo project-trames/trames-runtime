@@ -191,37 +191,68 @@ fn run_aarch64(out: &mut String, freq: u64) {
 fn run_amd64(out: &mut String, freq: u64) {
     use core::arch::asm;
     const APIC: u64 = DIRECT + 0x110000;
+    let caps = super::word(110);
+    let x2apic = (caps & 2) != 0;
+    let tsc_dl = (caps & 4) != 0;
+    let _ = writeln!(out, "BENCH_AMD64_CAPS x2apic={} tsc_deadline={}", x2apic as u8, tsc_dl as u8);
 
     let n = 10_000u64;
-    // 1. xAPIC timer write (0x380)
-    let t0 = time::counter();
-    for _ in 0..n {
-        unsafe { ((APIC + 0x380) as *mut u32).write_volatile(0xffff_ffff) };
+    if tsc_dl {
+        let far = time::counter().saturating_add(freq * 60);
+        let t0 = time::counter();
+        for i in 0..n {
+            let v = far.wrapping_add(i);
+            unsafe {
+                asm!("wrmsr", in("ecx") 0x6e0u32, in("eax") v as u32, in("edx") (v >> 32) as u32, options(nostack));
+            }
+        }
+        let dt = time::counter().saturating_sub(t0);
+        unsafe { asm!("wrmsr", in("ecx") 0x6e0u32, in("eax") 0u32, in("edx") 0u32, options(nostack)) };
+        record(out, "tsc_deadline_wrmsr", dt, n, freq);
     }
-    let dt = time::counter().saturating_sub(t0);
-    unsafe { ((APIC + 0x380) as *mut u32).write_volatile(0) };
-    record(out, "xapic_timer_wr", dt, n, freq);
+    if x2apic {
+        if !tsc_dl {
+            let t0 = time::counter();
+            for _ in 0..n {
+                unsafe { asm!("wrmsr", in("ecx") 0x838u32, in("eax") 0xffff_ffffu32, in("edx") 0u32, options(nostack)) };
+            }
+            let dt = time::counter().saturating_sub(t0);
+            unsafe { asm!("wrmsr", in("ecx") 0x838u32, in("eax") 0u32, in("edx") 0u32, options(nostack)) };
+            record(out, "x2apic_timer_wrmsr", dt, n, freq);
+        }
+        let t0 = time::counter();
+        for _ in 0..n {
+            unsafe { asm!("wrmsr", in("ecx") 0x80bu32, in("eax") 0u32, in("edx") 0u32, options(nostack)) };
+        }
+        record(out, "x2apic_eoi_wrmsr", time::counter().saturating_sub(t0), n, freq);
+    } else {
+        if !tsc_dl {
+            let t0 = time::counter();
+            for _ in 0..n {
+                unsafe { ((APIC + 0x380) as *mut u32).write_volatile(0xffff_ffff) };
+            }
+            let dt = time::counter().saturating_sub(t0);
+            unsafe { ((APIC + 0x380) as *mut u32).write_volatile(0) };
+            record(out, "xapic_timer_wr", dt, n, freq);
+        }
+        let t0 = time::counter();
+        for _ in 0..n {
+            unsafe { ((APIC + 0xb0) as *mut u32).write_volatile(0) };
+        }
+        record(out, "xapic_eoi_wr", time::counter().saturating_sub(t0), n, freq);
 
-    // 2. xAPIC EOI write (0xb0)
-    let t0 = time::counter();
-    for _ in 0..n {
-        unsafe { ((APIC + 0xb0) as *mut u32).write_volatile(0) };
-    }
-    record(out, "xapic_eoi_wr", time::counter().saturating_sub(t0), n, freq);
+        let t0 = time::counter();
+        for _ in 0..n {
+            let _ = unsafe { ((APIC + 0x120) as *const u32).read_volatile() };
+        }
+        record(out, "xapic_isr_rd", time::counter().saturating_sub(t0), n, freq);
 
-    // 3. xAPIC ISR read (0x120)
-    let t0 = time::counter();
-    for _ in 0..n {
-        let _ = unsafe { ((APIC + 0x120) as *const u32).read_volatile() };
+        let t0 = time::counter();
+        for _ in 0..n {
+            unsafe { ((APIC + 0x310) as *mut u32).write_volatile(0) };
+        }
+        record(out, "xapic_icr_hi_wr", time::counter().saturating_sub(t0), n, freq);
     }
-    record(out, "xapic_isr_rd", time::counter().saturating_sub(t0), n, freq);
-
-    // 4. xAPIC ICR high write (0x310)
-    let t0 = time::counter();
-    for _ in 0..n {
-        unsafe { ((APIC + 0x310) as *mut u32).write_volatile(0) };
-    }
-    record(out, "xapic_icr_hi_wr", time::counter().saturating_sub(t0), n, freq);
 
     // 5. rdmsr / wrmsr FS_BASE (0xc0000100)
     let (mut lo, mut hi): (u32, u32) = (0, 0);

@@ -44,28 +44,38 @@ static void dump_kvm_vcpu_stats(unsigned index, int cpu_fd) {
     size_t desc_size = sizeof(struct kvm_stats_desc) + hdr.name_size;
     size_t desc_bytes = desc_size * hdr.num_desc;
     unsigned char *descs = malloc(desc_bytes);
-    uint64_t *vals = calloc(hdr.num_desc, sizeof(uint64_t));
-    if (descs && vals &&
-        pread(fd, descs, desc_bytes, hdr.desc_offset) == (ssize_t)desc_bytes &&
-        pread(fd, vals, hdr.num_desc * sizeof(uint64_t), hdr.data_offset) ==
-            (ssize_t)(hdr.num_desc * sizeof(uint64_t))) {
-        printf("KVM_STATS cpu=%u", index);
+    if (descs && pread(fd, descs, desc_bytes, hdr.desc_offset) == (ssize_t)desc_bytes) {
+        size_t total_items = 0;
         for (uint32_t i = 0; i < hdr.num_desc; ++i) {
             const struct kvm_stats_desc *d = (const struct kvm_stats_desc *)(descs + i * desc_size);
-            if (d->size != 1) continue;
-            const char *name = d->name;
-            if (!strcmp(name, "exits") || !strcmp(name, "halt_exits") ||
-                !strcmp(name, "irq_exits") || !strcmp(name, "mmio_exits") ||
-                !strcmp(name, "io_exits") || !strcmp(name, "pf_taken") ||
-                !strcmp(name, "pf_fixed") || !strcmp(name, "signal_exits") ||
-                !strcmp(name, "halt_successful_poll") || !strcmp(name, "halt_attempted_poll")) {
-                printf(" %s=%llu", name, (unsigned long long)vals[i]);
-            }
+            total_items += d->size;
         }
-        putchar('\n');
+        uint64_t *vals = calloc(total_items, sizeof(uint64_t));
+        if (vals && pread(fd, vals, total_items * sizeof(uint64_t), hdr.data_offset) ==
+                        (ssize_t)(total_items * sizeof(uint64_t))) {
+            printf("KVM_STATS cpu=%u", index);
+            size_t pos = 0;
+            for (uint32_t i = 0; i < hdr.num_desc; ++i) {
+                const struct kvm_stats_desc *d =
+                    (const struct kvm_stats_desc *)(descs + i * desc_size);
+                if (d->size == 1) {
+                    const char *name = d->name;
+                    if (!strcmp(name, "exits") || !strcmp(name, "halt_exits") ||
+                        !strcmp(name, "irq_exits") || !strcmp(name, "mmio_exits") ||
+                        !strcmp(name, "io_exits") || !strcmp(name, "pf_taken") ||
+                        !strcmp(name, "pf_fixed") || !strcmp(name, "signal_exits") ||
+                        !strcmp(name, "halt_successful_poll") ||
+                        !strcmp(name, "halt_attempted_poll")) {
+                        printf(" %s=%llu", name, (unsigned long long)vals[pos]);
+                    }
+                }
+                pos += d->size;
+            }
+            putchar('\n');
+        }
+        free(vals);
     }
     free(descs);
-    free(vals);
     close(fd);
 }
 #endif

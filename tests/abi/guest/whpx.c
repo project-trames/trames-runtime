@@ -409,19 +409,30 @@ int main(int argc, char **argv) {
     if (session && ((const uint64_t *)((const unsigned char *)ram + 0x100000))[116] ==
                        UINT64_C(0x5452414d45585431)) {
         for (UINT32 i = 0; i < count; ++i) {
-            WHV_PROCESSOR_INTERCEPT_COUNTERS ic = {0};
+            WHV_PROCESSOR_RUNTIME_COUNTERS rc = {0};
+            WHV_PROCESSOR_ACTIVITY_COUNTERS ic = {0};
             WHV_PROCESSOR_APIC_COUNTERS ac = {0};
             UINT32 written = 0;
             if (SUCCEEDED(WHvGetVirtualProcessorCounters(
+                    vm, i, WHvProcessorCounterSetRuntime, &rc, sizeof(rc), &written))) {
+                printf("WHPX_RUNTIME cpu=%u total_ns=%llu hv_ns=%llu\n",
+                       i,
+                       (unsigned long long)rc.TotalRuntime100ns * 100ULL,
+                       (unsigned long long)rc.HypervisorRuntime100ns * 100ULL);
+            }
+            if (SUCCEEDED(WHvGetVirtualProcessorCounters(
                     vm, i, WHvProcessorCounterSetIntercepts, &ic, sizeof(ic), &written))) {
                 printf("WHPX_INTERCEPT cpu=%u msr=%llu io=%llu hlt=%llu cpuid=%llu "
-                       "gpa_fault=%llu other=%llu\n",
+                       "cr=%llu inv=%llu npf=%llu pending_irq=%llu other=%llu\n",
                        i,
                        (unsigned long long)ic.MsrAccesses.Count,
                        (unsigned long long)ic.IoInstructions.Count,
                        (unsigned long long)ic.HaltInstructions.Count,
                        (unsigned long long)ic.CpuidInstructions.Count,
+                       (unsigned long long)ic.ControlRegisterAccesses.Count,
                        (unsigned long long)ic.PageInvalidations.Count,
+                       (unsigned long long)ic.NestedPageFaultIntercepts.Count,
+                       (unsigned long long)ic.PendingInterrupts.Count,
                        (unsigned long long)ic.OtherIntercepts.Count);
             }
             if (SUCCEEDED(WHvGetVirtualProcessorCounters(
