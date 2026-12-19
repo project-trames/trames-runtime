@@ -521,11 +521,11 @@ pub mod execution_io {
         #[cfg(target_os = "none")]
         fn bind_resident(
             &mut self,
-            control: alloc::sync::Weak<dyn super::ResidentControl>,
+            resident: alloc::sync::Weak<dyn super::ResidentControl>,
             root: &trames_vfs::Vfs,
             pid1: alloc::sync::Arc<trames_kernel::signal::IoTask>,
         ) -> io::Result<()> {
-            super::GuestOutput::bind_resident(self, control, root, pid1)
+            super::GuestOutput::bind_resident(self, resident, root, pid1)
         }
         fn bind_host_wake(&mut self, wake: alloc::sync::Arc<HostWake>) {
             super::GuestOutput::bind_host_wake(self, wake)
