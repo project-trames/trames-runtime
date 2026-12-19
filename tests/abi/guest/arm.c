@@ -141,6 +141,27 @@ static unsigned char *allocate_ram(bool dynamic) {
     return mmap(NULL, ram_size, prot, flags, -1, 0);
 }
 
+#ifdef SESSION_BOOT
+static unsigned char *allocate_session_ram(void) {
+    const int prot = PROT_READ | PROT_WRITE;
+    const int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (ram_size >= BLOCK_BYTES) {
+        unsigned char *base = mmap(NULL, ram_size + BLOCK_BYTES, prot, flags, -1, 0);
+        if (base != MAP_FAILED) {
+            size_t prefix = (-(uintptr_t)base) & (BLOCK_BYTES - 1);
+            unsigned char *aligned = base + prefix;
+            if (prefix && munmap(base, prefix)) exit(2);
+            if (munmap(aligned + ram_size, BLOCK_BYTES - prefix)) exit(2);
+            (void)madvise(aligned, ram_size, MADV_HUGEPAGE);
+            return aligned;
+        }
+    }
+#endif
+    return mmap(NULL, ram_size, prot, flags, -1, 0);
+}
+#endif
+
 static void pulse(unsigned id);
 #ifdef GUEST_STORE
 enum { STORE_PORT = ENDPOINT + 16 };
@@ -401,6 +422,20 @@ static void affinity(hv_vcpu_t cpu, unsigned index) {
 
 #ifdef SESSION_BOOT
 #include "arm_session_smp.h"
+#ifdef KVM_PRE_FAULT_MEMORY
+static void prefault_kvm_range(int cpu_fd, uint64_t gpa, uint64_t len) {
+    struct kvm_pre_fault_memory range = { .gpa = gpa, .size = len, .flags = 0 };
+    while (range.size) {
+        uint64_t before = range.size;
+        int rc = ioctl(cpu_fd, KVM_PRE_FAULT_MEMORY, &range);
+        if (rc < 0) {
+            if (errno == EINTR || errno == EAGAIN) continue;
+            break;
+        }
+        if (range.size >= before) break;
+    }
+}
+#endif
 #endif
 static uint32_t run_primary(unsigned char *ram, uint64_t *elapsed) {
     hv_vcpu_t cpu;
@@ -594,6 +629,20 @@ static uint64_t read_core(int cpu, uint64_t offset) {
 
 #ifdef SESSION_BOOT
 #include "arm_session_smp.h"
+#ifdef KVM_PRE_FAULT_MEMORY
+static void prefault_kvm_range(int cpu_fd, uint64_t gpa, uint64_t len) {
+    struct kvm_pre_fault_memory range = { .gpa = gpa, .size = len, .flags = 0 };
+    while (range.size) {
+        uint64_t before = range.size;
+        int rc = ioctl(cpu_fd, KVM_PRE_FAULT_MEMORY, &range);
+        if (rc < 0) {
+            if (errno == EINTR || errno == EAGAIN) continue;
+            break;
+        }
+        if (range.size >= before) break;
+    }
+}
+#endif
 #endif
 static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
 #ifdef SESSION_BOOT
@@ -663,6 +712,16 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
     CALL(cpu, KVM_ARM_VCPU_INIT, &init);
 #ifdef SESSION_BOOT
     start_peers(ram, vm, CALL(kvm, KVM_GET_VCPU_MMAP_SIZE, 0));
+#ifdef KVM_PRE_FAULT_MEMORY
+    if (ioctl(vm, KVM_CHECK_EXTENSION, KVM_CAP_PRE_FAULT_MEMORY) > 0) {
+        uint64_t loaded = ((const uint64_t *)(ram + 0x100000))[5];
+        uint64_t end = (loaded + BLOCK_BYTES - 1) & ~(uint64_t)(BLOCK_BYTES - 1);
+        if (end > ram_size) end = ram_size;
+        uint64_t low_end = end < low ? end : low;
+        if (low_end) prefault_kvm_range(cpu, 0, low_end);
+        if (end > low) prefault_kvm_range(cpu, HIGH_IPA, end - low);
+    }
+#endif
 #endif
 #ifdef SESSION_GPU
     gpu_vm = vm;
@@ -782,7 +841,7 @@ static int session_boot(const char *path, unsigned scenario, bool capture, unsig
     FILE *image = fopen(path, "rb");
     ram_size = session_size(image, (UINT64_C(1) << 36) - (HIGH_IPA - LOW_RAM));
     if (!ram_size || ram_size % (size_t)getpagesize()) return 2;
-    unsigned char *memory = allocate_ram(false);
+    unsigned char *memory = allocate_session_ram();
     if (memory == MAP_FAILED || !read_session(memory, image, ram_size, UINT64_C(0xffff000000000000))) return 2;
     fclose(image);
     uint64_t *header = (uint64_t *)(memory + 0x100000);

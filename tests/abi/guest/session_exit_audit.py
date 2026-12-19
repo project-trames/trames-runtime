@@ -49,7 +49,7 @@ def main():
             hdr, out = run_image(monitor, ram, timeout=30)
             print(out.strip(), flush=True)
             for line in hdr.splitlines():
-                if line.startswith(('Session ', 'HVF_EXEC ', 'KVM_STATS ', 'WHPX_')):
+                if line.startswith(('Session ', 'HVF_EXEC ', 'KVM_STATS ', 'KVM_VM_STATS ', 'WHPX_')):
                     print(line, flush=True)
 
         if args.only in ('loads', 'all'):
@@ -69,7 +69,7 @@ def main():
                 if out.strip():
                     print(out.strip(), flush=True)
                 for line in hdr.splitlines():
-                    if line.startswith(('EXITS ', 'SCHEDULE ', 'Session ', 'CPU ', 'HVF_EXEC ', 'KVM_STATS ', 'WHPX_', 'MAPPINGS ', 'MM ')):
+                    if line.startswith(('EXITS ', 'SCHEDULE ', 'Session ', 'CPU ', 'HVF_EXEC ', 'KVM_STATS ', 'KVM_VM_STATS ', 'WHPX_', 'MAPPINGS ', 'MM ')):
                         print(line, flush=True)
             # Also run session_mm for mapping revocation IPIs
             ram = d / 'mm.ram'

@@ -36,6 +36,25 @@ struct processor {
 #endif
 };
 
+typedef HRESULT (WINAPI *whv_advise_gpa_range_fn)(
+    WHV_PARTITION_HANDLE, const WHV_MEMORY_RANGE_ENTRY *, UINT32,
+    WHV_ADVISE_GPA_RANGE_CODE, const VOID *, UINT32);
+
+static void prefault_whpx_range(WHV_PARTITION_HANDLE vm, UINT64 gpa, UINT64 len) {
+    HMODULE mod = GetModuleHandleA("WinHvPlatform.dll");
+    if (!mod) return;
+    whv_advise_gpa_range_fn advise =
+        (whv_advise_gpa_range_fn)GetProcAddress(mod, "WHvAdviseGpaRange");
+    if (!advise) return;
+    WHV_MEMORY_RANGE_ENTRY range = {0};
+    range.GuestAddress = gpa;
+    range.SizeInBytes = len;
+    WHV_ADVISE_GPA_RANGE_POPULATE pop = {0};
+    pop.Flags.Prefetch = 1;
+    pop.AccessType = WHvMemoryAccessWrite;
+    (void)advise(vm, &range, 1, WHvAdviseGpaRangeCodePopulate, &pop, sizeof(pop));
+}
+
 static int create_cpu(WHV_PARTITION_HANDLE vm, UINT32 index, int avx) {
     CHECK(WHvCreateVirtualProcessor(vm, index, 0));
     const WHV_REGISTER_NAME names[] = {
@@ -312,6 +331,13 @@ int main(int argc, char **argv) {
         CHECK(WHvMapGpaRange(vm, (unsigned char *)ram + initial, HIGH_IPA, size - initial,
                             WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite | WHvMapGpaRangeFlagExecute));
     }
+    if (session) {
+        UINT64 loaded = ((const uint64_t *)((const unsigned char *)ram + 0x100000))[5];
+        if (loaded > size) loaded = size;
+        UINT64 low_end = loaded < initial ? loaded : initial;
+        if (low_end) prefault_whpx_range(vm, 0, low_end);
+        if (loaded > initial) prefault_whpx_range(vm, HIGH_IPA, loaded - initial);
+    }
     struct processor *cpus = calloc(count, sizeof *cpus);
     HANDLE *peers = calloc(count, sizeof *peers);
     if (!cpus || !peers) return 2;
@@ -408,6 +434,15 @@ int main(int argc, char **argv) {
     }
     if (session && ((const uint64_t *)((const unsigned char *)ram + 0x100000))[116] ==
                        UINT64_C(0x5452414d45585431)) {
+        WHV_PARTITION_MEMORY_COUNTERS mc = {0};
+        UINT32 mem_written = 0;
+        if (SUCCEEDED(WHvGetPartitionCounters(
+                vm, WHvPartitionCounterSetMemory, &mc, sizeof(mc), &mem_written))) {
+            printf("WHPX_MEM mapped4k=%llu mapped2m=%llu mapped1g=%llu\n",
+                   (unsigned long long)mc.Mapped4KPageCount,
+                   (unsigned long long)mc.Mapped2MPageCount,
+                   (unsigned long long)mc.Mapped1GPageCount);
+        }
         for (UINT32 i = 0; i < count; ++i) {
             WHV_PROCESSOR_RUNTIME_COUNTERS rc = {0};
             WHV_PROCESSOR_ACTIVITY_COUNTERS ic = {0};

@@ -33,6 +33,48 @@ static void expired(union sigval value) {
 #endif
 
 #ifdef KVM_GET_STATS_FD
+static void dump_kvm_vm_stats(int vm_fd) {
+    int fd = ioctl(vm_fd, KVM_GET_STATS_FD, 0);
+    if (fd < 0) return;
+    struct kvm_stats_header hdr;
+    if (pread(fd, &hdr, sizeof(hdr), 0) != (ssize_t)sizeof(hdr)) {
+        close(fd);
+        return;
+    }
+    size_t desc_size = sizeof(struct kvm_stats_desc) + hdr.name_size;
+    size_t desc_bytes = desc_size * hdr.num_desc;
+    unsigned char *descs = malloc(desc_bytes);
+    if (descs && pread(fd, descs, desc_bytes, hdr.desc_offset) == (ssize_t)desc_bytes) {
+        size_t total_items = 0;
+        for (uint32_t i = 0; i < hdr.num_desc; ++i) {
+            const struct kvm_stats_desc *d = (const struct kvm_stats_desc *)(descs + i * desc_size);
+            total_items += d->size;
+        }
+        uint64_t *vals = calloc(total_items, sizeof(uint64_t));
+        if (vals && pread(fd, vals, total_items * sizeof(uint64_t), hdr.data_offset) ==
+                        (ssize_t)(total_items * sizeof(uint64_t))) {
+            printf("KVM_VM_STATS");
+            size_t pos = 0;
+            for (uint32_t i = 0; i < hdr.num_desc; ++i) {
+                const struct kvm_stats_desc *d =
+                    (const struct kvm_stats_desc *)(descs + i * desc_size);
+                if (d->size == 1) {
+                    const char *name = d->name;
+                    if (!strcmp(name, "pages_4k") || !strcmp(name, "pages_2m") ||
+                        !strcmp(name, "pages_1g") || !strcmp(name, "remote_tlb_flush")) {
+                        printf(" %s=%llu", name, (unsigned long long)vals[pos]);
+                    }
+                }
+                pos += d->size;
+            }
+            putchar('\n');
+        }
+        free(vals);
+    }
+    free(descs);
+    close(fd);
+}
+
 static void dump_kvm_vcpu_stats(unsigned index, int cpu_fd) {
     int fd = ioctl(cpu_fd, KVM_GET_STATS_FD, 0);
     if (fd < 0) return;
@@ -284,6 +326,44 @@ static void *execute(void *arg) {
     return NULL;
 }
 
+static void *alloc_session_ram(size_t size) {
+    const int prot = PROT_READ | PROT_WRITE;
+    const int flags = MAP_ANONYMOUS | MAP_PRIVATE;
+#ifdef MADV_HUGEPAGE
+    const size_t align = 2u << 20;
+    if (size >= align) {
+        unsigned char *base = mmap(NULL, size + align, prot, flags, -1, 0);
+        if (base != MAP_FAILED) {
+            size_t prefix = (-(uintptr_t)base) & (align - 1);
+            unsigned char *aligned = base + prefix;
+            if (prefix && munmap(base, prefix)) exit(2);
+            if (munmap(aligned + size, align - prefix)) exit(2);
+            // Best-effort THP hint before loading the boot prefix so KVM can
+            // back both boot RAM and on-demand heap with 2 MiB EPT mappings
+            // without eagerly committing untouched heap pages.
+            (void)madvise(aligned, size, MADV_HUGEPAGE);
+            return aligned;
+        }
+    }
+#endif
+    return mmap(NULL, size, prot, flags, -1, 0);
+}
+
+#ifdef KVM_PRE_FAULT_MEMORY
+static void prefault_kvm_range(int cpu_fd, uint64_t gpa, uint64_t len) {
+    struct kvm_pre_fault_memory range = { .gpa = gpa, .size = len, .flags = 0 };
+    while (range.size) {
+        uint64_t before = range.size;
+        int rc = ioctl(cpu_fd, KVM_PRE_FAULT_MEMORY, &range);
+        if (rc < 0) {
+            if (errno == EINTR || errno == EAGAIN) continue;
+            break;
+        }
+        if (range.size >= before) break;
+    }
+}
+#endif
+
 static uint32_t result_of(struct processor *p);
 
 int main(int argc, char **argv) {
@@ -307,8 +387,9 @@ int main(int argc, char **argv) {
     FILE *image = fopen(argv[1], "rb");
     size_t size = session ? session_size(image, DIRECT_LIMIT) : RAM;
     if (!size) return 2;
-    void *ram = mmap(NULL, size, PROT_READ | PROT_WRITE,
-                     MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+    void *ram = session ? alloc_session_ram(size)
+                        : mmap(NULL, size, PROT_READ | PROT_WRITE,
+                               MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
     if (!image || ram == MAP_FAILED || (session ? !load_session(ram, image, size) :
         fread(ram, 1, RAM, image) != RAM || fgetc(image) != EOF || ferror(image))) return 2;
     fclose(image);
@@ -352,6 +433,17 @@ int main(int argc, char **argv) {
         cpus[i] = create_cpu(kvm, vm, ram, i, session, avx);
         if (!i || session) cpus[i].provider = &provider;
     }
+#ifdef KVM_PRE_FAULT_MEMORY
+    if (session && ioctl(vm, KVM_CHECK_EXTENSION, KVM_CAP_PRE_FAULT_MEMORY) > 0) {
+        const uint64_t align = UINT64_C(2) << 20;
+        uint64_t loaded = ((const uint64_t *)((const unsigned char *)ram + 0x100000))[5];
+        uint64_t end = (loaded + align - 1) & ~(align - 1);
+        if (end > size) end = size;
+        uint64_t low_end = end < initial ? end : initial;
+        if (low_end) prefault_kvm_range(cpus[0].cpu, 0, low_end);
+        if (end > initial) prefault_kvm_range(cpus[0].cpu, HIGH_IPA, end - initial);
+    }
+#endif
 #ifdef SESSION_VHOST
     int net = net_start(vm, ram);
 #endif
@@ -390,6 +482,7 @@ int main(int argc, char **argv) {
     }
 #ifdef KVM_GET_STATS_FD
     if (session && ((const uint64_t *)(ram + 0x100000))[116] == UINT64_C(0x5452414d45585431)) {
+        dump_kvm_vm_stats(vm);
         for (unsigned i = 0; i < count; ++i) dump_kvm_vcpu_stats(i, cpus[i].cpu);
     }
 #endif
