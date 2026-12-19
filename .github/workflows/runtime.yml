@@ -21,6 +21,7 @@ jobs:
         if: runner.os == 'Linux'
         run: python3 scripts/check-alsa-abi.py
       - run: rustup show
+      - uses: ./.github/actions/cargo-cache
       - run: python3 scripts/check-execution-boundaries.py
       - run: |
           python3 scripts/build-guest-cli.py
@@ -44,6 +45,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup show
+      - uses: ./.github/actions/cargo-cache
       - run: cargo clippy -p trames-jit-v2 --all-targets --features native-aarch64 --locked -- -D warnings
       - run: cargo test -p trames-jit-v2 --features native-aarch64 --locked -- --test-threads=1
       - name: Record JIT v2 CPU microbenchmarks

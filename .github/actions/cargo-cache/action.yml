@@ -1,0 +1,31 @@
+name: Cache locked Cargo downloads
+description: Share registry archives between jobs without caching credentials or build outputs
+runs:
+  using: composite
+  steps:
+    - id: crates
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          ~/.cargo/registry/cache
+          ~/.cargo/registry/index
+        key: cargo-registry-v1-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'runtime/Cargo.lock', 'tests/abi/kernel-std/Cargo.lock', 'runtime/tests/abi/kernel-std/Cargo.lock') }}
+        restore-keys: |
+          cargo-registry-v1-${{ runner.os }}-
+    # Save before compilation so a failing test does not discard the downloads.
+    - if: steps.crates.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        for manifest in Cargo.toml runtime/Cargo.toml tests/abi/kernel-std/Cargo.toml runtime/tests/abi/kernel-std/Cargo.toml; do
+          if [[ -f "$manifest" ]]; then
+            cargo fetch --locked --manifest-path "$manifest"
+          fi
+        done
+    - if: steps.crates.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: |
+          ~/.cargo/registry/cache
+          ~/.cargo/registry/index
+        key: ${{ steps.crates.outputs.cache-primary-key }}

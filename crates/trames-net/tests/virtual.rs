@@ -163,9 +163,10 @@ fn policy_quota_teardown_and_reused_environment_id() {
     s.bind(parse("10.0.0.2:80")).unwrap();
     s.listen(1).unwrap();
     let b = Network::virtual_network(&f, 3, NetworkMode::Loopback).unwrap();
+    // Route lookup precedes egress policy. A loopback-only node has no route to a.
     assert_eq!(
         socket(&b, false, true).connect(parse("10.0.0.2:80")),
-        Err(NetError(13))
+        Err(NetError(101))
     );
     let off = Network::virtual_network(&f, 4, NetworkMode::Off).unwrap();
     assert!(matches!(off.socket(2, 1, 0), Err(NetError(13))));
@@ -706,7 +707,7 @@ fn unattached_fabric_has_no_external_addresses_and_loopback_stays_local() {
                 let client = socket(&n, v6, true);
                 connect(&client, addr);
                 let _ = until(&listener, || listener.accept());
-                assert_eq!(socket(&n, v6, false).connect(other), Err(NetError(13)));
+                assert_eq!(socket(&n, v6, false).connect(other), Err(NetError(101)));
             }
         }
         n.finish();
