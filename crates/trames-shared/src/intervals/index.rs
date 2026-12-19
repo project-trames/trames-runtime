@@ -10,7 +10,7 @@ use core::{
     ops::{Bound, RangeBounds},
 };
 
-const MIN: usize = 8;
+const MIN: usize = 16;
 const MAX: usize = 2 * MIN;
 
 #[derive(Clone)]

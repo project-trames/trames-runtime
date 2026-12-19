@@ -156,24 +156,65 @@ impl Memory {
         }
         // Warm checkpoints visit backing objects, not pages. A mapping edit
         // adjusts only its changed virtual pages against the existing index.
+        // First compute layout deltas without cloning the full layout BTreeMap:
+        // anonymous-only edits and edits within already-leased files reuse the
+        // existing Publication directly.
         let mut layouts = if let Some(cache) = &self.parallel_cache {
-            let mut layouts = cache.snapshot.backings.layouts.clone();
+            let mut deltas: BTreeMap<u64, (Option<Arc<layout::Layout>>, isize)> = BTreeMap::new();
             for base in &self.parallel_mappings {
-                if let Some(identity) = cache.snapshot.backings.layout_pages.get(base) {
-                    let entry = layouts.get_mut(identity).expect("indexed old layout");
-                    entry.1 -= 1;
-                    if entry.1 == 0 {
-                        layouts.remove(identity);
-                    }
-                }
-                if let Some(layout) = self
+                let old_id = cache.snapshot.backings.layout_pages.get(base).copied();
+                let new_layout = self
                     .pages
                     .get(base)
                     .and_then(|index| self.frames[*index].as_ref())
                     .and_then(|page| page.backing.as_ref())
-                    .and_then(|backing| backing.object.layout())
-                {
-                    layouts.entry(layout.identity()).or_insert((layout, 0)).1 += 1;
+                    .and_then(|backing| backing.object.layout());
+                let new_id = new_layout.as_ref().map(|l| l.identity());
+                if old_id == new_id {
+                    continue;
+                }
+                if let Some(id) = old_id {
+                    deltas.entry(id).or_insert((None, 0)).1 -= 1;
+                }
+                if let Some(layout) = new_layout {
+                    let id = layout.identity();
+                    let entry = deltas.entry(id).or_insert((None, 0));
+                    if entry.0.is_none() {
+                        entry.0 = Some(layout);
+                    }
+                    entry.1 += 1;
+                }
+            }
+            let set_changed = deltas.iter().any(|(&id, &(_, delta))| {
+                let old_count = cache.snapshot.backings.layouts.get(&id).map_or(0, |e| e.1);
+                let new_count = old_count.checked_add_signed(delta).expect("indexed layout count");
+                (old_count == 0) != (new_count == 0)
+            });
+            if !set_changed {
+                if let Some(publication) = &self.layout_publication {
+                    if publication.leases.len() == cache.snapshot.backings.layouts.len()
+                        && !publication.pending()
+                    {
+                        return Some(Some(publication.clone()));
+                    }
+                } else if !cache.snapshot.backings.has_layouts() {
+                    return Some(None);
+                }
+            }
+            let mut layouts = cache.snapshot.backings.layouts.clone();
+            for (id, (layout, delta)) in deltas {
+                if delta == 0 {
+                    continue;
+                }
+                if let Some(entry) = layouts.get_mut(&id) {
+                    let next = entry.1.checked_add_signed(delta).expect("indexed old layout");
+                    if next == 0 {
+                        layouts.remove(&id);
+                    } else {
+                        entry.1 = next;
+                    }
+                } else if delta > 0 {
+                    layouts.insert(id, (layout.expect("added layout"), delta as usize));
                 }
             }
             layouts
@@ -393,7 +434,7 @@ impl Memory {
         }
         if self.parallel_anonymous_dirty || !changes.is_empty() {
             snapshot.invalidate_tlb_epoch();
-            snapshot.anonymous.refresh(&self.anonymous, &changes);
+            snapshot.anonymous.refresh(&mut self.anonymous, &changes);
             self.anonymous_retired.clear();
             self.parallel_anonymous_dirty = false;
         }
@@ -654,7 +695,7 @@ impl Memory {
             let joined = !self.has_parallel_users();
             snapshot
                 .anonymous
-                .refresh(&self.anonymous, &anonymous_changes);
+                .refresh(&mut self.anonymous, &anonymous_changes);
             if joined {
                 self.anonymous.prune(&self.anonymous_retired);
                 self.anonymous_retired.clear();

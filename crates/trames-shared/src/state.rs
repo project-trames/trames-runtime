@@ -111,6 +111,10 @@ impl<T> Slot<T> {
         Self(Gate::from(value))
     }
     #[inline]
+    pub fn get_mut(&mut self) -> &mut T {
+        self.0.get_mut()
+    }
+    #[inline]
     pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
         #[cfg(feature = "hosted")]
         let mut state = self.0.lock();
@@ -255,6 +259,39 @@ impl<T> SingleWriter<T> {
     }
 }
 impl<T: Clone> SingleWriter<T> {
+    /// Mutate in place when the caller holds exclusive `&mut` access to this
+    /// `SingleWriter`, avoiding copy-on-write cloning of persistent structures
+    /// when no reader holds a previous snapshot.
+    pub fn edit_exclusive(&mut self, apply: impl FnOnce(&mut T)) {
+        #[cfg(feature = "hosted")]
+        apply(self.0.get_mut());
+        #[cfg(not(feature = "hosted"))]
+        {
+            if let Some(inner) = alloc::sync::Arc::get_mut(self.0.get_mut()) {
+                apply(inner);
+                return;
+            }
+            self.edit(apply);
+        }
+    }
+    /// Move the underlying value out in O(1) when exclusively owned, falling
+    /// back to cloning if an external reader still holds a snapshot.
+    pub fn take_exclusive(&mut self) -> T
+    where
+        T: Default,
+    {
+        #[cfg(feature = "hosted")]
+        {
+            core::mem::take(self.0.get_mut())
+        }
+        #[cfg(not(feature = "hosted"))]
+        {
+            if let Some(inner) = alloc::sync::Arc::get_mut(self.0.get_mut()) {
+                return core::mem::take(inner);
+            }
+            self.0.get_mut().as_ref().clone()
+        }
+    }
     pub fn edit(&self, apply: impl FnOnce(&mut T)) {
         #[cfg(feature = "hosted")]
         apply(&mut *self.0.write());

@@ -1193,10 +1193,9 @@ impl Memory {
         self.advance_code_revision();
         let ranges: Vec<_> = self
             .anonymous
-            .ranges
-            .iter()
-            .filter(|(a, r)| **a < end && r.end > address)
-            .map(|(&a, r)| (a.max(address), r.end.min(end), (*r.page).clone()))
+            .overlapping(address, end)
+            .into_iter()
+            .map(|(a, r)| (a.max(address), r.end.min(end), (*r.page).clone()))
             .collect();
         self.anonymous.remove(address, end);
         for (a, b, mut page) in ranges {

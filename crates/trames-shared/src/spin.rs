@@ -103,6 +103,9 @@ impl<T> SpinLock<T> {
             data: UnsafeCell::new(value),
         }
     }
+    pub fn get_mut(&mut self) -> &mut T {
+        self.data.get_mut()
+    }
 
     /// One immediate attempt, then at most `retries` pause instructions.
     /// On failure release any outer guards before yielding or retrying.

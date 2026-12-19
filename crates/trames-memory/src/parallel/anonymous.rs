@@ -25,7 +25,7 @@ struct Range {
     mutable_cohort: bool,
 }
 pub(crate) struct Anonymous {
-    live: Arc<Index>,
+    live: Option<Arc<Index>>,
     code_epoch: Arc<AtomicU64>,
     hardware: bool,
     pub(super) native_allowed: bool,
@@ -98,8 +98,12 @@ impl Anonymous {
                 .iter()
                 .all(|(_, r)| r.mutable_cohort)
     }
+    #[inline]
+    fn live(&self) -> &Arc<Index> {
+        self.live.as_ref().expect("live anonymous index")
+    }
     pub(super) fn index(&self) -> &Arc<Index> {
-        &self.live
+        self.live()
     }
 
     pub(super) fn published_changes(
@@ -228,7 +232,7 @@ impl Anonymous {
                 );
             }
         }
-        self.live.ranges.edit(|ranges| {
+        self.live().ranges.edit(|ranges| {
             for (base, _) in previous {
                 retired.push(ranges.remove(&base).expect("original live range"));
             }
@@ -236,9 +240,9 @@ impl Anonymous {
                 ranges.insert(base, range);
             }
         });
-        self.live
+        self.live()
             .non_empty
-            .store(!self.live.ranges.read().is_empty(), Ordering::Release);
+            .store(!self.live().ranges.read().is_empty(), Ordering::Release);
         retired
     }
     pub(super) fn frame_generation(&self) -> u64 {
@@ -291,7 +295,7 @@ impl Anonymous {
         let mut cursor = 0;
         loop {
             let next = self
-                .live
+                .live()
                 .ranges
                 .read()
                 .range(cursor..)
@@ -322,7 +326,7 @@ impl Anonymous {
                 }
             }
         };
-        let ranges = self.live.ranges.read().clone();
+        let ranges = self.live().ranges.read().clone();
         for (_, item) in &ranges {
             range(item);
         }
@@ -336,7 +340,7 @@ impl Anonymous {
             .page(frame.base, frame.bytes.mutable()?, frame.permissions)
     }
     pub(super) fn mapped_at_or_after(&self, address: u64) -> bool {
-        self.live
+        self.live()
             .ranges
             .read()
             .last_key_value()
@@ -392,7 +396,7 @@ impl Anonymous {
             report: memory.memory_report(),
             #[cfg(feature = "native-code")]
             cpu: mmu::Lazy::default(),
-            live: memory.anonymous.live.clone(),
+            live: Some(memory.anonymous.live.clone()),
             executable_ranges,
             code_epoch: epoch,
             hardware,
@@ -404,7 +408,7 @@ impl Anonymous {
         }
     }
     fn overlapping(&self, start: u64, end: u64) -> Vec<(u64, Arc<Range>)> {
-        let ranges = self.live.ranges.read();
+        let ranges = self.live().ranges.read();
         let mut out = Vec::new();
         if let Some((&base, r)) = ranges.range(..start).next_back() {
             if r.end > start {
@@ -418,7 +422,7 @@ impl Anonymous {
     // immutable index; byte/frame owners can be shared through unchanged ranges.
     pub(super) fn refresh(
         &mut self,
-        current: &crate::anonymous::Anonymous,
+        current: &mut crate::anonymous::Anonymous,
         changes: &[core::ops::Range<u64>],
     ) {
         // Joined mapping refresh invalidates backend admission. Its next full
@@ -427,24 +431,41 @@ impl Anonymous {
         self.prune_against(current, changes);
         #[cfg(feature = "native-code")]
         self.cpu.prune();
-        if !Arc::ptr_eq(&self.live, &current.live) {
+        if !Arc::ptr_eq(self.live(), &current.live) {
             // This is the original unique, joined refresh only. Old generation
             // owners remain independent; additive entries already in the new
             // index win until the affected windows are reconciled below.
-            let old = self.live.ranges.read();
-            current.live.ranges.edit(|next| {
-                for (&base, range) in old.iter() {
-                    if !next.contains_key(&base) {
-                        next.insert(base, range.clone());
+            let mut old_live = self.live.take().expect("live anonymous index");
+            let mut base_table = if let Some(old_mut) = Arc::get_mut(&mut old_live) {
+                old_mut.ranges.take_exclusive()
+            } else {
+                old_live.ranges.read().clone()
+            };
+            drop(old_live);
+            let mut non_empty = false;
+            let merge = |next: &mut Table<Arc<Range>>| {
+                if next.is_empty() {
+                    *next = core::mem::take(&mut base_table);
+                } else {
+                    let additions = core::mem::take(next);
+                    for (&base, range) in additions.iter() {
+                        base_table.insert(base, range.clone());
                     }
+                    *next = core::mem::take(&mut base_table);
                 }
-            });
-            current
-                .live
-                .non_empty
-                .store(!current.live.ranges.read().is_empty(), Ordering::Release);
-            drop(old);
-            self.live = current.live.clone();
+                non_empty = !next.is_empty();
+            };
+            if let Some(live) = Arc::get_mut(&mut current.live) {
+                live.ranges.edit_exclusive(merge);
+                live.non_empty.store(non_empty, Ordering::Release);
+            } else {
+                current.live.ranges.edit(merge);
+                current.live.non_empty.store(non_empty, Ordering::Release);
+            }
+            self.live = Some(current.live.clone());
+        }
+        if changes.is_empty() {
+            return;
         }
         let mut windows: Vec<core::ops::Range<u64>> = Vec::new();
         for change in changes {
@@ -473,15 +494,24 @@ impl Anonymous {
                 start = a;
                 end = b;
             }
-            if let Some(last) = windows.last_mut() {
-                if start <= last.end {
-                    last.end = last.end.max(end);
+            windows.push(start..end);
+        }
+        if windows.is_empty() {
+            return;
+        }
+        windows.sort_unstable_by_key(|w| w.start);
+        let mut merged: Vec<core::ops::Range<u64>> = Vec::with_capacity(windows.len());
+        for w in windows {
+            if let Some(last) = merged.last_mut() {
+                if w.start <= last.end {
+                    last.end = last.end.max(w.end);
                     continue;
                 }
             }
-            windows.push(start..end);
+            merged.push(w);
         }
-        for window in windows {
+        let mut batches = Vec::with_capacity(merged.len());
+        for window in merged {
             let replacements: Vec<_> = current
                 .overlapping(window.start, window.end)
                 .into_iter()
@@ -492,24 +522,40 @@ impl Anonymous {
                     )
                 })
                 .collect();
-            self.live.ranges.edit(|ranges| {
-                let keys: Vec<_> = ranges
-                    .range(window.clone())
-                    .map(|(&base, _)| base)
-                    .collect();
+            batches.push((window, replacements));
+        }
+        // Detach our duplicate Arc so `current.live` drops from strong_count == 2
+        // to 1 whenever no external View or fork peer holds this Index, enabling
+        // zero-clone in-place Ordered updates.
+        let detached = self.live.take();
+        drop(detached);
+        let mut exec_delta: isize = 0;
+        let mut non_empty = false;
+        let apply = |ranges: &mut Table<Arc<Range>>| {
+            for (window, replacements) in batches {
+                let keys: Vec<_> = ranges.range(window).map(|(&base, _)| base).collect();
                 for base in keys {
-                    self.executable_ranges -=
-                        usize::from(ranges.remove(&base).unwrap().permissions.execute);
+                    exec_delta -= isize::from(ranges.remove(&base).unwrap().permissions.execute);
                 }
                 for (base, r) in replacements {
-                    self.executable_ranges += usize::from(r.permissions.execute);
+                    exec_delta += isize::from(r.permissions.execute);
                     ranges.insert(base, r);
                 }
-            });
-            self.live
-                .non_empty
-                .store(!self.live.ranges.read().is_empty(), Ordering::Release);
+            }
+            non_empty = !ranges.is_empty();
+        };
+        if let Some(live) = Arc::get_mut(&mut current.live) {
+            live.ranges.edit_exclusive(apply);
+            live.non_empty.store(non_empty, Ordering::Release);
+        } else {
+            current.live.ranges.edit(apply);
+            current.live.non_empty.store(non_empty, Ordering::Release);
         }
+        self.executable_ranges = self
+            .executable_ranges
+            .checked_add_signed(exec_delta)
+            .expect("executable anonymous range count");
+        self.live = Some(current.live.clone());
     }
     pub(super) fn hardware_block_range(
         &self,
@@ -567,7 +613,7 @@ impl Anonymous {
         if self.chunks.inspect(Table::is_empty) {
             return;
         }
-        let live = self.live.ranges.read().clone();
+        let live = self.live().ranges.read().clone();
         self.chunks.edit(|chunks| {
             for range in ranges {
                 let first = range.start / crate::HARDWARE_MAPPING_CHUNK_SIZE;
@@ -644,13 +690,13 @@ impl Anonymous {
         self.range(address)
     }
     fn range_entry(&self, address: u64) -> Option<(u64, Arc<Range>)> {
-        self.live.range_entry(address)
+        self.live().range_entry(address)
     }
     fn range(&self, address: u64) -> Option<Arc<Range>> {
         self.range_entry(address).map(|(_, r)| r)
     }
     pub(super) fn next_mapped_range(&self, start: u64, end: u64) -> Option<core::ops::Range<u64>> {
-        let ranges = self.live.ranges.read();
+        let ranges = self.live().ranges.read();
         ranges
             .range(..=start)
             .next_back()
@@ -675,7 +721,7 @@ impl Anonymous {
                 // Explicit frames and PROT_NONE reservations are handled by the
                 // caller. Skip to the next extent in the execution index.
                 at = self
-                    .live
+                    .live()
                     .ranges
                     .read()
                     .range(at..end)
@@ -686,7 +732,7 @@ impl Anonymous {
         Ok(())
     }
     pub(super) fn overlaps(&self, start: u64, end: u64) -> bool {
-        self.live.overlaps(start, end)
+        self.live().overlaps(start, end)
     }
     pub(super) fn executable(&self) -> bool {
         self.executable_ranges != 0
@@ -703,7 +749,7 @@ impl Anonymous {
         if !resident.charge.resident() || resident.bytes.retained_hardware().is_none() {
             return None;
         }
-        let _scope = self.live.gate.enter()?;
+        let _scope = self.live().gate.enter()?;
         let current = self.range(address)?;
         if !Arc::ptr_eq(&range.store, &current.store)
             || range.permissions != current.permissions
@@ -776,10 +822,10 @@ impl Anonymous {
     ) -> Result<Option<Arc<Frame>>, MemoryError> {
         let base = address & !(PAGE_SIZE - 1);
         let _scope = self
-            .live
+            .live()
             .gate
             .enter()
-            .ok_or_else(|| PageWait::resource(self.live.gate.clone()).fault(address))?;
+            .ok_or_else(|| PageWait::resource(self.live().gate.clone()).fault(address))?;
         // Retain the stable range under admission, but release the index
         // read guard before a cold provider, allocation or callback.
         let Some(range) = self.range(base) else {
@@ -1034,7 +1080,7 @@ mod tests {
         memory.unmap(base + 64 * PAGE_SIZE, PAGE_SIZE).unwrap();
         let view = memory.parallel_view(&mut registry).unwrap();
         let anonymous = &view.snapshot.anonymous;
-        let index = anonymous.live.ranges.read();
+        let index = anonymous.live().ranges.read();
         let ranges: Vec<_> = index.iter().map(|(_, range)| range).collect();
         assert_eq!(ranges.len(), 2);
         assert!(Arc::ptr_eq(&ranges[0].pages, &ranges[1].pages));

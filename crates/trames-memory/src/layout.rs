@@ -5,10 +5,15 @@
 //! readers are asked to quiesce on their ordinary executor readiness.
 use crate::MemoryReport;
 use alloc::{collections::BTreeMap, sync::Arc};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use trames_shared::prelude::*;
 use trames_shared::{intervals::Index, state::Catalog};
 use trames_shared::{IoSignal, IoSubscription, Readiness};
+
+// Fast-path count of active LayoutWrite instances across the runtime.
+// When zero, no Layout can have `pending == true`, so Publication::pending()
+// completes in one load instead of scanning every mapped file lease.
+static PENDING_WRITERS: AtomicUsize = AtomicUsize::new(0);
 
 pub struct Layout {
     identity: u64,
@@ -49,6 +54,9 @@ pub(crate) struct Publication {
 }
 impl Publication {
     pub(crate) fn pending(&self) -> bool {
+        if PENDING_WRITERS.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
         self.leases.values().any(LayoutRead::pending)
     }
     pub(crate) fn subscribe(&self, signal: &Arc<IoSignal>) -> Vec<IoSubscription> {
@@ -99,6 +107,7 @@ impl Layout {
         })))
     }
     pub fn write(self: &Arc<Self>) -> LayoutWrite {
+        PENDING_WRITERS.fetch_add(1, Ordering::Relaxed);
         self.state.edit_and_publish(
             |state| state.writers += 1,
             |_| self.pending.store(true, Ordering::Relaxed),
@@ -198,6 +207,7 @@ impl Drop for LayoutWrite {
                     .store(state.writers != 0, Ordering::Relaxed)
             },
         );
+        PENDING_WRITERS.fetch_sub(1, Ordering::Relaxed);
         self.layout.changed.notify_atomic();
     }
 }

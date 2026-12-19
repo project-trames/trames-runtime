@@ -970,10 +970,16 @@ impl Memory {
     // together with its permission and origin edits, including remap rollback.
     fn publish_layout(&mut self, edit: impl FnOnce(&mut region_layout::RegionLayout)) {
         self.layout_revision = self.layout_revision.wrapping_add(1);
-        self.region_layout.edit(|layout| {
+        let rev = self.layout_revision;
+        let apply = |layout: &mut region_layout::RegionLayout| {
             edit(layout);
-            layout.revision = self.layout_revision;
-        });
+            layout.revision = rev;
+        };
+        if let Some(region_layout) = Arc::get_mut(&mut self.region_layout) {
+            region_layout.edit_exclusive(apply);
+        } else {
+            self.region_layout.edit(apply);
+        }
         if self.layout_revision == 0 {
             self.invalidate_report_layout_cache();
             if let Some((generation, _, _)) = &mut *self.report_cache.borrow_mut() {
