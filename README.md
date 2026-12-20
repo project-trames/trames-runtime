@@ -127,7 +127,7 @@ cargo test --workspace --all-features --locked
 
 | Domain | Architecture & Validation |
 | :--- | :--- |
-| **Kernel roadmap** | [Common kernel migration, Hosted and Guest builds (中文)](docs/roadmap/trames-kernel-tramix-20261213.md) |
+| **Kernel roadmap** | [Current common kernel plan (中文)](docs/roadmap/common-kernel-native-execution-20261220.md) · [Hosted and Guest migration history (中文)](docs/roadmap/trames-kernel-tramix-20261213.md) |
 | **Execution & Coordination** | [Execution Backends](docs/architecture/execution-backends.md) · [Coordination Boundaries](docs/architecture/coordination-boundaries.md) |
 | **Tasks & Boot** | [Task State Machine](docs/architecture/task-state.md) · [Environment Boot](docs/architecture/environment-boot.md) |
 | **Memory & Acceleration** | [Region Memory Model](docs/architecture/region-memory.md) · [Native Allocator](docs/architecture/native-allocator.md) |
