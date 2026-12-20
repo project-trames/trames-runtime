@@ -5273,7 +5273,7 @@ mod tests {
             .edit_anonymous_live(
                 base,
                 PAGE_SIZE,
-                trames_memory::parallel::AnonymousEdit::Protect(Permissions::R),
+                trames_memory::AnonymousEdit::Protect(Permissions::R),
             )
             .unwrap()
             .unwrap();

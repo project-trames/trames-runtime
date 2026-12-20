@@ -2322,10 +2322,7 @@ mod hardware_checkpoints {
     #[test]
     #[ignore = "requires real ARM64 Linux KVM and 4KiB host pages"]
     fn sparse_table_retirement_releases_empty_subtrees() {
-        use trames_memory::{
-            parallel::{AnonymousEdit, Registry},
-            Memory, Permissions,
-        };
+        use trames_memory::{parallel::Registry, AnonymousEdit, Memory, Permissions};
         // A one-page VMA has direct descriptors and requires a join. A
         // range-only VMA permits live edits. Populate the same three 4 KiB
         // leaves in disjoint subtrees and verify retirement for both.
@@ -2587,7 +2584,7 @@ mod hardware_checkpoints {
     #[ignore = "requires real Linux/aarch64 KVM; run under BOTH smccc and mmio"]
     fn twelve_native_peers_keep_the_entire_bank_through_96_live_bbm_edits() {
         use std::sync::{mpsc, Barrier};
-        use trames_memory::parallel::AnonymousEdit;
+        use trames_memory::AnonymousEdit;
         const LIVE: u64 = 0x200000;
         let (mut memory, mut registry) = loop_memory();
         memory
@@ -2726,7 +2723,7 @@ mod hardware_checkpoints {
     #[test]
     #[ignore = "requires real Linux/aarch64 KVM; run under BOTH smccc and mmio"]
     fn no_present_arm_leaf_means_no_native_kick_or_tlbi_generation() {
-        use trames_memory::parallel::AnonymousEdit;
+        use trames_memory::AnonymousEdit;
         const LIVE: u64 = 0x200000;
         let (mut memory, mut registry) = loop_memory();
         memory

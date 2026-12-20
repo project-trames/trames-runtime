@@ -926,13 +926,13 @@ impl Memory {
     ) {
         let mut template = Backed::new(source, shared, start);
         template.template = true;
-        for (_, r) in self.anonymous.ranges.range_mut(start..end) {
+        self.anonymous.update_templates(start, end, |r| {
             let page = Arc::make_mut(&mut r.page);
             page.backing = Some(template.clone());
             if let Some(id) = mapping {
                 page.mapping = id;
             }
-        }
+        });
         for (&at, &i) in self.pages.range(start..end) {
             let page = self.frames[i].as_mut().unwrap();
             let mut backing = template.clone();
@@ -1195,12 +1195,25 @@ impl Memory {
             .anonymous
             .overlapping(address, end)
             .into_iter()
-            .map(|(a, r)| (a.max(address), r.end.min(end), (*r.page).clone()))
+            .map(|(a, r)| {
+                (
+                    a.max(address),
+                    r.end.min(end),
+                    (*r.page).clone(),
+                    r.writable_aliases,
+                )
+            })
             .collect();
         self.anonymous.remove(address, end);
-        for (a, b, mut page) in ranges {
+        for (a, b, mut page, prior_writes) in ranges {
             page.instruction_revision = self.code_revision;
-            self.anonymous.insert(a, b, Arc::new(page), &self.account);
+            self.anonymous.insert_with_aliases(
+                a,
+                b,
+                Arc::new(page),
+                crate::anonymous::Store::new(self.account.clone()),
+                prior_writes,
+            );
         }
         self.note_anonymous_change(address, end);
         for (&base, &frame) in self.pages.range(address..end) {
@@ -1507,13 +1520,13 @@ impl Memory {
                     Some(first.mapping),
                 );
             } else {
-                for (_, r) in self.anonymous.ranges.range_mut(new..new_end) {
+                self.anonymous.update_templates(new, new_end, |r| {
                     if let Some(store) = &relocated {
                         debug_assert_eq!(r.end, new_end);
                         r.store = store.clone();
                     }
                     Arc::make_mut(&mut r.page).mapping = first.mapping;
-                }
+                });
             }
             for (base, mut page) in pages {
                 page.instruction_revision = self.code_revision;

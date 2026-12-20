@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::{errno, io_errno, OutputFd, SyscallOutcome, MAX_WRITE};
 use crate::LinuxMemoryAbi;
-use trames_execution::memory::mapping;
+use trames_execution::memory::mapping::{self, AnonymousEdit};
 use trames_execution::{Aarch64Abi, Registers};
-use trames_memory::{parallel::AnonymousEdit, MappingProgress};
 use trames_memory::{
-    Access, CpuMemory, Memory, MemoryError, Permissions, UserMemoryAccess, ADDRESS_LIMIT, PAGE_SIZE,
+    Access, CpuMemory, MappingProgress, Memory, MemoryError, Permissions, UserMemoryAccess,
+    ADDRESS_LIMIT, PAGE_SIZE,
 };
 use trames_shared::prelude::*;
 use trames_vfs::{Errno, FdKind, Vfs, MAX_PATH};
@@ -1244,9 +1244,11 @@ impl Linux {
             Err(error) => return Some(Err(error)),
         };
         let progress = if additive {
-            memory
-                .map_anonymous_live(plan.address, plan.length)
-                .map(MappingProgress::ready)
+            match memory.map_anonymous_live(plan.address, plan.length) {
+                Ok(true) => Ok(MappingProgress::ready(())),
+                Ok(false) => return None,
+                Err(error) => Err(error),
+            }
         } else {
             memory.edit_anonymous_live(plan.address, plan.length, plan.anonymous_edit())?
         };

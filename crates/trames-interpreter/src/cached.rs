@@ -1916,8 +1916,7 @@ mod tests {
     #[test]
     fn unbounded_cached_cpu_polls_live_unmap_with_and_without_data_loans() {
         use trames_memory::{
-            parallel::{AnonymousEdit, View},
-            Access, CpuMemory, Memory, MemoryError, Permissions,
+            parallel::View, Access, AnonymousEdit, CpuMemory, Memory, MemoryError, Permissions,
         };
         const BASE: u64 = 0x1000_0000;
         for data_tlb in [true, false] {

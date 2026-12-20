@@ -14,6 +14,7 @@ mod attachments;
 mod backing;
 pub use attachments::SegmentAttachment;
 pub use backing::SharedAnonymousPages;
+pub use trames_execution::memory::mapping::AnonymousEdit;
 mod atomic;
 #[cfg(feature = "bench-internals")]
 pub mod benchmark;
@@ -1301,6 +1302,10 @@ impl Memory {
             .origins
             .check_vvar_protection(address, end, permissions)?;
         self.attachments.check_protect(address, end, permissions)?;
+        let observing = self.anonymous.live_reader();
+        if observing.is_none() && self.has_parallel_users() {
+            return Ok(false);
+        }
         // Fork, dump and NUMA policy belongs to these original VMA addresses.
         // Committing ordinary anonymous bytes preserves that policy unchanged.
         self.admit_protection(address, end, permissions)?;
@@ -1314,10 +1319,8 @@ impl Memory {
             &self.account,
         );
         self.note_anonymous_change(address, end);
-        if self.has_parallel_users() {
-            self.anonymous
-                .live
-                .publish(address, &self.anonymous.ranges[&address]);
+        if let Some(reader) = observing {
+            self.anonymous.publish(&reader);
         }
         self.revision = self.revision.wrapping_add(1);
         self.invalidate_translations();
@@ -1426,15 +1429,17 @@ impl Memory {
                     r.end.min(end),
                     r.page.clone(),
                     r.store.clone(),
+                    r.writable_aliases,
                 )
             })
             .collect();
         self.anonymous.remove(address, end);
-        for (a, b, source, store) in old {
+        for (a, b, source, store, prior_writes) in old {
             let mut page = (*source).clone();
             page.permissions = permissions;
             page.instruction_revision = self.code_revision;
-            self.anonymous.insert_store(a, b, Arc::new(page), store);
+            self.anonymous
+                .insert_with_aliases(a, b, Arc::new(page), store, prior_writes);
         }
         self.remove_reservations(address, end);
         for (a, b) in reserved {

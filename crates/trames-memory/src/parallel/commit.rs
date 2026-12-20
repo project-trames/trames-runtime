@@ -717,7 +717,7 @@ impl Memory {
             registry.hardware,
             &registry.mmu,
         );
-        let anonymous_executable = anonymous.executable();
+        let anonymous_executable = self.anonymous.executable();
         let mut snapshot = Snapshot {
             hardware_publication: (crate::new_backing_identity(), 0),
             va_limit: self.va_limit(),

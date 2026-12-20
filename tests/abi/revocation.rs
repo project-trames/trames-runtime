@@ -401,7 +401,7 @@ fn concurrent_revocation<E: Default>(
     run: impl Fn(&mut E, &mut View, u64, bool) -> Result<u64, MemoryError> + Sync,
 ) {
     use std::{sync::mpsc, time::Duration};
-    use trames_memory::parallel::AnonymousEdit::{self, Discard, Protect, Unmap};
+    use trames_memory::AnonymousEdit::{self, Discard, Protect, Unmap};
     const WORKERS: usize = 4;
     const BASE: u64 = 0x1000_0000;
     const LEN: u64 = 2 * 1024 * 1024;

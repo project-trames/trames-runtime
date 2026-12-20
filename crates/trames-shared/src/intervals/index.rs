@@ -175,6 +175,15 @@ impl<K: Copy + Ord, V: Clone> Ordered<K, V> {
     }
 }
 impl<K: Copy + Ord, V> Ordered<K, V> {
+    /// Identity of an immutable publication, independent of key/value equality.
+    /// A changed path gets a new root while the preceding root is retained.
+    pub fn shares_root(&self, other: &Self) -> bool {
+        match (&self.root, &other.root) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
     pub fn len(&self) -> usize {
         self.len
     }

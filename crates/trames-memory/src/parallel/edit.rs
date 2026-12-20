@@ -209,7 +209,7 @@ impl Memory {
         let snapshot = self.parallel_cache.as_ref()?.snapshot.clone();
         let cache = self.parallel_cache.as_ref()?;
         if (!snapshot.hardware && !state.software_mappings())
-            || !Arc::ptr_eq(snapshot.anonymous.index(), &self.anonymous.live)
+            || !self.anonymous.current(snapshot.anonymous.index())
             || !snapshot.users.sole()
             || self.userfaults.is_some()
             || self.mapping_cleanup_pending()
@@ -218,9 +218,6 @@ impl Memory {
             || !self.reservation_changes.is_empty()
             || cache.source_fork_epoch != self.fork_epoch.get()
             || (cache.source_revision != self.revision && !self.parallel_anonymous_dirty)
-            || !snapshot
-                .anonymous
-                .published_changes(&self.anonymous, &self.parallel_anonymous_changes)
             || matches!(edit, Some(AnonymousEdit::Protect(p)) if p.execute)
             || matches!(edit, Some(AnonymousEdit::Map { permissions, .. }) if permissions.execute)
             || (!snapshot.hardware
@@ -257,7 +254,7 @@ impl Memory {
                 return None;
             }
             if state.software_mappings()
-                && matches!(edit, Some(AnonymousEdit::Protect(p)) if !snapshot.anonymous.permits_software_protect(address, end, p))
+                && matches!(edit, Some(AnonymousEdit::Protect(p)) if p.write && self.anonymous.overlapping(address,end).iter().any(|(_,r)| !r.writable_aliases))
             {
                 // A permission upgrade over an immutable private read borrow
                 // needs the original complete idle admission.
@@ -265,21 +262,16 @@ impl Memory {
             }
         }
 
-        let index = self.anonymous.live.clone();
         let gate = self.mm.admission.clone();
         let writer = match gate.edit() {
             Ok(writer) => writer,
             Err(wait) => return Some(Ok(MappingProgress::Retry(PageWait::resource(wait)))),
         };
-        // Reuse the complete original VMA validation and mutation, including
-        // split budgets, proc layout, origins and Linux errno. Its normal
-        // retire_sparse detaches the publication for joined edits. This scope
-        // alone restores the same live index and publishes its replacement
-        // before releasing the writer; no new View can be constructed through
-        // this exclusively owned original Memory in between.
+        // Use the complete original VMA transaction and publish its root
+        // once, including both ends of a remap. Losing or failing before
+        // commit leaves every existing mapping and cache entry reachable.
         let before = self.revision;
         let result = apply(self);
-        self.anonymous.live = index;
         let value = match result {
             Ok(value) => value,
             Err(error) => return Some(Err(error)),
@@ -287,20 +279,11 @@ impl Memory {
         if edit.is_none() && self.revision == before {
             return Some(Ok(MappingProgress::ready(value)));
         }
-        let mut retired = Vec::new();
-        for change in ranges {
-            let mut pages = snapshot.anonymous.replace_live(
-                &self.anonymous,
-                change.start,
-                change.end,
-                state.software_mappings() && matches!(edit, Some(AnonymousEdit::Protect(_))),
-            );
-            if retired.is_empty() {
-                retired = pages;
-            } else {
-                retired.append(&mut pages);
-            }
-        }
+        let retired = snapshot.anonymous.replace_live(
+            &mut self.anonymous,
+            ranges,
+            state.software_mappings() && matches!(edit, Some(AnonymousEdit::Protect(_))),
+        );
         if !self.reservation_changes.is_empty() {
             snapshot
                 .reservations

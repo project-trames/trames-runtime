@@ -453,10 +453,7 @@ mod tests {
     use super::*;
     #[test]
     fn concurrent_mapping_poll_preserves_unaffected_rows_and_guarded_reader_leases() {
-        use trames_memory::{
-            parallel::{AnonymousEdit, View},
-            CpuMemory, Memory, Permissions,
-        };
+        use trames_memory::{parallel::View, AnonymousEdit, CpuMemory, Memory, Permissions};
         let base = 0x1000_0000;
         let mut memory = Memory::default();
         memory.map(base, 2 * 1024 * 1024, Permissions::RW).unwrap();

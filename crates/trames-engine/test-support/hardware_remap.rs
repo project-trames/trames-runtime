@@ -4,9 +4,8 @@
 use super::Cpu;
 use trames_engine::{Cpu as _, SliceOutcome};
 use trames_memory::{
-    parallel::{AnonymousEdit, Registry},
-    Access, CpuMemory, MappingProgress, Memory, MemoryError, Permissions,
-    HARDWARE_MAPPING_CHUNK_SIZE as BLOCK, PAGE_SIZE as PAGE,
+    parallel::Registry, Access, AnonymousEdit, CpuMemory, MappingProgress, Memory, MemoryError,
+    Permissions, HARDWARE_MAPPING_CHUNK_SIZE as BLOCK, PAGE_SIZE as PAGE,
 };
 
 const CODE: u64 = 0x400000;

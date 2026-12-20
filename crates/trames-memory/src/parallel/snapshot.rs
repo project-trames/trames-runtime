@@ -473,7 +473,7 @@ impl Memory {
         snapshot.note_hardware_changes(retired.iter().copied(), Vec::new());
         snapshot.refresh_mmu(retired.iter().copied());
         snapshot.has_aliases = snapshot.alias_count != 0;
-        snapshot.dynamic_code = snapshot.dynamic_code_pages != 0 || snapshot.anonymous.executable();
+        snapshot.dynamic_code = snapshot.dynamic_code_pages != 0 || self.anonymous.executable();
         // Keep source_revision/parallel_mappings unchanged. The next normal
         // preparation still installs new permissions/bytes/reservations once.
         retired.len()
@@ -713,7 +713,7 @@ impl Memory {
         );
         snapshot.refresh_mmu(mmu_changed);
         snapshot.has_aliases = snapshot.alias_count != 0;
-        snapshot.dynamic_code = snapshot.dynamic_code_pages != 0 || snapshot.anonymous.executable();
+        snapshot.dynamic_code = snapshot.dynamic_code_pages != 0 || self.anonymous.executable();
         snapshot.identity = self.identity;
         snapshot.code_revision = self.code_revision;
         snapshot.external_code = self.has_external_code;

@@ -132,7 +132,7 @@ impl Linux {
     fn anonymous_edit_args<A: LinuxMemoryAbi>(
         number: u32,
         a: [u64; 6],
-    ) -> Result<Option<(u64, u64, trames_memory::parallel::AnonymousEdit)>, Errno> {
+    ) -> Result<Option<(u64, u64, mapping::AnonymousEdit)>, Errno> {
         mapping::edit::<A>(number, A::mapping_address(a[0]), a[1], a[2]).map_err(Errno)
     }
 

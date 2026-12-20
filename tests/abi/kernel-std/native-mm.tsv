@@ -84,10 +84,6 @@ crates/trames-kvm/src/x86_64/space.rs	SharedSpace::prepare	parallel_view	1
 crates/trames-kvm/src/x86_64/space.rs	SharedSpace::publish	parallel::View	1
 crates/trames-kvm/src/x86_64/space.rs	use	parallel::Registry	1
 crates/trames-kvm/src/x86_64/space.rs	use	parallel::View	1
-crates/trames-linux/src/memory_abi.rs	Linux::anonymous_edit_args	parallel::AnonymousEdit	1
-crates/trames-linux/src/state.rs	Linux::change_brk	parallel::AnonymousEdit	2
-crates/trames-linux/src/state.rs	MmapPlan::anonymous_edit	parallel::AnonymousEdit	3
-crates/trames-linux/src/state.rs	use	parallel::AnonymousEdit	1
 crates/trames-memory/src/lib.rs	Memory	parallel_anonymous_changes	1
 crates/trames-memory/src/lib.rs	Memory	parallel_anonymous_dirty	1
 crates/trames-memory/src/lib.rs	Memory	parallel_cache	1

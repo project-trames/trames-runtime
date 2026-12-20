@@ -153,10 +153,33 @@ impl Shard {
         self.pages.range(base..base + len as u64).next().is_some()
     }
 }
-type ShardSlot = trames_shared::Published<Box<Catalog<Shard>>>;
+type Stripe<T> = trames_shared::Published<Box<Catalog<T>>>;
+
+// Sharding bounds contention, never the number of VMAs or resident pages.
+// Looking at an untouched store, including mincore and reclamation, must
+// not allocate a stripe directory. Publication owns no resident charge.
+#[derive(Default)]
+pub(super) struct Shards<T>(trames_shared::Published<Box<[Stripe<T>; 64]>>);
+impl<T: Default> Shards<T> {
+    fn slots(&self) -> &[Stripe<T>] {
+        self.0.get().map_or(&[], |slots| &slots[..])
+    }
+    pub(super) fn get(&self, key: usize) -> Option<&Catalog<T>> {
+        self.0.get()?[key].get().map(Box::as_ref)
+    }
+    pub(super) fn open(&self, key: usize) -> &Catalog<T> {
+        let slots = self
+            .0
+            .get_or_publish(|| Box::new(core::array::from_fn(|_| Stripe::default())));
+        slots[key].get_or_publish(Default::default)
+    }
+    pub(super) fn populated(&self) -> impl Iterator<Item = &Catalog<T>> {
+        self.slots().iter().filter_map(Stripe::get).map(Box::as_ref)
+    }
+}
+
 pub(super) struct Store {
-    // A sparse VMA does not allocate a table for every possible stripe.
-    shards: [ShardSlot; 64],
+    shards: Shards<Shard>,
     account: Arc<Account>,
     native: bool,
 }
@@ -166,8 +189,7 @@ impl Drop for Store {
             // Unobserved destruction only updates the lifetime hint.
             let bytes = self
                 .shards
-                .iter()
-                .filter_map(ShardSlot::get)
+                .populated()
                 .map(|shard| shard.inspect(|s| s.ranges.iter().map(|(_, r)| r.len).sum::<usize>()))
                 .sum();
             self.account.note_native_retire(bytes);
@@ -175,7 +197,7 @@ impl Drop for Store {
     }
 }
 impl Store {
-    fn new(account: Arc<Account>) -> Arc<Self> {
+    pub(super) fn new(account: Arc<Account>) -> Arc<Self> {
         Self::try_new(account).expect("anonymous store exhausted")
     }
     pub(super) fn try_new(account: Arc<Account>) -> Result<Arc<Self>, MemoryError> {
@@ -184,15 +206,15 @@ impl Store {
     }
     fn try_store(account: Arc<Account>, native: bool) -> Result<Arc<Self>, MemoryError> {
         crate::fork::try_arc(Self {
-            shards: core::array::from_fn(|_| ShardSlot::default()),
+            shards: Default::default(),
             native,
             account,
         })
     }
     fn shard(&self, base: u64) -> &Catalog<Shard> {
-        self.stripe(base).get_or_publish(Default::default)
+        self.shards.open(self.stripe(base))
     }
-    fn stripe(&self, base: u64) -> &ShardSlot {
+    fn stripe(&self, base: u64) -> usize {
         // All eligible extents are aligned subsets of one hardware chunk.
         // Without coarse admission keep the original page-level striping.
         let index = if self.native {
@@ -200,7 +222,7 @@ impl Store {
         } else {
             base / PAGE_SIZE
         };
-        &self.shards[((index ^ (index >> 6)) as usize) & 63]
+        ((index ^ (index >> 6)) as usize) & 63
     }
     pub fn get(&self, base: u64) -> Arc<Resident> {
         self.get_with_slot(base, || None)
@@ -269,31 +291,31 @@ impl Store {
         }
     }
     pub fn lookup(&self, base: u64) -> Option<Arc<Resident>> {
-        self.stripe(base)
-            .get()?
+        self.shards
+            .get(self.stripe(base))?
             .inspect(|s| s.pages.get(&base).cloned())
     }
     pub fn remove(&self, base: u64) {
-        if let Some(shard) = self.stripe(base).get() {
+        if let Some(shard) = self.shards.get(self.stripe(base)) {
             drop(shard.edit(|s| s.pages.remove(&base)));
         }
     }
     fn snapshots(&self, start: u64, end: u64) -> impl Iterator<Item = Shard> + '_ {
-        let first = self.stripe(start);
+        let slots = self.shards.slots();
         let span = if self.native {
             HARDWARE_MAPPING_CHUNK_SIZE
         } else {
             PAGE_SIZE
         };
         let single = end > start && (end - 1) / span == start / span;
-        let shards = if single {
-            core::slice::from_ref(first)
+        let shards = if single && !slots.is_empty() {
+            core::slice::from_ref(&slots[self.stripe(start)])
         } else {
-            &self.shards[..]
+            slots
         };
         shards
             .iter()
-            .filter_map(ShardSlot::get)
+            .filter_map(Stripe::get)
             .map(|s| s.inspect(Clone::clone))
     }
     fn collect_populated(&self, out: &mut Vec<u64>) -> Result<(), MemoryError> {
@@ -384,8 +406,8 @@ impl Store {
     pub fn native_contains(&self, address: u64) -> bool {
         self.native
             && self
-                .stripe(address)
-                .get()
+                .shards
+                .get(self.stripe(address))
                 .is_some_and(|shard| shard.inspect(|s| s.covering(address).is_some()))
     }
     pub fn hardware_block_range(
@@ -397,8 +419,8 @@ impl Store {
             return None;
         }
         let range = self
-            .stripe(base)
-            .get()?
+            .shards
+            .get(self.stripe(base))?
             .inspect(|s| s.ranges.get(&base).cloned())?;
         (range.whole(len, self.account.cow_epoch()) && range.storage.is_live())
             .then_some(range.storage)
@@ -573,25 +595,115 @@ pub(super) struct Range {
     pub end: u64,
     pub page: Arc<Page>,
     pub store: Arc<Store>,
+    // An outstanding read may still alias a writer after mprotect. Changing
+    // permissions or discarding bytes cannot turn that into an immutable loan.
+    pub writable_aliases: bool,
 }
-#[derive(Clone, Default)]
+
+/// Read access to the original, persistent VMA root. The mm alone can
+/// install a new root. Retained users may finish with the preceding version
+/// but cannot publish new ranges or grant access to the current mm.
+pub(super) struct Mappings {
+    ranges: trames_shared::state::SingleWriter<Index<Range>>,
+}
+impl Mappings {
+    pub(super) fn read(&self) -> impl core::ops::Deref<Target = Index<Range>> + '_ {
+        self.ranges.read()
+    }
+    pub(super) fn containing(&self, address: u64) -> Option<(u64, Range)> {
+        containing(&self.ranges.read(), address).map(|(a, r)| (a, r.clone()))
+    }
+    pub(super) fn overlaps(&self, start: u64, end: u64) -> bool {
+        overlaps(&self.ranges.read(), start, end)
+    }
+}
+
+fn containing(ranges: &Index<Range>, address: u64) -> Option<(u64, &Range)> {
+    ranges
+        .range(..=address)
+        .next_back()
+        .filter(|(_, r)| address < r.end)
+        .map(|(&a, r)| (a, r))
+}
+
+fn overlaps(ranges: &Index<Range>, start: u64, end: u64) -> bool {
+    containing(ranges, start).is_some() || ranges.range(start..end).next().is_some()
+}
+
+#[derive(Default)]
 pub(super) struct Anonymous {
-    pub live: Arc<crate::parallel::anonymous::Index>,
-    pub ranges: BTreeMap<u64, Range>,
+    // The original root owns every immutable range. Observing it costs a
+    // single reference, with no per-VMA allocation or execution metadata.
+    pub ranges: Index<Range>,
+    executable: usize,
+    live: alloc::sync::Weak<Mappings>,
 }
 impl Anonymous {
+    pub(super) fn observe(&mut self) -> Arc<Mappings> {
+        let mappings = Arc::new(Mappings {
+            ranges: trames_shared::state::SingleWriter::new(self.ranges.clone()),
+        });
+        self.live = Arc::downgrade(&mappings);
+        mappings
+    }
+    pub(super) fn current(&self, mappings: &Arc<Mappings>) -> bool {
+        self.live.as_ptr() == Arc::as_ptr(mappings)
+            && mappings.ranges.read().shares_root(&self.ranges)
+    }
+    pub(super) fn publish(&mut self, mappings: &Arc<Mappings>) {
+        if !mappings.ranges.read().shares_root(&self.ranges) {
+            let mut next = self.ranges.clone();
+            // Last release may call a provider. Drop the previous handle
+            // after the publication lock is gone.
+            mappings.ranges.edit(|old| core::mem::swap(old, &mut next));
+        }
+        self.live = Arc::downgrade(mappings);
+    }
+    pub(super) fn live_reader(&self) -> Option<Arc<Mappings>> {
+        self.live.upgrade().filter(|m| self.current(m))
+    }
+    pub(super) fn executable(&self) -> bool {
+        self.executable != 0
+    }
+
+    fn put(&mut self, base: u64, range: Range) {
+        #[cfg(test)]
+        note_index_visit();
+        self.executable += usize::from(range.page.permissions.execute);
+        assert!(self.ranges.insert(base, range).is_none());
+    }
+    fn take(&mut self, base: u64) -> Range {
+        let old = self.ranges.remove(&base).unwrap();
+        self.executable -= usize::from(old.page.permissions.execute);
+        old
+    }
+    // Provider setup and remap change only the template or backing store.
+    pub(super) fn update_templates(
+        &mut self,
+        start: u64,
+        end: u64,
+        mut apply: impl FnMut(&mut Range),
+    ) {
+        let entries: Vec<_> = self
+            .ranges
+            .range(start..end)
+            .map(|(&base, r)| (base, r.clone()))
+            .collect();
+        for (base, mut range) in entries {
+            let exec = range.page.permissions.execute;
+            apply(&mut range);
+            debug_assert_eq!(exec, range.page.permissions.execute);
+            self.ranges.insert(base, range);
+        }
+    }
     pub fn containing(&self, address: u64) -> Option<(u64, &Range)> {
-        self.ranges
-            .range(..=address)
-            .next_back()
-            .filter(|(_, r)| address < r.end)
-            .map(|(&a, r)| (a, r))
+        containing(&self.ranges, address)
     }
     pub fn page(&self, address: u64) -> Option<&Page> {
         Some(self.containing(address)?.1.page.as_ref())
     }
     pub fn overlaps(&self, start: u64, end: u64) -> bool {
-        self.containing(start).is_some() || self.ranges.range(start..end).next().is_some()
+        overlaps(&self.ranges, start, end)
     }
     pub fn bytes(&self) -> usize {
         self.ranges.iter().map(|(&a, r)| (r.end - a) as usize).sum()
@@ -604,39 +716,36 @@ impl Anonymous {
             }
         }
         for a in keys {
-            let r = self.ranges.remove(&a).unwrap();
+            let r = self.take(a);
             if a < start {
-                self.ranges.insert(
+                self.put(
                     a,
                     Range {
                         end: start,
-                        page: r.page.clone(),
-                        store: r.store.clone(),
+                        ..r.clone()
                     },
                 );
             }
             if r.end > end {
-                self.ranges.insert(
-                    end,
-                    Range {
-                        end: r.end,
-                        page: r.page,
-                        store: r.store,
-                    },
-                );
+                self.put(end, r);
             }
         }
     }
     pub fn insert(&mut self, start: u64, end: u64, page: Arc<Page>, account: &Arc<Account>) {
         self.insert_store(start, end, page, Store::new(account.clone()));
     }
-    pub fn insert_store(
+    pub fn insert_store(&mut self, start: u64, end: u64, page: Arc<Page>, store: Arc<Store>) {
+        self.insert_with_aliases(start, end, page, store, false);
+    }
+    pub fn insert_with_aliases(
         &mut self,
         mut start: u64,
         mut end: u64,
         mut page: Arc<Page>,
         store: Arc<Store>,
+        prior_writes: bool,
     ) {
+        let writable_aliases = prior_writes || page.permissions.write;
         debug_assert!(start < end && !self.overlaps(start, end));
         let same = |p: &Page, q: &Page| {
             p.permissions == q.permissions
@@ -644,20 +753,32 @@ impl Anonymous {
                 && p.instruction_revision == q.instruction_revision
         };
         if let Some((&a, r)) = self.ranges.range(..start).next_back() {
-            if r.end == start && same(&r.page, &page) && Arc::ptr_eq(&r.store, &store) {
+            if r.end == start
+                && r.writable_aliases == writable_aliases
+                && same(&r.page, &page)
+                && Arc::ptr_eq(&r.store, &store)
+            {
                 start = a;
                 page = r.page.clone();
-                self.ranges.remove(&a);
+                self.take(a);
             }
         }
-        if self
-            .ranges
-            .get(&end)
-            .is_some_and(|r| same(&r.page, &page) && Arc::ptr_eq(&r.store, &store))
-        {
-            end = self.ranges.remove(&end).unwrap().end;
+        if self.ranges.get(&end).is_some_and(|r| {
+            r.writable_aliases == writable_aliases
+                && same(&r.page, &page)
+                && Arc::ptr_eq(&r.store, &store)
+        }) {
+            end = self.take(end).end;
         }
-        self.ranges.insert(start, Range { end, page, store });
+        self.put(
+            start,
+            Range {
+                end,
+                page,
+                store,
+                writable_aliases,
+            },
+        );
     }
     /// Count live resident pages directly. The VMA's template charge never
     /// represents the individually faulted pages. Split VMAs can share one
@@ -671,7 +792,7 @@ impl Anonymous {
                 // actually observed. Never allocate a dense VM-sized bitmap.
                 let _ = store.visit_resident(start, range.end, |_| count += 1);
             } else {
-                for shard in store.shards.iter().filter_map(ShardSlot::get) {
+                for shard in store.shards.populated() {
                     count += shard.inspect(|s| {
                         s.pages
                             .range(start..range.end)
@@ -715,7 +836,7 @@ impl Anonymous {
             note_prune_scope();
             let mut released = Vec::new();
             let first = change.start & !(HARDWARE_MAPPING_CHUNK_SIZE - 1);
-            for shard in change.store.shards.iter().filter_map(ShardSlot::get) {
+            for shard in change.store.shards.populated() {
                 let snapshot = shard.inspect(Clone::clone);
                 let retired: Vec<_> = snapshot
                     .pages
@@ -862,10 +983,11 @@ impl Anonymous {
             }
             let mut page = (*range.page).clone();
             page.charge = Charge::try_new(account)?;
-            child.ranges.insert(
+            child.put(
                 a,
                 Range {
                     end: range.end,
+                    writable_aliases: page.permissions.write,
                     page: crate::fork::try_arc(page)?,
                     store: Store::try_new(account.clone())?,
                 },
@@ -877,14 +999,19 @@ impl Anonymous {
 impl Memory {
     /// Publish a new RW anonymous range to existing execution Views. No old
     /// address, permission, byte owner, software alias or cached TLB is edited.
-    /// Destructive edits still use the joined mapping boundary.
-    pub fn map_anonymous_live(&mut self, address: u64, len: u64) -> Result<(), MemoryError> {
+    /// As for protect_additive, false requests the original joined operation
+    /// before any side effect if the current readers need a different root.
+    pub fn map_anonymous_live(&mut self, address: u64, len: u64) -> Result<bool, MemoryError> {
         if let Some(shared) = &self.shared {
             return shared.borrow_mut().map_anonymous_live(address, len);
         }
         let end = Self::mapping_end(address, len)?;
         if !self.is_free(address, len) {
             return Err(MemoryError::Overlap(address));
+        }
+        let observing = self.anonymous.live_reader();
+        if observing.is_none() && self.has_parallel_users() {
+            return Ok(false);
         }
         self.admit_region(address, end, Some(Permissions::RW), None)?;
         self.invalidate_proc_reads(address, end);
@@ -895,12 +1022,13 @@ impl Memory {
             self.anonymous_page(Permissions::RW),
             &self.account,
         );
-        let range = &self.anonymous.ranges[&address];
-        self.anonymous.live.publish(address, range);
+        if let Some(reader) = observing {
+            self.anonymous.publish(&reader);
+        }
         self.note_anonymous_change(address, end);
         self.revision = self.revision.wrapping_add(1);
         self.invalidate_translations();
-        Ok(())
+        Ok(true)
     }
     pub(super) fn note_anonymous_change(&mut self, start: u64, end: u64) {
         self.parallel_anonymous_dirty = true;
@@ -1166,12 +1294,9 @@ impl Memory {
         Ok(unsafe { &*pointer })
     }
     pub(super) fn retire_sparse(&mut self, start: u64, end: u64) {
-        // Destructive generations do not reuse the append-only publication
-        // index. Retained Views keep the old immutable entries and byte owners.
+        // Readers of a retired generation must not follow a new root.
+        // The live edit path can rebind its own readers under mm admission.
         self.anonymous.live = Default::default();
-        // Even unmapping only a reservation/hole rotates the publication
-        // owner. Refresh cached snapshots before any later live mmap so its
-        // successful result is visible to the calling View.
         self.parallel_anonymous_dirty = true;
         self.invalidate_translations();
         let pages = self.sparse_pages.get_mut();
@@ -1239,8 +1364,7 @@ mod tests {
                 let store = self.store.upgrade().unwrap();
                 let unlocked = store
                     .shards
-                    .iter()
-                    .filter_map(ShardSlot::get)
+                    .populated()
                     .all(|shard| shard.inspect(|s| s.pages.is_empty()));
                 self.retired.lock().unwrap().push((self.base, unlocked));
             }
@@ -2539,6 +2663,71 @@ mod native_tests {
 mod live_tests {
     use super::*;
     use crate::{parallel::Registry, CpuMemory};
+    #[test]
+    fn unvisited_vmas_share_the_original_root_without_stripe_directories() {
+        let mut m = Memory::default();
+        let unit = 1 << 30;
+        for i in 1..=1024 {
+            m.map(2 * i * unit, unit, Permissions::RW).unwrap();
+        }
+        assert_eq!(m.anonymous.ranges.len(), 1024);
+        let mut registry = Registry::default();
+        registry.use_hardware();
+        let mut view = m.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        let count = |m: &Memory| {
+            m.anonymous
+                .ranges
+                .values()
+                .filter(|r| !r.store.shards.slots().is_empty())
+                .count()
+        };
+        assert_eq!(m.resident_bytes(), 0);
+        assert_eq!(m.anonymous.resident_count(), 0);
+        assert!(m.anonymous.try_populated().unwrap().is_empty());
+        assert_eq!(count(&m), 0);
+        let reader = m.anonymous.live_reader().unwrap();
+        let old = reader.read().clone();
+        assert!(old.shares_root(&m.anonymous.ranges));
+        let last = 2049 * unit;
+        assert!(m.map_anonymous_live(last, unit).unwrap());
+        assert_eq!(old.len(), 1024);
+        assert_eq!(reader.read().len(), 1025);
+        assert!(reader.read().shares_root(&m.anonymous.ranges));
+        assert_eq!(count(&m), 0);
+        view.write_array(last + unit - PAGE_SIZE, [11]).unwrap();
+        assert_eq!(count(&m), 1);
+        assert_eq!(m.anonymous.resident_count(), 1);
+        drop(view);
+        m.commit_parallel().unwrap();
+        assert_eq!(m.read_array::<1>(last + unit - PAGE_SIZE), Ok([11]));
+    }
+
+    #[test]
+    fn unobserved_change_rejects_live_addition_without_publishing_siblings() {
+        let mut m = Memory::default();
+        let span = 2 << 20;
+        m.map(span, span, Permissions::RW).unwrap();
+        m.reserve(6 * span, span, false).unwrap();
+        let mut registry = Registry::default();
+        let old = m.parallel_view(&mut registry).unwrap();
+        m.map(3 * span, span, Permissions::RW).unwrap();
+        let before = m.regions();
+        assert!(!m.map_anonymous_live(5 * span, span).unwrap());
+        assert!(!m.protect_additive(6 * span, span, Permissions::RW).unwrap());
+        assert_eq!(m.regions(), before);
+        assert!(old.check(3 * span, 1, Access::Read).is_err());
+        assert!(old.check(5 * span, 1, Access::Read).is_err());
+        drop(old);
+        m.commit_parallel().unwrap();
+        let current = m.parallel_view(&mut registry).unwrap();
+        assert!(m.map_anonymous_live(5 * span, span).unwrap());
+        assert!(m.protect_additive(6 * span, span, Permissions::RW).unwrap());
+        for i in [3, 5, 6] {
+            assert!(current.check(i * span, 1, Access::Write).is_ok());
+        }
+    }
+
     #[test]
     fn live_anonymous_additions_reach_running_views_without_rebuilding_old_frames() {
         let mut m = Memory::new(2 * PAGE_SIZE as usize);
