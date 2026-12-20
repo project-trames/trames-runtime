@@ -328,13 +328,13 @@ impl<C: Cpu> Kernel<C> {
         replaced: &mut Vec<u32>,
     ) -> Result<bool, RuntimeError> {
         while let Some(index) = checkpoint.jobs.iter().position(|job| {
-            job.checkpoint.is_some() && matches!(crate::profile::number(&job.work.cpu), 221 | 281)
+            job.checkpoint().is_some() && matches!(crate::profile::number(&job.work.cpu), 221 | 281)
         }) {
             let job = &mut checkpoint.jobs[index];
             let pid = job.work.pid;
             let p = self.processes.read(&pid);
             if p.signals.io.lifecycle().termination().is_some() {
-                job.checkpoint = None;
+                job.complete_checkpoint();
                 continue;
             }
             if p.exec_pending
@@ -345,11 +345,12 @@ impl<C: Cpu> Kernel<C> {
             }
             if p.seccomp.mode() != 0 {
                 let entry = job
-                    .seccomp_entry
+                    .entry
+                    .decision
                     .take()
                     .unwrap_or_else(|| p.seccomp.entry_cpu(&job.work.cpu));
                 let allowed = entry.allowed();
-                job.seccomp_entry = Some(entry);
+                job.entry.decision = Some(entry);
                 if !allowed {
                     return Ok(false);
                 }
@@ -357,20 +358,22 @@ impl<C: Cpu> Kernel<C> {
             drop(p);
             let began = Instant::now();
             let mut job = checkpoint.jobs.remove(index);
-            let outcome = job.checkpoint.take().expect("exec entry");
+            let outcome = job.take_checkpoint().expect("exec entry");
             let slot = job.stats.worker;
             // Only CPU/stat custody returns here. The original job retains its
             // background ring/resource state if image preparation fails.
             let mut done = core::mem::take(&mut job.stats).finish(
                 pid,
                 core::mem::take(&mut job.work.cpu),
-                Some(outcome),
+                crate::entry::Entry {
+                    outcome: Some(outcome),
+                    ..core::mem::take(&mut job.entry)
+                },
                 None,
                 None,
                 None,
             );
             done.task = job.work.task.clone();
-            done.seccomp_entry = job.seccomp_entry.take();
             self.adopt_worker_return(done, false);
             let mut p = self.processes.checkout(&pid).expect("exec task");
             let old_vm = p.vm_id;
@@ -1053,7 +1056,10 @@ mod tests {
                         let mut done = crate::run_queue::Stats::default().finish(
                             1,
                             trames_cpu::Cpu::default(),
-                            Some(SliceOutcome::Syscall { instructions: 0 }),
+                            crate::entry::Entry {
+                                outcome: Some(SliceOutcome::Syscall { instructions: 0 }),
+                                ..Default::default()
+                            },
                             None,
                             None,
                             None,

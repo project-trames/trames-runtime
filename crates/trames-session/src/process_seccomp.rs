@@ -139,18 +139,16 @@ impl Seccomp {
         number: u32,
         pc: u64,
         args: [u64; 6],
-        saved: &mut Option<EntryDecision>,
-    ) {
+        saved: Option<&EntryDecision>,
+    ) -> bool {
         use trames_kernel::seccomp::entry::Dispatch;
         let status = self
             .entries
-            .dispatch(Call { number, pc, args }, saved.as_ref().map(|e| &e.0));
-        if status != Dispatch::Restored {
-            *saved = None;
-        }
+            .dispatch(Call { number, pc, args }, saved.map(|e| &e.0));
         if status == Dispatch::Evaluated {
             self.note_evaluation();
         }
+        status == Dispatch::Restored
     }
     pub(crate) fn denied_entry(&self) -> Option<EntryDecision> {
         self.entries.denied().map(EntryDecision)
@@ -416,7 +414,8 @@ impl<C: Cpu> Kernel<C> {
         args: [u64; 6],
     ) -> bool {
         let entry = p
-            .seccomp_entry
+            .entry
+            .decision
             .take()
             .filter(|entry| {
                 entry
@@ -428,7 +427,7 @@ impl<C: Cpu> Kernel<C> {
                     .entry_decision(number, p.cpu.program_counter(), args)
             });
         if entry.allowed() {
-            p.seccomp_entry = Some(entry);
+            p.entry.decision = Some(entry);
             return false;
         }
         if let Some(value) = entry.completed() {
@@ -1564,7 +1563,7 @@ mod tests {
             .unwrap(),
         ));
         let args = [11, 0, 0, 0, 0, 0];
-        policy.dispatch_entry(172, 0x4004, args, &mut None);
+        policy.dispatch_entry(172, 0x4004, args, None);
         assert!(policy.entry_decision(172, 0x4004, args).allowed());
         assert_eq!(policy.evaluations(), 1);
         let changed = [12, 0, 0, 0, 0, 0];
@@ -2146,7 +2145,7 @@ mod tests {
         let mut p = super::super::tests::process();
         p.cpu.pc = 0x4004;
         p.seccomp = policy.clone();
-        p.seccomp_entry = Some(policy.entry_decision(215, p.cpu.pc, args));
+        p.entry.decision = Some(policy.entry_decision(215, p.cpu.pc, args));
         p.seccomp.push(Arc::new(
             Filter::validate(vec![i(6, 0, 0, 0x0005_000d)]).unwrap(),
         ));
@@ -2164,7 +2163,7 @@ mod tests {
             "accepted entry is not evaluated against a later policy"
         );
         assert!(p.memory.read_array::<1>(0x8000).is_err());
-        assert!(p.seccomp_entry.is_none());
+        assert!(p.entry.decision.is_none());
         let other = policy.fork();
         assert!(
             policy
@@ -2378,10 +2377,13 @@ mod tests {
                     assert_eq!(task.mask(), 0);
                 } else {
                     assert!(
-                        done.seccomp_entry.is_none(),
+                        done.entry.decision.is_none(),
                         "pure denial completes on its worker"
                     );
-                    assert!(matches!(done.outcome, Some(SliceOutcome::Yield { .. })));
+                    assert!(matches!(
+                        done.entry.outcome,
+                        Some(SliceOutcome::Yield { .. })
+                    ));
                     assert_eq!(done.syscalls, 1);
                     assert_eq!(p.cpu.x(19), error(Errno(123)));
                     assert_eq!(p.seccomp.evaluations(), 1);
@@ -2521,10 +2523,13 @@ mod tests {
                     assert_eq!(task.mask(), 0);
                 } else {
                     assert!(
-                        done.seccomp_entry.is_none(),
+                        done.entry.decision.is_none(),
                         "pure denial completes on its worker"
                     );
-                    assert!(matches!(done.outcome, Some(SliceOutcome::Yield { .. })));
+                    assert!(matches!(
+                        done.entry.outcome,
+                        Some(SliceOutcome::Yield { .. })
+                    ));
                     assert_eq!(done.syscalls, 1);
                     assert_eq!(p.cpu.x(19), error(Errno(123)));
                     assert_eq!(p.seccomp.evaluations(), 1);
@@ -2640,14 +2645,17 @@ mod tests {
                 if decision == ALLOW {
                     assert_eq!((done.waits, done.resumes, done.syscalls), (1, 1, 1));
                     assert_eq!((p.cpu.x(19), p.cpu.x(8)), (0, number));
-                    assert!(done.seccomp_entry.is_none());
+                    assert!(done.entry.decision.is_none());
                 } else {
                     assert_eq!(done.waits, 0);
                     assert!(
-                        done.seccomp_entry.is_none(),
+                        done.entry.decision.is_none(),
                         "pure denial completes on its worker"
                     );
-                    assert!(matches!(done.outcome, Some(SliceOutcome::Yield { .. })));
+                    assert!(matches!(
+                        done.entry.outcome,
+                        Some(SliceOutcome::Yield { .. })
+                    ));
                     assert_eq!(done.syscalls, 1);
                     assert_eq!(p.cpu.x(19), error(Errno(123)));
                     assert_eq!(p.seccomp.evaluations(), 1);
@@ -2765,9 +2773,12 @@ mod tests {
             p.memory.commit_parallel().unwrap();
             p.cpu = done.cpu;
             if owner && decision == ALLOW {
-                assert!(matches!(done.outcome, Some(SliceOutcome::Syscall { .. })));
+                assert!(matches!(
+                    done.entry.outcome,
+                    Some(SliceOutcome::Syscall { .. })
+                ));
                 assert!(p.linux.vfs.flags(fd).is_ok(), "no deferred FD effect");
-                p.seccomp_entry = Some(done.seccomp_entry.expect("exact deferred entry"));
+                p.entry.decision = Some(done.entry.decision.expect("exact deferred entry"));
                 super::super::tests::kernel().call(
                     1,
                     &mut p,
@@ -2776,10 +2787,13 @@ mod tests {
                     &mut trames_linux::CapturedOutput::default(),
                 );
                 assert_eq!(p.seccomp.evaluations(), 1, "owner must consume decision");
-                assert!(p.seccomp_entry.is_none());
+                assert!(p.entry.decision.is_none());
             } else {
-                assert!(matches!(done.outcome, Some(SliceOutcome::Yield { .. })));
-                assert!(done.seccomp_entry.is_none());
+                assert!(matches!(
+                    done.entry.outcome,
+                    Some(SliceOutcome::Yield { .. })
+                ));
+                assert!(done.entry.decision.is_none());
                 assert_eq!(done.syscalls, 1);
                 assert_eq!(done.fd_syscalls, u64::from(decision == ALLOW));
             }

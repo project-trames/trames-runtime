@@ -30,6 +30,7 @@ mod clock_sleep;
 #[cfg(target_os = "none")]
 pub use devices::Media;
 mod devices;
+mod entry;
 mod executable_input;
 mod execution_control;
 mod exit_groups;

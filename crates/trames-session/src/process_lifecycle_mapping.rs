@@ -133,7 +133,7 @@ impl<C: Cpu> Lifecycle<C> {
             );
             let batch = batch && !p.signals.io.is_traced();
             if p.signals.io.lifecycle().termination().is_some() {
-                job.checkpoint = None;
+                job.complete_checkpoint();
                 continue;
             }
             if call.mapping() {
@@ -156,8 +156,7 @@ impl<C: Cpu> Lifecycle<C> {
                     }
                 }
             }
-            job.checkpoint = None;
-            job.seccomp_entry.take();
+            job.complete_checkpoint();
             let pid = job.work.pid;
             p.linux.vfs.sync_task_namespaces();
             p.linux.vfs.set_process_context(pid);
@@ -314,7 +313,7 @@ impl<C: Cpu> Lifecycle<C> {
                     Ok(None) => {}
                     Err(error) => {
                         report.backend_error = Some(error.to_string());
-                        job.pending_cpu = Some(SliceOutcome::Fault(error));
+                        job.entry.outcome = Some(SliceOutcome::Fault(error));
                         break;
                     }
                 }
@@ -347,7 +346,7 @@ impl<C: Cpu> Lifecycle<C> {
                     continue;
                 }
                 if !matches!(outcome, SliceOutcome::Yield { .. }) {
-                    job.pending_cpu = Some(outcome);
+                    job.entry.outcome = Some(outcome);
                 }
                 break;
             }

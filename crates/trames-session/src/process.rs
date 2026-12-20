@@ -166,15 +166,12 @@ enum State {
 }
 pub(super) struct Continuation {
     started: Instant,
-    outcome: Option<SliceOutcome>,
-    pending_entry: crate::profile::PendingSlot<crate::PendingEntry>,
+    entry: crate::entry::Entry,
     policy: seccomp::Seccomp,
-    entry: Option<seccomp::EntryDecision>,
 }
 pub(crate) struct Process<C: Cpu> {
     cpu: C,
-    pending_cpu: Option<SliceOutcome>,
-    pending_entry: crate::profile::PendingSlot<crate::PendingEntry>,
+    entry: crate::entry::Entry,
     last_cpu: usize,
     memory: Memory,
     linux: Linux,
@@ -218,7 +215,6 @@ pub(crate) struct Process<C: Cpu> {
     limits: Arc<trames_kernel::limits::Limits>,
     oom: Arc<trames_vfs::OomTask>,
     seccomp: seccomp::Seccomp,
-    seccomp_entry: Option<seccomp::EntryDecision>,
     trace: crate::syscall_trace::Trace,
 }
 impl<C: Cpu> Process<C> {
@@ -236,7 +232,7 @@ impl<C: Cpu> Process<C> {
     }
     fn signal_boundary(&self) -> trames_kernel::signal::Boundary {
         use trames_kernel::signal::{Boundary, DeviceWait};
-        let committed = self.pending_cpu.is_some()
+        let committed = self.entry.outcome.is_some()
             || self.signals.io.has_pending_frame()
             || match &self.state {
                 State::Namespace(_)
@@ -662,8 +658,7 @@ impl<C: Cpu> Process<C> {
         signals.presence = presence;
         Box::new(Self {
             trace: Default::default(),
-            pending_cpu: None,
-            pending_entry: None,
+            entry: Default::default(),
             cpu: self.cpu.fork_cpu(shared_vm),
             last_cpu: self.last_cpu,
             memory,
@@ -715,7 +710,6 @@ impl<C: Cpu> Process<C> {
             limits,
             oom: Arc::new(self.oom.fork()),
             seccomp: self.seccomp.fork(),
-            seccomp_entry: None,
         })
     }
 }
@@ -1469,7 +1463,7 @@ impl<C: Cpu> Kernel<C> {
         self.collect_exit_projection(pid, p, status);
     }
     fn clear_exit_resources(p: &mut Process<C>) {
-        p.pending_entry = None;
+        p.entry = Default::default();
         Self::cancel_task_waits(p);
         p.linux.cancel_pending_mmap();
         p.layout_wait = None;
@@ -3436,7 +3430,7 @@ impl<C: Cpu> Kernel<C> {
             }
         };
         if raw.is_some() {
-            p.seccomp_entry = None;
+            p.entry.decision = None;
             p.file_entry = None;
             p.retained_file = None;
             p.file_checkpoint = None;
@@ -3471,7 +3465,7 @@ impl<C: Cpu> Kernel<C> {
             p.trace.record(value);
             p.trace.flush();
         } else if matches!(p.state, State::Ready | State::Zombie(_)) {
-            p.seccomp_entry = None;
+            p.entry.decision = None;
             p.trace.replaced();
             p.trace.flush();
         } else {
@@ -4756,7 +4750,7 @@ impl<C: Cpu> Kernel<C> {
                 }
                 return Err(error);
             }
-            if completed.iter().any(|r| r.outcome.is_none()) {
+            if completed.iter().any(|r| r.entry.outcome.is_none()) {
                 for done in completed {
                     let mut task =
                         done.task
@@ -4908,7 +4902,7 @@ impl<C: Cpu> Kernel<C> {
         let pid = done.pid;
         let thread_exit = done.thread_exit;
         if joined && self.profile_syscalls && thread_exit.is_none() {
-            match &done.outcome {
+            match &done.entry.outcome {
                 Some(SliceOutcome::Syscall { .. }) => {
                     *self
                         .cohort_return_syscalls
@@ -4932,16 +4926,17 @@ impl<C: Cpu> Kernel<C> {
             .map(|task| task.write())
             .unwrap_or_else(|| self.processes.get_mut(&pid).expect("dispatched process"));
         let published = returns::publish(&mut custody, done, self.instructions);
+        let outcome = custody
+            .entry
+            .outcome
+            .take()
+            .expect("checked worker completion");
         drop(custody);
         for group in published.groups {
             self.queue_exit_group(group);
         }
         self.account_worker_stats(published.stats);
-        (
-            pid,
-            thread_exit,
-            published.outcome.expect("checked worker completion"),
-        )
+        (pid, thread_exit, outcome)
     }
     fn account_worker_stats(&mut self, stats: crate::run_queue::Stats) {
         self.native.metrics.merge(stats.native);
@@ -5197,21 +5192,17 @@ pub(super) fn run<C: Cpu>(
             .expect("initial task slot")
             .into_presence(),
     );
-    let (pending_cpu, pending_entry, policy, entry) =
-        if let Some(continuation) = runtime.continuation.take() {
-            let (policy, entry) = continuation.policy.resume_binding(continuation.entry);
-            (
-                continuation.outcome,
-                continuation.pending_entry,
-                policy,
-                entry,
-            )
-        } else {
-            (None, None, seccomp::Seccomp::default(), None)
-        };
+    let (policy, entry) = if let Some(mut continuation) = runtime.continuation.take() {
+        let (policy, decision) = continuation
+            .policy
+            .resume_binding(continuation.entry.decision);
+        continuation.entry.decision = decision;
+        (policy, continuation.entry)
+    } else {
+        Default::default()
+    };
     let mut root = Process::<C> {
-        pending_cpu,
-        pending_entry,
+        entry,
         trace: Default::default(),
         cpu: core::mem::take(&mut runtime.cpu),
         last_cpu: 0,
@@ -5263,7 +5254,6 @@ pub(super) fn run<C: Cpu>(
         limits,
         oom: Arc::new(trames_vfs::OomTask::default()),
         seccomp: policy,
-        seccomp_entry: entry,
     };
     root.signals
         .io
@@ -5492,10 +5482,8 @@ pub(super) fn run<C: Cpu>(
         runtime.cpu = p.cpu;
         runtime.continuation = Some(Continuation {
             started: kernel.started,
-            outcome: p.pending_cpu,
-            pending_entry: p.pending_entry,
+            entry: p.entry,
             policy: p.seccomp,
-            entry: p.seccomp_entry,
         });
         runtime.memory = p.memory;
         runtime.linux = p.linux;

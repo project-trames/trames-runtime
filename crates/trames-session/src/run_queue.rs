@@ -567,8 +567,6 @@ pub(super) struct Job<C: Cpu> {
     pub affinity: u64,
     claim: Claim,
     pub waiting: Option<WaitState>,
-    /// restart_syscall is a new guest entry only after an actual group stop.
-    pub restart_wait: Option<WaitState>,
     pub sleep_stop_generation: u64,
     pub io: Option<trames_linux::PendingIo>,
     pub uring: Option<trames_linux::UringBackground>,
@@ -576,25 +574,69 @@ pub(super) struct Job<C: Cpu> {
     pub hardware_wait: Option<Arc<trames_memory::HardwareWait>>,
     pub gpu_pending: Option<crate::gpu::Pending>,
     pub domain: Option<Arc<Domain>>,
-    pub checkpoint: Option<SliceOutcome>,
+    scope: Scope,
     parked_interest: trames_kernel::parked::Interest,
     pub maintenance_scope: bool,
-    /// Guest code reached this exit during a bounded exclusive-mm window.
-    /// Its syscall/native/fault handling still belongs to normal dispatch.
-    pub pending_cpu: Option<SliceOutcome>,
-    pub pending_entry: crate::profile::PendingSlot<crate::PendingEntry>,
-    pub pending_accounted: bool,
-    /// A filtered syscall entry may defer before effects. Carry its
-    /// decision to the owner instead of evaluating the same BPF entry twice.
-    pub seccomp_entry: Option<crate::process::seccomp::EntryDecision>,
+    pub entry: crate::entry::Entry,
+}
+/// A maintenance request can arrive before the worker gets a chance to
+/// consume a previously accepted exit. It never takes custody of that exit.
+enum Scope {
+    None,
+    Maintenance,
+    Entry,
 }
 impl<C: Cpu> Job<C> {
+    pub fn request_checkpoint(&mut self, outcome: SliceOutcome) {
+        debug_assert!(matches!(self.scope, Scope::None));
+        self.scope = if matches!(outcome, SliceOutcome::Yield { instructions: 0 }) {
+            Scope::Maintenance
+        } else {
+            assert!(
+                self.entry.outcome.is_none(),
+                "two accepted exits for one task"
+            );
+            self.entry.outcome = Some(outcome);
+            Scope::Entry
+        };
+    }
+    pub fn has_pending_exit(&self) -> bool {
+        self.entry.outcome.is_some() || !matches!(self.scope, Scope::None)
+    }
+    pub fn checkpoint(&self) -> Option<&SliceOutcome> {
+        match self.scope {
+            Scope::None => None,
+            Scope::Maintenance => Some(&SliceOutcome::Yield { instructions: 0 }),
+            Scope::Entry => self.entry.outcome.as_ref(),
+        }
+    }
+    /// A deferred exec keeps its exact original trap through the peer wait.
+    pub fn release_checkpoint(&mut self) {
+        debug_assert!(matches!(self.scope, Scope::Entry));
+        self.scope = Scope::None;
+    }
+    /// A completed service must leave an unrelated pending entry intact.
+    pub fn complete_checkpoint(&mut self) {
+        if matches!(
+            core::mem::replace(&mut self.scope, Scope::None),
+            Scope::Entry
+        ) {
+            self.entry = Default::default();
+        }
+    }
+    pub fn take_checkpoint(&mut self) -> Option<SliceOutcome> {
+        match core::mem::replace(&mut self.scope, Scope::None) {
+            Scope::None => None,
+            Scope::Maintenance => Some(SliceOutcome::Yield { instructions: 0 }),
+            Scope::Entry => self.entry.outcome.take(),
+        }
+    }
     pub fn structural_call(&self) -> Option<crate::structural::Call> {
         self.checkpoint_syscall()?;
         crate::structural::Call::from_cpu(&self.work.cpu)
     }
     pub fn checkpoint_syscall(&self) -> Option<u32> {
-        matches!(self.checkpoint, Some(SliceOutcome::Syscall { .. }))
+        matches!(self.checkpoint(), Some(SliceOutcome::Syscall { .. }))
             .then(|| crate::profile::number(&self.work.cpu))
     }
     pub fn new(
@@ -618,7 +660,6 @@ impl<C: Cpu> Job<C> {
             affinity,
             claim: Claim::default(),
             waiting,
-            restart_wait: None,
             parked_interest: Default::default(),
             io: None,
             uring: None,
@@ -626,12 +667,9 @@ impl<C: Cpu> Job<C> {
             hardware_wait: None,
             gpu_pending: None,
             domain: None,
-            checkpoint: None,
+            scope: Scope::None,
             maintenance_scope: false,
-            pending_cpu: None,
-            pending_entry: None,
-            pending_accounted: false,
-            seccomp_entry: None,
+            entry: Default::default(),
             stats: Stats {
                 before,
                 after: before,
@@ -673,12 +711,12 @@ impl<C: Cpu> Job<C> {
             return false;
         }
         self.sleep_stop_generation = generation;
-        self.restart_wait = self.waiting.take();
-        self.seccomp_entry = None;
+        self.entry.restart = self.waiting.take();
+        self.entry.decision = None;
         let absolute = crate::profile::number(&self.work.cpu) == 115
             && crate::profile::argument(&self.work.cpu, 1) & 1 != 0;
         crate::profile::restart_sleep_entry(&mut self.work.cpu, absolute);
-        self.pending_cpu = Some(SliceOutcome::Syscall { instructions: 0 });
+        self.entry.outcome = Some(SliceOutcome::Syscall { instructions: 0 });
         true
     }
     pub fn affinity(&self) -> u64 {
@@ -740,7 +778,7 @@ impl<C: Cpu> Job<C> {
                 .syscalls
                 .as_ref()
                 .is_some_and(|s| s.io_signals.has_pending_frame()),
-            self.pending_cpu.is_some() || self.checkpoint.is_some(),
+            self.has_pending_exit(),
             self.hardware_wait.as_deref(),
             self.gpu_pending.as_ref(),
         )
@@ -903,7 +941,10 @@ impl<C: Cpu> Job<C> {
     pub fn finish(self, outcome: Option<SliceOutcome>, peer: u64) -> Done<C> {
         // Cancellation can join a ready job before a worker consumes its
         // accepted CPU exit. Preserve it rather than skipping a past-PC SVC.
-        let outcome = self.pending_cpu.or(outcome);
+        let mut entry = self.entry;
+        if entry.outcome.is_none() || outcome.is_none() {
+            entry.outcome = outcome;
+        }
         let (io, transfer) = match self.io {
             Some(wait) if wait.process_transfer() => (None, Some(Box::new(wait))),
             Some(wait) => (Some(IoCall::from(&wait)), None),
@@ -914,14 +955,12 @@ impl<C: Cpu> Job<C> {
         let work = self.work;
         // Drop the retained View before any coordinator mapping operation.
         drop(work.memory);
-        let mut done =
-            self.stats
-                .finish(work.pid, work.cpu, outcome, self.waiting, io, gpu_pending);
+        let mut done = self
+            .stats
+            .finish(work.pid, work.cpu, entry, self.waiting, io, gpu_pending);
         done.transfer = transfer;
         done.task = work.task;
         done.trace = work.trace;
-        done.seccomp_entry = self.seccomp_entry;
-        done.pending_entry = self.pending_entry;
         done
     }
     pub fn finish_retired(
@@ -936,7 +975,7 @@ impl<C: Cpu> Job<C> {
             .as_ref()
             .and_then(|s| s.vfork_release.clone());
         let mut done = self.finish(outcome, peer);
-        if done.outcome.is_some() {
+        if done.entry.outcome.is_some() {
             // A retired task never resumes this syscall. Drop its accepted
             // wait before the parent can observe exit; the cold CPU return
             // must not keep unread FUSE requests (or other waits) alive.
@@ -945,6 +984,10 @@ impl<C: Cpu> Job<C> {
             }
             done.io = None;
             done.transfer = None;
+            done.entry = crate::entry::Entry {
+                outcome: done.entry.outcome.take(),
+                ..Default::default()
+            };
             // The dying CPU can no longer access the old mm. Parent release
             // does not wait for unrelated FD/metadata destruction on its owner.
             if let Some(release) = vfork {
@@ -962,7 +1005,7 @@ impl Stats {
         self,
         pid: u32,
         cpu: C,
-        outcome: Option<SliceOutcome>,
+        entry: crate::entry::Entry,
         waiting: Option<WaitState>,
         io: Option<IoCall>,
         gpu_pending: Option<crate::gpu::Compile>,
@@ -971,13 +1014,12 @@ impl Stats {
             transfer: None,
             task: None,
             thread_exit: None,
-            pending_entry: None,
             trace: Default::default(),
             fatal_fault: None,
             exit_groups: Vec::new(),
             pid,
             cpu,
-            outcome,
+            entry,
             waiting,
             io,
             elapsed: self.elapsed,
@@ -1014,7 +1056,6 @@ impl Stats {
             fd_syscalls: self.fd_syscalls,
             gpu: self.gpu,
             gpu_pending,
-            seccomp_entry: None,
         }
     }
 }
@@ -1972,7 +2013,7 @@ impl<C: Cpu> Epoch<C> {
             assert!(job.work.memory.is_none());
             job.work.memory = Some(view);
         }
-        job.checkpoint = Some(outcome);
+        job.request_checkpoint(outcome);
         if job
             .structural_call()
             .and_then(|call| call.memory())
@@ -3155,8 +3196,7 @@ impl<C: Cpu> Epoch<C> {
             .chain(checkpointed)
         {
             let outcome = job
-                .checkpoint
-                .take()
+                .take_checkpoint()
                 .unwrap_or(SliceOutcome::Yield { instructions: 0 });
             publish(job.finish(Some(outcome), self.progress.load(Ordering::Relaxed)));
         }
@@ -4048,13 +4088,13 @@ mod tests {
             let expected = format!("{outcome:?}");
             let epoch = Epoch::new(Arc::new(Control::new(100)));
             let mut task = job(1, &epoch);
-            task.pending_cpu = Some(outcome);
+            task.entry.outcome = Some(outcome);
             epoch.add(task);
             epoch.stop();
             let mut done = epoch.drain();
             assert_eq!(done.len(), 1);
             assert_eq!(
-                format!("{:?}", done.pop().unwrap().outcome.unwrap()),
+                format!("{:?}", done.pop().unwrap().entry.outcome.unwrap()),
                 expected
             );
             assert!(epoch.drain().is_empty());

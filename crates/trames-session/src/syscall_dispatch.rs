@@ -28,13 +28,12 @@ pub(crate) fn execute<C: Cpu>(
     memory: &mut impl CpuMemory,
     epoch: Option<&Epoch<C>>,
     index: usize,
-    resumed_policy: bool,
     result: SliceOutcome,
 ) -> Step {
     use trames_memory::UserAbi;
     memory.refresh_mappings();
     crate::profile::GuestAbi::with_user(memory, |memory| {
-        execute_user(job, memory, epoch, index, resumed_policy, result, None)
+        execute_user(job, memory, epoch, index, result, None)
     })
 }
 /// Only the worker holds a live deferred register bank. Original-mm custody
@@ -45,22 +44,13 @@ pub(crate) fn execute_deferred<C: Cpu>(
     memory: &mut impl CpuMemory,
     epoch: Option<&Epoch<C>>,
     index: usize,
-    resumed_policy: bool,
     result: SliceOutcome,
     engine: &mut C::Engine,
 ) -> Step {
     use trames_memory::UserAbi;
     memory.refresh_mappings();
     crate::profile::GuestAbi::with_user(memory, |memory| {
-        execute_user(
-            job,
-            memory,
-            epoch,
-            index,
-            resumed_policy,
-            result,
-            Some(engine),
-        )
+        execute_user(job, memory, epoch, index, result, Some(engine))
     })
 }
 fn execution_state<C: Cpu>(
@@ -77,11 +67,10 @@ fn execute_user<C: Cpu>(
     memory: &mut impl CpuMemory,
     epoch: Option<&Epoch<C>>,
     index: usize,
-    resumed_policy: bool,
     result: SliceOutcome,
     mut engine: Option<&mut C::Engine>,
 ) -> Step {
-    let restart_wait = job.restart_wait.take();
+    let mut restart_wait = job.entry.restart.take();
     let work = &mut job.work;
     let domain = job.domain.as_ref();
     let mut thread_exit = None;
@@ -101,15 +90,18 @@ fn execute_user<C: Cpu>(
             let number = work.cpu.syscall_number() as u32;
             let args = work.cpu.syscall_arguments();
             let began = snapshot.profile.then(Instant::now);
-            if !resumed_policy {
-                job.seccomp_entry = None;
-            }
-            snapshot.seccomp.dispatch_entry(
+            // Consume the token even on a terminal denial. If a tracer changed
+            // the call (or the owner changed), its old partial input is invalid.
+            let restored = snapshot.seccomp.dispatch_entry(
                 number,
                 work.cpu.program_counter(),
                 args,
-                &mut job.seccomp_entry,
+                job.entry.decision.as_ref(),
             );
+            if job.entry.decision.take().is_some() && !restored {
+                job.entry.import = None;
+                restart_wait = None;
+            }
             if let Some(began) = began {
                 syscall_time += began.elapsed();
             }
@@ -120,7 +112,7 @@ fn execute_user<C: Cpu>(
                     break 'entry None;
                 }
                 if epoch.is_none() || snapshot.exit_files.is_none() {
-                    job.seccomp_entry = Some(entry);
+                    job.entry.decision = Some(entry);
                     break 'entry Some(result);
                 }
                 if let Some(signal) = entry.thread_exit_signal() {
@@ -128,9 +120,8 @@ fn execute_user<C: Cpu>(
                         .io_signals
                         .trace_exit_stop(signal, || execution_state(&mut work.cpu, &mut engine))
                     {
-                        job.seccomp_entry = Some(entry);
-                        job.pending_cpu = Some(result);
-                        job.pending_accounted = true;
+                        job.entry.decision = Some(entry);
+                        job.entry.outcome = Some(result);
                         maintenance = true;
                         break 'entry Some(SliceOutcome::Yield { instructions: 0 });
                     }
@@ -138,7 +129,7 @@ fn execute_user<C: Cpu>(
                         thread_exit = Some(exit);
                         syscalls += 1;
                     } else {
-                        job.seccomp_entry = Some(entry);
+                        job.entry.decision = Some(entry);
                     }
                     break 'entry Some(result);
                 }
@@ -167,13 +158,13 @@ fn execute_user<C: Cpu>(
             parked = Some(wait);
             break 'entry Some(SliceOutcome::Yield { instructions: 0 });
         }
-        if matches!(job.pending_entry.as_deref(), Some(PendingEntry::Sleep(_)))
+        if matches!(job.entry.import.as_deref(), Some(PendingEntry::Sleep(_)))
             || matches!(crate::profile::number(&work.cpu), 101 | 115)
         {
             if let (Some(snapshot), Some(_)) = (work.syscalls.as_ref(), epoch) {
                 use trames_kernel::{clock::sleep::Sleep, user_access::Failure};
                 let began = snapshot.profile.then(Instant::now);
-                let call = match job.pending_entry.take().map(|entry| *entry) {
+                let call = match job.entry.import.take().map(|entry| *entry) {
                     Some(PendingEntry::Sleep(call)) => Ok(call),
                     None => Sleep::new(
                         crate::profile::number(&work.cpu),
@@ -202,9 +193,8 @@ fn execute_user<C: Cpu>(
                             if let Some(began) = began {
                                 syscall_time += began.elapsed();
                             }
-                            job.pending_entry = Some(Box::new(PendingEntry::Sleep(call)));
-                            job.pending_cpu = Some(result);
-                            job.pending_accounted = true;
+                            job.entry.import = Some(Box::new(PendingEntry::Sleep(call)));
+                            job.entry.outcome = Some(result);
                             parked =
                                 Some(WaitState::page(crate::run_queue::PageWait::new(fault.wait)));
                             break 'entry Some(SliceOutcome::Yield { instructions: 0 });
@@ -232,11 +222,11 @@ fn execute_user<C: Cpu>(
         }
         #[cfg(feature = "guest-amd64")]
         if matches!(
-            job.pending_entry.as_deref(),
+            job.entry.import.as_deref(),
             Some(PendingEntry::ArchPrctl(_))
         ) || crate::profile::number(&work.cpu) == trames_linux::SessionCall::ARCH_PRCTL
         {
-            let mut call = job.pending_entry.take().map_or_else(
+            let mut call = job.entry.import.take().map_or_else(
                 || {
                     trames_kernel::x86_64::ArchPrctl::new(work.cpu.captured_syscall(0))
                         .expect("native context entry")
@@ -258,19 +248,18 @@ fn execute_user<C: Cpu>(
                 break 'entry None;
             }
             let fault = call.fault().expect("original arch_prctl page wait");
-            job.pending_entry = Some(Box::new(PendingEntry::ArchPrctl(call)));
-            job.pending_cpu = Some(result);
-            job.pending_accounted = true;
+            job.entry.import = Some(Box::new(PendingEntry::ArchPrctl(call)));
+            job.entry.outcome = Some(result);
             parked = Some(WaitState::page(crate::run_queue::PageWait::new(fault.wait)));
             break 'entry Some(SliceOutcome::Yield { instructions: 0 });
         }
-        if matches!(job.pending_entry.as_deref(), Some(PendingEntry::Futex(_)))
+        if matches!(job.entry.import.as_deref(), Some(PendingEntry::Futex(_)))
             || trames_kernel::futex::entry::handles(crate::profile::number(&work.cpu))
         {
             if let (Some(snapshot), Some(epoch)) = (work.syscalls.as_ref(), epoch) {
                 // The normal resident entry stays on the stack. Only a real
                 // backing fault allocates a retained call, never a coordinator.
-                let mut call = job.pending_entry.take().map_or_else(
+                let mut call = job.entry.import.take().map_or_else(
                     || {
                         crate::futex_entry::Call::new(
                             crate::profile::number(&work.cpu),
@@ -308,9 +297,8 @@ fn execute_user<C: Cpu>(
                         break 'entry None;
                     }
                     Err(crate::futex_entry::Error::Page(fault)) => {
-                        job.pending_entry = Some(Box::new(PendingEntry::Futex(call)));
-                        job.pending_cpu = Some(result);
-                        job.pending_accounted = true;
+                        job.entry.import = Some(Box::new(PendingEntry::Futex(call)));
+                        job.entry.outcome = Some(result);
                         parked = Some(WaitState::page(crate::run_queue::PageWait::new(fault.wait)));
                         break 'entry Some(SliceOutcome::Yield { instructions: 0 });
                     }
@@ -379,7 +367,7 @@ fn execute_user<C: Cpu>(
                     syscalls += 1;
                     break 'entry None;
                 }
-                job.seccomp_entry = Some(entry);
+                job.entry.decision = Some(entry);
                 break 'entry Some(result);
             }
             let began = snapshot.profile.then(Instant::now);
@@ -418,7 +406,7 @@ fn execute_user<C: Cpu>(
             let began = snapshot.profile.then(Instant::now);
             let entry = snapshot.seccomp.entry_cpu(&work.cpu);
             if !entry.allowed() {
-                job.seccomp_entry = Some(entry);
+                job.entry.decision = Some(entry);
                 break 'entry Some(result);
             }
             let attempt = work.namespace_work(number, args).run();
@@ -458,7 +446,7 @@ fn execute_user<C: Cpu>(
             let began = snapshot.profile.then(Instant::now);
             let entry = snapshot.seccomp.entry_cpu(&work.cpu);
             if !entry.allowed() {
-                job.seccomp_entry = Some(entry);
+                job.entry.decision = Some(entry);
                 break 'entry Some(result);
             }
             work.credential_call(number, args, memory);
@@ -609,7 +597,7 @@ fn execute_user<C: Cpu>(
                                 break 'entry Some(SliceOutcome::Syscall { instructions: 0 });
                             }
                             trames_linux::IoAttempt::Checkpoint => {
-                                job.seccomp_entry = Some(entry);
+                                job.entry.decision = Some(entry);
                                 break 'entry Some(result);
                             }
                         }
@@ -649,7 +637,7 @@ fn execute_user<C: Cpu>(
                                 job.retry = Some(crate::run_queue::IoCall::from_file_checkpoint(
                                     file, number, args,
                                 ));
-                                job.seccomp_entry = Some(entry);
+                                job.entry.decision = Some(entry);
                                 break 'entry Some(result);
                             }
                             _ => unreachable!("typed file entry"),
@@ -737,7 +725,7 @@ fn execute_user<C: Cpu>(
                                 break 'entry Some(SliceOutcome::Syscall { instructions: 0 });
                             }
                             trames_linux::IoAttempt::Checkpoint => {
-                                job.seccomp_entry = Some(entry);
+                                job.entry.decision = Some(entry);
                                 break 'entry Some(result);
                             }
                         }
@@ -820,7 +808,7 @@ fn execute_user<C: Cpu>(
                                     break 'entry Some(SliceOutcome::Syscall { instructions: 0 });
                                 }
                                 trames_linux::IoAttempt::Checkpoint => {
-                                    job.seccomp_entry = Some(entry);
+                                    job.entry.decision = Some(entry);
                                     break 'entry Some(result);
                                 }
                                 trames_linux::IoAttempt::SocketCheckpoint(_) => {
@@ -829,7 +817,7 @@ fn execute_user<C: Cpu>(
                             }
                         }
                     }
-                    job.seccomp_entry = Some(entry);
+                    job.entry.decision = Some(entry);
                     break 'entry Some(result);
                 }
                 if let Some(value) =
@@ -878,14 +866,14 @@ fn execute_user<C: Cpu>(
                         syscalls += 1;
                         break 'entry None;
                     }
-                    job.seccomp_entry = Some(entry);
+                    job.entry.decision = Some(entry);
                     break 'entry Some(result);
                 }
 
                 if matches!(number, 101 | 115) {
                     // Standalone execution has no slot to park on.
                     debug_assert!(epoch.is_none());
-                    job.seccomp_entry = Some(entry);
+                    job.entry.decision = Some(entry);
                     break 'entry Some(result);
                 }
                 if let Some(value) = snapshot.direct.invoke_membership(number, args) {
@@ -903,7 +891,7 @@ fn execute_user<C: Cpu>(
             // Deferred entries and denials retain
             // their normal joined effects. The entry
             // token binds this exact ABI and policy.
-            job.seccomp_entry = Some(entry);
+            job.entry.decision = Some(entry);
             break 'entry Some(result);
         }
         if let Some(snapshot) = work.syscalls.as_ref().filter(|_| {
@@ -917,7 +905,7 @@ fn execute_user<C: Cpu>(
             let args = core::array::from_fn(|i| crate::profile::argument(&work.cpu, i));
             let entry = snapshot.seccomp.entry_cpu(&work.cpu);
             if !entry.allowed() {
-                job.seccomp_entry = Some(entry);
+                job.entry.decision = Some(entry);
                 break 'entry Some(result);
             }
             let began = snapshot.profile.then(Instant::now);
@@ -933,7 +921,7 @@ fn execute_user<C: Cpu>(
                 syscalls += 1;
                 break 'entry None;
             }
-            job.seccomp_entry = Some(entry);
+            job.entry.decision = Some(entry);
         }
         // Decide before custody: pure policy errors need
         // neither mm quiescence nor an owner callback.
@@ -955,7 +943,7 @@ fn execute_user<C: Cpu>(
                     syscalls += 1;
                     break 'entry None;
                 }
-                job.seccomp_entry = Some(entry);
+                job.entry.decision = Some(entry);
             }
             vm_checkpoint = true;
             break 'entry Some(result);
@@ -977,7 +965,7 @@ fn execute_user<C: Cpu>(
                             syscalls += 1;
                             break 'entry None;
                         }
-                        job.seccomp_entry = entry.take();
+                        job.entry.decision = entry.take();
                         break 'entry Some(result);
                     }
                 }
@@ -1002,7 +990,7 @@ fn execute_user<C: Cpu>(
                             break 'entry None;
                         }
                         None => {
-                            job.seccomp_entry = entry;
+                            job.entry.decision = entry;
                             break 'entry Some(result);
                         }
                     }
@@ -1013,9 +1001,8 @@ fn execute_user<C: Cpu>(
                         .io_signals
                         .trace_exit_stop(status, || execution_state(&mut work.cpu, &mut engine))
                     {
-                        job.seccomp_entry = entry;
-                        job.pending_cpu = Some(result);
-                        job.pending_accounted = true;
+                        job.entry.decision = entry;
+                        job.entry.outcome = Some(result);
                         maintenance = true;
                         break 'entry Some(SliceOutcome::Yield { instructions: 0 });
                     }
@@ -1029,7 +1016,7 @@ fn execute_user<C: Cpu>(
                         thread_exit = Some(exit);
                         syscalls += 1;
                     } else {
-                        job.seccomp_entry = entry;
+                        job.entry.decision = entry;
                     }
                     break 'entry Some(result);
                 }
@@ -1575,7 +1562,7 @@ fn execute_user<C: Cpu>(
             }
             if let Some(entry) = snapshot.event_entry(&work.cpu) {
                 if !entry.allowed() {
-                    job.seccomp_entry = Some(entry);
+                    job.entry.decision = Some(entry);
                     break 'entry Some(result);
                 }
                 if let Some(epoch) = &epoch {
@@ -1626,14 +1613,14 @@ fn execute_user<C: Cpu>(
                                 break 'entry Some(result);
                             }
                             trames_linux::IoAttempt::Checkpoint => {
-                                job.seccomp_entry = Some(entry);
+                                job.entry.decision = Some(entry);
                                 break 'entry Some(result);
                             }
                             _ => unreachable!("typed event wait"),
                         }
                     }
                 }
-                job.seccomp_entry = Some(entry);
+                job.entry.decision = Some(entry);
                 break 'entry Some(result);
             }
         }
@@ -1952,8 +1939,7 @@ fn execute_user<C: Cpu>(
                             break 'entry None;
                         }
                         Err(wait) => {
-                            job.seccomp_entry = Some(snapshot.seccomp.entry_cpu(&work.cpu));
-                            job.pending_cpu = Some(result);
+                            job.entry.outcome = Some(result);
                             parked = Some(crate::run_queue::WaitState::Custody(Arc::new(wait)));
                             break 'entry Some(SliceOutcome::Yield { instructions: 0 });
                         }
@@ -2005,8 +1991,7 @@ fn execute_user<C: Cpu>(
                                 break 'entry None;
                             }
                             Err(wait) => {
-                                job.seccomp_entry = Some(snapshot.seccomp.entry_cpu(&work.cpu));
-                                job.pending_cpu = Some(result);
+                                job.entry.outcome = Some(result);
                                 parked = Some(crate::run_queue::WaitState::Custody(Arc::new(wait)));
                                 break 'entry Some(SliceOutcome::Yield { instructions: 0 });
                             }
@@ -2021,7 +2006,7 @@ fn execute_user<C: Cpu>(
                 && crate::structural::Call::from_cpu(&work.cpu).is_some()
             {
                 if snapshot.seccomp.mode() != 0 {
-                    job.seccomp_entry = Some(snapshot.seccomp.entry_cpu(&work.cpu));
+                    job.entry.decision = Some(snapshot.seccomp.entry_cpu(&work.cpu));
                 }
                 vm_checkpoint = true;
                 break 'entry Some(result);
@@ -2038,6 +2023,13 @@ fn execute_user<C: Cpu>(
         }
         Some(result)
     };
+    // Even an unfiltered call can span a TSYNC publication during a
+    // page/custody wait. Seal before releasing the live register bank.
+    if job.entry.outcome.is_some() && job.entry.decision.is_none() {
+        if let Some(snapshot) = &work.syscalls {
+            job.entry.decision = Some(snapshot.seccomp.entry_cpu(&work.cpu));
+        }
+    }
     // Only a terminal, admitted syscall returns here with a result. A retained
     // call owns its accounting until completion, including across CPU custody.
     if outcome.is_none() && syscalls != 0 {

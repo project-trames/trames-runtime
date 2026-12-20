@@ -153,14 +153,12 @@ pub(super) struct Done<C: Cpu> {
     pub transfer: Option<Box<trames_linux::PendingIo>>,
     pub task: Option<crate::process::tasks::Handle<C>>,
     pub thread_exit: Option<i32>,
-    pub pending_entry: crate::profile::PendingSlot<crate::PendingEntry>,
+    pub entry: crate::entry::Entry,
     pub trace: crate::syscall_trace::Trace,
     pub fatal_fault: Option<crate::profile::CpuFault>,
     pub exit_groups: Vec<Arc<trames_kernel::task_control::Group>>,
-    pub seccomp_entry: Option<crate::process::seccomp::EntryDecision>,
     pub pid: u32,
     pub cpu: C,
-    pub outcome: Option<SliceOutcome>,
     pub elapsed: Duration,
     pub before: DecodeStats,
     pub after: DecodeStats,
@@ -727,9 +725,10 @@ impl<C: Cpu> Starter<C> {
                                 perf.kernel(job.io.is_some() || job.retry.is_some()
                                     || job.waiting.as_ref().is_some_and(crate::run_queue::WaitState::copy_pending)
                                     || job.work.syscalls.as_ref().is_some_and(|s|s.io_signals.has_pending_frame())
-                                    || matches!(job.pending_cpu,Some(SliceOutcome::Syscall {..})));
+                                    || matches!(job.entry.outcome,Some(SliceOutcome::Syscall {..})));
                             }
                             job.restart_sleep_after_stop();
+                            let pending_exit = job.has_pending_exit();
                             let work = &mut job.work;
                             if work.control.stopped() {
                                 break SliceOutcome::Yield { instructions: 0 };
@@ -875,7 +874,7 @@ impl<C: Cpu> Starter<C> {
                                     let namespace_init = snapshot.io_routes.namespace.is_nested() && snapshot.task_ids.tgid == 1;
                                     let boundary = retained.boundary(
                                         job.waiting.as_ref(), snapshot.io_signals.has_pending_frame(),
-                                        job.pending_cpu.is_some() || job.checkpoint.is_some(),
+                                        pending_exit,
                                         job.hardware_wait.as_deref(), job.gpu_pending.as_ref(),
                                     );
                                     let stop_held = boundary.holds_stop();
@@ -1026,7 +1025,7 @@ impl<C: Cpu> Starter<C> {
                             }
                             if work.syscalls.as_ref().is_some_and(|s|s.quiesced()) {
                                 if job.hardware_wait.as_ref().is_some_and(|w|w.ready()) {job.hardware_wait=None;}
-                                let kernel_pending=job.pending_cpu.is_some()
+                                let kernel_pending=job.entry.outcome.is_some()
                                     || job.gpu_pending.as_ref().is_some_and(|g|g.compile.is_some())
                                     || crate::run_queue::Retained::new(job.io.as_ref(), job.retry.as_ref()).committed();
                                 if !kernel_pending {maintenance=true;break SliceOutcome::Yield {instructions:0};}
@@ -1199,10 +1198,10 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                             // A pending SVC at ptrace entry has no accepted effects yet.
                             // Remote-memory servicing may wake this job while the
                             // debugger still owns that stop; retain the entry until resume.
-                            if work.syscalls.as_ref().is_some_and(|s| if job.pending_cpu.is_some() { s.io_signals.trace_stopped() } else { s.quiesced() }) {
+                            if work.syscalls.as_ref().is_some_and(|s| if job.entry.outcome.is_some() { s.io_signals.trace_stopped() } else { s.quiesced() }) {
                                 maintenance=true;break SliceOutcome::Yield {instructions:0};
                             }
-                            if job.pending_cpu.is_none() {
+                            if job.entry.outcome.is_none() {
                                 if let Some(snapshot) = &work.syscalls {
                                     match snapshot.resume_rseq(&mut work.cpu, work.memory.as_deref_mut().expect("rseq View"), index) {
                                         Ok(true) => {},
@@ -1227,7 +1226,10 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                 yielded = true;
                                 break SliceOutcome::Yield { instructions: 0 };
                             }
-                            if credit == 0 {
+                            // A saved SVC or fault already spent its instruction
+                            // credit. Native bodies still need a retirement credit.
+                            if credit == 0 && !matches!(job.entry.outcome,
+                                Some(SliceOutcome::Syscall { .. } | SliceOutcome::Fault(_))) {
                                 let Some(claimed) = work.control.claim() else {
                                     yielded = !work.control.stopped();
                                     break SliceOutcome::Yield { instructions: 0 };
@@ -1249,14 +1251,12 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                 }
                                 running = true;
                             }
-                            let resumed_policy = matches!(job.pending_cpu,Some(SliceOutcome::Syscall {..})) && job.seccomp_entry.is_some();
-                            let already_accounted = job.pending_cpu.is_some() && core::mem::take(&mut job.pending_accounted);
-                            let fresh_entry = job.pending_cpu.is_none();
+                            let fresh_entry = job.entry.outcome.is_none();
                             let inline_retired = 0;
                             let mut inline_error = None;
                             let mut inline_gpu = None;
                             let mut inline_continue = false;
-                            let result = if let Some(pending) = job.pending_cpu.take() {
+                            let result = if let Some(pending) = job.entry.outcome.take() {
                                 pending
                             } else {
                                 if !interrupt_prepared {
@@ -1359,14 +1359,14 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                 parked_hardware = Some(wait);
                                 break result;
                             }
-                            let retired = match &result {
+                            // Replaying a saved exit performs only kernel work.
+                            let retired = if fresh_entry { match &result {
                                 SliceOutcome::Fault(_) => work.cpu.fault_retired() + inline_retired,
                                 SliceOutcome::Yield { instructions }
                                 | SliceOutcome::Syscall { instructions }
                                 | SliceOutcome::NativeCall { instructions, .. } => *instructions,
-                            };
+                            }} else { 0 };
                             pressure_progress |= retired != 0;
-                            let retired = if already_accounted { 0 } else { retired };
                             instructions += retired;
                             credit = credit.saturating_sub(retired);
                             if profile_native_overlap {
@@ -1389,14 +1389,14 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                     // SVC has advanced PC. Keep the decoded entry pending until CONT;
                                     // retries of this entry must not execute or account the instruction again.
                                     work.trace.observe_entry();
-                                    job.pending_cpu=Some(result);
-                                    job.pending_accounted=true;
+                                    job.entry.outcome=Some(result);
                                     maintenance=true;break SliceOutcome::Yield {instructions:0};
                                 }
                                 #[cfg(feature = "guest-amd64")]
                                 if !fresh_entry && work.syscalls.as_ref().is_some_and(|snapshot| snapshot.io_signals.take_trace_syscall_skip()) {
                                     // SYSEMU resumes after this accepted instruction without
                                     // executing the syscall; preserve the tracer's return value.
+                                    job.entry = Default::default();
                                     work.trace.record(work.cpu.syscall_result());
                                     continue;
                                 }
@@ -1405,7 +1405,7 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                 let mut memory = job.work.memory.take().expect("syscall View");
                                 let perf_control=perf_execution.is_none() && matches!(crate::profile::number(&job.work.cpu),241|29);
                                 if let Some(perf)=&perf_execution {perf.kernel(true);}
-                                let step = crate::syscall_dispatch::execute_deferred(&mut job, &mut *memory, epoch.as_deref(), index, resumed_policy, result, &mut engine);
+                                let step = crate::syscall_dispatch::execute_deferred(&mut job, &mut *memory, epoch.as_deref(), index, result, &mut engine);
                                 // Own open/enable must attach before the next run.
                                 // Remote attachment is discovered at CPU boundaries.
                                 if perf_control {perf_execution=job.work.syscalls.as_ref().and_then(|snapshot|snapshot.perf_execution(index,job.work.cpu.program_counter()));}
@@ -1565,9 +1565,9 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                             if !ring.active() { job.uring = None; }
                         }
                     }
-                    if matches!(outcome, Some(SliceOutcome::Syscall { .. })) && job.seccomp_entry.is_none() && job.retry.is_none() && thread_exit.is_none() {
+                    if matches!(outcome, Some(SliceOutcome::Syscall { .. })) && job.entry.decision.is_none() && job.retry.is_none() && thread_exit.is_none() {
                         if let Some(snapshot)=work.syscalls.as_ref() {
-                            job.seccomp_entry=Some(snapshot.seccomp.entry_cpu(&work.cpu));
+                            job.entry.decision=Some(snapshot.seccomp.entry_cpu(&work.cpu));
                         }
                     }
                     // Withdraw before requesting a checkpoint: this worker is

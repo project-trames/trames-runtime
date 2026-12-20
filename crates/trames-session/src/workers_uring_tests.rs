@@ -193,7 +193,7 @@ fn uring_background_does_not_retire_sleep_futex_or_lifecycle_waits_on_one_cpu_sl
         assert_eq!(source.cpu.x(0), 0x7788);
         assert_eq!(source.instructions, 0);
         assert!(matches!(
-            source.outcome,
+            source.entry.outcome,
             Some(SliceOutcome::Yield { instructions: 0 })
         ));
         assert!(source.waiting.is_some());

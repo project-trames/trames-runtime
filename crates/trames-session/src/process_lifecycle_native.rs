@@ -15,7 +15,7 @@ impl<C: Cpu> Lifecycle<C> {
         if !checkpoint
             .jobs
             .iter()
-            .any(|job| matches!(job.checkpoint, Some(SliceOutcome::NativeCall { .. })))
+            .any(|job| matches!(job.checkpoint(), Some(SliceOutcome::NativeCall { .. })))
         {
             return;
         }
@@ -26,12 +26,12 @@ impl<C: Cpu> Lifecycle<C> {
                 module,
                 function,
                 ..
-            }) = job.checkpoint.as_ref()
+            }) = job.checkpoint()
             else {
                 continue;
             };
             let (pc, module, function) = (*pc, *module, *function);
-            job.checkpoint = None;
+            job.complete_checkpoint();
             let original = job
                 .work
                 .task
@@ -113,7 +113,7 @@ impl<C: Cpu> Lifecycle<C> {
                         _ => unreachable!(),
                     };
                     job.work.control.refund(1);
-                    job.pending_cpu = Some(crate::profile::SliceOutcome::Fault(
+                    job.entry.outcome = Some(crate::profile::SliceOutcome::Fault(
                         crate::workers::native_fault(
                             &mut job.work.cpu,
                             error,
@@ -615,7 +615,7 @@ mod tests {
                     assert_eq!(caller.cpu.pc, 0x400c);
                     assert_eq!(caller.cpu.x(0), 0x2000);
                     assert!(matches!(
-                        caller.outcome,
+                        caller.entry.outcome,
                         Some(SliceOutcome::NativeCall { .. })
                     ));
                     let task = k.processes.handle(&1).unwrap();
@@ -696,7 +696,12 @@ mod tests {
                 k.vm_checkpoint_groups,
                 family.status(),
                 done.iter()
-                    .map(|d| (d.pid, d.thread_exit, d.cpu.pc, format!("{:?}", d.outcome)))
+                    .map(|d| (
+                        d.pid,
+                        d.thread_exit,
+                        d.cpu.pc,
+                        format!("{:?}", d.entry.outcome)
+                    ))
                     .collect::<Vec<_>>()
             );
             assert_eq!(family.status(), Some(4));

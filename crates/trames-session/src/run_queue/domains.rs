@@ -640,7 +640,7 @@ impl<C: Cpu> Domains<C> {
             source_retry: true,
             requesters: jobs
                 .iter()
-                .filter(|job| job.checkpoint.is_some())
+                .filter(|job| job.checkpoint().is_some())
                 .map(|job| job.work.pid)
                 .collect(),
             jobs,
@@ -698,7 +698,7 @@ impl<C: Cpu> Domains<C> {
             }
             let requesters = jobs
                 .iter()
-                .filter(|job| job.checkpoint.is_some())
+                .filter(|job| job.checkpoint().is_some())
                 .map(|job| job.work.pid)
                 .collect();
             return Some(Checkpoint::<C> {
@@ -1058,7 +1058,7 @@ mod tests {
             let done = epoch.drain();
             assert_eq!(done.len(), 1);
             assert!(matches!(
-                done[0].outcome,
+                done[0].entry.outcome,
                 Some(SliceOutcome::Syscall { instructions: 1 })
             ));
         }
@@ -1851,7 +1851,7 @@ mod tests {
         a.commit_parallel().unwrap();
         map(&mut a, 0x3000, shared);
         first.jobs[0].work.memory = Some(Box::new(a.parallel_view(&mut registry).unwrap()));
-        first.jobs[0].checkpoint = None;
+        first.jobs[0].take_checkpoint();
         epoch.restore_checkpoint(first, true);
         let unrelated = epoch.take(2).unwrap();
         assert_eq!(unrelated.work.pid, 4);
@@ -1867,11 +1867,11 @@ mod tests {
         let done = epoch.drain();
         assert_eq!(done.len(), 4);
         assert!(matches!(
-            done.iter().find(|d| d.pid == 2).unwrap().outcome,
+            done.iter().find(|d| d.pid == 2).unwrap().entry.outcome,
             Some(SliceOutcome::Syscall { .. })
         ));
         assert!(matches!(
-            done.iter().find(|d| d.pid == 1).unwrap().outcome,
+            done.iter().find(|d| d.pid == 1).unwrap().entry.outcome,
             Some(SliceOutcome::Yield { .. })
         ));
     }
@@ -1909,7 +1909,7 @@ mod tests {
         v.write(writer, b"o").unwrap();
         for job in &mut checkpoint.jobs {
             drop(job.work.memory.take());
-            job.checkpoint = None;
+            job.take_checkpoint();
         }
         m.commit_parallel().unwrap();
         m.protect(0x2000, PAGE_SIZE, Permissions::R).unwrap();

@@ -164,7 +164,7 @@ fn cohort_blocked_recvmsg_checkpoint_restores_original_arguments() {
     ));
     let done = epoch.drain().pop().unwrap();
     assert!(matches!(
-        done.outcome,
+        done.entry.outcome,
         Some(SliceOutcome::Syscall { instructions: 0 })
     ));
     assert_eq!(core::array::from_fn::<_, 6, _>(|i| done.cpu.x(i)), args);
@@ -1463,7 +1463,7 @@ fn host_console_releases_only_slot_and_retains_original_output_across_stop_and_f
             0,
             "x0={} outcome={:?} queued={} bytes={:?}",
             source.cpu.x(0),
-            source.outcome,
+            source.entry.outcome,
             disk.0.lock().unwrap().is_some(),
             bytes
         );
@@ -1743,6 +1743,7 @@ fn faulting_wait(number: u64) {
     let mut snapshot = syscall_snapshot();
     snapshot.futex.vm = 7;
     let table = snapshot.futex.table.clone();
+    let mut policy = snapshot.seccomp.clone();
     let control = Arc::new(Control::new(1000));
     let epoch = crate::run_queue::Epoch::new(control.clone());
     let mut cpu = Cpu::new(0x1000, 0);
@@ -1778,7 +1779,7 @@ fn faulting_wait(number: u64) {
         audio: None,
     };
     let mut source = crate::run_queue::Job::new(source, 1, 0, None);
-    source.pending_cpu = Some(SliceOutcome::Syscall { instructions: 0 });
+    source.entry.outcome = Some(SliceOutcome::Syscall { instructions: 0 });
     epoch.add(source);
     epoch.add(crate::run_queue::Job::new(
         work(2, &[0xd4000001], 0, control),
@@ -1799,12 +1800,45 @@ fn faulting_wait(number: u64) {
         results[0].instructions, 1,
         "peer must use the sole slot during the page wait"
     );
-    assert!(source.pending_entry.is_some());
+    assert!(source.entry.import.is_some());
+    assert!(source.entry.decision.is_some());
     assert_eq!(source.syscalls, 0);
     assert_eq!(table.wake((0, 7, 0x3000), 1, 1), 0);
     memory.commit_parallel().unwrap();
     // Re-reading the accepted prefix would redirect the vector or
     // turn the zero-duration sleep into an invalid negative timespec.
+    // A policy published while the import is parked applies only to the
+    // next syscall. It cannot revoke this accepted architectural entry.
+    use trames_kernel::seccomp::{Filter, Instruction};
+    policy.push(Arc::new(
+        Filter::validate(vec![
+            Instruction {
+                code: 0x20,
+                yes: 0,
+                no: 0,
+                value: 0,
+            },
+            Instruction {
+                code: 0x15,
+                yes: 0,
+                no: 1,
+                value: number as u32,
+            },
+            Instruction {
+                code: 6,
+                yes: 0,
+                no: 0,
+                value: 0x5000d,
+            },
+            Instruction {
+                code: 6,
+                yes: 0,
+                no: 0,
+                value: 0x7fff0000,
+            },
+        ])
+        .unwrap(),
+    ));
     memory.write_array(0x2008, 0x2000u64.to_le_bytes()).unwrap();
     memory.write_array(0x2ff8, u64::MAX.to_le_bytes()).unwrap();
     page.wait.finish();
@@ -1813,6 +1847,7 @@ fn faulting_wait(number: u64) {
     let mut snapshot = syscall_snapshot();
     snapshot.futex.vm = 7;
     snapshot.futex.table = table.clone();
+    snapshot.seccomp = policy;
     let source_work = Work {
         task: None,
         pid: 1,
@@ -1827,8 +1862,7 @@ fn faulting_wait(number: u64) {
         audio: None,
     };
     let mut job = crate::run_queue::Job::new(source_work, 1, 0, None);
-    job.pending_cpu = source.outcome;
-    job.pending_entry = source.pending_entry;
+    job.entry = source.entry;
     epoch.add(job);
     if matches!(number, 449 | 98) {
         let mov = |r: u32, v: u32| 0xd2800000 | (v << 5) | r;
@@ -1862,8 +1896,77 @@ fn faulting_wait(number: u64) {
     let source = results.iter().find(|d| d.pid == 1).unwrap();
     assert_eq!(source.cpu.x(19), 0);
     assert_eq!(source.syscalls, 1);
-    assert!(source.pending_entry.is_none());
+    assert!(source.entry.import.is_none());
     memory.commit_parallel().unwrap();
+}
+
+#[test]
+fn accepted_syscall_completes_without_another_userspace_credit() {
+    let control = Arc::new(Control::new(1));
+    assert_eq!(control.claim(), Some(1));
+    let epoch = crate::run_queue::Epoch::new(control.clone());
+    let mut item = work(1, &[0xd4000001], 7, control);
+    item.cpu.set_x(8, 172);
+    item.syscalls = Some(syscall_snapshot());
+    let mut task = crate::run_queue::Job::new(item, 1, 0, None);
+    task.entry.outcome = Some(SliceOutcome::Syscall { instructions: 1 });
+    epoch.add(task);
+    let mut pool = Pool::new(1);
+    pool.ensure(0).unwrap();
+    pool.launch(0, epoch.clone()).unwrap();
+    assert!(matches!(
+        pool.event_timeout(Duration::from_secs(5)).unwrap(),
+        Some(Event::EpochStopped(0))
+    ));
+    let done = epoch.drain().pop().unwrap();
+    assert_eq!((done.cpu.x(0), done.cpu.pc), (21, 0x1000));
+    assert_eq!((done.syscalls, done.instructions, done.chunks), (1, 0, 0));
+    assert!(done.entry.decision.is_none());
+}
+
+#[test]
+fn restart_sleep_keeps_the_deadline_across_maintenance_and_close() {
+    use crate::run_queue::{Epoch, Job, WaitState};
+    let control = Arc::new(Control::new(1));
+    let epoch = Epoch::new(control.clone());
+    let mut item = work(1, &[0xd4000001], 0, control.clone());
+    item.cpu.set_x(8, 101);
+    item.syscalls = Some(syscall_snapshot());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut task = Job::new(
+        item,
+        1,
+        0,
+        Some(WaitState::Sleep {
+            deadline,
+            remaining: 0x2140,
+        }),
+    );
+    task.sleep_stop_generation = task.sleep_stop_generation.wrapping_sub(1);
+    assert!(task.restart_sleep_after_stop());
+    assert_eq!(task.work.cpu.x(8), 128);
+    task.request_checkpoint(SliceOutcome::Yield { instructions: 0 });
+    assert_eq!(task.checkpoint_syscall(), None);
+    epoch.add(task);
+    epoch.stop();
+    let done = epoch.drain().pop().unwrap();
+    assert!(matches!(
+        done.entry.outcome,
+        Some(SliceOutcome::Syscall { instructions: 0 })
+    ));
+    assert!(done.waiting.is_none());
+    let mut item = work(1, &[0xd4000001], 0, control);
+    item.cpu = done.cpu;
+    item.syscalls = Some(syscall_snapshot());
+    let mut task = Job::new(item, 1, 0, None);
+    task.entry = done.entry;
+    let outcome = task.entry.outcome.take().unwrap();
+    let step =
+        crate::syscall_dispatch::execute(&mut task, &mut Memory::default(), None, 0, outcome);
+    assert!(
+        matches!(step.parked, Some(WaitState::Sleep { deadline: d, remaining: 0x2140 }) if d == deadline)
+    );
+    assert!(task.entry.restart.is_none() && task.entry.decision.is_none());
 }
 
 #[test]
@@ -1877,7 +1980,7 @@ fn accepted_syscall_and_fault_are_dispatched_without_executing_past_them() {
     task.cpu.set_x(8, 172);
     task.syscalls = Some(syscall_snapshot());
     let mut task = crate::run_queue::Job::new(task, 1, 0, None);
-    task.pending_cpu = Some(SliceOutcome::Syscall { instructions: 0 });
+    task.entry.outcome = Some(SliceOutcome::Syscall { instructions: 0 });
     epoch.add(task);
     pool.launch(0, epoch.clone()).unwrap();
     assert!(matches!(
@@ -1894,12 +1997,15 @@ fn accepted_syscall_and_fault_are_dispatched_without_executing_past_them() {
         ),
         (21, 1, 3, 1)
     );
-    assert!(matches!(done.outcome, Some(SliceOutcome::Syscall { .. })));
+    assert!(matches!(
+        done.entry.outcome,
+        Some(SliceOutcome::Syscall { .. })
+    ));
 
     let control = Arc::new(Control::new(100));
     let epoch = crate::run_queue::Epoch::new(control.clone());
     let mut task = crate::run_queue::Job::new(work(1, &[0xd4000001], 0, control), 1, 0, None);
-    task.pending_cpu = Some(SliceOutcome::Fault(trames_engine::CpuFault::Host(
+    task.entry.outcome = Some(SliceOutcome::Fault(trames_engine::CpuFault::Host(
         "accepted fault".into(),
     )));
     epoch.add(task);
@@ -1914,7 +2020,7 @@ fn accepted_syscall_and_fault_are_dispatched_without_executing_past_them() {
         (0x1000, 0, 0)
     );
     assert!(
-        matches!(done.outcome, Some(SliceOutcome::Fault(trames_engine::CpuFault::Host(ref error))) if error == "accepted fault")
+        matches!(done.entry.outcome, Some(SliceOutcome::Fault(trames_engine::CpuFault::Host(ref error))) if error == "accepted fault")
     );
 }
 
@@ -1929,7 +2035,7 @@ fn accepted_native_exit_enters_its_body_once_on_the_worker() {
     task.cpu.set_x(16, trames_accel::native::PROFILE);
     task.cpu.set_x(17, 3);
     let mut task = crate::run_queue::Job::new(task, 1, 0, None);
-    task.pending_cpu = Some(SliceOutcome::NativeCall {
+    task.entry.outcome = Some(SliceOutcome::NativeCall {
         instructions: 0,
         pc: 0x100c,
         module: trames_accel::native::PROFILE,
@@ -2050,7 +2156,7 @@ fn shared_futex_alias_requeue_and_wake_release_one_slot_with_exact_svc_retiremen
         results[1].cpu.pc,
         results[1].cpu.x(0),
         results[1].cpu.x(8),
-        results[1].outcome
+        results[1].entry.outcome
     );
     assert_eq!(
         (results[1].futex_requeues, results[1].futex_wakes),
@@ -2059,7 +2165,7 @@ fn shared_futex_alias_requeue_and_wake_release_one_slot_with_exact_svc_retiremen
         results[1].cpu.pc,
         results[1].cpu.x(0),
         results[1].cpu.x(8),
-        results[1].outcome
+        results[1].entry.outcome
     );
     assert_eq!(results.iter().map(|r| r.instructions).sum::<u64>(), 13);
     assert_eq!(control.budget.available(), 987);
@@ -2118,7 +2224,7 @@ fn uncontended_sched_yield_keeps_one_assignment_per_execution_slot() {
         let results = epoch.drain();
         assert_eq!(results.len(), slots);
         for done in results {
-            assert_eq!(done.thread_exit, Some(0), "slots={slots} pid={} worker={} pc={:#x} x19={} calls={} assignments={} outcome={:?}", done.pid, done.worker, done.cpu.pc, done.cpu.x(19), done.syscalls, done.assignments, done.outcome);
+            assert_eq!(done.thread_exit, Some(0), "slots={slots} pid={} worker={} pc={:#x} x19={} calls={} assignments={} outcome={:?}", done.pid, done.worker, done.cpu.pc, done.cpu.x(19), done.syscalls, done.assignments, done.entry.outcome);
             assert_eq!(done.syscalls, 257);
             assert_eq!(done.assignments, 1, "pid {} left its slot", done.pid);
             assert_eq!(done.yields, 0, "no eligible guest competitor");
@@ -2203,7 +2309,7 @@ fn cohort_wait_wake_and_yield_release_one_host_slot_without_a_checkpoint() {
         results[1].cpu.pc,
         results[1].cpu.x(0),
         results[1].cpu.x(8),
-        results[1].outcome
+        results[1].entry.outcome
     );
     assert_eq!(results.iter().map(|r| r.instructions).sum::<u64>(), 9);
     assert_eq!(control.budget.available(), 991);
@@ -2325,10 +2431,10 @@ fn byte_resource_and_epoll_handoff_release_one_slot_and_retire_each_svc_once() {
             results[0].cpu.pc,
             results[0].cpu.x(0),
             results[0].cpu.x(8),
-            results[0].outcome,
+            results[0].entry.outcome,
             results[1].cpu.x(0),
             results[1].cpu.x(8),
-            results[1].outcome
+            results[1].entry.outcome
         );
         assert_eq!(results[0].cpu.x(0), if mode == 1 { 8 } else { 1 });
         assert_eq!(results[1].cpu.x(19), if mode == 1 { 8 } else { 1 });
@@ -2393,7 +2499,7 @@ fn epoll_timeout_reuses_pending_call_without_retiring_a_second_svc() {
         result.cpu.pc,
         result.cpu.x(0),
         result.cpu.x(8),
-        result.outcome
+        result.entry.outcome
     );
     assert_eq!(control.budget.available(), 97);
 }
@@ -2750,7 +2856,7 @@ fn timer_read_epoll_and_ppoll_rearm_and_wake_on_one_host_slot_without_services()
         memory.commit_parallel().unwrap();
         assert_eq!(done[0].cpu.x(0), if mode == 0 { 8 } else { 1 },
                 "mode={mode} first pc={:x} outcome={:?} peer pc={:x} outcome={:?} x0={} x8={} x19={} instructions={} remaining={} input={} timer={:?} io_waits={} resumes={}",
-                done[0].cpu.pc,done[0].outcome,done[1].cpu.pc,done[1].outcome,done[1].cpu.x(0),done[1].cpu.x(8),done[1].cpu.x(19),
+                done[0].cpu.pc,done[0].entry.outcome,done[1].cpu.pc,done[1].entry.outcome,done[1].cpu.x(0),done[1].cpu.x(8),done[1].cpu.x(19),
                 done.iter().map(|d|d.instructions).sum::<u64>(),control.budget.available(),memory.read_u64(0x3118).unwrap(),vfs.timerfd_get(timer),done[0].io_waits,done[0].resumes);
         assert_eq!(done[1].cpu.x(19), 0);
         assert!(done[0].io_waits >= 1 && done[0].resumes >= 1);
@@ -2810,7 +2916,7 @@ fn native_notification_source_can_appear_after_park_and_fd_close_without_owner_s
         done.syscalls,
         1,
         "outcome={:?} io={} x0={} data={:?} waits={}",
-        done.outcome,
+        done.entry.outcome,
         done.io.is_some(),
         done.cpu.x(0),
         memory.read_u64(0x2000),
@@ -2938,7 +3044,10 @@ fn actual_unbound_futex_wake_commits_without_stopping_the_producer() {
     assert_eq!(done.cpu.x(0), 1);
     assert_eq!(done.cpu.pc, 0x1004);
     assert_eq!(done.instructions, 100);
-    assert!(matches!(done.outcome, Some(SliceOutcome::Yield { .. })));
+    assert!(matches!(
+        done.entry.outcome,
+        Some(SliceOutcome::Yield { .. })
+    ));
     assert!(wait.woken());
     let mut ready = Vec::new();
     table.take_ready(&mut ready);
@@ -2981,7 +3090,10 @@ fn blocking_local_io_returns_to_scheduler_without_a_failed_rpc() {
     assert_eq!(done.direct_syscalls, 0);
     assert_eq!(done.serviced_syscalls, 0);
     assert_eq!(done.instructions, 1);
-    assert!(matches!(done.outcome, Some(SliceOutcome::Syscall { .. })));
+    assert!(matches!(
+        done.entry.outcome,
+        Some(SliceOutcome::Syscall { .. })
+    ));
     memory.commit_parallel().unwrap();
     assert_eq!(memory.read_array::<8>(0x2000).unwrap(), [0; 8]);
 }
@@ -3129,7 +3241,10 @@ fn local_syscalls_continue_with_exact_budget_and_fall_back_before_mutations() {
             assert_eq!(done.cpu.x(1), 22);
         }
         if budget == 5 {
-            assert!(matches!(done.outcome, Some(SliceOutcome::Syscall { .. })));
+            assert!(matches!(
+                done.entry.outcome,
+                Some(SliceOutcome::Syscall { .. })
+            ));
             assert_eq!(done.cpu.x(8), 64);
             assert_eq!(done.cpu.pc, 0x1014);
         }
@@ -3148,7 +3263,10 @@ fn local_syscalls_continue_with_exact_budget_and_fall_back_before_mutations() {
         (done.instructions, done.syscalls, done.cpu.pc),
         (2, 0, 0x1008)
     );
-    assert!(matches!(done.outcome, Some(SliceOutcome::Syscall { .. })));
+    assert!(matches!(
+        done.entry.outcome,
+        Some(SliceOutcome::Syscall { .. })
+    ));
 }
 
 #[test]
@@ -3173,7 +3291,10 @@ fn private_futex_wakes_without_waiters_run_to_the_instruction_budget() {
         .unwrap()
         .unwrap();
     assert_eq!((done.instructions, done.syscalls), (budget, 33));
-    assert!(matches!(done.outcome, Some(SliceOutcome::Yield { .. })));
+    assert!(matches!(
+        done.entry.outcome,
+        Some(SliceOutcome::Yield { .. })
+    ));
 }
 #[test]
 fn repeated_queries_run_without_a_coordinator_rendezvous() {
@@ -3193,7 +3314,10 @@ fn repeated_queries_run_without_a_coordinator_rendezvous() {
     assert_eq!(done.syscalls, budget.div_ceil(2));
     assert_eq!(done.cpu.x(0), 21);
     assert_eq!(control.budget.available(), 0);
-    assert!(matches!(done.outcome, Some(SliceOutcome::Yield { .. })));
+    assert!(matches!(
+        done.entry.outcome,
+        Some(SliceOutcome::Yield { .. })
+    ));
 }
 
 fn native_work(
@@ -3317,10 +3441,10 @@ fn gpu_calls_retire_once_on_the_calling_worker_and_owner_fallback_has_no_effects
             assert_eq!(done.gpu.calls, 0);
             assert_eq!(memory.read_array::<32>(0x3000).unwrap(), [0xa5; 32]);
             if function == 2 {
-                assert!(matches!(done.outcome, Some(SliceOutcome::Fault(_))));
+                assert!(matches!(done.entry.outcome, Some(SliceOutcome::Fault(_))));
             } else {
                 assert!(matches!(
-                    done.outcome,
+                    done.entry.outcome,
                     Some(SliceOutcome::NativeCall { .. })
                 ));
             }
@@ -3706,7 +3830,7 @@ fn deferred_native_reserves_hlt_before_effects_and_unstable_code_never_enters_bo
     pool.dispatch(0, work).unwrap();
     let done = pool.complete().unwrap();
     assert!(matches!(
-        done.outcome,
+        done.entry.outcome,
         Some(SliceOutcome::NativeCall { pc: 0x100c, .. })
     ));
     assert_eq!(done.instructions, 3);
@@ -3824,7 +3948,10 @@ fn a_peer_completes_native_work_while_another_native_body_is_blocked_on_its_page
         assert_eq!(peer.pid, 2);
         assert_eq!(peer.instructions, 6);
         assert_eq!(peer.native.worker_calls, 1);
-        assert!(matches!(peer.outcome, Some(SliceOutcome::Syscall { .. })));
+        assert!(matches!(
+            peer.entry.outcome,
+            Some(SliceOutcome::Syscall { .. })
+        ));
         assert_eq!(pool.peak_native.load(Ordering::Relaxed), 2);
         release_tx.send(()).unwrap();
         held.join().unwrap();
@@ -3872,7 +3999,7 @@ fn native_returns_continue_locally_with_exact_retirement_and_guest_state() {
             assert_eq!(memory.read_array::<128>(0x2000).unwrap(), [0; 128]);
         }
         assert!(!matches!(
-            done.outcome,
+            done.entry.outcome,
             Some(SliceOutcome::NativeCall { .. })
         ));
     }
@@ -3919,7 +4046,7 @@ fn native_oversized_and_protection_faults_refund_their_credit_case(profile: bool
     assert_eq!(done.native.faults, 1);
     assert_eq!(control.budget.available(), 1);
     assert!(matches!(
-        done.outcome,
+        done.entry.outcome,
         Some(SliceOutcome::Fault(trames_cpu::CpuFault::Memory {
             pc: 0x100c,
             error: trames_memory::MemoryError::Permission {
@@ -3947,7 +4074,10 @@ fn retains_cpu_through_many_polls_without_a_peer_or_coordinator_message() {
         .complete_timeout(Duration::from_secs(5))
         .unwrap()
         .unwrap();
-    assert!(matches!(done.outcome, Some(SliceOutcome::Syscall { .. })));
+    assert!(matches!(
+        done.entry.outcome,
+        Some(SliceOutcome::Syscall { .. })
+    ));
     assert_eq!(done.instructions, 200_001);
     assert_eq!(done.cpu.x(0), 0);
     assert!(done.chunks >= 4);
@@ -3990,7 +4120,7 @@ fn rejected_native_does_not_retire_and_stops_queued_peers() {
     .unwrap();
     let done = pool.complete().unwrap();
     assert!(matches!(
-        done.outcome,
+        done.entry.outcome,
         Some(SliceOutcome::Fault(trames_cpu::CpuFault::Trap {
             signal: 4,
             ..
@@ -4022,7 +4152,7 @@ fn fault_reports_retirement_from_all_preceding_polls() {
     )
     .unwrap();
     let done = pool.complete().unwrap();
-    assert!(matches!(done.outcome, Some(SliceOutcome::Fault(_))));
+    assert!(matches!(done.entry.outcome, Some(SliceOutcome::Fault(_))));
     assert_eq!(done.instructions, 200_000);
     assert!(done.cpu.fault_retired() < POLL_INSTRUCTIONS);
 }
@@ -4128,7 +4258,7 @@ fn page_completion_survives_preemption_before_the_worker_can_review_it() {
     let mut checkpoint = epoch.take_checkpoint().unwrap();
     assert_eq!(checkpoint.jobs.len(), 2);
     for job in &mut checkpoint.jobs {
-        job.checkpoint = None;
+        job.take_checkpoint();
     }
     epoch.restore_checkpoint(checkpoint, true);
     let mut task = epoch.take(0).unwrap();
@@ -4211,9 +4341,7 @@ fn resumed_seccomp_dispatch_checks_live_registers_and_task_before_reusing_a_verd
         item.cpu.set_x(8, 172);
         let mut snapshot = syscall_snapshot();
         snapshot.seccomp.push(deny(13));
-        snapshot
-            .seccomp
-            .dispatch_entry(172, 0x1000, [0; 6], &mut None);
+        snapshot.seccomp.dispatch_entry(172, 0x1000, [0; 6], None);
         let saved = snapshot.seccomp.entry_cpu(&item.cpu);
         // A peer publishes a policy after admission. The initial register
         // snapshot remains valid only for the unmodified, original call.
@@ -4230,13 +4358,18 @@ fn resumed_seccomp_dispatch_checks_live_registers_and_task_before_reusing_a_verd
         }
         item.syscalls = Some(snapshot);
         let mut job = crate::run_queue::Job::new(item, 1, 0, None);
-        job.seccomp_entry = Some(saved);
+        job.entry.decision = Some(saved);
+        if change != 0 {
+            // Even a denial of the replacement call must discard the old input.
+            job.entry.import = Some(Box::new(crate::PendingEntry::Sleep(
+                trames_kernel::clock::sleep::Sleep::new(101, [0; 6]).unwrap(),
+            )));
+        }
         let step = crate::syscall_dispatch::execute(
             &mut job,
             &mut Memory::default(),
             None,
             0,
-            true,
             SliceOutcome::Syscall { instructions: 0 },
         );
         assert_eq!(step.syscalls, 1);
@@ -4246,7 +4379,11 @@ fn resumed_seccomp_dispatch_checks_live_registers_and_task_before_reusing_a_verd
             if change == 0 { -13 } else { -7 },
             "change={change}"
         );
-        assert_eq!(job.seccomp_entry.is_some(), change == 0);
+        assert!(
+            job.entry.decision.is_none(),
+            "terminal entry, change={change}"
+        );
+        assert!(job.entry.import.is_none(), "stale import, change={change}");
     }
 }
 
@@ -4276,7 +4413,6 @@ fn futex_pi_fast_acquire_and_unlock_retire_in_place_without_a_sleep() {
             &mut memory,
             Some(&epoch),
             0,
-            false,
             SliceOutcome::Syscall { instructions: 0 },
         );
         assert_eq!(step.syscalls, 1);

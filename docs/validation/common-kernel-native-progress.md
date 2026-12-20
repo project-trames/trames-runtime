@@ -1,6 +1,6 @@
 # 通用内核全阶段进度
 
-**R1 目标 4 进行中。** Runtime 和五端从 R0 切出 `feat/kernelv2`。已接管[等待的派发与终态](common-kernel-r1-task-waits-20261220.md)。下一批处理已接受的 CPU 陷入和系统调用的唯一提交点。默认部署仍为 Hosted。
+**R1 目标 4 进行中。** Runtime 与五端使用 `feat/kernelv2`。已接管[等待的派发与终态](common-kernel-r1-task-waits-20261220.md)和[已接受陷入的提交与记账](common-kernel-r1-accepted-entry-20261220.md)。下一项是资源型 I/O 的所有权。默认部署仍为 Hosted。
 
 每次交接先重读[完整计划](../roadmap/common-kernel-native-execution-20261220.md)，按[阶段复审](../roadmap/common-kernel-native-execution-20261220.md#阶段复审)逐行核对。此表只保留当前结论和证据入口。历史记录由 Git 及各批报告保留。
 
@@ -9,7 +9,7 @@
 | 阶段与目标 | 状态 | 已有证据与缺口 | 下一项及验收 |
 |---|---|---|---|
 | R0 · 1–3 | 已验收基本运行 | [改前版本](#版本和复现)与[正式镜像结果](common-kernel-r0-mounts-20261220.md)。双架构 no_std、Hosted 检查、HVF/KVM/WHPX 重启通过 | 后续按受影响路径回放。Windows 整包重建、完整版本矩阵归 R7 |
-| R1 · 4–5 | 目标 4 部分通过 | [等待所有权与回归](common-kernel-r1-task-waits-20261220.md)覆盖原任务派发、交接、信号与终止。资源型 I/O、CPU 陷入、View 和 checkpoint 仍有独立状态 | 从 pending_cpu、checkpoint、pending_entry、pending_accounted、seccomp_entry 追踪到返回，验证暂停、迁移和关闭时只执行并记账一次。目标 5 尚未接管 |
+| R1 · 4–5 | 目标 4 部分通过 | 已覆盖等待与[陷入交接](common-kernel-r1-accepted-entry-20261220.md)。保留一个可提交的入口，按实际新执行的指令计数。I/O 的已接收资源和通知绑定仍混在一起。CPU、mm 与 View 的寿命尚未全部分离 | 核对 PendingIo、IoCall 与原任务的资源交接。先覆盖跨暂停的重新绑定、换 fd、取消、信号和最后引用释放。目标 5 仍要同路径实机回放 |
 | R2 · 6–8 | 有可复用实现 | [共享页表](common-kernel-shared-mm-20261218.md)覆盖每 mm 共享根。交接时的驻留和撤销回收尚欠验证 | R1 身份确定后，对照同 mm 交接与权限撤销，分别验证无多余切根和旧翻译失效 |
 | R3 · 9–10 | 待接管 | 已有访问与权限规则，硬件路径仍可进入软件翻译。普通访问直接使用硬件的证据不足 | 确认对应映射寿命后，选一族用户访问，核对跨页、部分完成、故障及恢复 |
 | R4 · 11–13 | 可梳理等待者 | [组合设备记录](common-kernel-mixed-devices-20261218.md)覆盖部分内部交接。无关任务进展和全局会合仍待测 | R1 后按等待对象验证唯一终态。执行权切换前补 R2 同 mm 交接与迁核 |
@@ -19,11 +19,11 @@
 
 ## 最近一次全计划复审
 
-2026-12-20，R1 首批进入及上下文恢复。已按 Runtime `634ba2a2` 的计划第 0–6 节与本批分支修订核对 R0–R7。旧记录最后带编号的第 446 批仍标为进行中，沿用阶段内批次名，不用提交数推算全局批次。
+2026-12-20，R1 第二批上下文恢复。重读 Runtime `71a9762e` 工作区的完整计划与进度，核对分支、五端配对、前批镜像、实际反例和本批验证。计划未改，最后带编号的历史第 446 批仍记为进行中。沿用 R1 阶段内批次，不从提交数推算。
 
-**变化与依据**　R0 的[挂载与启动回归](common-kernel-r0-mounts-20261220.md)继续作为基线。R1 复现了原任务保留等待引用和已唤醒的 waitv 被信号重启。改后用同一调用方核验归属和终态。先前普通队列交接已经移动原 Job，本批未把它列为新增收益。R4 可复用竞争反例，队列与执行权切换仍依赖 R1 和 R2。
+**变化与依据**　R0 的[挂载与启动检查](common-kernel-r0-mounts-20261220.md)和 R1 首批的等待结论仍成立。仅靠原关闭测试无法推断所有陷入都能恢复一次。R1 第二批复现 4 个失败，接管入口、指令记账和策略保存。目标 4 部分通过。R4 可复用单槽等待、重启和终态测试，尚未验证新调度策略。R5 可复用入口变化和 CPU 状态交接反例，尚未改硬件保留集。
 
-**继续顺序**　下一批仍在目标 4。先用 `closing_preserves_an_accepted_cpu_trap_without_executing_it_on_the_waiting_host` 和 `shared_host_statistics_and_an_accepted_peer_stay_on_their_original_executors` 回放，再覆盖原任务暂停和迁移后的单次提交。R2、R3、R5–R7 的证据和缺口不变，未改变地址空间、现场、设备与默认部署。后端接管前补对应回放，R7 仍未放行。
+**继续顺序**　先沿 [worker](../../crates/trames-session/src/workers.rs) 的保留 I/O 路径检查重复获取的资源和丢失的原始参数，复用 `io_wake_before_park_and_stop`、`flock_stop`、已关闭 FD 和进程间传输用例。R2–R3 的地址空间和访问前提不变，R6 的设备事件与持续负载仍未验收。R7 的历史对照、原生、gVisor 和五端产品验收均未放行。未切换部署方式。各后端接管前必须补相应回放。
 
 ## 版本和复现
 

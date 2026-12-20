@@ -48,11 +48,11 @@ impl<C: Cpu> Kernel<C> {
             drop(job.work.memory.take());
             job.work.cpu.clear_exclusive();
         }
-        let lifecycle_only = checkpoint.jobs.iter().any(|job| job.checkpoint.is_some())
+        let lifecycle_only = checkpoint.jobs.iter().any(|job| job.checkpoint().is_some())
             && checkpoint
                 .jobs
                 .iter()
-                .filter(|job| job.checkpoint.is_some())
+                .filter(|job| job.checkpoint().is_some())
                 .all(|job| job.structural_call().is_some_and(|call| call.task()));
         if checkpoint.proc_reads && !lifecycle_only {
             let mut wait = self.proc_read_wait();
@@ -79,7 +79,7 @@ impl<C: Cpu> Kernel<C> {
             self.process_exits(Some(epoch))?;
             let metadata = checkpoint.proc_reads
                 || !checkpoint.mm_only
-                || checkpoint.jobs.iter().any(|job| job.checkpoint.is_some());
+                || checkpoint.jobs.iter().any(|job| job.checkpoint().is_some());
             let mut created = Vec::new();
             let mut committed = alloc::collections::BTreeSet::new();
             for job in checkpoint.jobs.iter().filter(|_| metadata) {
@@ -133,10 +133,10 @@ impl<C: Cpu> Kernel<C> {
                     .as_ref()
                     .is_some_and(|s| s.io_signals.lifecycle().termination().is_some())
                 {
-                    job.checkpoint = None;
+                    job.complete_checkpoint();
                     continue;
                 }
-                let Some(outcome) = job.checkpoint.take() else {
+                let Some(outcome) = job.take_checkpoint() else {
                     continue;
                 };
                 assert!(matches!(outcome, SliceOutcome::Syscall { .. }));
@@ -149,16 +149,17 @@ impl<C: Cpu> Kernel<C> {
                 p.state = State::Ready;
                 if p.seccomp.mode() != 0 {
                     let entry = job
-                        .seccomp_entry
+                        .entry
+                        .decision
                         .take()
                         .unwrap_or_else(|| p.seccomp.entry_cpu(&p.cpu));
                     let allowed = entry.allowed();
-                    p.seccomp_entry = Some(entry);
+                    p.entry.decision = Some(entry);
                     if !allowed {
                         // Signal/kill/broker effects retain their full owner
                         // boundary. Preserve this entry and its BPF result for
                         // the ordinary joined call, without replaying either.
-                        job.checkpoint = Some(outcome);
+                        job.request_checkpoint(outcome);
                         job.work.cpu = core::mem::take(&mut p.cpu);
                         self.processes.insert(pid, p);
                         return Ok(false);
@@ -1093,7 +1094,7 @@ mod tests {
         assert_eq!(p.cpu.x(0), error(Errno(13)));
         assert!(p.memory.read_array::<1>(0x8000).is_ok());
         assert_eq!(p.seccomp.evaluations(), 1);
-        assert!(p.seccomp_entry.is_none());
+        assert!(p.entry.decision.is_none());
         assert_eq!(k.vm_local_syscalls, 0);
     }
     #[test]

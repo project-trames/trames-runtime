@@ -104,7 +104,7 @@ fn an_unclassified_cpu_yield_requeues_the_original_job_without_host_dispatch() {
         k.per_cpu.resize(cpus, Duration::ZERO);
         let mut p = admitted_process(&k);
         executable(&mut p, &[0xd28000e0, 0xd2800ba8, 0xd4000001]);
-        p.pending_cpu = Some(SliceOutcome::Yield { instructions: 0 });
+        p.entry.outcome = Some(SliceOutcome::Yield { instructions: 0 });
         k.publish_task(1, &p);
         k.processes.insert(1, p);
         assert_eq!(
@@ -261,11 +261,12 @@ fn shared_host_statistics_and_an_accepted_peer_stay_on_their_original_executors(
             peer.cpu.set_x(i, value);
         }
         peer.cpu.set_x(8, 64);
-        peer.pending_cpu = Some(SliceOutcome::Syscall { instructions: 0 });
-        peer.seccomp_entry = Some(
-            peer.seccomp
-                .entry_decision(64, 0x5004, [1, 0x1800, 4, 0, 0, 0]),
-        );
+        peer.entry.outcome = Some(SliceOutcome::Syscall { instructions: 0 });
+        peer.entry.decision = Some(peer.seccomp.entry_decision(
+            64,
+            0x5004,
+            [1, 0x1800, 4, 0, 0, 0],
+        ));
         k.install_proc_source(&root, output.host_memory_source());
         k.publish_task(1, &root);
         k.processes.insert(1, root);
@@ -474,8 +475,8 @@ fn closing_preserves_an_accepted_cpu_trap_without_executing_it_on_the_waiting_ho
     root.cpu.set_x(0, 77);
     root.cpu.set_x(8, 172);
     root.cpu.set_pc(0x4004);
-    root.pending_cpu = Some(SliceOutcome::Syscall { instructions: 0 });
-    root.seccomp_entry = Some(
+    root.entry.outcome = Some(SliceOutcome::Syscall { instructions: 0 });
+    root.entry.decision = Some(
         root.seccomp
             .entry_decision(172, root.cpu.pc(), args(&root.cpu)),
     );
@@ -523,7 +524,7 @@ fn closing_preserves_an_accepted_cpu_trap_without_executing_it_on_the_waiting_ho
         let root = k.processes.read(&1);
         assert_eq!(root.cpu.x(0), 77, "closed report executed getpid");
         assert!(matches!(
-            root.pending_cpu,
+            root.entry.outcome,
             Some(SliceOutcome::Syscall { .. })
         ));
     }
@@ -544,7 +545,7 @@ fn source_backend_fault_closes_without_returning_to_generic_dispatch() {
     let mut k = kernel();
     let mut root = admitted_process(&k);
     executable(&mut root, &[0x14000000]);
-    root.pending_cpu = Some(SliceOutcome::Fault(trames_engine::CpuFault::Host(
+    root.entry.outcome = Some(SliceOutcome::Fault(trames_engine::CpuFault::Host(
         "original backend failure".into(),
     )));
     k.publish_task(1, &root);

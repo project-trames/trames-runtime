@@ -298,12 +298,7 @@ impl Dispatch {
             p.last_cpu,
             waiting,
         );
-        job.pending_cpu = p.pending_cpu.take();
-        job.pending_entry = p.pending_entry.take();
-        job.pending_accounted = job.pending_cpu.is_some();
-        if matches!(job.pending_cpu, Some(SliceOutcome::Syscall { .. })) {
-            job.seccomp_entry = p.seccomp_entry.take();
-        }
+        job.entry = core::mem::take(&mut p.entry);
         if let State::Gpu {
             job: compile,
             pc,
@@ -327,15 +322,14 @@ impl Dispatch {
             }));
         }
         if let State::Blocked(number, args) = p.state {
-            if crate::structural::Call::decode(number, args).is_some() && job.pending_cpu.is_none()
+            if crate::structural::Call::decode(number, args).is_some()
+                && job.entry.outcome.is_none()
             {
                 crate::profile::restore_number(&mut job.work.cpu, number as u64);
                 for (i, value) in args.iter().enumerate() {
                     crate::profile::restore_argument(&mut job.work.cpu, i, *value);
                 }
-                job.pending_cpu = Some(SliceOutcome::Syscall { instructions: 0 });
-                job.pending_accounted = true;
-                job.seccomp_entry = p.seccomp_entry.take();
+                job.entry.outcome = Some(SliceOutcome::Syscall { instructions: 0 });
             }
         }
         let io_retry = match p.state {

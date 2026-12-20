@@ -126,7 +126,7 @@ impl<C: Cpu> Lifecycle<C> {
             let mut custody = task.write();
             let p = &mut *custody;
             if p.signals.io.lifecycle().termination().is_some() {
-                job.checkpoint = None;
+                job.complete_checkpoint();
                 checkpoint.jobs.push(job);
                 continue;
             }
@@ -141,7 +141,6 @@ impl<C: Cpu> Lifecycle<C> {
             p.linux.vfs.set_process_context(pid);
             p.linux.vfs.set_lock_owner(p.tgid);
             p.signals.finish_io();
-            let accepted = job.checkpoint.take();
             let checked_peers = matches!(p.exec_pending, Some(exec::Preparation::PeerExit(..)));
             let control = group.enter(&p.signals.io, pid);
             let image = Kernel::prepare_exec_request(
@@ -151,11 +150,11 @@ impl<C: Cpu> Lifecycle<C> {
                 self.birth.memory_limits.per_process,
                 self.birth.started,
             );
-            job.stats.syscalls += 1;
             let mut image = match image {
                 Ok(Some(image)) => image,
                 Ok(None) | Err(_) => {
-                    job.seccomp_entry.take();
+                    job.stats.syscalls += 1;
+                    job.complete_checkpoint();
                     if let Err(error) = image {
                         p.cpu.set_syscall_result(super::super::error(error));
                         job.work.trace.record(p.cpu.syscall_result());
@@ -200,8 +199,7 @@ impl<C: Cpu> Lifecycle<C> {
                         p.exec_pending = Some(exec::Preparation::PeerExit(Box::new(image), hold));
                         p.signals.begin_io();
                         job.work.cpu = core::mem::take(&mut p.cpu);
-                        job.pending_cpu = accepted;
-                        job.pending_accounted = true;
+                        job.release_checkpoint();
                         job.waiting = Some(crate::run_queue::WaitState::Custody(Arc::new(
                             tasks::AdmissionWait {
                                 signal,
@@ -214,7 +212,8 @@ impl<C: Cpu> Lifecycle<C> {
                     }
                 }
             }
-            job.seccomp_entry.take();
+            job.stats.syscalls += 1;
+            job.complete_checkpoint();
             let old_presence = members
                 .iter()
                 .find(|(id, _)| *id == actual && *id != pid)

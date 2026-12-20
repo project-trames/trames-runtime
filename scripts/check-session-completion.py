@@ -15,6 +15,7 @@ for path in source.rglob('*.rs'):
         continue
     text = production(path.read_text())
     assert not re.search(r'\.(?:handoff|missing_capability|bind_owner)\(|\bMissing\b', text), path
+    assert not re.search(r'\b(?:pending_cpu|pending_accounted|pending_entry|seccomp_entry|resumed_policy)\b', text), path
 control = production((source / 'execution_control.rs').read_text())
 assert not re.search(r'fn (?:suspend|handoff|missing_capability)\b|\bHANDOFF\b', control)
 queue = production((source / 'run_queue.rs').read_text())
@@ -36,7 +37,10 @@ assert 'crate::syscall_dispatch::execute_deferred(' in workers
 dispatch = production((source / 'syscall_dispatch.rs').read_text())
 entries = dispatch.split('fn execution_state<', 1)[0]
 assert entries.count('execute_user(') == 2
-assert 'result, None)' in entries and 'Some(engine),' in entries
+complete, deferred = entries.split('fn execute_deferred<', 1)
+for adapter, bank in [(complete, 'None'), (deferred, 'Some(engine)')]:
+    arguments = re.sub(r'\s+', '', adapter)
+    assert re.search(r'execute_user\(job,memory,epoch,index,result,' + re.escape(bank) + r',?\)', arguments)
 assert dispatch.count('fn execute_user<') == 1
 process = production((source / 'process.rs').read_text())
 assert 'source execution cannot return guest work to the host' in process

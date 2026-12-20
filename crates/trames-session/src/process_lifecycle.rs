@@ -86,7 +86,7 @@ pub(crate) fn eligible<'a, C: Cpu>(
         if job.work.task.is_none() {
             return false;
         }
-        if let Some(outcome) = &job.checkpoint {
+        if let Some(outcome) = job.checkpoint() {
             requested = true;
             if job.work.syscalls.is_none() {
                 return false;
@@ -320,11 +320,11 @@ impl<C: Cpu> Lifecycle<C> {
                 return;
             }
         };
-        let lifecycle_only = checkpoint.jobs.iter().any(|job| job.checkpoint.is_some())
+        let lifecycle_only = checkpoint.jobs.iter().any(|job| job.checkpoint().is_some())
             && checkpoint
                 .jobs
                 .iter()
-                .filter(|j| j.checkpoint.is_some())
+                .filter(|j| j.checkpoint().is_some())
                 .all(|j| j.structural_call().is_some_and(|call| call.task()));
         for job in &mut checkpoint.jobs {
             drop(job.work.memory.take());
@@ -340,7 +340,7 @@ impl<C: Cpu> Lifecycle<C> {
         let metadata = checkpoint.proc_reads
             || checkpoint.layouts
             || !checkpoint.mm_only
-            || checkpoint.jobs.iter().any(|job| job.checkpoint.is_some());
+            || checkpoint.jobs.iter().any(|job| job.checkpoint().is_some());
         if metadata && !lifecycle_only {
             if let Some(wait) = self.wait_mapping_borrowers(&checkpoint, &epoch.io_target) {
                 epoch.defer_checkpoint(checkpoint, wait.signal, wait.subscriptions);
@@ -468,7 +468,7 @@ impl<C: Cpu> Lifecycle<C> {
         let metadata = checkpoint.proc_reads
             || checkpoint.layouts
             || !checkpoint.mm_only
-            || checkpoint.jobs.iter().any(|job| job.checkpoint.is_some());
+            || checkpoint.jobs.iter().any(|job| job.checkpoint().is_some());
         for job in checkpoint.jobs.iter().filter(|_| metadata) {
             let task = job.work.task.as_ref().expect("original lifecycle task");
             let p = &mut *task.write();
@@ -523,13 +523,13 @@ impl<C: Cpu> Lifecycle<C> {
             // A live cgroup policy update only withdraws coarse mm exports.
             // It has no accepted syscall to execute or clone to publish.
             if matches!(
-                job.checkpoint,
+                job.checkpoint(),
                 Some(SliceOutcome::Yield { instructions: 0 })
             ) {
-                job.checkpoint = None;
+                job.complete_checkpoint();
                 continue;
             }
-            let Some(_outcome) = job.checkpoint.take() else {
+            let Some(_outcome) = job.take_checkpoint() else {
                 continue;
             };
             let task = job
@@ -555,7 +555,7 @@ impl<C: Cpu> Lifecycle<C> {
             let control = p.signals.io.lifecycle().enter(&p.signals.io, job.work.pid);
             // The accepted BPF result already allowed this exact entry. Never
             // reevaluate it or replay a policy action during the custody handoff.
-            job.seccomp_entry.take();
+            job.entry.decision.take();
             p.signals.finish_io();
             match self.birth.clone_entry(
                 job.work.pid,
@@ -739,7 +739,7 @@ mod tests {
         assert_eq!(resumed.work.pid, 1);
         assert_eq!(resumed.work.cpu.pc, pc);
         assert_eq!(resumed.work.cpu.x(8), 172);
-        assert!(resumed.checkpoint.is_none());
+        assert!(resumed.checkpoint().is_none());
         assert_eq!(kernel.processes.len(), 1);
     }
 
@@ -1142,10 +1142,21 @@ mod tests {
                 assert!(epoch.collect_lifecycle(&mut k).is_none());
                 assert_eq!(k.vm_local_syscalls, u64::from(!cancel));
                 assert_eq!(k.serviced_syscalls, 0);
+                // One SVC for the peer, and either the first SVC or all six
+                // instructions for the original task. Retrying task/mm
+                // admission must not retire the mmap instruction again.
+                assert_eq!(
+                    k.instructions + returned.iter().map(|d| d.instructions).sum::<u64>(),
+                    if cancel { 2 } else { 7 },
+                    "hold_memory={hold_memory} cancel={cancel}"
+                );
                 if cancel {
                     assert_eq!(returned.len(), 1);
                     let result = returned.pop().unwrap();
-                    assert!(matches!(result.outcome, Some(SliceOutcome::Syscall { .. })));
+                    assert!(matches!(
+                        result.entry.outcome,
+                        Some(SliceOutcome::Syscall { .. })
+                    ));
                     assert_eq!(result.cpu.x(8), 222);
                     for (i, a) in args.into_iter().enumerate() {
                         assert_eq!(result.cpu.x(i), a);

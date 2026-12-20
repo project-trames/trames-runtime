@@ -10,7 +10,7 @@ impl<C: Cpu> Lifecycle<C> {
     ) -> Result<(), RuntimeError> {
         let mut panic = false;
         epoch.drain_closed(|done| {
-            panic |= done.outcome.is_none();
+            panic |= done.entry.outcome.is_none();
             if done.thread_exit.is_some() {
                 self.retain_final_exit(done);
                 return;
@@ -22,9 +22,9 @@ impl<C: Cpu> Lifecycle<C> {
                 .clone();
             let mut custody = task.write();
             let published = super::super::returns::publish(&mut custody, done, 0);
-            custody.pending_cpu = published
-                .outcome
-                .filter(|outcome| !matches!(outcome, SliceOutcome::Yield { .. }));
+            if matches!(custody.entry.outcome, Some(SliceOutcome::Yield { .. })) {
+                custody.entry.outcome = None;
+            }
             drop(custody);
             for group in published.groups {
                 self.exit_groups.watch(&group);

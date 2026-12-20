@@ -26,7 +26,8 @@ impl<C: Cpu> Lifecycle<C> {
                 && (job.checkpoint_syscall().is_none()
                     || job.structural_call().is_some()
                         && job
-                            .seccomp_entry
+                            .entry
+                            .decision
                             .as_ref()
                             .is_none_or(|entry| entry.allowed()))
             {
@@ -41,7 +42,7 @@ impl<C: Cpu> Lifecycle<C> {
                 .clone();
             let p = &mut *original.write();
             if p.signals.io.lifecycle().termination().is_some() {
-                job.checkpoint = None;
+                job.complete_checkpoint();
                 job.maintenance_scope = false;
                 index += 1;
                 continue;
@@ -59,10 +60,10 @@ impl<C: Cpu> Lifecycle<C> {
                 }
                 job.maintenance_scope = false;
                 if !matches!(
-                    job.checkpoint,
+                    job.checkpoint(),
                     Some(SliceOutcome::Syscall { .. } | SliceOutcome::NativeCall { .. })
                 ) {
-                    job.checkpoint = None;
+                    job.complete_checkpoint();
                 }
                 if job.checkpoint_syscall().is_none() || job.structural_call().is_some() {
                     index += 1;
@@ -100,7 +101,7 @@ impl<C: Cpu> Lifecycle<C> {
                 }
                 Some(exit) => {
                     let mut job = checkpoint.jobs.swap_remove(index);
-                    let outcome = job.checkpoint.take();
+                    let outcome = job.take_checkpoint();
                     let done = job.finish_retired(
                         outcome,
                         epoch.progress.load(core::sync::atomic::Ordering::Relaxed),
@@ -127,17 +128,19 @@ impl<C: Cpu> Lifecycle<C> {
             Some(self.layouts.sync_executor()),
         );
         if job.retry.is_none() {
-            let resumed = job.seccomp_entry.is_some();
+            let outcome = job.take_checkpoint().expect("accepted syscall");
             let step = crate::syscall_dispatch::execute(
                 job,
                 &mut p.memory,
                 Some(epoch),
                 job.stats.worker,
-                resumed,
-                SliceOutcome::Syscall { instructions: 0 },
+                outcome,
             );
             job.stats.syscalls += step.syscalls;
             if let Some(exit) = step.thread_exit {
+                if let Some(outcome) = step.outcome {
+                    job.request_checkpoint(outcome);
+                }
                 return Ok(Some(exit));
             }
             if step.outcome.is_none()
@@ -146,12 +149,11 @@ impl<C: Cpu> Lifecycle<C> {
                 || step.parked.is_some()
                 || step.io.is_some()
             {
-                job.checkpoint = None;
-                job.seccomp_entry = None;
                 job.waiting = step.parked;
                 job.io = step.io;
                 return Ok(None);
             }
+            job.request_checkpoint(step.outcome.expect("original-resource syscall"));
         }
         let Process {
             memory,
@@ -365,8 +367,7 @@ impl<C: Cpu> Lifecycle<C> {
                     snapshot.begin_wait_mask(poll);
                 }
                 job.io = Some(wait);
-                job.checkpoint = None;
-                job.seccomp_entry = None;
+                job.complete_checkpoint();
                 return Ok(None);
             }
             Some(IoAttempt::WaitCheckpoint(wait)) => {
@@ -384,8 +385,7 @@ impl<C: Cpu> Lifecycle<C> {
                             snapshot.begin_wait_mask(poll);
                         }
                         job.io = Some(wait);
-                        job.checkpoint = None;
-                        job.seccomp_entry = None;
+                        job.complete_checkpoint();
                         return Ok(None);
                     }
                     IoAttempt::HostError(error) => {
@@ -413,8 +413,7 @@ impl<C: Cpu> Lifecycle<C> {
                     IoAttempt::Complete(value) => value,
                     IoAttempt::Blocked(wait) => {
                         job.io = Some(wait);
-                        job.checkpoint = None;
-                        job.seccomp_entry = None;
+                        job.complete_checkpoint();
                         return Ok(None);
                     }
                     IoAttempt::HostError(error) => {
@@ -450,8 +449,7 @@ impl<C: Cpu> Lifecycle<C> {
                         IoAttempt::Complete(value) => value,
                         IoAttempt::Blocked(wait) => {
                             job.io = Some(wait);
-                            job.checkpoint = None;
-                            job.seccomp_entry = None;
+                            job.complete_checkpoint();
                             return Ok(None);
                         }
                         IoAttempt::FileCheckpoint(file) => {
@@ -459,8 +457,7 @@ impl<C: Cpu> Lifecycle<C> {
                                 IoAttempt::Complete(value) => value,
                                 IoAttempt::Blocked(wait) => {
                                     job.io = Some(wait);
-                                    job.checkpoint = None;
-                                    job.seccomp_entry = None;
+                                    job.complete_checkpoint();
                                     return Ok(None);
                                 }
                                 IoAttempt::HostError(error) => {
@@ -530,8 +527,7 @@ impl<C: Cpu> Lifecycle<C> {
         snapshot.finish_event_mask(value);
         job.work.trace.finish(&mut job.work.cpu, raw);
         job.stats.syscalls += 1;
-        job.checkpoint = None;
-        job.seccomp_entry = None;
+        job.complete_checkpoint();
         Ok(None)
     }
 
@@ -816,7 +812,7 @@ mod tests {
             let original = k.processes.handle(&1).unwrap();
             let mut p = original.write();
             p.memory.commit_parallel().unwrap();
-            job.checkpoint = Some(SliceOutcome::Syscall { instructions: 0 });
+            job.request_checkpoint(SliceOutcome::Syscall { instructions: 0 });
             assert!(lifecycle
                 .dispatch_call(&epoch, &mut job, &mut p, 64, args)
                 .unwrap()
@@ -835,7 +831,7 @@ mod tests {
                 .unwrap()
                 .shutdown(0)
                 .unwrap();
-            job.checkpoint = Some(SliceOutcome::Syscall { instructions: 0 });
+            job.request_checkpoint(SliceOutcome::Syscall { instructions: 0 });
             assert!(lifecycle
                 .dispatch_call(&epoch, &mut job, &mut p, 64, args)
                 .unwrap()
@@ -879,7 +875,7 @@ mod tests {
                 let original = k.processes.handle(&1).unwrap();
                 let mut p = original.write();
                 p.memory.commit_parallel().unwrap();
-                job.checkpoint = Some(SliceOutcome::Syscall { instructions: 0 });
+                job.request_checkpoint(SliceOutcome::Syscall { instructions: 0 });
                 let deadline = Instant::now() + Duration::from_secs(5);
                 loop {
                     match lifecycle

@@ -571,7 +571,6 @@ fn ioctl_source_keeps_original_snapshot_and_ofd_across_cpu_return_and_new_owner_
         &mut memory,
         Some(&epoch),
         0,
-        false,
         SliceOutcome::Syscall { instructions: 0 },
     );
     assert!(matches!(
@@ -660,7 +659,6 @@ fn task_metadata_source_releases_slot_and_keeps_original_name_or_scalar_across_r
             &mut memory,
             None,
             0,
-            false,
             SliceOutcome::Syscall { instructions: 0 },
         );
         assert!(matches!(
@@ -773,7 +771,6 @@ fn key_description_source_keeps_original_registry_key_and_snapshot_after_return(
         &mut memory,
         None,
         0,
-        false,
         SliceOutcome::Syscall { instructions: 0 },
     );
     assert!(matches!(
@@ -909,7 +906,6 @@ fn fd_status_source_preserves_original_ofd_and_copy_stage_through_return_and_reb
             &mut memory,
             None,
             0,
-            false,
             SliceOutcome::Syscall { instructions: 0 },
         );
         assert!(matches!(
@@ -1079,7 +1075,6 @@ fn queued_signal_source_keeps_original_input_and_pidfd_after_return_and_rebindin
             &mut memory,
             None,
             0,
-            false,
             SliceOutcome::Syscall { instructions: 0 },
         );
         assert!(matches!(
@@ -1193,7 +1188,6 @@ fn perf_source_resumes_original_attributes_and_factory_after_cpu_return() {
         &mut memory,
         None,
         0,
-        false,
         SliceOutcome::Syscall { instructions: 0 },
     );
     assert!(matches!(
@@ -1287,7 +1281,6 @@ fn original_usage_and_robust_queries_release_source_slot_and_keep_their_snapshot
             &mut memory,
             None,
             0,
-            false,
             SliceOutcome::Syscall { instructions: 0 },
         );
         assert!(matches!(
@@ -1367,7 +1360,6 @@ fn scheduling_source_rearms_from_original_input_page_to_original_migration_compl
         &mut memory,
         None,
         0,
-        false,
         SliceOutcome::Syscall { instructions: 0 },
     );
     assert!(matches!(
@@ -1500,7 +1492,6 @@ fn limit_and_timer_controls_release_source_slot_and_resume_original_state_after_
             &mut memory,
             None,
             0,
-            false,
             SliceOutcome::Syscall { instructions: 0 },
         );
         assert!(matches!(
@@ -1647,7 +1638,6 @@ fn signal_controls_release_the_original_source_slot_and_survive_return_and_rebin
             &mut memory,
             None,
             0,
-            false,
             SliceOutcome::Syscall { instructions: 0 },
         );
         assert!(matches!(

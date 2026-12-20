@@ -736,7 +736,7 @@ mod tests {
                 for (i, value) in [17, 0, 0, 0, 0, 0].into_iter().enumerate() {
                     job.work.cpu.set_x(i, value);
                 }
-                job.checkpoint = Some(SliceOutcome::Syscall { instructions: 0 });
+                job.request_checkpoint(SliceOutcome::Syscall { instructions: 0 });
             }
             assert_eq!(checkpoint.jobs.len(), 1);
             let mut output = trames_linux::CapturedOutput::default();

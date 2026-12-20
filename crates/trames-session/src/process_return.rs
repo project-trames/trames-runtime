@@ -2,7 +2,6 @@
 //! Publish returned execution state to its original task; no guest operation runs here.
 use super::*;
 pub(super) struct Published {
-    pub outcome: Option<SliceOutcome>,
     pub stats: crate::run_queue::Stats,
     pub groups: Vec<Arc<trames_kernel::task_control::Group>>,
 }
@@ -15,11 +14,8 @@ pub(super) fn publish<C: Cpu>(
     p.linux.vfs.sync_task_namespaces();
     p.cpu = core::mem::take(&mut done.cpu);
     p.trace = core::mem::take(&mut done.trace);
-    p.pending_entry = done.pending_entry.take();
+    p.entry = core::mem::take(&mut done.entry);
     p.signals.finish_io();
-    if let Some(entry) = done.seccomp_entry.take() {
-        p.seccomp_entry = Some(entry);
-    }
     p.retain_worker_flock(done.io.as_ref());
     p.retained_byte = done.io.as_ref().and_then(|call| call.retained_byte.clone());
     p.retained_socket = done
@@ -98,7 +94,6 @@ pub(super) fn publish<C: Cpu>(
     };
     p.last_cpu = done.worker;
     p.cpu_time += done.elapsed;
-    let outcome = done.outcome.take();
     if let Some(status) = done.thread_exit {
         p.state = State::Zombie(status);
     }
@@ -108,7 +103,6 @@ pub(super) fn publish<C: Cpu>(
         groups.push(group);
     }
     Published {
-        outcome,
         stats: done.take_stats(),
         groups,
     }

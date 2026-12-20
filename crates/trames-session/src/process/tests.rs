@@ -1518,8 +1518,7 @@ fn process_with_presence(presence: Arc<trames_kernel::task::Presence>) -> Box<Pr
     let limits = trames_kernel::limits::Limits::new(&linux.vfs);
     let process = Box::new(Process {
         trace: Default::default(),
-        pending_cpu: None,
-        pending_entry: None,
+        entry: Default::default(),
         cpu: Cpu::new(0x4000, 0x9000),
         last_cpu: 0,
         memory,
@@ -1567,7 +1566,6 @@ fn process_with_presence(presence: Arc<trames_kernel::task::Presence>) -> Box<Pr
         limits,
         oom: Arc::new(trames_vfs::OomTask::default()),
         seccomp: seccomp::Seccomp::default(),
-        seccomp_entry: None,
     });
     process.signals.io.scheduling.set_affinity(1);
     process.bind_signals();
@@ -2824,7 +2822,7 @@ fn lifecycle_custody_parks_original_checkpoint_and_leaves_other_jobs_dispatchabl
                 let done = epoch.drain();
                 assert_eq!(done.len(), 2);
                 assert!(done.iter().any(|done| done.pid == 1
-                    && matches!(done.outcome, Some(SliceOutcome::Syscall { .. }))));
+                    && matches!(done.entry.outcome, Some(SliceOutcome::Syscall { .. }))));
             }
             release.send(()).unwrap();
             holder.join().unwrap();
