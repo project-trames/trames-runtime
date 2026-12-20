@@ -514,6 +514,7 @@ mod tests {
                         )
                         .unwrap();
                     p.cpu.set_x(8, 29);
+                    p.cpu.set_x(19, u64::MAX);
                     p.cpu.set_x(20, fd as u64);
                     p.cpu.set_x(1, 0x80045200);
                     p.cpu.set_x(2, u64::MAX);
@@ -544,10 +545,10 @@ mod tests {
                     } else {
                         -25
                     } as u64;
-                    // A budget can expire before a host worker first starts.
-                    // Require both guest observations, rather than assuming
-                    // that one fixed epoch scheduled every task.
-                    for _ in 0..128 {
+                    // A fast worker can consume many instruction budgets before
+                    // its peer starts. Bound the wait by host time, not epoch count.
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while Instant::now() < deadline {
                         let limit = k.instructions + 20_000;
                         assert!(k
                             .parallel_epoch(
@@ -629,6 +630,8 @@ mod tests {
                     )
                     .unwrap();
                 p.cpu.set_x(8, 278);
+                // Zero is a valid result, so an untouched register must not pass.
+                p.cpu.set_x(19, u64::MAX);
                 p.cpu.set_x(20, address);
                 p.cpu.set_x(21, count);
                 p.cpu.set_x(22, flags);
@@ -657,7 +660,10 @@ mod tests {
                 } else {
                     expected
                 } as u64;
-                for _ in 0..128 {
+                // A fast worker can consume many instruction budgets before
+                // its peer starts. Bound the wait by host time, not epoch count.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline {
                     let limit = k.instructions + 20_000;
                     assert!(k
                         .parallel_epoch(&mut trames_linux::CapturedOutput::default(), limit, true)

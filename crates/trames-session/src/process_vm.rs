@@ -1480,6 +1480,7 @@ mod tests {
             checks: usize,
             sender: trames_vfs::DirectFd,
             completed: Arc<SharedPage>,
+            running_peer: Option<Arc<SharedPage>>,
             deadline: Instant,
             finished: bool,
         }
@@ -1510,7 +1511,13 @@ mod tests {
                         .collect::<Vec<_>>();
                     assert_eq!(self.sender.write(&request), Ok(12));
                 }
-                self.finished = self.checks >= 8 && count(&self.completed) == 24
+                // The response can beat the unrelated worker to its first store.
+                self.finished = self.checks >= 8
+                    && count(&self.completed) == 24
+                    && self
+                        .running_peer
+                        .as_ref()
+                        .is_none_or(|page| count(page) > 0)
                     || Instant::now() >= self.deadline;
                 Ok(trames_linux::HostState::from_cancelled(self.finished))
             }
@@ -1565,6 +1572,7 @@ mod tests {
             checks: 0,
             sender,
             completed: completed.clone(),
+            running_peer: (!idle_peer).then(|| progress.clone()),
             deadline: Instant::now() + Duration::from_secs(3),
             finished: false,
         };
