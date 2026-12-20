@@ -242,6 +242,9 @@ pub fn mapping(number: u32, args: [u64; 6]) -> Result<u64, u32> {
                     (Permissions::NONE, 0)
                 }
                 AnonymousEdit::Protect(p) => (p, space.frame[i]),
+                AnonymousEdit::Map { .. } | AnonymousEdit::Reserve { .. } => {
+                    unreachable!("mapping::edit only decodes munmap, mprotect and madvise")
+                }
                 AnonymousEdit::Discard => (space.rights[i], 0),
             };
             space.update(i, p, frame);

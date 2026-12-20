@@ -227,6 +227,9 @@ impl Space {
             let frame = old & FRAME;
             let next = match edit {
                 AnonymousEdit::Unmap => 0,
+                AnonymousEdit::Map { .. } | AnonymousEdit::Reserve { .. } => {
+                    unreachable!("mapping::edit only decodes munmap, mprotect and madvise")
+                }
                 AnonymousEdit::Protect(rights) => encode(rights, frame),
                 AnonymousEdit::Discard => encode(permissions(old), 0),
             };

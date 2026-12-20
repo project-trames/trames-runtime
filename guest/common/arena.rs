@@ -95,20 +95,30 @@ const SLABS: [Block; BUCKETS] = {
     table
 };
 const CLASSES: usize = SLABS[0].class + 1;
+#[cfg(any(session_boot, test))]
 const PAGE_CLASS: usize = CLASSES;
+#[cfg(any(session_boot, test))]
 const CACHE_BINS: usize = CLASSES + 1;
+#[cfg(any(session_boot, test))]
 const ACCOUNT_BATCH: isize = 64 * 1024;
 const WORD: usize = u64::BITS as usize;
 const COUNT: u16 = (PAGE / MIN * 2 - 1) as u16;
 const _: () = assert!(CLASSES <= (u16::MAX / (COUNT + 1)) as usize);
 type Slots = [AtomicU64; PAGE / MIN / WORD];
 type Available = [AtomicU64; CLASSES];
+#[path = "arena_index.rs"]
+mod index;
+#[cfg(any(session_boot, test))]
+#[path = "ram.rs"]
+pub(crate) mod ram;
 
+#[cfg(any(session_boot, test))]
 #[derive(Clone, Copy)]
 struct Bin {
     head: *mut u8,
     count: u16,
 }
+#[cfg(any(session_boot, test))]
 impl Bin {
     const EMPTY: Self = Self {
         head: null_mut(),
@@ -134,6 +144,7 @@ impl Bin {
     }
 }
 
+#[cfg(any(session_boot, test))]
 #[inline]
 const fn bin_cap(bytes: usize) -> u16 {
     if bytes >= PAGE {
@@ -150,6 +161,7 @@ const fn bin_cap(bytes: usize) -> u16 {
     }
 }
 
+#[cfg(any(session_boot, test))]
 #[inline]
 const fn bin_refill(block: Block) -> usize {
     if block.bytes >= PAGE {
@@ -166,6 +178,7 @@ const fn bin_refill(block: Block) -> usize {
     }
 }
 
+#[cfg(any(session_boot, test))]
 #[repr(align(128))]
 struct CpuCache {
     bins: [Bin; CACHE_BINS],
@@ -174,6 +187,7 @@ struct CpuCache {
     used_delta: isize,
     page_group_hint: usize,
 }
+#[cfg(any(session_boot, test))]
 impl CpuCache {
     const fn new() -> Self {
         Self {
@@ -197,6 +211,7 @@ unsafe impl Sync for SyncCache {}
 #[cfg(session_boot)]
 static CACHES: [SyncCache; super::CPUS] = [const { SyncCache(UnsafeCell::new(CpuCache::new())) }; super::CPUS];
 
+#[cfg(any(session_boot, test))]
 const CLASS_BLOCKS: [Block; CLASSES] = {
     let mut blocks = [SLABS[0]; CLASSES];
     let mut i = 0;
@@ -223,6 +238,12 @@ struct Pool {
     end: usize,
     base: usize,
     pages: usize,
+    // The boot archive is returned once. Any intervening supervisor
+    // tables stay reserved for the whole board lifetime.
+    #[cfg(any(session_boot, test))]
+    prefix: usize,
+    #[cfg(any(session_boot, test))]
+    returned: AtomicUsize,
     groups: *mut Group,
     summary: *mut Available,
     chunk_summary: *mut Available,
@@ -354,6 +375,10 @@ impl Pool {
                 end: range.end,
                 base,
                 pages,
+                #[cfg(any(session_boot, test))]
+                prefix,
+                #[cfg(any(session_boot, test))]
+                returned: AtomicUsize::new(0),
                 groups,
                 summary,
                 chunk_summary,
@@ -948,6 +973,7 @@ mod scatter;
 
 struct Arena {
     first: AtomicPtr<Pool>,
+    index: index::Index,
     used: AtomicUsize,
     peak: AtomicUsize,
     requests: AtomicU64,
@@ -957,6 +983,7 @@ impl Arena {
     const fn new() -> Self {
         Self {
             first: AtomicPtr::new(null_mut()),
+            index: index::Index::new(),
             used: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
             requests: AtomicU64::new(0),
@@ -982,6 +1009,11 @@ impl Arena {
         let Some(pool) = (unsafe { Pool::attach(range, first, zeroed, 0) }) else {
             return false;
         };
+        // Publish direct lookup before an allocator can return these pages.
+        // SAFETY: this is the sole donor, and overlapping grants were rejected.
+        if unsafe { self.index.insert(pool) }.is_none() {
+            return false;
+        }
         self.first.store(pool, Release);
         true
     }
@@ -996,6 +1028,8 @@ impl Arena {
             return None;
         }
         let pool = unsafe { Pool::attach(start..tail.end, null_mut(), true, bytes / PAGE) }?;
+        // SAFETY: exclusive boot grant, indexed before the allocator starts.
+        unsafe { self.index.insert(pool) }?;
         self.first.store(pool, Release);
         Some(BootInput {
             start,
@@ -1014,9 +1048,7 @@ impl Arena {
         })
     }
     fn find(&self, addr: usize) -> &Pool {
-        self.pools()
-            .find(|p| (p.base..p.base + p.pages * PAGE).contains(&addr))
-            .expect("outside resident grants")
+        self.index.get(addr).expect("outside resident grants")
     }
     fn usage(&self) -> (usize, usize) {
         self.pools().fold((0, 0), |(total, reserved), p| {
@@ -1287,7 +1319,9 @@ impl BootInput<'_> {
 impl Drop for BootInput<'_> {
     fn drop(&mut self) {
         if let Some(pool) = self.owner {
-            pool.release(0, self.len.div_ceil(PAGE));
+            let pages = self.len.div_ceil(PAGE);
+            pool.returned.store(pages, Release);
+            pool.release(0, pages);
         }
     }
 }

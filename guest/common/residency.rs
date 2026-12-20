@@ -4,7 +4,8 @@
 //! Retirement never waits for another processor to leave the scheduler.
 #[cfg(session_write_probe)]
 use super::session;
-use super::{arch, Page, Space, Tables};
+use super::{arch, Space, Tables};
+use crate::session::TablePage;
 use alloc::{
     boxed::Box,
     sync::{Arc, Weak},
@@ -24,7 +25,7 @@ use trames_shared::state::Slot;
 /// of the same depth in this same root. Accessed bits are preset. Neither
 /// private data pages nor mm, job, or mapping references are retained here.
 pub(super) struct Branch {
-    pub page: Page,
+    pub page: TablePage,
     next: Option<Box<Branch>>,
 }
 
@@ -63,7 +64,7 @@ struct Holders {
 }
 
 pub(super) struct Pin {
-    pub page: Page,
+    pub page: TablePage,
     pub pending: AtomicBool,
     // Only the serialized mm writer can advance this sequence. The table
     // loan orders admission. Holders serializes retirement with a switch
@@ -74,7 +75,7 @@ pub(super) struct Pin {
 
 impl Pin {
     pub fn new() -> Result<Arc<Self>, MemoryError> {
-        let page = Page::new()?;
+        let page = TablePage::new(39)?;
         arch::init_root(&page);
         Ok(Arc::new(Self {
             page,
@@ -93,7 +94,7 @@ impl Pin {
             }
         }
         Ok(Box::new(Branch {
-            page: Page::new()?,
+            page: TablePage::new(shift)?,
             next: None,
         }))
     }

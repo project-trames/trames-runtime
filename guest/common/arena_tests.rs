@@ -471,7 +471,12 @@ fn launch_never_releases_boot_tables_or_overlaps_metadata() {
             .iter()
             .all(|&b| b == 0xa5));
         (tail.start as *mut u8).write_bytes(0, tail.len());
-        drop(heap.boot(range.start, PAGE + 1, tail.clone()).unwrap());
+        let image = heap.boot(range.start, PAGE + 1, tail.clone()).unwrap();
+        assert!(heap.frame_at(range.start).is_none());
+        assert!(heap.frame_at(range.start + PAGE).is_none());
+        assert!(heap.frame_at(tail.start - PAGE).is_none());
+        drop(image);
+        assert!(heap.frame_at(tail.start - PAGE).is_none());
         assert_eq!(heap.usage().1, PAGE);
         let frame = Layout::from_size_align(PAGE, PAGE).unwrap();
         let mut pages = Vec::new();
@@ -481,10 +486,14 @@ fn launch_never_releases_boot_tables_or_overlaps_metadata() {
                 break;
             }
             assert_ne!(p as usize, tail.start - PAGE);
+            assert_eq!(heap.frame_at(p as usize).unwrap().direct(), p as usize);
             assert!(core::slice::from_raw_parts(p, PAGE).iter().all(|&b| b == 0));
             pages.push(p);
         }
         assert_eq!((pages.len() + 1) * PAGE, heap.usage().0);
+        assert_eq!(heap.frame_at(range.start).unwrap().direct(), range.start);
+        assert!(heap.frame_at(tail.start - PAGE).is_none());
+        assert!(heap.frame_at(range.end - PAGE).is_none());
         assert!(
             core::slice::from_raw_parts((tail.start - PAGE) as *const u8, PAGE)
                 .iter()
@@ -641,5 +650,171 @@ fn cpu_cache_concurrent_cross_cpu_handoff() {
         }
     }
     heap.drain_cache(&mut cache);
+    empty(&heap);
+}
+
+#[test]
+fn physical_numbers_reject_holes_slab_slots_freed_pages_and_non_payload_bytes() {
+    const LOW: u64 = ram::LOW;
+    const HIGH: u64 = 4 << 30;
+    assert_eq!(ram::physical(LOW - PAGE as u64), LOW - PAGE as u64);
+    assert_eq!(ram::physical(LOW), HIGH);
+    for pa in [LOW, LOW + PAGE as u64, HIGH - PAGE as u64, HIGH - 1] {
+        assert!(ram::offset(pa).is_none());
+    }
+    let grant = Grant::new(4 << 20);
+    let heap = Arena::new();
+    let usable = attach(&heap, &grant);
+    let pool = heap.pools().next().unwrap();
+    let base = pool.base - (LOW as usize - PAGE);
+    assert!(heap.frame_at(grant.range().start).is_none());
+    assert!(heap.frame_at(pool.base).is_none());
+    let all = Layout::from_size_align(usable, PAGE).unwrap();
+    // SAFETY: exercise the complete payload as one live, full-page allocation.
+    unsafe {
+        let p = heap.alloc(all);
+        assert_eq!(p as usize, pool.base);
+        assert_eq!(
+            heap.frame_by_pa(base, LOW - PAGE as u64).unwrap().direct(),
+            pool.base
+        );
+        assert_eq!(
+            heap.frame_by_pa(base, HIGH).unwrap().direct(),
+            pool.base + PAGE
+        );
+        for pa in [LOW, HIGH - PAGE as u64, HIGH + 1, u64::MAX] {
+            assert!(heap.frame_by_pa(base, pa).is_none());
+        }
+        assert!(heap.frame_at(pool.base + usable).is_none());
+        assert_eq!(
+            heap.frame_at(pool.base + usable - PAGE).unwrap().page,
+            pool.pages - 1
+        );
+        for shift in [12, 21, 30, 39] {
+            let frame = heap.frame_at(pool.base).unwrap();
+            assert_eq!(frame.table_shift(), None);
+            frame.claim_table(shift);
+            let alias = heap.frame_by_pa(base, LOW - PAGE as u64).unwrap();
+            assert_eq!(alias.table_shift(), Some(shift));
+            alias.release_table();
+            assert_eq!(frame.table_shift(), None);
+        }
+        heap.dealloc(p, all);
+        assert!(heap.frame_at(p as usize).is_none());
+        let block = Layout::from_size_align(MIN, MIN).unwrap();
+        let q = heap.alloc(block);
+        assert!(!q.is_null());
+        assert!(heap.frame_at(q as usize & !(PAGE - 1)).is_none());
+        heap.dealloc(q, block);
+    }
+    empty(&heap);
+}
+
+#[test]
+fn segmented_page_directory_covers_partial_and_adjacent_grants() {
+    let grant = Grant::new(13 << 20);
+    let heap = Arena::new();
+    let start = grant.range().start;
+    let end = grant.range().end;
+    let mut ranges = Vec::new();
+    let mut addr = start;
+    for pages in [13, 2, 3, 193, 1099, 15, 1445] {
+        let next = addr + pages * PAGE;
+        ranges.push(addr..next);
+        addr = next;
+    }
+    ranges.push(addr..end);
+    for range in ranges.iter().rev() {
+        assert!(unsafe { heap.add(range.clone()) });
+    }
+    for pool in heap.pools() {
+        assert!(heap.index.get(pool.start).is_none());
+        for page in 0..pool.pages {
+            let addr = pool.base + page * PAGE;
+            assert!(core::ptr::eq(heap.find(addr), pool));
+            assert!(core::ptr::eq(heap.find(addr + PAGE - 1), pool));
+        }
+    }
+    for addr in [0, start - 1, end, usize::MAX] {
+        assert!(heap.index.get(addr).is_none());
+    }
+    empty(&heap);
+}
+
+#[test]
+#[ignore = "manual constant-work PFN lookup diagnostic"]
+fn physical_descriptor_lookup_by_grant_count() {
+    use std::{hint::black_box, time::Instant};
+    println!("bytes Arena={} Pool={} Group={} Available={} Slots={}", size_of::<Arena>(), size_of::<Pool>(), size_of::<Group>(), size_of::<Available>(), size_of::<Slots>());
+    let grant = Grant::new(32 << 20);
+    let heap = Arena::new();
+    let mut addresses = Vec::new();
+    for count in [1, 2, 32, 512] {
+        while addresses.len() < count {
+            let start = grant.range().start + addresses.len() * 16 * PAGE;
+            assert!(unsafe { heap.add(start..start + 16 * PAGE) });
+            let pool = heap.pools().next().unwrap();
+            let page = pool.single(true).unwrap();
+            addresses.push(pool.base + page * PAGE);
+        }
+        let nodes = usize::MAX - index::BUDGET.get();
+        println!("directory grants={count} nodes={nodes}");
+        let samples = 1 << 20;
+        let mut times = [0u128; 5];
+        for time in &mut times {
+            let start = Instant::now();
+            for i in 0..samples {
+                let addr = addresses[i & (count - 1)];
+                let pa = ram::physical((addr - grant.range().start) as u64);
+                black_box(
+                    heap.frame_by_pa(grant.range().start, black_box(pa))
+                        .unwrap()
+                        .direct(),
+                );
+            }
+            *time = start.elapsed().as_nanos();
+        }
+        println!("grants={count} samples={samples} ns={times:?}");
+    }
+    for addr in addresses {
+        let pool = heap.find(addr);
+        pool.release((addr - pool.base) / PAGE, 1);
+    }
+    empty(&heap);
+}
+
+#[test]
+fn grant_failure_keeps_prior_owners_and_publishes_no_partial_path() {
+    let boot = Grant::new(128 << 10);
+    let main = Grant::new(2 << 20);
+    let extra = Grant::new(14 << 20);
+    let heap = Arena::new();
+    // Fixed boot boards cannot allocate the main grant's directory out
+    // of their small boot heap. Both initial ranges are self-contained.
+    index::BUDGET.set(0);
+    attach(&heap, &boot);
+    attach(&heap, &main);
+    let before = heap.usage();
+    let old = heap.first.load(Relaxed);
+    index::BUDGET.set(3);
+    assert!(!unsafe { heap.add(extra.range()) });
+    assert_eq!(index::BUDGET.get(), 0);
+    assert_eq!(heap.usage(), before);
+    assert_eq!(heap.first.load(Relaxed), old);
+    for pool in heap.pools() {
+        assert!(core::ptr::eq(heap.find(pool.base), pool));
+    }
+    for addr in extra.range().step_by(PAGE) {
+        assert!(heap.index.get(addr).is_none());
+    }
+    // One root plus at most two partial boundaries per remaining level.
+    index::BUDGET.set(11);
+    attach(&heap, &extra);
+    let pool = heap.pools().next().unwrap();
+    index::BUDGET.set(0);
+    for addr in (pool.base..pool.end).step_by(PAGE) {
+        assert!(core::ptr::eq(heap.find(addr), pool));
+    }
+    index::BUDGET.set(usize::MAX);
     empty(&heap);
 }

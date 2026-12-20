@@ -54,17 +54,10 @@ pub(super) fn withdraw_test_alias() {
 #[path = "counter.rs"]
 mod counter;
 
-// The VM board reserves the fourth GiB for interrupt controllers and
-// devices. Offsets in launch records and the direct map remain contiguous.
-const LOW: u64 = 3 << 30;
-const GAP: u64 = 1 << 30;
+use arena::ram::{self, LOW};
+
 fn physical(pointer: *mut u8) -> u64 {
-    let offset = pointer as u64 - DIRECT;
-    if offset < LOW {
-        offset
-    } else {
-        offset + GAP
-    }
+    ram::physical(pointer as u64 - DIRECT)
 }
 fn boot_memory() -> core::ops::Range<usize> {
     (DIRECT + word(5)) as usize..(DIRECT + word(2)) as usize
@@ -1149,7 +1142,7 @@ struct Frame([u8; 4096]);
 const PAGE: Layout = Layout::new::<Frame>();
 pub(super) struct Page(NonNull<u8>);
 impl Page {
-    pub(super) fn new() -> Result<Self, MemoryError> {
+    fn new() -> Result<Self, MemoryError> {
         // SAFETY: owned supervisor allocation, released only after the last alias.
         NonNull::new(unsafe { alloc_zeroed(PAGE) })
             .map(Self)
@@ -1170,18 +1163,16 @@ impl Page {
         // The SharedMapping pins the whole allocation. Resolve precisely
         // this page even if consecutive aliases have unrelated PFNs.
         let ptr = arena::direct_page(ptr);
-        let pool = boot_memory();
-        // A reclaimed input page can now back an ordinary shared file.
-        // Never admit the overflow page tables between input and tail.
-        let input = (DIRECT + word(3)) as usize;
-        let reclaimed =
-            ptr < pool.start && word(18) == 1 && ptr >= input && ptr - input < word(4) as usize;
-        if !reclaimed
-            && (ptr < pool.start || ptr.checked_add(len).is_none_or(|last| last > pool.end))
-        {
+        let offset = (ptr as u64)
+            .checked_sub(DIRECT)
+            .ok_or(MemoryError::BackingIo(95))?;
+        let pa = ram::physical(offset);
+        if ram::descriptor(pa).is_none_or(|frame| {
+            frame.direct() != ptr || frame.table_shift().is_some()
+        }) {
             return Err(MemoryError::BackingIo(95));
         }
-        Ok(Arc::new(Imported(mapping, physical(ptr as *mut u8))))
+        Ok(Arc::new(Imported(mapping, pa)))
     }
     pub(super) fn export(data: Option<&[u8]>) -> Result<Arc<dyn HardwareStorage>, MemoryError> {
         let page = Self::new()?;
@@ -1218,6 +1209,33 @@ unsafe impl HardwareStorage for Page {
     }
     fn begin_host_access(&self) {}
     fn end_host_access(&self) {}
+}
+
+/// A page table remains typed while cached by a dormant CPU. A reclaimed
+/// table becomes ordinary allocator storage only after its last owner drops.
+pub(crate) struct TablePage(Page);
+impl TablePage {
+    pub(crate) fn new(shift: u32) -> Result<Self, MemoryError> {
+        let page = Page::new()?;
+        let frame = ram::descriptor(page.physical_address()).ok_or(MemoryError::InvalidRange)?;
+        // SAFETY: fresh whole-page allocation, no descriptor published yet.
+        unsafe { frame.claim_table(shift) };
+        Ok(Self(page))
+    }
+}
+impl core::ops::Deref for TablePage {
+    type Target = Page;
+    fn deref(&self) -> &Page {
+        &self.0
+    }
+}
+impl Drop for TablePage {
+    fn drop(&mut self) {
+        let frame = ram::descriptor(self.0.physical_address()).expect("pinned page table");
+        // SAFETY: Pin has completed any deferred TLB retirement. The inner
+        // Page still holds the allocation until after this destructor.
+        unsafe { frame.release_table() };
+    }
 }
 
 /// Keep the original resident page (including its quota and any external

@@ -6,7 +6,7 @@
 use super::{Arena, PAGE};
 use crate::{
     arch::kernel_map as arch,
-    session::{physical, word, GAP, LOW},
+    session::{physical, word},
     DIRECT,
 };
 use core::sync::atomic::{
@@ -37,7 +37,7 @@ pub(super) fn contains(addr: usize) -> bool {
 
 fn direct(pte: u64) -> usize {
     let pa = pte & MASK;
-    let offset = if pa < LOW { pa } else { pa - GAP };
+    let offset = super::ram::offset(pa).expect("scatter RAM");
     (DIRECT + offset) as usize
 }
 

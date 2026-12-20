@@ -1020,6 +1020,9 @@ pub fn mapping(number: u32, a: [u64; 6]) -> Result<u64, u32> {
                         p.discard()
                     }
                     AnonymousEdit::Unmap => unreachable!(),
+                    AnonymousEdit::Map { .. } | AnonymousEdit::Reserve { .. } => {
+                        unreachable!("mapping::edit only decodes munmap, mprotect and madvise")
+                    }
                 };
                 p.update(i);
             }

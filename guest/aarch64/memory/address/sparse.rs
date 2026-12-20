@@ -766,6 +766,9 @@ pub(super) fn edit(
         let mut change = None;
         let rights = match op {
             AnonymousEdit::Discard => None,
+            AnonymousEdit::Map { .. } | AnonymousEdit::Reserve { .. } => {
+                unreachable!("mapping::edit only decodes munmap, mprotect and madvise")
+            }
             AnonymousEdit::Unmap => {
                 change = s.files.prepare(start..end, None)?;
                 pages::names::changing(start..end, || s.change(start..end, Change::Unmap))?;
