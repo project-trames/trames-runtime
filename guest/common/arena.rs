@@ -368,6 +368,10 @@ impl Pool {
             if !zeroed {
                 groups.write_bytes(0, n);
                 summary.write_bytes(0, chunks + top);
+                // Session RAM arrives zeroed. For later non-pristine grants
+                // initialize the whole-page alias counter in the slab bytes.
+                #[cfg(any(session_boot, test))]
+                slots.write_bytes(0, pages);
             }
             pool.write(Self {
                 next,
@@ -888,6 +892,19 @@ impl Pool {
         }
         Some(base)
     }
+    #[inline]
+    fn release_slab(&self, page: usize, block: Block) {
+        self.refresh(page, block);
+        #[cfg(any(session_boot, test))]
+        if block.capacity < WORD {
+            // The first bitmap word doubles as the pin counter on a whole
+            // page. Clear the padding bits when the last slab slot goes.
+            // SAFETY: state is zero and this CPU still owns the page bit.
+            unsafe { (*self.slots.add(page))[0].store(0, Relaxed) };
+        }
+        self.release(page, 1);
+    }
+
     #[cfg(any(session_boot, test))]
     fn free_slab_mask(&self, page: usize, block: Block, masks: &[u64; PAGE / MIN / WORD], cnt: u16) {
         let Block {
@@ -911,8 +928,7 @@ impl Pool {
             match replace!(state, seen, next, AcqRel) {
                 Ok(_) => {
                     if count == cnt {
-                        self.refresh(page, block);
-                        self.release(page, 1);
+                        self.release_slab(page, block);
                     } else if count as usize == capacity {
                         self.refresh(page, block);
                     }
@@ -954,8 +970,7 @@ impl Pool {
             match replace!(state, seen, next, AcqRel) {
                 Ok(_) => {
                     if count == 1 {
-                        self.refresh(page, block);
-                        self.release(page, 1);
+                        self.release_slab(page, block);
                     } else if count as usize == capacity {
                         self.refresh(page, block);
                     }

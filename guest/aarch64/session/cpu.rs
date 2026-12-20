@@ -36,6 +36,13 @@ pub(super) fn names() -> &'static str {
 }
 pub const POINTER_IMPORTS: bool = true;
 pub const BRANCH: u64 = 3;
+pub const USER_END: u64 = 1 << 48;
+#[inline]
+pub fn descriptor_pa(word: u64, _shift: u32) -> u64 {
+    // TTBR0 contains table or 4 KiB page descriptors, never block entries.
+    assert_eq!(word & 3, 3);
+    word & 0x0000_ffff_ffff_f000
+}
 pub const HARDWARE_DIRTY: bool = false;
 const READ_ONLY: u64 = 1 << 7;
 

@@ -150,6 +150,8 @@ impl Timer {
 pub struct User(pub(crate) State, pub(crate) bool);
 #[path = "address_space.rs"]
 mod address_space;
+#[cfg(session_scatter_probe)]
+pub(crate) use address_space::probe_user_tables;
 use address_space::{Active, Resident};
 pub(crate) use address_space::{Space, Tables};
 

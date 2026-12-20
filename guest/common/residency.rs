@@ -5,38 +5,96 @@
 #[cfg(session_write_probe)]
 use super::session;
 use super::{arch, Space, Tables};
-use crate::session::TablePage;
-use alloc::{
-    boxed::Box,
-    sync::{Arc, Weak},
-};
+use crate::session::{ram, TablePage};
+use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{
-    AtomicBool, AtomicU64,
+    AtomicBool, AtomicU16, AtomicU64,
     Ordering::{Acquire, Relaxed},
+};
+use core::{
+    ops::{Deref, DerefMut},
+    ptr::NonNull,
 };
 use trames_memory::{
     parallel::View, HardwarePublication, HardwareStorage, HardwareWriteEntry, MemoryError,
 };
 use trames_shared::state::Slot;
 
-/// Allocate the link together with a new lower table, never while revoking.
+/// Each branch lives in the descriptor of its own physical table page.
 /// A dormant CPU could still speculatively follow a cached branch on x86.
 /// Until invalidation, keep such pages zeroed or reuse them *only* as tables
 /// of the same depth in this same root. Accessed bits are preset. Neither
 /// private data pages nor mm, job, or mapping references are retained here.
 pub(super) struct Branch {
     pub page: TablePage,
-    next: Option<Box<Branch>>,
+    pub entries: AtomicU16,
+    next: Option<Link>,
+}
+
+/// Sole ownership moves between an uninstalled table, its parent PTE,
+/// deferred retirement, and the root's cleared list. No heap node or
+/// separate per-VA index is needed. Never access the link after release.
+pub(super) struct Link(NonNull<Branch>);
+// SAFETY: equivalent to owning a Branch. Its storage stays at a stable
+// address until the uniquely owned TablePage is released.
+unsafe impl Send for Link {}
+unsafe impl Sync for Link {}
+impl Link {
+    fn locate(pa: u64, shift: u32) -> NonNull<Branch> {
+        let frame = ram::descriptor(pa).expect("authorized table RAM");
+        assert_eq!(frame.table_shift(), Some(shift));
+        NonNull::new(frame.payload::<Branch>()).unwrap()
+    }
+    /// The descriptor must belong to a present child protected by the
+    /// caller's table loan, which must outlive the returned borrow.
+    pub(super) unsafe fn child(_parent: &super::Page, pa: u64, shift: u32) -> &Branch {
+        // SAFETY: published by link, only removed by the exclusive writer.
+        unsafe { Self::locate(pa, shift).as_ref() }
+    }
+    /// The caller transfers this sole owner to a previously empty PTE.
+    pub(super) fn link(self, slot: &AtomicU64) {
+        debug_assert_eq!(slot.load(Relaxed), 0);
+        let bits = self.page.physical_address() | arch::BRANCH;
+        core::mem::forget(self);
+        slot.store(bits, core::sync::atomic::Ordering::Release);
+    }
+    /// SAFETY: called exactly once for a broken parent PTE, after the
+    /// last software walk and before allowing its storage to be reused.
+    pub(super) unsafe fn detached(pa: u64, shift: u32) -> Self {
+        Self(Self::locate(pa, shift))
+    }
+}
+impl Deref for Link {
+    type Target = Branch;
+    fn deref(&self) -> &Branch {
+        // SAFETY: Link owns an initialized Branch in the page descriptor.
+        unsafe { self.0.as_ref() }
+    }
+}
+impl DerefMut for Link {
+    fn deref_mut(&mut self) -> &mut Branch {
+        // SAFETY: only the sole detached owner can change the cache link.
+        unsafe { self.0.as_mut() }
+    }
+}
+impl Drop for Link {
+    fn drop(&mut self) {
+        // SAFETY: move out BEFORE the allocator can reuse the bitmap.
+        // Dropping in place would let field cleanup touch recycled RAM.
+        let branch = unsafe { self.0.as_ptr().read() };
+        debug_assert!(branch.next.is_none());
+        drop(branch);
+    }
 }
 
 #[derive(Default)]
-struct Cleared([Option<Box<Branch>>; 3]);
+struct Cleared([Option<Link>; 3]);
 
 impl Cleared {
-    fn at(&mut self, shift: u32) -> &mut Option<Box<Branch>> {
+    fn at(&mut self, shift: u32) -> &mut Option<Link> {
         &mut self.0[((shift - 12) / 9) as usize]
     }
-    fn pop(&mut self, shift: u32) -> Option<Box<Branch>> {
+    fn pop(&mut self, shift: u32) -> Option<Link> {
         let head = self.at(shift);
         let mut first = head.take()?;
         *head = first.next.take();
@@ -85,7 +143,7 @@ impl Pin {
         }))
     }
 
-    pub fn branch(&self, shift: u32) -> Result<Box<Branch>, MemoryError> {
+    pub fn branch(&self, shift: u32) -> Result<Link, MemoryError> {
         if !arch::BROADCAST_REVOKE {
             if let Some(page) = self.holders.with(|h| h.cleared.pop(shift)) {
                 #[cfg(session_write_probe)]
@@ -93,13 +151,21 @@ impl Pin {
                 return Ok(page);
             }
         }
-        Ok(Box::new(Branch {
-            page: TablePage::new(shift)?,
-            next: None,
-        }))
+        let page = TablePage::new(shift)?;
+        let link = Link::locate(page.physical_address(), shift);
+        // SAFETY: fresh table with exclusive payload, not yet reachable.
+        unsafe {
+            link.as_ptr().write(Branch {
+                page,
+                entries: AtomicU16::new(0),
+                next: None,
+            });
+        }
+        Ok(Link(link))
     }
 
-    pub fn retire(&self, mut page: Box<Branch>, shift: u32) {
+    pub fn retire(&self, mut page: Link, shift: u32) {
+        debug_assert_eq!(page.entries.load(Relaxed), 0);
         #[cfg(session_write_probe)]
         session::local().translations.retired.fetch_add(1, Relaxed);
         // The parent descriptor was cleared before this point. No kernel
@@ -229,7 +295,7 @@ impl Resident {
 
     /// Under the incoming table loan and mm admission.
     pub(super) fn enter(&mut self, tables: &Tables, space: &Arc<Space>) {
-        let root = &tables.root.page;
+        let root = &tables.root;
         let incarnation = space.incarnation.load(Acquire);
         if let Some(active) = &mut self.0 {
             if Arc::ptr_eq(&active.root, root) {

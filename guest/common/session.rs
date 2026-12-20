@@ -54,7 +54,8 @@ pub(super) fn withdraw_test_alias() {
 #[path = "counter.rs"]
 mod counter;
 
-use arena::ram::{self, LOW};
+pub(crate) use arena::ram;
+use ram::LOW;
 
 fn physical(pointer: *mut u8) -> u64 {
     ram::physical(pointer as u64 - DIRECT)
@@ -921,13 +922,13 @@ extern "C" fn start_session() -> ! {
     }) else {
         finish(0xbad0)
     };
-    #[cfg(session_scatter_probe)]
-    arena::scatter_probe::run(0);
     #[cfg(session_exit_bench)]
     exit_bench::primary();
     let mut key = [0; 16];
     trames_shared::entropy::fill(&mut key).unwrap();
     assert!(trames_kernel::hash::initialize(key));
+    #[cfg(session_scatter_probe)]
+    arena::scatter_probe::run(0);
 
     let board = Resident::new(BOOT_CPUS, Arc::new(Events));
     if CPUS > 1 {

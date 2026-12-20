@@ -818,3 +818,115 @@ fn grant_failure_keeps_prior_owners_and_publishes_no_partial_path() {
     index::BUDGET.set(usize::MAX);
     empty(&heap);
 }
+
+#[test]
+fn alias_pins_progress_while_first_installer_is_suspended() {
+    use std::sync::{Arc, Barrier};
+    let grant = Grant::new(1 << 20);
+    let heap = Arena::new();
+    attach(&heap, &grant);
+    let layout = Layout::from_size_align(PAGE, PAGE).unwrap();
+    let addr = unsafe { heap.alloc(layout) } as usize;
+    let first = Arc::new(37u64);
+    let barrier = Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let frame = heap.frame_at(addr).unwrap();
+            // SAFETY: test holds the page and uses one erased type.
+            unsafe {
+                frame.pin::<dyn Send + Sync>(|| {
+                    barrier.wait();
+                    barrier.wait();
+                    first.clone()
+                });
+                assert!(frame.unpin::<dyn Send + Sync>().is_none());
+            }
+        });
+        barrier.wait();
+        let alias = heap.frame_at(addr).unwrap();
+        // SAFETY: none of the contending pins may observe the unwritten
+        // payload, including a complete install/retire round trip.
+        unsafe {
+            alias.pin::<dyn Send + Sync>(|| panic!("second owner"));
+            alias.pin::<dyn Send + Sync>(|| panic!("second owner"));
+            assert!(alias.unpin::<dyn Send + Sync>().is_none());
+        }
+        barrier.wait();
+    });
+    assert_eq!(Arc::strong_count(&first), 2);
+    unsafe {
+        let frame = heap.frame_at(addr).unwrap();
+        let retired = frame.unpin::<dyn Send + Sync>().unwrap();
+        // The old Arc can outlive the last PTE while the next owner starts.
+        let next = Arc::new(128u64);
+        frame.pin::<dyn Send + Sync>(|| next.clone());
+        drop(retired);
+        assert_eq!(Arc::strong_count(&first), 1);
+        assert_eq!(Arc::strong_count(&next), 2);
+        drop(frame.unpin::<dyn Send + Sync>().unwrap());
+        assert_eq!(Arc::strong_count(&next), 1);
+        heap.dealloc(addr as *mut u8, layout);
+    }
+    empty(&heap);
+}
+
+#[test]
+fn concurrent_alias_removal_and_new_first_pin_release_every_owner() {
+    use std::sync::{Arc, Barrier};
+    let grant = Grant::new(1 << 20);
+    let heap = Arena::new();
+    attach(&heap, &grant);
+    let layout = Layout::from_size_align(PAGE, PAGE).unwrap();
+    let addr = unsafe { heap.alloc(layout) } as usize;
+    let owners: Vec<_> = (0..8u64).map(Arc::new).collect();
+    let start = Barrier::new(owners.len());
+    std::thread::scope(|scope| {
+        for owner in &owners {
+            scope.spawn(|| {
+                start.wait();
+                for _ in 0..20000 {
+                    let alias = heap.frame_at(addr).unwrap();
+                    // SAFETY: the test owns the page until every actor joined.
+                    unsafe {
+                        alias.pin::<dyn Send + Sync>(|| owner.clone());
+                        drop(alias.unpin::<dyn Send + Sync>());
+                    }
+                }
+            });
+        }
+    });
+    assert!(owners.iter().all(|owner| Arc::strong_count(owner) == 1));
+    let frame = heap.frame_at(addr).unwrap();
+    unsafe {
+        frame.claim_table(21);
+        frame.payload::<[usize; 3]>().write([1, 2, 3]);
+        frame.release_table();
+        frame.pin(|| owners[0].clone());
+        assert!(frame.unpin::<u64>().is_some());
+        heap.dealloc(addr as *mut u8, layout);
+    }
+    empty(&heap);
+}
+
+#[test]
+fn former_slab_padding_cannot_look_like_a_pin() {
+    use std::sync::Arc;
+    let grant = Grant::new(2 * PAGE);
+    let heap = Arena::new();
+    assert_eq!(attach(&heap, &grant), PAGE);
+    for class in 0..CLASSES {
+        let layout = class_layout(class);
+        let page = Layout::from_size_align(PAGE, PAGE).unwrap();
+        unsafe {
+            let obj = heap.alloc(layout);
+            assert!(!obj.is_null());
+            heap.dealloc(obj, layout);
+            let p = heap.alloc(page);
+            let frame = heap.frame_at(p as usize).unwrap();
+            frame.pin(|| Arc::new(class));
+            assert_eq!(*frame.unpin::<usize>().unwrap(), class);
+            heap.dealloc(p, page);
+        }
+    }
+    empty(&heap);
+}

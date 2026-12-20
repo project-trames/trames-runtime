@@ -1,6 +1,6 @@
 # 通用内核全阶段进度
 
-**R2v 已让 Guest 通过物理页号直接定位授权和页类型。下一批把叶页与子表的有效引用交给物理页及撤销协议，删除 Level.children。硬件仍依赖 View，交接性能待复验。** Runtime 与五端使用 `feat/kernelv2`。沿用 R1 的[等待](common-kernel-r1-task-waits-20261220.md)、[陷入](common-kernel-r1-accepted-entry-20261220.md)、[原 I/O](common-kernel-r1-io-20261220.md)、[现场](common-kernel-r1-registers-20261220.md)、[操作数](common-kernel-r1-operands-20261220.md)、[执行能力](common-kernel-r1-slices-20261220.md)和[配置与反查](common-kernel-r1-execution-20261220.md)。默认部署仍为 Hosted。
+**R2w 已删除 Guest 逐级页表镜像。正式与诊断输入 141/141 通过，WHPX 跨核仍偏慢。下一步让原 mm 直接提供映射与页后备，继续消除硬件对 View 的依赖。** Runtime 与五端使用 `feat/kernelv2`。沿用 R1 的[等待](common-kernel-r1-task-waits-20261220.md)、[陷入](common-kernel-r1-accepted-entry-20261220.md)、[原 I/O](common-kernel-r1-io-20261220.md)、[现场](common-kernel-r1-registers-20261220.md)、[操作数](common-kernel-r1-operands-20261220.md)、[执行能力](common-kernel-r1-slices-20261220.md)和[配置与反查](common-kernel-r1-execution-20261220.md)。默认部署仍为 Hosted。
 
 每次交接先重读[完整计划](../roadmap/common-kernel-native-execution-20261220.md)，按[阶段复审](../roadmap/common-kernel-native-execution-20261220.md#阶段复审)逐行核对。此表只保留当前结论和证据入口。历史记录由 Git 及各批报告保留。
 
@@ -10,7 +10,7 @@
 |---|---|---|---|
 | R0 · 1–3 | 已验收基本运行 | [改前版本](#版本和复现)与[正式镜像结果](common-kernel-r0-mounts-20261220.md)。双架构 no_std、Hosted 检查、HVF/KVM/WHPX 重启通过 | 后续按受影响路径回放。Windows 整包重建、完整版本矩阵归 R7 |
 | R1 · 4–5 | 任务状态已分离，硬件接口仍依赖 View | [最后调用者与十次回放](common-kernel-r1-execution-20261220.md)。硬件配置零字节，原始指令预算和普通执行签名已分离。Work 与 Cpu 仍要求执行视图 | 与 R2 一起移除硬件准入、调度和 syscall 对软件视图的依赖。父提交和新内核均曾出现长停顿 |
-| R2 · 6–8 | 原 mm 持执行域，PFN 可直接定位，镜像仍在 | [交接与撤销](common-kernel-r2-handoff-20261220.md)沿用 R2t 保护。[R2u、R2v](common-kernel-native-mm-20261220.md)分别在三后端完成 141 项。R2v 各端另测碎片和保留别名，HVF 交接有回退迹象 | 以真实 PTE 反查页引用。核对分配失败、最后访问、并发撤销和根销毁，再迁移 Work、syscall 与写入发布 |
+| R2 · 6–8 | Guest 只沿实际 PTE 查找，缺页仍经 View | [交接与撤销](common-kernel-r2-handoff-20261220.md)、[mm 执行域与 PFN](common-kernel-native-mm-20261220.md)、[实际页表、并发回收与配对值](common-kernel-pte-20261221.md)。8192 个附加共享页时堆峰值少 413056 字节。WHPX 跨核相对 R2v 为 13/18 对慢 | 收敛原 VMA、物理页后备与撤销。再解除 Work、syscall 与写入发布的 View 依赖，重测同输入交接 |
 | R3 · 9–10 | 尚未硬件直访 | [物理后备固定宽度读写](common-kernel-r1-operands-20261220.md)复用原检查和分片访问，已脱离解释器操作数表。常驻页仍需在软件中查页 | 确认对应映射寿命后接入当前 mm 的硬件访问，验证跨页、部分完成、异常恢复及远端 mm |
 | R4 · 11–13 | 结构操作计时已修正，跨核回退未解除 | [计时归属](common-kernel-r4-accounting-20261220.md)与[交接实测](common-kernel-r2-handoff-20261220.md)。R2o 在 WHPX 的 22/24 对比 R1f 慢，旧线程时钟无法比较总核时 | 先随 R2 移除调度的 View 依赖，再追踪唤醒到执行并消除普通交接的全局选择，核对公平性及身份 |
 | R5 · 14–15 | 可审查入口 | [硬件拦截记录](common-kernel-implicit-exits-20261219.md)可复用。尚未证明所有入口可省略完整保存 | 先审查编译产物。改保存策略前覆盖信号、嵌套、向量、迁移和任务隔离 |
@@ -19,11 +19,11 @@
 
 ## 最近一次全计划复审
 
-2026-12-21，上下文恢复后重读[第 0–6 节](../roadmap/common-kernel-native-execution-20261220.md)，核对 Runtime `e09e7d50`、五端配对、R2t、R2u 和 R4a。沿用阶段内编号，旧第 446 批仅有进行中记录。[R2v 物理授权、布局与原始交接样本](common-kernel-native-mm-20261220.md#r2v--物理授权和页号定位)。
+2026-12-21，上下文恢复后重读[第 0–6 节](../roadmap/common-kernel-native-execution-20261220.md)（`8fdf1474`），核对 Runtime `aa583856` 与五端引用、R2t–R2v 和 R4a。旧第 446 批只有进行中记录，继续用阶段内编号。[R2w 真实页表和全部差异](common-kernel-pte-20261221.md)。
 
-**逐项核对**　R0 保留基本启动。R1 执行域已归 mm，Work 与 Cpu 仍强制 View。R2 在分配器内完成分段定位、类型和启动回收，六种硬件入口仍要求冻结对象。R3 常驻页仍查软件翻译。R4 沿用核时归属修正，HVF 相对 R2u 两组偏慢，WHPX 跨核波动未解除。R5 保留完整现场。R6 长停顿、设备原因与实际呈现仍缺。R7 双 ABI gVisor、同机四方、五端产品和删除证明未放行，Hosted 默认保持。
+**逐项核对**　R0 基本运行保留。R1 执行域归 mm，Work 和 Cpu 仍要求 View。R2 的数据页与下级页表由真实 PTE 和撤销协议持有，分配失败和最后使用者回收已有实测。故障后备和写入登记仍走冻结层。R3 尚缺硬件用户访问与异常恢复。R4 原核时修正保留，WHPX 跨核配对偏慢且对构建敏感，等待次数与耗时相关，未证明根因。R5 保留完整保存。R6 复用固定页长停顿记录，需补设备因果与实际呈现。R7 双 ABI gVisor、原生与两种部署对照、五端产品和删除证明未放行。
 
-**下一步**　清单仍 289 项。继续第 2 步，以 PFN 和实际 PTE 接管叶页固定、分支定位和回收，删除逐级镜像。沿用 handoff、withdrawal、mappings、writes、scatter 输入，补首次分配与多别名竞争、部分失败、重用和根销毁，复查交接偏差。第 3 步迁移所有消费者，第 4 步独立构建。
+**下一步**　按第 2 步继续消除原映射和执行索引之间的重复，覆盖并发撤销、部分失败、写入、COW、文件后备及物理页重用。继而让调度和用户访问脱离 View。复用 handoff、withdrawal、mappings、writes、scatter 和三端真实运行。清单仍为 289 行，第 4 步严格归零前维持构建反例。
 
 ## 版本和复现
 

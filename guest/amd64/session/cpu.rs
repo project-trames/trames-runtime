@@ -55,6 +55,15 @@ pub const POINTER_IMPORTS: bool = false;
 // accessed bit into storage that is being retired. D is set on real stores.
 const ACCESSED: u64 = 1 << 5;
 pub const BRANCH: u64 = 7 | ACCESSED;
+pub const USER_END: u64 = 1 << 47;
+#[inline]
+pub fn descriptor_pa(word: u64, shift: u32) -> u64 {
+    // Only user 4 KiB pages and non-huge children belong to this walk.
+    // Discard NX, permissions and hardware A/D bits.
+    assert_eq!(word & 5, 5);
+    assert!(shift == 12 || word & (1 << 7) == 0);
+    word & 0x000f_ffff_ffff_f000
+}
 pub const BROADCAST_REVOKE: bool = false;
 pub const HARDWARE_DIRTY: bool = true;
 pub(crate) use trames_execution::memory::dirty::take_x86_dirty as take_dirty;

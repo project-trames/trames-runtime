@@ -3,7 +3,10 @@
 //! installation. Actual user access is a revocable per-CPU registration.
 //! No mapping reader or table loan crosses user entry or a scheduling point.
 use super::{arch, session, Page, CPUS};
-use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec::Vec};
+use alloc::{sync::Arc, vec::Vec};
+#[path = "page_table.rs"]
+mod page_table;
+use page_table::{LeafPin, Prepared, Retired, Table};
 #[path = "residency.rs"]
 mod residency;
 use core::{
@@ -14,7 +17,7 @@ use core::{
     },
 };
 pub(super) use residency::Resident;
-use residency::{Branch, Pin};
+use residency::{Link, Pin};
 use trames_memory::{
     parallel::{HardwareAdmission, MappingRead, View},
     Access, ExecutionState, HardwarePublication, HardwareStorage, HardwareUsers, HardwareWrites,
@@ -94,6 +97,9 @@ impl Space {
         va: u64,
         access: Access,
     ) -> Result<(), MemoryError> {
+        if va >= arch::USER_END {
+            return Err(MemoryError::InvalidRange);
+        }
         view.try_with_mapping_read(|read| self.install_fault(read, va, access))
             .map_err(|wait| wait.fault(va))?
     }
@@ -129,6 +135,7 @@ impl Space {
             // Competing admissions converge on its published physical bytes.
             unsafe { view.admit_hardware_page(va, access, Page::export, Page::import) }?
         };
+        Tables::validate(va, access, &grant.info)?;
         // Fault-around: speculatively collect up to 15 adjacent already-exported
         // pages within the same 2 MiB leaf table (64 KiB window) before acquiring
         // the exclusive page-table lock, cutting repeat/shared-lib #PF traps.
@@ -151,17 +158,34 @@ impl Space {
             else {
                 break;
             };
+            if Tables::validate(next, prefault_access, &extra.info).is_err() {
+                break;
+            }
             extras[extra_count] = Some((next, extra));
             extra_count += 1;
             next = next.saturating_add(4096);
         }
+        let mut prepared;
         let mut slot = self.tables.write_or_wait().map_err(busy(va))?;
-        let tables = slot.as_mut().expect("active root");
-        tables.map_batch(
+        let mut tables = slot.as_mut().expect("active root");
+        let mut level = Table::root(&tables.root).walk(va);
+        if level.shift != 12 {
+            let shift = level.shift;
+            let root = tables.root.clone();
+            drop(slot);
+            // The mapping reader excludes a root replacement. Another
+            // installer may fill the missing path while we allocate.
+            prepared = Prepared::new(root, shift)?;
+            slot = self.tables.write_or_wait().map_err(busy(va))?;
+            tables = slot.as_mut().expect("active root");
+            level = prepared.install(&tables.root, va);
+        }
+        Tables::map_batch(
+            level,
+            &mut tables.writes,
+            &tables.root.pending,
             va,
-            access,
             grant,
-            prefault_access,
             &mut extras[..extra_count],
         )
     }
@@ -189,13 +213,13 @@ impl ExecutionState for Space {
         for range in ranges {
             tables.writes.remove_range(range.clone());
         }
-        let retired = core::cell::RefCell::new(Vec::new());
+        let mut retired = Vec::new();
         let defer = !arch::BROADCAST_REVOKE && self.users.any_except(None);
-        let removed = tables.remove(ranges, defer.then_some(&retired));
+        let removed = tables.remove(ranges, defer.then_some(&mut retired));
         if !defer {
             return Ok(0.into());
         }
-        let generation = tables.root.page.generation();
+        let generation = tables.root.generation();
         drop(slot);
         if !removed {
             // Another writer may still be waiting for this same translation.
@@ -205,7 +229,7 @@ impl ExecutionState for Space {
                 wait: self.users.pending(),
             });
         }
-        let wait = self.users.withdraw(retired.into_inner());
+        let wait = self.users.withdraw(retired);
         Ok(MappingWithdrawal {
             generation: if wait.is_some() { generation } else { 0 },
             wait,
@@ -224,7 +248,7 @@ impl ExecutionState for Space {
     fn harvest_hardware_writes(&self, mark: &mut dyn FnMut(u64)) {
         self.joined(|tables| {
             // A dormant root may still describe an older mapping generation.
-            if tables.root.page.pending.swap(false, Relaxed) {
+            if tables.root.pending.swap(false, Relaxed) {
                 tables.harvest(mark);
             }
         });
@@ -239,7 +263,7 @@ impl ExecutionState for Space {
         let old = slot.take();
         drop(slot);
         if let Some(tables) = old {
-            assert!(!tables.root.page.pending.load(Relaxed));
+            assert!(!tables.root.pending.load(Relaxed));
             drop(tables);
         }
         true
@@ -248,171 +272,14 @@ impl ExecutionState for Space {
         self.joined(|tables| {
             // Sleeping CPUs may not reenter for a long time. Return their
             // pins now, but leave version and publication validation intact.
-            assert!(!tables.root.page.pending.load(Relaxed));
+            assert!(!tables.root.pending.load(Relaxed));
             tables.withdraw(core::iter::once(range.clone()));
         });
     }
 }
-// The sparse index owns the populated descriptors. The root alone has a
-// lifetime beyond its mm. Never retain user storage in a dormant CPU token.
-trait PageOwner {
-    fn frame(&self) -> &Page;
-}
-impl PageOwner for Arc<Pin> {
-    fn frame(&self) -> &Page {
-        &self.page
-    }
-}
-impl PageOwner for Box<Branch> {
-    fn frame(&self) -> &Page {
-        &self.page
-    }
-}
-
-struct Level<T, const SHIFT: u32, P = Box<Branch>> {
-    page: P,
-    children: BTreeMap<u64, T>,
-}
-impl<T, const SHIFT: u32, P: PageOwner> Level<T, SHIFT, P> {
-    fn slot(&self, va: u64) -> *mut u64 {
-        self.page
-            .frame()
-            .pointer()
-            .cast::<u64>()
-            .wrapping_add(((va >> SHIFT) & 511) as usize)
-    }
-    fn keys(range: &Range<u64>) -> core::ops::RangeInclusive<u64> {
-        debug_assert!(!range.is_empty());
-        (range.start >> SHIFT)..=((range.end - 1) >> SHIFT)
-    }
-}
-impl<T, const SHIFT: u32, const NEXT: u32, P: PageOwner> Level<Level<T, NEXT>, SHIFT, P> {
-    fn descend(&mut self, pin: &Pin, va: u64) -> Result<&mut Level<T, NEXT>, MemoryError> {
-        use alloc::collections::btree_map::Entry;
-        let slot = self.slot(va);
-        match self.children.entry(va >> SHIFT) {
-            Entry::Occupied(entry) => Ok(entry.into_mut()),
-            Entry::Vacant(entry) => {
-                let next = entry.insert(Level {
-                    page: pin.branch(NEXT)?,
-                    children: BTreeMap::new(),
-                });
-                // SAFETY: only this writer installs a branch. Publish the
-                // initialized, pinned zero page before a peer can walk it.
-                unsafe { &*slot.cast::<core::sync::atomic::AtomicU64>() }.store(
-                    next.page.frame().physical_address() | arch::BRANCH,
-                    core::sync::atomic::Ordering::Release,
-                );
-                Ok(next)
-            }
-        }
-    }
-}
-
-// A branch must not reenter the same-level cache while any CPU could
-// follow it from an obsolete parent. Once old *users* have left, Pin still
-// delays reuse outside this root until dormant translations have flushed.
-enum Retired {
-    Data {
-        _storage: Arc<dyn HardwareStorage>,
-    },
-    Branch {
-        pin: Arc<Pin>,
-        page: Option<Box<Branch>>,
-        shift: u32,
-    },
-}
-impl Drop for Retired {
-    fn drop(&mut self) {
-        if let Self::Branch { pin, page, shift } = self {
-            pin.retire(page.take().unwrap(), *shift);
-        }
-    }
-}
-
-struct Retirement<'a> {
-    pin: &'a Arc<Pin>,
-    held: Option<&'a core::cell::RefCell<Vec<Retired>>>,
-}
-
-// Break populated descriptors, publish a hardware barrier, then return
-// pins to their owner or transfer them into a pending acknowledgement.
-trait Revoke {
-    fn clear(&self, ranges: &[Range<u64>], changed: &mut bool) -> bool;
-    fn prune(&mut self, range: &Range<u64>, retirement: &Retirement<'_>) -> bool;
-    fn retire(self, retirement: &Retirement<'_>);
-}
-impl Revoke for Arc<dyn HardwareStorage> {
-    fn clear(&self, _: &[Range<u64>], _: &mut bool) -> bool {
-        true
-    }
-    fn prune(&mut self, _: &Range<u64>, _: &Retirement<'_>) -> bool {
-        true
-    }
-    fn retire(self, retirement: &Retirement<'_>) {
-        if let Some(held) = retirement.held {
-            held.borrow_mut().push(Retired::Data { _storage: self });
-        }
-    }
-}
-impl<T: Revoke, const SHIFT: u32, P: PageOwner> Level<T, SHIFT, P> {
-    fn clear_entries(&self, ranges: &[Range<u64>], changed: &mut bool) -> bool {
-        let mut remaining = self.children.len();
-        // Source and destination can be the last two leaves in one branch.
-        // Count both before deciding whether to break its parent descriptor.
-        // Keys are full virtual page numbers, so a child can filter the same
-        // two intervals without walking the mappings in between.
-        for (i, range) in ranges.iter().enumerate() {
-            for (&key, child) in self.children.range(Self::keys(range)) {
-                if ranges[..i].iter().any(|r| Self::keys(r).contains(&key)) {
-                    continue;
-                }
-                if child.clear(ranges, changed) {
-                    // SAFETY: the mm writer excludes concurrent installers.
-                    // Retain physical owners through the last old access.
-                    let slot = self.slot(key << SHIFT);
-                    unsafe { &*slot.cast::<core::sync::atomic::AtomicU64>() }.store(0, Relaxed);
-                    *changed = true;
-                    remaining -= 1;
-                }
-            }
-        }
-        remaining == 0
-    }
-    fn prune_entries(&mut self, range: &Range<u64>, retirement: &Retirement<'_>) -> bool {
-        for (_, child) in self
-            .children
-            .extract_if(Self::keys(range), |_, child| child.prune(range, retirement))
-        {
-            child.retire(retirement);
-        }
-        self.children.is_empty()
-    }
-}
-impl<T: Revoke, const SHIFT: u32> Revoke for Level<T, SHIFT> {
-    fn clear(&self, ranges: &[Range<u64>], changed: &mut bool) -> bool {
-        self.clear_entries(ranges, changed)
-    }
-    fn prune(&mut self, range: &Range<u64>, retirement: &Retirement<'_>) -> bool {
-        self.prune_entries(range, retirement)
-    }
-    fn retire(self, retirement: &Retirement<'_>) {
-        if let Some(held) = retirement.held {
-            held.borrow_mut().push(Retired::Branch {
-                pin: retirement.pin.clone(),
-                page: Some(self.page),
-                shift: SHIFT,
-            });
-        } else {
-            retirement.pin.retire(self.page, SHIFT);
-        }
-    }
-}
-type Leaves = Level<Arc<dyn HardwareStorage>, 12>;
-type Root = Level<Level<Level<Leaves, 21>, 30>, 39, Arc<Pin>>;
 
 pub(crate) struct Tables {
-    root: Root,
+    root: Arc<Pin>,
     writes: HardwareWrites,
     admission: Arc<Gate<false>>,
     version: u64,
@@ -420,12 +287,8 @@ pub(crate) struct Tables {
 }
 impl Tables {
     fn new(view: &MappingRead<'_>) -> Result<Self, MemoryError> {
-        let root = Root {
-            page: Pin::new()?,
-            children: BTreeMap::new(),
-        };
         Ok(Self {
-            root,
+            root: Pin::new()?,
             writes: HardwareWrites::with_dirty_tracking(),
             admission: view.admission(),
             version: view.hardware_view_version().0,
@@ -449,14 +312,9 @@ impl Tables {
                     mark(va)
                 }
             };
-            let leaves = self
-                .root
-                .children
-                .get(&(base >> 39))
-                .and_then(|l| l.children.get(&(base >> 30)))
-                .and_then(|l| l.children.get(&(base >> 21)))
-                .expect("tracked writer has a retained leaf table");
-            let page = leaves.page.frame().pointer().cast::<AtomicU64>();
+            let leaves = Table::root(&self.root).walk(base);
+            assert_eq!(leaves.shift, 12, "tracked writer has a retained leaf table");
+            let page = leaves.page.pointer().cast::<AtomicU64>();
             changed |= trames_execution::memory::dirty::harvest_chunk(
                 base,
                 mask,
@@ -469,23 +327,16 @@ impl Tables {
             );
         }
         if changed {
-            self.root.page.revoke();
+            self.root.revoke();
         }
     }
-    fn remove(
-        &mut self,
-        ranges: &[Range<u64>],
-        held: Option<&core::cell::RefCell<Vec<Retired>>>,
-    ) -> bool {
+    fn remove(&mut self, ranges: &[Range<u64>], mut held: Option<&mut Vec<Retired>>) -> bool {
+        let root = Table::root(&self.root);
         let mut changed = false;
-        self.root.clear_entries(ranges, &mut changed);
+        root.clear(0, ranges, &mut changed);
         if changed {
-            self.root.page.revoke();
-            let root = self.root.page.clone();
-            for range in ranges {
-                self.root
-                    .prune_entries(range, &Retirement { pin: &root, held });
-            }
+            self.root.revoke();
+            root.prune(0, ranges, &self.root, &mut held);
         }
         changed
     }
@@ -518,110 +369,105 @@ impl Tables {
     // Only the faulting CPU can be attached. Keep all ancestor pages
     // intact as the root is live. Reclaim empty branches at the next join.
     fn clear_fork(&mut self, base: u64) {
-        let Some(leaves) = self
-            .root
-            .children
-            .get_mut(&(base >> 39))
-            .and_then(|level| level.children.get_mut(&(base >> 30)))
-            .and_then(|level| level.children.get_mut(&(base >> 21)))
-        else {
+        let leaves = Table::root(&self.root).walk(base);
+        if leaves.shift != 12 {
             return;
-        };
-        if let Some(old) = leaves.children.remove(&(base >> 12)) {
+        }
+        let slot = leaves.slot(base);
+        let word = slot.load(Relaxed);
+        if word != 0 {
+            let old = LeafPin(arch::descriptor_pa(word, 12));
             // SAFETY: split holds exclusive mapping admission until return.
-            unsafe { Self::install(leaves.slot(base), base, 0, false) };
+            unsafe { Self::install(slot.as_ptr(), base, 0, false) };
+            leaves.decrement();
             // install(0) has invalidated the faulting CPU. An architecture
             // without broadcast must also retire dormant translations here.
             if !arch::BROADCAST_REVOKE {
-                self.root.page.revoke();
+                self.root.revoke();
             }
             self.writes.replace(base, None);
             drop(old);
         }
     }
 
-    fn map_in_leaves(
-        leaves: &mut Leaves,
-        writes: &mut HardwareWrites,
-        pending: &AtomicBool,
+    // Validate the primary access before reserving or linking any
+    // missing levels. A speculative neighbor may be skipped independently.
+    fn validate(
         va: u64,
         access: Access,
-        grant: HardwareAdmission,
-        skip_mapped: bool,
+        info: &trames_memory::HardwarePageInfo,
     ) -> Result<(), MemoryError> {
-        let p = grant.info.permissions;
-        if (!p.read && !p.execute) || (access == Access::Write && !grant.info.writable) {
+        let p = info.permissions;
+        if (!p.read && !p.execute) || (access == Access::Write && !info.writable) {
             return Err(MemoryError::Permission {
                 address: va,
                 access,
             });
         }
-        let key = va >> 12;
+        Ok(())
+    }
+
+    fn map_in_leaves(
+        leaves: Table<'_>,
+        writes: &mut HardwareWrites,
+        pending: &AtomicBool,
+        va: u64,
+        grant: HardwareAdmission,
+        skip_mapped: bool,
+    ) -> Result<(), MemoryError> {
+        let p = grant.info.permissions;
         let slot = leaves.slot(va);
-        if let Some(old) = leaves.children.get(&key) {
+        let old = slot.load(Relaxed);
+        let pa = grant.owner.physical_address();
+        if old != 0 {
             if skip_mapped {
                 return Ok(());
             }
             // No address replacement is legal under concurrent mapping
             // readers. Only a write promotion may change a live descriptor.
             // In particular, a late read fault cannot undo a peer's store.
-            assert_eq!(old.physical_address(), grant.owner.physical_address());
+            assert_eq!(arch::descriptor_pa(old, 12), pa);
             // SAFETY: the leaf table is pinned and writers are serialized.
-            if !grant.info.writable || unsafe { Self::writable(slot) } {
+            if !grant.info.writable || unsafe { Self::writable(slot.as_ptr()) } {
                 arch::refresh(va);
                 return Ok(());
             }
         }
-        let leaf = Self::leaf(
-            grant.owner.physical_address(),
-            p.read,
-            grant.info.writable,
-            p.execute,
-        );
+        let leaf = Self::leaf(pa, p.read, grant.info.writable, p.execute);
+        let frame = if old == 0 {
+            let frame = session::ram::descriptor(pa).ok_or(MemoryError::InvalidRange)?;
+            assert!(frame.table_shift().is_none());
+            Some(frame)
+        } else {
+            None
+        };
         if !arch::HARDWARE_DIRTY && grant.write.as_ref().is_some_and(|w| w.needs_publication()) {
             pending.store(true, Relaxed);
         }
         writes.replace(va & !4095, grant.write);
-        leaves.children.entry(key).or_insert(grant.owner);
+        if let Some(frame) = frame {
+            // SAFETY: the grant pins this page. Each new PTE contributes
+            // one pin. Promotions retain the original pin.
+            unsafe { frame.pin(|| grant.owner) };
+            leaves.increment();
+        }
         // SAFETY: physical pin and writer membership precede permission.
-        unsafe { Self::install(slot, va, leaf, p.execute) };
+        unsafe { Self::install(slot.as_ptr(), va, leaf, p.execute) };
         Ok(())
     }
 
     fn map_batch(
-        &mut self,
+        leaves: Table<'_>,
+        writes: &mut HardwareWrites,
+        pending: &AtomicBool,
         va: u64,
-        access: Access,
         grant: HardwareAdmission,
-        prefault_access: Access,
         extras: &mut [Option<(u64, HardwareAdmission)>],
     ) -> Result<(), MemoryError> {
-        let pin = self.root.page.clone();
-        let leaves = self
-            .root
-            .descend(&pin, va)?
-            .descend(&pin, va)?
-            .descend(&pin, va)?;
-        Self::map_in_leaves(
-            leaves,
-            &mut self.writes,
-            &pin.pending,
-            va,
-            access,
-            grant,
-            false,
-        )?;
+        Self::map_in_leaves(leaves, writes, pending, va, grant, false)?;
         for item in extras.iter_mut() {
             if let Some((next, extra)) = item.take() {
-                let _ = Self::map_in_leaves(
-                    leaves,
-                    &mut self.writes,
-                    &pin.pending,
-                    next,
-                    prefault_access,
-                    extra,
-                    true,
-                );
+                let _ = Self::map_in_leaves(leaves, writes, pending, next, extra, true);
             }
         }
         Ok(())
@@ -633,9 +479,7 @@ impl Drop for Tables {
         // Dormant CPUs hold only the physical root, never the mm. Leave the
         // supervisor half intact and break the user half before returning
         // any subordinate storage, including on failed full revalidation.
-        if Arc::strong_count(&self.root.page) != 1 {
-            self.remove(&[0..u64::MAX], None);
-        }
+        self.remove(&[0..arch::USER_END], None);
     }
 }
 
@@ -779,3 +623,9 @@ impl Active {
         Ok(())
     }
 }
+
+#[cfg(session_scatter_probe)]
+#[path = "user_table_probe.rs"]
+mod user_table_probe;
+#[cfg(session_scatter_probe)]
+pub(crate) use user_table_probe::probe_user_tables;

@@ -130,8 +130,34 @@ pub(crate) fn run(cpu: usize) {
         assert_eq!(mapped, unmapped);
         assert_eq!(pool.reserved.load(Relaxed), (prefix + tables) * PAGE);
         assert_eq!(HEAP.used.load(Relaxed), 0);
+        crate::cpu::probe_user_tables(with_pressure);
+        drain_local();
+        assert_eq!(HEAP.used.load(Relaxed), 0);
+        assert_eq!(pool.reserved.load(Relaxed), (prefix + tables) * PAGE);
     }
     rendezvous(cpu, 35);
+}
+
+// All other CPUs remain at the test barrier. Leave exactly n real
+// whole pages in the allocator, using the real page table allocation path.
+fn with_pressure(remaining: usize, probe: &mut dyn FnMut()) {
+    let pool = HEAP.pools().next().unwrap();
+    let mut held = alloc::vec::Vec::with_capacity(pool.pages);
+    drain_local();
+    let initial = pool.reserved.load(Relaxed);
+    let free = pool.pages - initial / PAGE;
+    for _ in remaining..free {
+        held.push(pool.single(true).unwrap());
+    }
+    let before = pool.reserved.load(Relaxed);
+    assert_eq!(before + remaining * PAGE, pool.pages * PAGE);
+    probe();
+    drain_local();
+    assert_eq!(pool.reserved.load(Relaxed), before);
+    for page in held {
+        pool.release(page, 1);
+    }
+    // The holder list itself has just gone back to the allocator.
 }
 
 /// Remove a real, accessed supervisor alias while a user root is retained.
