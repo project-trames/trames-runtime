@@ -926,8 +926,8 @@ impl Memory {
     ) {
         let mut template = Backed::new(source, shared, start);
         template.template = true;
-        self.anonymous.update_templates(start, end, |r| {
-            let page = Arc::make_mut(&mut r.page);
+        self.anonymous.update_templates(start, end, |_, r| {
+            let page = &mut r.page;
             page.backing = Some(template.clone());
             if let Some(id) = mapping {
                 page.mapping = id;
@@ -1147,27 +1147,23 @@ impl Memory {
             return shared.borrow().resident(address, len);
         }
         let end = Self::mapping_end(address, len)?;
-        self.check_mapped_range(address, end)?;
-        let mut pages = vec![0; ((end - address) / PAGE_SIZE) as usize];
-        for (base, range) in self.anonymous.overlapping(address, end) {
-            let lo = base.max(address);
-            let hi = range.end.min(end);
-            let first = ((lo - address) / PAGE_SIZE) as usize;
-            range.store.residency(
-                lo,
-                &mut pages[first..first + ((hi - lo) / PAGE_SIZE) as usize],
-            )?;
-        }
-        for (&base, &frame) in self.pages.range(address..end) {
-            let page = self.frames[frame].as_ref().expect("page");
-            pages[((base - address) / PAGE_SIZE) as usize] = if page.check_backing(base).is_ok() {
-                page.charge
-                    .pte_present(page.bytes.shared().map(Arc::as_ref))?
-            } else {
-                0
-            };
-        }
-        Ok(pages)
+        let layout = self.region_layout.read().index.clone();
+        anonymous::resident(
+            &self.anonymous.ranges,
+            &layout,
+            &self.pages,
+            address,
+            end,
+            |base, frame| {
+                let page = self.frames[frame].as_ref().expect("page");
+                if page.check_backing(base).is_ok() {
+                    page.charge
+                        .pte_present(page.bytes.shared().map(Arc::as_ref))
+                } else {
+                    Ok(0)
+                }
+            },
+        )
     }
     pub fn discard(&mut self, address: u64, len: u64) -> Result<(), MemoryError> {
         if let Some(shared) = &self.shared {
@@ -1191,29 +1187,11 @@ impl Memory {
         self.retire_sparse(address, end);
         self.retire_anonymous_range(address, end);
         self.advance_code_revision();
-        let ranges: Vec<_> = self
-            .anonymous
-            .overlapping(address, end)
-            .into_iter()
-            .map(|(a, r)| {
-                (
-                    a.max(address),
-                    r.end.min(end),
-                    (*r.page).clone(),
-                    r.writable_aliases,
-                )
-            })
-            .collect();
-        self.anonymous.remove(address, end);
-        for (a, b, mut page, prior_writes) in ranges {
-            page.instruction_revision = self.code_revision;
-            self.anonymous.insert_with_aliases(
-                a,
-                b,
-                Arc::new(page),
-                crate::anonymous::Store::new(self.account.clone()),
-                prior_writes,
-            );
+        for (a, mut r) in self.anonymous.extract(address, end) {
+            let template = Arc::make_mut(&mut r.template);
+            template.page.instruction_revision = self.code_revision;
+            template.store = anonymous::Store::new(self.account.clone());
+            self.anonymous.insert_template(a, r.end, r.template);
         }
         self.note_anonymous_change(address, end);
         for (&base, &frame) in self.pages.range(address..end) {
@@ -1256,7 +1234,7 @@ impl Memory {
         if let Some(mm) = &self.shared {
             return mm.borrow().validate_alias_source(address);
         }
-        if self.reserved_end(address).is_some() {
+        if self.is_reserved(address & !(PAGE_SIZE - 1), PAGE_SIZE) {
             return Err(MemoryError::InvalidRange);
         }
         self.alias_source(address).map(|_| ())
@@ -1447,11 +1425,9 @@ impl Memory {
             .as_ref()
             .is_some_and(parallel::SnapshotCache::hardware)
             && self.pages.range(old..old_end).next().is_none()
-            && self
-                .anonymous
-                .overlapping(old, old_end)
-                .iter()
-                .all(|(_, r)| r.page.backing.is_none() && !r.page.permissions.execute);
+            && self.anonymous.overlapping(old, old_end).all(|(_, r)| {
+                r.template.page.backing.is_none() && !r.template.page.permissions.execute
+            });
         if !sparse_private {
             self.adopt_anonymous();
         }
@@ -1470,16 +1446,15 @@ impl Memory {
                     || p.permissions != first.permissions
                     || p.mapping != first.mapping
             };
-            if self.reservation_overlaps(old, old_end)
+            if self.unbacked_intervals(old, old_end).next().is_some()
+                || self
+                    .anonymous
+                    .overlapping(old, old_end)
+                    .any(|(_, r)| mismatched(&r.template.page))
                 || self
                     .pages
                     .range(old..old_end)
                     .any(|(_, &i)| mismatched(self.frames[i].as_ref().unwrap()))
-                || self
-                    .anonymous
-                    .overlapping(old, old_end)
-                    .iter()
-                    .any(|(_, r)| mismatched(&r.page))
             {
                 return Err(MemoryError::BackingIo(14));
             }
@@ -1520,12 +1495,12 @@ impl Memory {
                     Some(first.mapping),
                 );
             } else {
-                self.anonymous.update_templates(new, new_end, |r| {
+                self.anonymous.update_templates(new, new_end, |end, r| {
                     if let Some(store) = &relocated {
-                        debug_assert_eq!(r.end, new_end);
+                        debug_assert_eq!(end, new_end);
                         r.store = store.clone();
                     }
-                    Arc::make_mut(&mut r.page).mapping = first.mapping;
+                    r.page.mapping = first.mapping;
                 });
             }
             for (base, mut page) in pages {

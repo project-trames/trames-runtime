@@ -32,7 +32,7 @@ enum {
     nr_211 = 46, nr_212 = 47, // sendmsg, recvmsg
     nr_219 = 250, // keyctl
     nr_214 = 12, nr_215 = 11, nr_216 = 25, // brk, munmap, mremap
-    nr_220 = 56, nr_222 = 9, nr_226 = 10, nr_233 = 28,
+    nr_220 = 56, nr_222 = 9, nr_226 = 10, nr_232 = 27, nr_233 = 28,
     nr_221 = 59, nr_274 = 314, nr_275 = 315, // execve, sched_setattr, sched_getattr
     nr_260 = 61, nr_261 = 302, nr_278 = 318, nr_279 = 319, // wait4, prlimit64, getrandom, memfd_create
     nr_425 = 425, nr_426 = 426, nr_427 = 427, nr_435 = 435, nr_437 = 437,

@@ -408,11 +408,6 @@ impl View {
                 self.install_translation(entry);
                 return Ok(frame);
             }
-            // A live anonymous addition may commit an old PROT_NONE snapshot
-            // reservation. Only an actual anonymous miss consults that snapshot.
-            if self.snapshot.reservations.read().contains(address) {
-                return Err(MemoryError::Permission { address, access });
-            }
             if let Some(policy) = &self.stack_limits {
                 return Err(self.snapshot.anonymous.report.stack_fault(address, policy));
             }
@@ -1279,17 +1274,12 @@ impl CpuMemory for View {
     fn mapped_at_or_after(&self, address: u64) -> bool {
         let address = address & 0x00ff_ffff_ffff_ffff;
         self.snapshot
-            .pages
-            .last_key_value()
-            .is_some_and(|(&base, _)| address < base + PAGE_SIZE)
-            || self
-                .snapshot
-                .reservations
-                .read()
-                .spans()
-                .last_key_value()
-                .is_some_and(|(_, &end)| address < end)
-            || self.snapshot.anonymous.mapped_at_or_after(address)
+            .anonymous
+            .index()
+            .read()
+            .layout
+            .bounds()
+            .is_some_and(|(_, end)| address < end)
     }
     fn async_faults_possible(&self) -> bool {
         self.snapshot.async_sources || self.snapshot.account.copy_may_wait()
@@ -1414,10 +1404,12 @@ impl CpuMemory for View {
         Memory::end(address, 1)?;
         if self
             .snapshot
-            .pages
-            .contains_key(&(address & !(PAGE_SIZE - 1)))
-            || self.snapshot.anonymous.overlaps(address, address + 1)
-            || self.snapshot.reservations.read().contains(address)
+            .anonymous
+            .index()
+            .read()
+            .layout
+            .at(address)
+            .is_some()
         {
             Ok(())
         } else {

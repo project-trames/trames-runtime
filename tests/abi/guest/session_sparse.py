@@ -18,11 +18,11 @@ CASES = ((1, 256, 0), (64, 256, 0), (512, 256, 0), (2048, 256, 0),
          (512, 262144, 0), (512, 256, 64), (512, 256, 512))
 
 
-def probes(work, amd64):
+def probes(work, amd64, reserved=False):
     elf, = build_probes(work, amd64, ('session_sparse',))
     body = elf.read_bytes()
     for case in CASES:
-        yield case, configure(body, b'VMAscale', *case)
+        yield case, configure(body, b'VMAscale', *case, int(reserved))
 
 
 def verify(case, code, payload, err):
@@ -50,12 +50,14 @@ def main():
     parser.add_argument('--kernel', type=Path, action='append', required=True)
     parser.add_argument('--monitor', type=Path, required=True)
     parser.add_argument('--amd64', action='store_true')
+    parser.add_argument('--reserved', action='store_true',
+                        help='start with PROT_NONE and enable just the pages under test')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         ids = [hashlib.sha256(kernel.read_bytes()).hexdigest() for kernel in args.kernel]
         print('kernel elf mappings pages touched ram heap reserved peak')
-        for case, elf in probes(work, args.amd64):
+        for case, elf in probes(work, args.amd64, args.reserved):
             digest = hashlib.sha256(elf).hexdigest()
             for kernel, version in zip(args.kernel, ids):
                 data = run(work, kernel, args.monitor, case, elf)

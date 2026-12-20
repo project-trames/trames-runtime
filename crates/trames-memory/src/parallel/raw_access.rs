@@ -202,6 +202,7 @@ mod tests {
             .containing(0x10000)
             .unwrap()
             .1
+            .template
             .store
             .get(0x10000);
         m

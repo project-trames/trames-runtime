@@ -49,7 +49,7 @@ fn fork_bytes(parent: &Memory) -> Arc<PageBytes> {
 
 fn adopt_bytes(bytes: Arc<PageBytes>) -> Memory {
     let mut memory = Memory::default();
-    let mut page = (*memory.anonymous_page(Permissions::RW)).clone();
+    let mut page = memory.anonymous_page(Permissions::RW);
     page.bytes = bytes;
     page.charge.ensure().unwrap();
     memory.insert_owned_page(BASE, page);

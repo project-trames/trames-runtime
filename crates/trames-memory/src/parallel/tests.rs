@@ -804,7 +804,14 @@ fn raw_epoch_promotes_logical_zeros_without_charging_or_retaining_zero_byte_loan
     memory.map(base, 256 * PAGE_SIZE, Permissions::RW).unwrap();
     // Exercise an actual unmaterialized zero even when the default-feature
     // build would otherwise select an eagerly initialized software MMU slot.
-    memory.anonymous.containing(base).unwrap().1.store.get(base);
+    memory
+        .anonymous
+        .containing(base)
+        .unwrap()
+        .1
+        .template
+        .store
+        .get(base);
     let mut a = memory.parallel_view(&mut Default::default()).unwrap();
     let mut b = a.clone();
     a.read_array::<8>(base).unwrap();

@@ -555,7 +555,6 @@ pub(super) struct Snapshot {
     // One bit per virtual frame, independent of the physical dirty fragments.
     // Workers mark reached frames; only the joined coordinator clears bits.
     dirty_pages: Arc<DirtyPages>,
-    reservations: trames_shared::state::SingleWriter<vma_policy::Ranges>,
     code_epoch: Arc<AtomicU64>,
     tlb_epoch: AtomicU64,
     mapping: mapping::Publication,

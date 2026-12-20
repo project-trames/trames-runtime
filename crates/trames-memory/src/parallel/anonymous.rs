@@ -2,7 +2,7 @@
 //! Per-execution frame cache over the original mm's immutable VMA root.
 //! Splits and merges do not duplicate the cache or create another range tree.
 use super::*;
-use crate::anonymous::{Mappings, Range, Shards};
+use crate::anonymous::{spans, Layout, Mappings, Range, Shards};
 use trames_shared::{intervals::Index as Table, state::Catalog};
 
 fn shard(base: u64) -> usize {
@@ -39,6 +39,7 @@ impl Anonymous {
     pub(super) fn replace_live(
         &self,
         current: &mut crate::anonymous::Anonymous,
+        layout: &Layout,
         changes: &[core::ops::Range<u64>],
         preserve_frames: bool,
     ) -> Vec<mapping::Owner> {
@@ -61,7 +62,8 @@ impl Anonymous {
                 for frame in removed {
                     if preserve_frames {
                         if let Some((_, range)) = current.containing(frame.base) {
-                            let next = Arc::new(frame.with_permissions(range.page.permissions));
+                            let next =
+                                Arc::new(frame.with_permissions(range.template.page.permissions));
                             let prior =
                                 pages.edit(|frames| frames.insert(frame.base, next.clone()));
                             debug_assert!(prior.is_none());
@@ -71,7 +73,7 @@ impl Anonymous {
                 }
             }
         }
-        current.publish(&self.mappings);
+        current.publish(&self.mappings, layout);
         retired
     }
 
@@ -140,12 +142,6 @@ impl Anonymous {
         self.cpu
             .page(frame.base, frame.bytes.mutable()?, frame.permissions)
     }
-    pub(super) fn mapped_at_or_after(&self, address: u64) -> bool {
-        self.mappings
-            .read()
-            .last_key_value()
-            .is_some_and(|(_, r)| address < r.end)
-    }
     pub(super) fn freeze(
         memory: &mut Memory,
         epoch: Arc<AtomicU64>,
@@ -158,7 +154,7 @@ impl Anonymous {
             report: memory.memory_report(),
             #[cfg(feature = "native-code")]
             cpu: mmu::Lazy::default(),
-            mappings: memory.anonymous.observe(),
+            mappings: memory.anonymous.observe(&memory.region_layout),
             pages: Default::default(),
             code_epoch: epoch,
             hardware,
@@ -174,6 +170,7 @@ impl Anonymous {
     pub(super) fn refresh(
         &mut self,
         current: &mut crate::anonymous::Anonymous,
+        layout: &Layout,
         changes: &[core::ops::Range<u64>],
     ) {
         // Joined mapping refresh invalidates backend admission. Its next full
@@ -182,7 +179,7 @@ impl Anonymous {
         self.prune_against(current, changes);
         #[cfg(feature = "native-code")]
         self.cpu.prune();
-        current.publish(&self.mappings);
+        current.publish(&self.mappings, layout);
     }
     pub(super) fn hardware_block_range(
         &self,
@@ -190,13 +187,13 @@ impl Anonymous {
         len: usize,
     ) -> Option<Arc<dyn crate::HardwareRange>> {
         let r = self.range(base)?;
-        if r.page.backing.is_some()
+        if r.template.page.backing.is_some()
             || base.checked_add(len as u64)? > r.end
-            || r.page.permissions != Permissions::RW
+            || r.template.page.permissions != Permissions::RW
         {
             return None;
         }
-        r.store.hardware_block_range(base, len)
+        r.template.store.hardware_block_range(base, len)
     }
     pub(super) fn export_range(
         &self,
@@ -208,14 +205,14 @@ impl Anonymous {
         let Some(r) = self.range(base) else {
             return Ok(None);
         };
-        if r.page.backing.is_some()
+        if r.template.page.backing.is_some()
             || base.checked_add(len as u64).is_none_or(|end| end > r.end)
-            || r.page.permissions != Permissions::RW
+            || r.template.page.permissions != Permissions::RW
             || access == Access::Execute
         {
             return Ok(None);
         }
-        let result = r.store.export_range(base, len, allocate)?;
+        let result = r.template.store.export_range(base, len, allocate)?;
         if result.is_some() {
             self.ensure_chunk(base);
         }
@@ -240,7 +237,7 @@ impl Anonymous {
         if self.chunks.inspect(Table::is_empty) {
             return;
         }
-        let live = self.mappings.read().clone();
+        let live = self.mappings.read().ranges.clone();
         self.chunks.edit(|chunks| {
             for range in ranges {
                 let first = range.start / crate::HARDWARE_MAPPING_CHUNK_SIZE;
@@ -249,11 +246,7 @@ impl Anonymous {
                 for key in keys {
                     let start = key * crate::HARDWARE_MAPPING_CHUNK_SIZE;
                     let end = start + crate::HARDWARE_MAPPING_CHUNK_SIZE;
-                    if live
-                        .range(..end)
-                        .next_back()
-                        .is_some_and(|(_, r)| r.end > start)
-                    {
+                    if spans(&live, start, end).next().is_some() {
                         chunks.insert(key, generation);
                     } else {
                         chunks.remove(&key);
@@ -282,11 +275,11 @@ impl Anonymous {
                         #[cfg(test)]
                         crate::anonymous::note_prune_visit();
                         let keep = current.containing(base).is_some_and(|(_, r)| {
-                            frame.permissions == r.page.permissions
-                                && frame.code_revision == r.page.instruction_revision
-                                && self
-                                    .range(base)
-                                    .is_some_and(|before| Arc::ptr_eq(&before.store, &r.store))
+                            frame.permissions == r.template.page.permissions
+                                && frame.code_revision == r.template.page.instruction_revision
+                                && self.range(base).is_some_and(|before| {
+                                    Arc::ptr_eq(&before.template.store, &r.template.store)
+                                })
                         });
                         (!keep).then_some(base)
                     })
@@ -309,48 +302,17 @@ impl Anonymous {
         }
     }
     fn range_entry(&self, address: u64) -> Option<(u64, Range)> {
-        self.mappings.containing(address)
+        self.mappings.lookup(address)
     }
     fn range(&self, address: u64) -> Option<Range> {
         self.range_entry(address).map(|(_, r)| r)
     }
     pub(super) fn next_mapped_range(&self, start: u64, end: u64) -> Option<core::ops::Range<u64>> {
-        let ranges = self.mappings.read();
-        ranges
-            .range(..=start)
-            .next_back()
-            .filter(|(_, r)| start < r.end)
-            .or_else(|| ranges.range(start..end).next())
-            .map(|(&base, r)| base.max(start)..r.end.min(end))
-    }
-    pub(super) fn mapped_end(&self, address: u64) -> Option<u64> {
-        Some(self.range(address)?.end)
-    }
-    pub(super) fn residency(&self, address: u64, pages: &mut [u8]) -> Result<(), MemoryError> {
-        let end = address + pages.len() as u64 * PAGE_SIZE;
-        let mut at = address;
-        while at < end {
-            if let Some(range) = self.range(at) {
-                let hi = end.min(range.end);
-                let indices =
-                    ((at - address) / PAGE_SIZE) as usize..((hi - address) / PAGE_SIZE) as usize;
-                range.store.residency(at, &mut pages[indices])?;
-                at = hi;
-            } else {
-                // Explicit frames and PROT_NONE reservations are handled by the
-                // caller. Skip to the next extent in the execution index.
-                at = self
-                    .mappings
-                    .read()
-                    .range(at..end)
-                    .next()
-                    .map_or(end, |(&base, _)| base);
-            }
-        }
-        Ok(())
-    }
-    pub(super) fn overlaps(&self, start: u64, end: u64) -> bool {
-        self.mappings.overlaps(start, end)
+        let roots = self.mappings.read();
+        let next = spans(&roots.ranges, start, end)
+            .next()
+            .map(|(base, r)| base.max(start)..r.end.min(end));
+        next
     }
     pub(super) fn retained(&self, mm: &Mm, address: u64) -> Option<Arc<Frame>> {
         let range = self.range(address)?;
@@ -360,15 +322,16 @@ impl Anonymous {
         if let Some(frame) = self.cached(address) {
             return Some(frame);
         }
-        let resident = range.store.lookup(address)?;
+        let resident = range.template.store.lookup(address)?;
         if !resident.charge.resident() || resident.bytes.retained_hardware().is_none() {
             return None;
         }
         let _scope = mm.admission.enter()?;
         let current = self.range(address)?;
-        if !Arc::ptr_eq(&range.store, &current.store)
-            || range.page.permissions != current.page.permissions
-            || range.page.instruction_revision != current.page.instruction_revision
+        if !Arc::ptr_eq(&range.template.store, &current.template.store)
+            || range.template.page.permissions != current.template.page.permissions
+            || range.template.page.instruction_revision
+                != current.template.page.instruction_revision
         {
             return None;
         }
@@ -390,7 +353,7 @@ impl Anonymous {
             let Some((base, range)) = self.range_entry(address) else {
                 return false;
             };
-            if range.page.permissions != permissions {
+            if range.template.page.permissions != permissions {
                 return false;
             }
             let lo = start.max(base);
@@ -440,17 +403,16 @@ impl Anonymous {
         address: u64,
         access: Option<Access>,
     ) -> Result<Option<Arc<Frame>>, MemoryError> {
-        let base = address & !(PAGE_SIZE - 1);
         let _scope = mm
             .admission
             .enter()
             .ok_or_else(|| PageWait::resource(mm.admission.clone()).fault(address))?;
         // Retain the stable range under admission, but release the index
         // read guard before a cold provider, allocation or callback.
-        let Some(range) = self.range(base) else {
-            return Ok(None);
-        };
-        self.get_in(&range, address, access)
+        match self.mappings.resolve(address, access)? {
+            Some(range) => self.get_in(&range, address, access),
+            None => Ok(None),
+        }
     }
     fn get_in(
         &self,
@@ -460,12 +422,12 @@ impl Anonymous {
     ) -> Result<Option<Arc<Frame>>, MemoryError> {
         let base = address & !(PAGE_SIZE - 1);
         if let Some(access) = access {
-            if !r.page.permissions.allows(access) {
+            if !r.template.page.permissions.allows(access) {
                 return Err(MemoryError::Permission { address, access });
             }
         }
-        if r.page.backing.is_some() {
-            return Err(self.report.demand(address, r.page.mapping));
+        if r.template.page.backing.is_some() {
+            return Err(self.report.demand(address, r.template.page.mapping));
         }
         let pages = self.pages.open(shard(base));
         if let Some(frame) = pages.inspect(|pages| pages.get(&base).cloned()) {
@@ -474,7 +436,7 @@ impl Anonymous {
         if self.hardware {
             self.ensure_chunk(base);
         }
-        let resident = r.store.get_with_slot(base, || {
+        let resident = r.template.store.get_with_slot(base, || {
             let windows = crate::acceleration::fast_paths() || {
                 #[cfg(feature = "native-code")]
                 {
@@ -487,7 +449,7 @@ impl Anonymous {
             };
             // Physical 4KiB slots do not require 4KiB CPU protection.
             // Pool budget/allocation failure retains the existing heap fallback.
-            (!self.hardware && windows && !r.page.permissions.execute)
+            (!self.hardware && windows && !r.template.page.permissions.execute)
                 .then(|| self.mmu.slot(self.space, base))
                 .flatten()
         });
@@ -501,7 +463,7 @@ impl Anonymous {
         let bytes = Arc::new(ConcurrentPage::shared(storage, self.code_epoch.clone()));
         bytes
             .executable
-            .store(r.page.permissions.execute, Ordering::Relaxed);
+            .store(r.template.page.permissions.execute, Ordering::Relaxed);
         let frame = Arc::new(Frame {
             #[cfg(feature = "native-code")]
             lazy_cpu: trames_shared::Published::new(),
@@ -509,12 +471,14 @@ impl Anonymous {
             fork_source: None,
             base,
             root_frame: usize::MAX,
-            permissions: r.page.permissions,
-            code_revision: r.page.instruction_revision,
+            permissions: r.template.page.permissions,
+            code_revision: r.template.page.instruction_revision,
             data_revision: AtomicU64::new(0),
             backing_version: AtomicU64::new(0),
             backing_domain: None,
-            native_retryable: core::sync::atomic::AtomicBool::new(r.page.permissions.write),
+            native_retryable: core::sync::atomic::AtomicBool::new(
+                r.template.page.permissions.write,
+            ),
             native_one_shot: core::sync::atomic::AtomicBool::new(true),
             native_live_private: core::sync::atomic::AtomicBool::new(false),
             proc_anonymous: core::sync::atomic::AtomicBool::new(true),
@@ -528,10 +492,10 @@ impl Anonymous {
             hardware_write_epoch: None,
             backed: false,
             has_backing: false,
-            dynamic_code: r.page.permissions.execute && r.page.permissions.write,
+            dynamic_code: r.template.page.permissions.execute && r.template.page.permissions.write,
             private_access: if private {
                 PrivateMode::Exclusive as u8
-                    | if !r.writable_aliases {
+                    | if !r.template.writable_aliases {
                         PrivateMode::ReadOnly as u8
                     } else {
                         0
@@ -701,10 +665,14 @@ mod tests {
         let view = memory.parallel_view(&mut registry).unwrap();
         let anonymous = &view.snapshot.anonymous;
         let index = anonymous.mappings.read();
-        let ranges: Vec<_> = index.iter().map(|(_, range)| range).collect();
+        let ranges: Vec<_> = index.ranges.values().collect();
         assert_eq!(ranges.len(), 2);
-        assert!(Arc::ptr_eq(&ranges[0].store, &ranges[1].store));
-        assert!(index.shares_root(&memory.anonymous.ranges));
+        assert!(Arc::ptr_eq(
+            &ranges[0].template.store,
+            &ranges[1].template.store
+        ));
+        assert!(index.ranges.shares_root(&memory.anonymous.ranges));
+        assert!(index.layout.shares_root(&memory.region_layout.read().index));
         assert_eq!(anonymous.pages.populated().count(), 3);
         let mut visited = Vec::new();
         anonymous.for_each_cached_frame(|frame| visited.push(frame.base));

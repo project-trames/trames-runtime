@@ -76,34 +76,28 @@ impl Ranges {
         }
         self.0.insert(start, end);
     }
-
-    /// Apply only edited spans of the original index to a retained reader.
-    /// Edits can overlap, cancel, join neighbours or split an old interval.
-    pub fn refresh(&mut self, source: &Self, changes: &mut Self) {
-        for (&a, &b) in &core::mem::take(&mut changes.0) {
-            self.remove(a, b);
-            for (lo, hi) in source.pieces(a, b) {
-                self.insert(lo, hi);
-            }
-        }
-    }
 }
 
 /// Disjoint runs with identical adjacent attributes coalesced.
 #[derive(Clone)]
 pub struct Regions<P> {
-    ranges: Runs<(u64, P)>,
+    // Logical mappings are also observed by the execution readers. Keep
+    // retained roots constant-size on Hosted and no_std alike.
+    ranges: Index<(u64, P)>,
     virtual_bytes: u64,
 }
 impl<P> Default for Regions<P> {
     fn default() -> Self {
         Self {
-            ranges: Runs::default(),
+            ranges: Index::default(),
             virtual_bytes: 0,
         }
     }
 }
 impl<P: Copy + Eq> Regions<P> {
+    pub fn shares_root(&self, other: &Self) -> bool {
+        self.ranges.shares_root(&other.ranges)
+    }
     pub fn regions(&self) -> Vec<(u64, u64, P)> {
         self.iter().collect()
     }
@@ -141,18 +135,28 @@ impl<P: Copy + Eq> Regions<P> {
         self.preceding(range.end)
             .is_none_or(|(_, end, _)| end <= range.start)
     }
-    pub fn covers_with(&self, range: core::ops::Range<u64>, accept: impl Fn(P) -> bool) -> bool {
+    fn first_rejected(
+        &self,
+        range: core::ops::Range<u64>,
+        accept: impl Fn(P) -> bool,
+    ) -> Option<u64> {
         let mut cursor = range.start;
         for (start, end, rights) in self.overlapping(range.start, range.end) {
             if start > cursor || !accept(rights) {
-                return false;
+                return Some(cursor);
             }
             cursor = end;
         }
-        cursor >= range.end
+        (cursor < range.end).then_some(cursor)
+    }
+    pub fn first_gap(&self, range: core::ops::Range<u64>) -> Option<u64> {
+        self.first_rejected(range, |_| true)
+    }
+    pub fn covers_with(&self, range: core::ops::Range<u64>, accept: impl Fn(P) -> bool) -> bool {
+        self.first_rejected(range, accept).is_none()
     }
     pub fn covers(&self, range: core::ops::Range<u64>) -> bool {
-        self.covers_with(range, |_| true)
+        self.first_gap(range).is_none()
     }
     /// Find the highest complete gap inside the caller's address window.
     pub fn top_down(&self, window: core::ops::Range<u64>, len: u64) -> Option<u64> {
@@ -305,10 +309,8 @@ mod tests {
         }
     }
     #[test]
-    fn retained_copy_applies_overlapping_edits_without_disturbing_unrelated_ranges() {
+    fn overlapping_edits_preserve_unrelated_ranges() {
         let mut original = Ranges::default();
-        let mut pending = Ranges::default();
-        let mut retained = Ranges::default();
         let mut expected = [false; 64];
         let mut seed = 53u32;
         for i in 0..4096 {
@@ -322,13 +324,9 @@ mod tests {
                 original.remove(a, b);
             }
             expected[a as usize..b as usize].fill(insert);
-            pending.insert(a, b);
             if i % 7 == 0 || i == 4095 {
-                retained.refresh(&original, &mut pending);
-                assert_eq!(retained, original);
-                assert!(pending.is_empty());
                 for (addr, present) in expected.iter().enumerate() {
-                    assert_eq!(retained.contains(addr as u64), *present);
+                    assert_eq!(original.contains(addr as u64), *present);
                 }
             }
         }

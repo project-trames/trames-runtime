@@ -160,7 +160,8 @@ impl View {
         let start = chunk * crate::HARDWARE_MAPPING_CHUNK_SIZE;
         self.snapshot
             .anonymous
-            .overlaps(start, start + crate::HARDWARE_MAPPING_CHUNK_SIZE)
+            .next_mapped_range(start, start + crate::HARDWARE_MAPPING_CHUNK_SIZE)
+            .is_some()
             .then_some(self.snapshot.hardware_generation)
     }
     pub(super) fn cached_hardware_frame(&self, address: u64) -> Option<&Frame> {

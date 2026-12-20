@@ -190,7 +190,6 @@ impl Memory {
             parallel_anonymous_dirty: false,
             parallel_anonymous_changes: Vec::new(),
             anonymous_retired: Vec::new(),
-            reservations: self.reservations.clone(),
             attachments: Default::default(),
             vma_policy: self.vma_policy.clone(),
             locks: Default::default(),
@@ -229,7 +228,6 @@ impl Memory {
             parallel_users: Default::default(),
             parallel_dirty: Vec::new(),
             parallel_mappings: BTreeSet::new(),
-            reservation_changes: Default::default(),
         };
         if !excluded.is_empty() {
             cloned.region_layout.edit(|layout| {

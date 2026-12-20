@@ -417,8 +417,6 @@ pub struct Memory {
     // interpreter. The translation cache owns no bytes, so it cannot trigger
     // false COW or retain an old allocation after a write.
     pages: BTreeMap<u64, usize>,
-    // Anonymous PROT_NONE ranges own virtual addresses, without resident pages.
-    reservations: vma_policy::Ranges,
     attachments: attachments::Mappings,
     vma_policy: vma_policy::Policy,
     locks: locking::Locks,
@@ -462,7 +460,6 @@ pub struct Memory {
     parallel_users: alloc::sync::Arc<parallel::Users>,
     parallel_dirty: Vec<usize>,
     parallel_mappings: BTreeSet<u64>,
-    reservation_changes: vma_policy::Ranges,
 }
 impl Clone for Memory {
     fn clone(&self) -> Self {
@@ -598,7 +595,6 @@ impl Memory {
             userfaults: None,
             mmu: mmu::Arena::default(),
             pages: BTreeMap::new(),
-            reservations: Default::default(),
             attachments: Default::default(),
             vma_policy: Default::default(),
             locks: Default::default(),
@@ -640,7 +636,6 @@ impl Memory {
             parallel_users: Default::default(),
             parallel_dirty: Vec::new(),
             parallel_mappings: BTreeSet::new(),
-            reservation_changes: Default::default(),
         }
     }
     pub fn invalidate_instruction_cache(&mut self) {
@@ -666,60 +661,6 @@ impl Memory {
             return shared.borrow().regions();
         }
         self.region_layout.read().index.regions()
-    }
-
-    // Independent oracle for compact layout tests; production reports never
-    // walk materialized descriptors to rediscover virtual ownership.
-    #[cfg(test)]
-    fn regions_from_pages(&self) -> Vec<(u64, u64, Permissions)> {
-        let mut pages = self
-            .pages
-            .iter()
-            .map(|(&a, &i)| {
-                (
-                    a,
-                    a + PAGE_SIZE,
-                    self.frames[i].as_ref().unwrap().permissions,
-                )
-            })
-            .peekable();
-        let mut anonymous = self
-            .anonymous
-            .ranges
-            .iter()
-            .map(|(&a, r)| (a, r.end, r.page.permissions))
-            .peekable();
-        let mut reservations = self
-            .reservations
-            .spans()
-            .iter()
-            .map(|(&a, &b)| (a, b, Permissions::NONE))
-            .peekable();
-        // These original indexes are already ordered and disjoint. Merge and
-        // coalesce directly; do not allocate/sort one tuple per resident page.
-        let mut out: Vec<(u64, u64, Permissions)> = Vec::new();
-        loop {
-            let source = [pages.peek(), anonymous.peek(), reservations.peek()]
-                .into_iter()
-                .enumerate()
-                .filter_map(|(source, range)| range.map(|range| (source, range.0)))
-                .min_by_key(|(_, address)| *address);
-            let Some((source, _)) = source else { break };
-            let (a, b, p) = match source {
-                0 => pages.next(),
-                1 => anonymous.next(),
-                _ => reservations.next(),
-            }
-            .expect("selected original mapping");
-            if let Some(last) = out.last_mut() {
-                if last.1 == a && last.2 == p {
-                    last.1 = b;
-                    continue;
-                }
-            }
-            out.push((a, b, p));
-        }
-        out
     }
 
     fn invalidate_translations(&self) {
@@ -898,21 +839,11 @@ impl Memory {
         if let Some(shared) = &self.shared {
             return shared.borrow().highest_mapped_end();
         }
-        self.pages
-            .last_key_value()
-            .map_or(0, |(&address, _)| address + PAGE_SIZE)
-            .max(
-                self.anonymous
-                    .ranges
-                    .last_key_value()
-                    .map_or(0, |(_, r)| r.end),
-            )
-            .max(
-                self.reservations
-                    .spans()
-                    .last_key_value()
-                    .map_or(0, |(_, &end)| end),
-            )
+        self.region_layout
+            .read()
+            .index
+            .bounds()
+            .map_or(0, |(_, end)| end)
     }
     // Original Memory, after resolving CLONE_VM. No file can affect a
     // purely anonymous mm. Keep externally invalidatable providers on the
@@ -1017,11 +948,8 @@ impl Memory {
         if let Some(shared) = &self.shared {
             return shared.borrow().is_free(address, len);
         }
-        Self::mapping_end(address, len).is_ok_and(|end| {
-            self.pages.range(address..end).next().is_none()
-                && !self.reservation_overlaps(address, end)
-                && !self.anonymous.overlaps(address, end)
-        })
+        Self::mapping_end(address, len)
+            .is_ok_and(|end| self.region_layout.read().index.vacant(address..end))
     }
     /// Upper bound for automatic guest VA placement, independent of RAM quota.
     pub fn va_limit(&self) -> u64 {
@@ -1050,33 +978,15 @@ impl Memory {
             return shared.borrow().find_free(start, len);
         }
         let mut candidate = start.checked_add(PAGE_SIZE - 1)? & !(PAGE_SIZE - 1);
+        let layout = self.region_layout.read().index.clone();
         loop {
             let end = Self::mapping_end(candidate, len).ok()?;
             if end > self.va_limit {
                 return None;
             }
-            let reservation = self
-                .reservations
-                .spans()
-                .range(candidate..end)
-                .next_back()
-                .map(|(_, &stop)| stop)
-                .or_else(|| self.reserved_end(candidate));
-            let anonymous = self
-                .anonymous
-                .ranges
-                .range(candidate..end)
-                .next_back()
-                .map(|(_, r)| r.end)
-                .or_else(|| self.anonymous.containing(candidate).map(|(_, r)| r.end));
-            let page = self
-                .pages
-                .range(candidate..end)
-                .next_back()
-                .map(|(&base, _)| base + PAGE_SIZE);
-            match [reservation, anonymous, page].into_iter().flatten().max() {
-                Some(stop) => candidate = stop,
-                None => return Some(candidate),
+            match layout.preceding(end) {
+                Some((_, stop, _)) if candidate < stop => candidate = stop,
+                _ => return Some(candidate),
             }
         }
     }
@@ -1111,7 +1021,6 @@ impl Memory {
         let len = end - address;
         self.check_mapping_boundary(address)?;
         self.check_mapping_boundary(end)?;
-        self.remove_reservations(address, end);
         self.attachments.remove(address, end);
         self.vma_policy.remove(address, end);
         self.locks.remove(address, end);
@@ -1284,32 +1193,23 @@ impl Memory {
         if end > self.va_limit
             || self.userfaults.is_some()
             || self.mapping_cleanup_pending()
-            || self.pages.range(address..end).next().is_some()
-            || self.anonymous.overlaps(address, end)
+            || !self.reservation(address, end)
             || self.locks.overlaps(address, end)
         {
             return Ok(false);
-        }
-        let mut at = address;
-        while at < end {
-            let Some(stop) = self.reserved_end(at) else {
-                return Ok(false);
-            };
-            at = stop.min(end);
         }
         self.region_layout
             .read()
             .origins
             .check_vvar_protection(address, end, permissions)?;
         self.attachments.check_protect(address, end, permissions)?;
-        let observing = self.anonymous.live_reader();
+        let observing = self.anonymous.live_reader(&self.region_layout);
         if observing.is_none() && self.has_parallel_users() {
             return Ok(false);
         }
         // Fork, dump and NUMA policy belongs to these original VMA addresses.
         // Committing ordinary anonymous bytes preserves that policy unchanged.
         self.admit_protection(address, end, permissions)?;
-        self.remove_reservations(address, end);
         self.invalidate_proc_reads(address, end);
         self.advance_mapping_revision(address, end, Some(permissions));
         self.anonymous.insert(
@@ -1320,7 +1220,7 @@ impl Memory {
         );
         self.note_anonymous_change(address, end);
         if let Some(reader) = observing {
-            self.anonymous.publish(&reader);
+            self.anonymous.publish(&reader, &self.region_layout);
         }
         self.revision = self.revision.wrapping_add(1);
         self.invalidate_translations();
@@ -1369,8 +1269,7 @@ impl Memory {
             .chain(
                 self.anonymous
                     .overlapping(address, end)
-                    .into_iter()
-                    .map(move |(base, r)| (base.max(address), r.page.as_ref())),
+                    .map(move |(base, r)| (base.max(address), &r.template.page)),
             )
     }
     fn protect_range(
@@ -1415,34 +1314,29 @@ impl Memory {
             }
         }
         self.admit_protection(address, end, permissions)?;
+        let guards: Vec<_> = if permissions != Permissions::NONE
+            && self
+                .region_layout
+                .read()
+                .index
+                .overlapping(address, end)
+                .any(|(_, _, p)| p == Permissions::NONE)
+        {
+            self.unbacked_intervals(address, end).collect()
+        } else {
+            Vec::new()
+        };
         self.invalidate_proc_reads(address, end);
         self.retire_sparse(address, end);
         self.advance_mapping_revision(address, end, Some(permissions));
-        let reserved: Vec<_> = self.reservations.pieces(address, end).collect();
-        let old: Vec<_> = self
-            .anonymous
-            .overlapping(address, end)
-            .into_iter()
-            .map(|(a, r)| {
-                (
-                    a.max(address),
-                    r.end.min(end),
-                    r.page.clone(),
-                    r.store.clone(),
-                    r.writable_aliases,
-                )
-            })
-            .collect();
-        self.anonymous.remove(address, end);
-        for (a, b, source, store, prior_writes) in old {
-            let mut page = (*source).clone();
-            page.permissions = permissions;
-            page.instruction_revision = self.code_revision;
-            self.anonymous
-                .insert_with_aliases(a, b, Arc::new(page), store, prior_writes);
+        for (a, mut r) in self.anonymous.extract(address, end) {
+            let template = Arc::make_mut(&mut r.template);
+            template.writable_aliases |= permissions.write;
+            template.page.permissions = permissions;
+            template.page.instruction_revision = self.code_revision;
+            self.anonymous.insert_template(a, r.end, r.template);
         }
-        self.remove_reservations(address, end);
-        for (a, b) in reserved {
+        for (a, b) in guards {
             self.anonymous
                 .insert(a, b, self.anonymous_page(permissions), &self.account);
         }
@@ -1473,10 +1367,7 @@ impl Memory {
             return shared.borrow().check_translation(address);
         }
         Self::end(address, 1)?;
-        if self.pages.contains_key(&(address & !(PAGE_SIZE - 1)))
-            || self.anonymous.containing(address).is_some()
-            || self.reserved_end(address).is_some()
-        {
+        if self.region_layout.read().index.at(address).is_some() {
             Ok(())
         } else {
             Err(MemoryError::Unmapped(address))

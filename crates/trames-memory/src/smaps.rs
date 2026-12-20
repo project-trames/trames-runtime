@@ -84,7 +84,7 @@ impl Memory {
             for (a, r) in self.anonymous.overlapping(start, end) {
                 let lo = a.max(start);
                 let hi = r.end.min(end);
-                result = r.store.visit_resident(lo, hi, |base| {
+                result = r.template.store.visit_resident(lo, hi, |base| {
                     let owners = self
                         .sparse_pages
                         .borrow()

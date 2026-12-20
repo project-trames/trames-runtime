@@ -307,10 +307,11 @@ impl Memory {
                 };
                 template.charge = charge;
                 template.parallel_dirty = false;
-                let Ok(template) = crate::fork::try_arc(template) else {
+                let Ok(store) = anonymous::Store::try_new(self.account.clone()) else {
                     return;
                 };
-                let Ok(store) = anonymous::Store::try_new(self.account.clone()) else {
+                let Ok(template) = crate::fork::try_arc(anonymous::Template::new(template, store))
+                else {
                     return;
                 };
                 let mut stop = base;
@@ -325,7 +326,7 @@ impl Memory {
                     stop += PAGE_SIZE;
                 }
                 if stop != base {
-                    self.anonymous.insert_store(base, stop, template, store);
+                    self.anonymous.insert_template(base, stop, template);
                     self.note_anonymous_change(base, stop);
                 }
             }

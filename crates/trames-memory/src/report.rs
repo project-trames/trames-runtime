@@ -405,6 +405,36 @@ mod tests {
     fn compact_layout_matches_page_and_reservation_oracle_across_virtual_edits() {
         let mut memory = Memory::default();
         let report = memory.memory_report();
+        // The oracle knows only successful calls. In particular it never
+        // reads the production layout to reconstruct unbacked reservations.
+        fn check(
+            memory: &Memory,
+            pages: &BTreeMap<u64, (Permissions, bool)>,
+        ) -> Vec<(u64, u64, Permissions)> {
+            let mut regions: Vec<(u64, u64, Permissions)> = Vec::new();
+            for (&address, &(p, guard)) in pages {
+                assert_eq!(
+                    memory
+                        .page_for_access_unchecked(address)
+                        .map(|page| page.permissions),
+                    (!guard).then_some(p)
+                );
+                if let Some(last) = regions.last_mut() {
+                    if last.1 == address && last.2 == p {
+                        last.1 += PAGE_SIZE;
+                        continue;
+                    }
+                }
+                regions.push((address, address + PAGE_SIZE, p));
+            }
+            assert_eq!(memory.regions(), regions);
+            assert_eq!(
+                memory.mapped_bytes(),
+                pages.values().filter(|(_, guard)| !guard).count() * PAGE_SIZE as usize
+            );
+            regions
+        }
+        let mut pages = BTreeMap::new();
         let mut seed = 0x1234_5678_9abc_def0u64;
         for _ in 0..3000 {
             seed ^= seed << 13;
@@ -418,7 +448,8 @@ mod tests {
                 Permissions::RW,
                 Permissions::RX,
             ][(seed >> 20) as usize & 3];
-            let _ = match seed & 7 {
+            let span = (base..base + len).step_by(PAGE_SIZE as usize);
+            let result = match seed & 7 {
                 0 => memory.map(base, len, permissions),
                 1 => memory.map_fixed(base, len, permissions),
                 2 => memory.protect(base, len, permissions),
@@ -429,12 +460,35 @@ mod tests {
                 _ => {
                     let mut fork = memory.clone();
                     fork.map_fixed(base, len, permissions).unwrap();
-                    assert_eq!(fork.regions(), fork.regions_from_pages());
+                    let mut copied = pages.clone();
+                    copied.extend(span.clone().map(|a| (a, (permissions, false))));
+                    check(&fork, &copied);
                     Ok(())
                 }
             };
-            let expected = memory.regions_from_pages();
-            assert_eq!(memory.regions(), expected);
+            if result.is_ok() {
+                match seed & 7 {
+                    0 | 1 => pages.extend(span.map(|a| (a, (permissions, false)))),
+                    2 => {
+                        for a in span {
+                            let old = pages.get_mut(&a).unwrap();
+                            *old = (permissions, old.1 && permissions == Permissions::NONE);
+                        }
+                    }
+                    3 => pages.extend(span.map(|a| (a, (Permissions::NONE, true)))),
+                    4 => {
+                        for a in span {
+                            pages.remove(&a);
+                        }
+                    }
+                    6 => {
+                        let moved = pages.remove(&base).unwrap();
+                        pages.insert(0x100000 + base, moved);
+                    }
+                    _ => {}
+                }
+            }
+            let expected = check(&memory, &pages);
             memory.memory_report();
             let layout = report.0.state.load();
             assert_eq!(layout.regions.read().index.regions(), expected);
@@ -474,7 +528,13 @@ mod tests {
         memory.memory_report();
         assert_eq!(original, vec![(0x1000, 0x1000 + huge, Permissions::RW)]);
         assert_eq!(report.virtual_bytes(), huge);
-        assert_eq!(memory.regions(), memory.regions_from_pages());
+        assert_eq!(
+            memory.regions(),
+            [
+                (0x1000, 0x2000, Permissions::NONE),
+                (0x2000, 0x1000 + huge, Permissions::RW)
+            ]
+        );
     }
     #[test]
     fn concurrent_report_reads_follow_live_layout_and_fork_remains_separate() {

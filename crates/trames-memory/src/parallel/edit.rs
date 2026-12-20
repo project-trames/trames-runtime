@@ -209,13 +209,14 @@ impl Memory {
         let snapshot = self.parallel_cache.as_ref()?.snapshot.clone();
         let cache = self.parallel_cache.as_ref()?;
         if (!snapshot.hardware && !state.software_mappings())
-            || !self.anonymous.current(snapshot.anonymous.index())
+            || !self
+                .anonymous
+                .current(snapshot.anonymous.index(), &self.region_layout)
             || !snapshot.users.sole()
             || self.userfaults.is_some()
             || self.mapping_cleanup_pending()
             || !self.parallel_mappings.is_empty()
             || !self.parallel_dirty.is_empty()
-            || !self.reservation_changes.is_empty()
             || cache.source_fork_epoch != self.fork_epoch.get()
             || (cache.source_revision != self.revision && !self.parallel_anonymous_dirty)
             || matches!(edit, Some(AnonymousEdit::Protect(p)) if p.execute)
@@ -228,15 +229,10 @@ impl Memory {
         {
             return None;
         }
+        let mut layout_only = matches!(edit, Some(AnonymousEdit::Reserve { .. }));
         for region in ranges {
             let (address, end) = (region.start, region.end);
-            if self.pages.range(address..end).next().is_some()
-                || self.locks.overlaps(address, end)
-                || self
-                    .anonymous
-                    .overlapping(address, end)
-                    .iter()
-                    .any(|(_, r)| r.page.permissions.execute || r.page.backing.is_some())
+            if self.pages.range(address..end).next().is_some() || self.locks.overlaps(address, end)
             {
                 return None;
             }
@@ -253,12 +249,17 @@ impl Memory {
             {
                 return None;
             }
-            if state.software_mappings()
-                && matches!(edit, Some(AnonymousEdit::Protect(p)) if p.write && self.anonymous.overlapping(address,end).iter().any(|(_,r)| !r.writable_aliases))
-            {
-                // A permission upgrade over an immutable private read borrow
-                // needs the original complete idle admission.
-                return None;
+            let enabling_write = state.software_mappings()
+                && matches!(edit, Some(AnonymousEdit::Protect(p)) if p.write);
+            for (_, r) in self.anonymous.overlapping(address, end) {
+                layout_only = false;
+                // Upgrading a still-immutable software loan requires a join.
+                if r.template.page.permissions.execute
+                    || r.template.page.backing.is_some()
+                    || (enabling_write && !r.template.writable_aliases)
+                {
+                    return None;
+                }
             }
         }
 
@@ -271,6 +272,7 @@ impl Memory {
         // once, including both ends of a remap. Losing or failing before
         // commit leaves every existing mapping and cache entry reachable.
         let before = self.revision;
+        let pending = self.parallel_anonymous_dirty;
         let result = apply(self);
         let value = match result {
             Ok(value) => value,
@@ -279,16 +281,22 @@ impl Memory {
         if edit.is_none() && self.revision == before {
             return Some(Ok(MappingProgress::ready(value)));
         }
+        if layout_only {
+            // A reservation over a gap or another guard changes address
+            // ownership without superseding any translation. Do not acknowledge
+            // unrelated pending work here.
+            self.anonymous
+                .publish(snapshot.anonymous.index(), &self.region_layout);
+            self.parallel_anonymous_dirty = pending;
+            self.parallel_cache.as_mut().unwrap().source_revision = self.revision;
+            return Some(Ok(MappingProgress::ready(value)));
+        }
         let retired = snapshot.anonymous.replace_live(
             &mut self.anonymous,
+            &self.region_layout,
             ranges,
             state.software_mappings() && matches!(edit, Some(AnonymousEdit::Protect(_))),
         );
-        if !self.reservation_changes.is_empty() {
-            snapshot
-                .reservations
-                .edit(|r| r.refresh(&self.reservations, &mut self.reservation_changes));
-        }
         // Withdraw the old hardware mappings while export/install is excluded.
         // Their independent strong owners stay in the backend retirement queue.
         let withdrawal = state.invalidate_mappings(ranges);
@@ -390,6 +398,47 @@ mod tests {
         (memory, registry, backend)
     }
     #[test]
+    fn guard_publication_retires_translations_only_for_replaced_backing() {
+        let (mut memory, mut registry, backend) = source();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        let hole = BASE + (4 << 20);
+        let reserve = |memory: &mut Memory, address, replace| {
+            memory
+                .edit_anonymous_live(address, PAGE_SIZE, AnonymousEdit::Reserve { replace })
+                .unwrap()
+        };
+        assert_eq!(view.read_u64(hole), Err(MemoryError::Unmapped(hole)));
+        reserve(&mut memory, hole, false).unwrap();
+        assert!(
+            matches!(reserve(&mut memory, hole, false), Err(MemoryError::Overlap(a)) if a == hole)
+        );
+        reserve(&mut memory, hole, true).unwrap();
+        assert_eq!(
+            view.read_u64(hole + 8),
+            Err(MemoryError::Permission {
+                address: hole + 8,
+                access: Access::Read
+            })
+        );
+        assert!(view.check_translation(hole).is_ok());
+        assert_eq!(view.observe_resident(hole, PAGE_SIZE).unwrap(), [0]);
+        assert_eq!(backend.edits.load(Ordering::Relaxed), 0);
+        view.write_array(BASE, 79u64.to_le_bytes()).unwrap();
+        reserve(&mut memory, BASE, true).unwrap();
+        view.refresh_mappings();
+        assert_eq!(backend.edits.load(Ordering::Relaxed), 1);
+        assert_eq!(backend.completions.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            view.read_u64(BASE),
+            Err(MemoryError::Permission {
+                address: BASE,
+                access: Access::Read
+            })
+        );
+        assert_eq!(memory.mapped_bytes(), (2 << 20) - PAGE_SIZE as usize);
+    }
+    #[test]
     fn private_replacement_publishes_the_same_mm_without_software_descriptors() {
         let (mut memory, mut registry, backend) = source();
         let mut view = memory.parallel_view(&mut registry).unwrap();
@@ -448,7 +497,8 @@ mod tests {
         backing::backing_changed();
         let next = memory.parallel_view(&mut registry).unwrap();
         assert!(Arc::ptr_eq(&same, &next.snapshot));
-        assert_eq!(backend.completions.load(Ordering::Relaxed), 200);
+        // Each guard fills an unmapped gap. No PTE can require withdrawal.
+        assert_eq!(backend.completions.load(Ordering::Relaxed), 160);
         drop((view, next, same, old));
         memory.commit_parallel().unwrap();
         let software = memory.parallel_view(&mut Registry::default()).unwrap();

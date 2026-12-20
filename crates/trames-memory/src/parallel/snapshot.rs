@@ -439,7 +439,9 @@ impl Memory {
         }
         if self.parallel_anonymous_dirty || !changes.is_empty() {
             snapshot.invalidate_tlb_epoch();
-            snapshot.anonymous.refresh(&mut self.anonymous, &changes);
+            snapshot
+                .anonymous
+                .refresh(&mut self.anonymous, &self.region_layout, &changes);
             self.anonymous_retired.clear();
             self.parallel_anonymous_dirty = false;
         }
@@ -475,7 +477,7 @@ impl Memory {
         snapshot.has_aliases = snapshot.alias_count != 0;
         snapshot.dynamic_code = snapshot.dynamic_code_pages != 0 || self.anonymous.executable();
         // Keep source_revision/parallel_mappings unchanged. The next normal
-        // preparation still installs new permissions/bytes/reservations once.
+        // preparation still installs new permissions and bytes once.
         retired.len()
     }
 
@@ -698,9 +700,11 @@ impl Memory {
         }
         if self.parallel_anonymous_dirty || !anonymous_changes.is_empty() {
             let joined = !self.has_parallel_users();
-            snapshot
-                .anonymous
-                .refresh(&mut self.anonymous, &anonymous_changes);
+            snapshot.anonymous.refresh(
+                &mut self.anonymous,
+                &self.region_layout,
+                &anonymous_changes,
+            );
             if joined {
                 self.anonymous.prune(&self.anonymous_retired);
                 self.anonymous_retired.clear();
@@ -721,11 +725,6 @@ impl Memory {
         snapshot.userfaults = self.userfaults.clone();
         if executable_changed {
             snapshot.backing_revision = backing_revision;
-        }
-        if !self.reservation_changes.is_empty() {
-            snapshot
-                .reservations
-                .edit(|r| r.refresh(&self.reservations, &mut self.reservation_changes));
         }
         cache.source_revision = self.revision;
         cache.source_backing_revision = backing_revision;

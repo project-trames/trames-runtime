@@ -588,7 +588,6 @@ impl Memory {
                 && c.source_backing_revision == backing_revision
                 && c.snapshot.identity == self.identity
                 && self.parallel_mappings.is_empty()
-                && self.reservation_changes.is_empty()
                 && !self.parallel_anonymous_dirty
                 && self.parallel_dirty.iter().all(|&index| {
                     let frame =
@@ -770,14 +769,13 @@ impl Memory {
                     c.snapshot.code_revision == self.code_revision
                         && c.snapshot.identity == self.identity
                         && self.parallel_mappings.is_empty()
-                        && self.reservation_changes.is_empty()
+                        && !self.parallel_anonymous_dirty
                 })
                 .map_or_else(
                     || Arc::new(DirtyPages::new(self.frames.len())),
                     |c| c.snapshot.dirty_pages.clone(),
                 ),
             frames,
-            reservations: trames_shared::state::SingleWriter::new(self.reservations.clone()),
             code_epoch: registry.code_epoch.clone(),
             users: Generation::new(&self.parallel_users),
         };
@@ -792,7 +790,6 @@ impl Memory {
         // The child's first table is now accounted by the physical heap.
         self.fork_view = None;
         self.parallel_mappings.clear();
-        self.reservation_changes = Default::default();
         self.parallel_anonymous_dirty = false;
         self.parallel_anonymous_changes.clear();
         for index in self.parallel_dirty.drain(..) {
