@@ -11,147 +11,6 @@ pub struct HardwareAdmission {
 
 pub use trames_execution::memory::revocation::HardwareMappingReset;
 
-impl Snapshot {
-    pub(super) fn refresh_mmu_all(&mut self) {
-        if self.hardware {
-            return;
-        }
-        let addresses: Slots<_> = self.pages.keys().copied().collect();
-        self.refresh_mmu(addresses);
-    }
-    pub(super) fn refresh_mmu(&mut self, changed: impl IntoIterator<Item = u64>) {
-        if self.hardware {
-            return;
-        }
-        let granule = self.mmu.granule();
-        if granule == 0 {
-            return;
-        }
-        let groups: BTreeSet<_> = changed
-            .into_iter()
-            .map(|address| address & !(granule as u64 - 1))
-            .collect();
-        for base in groups {
-            let mut permissions = None;
-            let mut physical = Vec::new();
-            for at in (base..base + granule as u64).step_by(PAGE_SIZE as usize) {
-                let Some(&position) = self.pages.get(&at) else {
-                    break;
-                };
-                let frame = &self.frames[position];
-                if self.backed_pages.contains(&at)
-                    || frame.error.is_some()
-                    || permissions.is_some_and(|p| p != frame.permissions)
-                {
-                    break;
-                }
-                let storage = if let Some(bytes) = &frame.bytes.constant {
-                    bytes.physical()
-                } else {
-                    frame.bytes.mutable().and_then(|bytes| bytes.physical())
-                };
-                let Some((mapping, offset)) = storage else {
-                    break;
-                };
-                permissions = Some(frame.permissions);
-                physical.push((mapping, offset, frame.root_frame));
-            }
-            self.mmu.update(base, permissions, &physical);
-        }
-    }
-}
-impl View {
-    #[inline]
-    pub(super) fn operand_translation(
-        &self,
-        address: u64,
-        access: Access,
-    ) -> Result<Translation, MemoryError> {
-        let base = address & !(PAGE_SIZE - 1);
-        let entry = self.translations.entry(base).get();
-        if entry.matches(base, Translation::VALID | Translation::access_bit(access)) {
-            return Ok(entry);
-        }
-        Memory::end(address, 1)?;
-        self.frame_slow(address, access)?;
-        Ok(self.translations.entry(base).get())
-    }
-    #[inline(always)]
-    pub(super) fn mmu_read_entry<const N: usize>(
-        &self,
-        entry: Translation,
-        offset: usize,
-    ) -> Option<[u8; N]> {
-        if entry.cpu == 0 {
-            return None;
-        }
-        // SAFETY: only this immutable snapshot fills this view's TLB. The caller
-        // proves one-page bounds; no mapping can change during a view's lifetime.
-        let frame = self.snapshot.frame_token(entry.frame);
-        let _guard = frame
-            .bytes
-            .mutable()
-            .map(|_| self.request_guard(frame, offset, N, false))
-            .transpose()
-            .ok()?;
-        // SAFETY: mutable physical bytes retain the exact same region guard;
-        // constant frames cannot be mutated through any published view.
-        unsafe { entry.read(offset) }
-    }
-    #[inline(always)]
-    pub(super) fn mmu_write_entry<const N: usize>(
-        &self,
-        entry: Translation,
-        offset: usize,
-        bytes: [u8; N],
-    ) -> bool {
-        if entry.cpu == 0
-            || entry.tag
-                & (Translation::access_bit(Access::Write)
-                    | Translation::access_bit(Access::Execute)
-                    | Translation::RESIDENT)
-                != (Translation::access_bit(Access::Write) | Translation::RESIDENT)
-        {
-            return false;
-        }
-        // SAFETY: same retained immutable snapshot and page-contained operand.
-        let frame = self.snapshot.frame_token(entry.frame);
-        let Some(_) = frame.bytes.mutable() else {
-            return false;
-        };
-        let Ok(mut guard) = self.request_guard(frame, offset, N, false) else {
-            return false;
-        };
-        if !frame.charge.write_ready() {
-            return false;
-        }
-        // SAFETY: same guarded physical bytes back the protected alias. A failed
-        // store leaves them unchanged and the checked path supplies the errno.
-        if unsafe { entry.write(offset, bytes) } {
-            self.changed(frame, &mut guard, offset, N);
-            true
-        } else {
-            false
-        }
-    }
-    pub(crate) fn mmu_read<const N: usize>(&self, address: u64) -> Option<[u8; N]> {
-        let address = address & 0x00ffffffffffffff;
-        let offset = address as usize & (PAGE_SIZE as usize - 1);
-        if !matches!(N, 1 | 2 | 4 | 8 | 16) || N > PAGE_SIZE as usize - offset {
-            return None;
-        }
-        let entry = self.operand_translation(address, Access::Read).ok()?;
-        self.mmu_read_entry(entry, offset)
-    }
-}
-
-#[cfg(test)]
-impl View {
-    pub(crate) fn test_operand_cpu(&self, address: u64) -> usize {
-        self.operand_translation(address, Access::Read).unwrap().cpu
-    }
-}
-
 impl View {
     /// Called before dispatch; frozen CPU aliases are bypassed because physical
     /// storage can be exported on demand under the original page region lock.
@@ -160,12 +19,32 @@ impl View {
             self.snapshot.execution_state.as_ref()?.clone();
         state.downcast().ok()
     }
+    /// Backing format and execution are independent. Only an actor
+    /// explicitly admitted here can participate in hardware COW.
     pub fn enable_hardware(&mut self) {
-        self.private_mode = PrivateMode::Guarded;
-        if !self.hardware_mode {
+        self.select_hardware(false);
+    }
+    /// JIT fastmem shares the hardware page protocol, but still needs
+    /// software operand translation for instructions outside native blocks.
+    pub fn enable_fastmem(&mut self) {
+        self.select_hardware(true);
+    }
+    fn select_hardware(&mut self, software: bool) {
+        if self.hardware_mode && self.operands.is_some() == software {
+            return;
+        }
+        if self.operands.is_some() || self.hardware_mode {
             self.clear_tlb();
         }
+        self.raw_enabled = false;
+        self.private_mode = PrivateMode::Guarded;
         self.hardware_mode = true;
+        if software {
+            self.operands
+                .get_or_insert_with(|| self.snapshot.take_operands(self.cached_tlb_epoch));
+        } else {
+            self.operands = None;
+        }
     }
     /// Mapping identity is independent of ordinary data writes. The second
     /// token changes only at joined dirty publication, not at every CPU slice.
@@ -292,13 +171,13 @@ impl View {
         if !self.hardware_mode {
             return None;
         }
-        let entry = self.translations.entry(address).get();
+        let entry = self.operands.as_ref()?.entry(address).get();
         entry
             .matches(address, Translation::VALID)
             .then(|| self.snapshot.frame_token(entry.frame))
     }
     pub(super) fn remember_hardware_frame(&self, address: u64, frame: &Frame) {
-        if !self.hardware_mode {
+        if !self.hardware_mode || self.operands.is_none() {
             return;
         }
         let permissions = frame.permissions.admitted(frame.admits_write());

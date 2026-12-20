@@ -205,7 +205,7 @@ impl Backend for Cpu {
     }
     fn prepare_hardware_view(view: &mut View) {
         if NATIVE_COMPILED {
-            view.enable_hardware();
+            view.enable_fastmem();
         }
     }
     fn clock_sample() -> Option<trames_engine::ClockSample> {

@@ -466,7 +466,7 @@ mod tests {
                 memory.protect(page, page, permissions).unwrap();
             }
             let mut view = memory.parallel_view(&mut registry).unwrap();
-            view.enable_hardware();
+            view.enable_fastmem();
             arena.sync(&mut view);
             if !permissions.write {
                 assert_eq!(arena.writable_granules, 0);
@@ -513,7 +513,7 @@ mod tests {
         let mut arena = Arena::new().unwrap();
         {
             let mut view = memory.parallel_view(&mut registry).unwrap();
-            view.enable_hardware();
+            view.enable_fastmem();
             arena.sync(&mut view);
             for i in 0..64 {
                 assert!(arena.project(&mut view, base + i * granule, true));
@@ -539,7 +539,7 @@ mod tests {
             .unwrap();
         memory.unmap(base + 48 * granule, granule).unwrap();
         let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+        view.enable_fastmem();
         arena.sync(&mut view);
         assert_eq!(arena.checked_pages, 17);
         assert_eq!(arena.retire_ranges, 2);
@@ -604,7 +604,7 @@ mod tests {
         let mut registry = trames_memory::parallel::Registry::default();
         registry.use_hardware();
         let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+        view.enable_fastmem();
         let mut arena = Arena::new().unwrap();
         arena.sync(&mut view);
         assert!(arena.project(&mut view, granule, true));

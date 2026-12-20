@@ -339,13 +339,30 @@ mod tests {
         });
     }
     #[test]
-    fn parked_actor_pins_only_cached_frames_and_cold_reads_stay_owned_across_collisions() {
+    fn parked_hardware_actor_releases_the_last_access_pin() {
+        let (mut memory, mut registry, _) = source();
+        let mut parked = memory.parallel_view(&mut registry).unwrap();
+        parked.enable_hardware();
+        parked.write_array(BASE, [11u8; 8]).unwrap();
+        let old = Arc::downgrade(&parked.frame(BASE, Access::Read).unwrap().bytes);
+        parked.park_mappings();
+        memory
+            .edit_anonymous_live(BASE, PAGE_SIZE, AnonymousEdit::Discard)
+            .unwrap()
+            .unwrap();
+        assert!(old.upgrade().is_none());
+        parked.refresh_mappings();
+        assert_eq!(parked.read_u64(BASE), Ok(0));
+        assert!(parked.operands.is_none());
+    }
+    #[test]
+    fn parked_fastmem_actor_pins_only_cached_frames_and_cold_reads_stay_owned_across_collisions() {
         let (mut memory, mut registry, _) = source();
         memory
             .map(BASE + 2 * 1024 * 1024, 8 * 1024 * 1024, Permissions::RW)
             .unwrap();
         let mut active = memory.parallel_view(&mut registry).unwrap();
-        active.enable_hardware();
+        active.enable_fastmem();
         let mut parked = active.clone();
         parked.read_array::<8>(BASE).unwrap();
         active.read_array::<8>(BASE + PAGE_SIZE).unwrap();
@@ -373,10 +390,10 @@ mod tests {
         // View borrow. The row's old owner moves to scoped_frames on collision.
         let frame = parked.frame(BASE, Access::Read).unwrap();
         let old = Arc::downgrade(&frame.bytes);
-        let slot = parked.translations.entry(BASE) as *const _;
+        let slot = parked.operands().entry(BASE) as *const _;
         let collision = (BASE + PAGE_SIZE..BASE + 10 * 1024 * 1024)
             .step_by(PAGE_SIZE as usize)
-            .find(|&at| core::ptr::eq(parked.translations.entry(at), slot))
+            .find(|&at| core::ptr::eq(parked.operands().entry(at), slot))
             .unwrap();
         parked.read_array::<8>(collision).unwrap();
         memory

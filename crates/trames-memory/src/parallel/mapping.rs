@@ -101,8 +101,10 @@ impl View {
             return;
         }
         if !self.software_mapping_edits() {
-            self.interpreter_scope = None;
-            self.read_leases.get_mut().clear();
+            if let Some(operands) = &mut self.operands {
+                operands.loans.scope = None;
+                operands.loans.read_leases.get_mut().clear();
+            }
         }
         self.retire_raw_writes();
         self.scoped_frames.get_mut().clear();
@@ -128,25 +130,30 @@ impl View {
             self.scoped_frames.get_mut().clear();
             return;
         }
-        if !self.software_mapping_edits() {
-            self.interpreter_scope = None;
-        }
-        if let Some(ranges) = self.snapshot.mapping.since(self.cached_tlb_epoch, epoch) {
-            let affected = |base| ranges.iter().any(|range| range.contains(&base));
-            // Iterate only dirty software table slots, never the full table or virtual range.
-            for slot in self.translations.dirty_slots() {
-                let entry = self.translations.entries[slot].get();
-                let base = entry.tag & !(PAGE_SIZE - 1);
-                if entry.tag & Translation::VALID != 0 && affected(base) {
-                    self.clear_cached_page(base);
-                }
+        if self.operands.is_some() {
+            if !self.software_mapping_edits() {
+                self.operands.as_mut().unwrap().loans.scope = None;
             }
-            self.read_leases
-                .get_mut()
-                .retain(|(base, _), _| !affected(*base));
-        } else {
-            self.clear_tlb();
-            self.read_leases.get_mut().clear();
+            if let Some(ranges) = self.snapshot.mapping.since(self.cached_tlb_epoch, epoch) {
+                let affected = |base| ranges.iter().any(|range| range.contains(&base));
+                // Iterate only dirty software table slots, never the full table or virtual range.
+                for slot in self.operands().dirty_slots() {
+                    let entry = self.operands().entries[slot].get();
+                    let base = entry.tag & !(PAGE_SIZE - 1);
+                    if entry.tag & Translation::VALID != 0 && affected(base) {
+                        self.clear_cached_page(base);
+                    }
+                }
+                self.operands
+                    .as_mut()
+                    .unwrap()
+                    .loans
+                    .read_leases
+                    .get_mut()
+                    .retain(|(base, _), _| !affected(*base));
+            } else {
+                self.clear_tlb();
+            }
         }
         // InterpreterRead carries auxiliary lease addresses. The CPU revokes
         // affected accessors before acknowledgement; unaffected leases and hot
@@ -471,13 +478,13 @@ mod tests {
         let mut view = memory.parallel_view(&mut Registry::default()).unwrap();
         view.read_array::<8>(0x40000).unwrap();
         view.read_array::<8>(0x41000).unwrap();
-        let kept = view.translations.entry(0x41000).get();
+        let kept = view.operands().entry(0x41000).get();
         view.snapshot
             .mapping
             .publish(&view.snapshot.tlb_epoch, 0x40000..0x41000, vec![]);
         view.refresh_mappings();
-        assert_eq!(view.translations.entry(0x40000).get().tag, 0);
-        assert_eq!(view.translations.entry(0x41000).get().tag, kept.tag);
+        assert_eq!(view.operands().entry(0x40000).get().tag, 0);
+        assert_eq!(view.operands().entry(0x41000).get().tag, kept.tag);
         for i in 0..9 {
             view.snapshot.mapping.publish(
                 &view.snapshot.tlb_epoch,
@@ -486,6 +493,6 @@ mod tests {
             );
         }
         view.refresh_mappings();
-        assert_eq!(view.translations.entry(0x41000).get().tag, 0);
+        assert_eq!(view.operands().entry(0x41000).get().tag, 0);
     }
 }

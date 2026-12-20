@@ -205,7 +205,7 @@ mod tests {
         assert!(unsafe { v.try_exclusive_private() });
         let alias = v.operand_translation(BASE, Access::Read).unwrap().cpu;
         assert_eq!(v.read_array::<8>(BASE), Ok(73u64.to_le_bytes()));
-        let entry = v.translations.entry(BASE).get();
+        let entry = v.operands().entry(BASE).get();
         assert_eq!(entry.cpu, alias);
         if v.snapshot.fast_reads {
             assert_ne!(entry.read_data, 0);
@@ -217,9 +217,11 @@ mod tests {
             None
         );
         v.enable_hardware();
-        let retired = v.translations.entry(BASE).get();
-        assert_eq!(retired.read_data, 0);
-        assert_eq!(retired.tag, 0);
+        assert!(v.operands.is_none());
+        v.enable_fastmem();
+        let fresh = v.operands().entry(BASE).get();
+        assert_eq!(fresh.read_data, 0);
+        assert_eq!(fresh.tag, 0);
     }
     #[test]
     fn first_zero_read_does_not_pin_a_pre_materialization_address() {
@@ -229,11 +231,11 @@ mod tests {
         // SAFETY: sole View and idle source; no native or external byte owner.
         assert!(unsafe { v.try_exclusive_private() });
         assert_eq!(v.read_array::<8>(BASE), Ok([0; 8]));
-        assert_eq!(v.translations.entry(BASE).get().read_data, 0);
+        assert_eq!(v.operands().entry(BASE).get().read_data, 0);
         v.write_array(BASE, [29; 8]).unwrap();
         assert_eq!(v.read_array::<8>(BASE), Ok([29; 8]));
         if v.snapshot.fast_reads {
-            assert_ne!(v.translations.entry(BASE).get().read_data, 0);
+            assert_ne!(v.operands().entry(BASE).get().read_data, 0);
         }
     }
     #[test]
@@ -255,7 +257,7 @@ mod tests {
                 bytes[at..at + 16]
             );
             if v.snapshot.fast_reads {
-                assert_ne!(v.translations.entry(BASE).get().read_data, 0);
+                assert_ne!(v.operands().entry(BASE).get().read_data, 0);
             }
         }
         assert!(a.write_array(BASE, [0; 8]).is_err());
@@ -282,7 +284,7 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(v.translations.entry(BASE).get().read_data, 0);
+        assert_eq!(v.operands().entry(BASE).get().read_data, 0);
     }
     #[test]
     fn a_joined_cow_replacement_cannot_reuse_the_old_read_pointer() {
@@ -331,7 +333,7 @@ mod tests {
         // Check retirement before changing registry mode: a new Snapshot
         // must not accidentally hide a stale software read address.
         let v = m.parallel_view(&mut registry).unwrap();
-        assert_eq!(v.translations.entry(BASE).get().read_data, 0);
+        assert_eq!(v.operands().entry(BASE).get().read_data, 0);
         drop(v);
         registry.use_hardware();
         let mut v = m.parallel_view(&mut registry).unwrap();

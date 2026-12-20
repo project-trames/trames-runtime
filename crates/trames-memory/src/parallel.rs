@@ -22,6 +22,7 @@ mod native;
 #[cfg(feature = "native-code")]
 mod native_shared;
 mod observation;
+mod operands;
 pub(super) mod page;
 #[cfg(test)]
 mod readonly;
@@ -651,41 +652,49 @@ enum HardwareActors {
     Multiple,
 }
 
-/// Send, with worker-local translations and read leases; never Sync.
+// A loan from an active anonymous mapping keeps the exact Frame until its
+// caller crosses a mutable boundary. Metadata borrows can coexist across
+// revisions at the same address, so retain those by allocation identity.
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
+enum Pin {
+    Anonymous(u64),
+    Metadata(usize),
+}
+
+/// An admitted user mapping. Only software execution owns operand
+/// translations and interpreter leases. Send, never Sync.
+// Place the snapshot, operand base and access modes together. Hardware
+// mapping tokens are never needed for a software operand hit.
+#[repr(C)]
 pub struct View {
-    stack_limits: Option<Arc<regions::MemoryPolicy>>,
-    nodes: vma_policy::NodePolicies,
     snapshot: Arc<Snapshot>,
-    publication: Option<Arc<layout::Publication>>,
-    translations: translation::Table,
-    cached_tlb_epoch: u64,
-    mapping_actor: mapping::Actor,
-    mmu_cache: mmu::Cache,
-    hardware_chunks: [Cell<(u64, u64)>; 16],
+    operands: Option<translation::Operands>,
     private_mode: PrivateMode,
     hardware_mode: bool,
     hardware_actors: HardwareActors,
     raw_enabled: bool,
-    raw_writes: core::cell::RefCell<BTreeMap<u64, crate::PageWriter>>,
-    read_leases: core::cell::RefCell<BTreeMap<(u64, usize), Box<ReadLease>>>,
-    interpreter_scope: Option<crate::InterpreterScope>,
+    stack_limits: Option<Arc<regions::MemoryPolicy>>,
+    nodes: vma_policy::NodePolicies,
+    publication: Option<Arc<layout::Publication>>,
+    cached_tlb_epoch: u64,
+    mapping_actor: mapping::Actor,
+    hardware_chunks: [Cell<(u64, u64)>; 16],
     // Cold borrowed metadata survives row collisions until the mutable scope
     // boundary. Hot rows own their exact anonymous Frames, not the whole mm.
-    scoped_frames: core::cell::RefCell<trames_shared::collections::HashMap<usize, Arc<Frame>>>,
+    scoped_frames: core::cell::RefCell<trames_shared::collections::HashMap<Pin, Arc<Frame>>>,
 }
 /// Clone a worker-local view over the same frozen address space, with its own
 /// translation cells. This is a shared-VM view, not a process fork.
 impl Clone for View {
     fn clone(&self) -> Self {
-        let mut view = Self::new(
+        let mut view = Self::from_mapping(
             self.snapshot.clone(),
             self.publication.clone(),
             self.nodes.clone(),
+            self.operands.is_some(),
         );
         view.stack_limits.clone_from(&self.stack_limits);
-        if self.hardware_mode {
-            view.enable_hardware();
-        }
+        view.hardware_mode = self.hardware_mode;
         view
     }
 }
@@ -717,10 +726,22 @@ impl View {
         publication: Option<Arc<layout::Publication>>,
         nodes: vma_policy::NodePolicies,
     ) -> Self {
+        // The backing format alone does not grant CPU execution rights.
+        let software = !snapshot.hardware;
+        Self::from_mapping(snapshot, publication, nodes, software)
+    }
+    fn from_mapping(
+        snapshot: Arc<Snapshot>,
+        publication: Option<Arc<layout::Publication>>,
+        nodes: vma_policy::NodePolicies,
+        software: bool,
+    ) -> Self {
         snapshot.users.count.fetch_add(1, Ordering::Relaxed);
         let mapping_actor = snapshot.mapping.register(&snapshot.tlb_epoch);
         let cached_tlb_epoch = mapping_actor.epoch();
-        let translations = snapshot.take_tlb();
+        // Join the revocation domain before borrowing any cached rows. An
+        // edit racing registration must not stamp older rows with its epoch.
+        let operands = software.then(|| snapshot.take_operands(cached_tlb_epoch));
         Self {
             stack_limits: None,
             snapshot,
@@ -728,17 +749,13 @@ impl View {
             publication,
             cached_tlb_epoch,
             mapping_actor,
-            mmu_cache: mmu::Cache::default(),
             hardware_chunks: core::array::from_fn(|_| Cell::new((u64::MAX, 0))),
             private_mode: PrivateMode::Guarded,
             hardware_mode: false,
+            operands,
             hardware_actors: HardwareActors::Unverified,
             raw_enabled: false,
-            raw_writes: Default::default(),
-            read_leases: Default::default(),
-            interpreter_scope: None,
             scoped_frames: Default::default(),
-            translations,
         }
     }
     /// Bind layout-stop readiness before publishing this execution actor.
@@ -795,16 +812,18 @@ impl View {
     /// completion through finish_mapping_edit.
     /// Shared/custom backings and physically shared fork pages never qualify.
     pub unsafe fn try_exclusive_private(&mut self) -> bool {
-        self.interpreter_scope = None;
+        if let Some(operands) = &mut self.operands {
+            operands.loans.scope = None;
+        }
         self.private_mode = PrivateMode::Guarded;
-        if self.hardware_mode {
+        if self.operands.is_none() || self.hardware_mode {
             return false;
         }
         if self.snapshot.users.count.load(Ordering::Acquire) != 1 {
             return false;
         }
         self.private_mode = PrivateMode::Exclusive;
-        self.interpreter_scope = Some(crate::InterpreterScope::new());
+        self.operands.as_mut().unwrap().loans.scope = Some(crate::InterpreterScope::new());
         true
     }
     pub fn exclusive_private_enabled(&self) -> bool {
@@ -837,7 +856,9 @@ impl View {
     }
     unsafe fn admit_epoch<const RAW: bool>(views: &mut [&mut Self]) -> bool {
         for view in views.iter_mut() {
-            view.interpreter_scope = None;
+            if let Some(operands) = &mut view.operands {
+                operands.loans.scope = None;
+            }
             view.retire_raw_writes();
             view.raw_enabled = false;
             view.private_mode = PrivateMode::Guarded;
@@ -845,7 +866,9 @@ impl View {
         let Some(first) = views.first() else {
             return false;
         };
-        if views.iter().any(|v| v.hardware_mode)
+        if views
+            .iter()
+            .any(|v| v.operands.is_none() || v.hardware_mode)
             || first.snapshot.users.count.load(Ordering::Acquire) != views.len()
             || views
                 .iter()
@@ -916,7 +939,7 @@ impl View {
         };
         for view in views {
             view.private_mode = mode;
-            view.interpreter_scope = Some(crate::InterpreterScope::new());
+            view.operands.as_mut().unwrap().loans.scope = Some(crate::InterpreterScope::new());
             view.raw_enabled = RAW
                 && view.snapshot.fast_reads
                 && cfg!(target_arch = "aarch64")
@@ -1005,10 +1028,13 @@ mod tests;
 impl View {
     pub fn benchmark_disable_cached_alias(&mut self, address: u64) -> Result<usize, MemoryError> {
         let base = address & !(PAGE_SIZE - 1);
+        if self.operands.is_none() {
+            return Err(MemoryError::InvalidRange);
+        }
         let mut entry = self.operand_translation(address, Access::Read)?;
         let original = entry.cpu;
         entry.cpu = 0;
-        self.translations.entry(base).set(entry);
+        self.operands().entry(base).set(entry);
         Ok(original)
     }
     pub fn benchmark_private_access(&self, address: u64) -> Result<u8, MemoryError> {
@@ -1016,7 +1042,7 @@ impl View {
     }
     pub fn benchmark_cached_alias(&self, address: u64) -> Option<usize> {
         let base = address & !(PAGE_SIZE - 1);
-        let entry = self.translations.entry(base).get();
+        let entry = self.operands.as_ref()?.entry(base).get();
         entry.matches(base, Translation::VALID).then_some(entry.cpu)
     }
 }

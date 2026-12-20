@@ -220,6 +220,25 @@ impl std::ops::Deref for Executor {
         self.controls.as_ref().expect("live private CPU controls")
     }
 }
+/// Only a lower-EL abort has a fault status code in ISS[5:0]. Other
+/// exceptions (including a native call instruction) can leave FAR stale.
+fn fault_access(m: &Mailbox) -> std::result::Result<Access, super::EngineError> {
+    match ((m.syndrome >> 26) & 63, m.syndrome & 63) {
+        (0x20 | 0x24, 0..=3) => Err(MemoryError::AddressRange(m.address).into()),
+        (0x24, 0x21) => Err(MemoryError::Alignment(m.address).into()),
+        (0x20, 4..=15) => Ok(Access::Execute),
+        // Cache maintenance can report WnR for a read-only page.
+        (0x24, 4..=15) if m.syndrome & (1 << 6) != 0 && m.syndrome & (1 << 8) == 0 => {
+            Ok(Access::Write)
+        }
+        (0x24, 4..=15) => Ok(Access::Read),
+        _ => Err(super::EngineError::Trap {
+            syndrome: m.syndrome,
+            address: m.address,
+        }),
+    }
+}
+
 impl Executor {
     pub fn new() -> Result<Self> {
         let vm = Vm::shared()?;
@@ -728,28 +747,7 @@ impl Executor {
         memory: &mut View,
         m: &Mailbox,
     ) -> std::result::Result<(), super::EngineError> {
-        let ec = (m.syndrome >> 26) & 63;
-        let status = m.syndrome & 63;
-        if status == 0x21 {
-            return Err(MemoryError::Alignment(m.address).into());
-        }
-        if status <= 3 {
-            return Err(MemoryError::AddressRange(m.address).into());
-        }
-        if (ec != 0x20 && ec != 0x24) || !(4..=15).contains(&status) {
-            return Err(super::EngineError::Trap {
-                syndrome: m.syndrome,
-                address: m.address,
-            });
-        }
-        let access = if ec == 0x20 {
-            Access::Execute
-        } else if m.syndrome & (1 << 6) != 0 && m.syndrome & (1 << 8) == 0 {
-            Access::Write
-        } else {
-            Access::Read
-        };
-        self.map_page(memory, m.address, access)
+        self.map_page(memory, m.address, fault_access(m)?)
     }
     fn map_page(
         &mut self,
@@ -1140,6 +1138,41 @@ impl Drop for Executor {
 #[cfg(test)]
 mod hardware_checkpoints {
     use super::*;
+    #[test]
+    fn only_lower_el_aborts_have_memory_fault_status() {
+        use super::super::EngineError;
+        let fault = |syndrome| {
+            fault_access(&Mailbox {
+                syndrome,
+                address: 0x1234,
+                ..Default::default()
+            })
+        };
+        for ec in 0..64 {
+            for status in 0..64 {
+                let syndrome = (ec << 26) | status;
+                match (ec, status) {
+                    (0x20 | 0x24, 0..=3) => assert!(matches!(
+                        fault(syndrome),
+                        Err(EngineError::Memory(MemoryError::AddressRange(0x1234)))
+                    )),
+                    (0x24, 0x21) => assert!(matches!(
+                        fault(syndrome),
+                        Err(EngineError::Memory(MemoryError::Alignment(0x1234)))
+                    )),
+                    (0x20, 4..=15) => assert_eq!(fault(syndrome).unwrap(), Access::Execute),
+                    (0x24, 4..=15) => {
+                        assert_eq!(fault(syndrome).unwrap(), Access::Read);
+                        assert_eq!(fault(syndrome | 64).unwrap(), Access::Write);
+                        assert_eq!(fault(syndrome | 64 | 256).unwrap(), Access::Read);
+                    }
+                    _ => assert!(matches!(
+                        fault(syndrome), Err(EngineError::Trap { syndrome: got, address: 0x1234 }) if got == syndrome
+                    )),
+                }
+            }
+        }
+    }
     trait PrepareShared {
         fn prepare_shared(&mut self) -> std::result::Result<(), MemoryError>;
     }
@@ -1690,6 +1723,24 @@ mod hardware_checkpoints {
         let mut bv = b.parallel_view(&mut br).unwrap();
         bv.enable_hardware();
         let mut executor = Executor::new().unwrap();
+        // Count and compare the complete 4 KiB working set, including
+        // pages covered by a block or backed by a split range.
+        let working_set = |executor: &Executor| {
+            let tables = &executor.space().tables;
+            assert_eq!(tables.mapped_pages(), COUNT);
+            let pages = (0..COUNT)
+                .map(|index| {
+                    let va = BASE + index as u64 * PAGE as u64;
+                    assert!(
+                        tables.lock(va).satisfies(va, Access::Read),
+                        "missing {va:#x}"
+                    );
+                    tables.binding(va).unwrap()
+                })
+                .collect::<Vec<_>>();
+            (tables.root(), pages)
+        };
+        let mut initial = Vec::new();
         for view in [&mut av, &mut bv] {
             executor.synchronize(view).unwrap();
             for index in 0..COUNT {
@@ -1704,17 +1755,18 @@ mod hardware_checkpoints {
                     )
                     .unwrap();
             }
-            assert_eq!(executor.individual_bindings().len(), COUNT);
+            initial.push(working_set(&executor));
         }
+        assert_ne!(initial[0].0, initial[1].0);
         for _ in 0..3 {
-            for view in [&mut av, &mut bv] {
+            for (view, expected) in [&mut av, &mut bv].into_iter().zip(&initial) {
                 let before = executor.mapping_inspections;
                 executor.synchronize(view).unwrap();
-                assert_eq!(
-                    executor.individual_bindings().len(),
-                    COUNT,
-                    "live root was evicted by its peer"
-                );
+                let (root, pages) = working_set(&executor);
+                assert_eq!(root, expected.0, "live root was evicted by its peer");
+                for (index, page) in pages.iter().enumerate() {
+                    assert_eq!(*page, expected.1[index], "replaced mapping at page {index}");
+                }
                 assert_eq!(executor.mapping_inspections, before);
             }
         }

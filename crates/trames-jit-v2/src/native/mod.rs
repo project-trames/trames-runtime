@@ -958,7 +958,7 @@ mod tests {
         let mut registry = trames_memory::parallel::Registry::default();
         registry.use_hardware();
         let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+        view.enable_fastmem();
         let mut arena = fastmem::Arena::new().unwrap();
         arena.sync(&mut view);
         assert!(arena.project(&mut view, 0x2000, false));

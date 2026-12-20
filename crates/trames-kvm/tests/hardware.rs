@@ -140,6 +140,22 @@ fn deadline_state_and_preentry_kick_survive_worker_migration() {
 #[test]
 #[ignore = "requires real ARM64 Linux KVM and 4KiB host pages"]
 fn architectural_step_retries_faults_and_survives_task_and_worker_switches() {
+    fn step(cpu: &mut Cpu, engine: &mut Engine, memory: &mut Memory) -> SliceOutcome {
+        cpu.set_single_step(true);
+        let before = cpu.architectural_state();
+        let start = std::time::Instant::now();
+        loop {
+            match cpu.run(engine, memory, u64::MAX) {
+                // Host preemption can consume a 2 ms quantum during fault
+                // admission. Retry only an entirely unretired instruction.
+                SliceOutcome::Yield { .. } => {
+                    assert_eq!(cpu.architectural_state(), before, "yield retired a step");
+                    assert!(start.elapsed() < std::time::Duration::from_secs(3));
+                }
+                result => return result,
+            }
+        }
+    }
     let (mut cpu, mut memory) = setup(&[
         0x91000442, // ADD X2,X2,#1
         0xf9400143, // LDR X3,[X10] (first access needs a stage-one fault)
@@ -156,15 +172,19 @@ fn architectural_step_retries_faults_and_survives_task_and_worker_switches() {
     let mut first = Engine::default();
     let mut second = Engine::default();
     for (index, engine) in [&mut first, &mut second].into_iter().enumerate() {
-        cpu.set_single_step(true);
-        assert!(matches!(
-            cpu.run(engine, &mut memory, u64::MAX),
-            SliceOutcome::Fault(trames_engine::CpuFault::Trap {
-                signal: 5,
-                code: 2,
-                ..
-            })
-        ));
+        let result = step(&mut cpu, engine, &mut memory);
+        assert!(
+            matches!(
+                result,
+                SliceOutcome::Fault(trames_engine::CpuFault::Trap {
+                    signal: 5,
+                    code: 2,
+                    ..
+                })
+            ),
+            "step {index}: {result:?} pc={:#x}",
+            cpu.pc()
+        );
         assert_eq!(cpu.pc(), CODE + (index as u64 + 1) * 4);
         assert_eq!(cpu.x(2), 1);
         assert_eq!(cpu.architectural_state().nzcv & (1 << 21), 0);
@@ -173,9 +193,8 @@ fn architectural_step_retries_faults_and_survives_task_and_worker_switches() {
     }
     assert_eq!(cpu.x(3), 0x123456789abcdef0);
     // An SVC remains one original syscall, not an EL1 debug stop.
-    cpu.set_single_step(true);
     assert!(matches!(
-        cpu.run(&mut first, &mut memory, u64::MAX),
+        step(&mut cpu, &mut first, &mut memory),
         SliceOutcome::Syscall { .. }
     ));
     assert_eq!(cpu.pc(), CODE + 12);

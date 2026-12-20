@@ -23,8 +23,11 @@ impl View {
             })
     }
     pub(super) fn retire_raw_page(&self, base: u64) {
-        if let Some(writer) = self.raw_writes.borrow_mut().remove(&base) {
-            let row = self.translations.entry(base);
+        let Some(operands) = &self.operands else {
+            return;
+        };
+        if let Some(writer) = operands.loans.raw_writes.borrow_mut().remove(&base) {
+            let row = self.operands().entry(base);
             let mut entry = row.get();
             if entry.matches(base, Translation::VALID) {
                 entry.cpu &= !Translation::WRITE_GRANT;
@@ -36,9 +39,12 @@ impl View {
         }
     }
     pub(super) fn retire_raw_writes(&self) {
-        let writes = core::mem::take(&mut *self.raw_writes.borrow_mut());
+        let Some(operands) = &self.operands else {
+            return;
+        };
+        let writes = core::mem::take(&mut *operands.loans.raw_writes.borrow_mut());
         for (base, writer) in writes {
-            let row = self.translations.entry(base);
+            let row = self.operands().entry(base);
             let mut entry = row.get();
             if entry.matches(base, Translation::VALID) {
                 entry.cpu &= !Translation::WRITE_GRANT;
@@ -51,7 +57,9 @@ impl View {
     }
     pub(super) fn grant_raw_write(&self, frame: &Frame, mut entry: Translation) -> Translation {
         if entry.cpu & Translation::WRITE_GRANT == 0 {
-            self.raw_writes
+            self.operands()
+                .loans
+                .raw_writes
                 .borrow_mut()
                 .entry(frame.base)
                 .or_insert_with(|| {
@@ -123,7 +131,7 @@ impl View {
             return Ok((None, token));
         };
         if frame.permissions.write {
-            let entry = self.translations.entry(frame.base).get();
+            let entry = self.operands().entry(frame.base).get();
             self.grant_raw_write(frame, entry);
         }
         Ok((Some(pointer.wrapping_add(offset)), token))
@@ -443,7 +451,7 @@ mod tests {
         let mut a = m.parallel_view(&mut Registry::default()).unwrap();
         let other = (1..8192)
             .map(|i| 0x10000 + i * PAGE_SIZE)
-            .find(|&base| core::ptr::eq(a.translations.entry(0x10000), a.translations.entry(base)))
+            .find(|&base| core::ptr::eq(a.operands().entry(0x10000), a.operands().entry(base)))
             .unwrap();
         a.write_array(0x10000, [1u8; 8]).unwrap();
         a.write_array(other, [2u8; 8]).unwrap();
@@ -453,7 +461,7 @@ mod tests {
         assert!(b.data_page_identity(0x10000).is_none());
         a.read_array::<8>(other).unwrap();
         assert!(b.data_page_identity(0x10000).is_some());
-        assert!(a.raw_writes.borrow().is_empty());
+        assert!(a.operands().loans.raw_writes.borrow().is_empty());
     }
     #[test]
     fn raw_bulk_crosses_pages_without_guest_slices_and_preserves_overlap() {

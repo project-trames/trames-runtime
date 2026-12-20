@@ -176,6 +176,33 @@ mod native {
             Instant::now() >= self.until
         }
     }
+    #[test]
+    #[ignore = "requires the AArch64 Session fixtures built by session_parity.py"]
+    fn session_linux_inputs() {
+        assert!(trames_jit_v2::NATIVE_COMPILED);
+        let dir = std::path::PathBuf::from(std::env::var_os("TRAMES_SESSION_CASES").unwrap());
+        let manifest = std::fs::read_to_string(dir.join("cases.txt")).unwrap();
+        assert!(!manifest.is_empty());
+        let mut failures = Vec::new();
+        for line in manifest.lines() {
+            let (name, code) = line.split_once(' ').unwrap();
+            assert!(name.bytes().all(|c| c.is_ascii_alphanumeric()));
+            let bytes = std::fs::read(dir.join(name)).unwrap();
+            let mut runtime =
+                trames_session::Runtime::<Cpu>::load(&bytes, &[name.into()], &[]).unwrap();
+            runtime.cpu_count = 4;
+            let mut output = Output {
+                until: Instant::now() + Duration::from_secs(30),
+            };
+            let actual = runtime.run(&mut output, u64::MAX).map(|exit| exit.code);
+            println!("{name} expected {code}, got {actual:?}");
+            if actual.as_ref().ok() != Some(&code.parse::<u8>().unwrap()) {
+                failures.push(name);
+            }
+        }
+        assert!(failures.is_empty(), "failed {failures:?}");
+    }
+
     fn elf(words: &[u32]) -> Vec<u8> {
         let mut bytes = vec![0u8; 0x2000];
         bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");

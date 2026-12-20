@@ -320,7 +320,10 @@ impl View {
     #[inline]
     pub(super) fn frame(&self, address: u64, access: Access) -> Result<&Frame, MemoryError> {
         let base = address & !(PAGE_SIZE - 1);
-        let cached = self.translations.entry(base).get();
+        let Some(operands) = &self.operands else {
+            return self.resolve_frame(address, access);
+        };
+        let cached = operands.entry(base).get();
         if cached.matches(base, Translation::access_bit(access)) {
             // SAFETY: explicit frame slabs are stable. Anonymous row owners and
             // live publication retirement retain their exact Frame until this
@@ -332,12 +335,55 @@ impl View {
     #[cold]
     #[inline(never)]
     pub(super) fn frame_slow(&self, address: u64, access: Access) -> Result<&Frame, MemoryError> {
+        self.resolve_frame(address, access)
+    }
+    // An actual access can race a live discard while the original borrow
+    // is still admitted. Keep the admitted object until the same boundary
+    // that acknowledges the mapping edit. No permission or alias cache.
+    fn anonymous_access(
+        &self,
+        address: u64,
+        access: Access,
+    ) -> Result<Option<&Frame>, MemoryError> {
+        if self.operands.is_some() {
+            return Ok(self
+                .snapshot
+                .anonymous
+                .get(address, access)?
+                .map(|f| self.pin_frame(f)));
+        }
+        let key = Pin::Anonymous(address & !(PAGE_SIZE - 1));
+        let admitted = self.scoped_frames.borrow().get(&key).map(Arc::as_ptr);
+        let pointer = if let Some(pointer) = admitted {
+            pointer
+        } else {
+            let Some(frame) = self.snapshot.anonymous.get(address, access)? else {
+                return Ok(None);
+            };
+            // A provider may have reentered. Always take the pointer from
+            // the retained object, even if another loan won the insertion.
+            Arc::as_ptr(self.scoped_frames.borrow_mut().entry(key).or_insert(frame))
+        };
+        // SAFETY: the map retains its Arc until mutable scope completion.
+        // Neither resolution nor a nested access removes an existing loan.
+        let frame = unsafe { &*pointer };
+        if !frame.permissions.allows(access) {
+            return Err(MemoryError::Permission { address, access });
+        }
+        Ok(Some(frame))
+    }
+
+    // The mapping authority is identical for a software miss and a kernel
+    // access on a physical mapping. Only the former publishes an operand.
+    fn resolve_frame(&self, address: u64, access: Access) -> Result<&Frame, MemoryError> {
         let base = address & !(PAGE_SIZE - 1);
         let Some(&index) = self.snapshot.pages.get(&base) else {
-            if let Some(frame) = self.snapshot.anonymous.get(address, access)? {
-                let frame = self.pin_frame(frame);
+            if let Some(frame) = self.anonymous_access(address, access)? {
                 if let Some(faults) = &self.snapshot.userfaults {
                     faults.check(address, access)?;
+                }
+                if self.operands.is_none() {
+                    return Ok(frame);
                 }
                 let mut entry = Translation::new(
                     base,
@@ -410,6 +456,9 @@ impl View {
                     .request_fork_write(address, frame.bytes.identity));
             }
         }
+        let Some(operands) = &self.operands else {
+            return Ok(frame);
+        };
         let permissions = frame.permissions.admitted(frame.admits_write());
         // Slots reserve fixed 256-element chunks; a live Snapshot never moves
         // this Frame. Existing pointer tokens already cover anonymous Frames.
@@ -421,7 +470,7 @@ impl View {
             if self.hardware_mode {
                 0
             } else {
-                self.snapshot.mmu.page_alias(&self.mmu_cache, base)
+                self.snapshot.mmu.page_alias(&operands.loans.aliases, base)
             },
         );
         if frame.charge.write_ready() {
@@ -535,8 +584,11 @@ impl View {
     pub(super) fn ensure_resident(&self, frame: &Frame, address: u64) -> Result<(), MemoryError> {
         // Fork can revoke write admission on a retained immutable View. Recheck
         // the same relaxed page state before reusing its paid translation.
-        let cell = &self.translations.entry(frame.base);
-        let mut entry = cell.get();
+        let Some(operands) = &self.operands else {
+            self.load_frame(frame, address)?;
+            return frame.charge.ensure_write();
+        };
+        let mut entry = operands.entry(frame.base).get();
         if entry.matches(frame.base, Translation::RESIDENT) && frame.charge.write_ready() {
             return Ok(());
         }
@@ -624,7 +676,7 @@ impl View {
         can_defer: bool,
     ) -> Result<(), MemoryError> {
         if !input.is_empty() && self.raw_frame(frame) {
-            let mut entry = self.translations.entry(frame.base).get();
+            let mut entry = self.operands().entry(frame.base).get();
             if entry.matches(frame.base, Translation::VALID) {
                 if entry.tag & Translation::CANONICAL == 0 {
                     entry = self.qualify_software_read(entry, offset, input.len());
@@ -764,7 +816,7 @@ impl CpuMemory for View {
         self.snapshot.va_limit
     }
     fn data_page_identity(&mut self, address: u64) -> Option<(u64, u64, u64)> {
-        if self.hardware_mode || self.userfaults_active() {
+        if self.operands.is_none() || self.hardware_mode || self.userfaults_active() {
             return None;
         }
         let frame = self
@@ -777,7 +829,7 @@ impl CpuMemory for View {
         frame.bytes.mutable()?.data_token()
     }
     fn interpreter_stable(&self) -> bool {
-        !self.hardware_mode && !self.userfaults_active()
+        self.operands.is_some() && !self.hardware_mode && !self.userfaults_active()
     }
 
     fn interpreter_available(&self) -> bool {
@@ -793,12 +845,12 @@ impl CpuMemory for View {
         // metadata readers keep their live accounting/guards. Clones and new
         // cohort admissions revoke both kinds of cached access.
         self.interpreter_available()
-            .then_some(self.interpreter_scope)
+            .then(|| self.operands().loans.scope)
             .flatten()
     }
 
     unsafe fn interpreter_read(&mut self, address: u64) -> Option<crate::InterpreterRead> {
-        if self.hardware_mode || self.userfaults_active() {
+        if self.operands.is_none() || self.hardware_mode || self.userfaults_active() {
             return None;
         }
         let frame = self
@@ -820,7 +872,7 @@ impl CpuMemory for View {
         let direct_read = if !self.hardware_mode && !already_unlocked {
             frame.bytes.mutable().map(|storage| {
                 let key = Arc::as_ptr(storage) as usize;
-                let mut leases = self.read_leases.borrow_mut();
+                let mut leases = self.operands().loans.read_leases.borrow_mut();
                 let reader = leases.entry((frame.base, key)).or_default();
                 core::ptr::NonNull::from(reader.as_ref())
             })
@@ -844,7 +896,7 @@ impl CpuMemory for View {
         address: u64,
         write: bool,
     ) -> Option<crate::InterpreterPage> {
-        if self.hardware_mode || self.userfaults_active() {
+        if self.operands.is_none() || self.hardware_mode || self.userfaults_active() {
             return None;
         }
         let base = address & 0x00ff_ffff_ffff_f000;
@@ -1383,42 +1435,13 @@ impl CpuMemory for View {
     fn read_array<const N: usize>(&self, address: u64) -> Result<[u8; N], MemoryError> {
         let address = address & 0x00ffffffffffffff;
         let offset = address as usize & (PAGE_SIZE as usize - 1);
-        let mut bytes = [0; N];
         if N != 0 && N <= PAGE_SIZE as usize - offset {
-            let mut entry = self.operand_translation(address, Access::Read)?;
-            // The cached software address is distinct from the protected CPU
-            // alias. Only original exclusive/read-only admission can use it.
-            // SAFETY: checked readable row, one-page operand and this View's
-            // exclusive/immutable admission; qualification pins its allocation.
-            if let Some(bytes) = unsafe { entry.private_read::<N>(self.private_mode, offset) } {
-                return Ok(bytes);
+            if let Some(operands) = &self.operands {
+                return operands.read(self, address, offset);
             }
-            let checked = (self.private_mode as u64) << Translation::CHECK_SHIFT;
-            if checked != 0 && entry.tag & checked == 0 {
-                entry = self.qualify_private_read(entry);
-                // SAFETY: identical bounds/ownership after cold qualification.
-                if let Some(bytes) = unsafe { entry.private_read::<N>(self.private_mode, offset) } {
-                    return Ok(bytes);
-                }
-            }
-            if matches!(N, 1 | 2 | 4 | 8 | 16) {
-                if let Some(bytes) = self.software_read_entry::<N>(entry, offset) {
-                    return Ok(bytes);
-                }
-                if let Some(bytes) = self.mmu_read_entry::<N>(entry, offset) {
-                    return Ok(bytes);
-                }
-            }
-            let frame = self.snapshot.frame_token(entry.frame);
-            self.load_frame(frame, address)?;
-            if frame.backed {
-                frame.charge.ensure()?;
-            }
-            frame.charge.note_zero_read();
-            self.read_fragment(frame, offset, &mut bytes)?;
-        } else {
-            self.read(address, &mut bytes)?;
         }
+        let mut bytes = [0; N];
+        self.read(address, &mut bytes)?;
         Ok(bytes)
     }
     #[inline]
@@ -1430,37 +1453,11 @@ impl CpuMemory for View {
         let address = address & 0x00ffffffffffffff;
         let offset = address as usize & (PAGE_SIZE as usize - 1);
         if N != 0 && N <= PAGE_SIZE as usize - offset {
-            let mut entry = self.operand_translation(address, Access::Write)?;
-            if entry.tag & Translation::CANONICAL == 0 && self.raw_enabled {
-                let frame = self.snapshot.frame_token(entry.frame);
-                if self.raw_frame(frame) {
-                    self.ensure_resident(frame, address)?;
-                    entry = self.qualify_software_read(
-                        self.translations.entry(frame.base).get(),
-                        offset,
-                        N,
-                    );
-                }
+            if let Some(operands) = &self.operands {
+                return operands.write(self, address, offset, bytes);
             }
-            if matches!(N, 1 | 2 | 4 | 8 | 16)
-                && (self.software_write_entry(entry, offset, bytes)
-                    || self.mmu_write_entry(entry, offset, bytes))
-            {
-                return Ok(());
-            }
-            let frame = self.snapshot.frame_token(entry.frame);
-            if frame.backed || entry.tag & Translation::RESIDENT == 0 || !frame.charge.write_ready()
-            {
-                self.load_frame(frame, address)?;
-                frame.charge.ensure_write()?;
-                let mut ready = entry;
-                ready.tag |= Translation::RESIDENT;
-                self.install_translation(ready);
-            }
-            self.write_resident_fragment(frame, offset, &bytes, true)
-        } else {
-            self.write(address, &bytes)
         }
+        self.write(address, &bytes)
     }
     fn write(&mut self, address: u64, input: &[u8]) -> Result<(), MemoryError> {
         let mut address = address & 0x00ffffffffffffff;

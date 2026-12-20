@@ -99,7 +99,7 @@ impl View {
                 .unwrap()
                 .wrapping_add(si);
             let (df, di) = self.reached(d, n, Access::Write)?;
-            self.grant_raw_write(df, self.translations.entry(df.base).get());
+            self.grant_raw_write(df, self.operands().entry(df.base).get());
             let output = unsafe { df.bytes.mutable().unwrap().private_raw_base(true) }
                 .unwrap()
                 .wrapping_add(di);
@@ -679,7 +679,7 @@ impl NativeMemory for View {
                 let at = address + done as u64;
                 let n = (len - done).min((PAGE_SIZE - at % PAGE_SIZE) as usize);
                 let (frame, offset) = self.reached(at, n, Access::Write)?;
-                self.grant_raw_write(frame, self.translations.entry(frame.base).get());
+                self.grant_raw_write(frame, self.operands().entry(frame.base).get());
                 let output = unsafe { frame.bytes.mutable().unwrap().private_raw_base(true) }
                     .unwrap()
                     .wrapping_add(offset);

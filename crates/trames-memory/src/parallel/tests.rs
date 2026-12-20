@@ -660,10 +660,10 @@ fn pinned_ordinary_reads_do_not_acquire_regions_or_change_exclusive_tokens() {
         unsafe { reader.with_read(0, 8, |p| crate::raw::read_array::<8>(p)) },
         Some(13u64.to_le_bytes())
     );
-    assert!(!a.read_leases.borrow().is_empty());
+    assert!(!a.operands().loans.read_leases.borrow().is_empty());
     assert!(unsafe { View::try_private_epoch(&mut [&mut a, &mut b]) });
     assert!(
-        !a.read_leases.borrow().is_empty(),
+        !a.operands().loans.read_leases.borrow().is_empty(),
         "read-only leases survive unchanged View admissions"
     );
 }

@@ -97,24 +97,42 @@ impl Entry {
         })
     }
 }
-const HARDWARE_TRANSLATION_SLOTS: usize = 64;
+// JIT fastmem still executes checked software operands between native blocks.
+// Only the translator asks for this cache over physically mapped storage.
+const FASTMEM_TRANSLATION_SLOTS: usize = 64;
 
-#[derive(Default)]
-pub(super) struct Table {
+// Keep only the hot slice and one pointer in the execution context.
+// All owner tracking and revocation state follows the software cache.
+#[repr(C)]
+pub(super) struct Operands {
     pub(super) entries: Box<[Cell<Translation>]>,
+    pub(super) loans: Box<Loans>,
+}
+
+pub(super) struct Loans {
     owners: core::cell::RefCell<Vec<Option<Arc<Frame>>>>,
     dirty_entries: Box<[Cell<u64>]>,
     dirty_owners: Box<[Cell<u64>]>,
+    pub(super) aliases: mmu::Cache,
+    pub(super) raw_writes: core::cell::RefCell<BTreeMap<u64, crate::PageWriter>>,
+    pub(super) read_leases: core::cell::RefCell<BTreeMap<(u64, usize), Box<ReadLease>>>,
+    pub(super) scope: Option<crate::InterpreterScope>,
 }
-impl Table {
+impl Operands {
     fn new(slots: usize) -> Self {
         assert!(slots.is_power_of_two() && (64..=4096).contains(&slots));
         let words = slots >> 6;
         Self {
             entries: (0..slots).map(|_| Cell::new(Translation::EMPTY)).collect(),
-            owners: core::cell::RefCell::new((0..slots).map(|_| None).collect()),
-            dirty_entries: (0..words).map(|_| Cell::new(0)).collect(),
-            dirty_owners: (0..words).map(|_| Cell::new(0)).collect(),
+            loans: Box::new(Loans {
+                owners: core::cell::RefCell::new((0..slots).map(|_| None).collect()),
+                dirty_entries: (0..words).map(|_| Cell::new(0)).collect(),
+                dirty_owners: (0..words).map(|_| Cell::new(0)).collect(),
+                aliases: mmu::Cache::default(),
+                raw_writes: Default::default(),
+                read_leases: Default::default(),
+                scope: None,
+            }),
         }
     }
     #[inline(always)]
@@ -124,32 +142,36 @@ impl Table {
     #[inline(always)]
     pub(super) fn entry(&self, base: u64) -> &Cell<Translation> {
         let slot = self.slot_index(base);
-        // SAFETY: every live View owns a nonempty power-of-two table. The only
-        // empty placeholder is installed during Drop, after all access ends.
+        // SAFETY: Operands::new is the only constructor. The nonempty
+        // power-of-two length bounds slot_index, including after reuse.
         unsafe { self.entries.get_unchecked(slot) }
     }
     #[inline(always)]
     fn mark_entry(&self, base: u64) {
         let slot = self.slot_index(base);
-        let word = &self.dirty_entries[slot >> 6];
+        let word = &self.loans.dirty_entries[slot >> 6];
         word.set(word.get() | (1u64 << (slot & 63)));
     }
     pub(super) fn dirty_slots(&self) -> impl Iterator<Item = usize> + '_ {
-        self.dirty_entries.iter().enumerate().flat_map(|(w, cell)| {
-            let mut bits = cell.get();
-            core::iter::from_fn(move || {
-                if bits == 0 {
-                    return None;
-                }
-                let bit = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                Some((w << 6) | bit)
+        self.loans
+            .dirty_entries
+            .iter()
+            .enumerate()
+            .flat_map(|(w, cell)| {
+                let mut bits = cell.get();
+                core::iter::from_fn(move || {
+                    if bits == 0 {
+                        return None;
+                    }
+                    let bit = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    Some((w << 6) | bit)
+                })
             })
-        })
     }
     fn clear_owners(&mut self) {
-        let owners = self.owners.get_mut();
-        for (w, cell) in self.dirty_owners.iter_mut().enumerate() {
+        let owners = self.loans.owners.get_mut();
+        for (w, cell) in self.loans.dirty_owners.iter_mut().enumerate() {
             let mut bits = *cell.get_mut();
             if bits == 0 {
                 continue;
@@ -164,7 +186,7 @@ impl Table {
         }
     }
     fn clear(&mut self) {
-        for (w, cell) in self.dirty_entries.iter_mut().enumerate() {
+        for (w, cell) in self.loans.dirty_entries.iter_mut().enumerate() {
             let mut bits = *cell.get_mut();
             if bits == 0 {
                 continue;
@@ -181,7 +203,7 @@ impl Table {
     }
     fn replace_owner(&self, base: u64, owner: Option<Arc<Frame>>) -> Option<Arc<Frame>> {
         let slot = self.slot_index(base);
-        let word = &self.dirty_owners[slot >> 6];
+        let word = &self.loans.dirty_owners[slot >> 6];
         let mask = 1u64 << (slot & 63);
         let bits = word.get();
         if owner.is_none() && (bits & mask) == 0 {
@@ -192,13 +214,12 @@ impl Table {
         } else {
             word.set(bits & !mask);
         }
-        core::mem::replace(&mut self.owners.borrow_mut()[slot], owner)
+        core::mem::replace(&mut self.loans.owners.borrow_mut()[slot], owner)
     }
 }
 pub(super) struct Retired {
-    table: Table,
+    operands: Operands,
     epoch: u64,
-    hardware: bool,
 }
 impl Snapshot {
     pub(super) fn invalidate_tlb_epoch(&mut self) {
@@ -208,11 +229,11 @@ impl Snapshot {
             drop(self.tlbs.replace(Vec::new()));
         } else {
             // This Snapshot is uniquely joined. Spare rows cannot be read
-            // before take_tlb sees the changed epoch and clears their tags.
+            // before take_operands sees the changed epoch and clears their tags.
             // Release their old exact owners now, before quota reclamation.
             let mut tables = self.tlbs.replace(Vec::new());
             for spare in &mut tables {
-                spare.table.clear_owners();
+                spare.operands.clear_owners();
             }
             drop(self.tlbs.replace(tables));
         }
@@ -230,30 +251,36 @@ impl Snapshot {
         }
         epoch
     }
-    pub(super) fn take_tlb(&self) -> Table {
+    pub(super) fn take_operands(&self, actor_epoch: u64) -> Operands {
         if let Some(mut retired) = self.tlbs.with(Vec::pop) {
-            if retired.epoch != self.tlb_epoch.load(Ordering::Relaxed) || retired.hardware {
-                retired.table.clear();
+            if retired.epoch != actor_epoch
+                || retired.epoch != self.tlb_epoch.load(Ordering::Relaxed)
+            {
+                retired.operands.clear();
             }
-            return retired.table;
+            retired.operands.loans.aliases = mmu::Cache::default();
+            return retired.operands;
         }
-        // Hardware views only touch software translations on syscall copies;
-        // a 64-slot table fits in slab memory and clears in O(dirty).
-        Table::new(if self.hardware {
-            HARDWARE_TRANSLATION_SLOTS
+        Operands::new(if self.hardware {
+            FASTMEM_TRANSLATION_SLOTS
         } else {
             2048
         })
     }
 }
 impl View {
+    #[inline]
+    pub(super) fn operands(&self) -> &Operands {
+        self.operands.as_ref().expect("software operand access")
+    }
+
     /// Pin a cold anonymous metadata borrow through this access scope. An
     /// immutable borrow can outlive a collision in its software TLB row.
     pub(super) fn pin_frame(&self, frame: Arc<Frame>) -> &Frame {
         let pointer = Arc::as_ptr(&frame);
         self.scoped_frames
             .borrow_mut()
-            .entry(pointer as usize)
+            .entry(Pin::Metadata(pointer as usize))
             .or_insert(frame);
         // SAFETY: heap allocation is owned by scoped_frames until the next
         // mutable boundary. No outstanding safe &Frame can cross that boundary.
@@ -261,11 +288,15 @@ impl View {
     }
     pub(super) fn install_translation(&self, mut entry: Translation) {
         let base = entry.tag & !(PAGE_SIZE - 1);
-        let row = self.translations.entry(base);
+        let row = self.operands().entry(base);
         let old = row.get();
         if old.frame != entry.frame || old.tag & Translation::VALID == 0 {
-            let owner = self.scoped_frames.borrow().get(&entry.frame).cloned();
-            if let Some(previous) = self.translations.replace_owner(base, owner) {
+            let owner = self
+                .scoped_frames
+                .borrow()
+                .get(&Pin::Metadata(entry.frame))
+                .cloned();
+            if let Some(previous) = self.operands().replace_owner(base, owner) {
                 self.pin_frame(previous);
             }
         }
@@ -276,22 +307,26 @@ impl View {
                 self.retire_raw_page(old.tag & !(PAGE_SIZE - 1));
             }
         }
-        self.translations.mark_entry(base);
+        self.operands().mark_entry(base);
         row.set(entry);
     }
     pub(super) fn retire_tlb(&mut self) {
-        let mut table = core::mem::take(&mut self.translations); // empty Box allocates nothing
+        let Some(mut operands) = self.operands.take() else {
+            return;
+        };
+        debug_assert!(operands.loans.raw_writes.get_mut().is_empty());
+        operands.loans.scope = None;
+        operands.loans.read_leases.get_mut().clear();
         if self.hardware_mode {
-            table.clear();
+            operands.clear();
         }
         // Cache retention only. Active views are never limited by this size.
         // Grow outside the gate, swap an empty buffer on first use, and let
         // overflow rows (including physical owners) drop after publication.
         const CACHE: usize = 64;
         let mut retired = Some(Retired {
-            table,
+            operands,
             epoch: self.cached_tlb_epoch,
-            hardware: self.hardware_mode,
         });
         let mut prepared = Vec::new();
         loop {
@@ -313,19 +348,25 @@ impl View {
         }
     }
     pub(super) fn clear_cached_page(&self, base: u64) {
+        if self.operands.is_none() {
+            return;
+        }
         self.retire_raw_page(base);
-        let row = self.translations.entry(base);
+        let row = self.operands().entry(base);
         if row.get().matches(base, Translation::VALID) {
             row.set(Translation::EMPTY);
-            if let Some(owner) = self.translations.replace_owner(base, None) {
+            if let Some(owner) = self.operands().replace_owner(base, None) {
                 self.pin_frame(owner);
             }
         }
     }
     pub(super) fn clear_tlb(&mut self) {
-        self.interpreter_scope = None;
         self.retire_raw_writes();
-        self.translations.clear();
+        if let Some(operands) = &mut self.operands {
+            operands.loans.scope = None;
+            operands.clear();
+            operands.loans.read_leases.get_mut().clear();
+        }
         self.scoped_frames.get_mut().clear();
     }
 }
@@ -341,12 +382,12 @@ mod tests {
     }
     #[test]
     fn table_covers_eight_mib_and_folds_four_mib_strides() {
-        let table = Table::new(2048);
+        let table = Operands::new(2048);
         let pointers: BTreeSet<_> = (0..2048)
             .map(|i| table.entry(0x1000_0000 + i * PAGE_SIZE) as *const _ as usize)
             .collect();
         assert_eq!(pointers.len(), 2048);
-        let table = Table::new(1024);
+        let table = Operands::new(1024);
         assert!(!core::ptr::eq(table.entry(0), table.entry(4 << 20)));
     }
     #[test]
@@ -354,8 +395,8 @@ mod tests {
         let (mut memory, mut registry, base) = source();
         let view = memory.parallel_view(&mut registry).unwrap();
         assert_eq!(view.read_array::<8>(base), Ok([0; 8]));
-        let allocation = view.translations.entries.as_ptr();
-        let tag = view.translations.entry(base).get().tag;
+        let allocation = view.operands().entries.as_ptr();
+        let tag = view.operands().entry(base).get().tag;
         let snapshot = view.snapshot.clone();
         let publication = view.publication.clone();
         let nodes = view.nodes.clone();
@@ -364,15 +405,33 @@ mod tests {
         // test can legitimately advance the process-wide backing revision,
         // making Memory::parallel_view refresh even this anonymous mapping.
         let view = View::new(snapshot, publication, nodes);
-        assert_eq!(view.translations.entries.as_ptr(), allocation);
-        assert_eq!(view.translations.entry(base).get().tag, tag);
+        assert_eq!(view.operands().entries.as_ptr(), allocation);
+        assert_eq!(view.operands().entry(base).get().tag, tag);
         let clone = view.clone();
         assert_ne!(
-            view.translations.entries.as_ptr(),
-            clone.translations.entries.as_ptr()
+            view.operands().entries.as_ptr(),
+            clone.operands().entries.as_ptr()
         );
-        clone.translations.entry(base).set(Translation::EMPTY);
-        assert_eq!(view.translations.entry(base).get().tag, tag);
+        clone.operands().entry(base).set(Translation::EMPTY);
+        assert_eq!(view.operands().entry(base).get().tag, tag);
+    }
+    #[test]
+    fn cached_rows_belong_to_the_registered_access_epoch() {
+        let (mut memory, mut registry, base) = source();
+        let view = memory.parallel_view(&mut registry).unwrap();
+        let snapshot = view.snapshot.clone();
+        let epoch = view.cached_tlb_epoch;
+        assert_eq!(view.read_array::<8>(base), Ok([0; 8]));
+        assert_ne!(
+            view.operands().entry(base).get().tag,
+            Translation::EMPTY.tag
+        );
+        drop(view);
+        // Simulate a publication between joining the domain and taking a
+        // table from a newer reader. The snapshot's current epoch matches
+        // the retired table, but the incoming actor has not observed it.
+        let rows = snapshot.take_operands(epoch.wrapping_sub(1));
+        assert_eq!(rows.entry(base).get().tag, Translation::EMPTY.tag);
     }
     #[test]
     fn inplace_permission_change_invalidates_a_recycled_table() {
@@ -396,7 +455,7 @@ mod tests {
             "exercise in-place refresh"
         );
         assert_ne!(view.cached_tlb_epoch, epoch);
-        assert_eq!(view.translations.entry(base).get().tag, 0);
+        assert_eq!(view.operands().entry(base).get().tag, 0);
         assert_eq!(view.read_array::<8>(base), Ok([0x73; 8]));
         assert_eq!(
             view.write_array(base, [0; 8]),
@@ -427,14 +486,88 @@ mod tests {
         assert_eq!(view.read_array::<8>(base), Ok([0x2a; 8]));
     }
     #[test]
+    fn hardware_access_never_checks_out_or_recycles_operand_tables() {
+        for cow in [false, true] {
+            let (mut memory, mut registry, base) = source();
+            memory.prepare_hardware().unwrap();
+            if cow {
+                registry.use_hardware_cow();
+            } else {
+                registry.use_hardware();
+            }
+            let mut first = memory.parallel_view(&mut registry).unwrap();
+            first.enable_hardware();
+            let mut second = first.clone();
+            let snapshot = first.snapshot.clone();
+            assert!(first.operands.is_none() && second.operands.is_none());
+            let cross = base + PAGE_SIZE - 2;
+            first.write_array(base, [0xa5; 8]).unwrap();
+            assert_eq!(second.read_array::<8>(base), Ok([0xa5; 8]));
+            assert_eq!(second.native_read_array::<8>(base).unwrap(), [0xa5; 8]);
+            second.write_array(cross, [0x31; 4]).unwrap();
+            assert_eq!(first.read_array::<4>(cross), Ok([0x31; 4]));
+            drop((first, second));
+            assert_eq!(snapshot.tlbs.with(|spare| spare.len()), 0);
+            drop(snapshot);
+            memory.commit_parallel().unwrap();
+            assert_eq!(memory.read_array::<4>(cross), Ok([0x31; 4]));
+        }
+    }
+    #[test]
+    fn physical_actors_choose_operand_translation_independently() {
+        let (mut memory, mut registry, base) = source();
+        memory.prepare_hardware().unwrap();
+        registry.use_hardware();
+        let mut jit = memory.parallel_view(&mut registry).unwrap();
+        assert!(!jit.hardware_mode && jit.operands.is_none());
+        jit.enable_fastmem();
+        let mut cpu = jit.clone();
+        assert!(cpu.operands.is_some());
+        cpu.enable_hardware();
+        assert!(cpu.operands.is_none());
+        jit.write_array(base, [31u8; 8]).unwrap();
+        assert_eq!(cpu.read_array::<8>(base), Ok([31; 8]));
+        let snapshot = cpu.snapshot.clone();
+        drop(jit);
+        assert_eq!(snapshot.tlbs.with(|spare| spare.len()), 1);
+        let mut peer = memory.parallel_view(&mut registry).unwrap();
+        peer.enable_hardware();
+        assert!(peer.operands.is_none());
+        assert_eq!(snapshot.tlbs.with(|spare| spare.len()), 1);
+        peer.enable_fastmem();
+        assert_eq!(snapshot.tlbs.with(|spare| spare.len()), 0);
+        assert_eq!(peer.operands().entry(base).get().tag, 0);
+        cpu.write_array(base, [42u8; 8]).unwrap();
+        assert_eq!(peer.read_array::<8>(base), Ok([42; 8]));
+    }
+    #[test]
+    fn physical_scalar_crossing_a_protected_page_cannot_write_a_prefix() {
+        let (mut memory, mut registry, base) = source();
+        memory
+            .protect(base + PAGE_SIZE, PAGE_SIZE, Permissions::R)
+            .unwrap();
+        memory.prepare_hardware().unwrap();
+        registry.use_hardware();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        let start = base + PAGE_SIZE - 2;
+        view.write_array(start, [1, 2]).unwrap();
+        assert!(matches!(view.write_array(start, [3; 4]),
+            Err(MemoryError::Permission { address, access: Access::Write })
+                if address == base + PAGE_SIZE));
+        assert_eq!(view.read_array::<4>(start), Ok([1, 2, 0, 0]));
+        assert!(view.operands.is_none());
+    }
+    #[test]
     fn hardware_mode_transitions_erase_software_alias_rows() {
         let (mut memory, mut registry, base) = source();
         let mut view = memory.parallel_view(&mut registry).unwrap();
         view.read_array::<8>(base).unwrap();
-        assert_ne!(view.translations.entry(base).get().tag, 0);
+        assert_ne!(view.operands().entry(base).get().tag, 0);
         view.enable_hardware();
-        assert_eq!(view.translations.entry(base).get().tag, 0);
-        assert!(view.clone().hardware_mode);
+        assert!(view.operands.is_none());
+        let peer = view.clone();
+        assert!(peer.hardware_mode && peer.operands.is_none());
         assert_eq!(view.read_array::<8>(base), Ok([0; 8]));
     }
     #[test]
@@ -529,10 +662,11 @@ mod tests {
         );
         std::println!("memory_p3_flags slots=2048 reuse=true exports=true");
         std::println!(
-            "memory_p3_layout View={} Frame={} Table={} Snapshot={} Anonymous={} Store={}",
+            "memory_p3_layout View={} Frame={} Operands={} Loans={} Snapshot={} Anonymous={} Store={}",
             core::mem::size_of::<View>(),
             core::mem::size_of::<Frame>(),
-            core::mem::size_of::<Table>(),
+            core::mem::size_of::<Operands>(),
+            core::mem::size_of::<Loans>(),
             core::mem::size_of::<Snapshot>(),
             core::mem::size_of::<super::super::anonymous::Anonymous>(),
             core::mem::size_of::<crate::anonymous::Store>()
