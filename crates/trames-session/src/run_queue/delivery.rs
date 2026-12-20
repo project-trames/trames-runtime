@@ -46,7 +46,10 @@ enum Finish {
     Io(Box<IoCall>),
     Child(Box<trames_kernel::children::WaitCall>),
     Remainder(Remainder),
-    Futex { timed: bool },
+    Futex {
+        timed: bool,
+        result: Result<u64, u32>,
+    },
     Interrupted,
     Continue,
 }
@@ -124,12 +127,10 @@ impl Delivery {
                     let (address, left) = wait.interruption();
                     remainder(address, left)
                 }
-                Some(WaitState::Futex { wait, deadline }) => {
-                    wait.cancel();
-                    Finish::Futex {
-                        timed: deadline.is_some(),
-                    }
-                }
+                Some(WaitState::Futex { wait, deadline }) => Finish::Futex {
+                    timed: deadline.is_some(),
+                    result: wait.interrupt(),
+                },
                 Some(WaitState::Cgroup(_)) | None => Finish::Continue,
                 Some(_) => Finish::Interrupted,
             }
@@ -252,7 +253,9 @@ impl State {
                     }
                 }
             }
-            Finish::Futex { timed } => Some(Interrupted::futex(self.action, *timed)),
+            Finish::Futex { timed, result } => {
+                Some(Interrupted::futex(self.action, *timed, *result))
+            }
             Finish::Interrupted => Some(Interrupted::error(4)),
             Finish::Continue => None,
         };

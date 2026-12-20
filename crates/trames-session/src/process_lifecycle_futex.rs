@@ -237,6 +237,39 @@ mod tests {
         }
     }
     #[test]
+    fn futex_dispatch_moves_the_original_registration_and_returns_it_on_stop() {
+        let mut k = setup(0, 2);
+        let original = match &k.processes.read(&3).state {
+            State::Futex { wait, .. } => Arc::downgrade(wait),
+            _ => unreachable!(),
+        };
+        let epoch = Epoch::new(Arc::new(Control::new(100)));
+        let (_, _, view) = k.prepare_parallel_views(&[(3, 0)]).unwrap().pop().unwrap();
+        let job = k.capture_worker(
+            3,
+            view,
+            &epoch.control,
+            &mut Default::default(),
+            &mut Default::default(),
+            &mut Default::default(),
+        );
+        assert_eq!(
+            original.strong_count(),
+            1,
+            "Process retained an active wait"
+        );
+        epoch.add(job);
+        epoch.stop();
+        let mut done = epoch.drain();
+        assert_eq!(done.len(), 1);
+        k.adopt_worker_return(done.pop().unwrap(), false);
+        assert!(matches!(&k.processes.read(&3).state,
+            State::Futex { wait, .. } if original.ptr_eq(&Arc::downgrade(wait))));
+        assert_eq!(original.strong_count(), 1);
+        assert_eq!(k.futexes.wake((0, 1, 0x2000), 1, 2), 1);
+    }
+
+    #[test]
     fn all_unbound_wake_operations_and_clear_tid_admit_the_original_task_on_existing_workers() {
         for slots in [1, 4, 12] {
             for mode in 0..7 {

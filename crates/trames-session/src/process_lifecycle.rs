@@ -580,20 +580,12 @@ impl<C: Cpu> Lifecycle<C> {
             if !matches!(p.state, State::Completion(_)) {
                 job.work.trace.record(p.cpu.syscall_result());
             }
-            if let State::Completion(release) = &p.state {
-                let wait = crate::run_queue::CompletionWait::new(release.clone());
-                let snapshot = job.work.syscalls.as_ref().expect("source clone snapshot");
-                wait.bind(
-                    &snapshot.io_signals,
-                    snapshot.io_wake.as_ref().expect("bound parent"),
-                );
-                job.waiting = Some(crate::run_queue::WaitState::Completion(wait));
-            }
+            p.bind_parent_wait(job);
             p.signals.begin_io();
             p.signals
                 .io
                 .proc_view
-                .waiting(!matches!(p.state, State::Ready));
+                .waiting(job.waiting.is_some() || !matches!(p.state, State::Ready));
             p.memory.memory_report();
             job.work.cpu = core::mem::take(&mut p.cpu);
             control.finish(job.stop_hold());

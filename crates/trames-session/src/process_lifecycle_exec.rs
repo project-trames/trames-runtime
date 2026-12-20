@@ -252,9 +252,15 @@ impl<C: Cpu> Lifecycle<C> {
                     epoch.forget_checkpoint_member(*peer);
                     report.workers.merge(core::mem::take(&mut peer_job.stats));
                     // Drop original background waits/Views before clearing tid.
+                    if let Some(wait) = peer_job.waiting.take() {
+                        wait.retire();
+                    }
                     drop(peer_job);
                 }
                 if let Some(mut done) = epoch.take_replaced_return(*peer, original) {
+                    if let Some(wait) = done.waiting.take() {
+                        wait.retire();
+                    }
                     report.exit_groups.append(&mut done.exit_groups);
                     report.workers.merge(done.take_stats());
                 }

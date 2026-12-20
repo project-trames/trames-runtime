@@ -91,7 +91,9 @@ pub(super) fn publish<C: Cpu>(
             crate::run_queue::WaitState::Completion(wait) => {
                 State::Completion(wait.release.clone())
             }
-            crate::run_queue::WaitState::OwnerEvent => p.state.clone(),
+            crate::run_queue::WaitState::OwnerEvent => {
+                core::mem::replace(&mut p.state, State::Ready)
+            }
         })
     };
     p.last_cpu = done.worker;

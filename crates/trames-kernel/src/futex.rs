@@ -181,6 +181,17 @@ impl Decision {
     pub fn value(&self) -> u64 {
         self.0.load(Ordering::Relaxed).saturating_sub(WOKEN) as u64
     }
+    /// Read the immutable winner after selection, expiry or interruption.
+    /// A wake can win before its scheduler callback reaches the task.
+    #[inline]
+    fn settled(&self) -> Result<u64, u32> {
+        match self.0.load(Ordering::Relaxed) {
+            0 => unreachable!("unsettled futex registration"),
+            CANCELLED => Err(4),
+            TIMED_OUT => Err(110),
+            value => Ok((value - WOKEN) as u64),
+        }
+    }
     // Only arbitrate the winner. The queue locks publish task state and
     // ordinary guest memory accesses keep their original ordering.
     #[inline]

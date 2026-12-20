@@ -28,6 +28,88 @@ impl<C: Cpu> Kernel<C> {
     }
 }
 
+impl<C: Cpu> Process<C> {
+    /// A vfork parent already owns a job. Hand its release to that job
+    /// immediately, using the same transfer as initial dispatch.
+    pub(super) fn bind_parent_wait(&mut self, job: &mut crate::run_queue::Job<C>) {
+        if !matches!(self.state, State::Completion(_)) {
+            return;
+        }
+        let Some(crate::run_queue::WaitState::Completion(wait)) =
+            self.take_worker_wait(job.work.pid)
+        else {
+            unreachable!("parent completion")
+        };
+        if let Some(snapshot) = &job.work.syscalls {
+            wait.bind(
+                &snapshot.io_signals,
+                snapshot.io_wake.as_ref().expect("bound parent"),
+            );
+        }
+        job.waiting = Some(crate::run_queue::WaitState::Completion(wait));
+    }
+
+    /// Move the continuation with the CPU under original task custody. While
+    /// dispatched the epoch owns admission and publishes /proc wait status.
+    /// Ready is the empty return slot, just as for a running CPU. Owner events
+    /// and resource-specific retries retain their own state on the task.
+    fn take_worker_wait(&mut self, id: u32) -> Option<crate::run_queue::WaitState> {
+        use crate::run_queue::{ChildWait, CompletionWait, SignalWait, WaitState};
+        if matches!(self.state, State::Ready) {
+            return None;
+        }
+        Some(match core::mem::replace(&mut self.state, State::Ready) {
+            State::Futex { wait, deadline } => WaitState::Futex { wait, deadline },
+            State::ClockSleep(wait) => WaitState::ClockSleep(wait),
+            State::Sleep(deadline, remaining) => WaitState::Sleep {
+                deadline,
+                remaining,
+            },
+            State::Signal(wait) => WaitState::Signal(wait),
+            State::Sigwait {
+                mask,
+                info,
+                deadline,
+            } => WaitState::Signal(SignalWait::new(trames_kernel::signal::SignalWait::Timed {
+                mask,
+                info,
+                deadline,
+            })),
+            State::Suspend(old) => {
+                self.signals.wait_mask = Some(old);
+                self.signals.begin_io();
+                WaitState::Signal(SignalWait::new(
+                    trames_kernel::signal::SignalWait::Suspend {
+                        mask: self.signals.mask,
+                    },
+                ))
+            }
+            State::Child(wait) => WaitState::Child(wait),
+            State::Delivery(wait) => WaitState::Delivery(wait),
+            State::PidfdWait(request) => WaitState::Child(ChildWait::new(request)),
+            State::Blocked(number @ (95 | 260), args) => WaitState::Child(ChildWait::new(
+                trames_kernel::children::Wait::prepare(id, number, args)
+                    .expect("previously accepted child wait"),
+            )),
+            State::Barrier(wait) => WaitState::Barrier(wait),
+            State::Page(wait) => WaitState::page(wait),
+            State::Policy(wait) => WaitState::Policy(wait),
+            State::Namespace(wait) => WaitState::Namespace(wait),
+            State::Completion(release) => WaitState::Completion(CompletionWait::new(release)),
+            state => {
+                self.state = state;
+                if matches!(self.state, State::Blocked(..))
+                    || self.worker_io_candidate(id)
+                    || self.worker_gpu_candidate()
+                {
+                    return None;
+                }
+                WaitState::OwnerEvent
+            }
+        })
+    }
+}
+
 // Captures original shared authorities, never a Kernel/task-table projection.
 pub(super) struct Dispatch {
     limits: Arc<trames_kernel::limits::Directory>,
@@ -104,77 +186,7 @@ impl Dispatch {
             fixed: self.fixed,
         };
         p.signals.begin_io();
-        let source_io = p.worker_io_candidate(id);
-        let waiting = if let State::Futex { wait, deadline } = &p.state {
-            Some(crate::run_queue::WaitState::Futex {
-                wait: wait.clone(),
-                deadline: deadline.clone(),
-            })
-        } else if let State::ClockSleep(ref wait) = p.state {
-            Some(crate::run_queue::WaitState::ClockSleep(wait.clone()))
-        } else if let State::Sleep(deadline, remaining) = p.state {
-            Some(crate::run_queue::WaitState::Sleep {
-                deadline,
-                remaining,
-            })
-        } else if let State::Signal(wait) = &p.state {
-            Some(crate::run_queue::WaitState::Signal(wait.clone()))
-        } else if let State::Sigwait {
-            mask,
-            info,
-            deadline,
-        } = p.state
-        {
-            Some(crate::run_queue::WaitState::Signal(
-                crate::run_queue::SignalWait::new(trames_kernel::signal::SignalWait::Timed {
-                    mask,
-                    info,
-                    deadline,
-                }),
-            ))
-        } else if let State::Suspend(old) = p.state {
-            p.signals.wait_mask = Some(old);
-            p.signals.begin_io();
-            Some(crate::run_queue::WaitState::Signal(
-                crate::run_queue::SignalWait::new(trames_kernel::signal::SignalWait::Suspend {
-                    mask: p.signals.mask,
-                }),
-            ))
-        } else if let State::Child(wait) = &p.state {
-            Some(crate::run_queue::WaitState::Child(wait.clone()))
-        } else if let State::Delivery(wait) = &p.state {
-            Some(crate::run_queue::WaitState::Delivery(wait.clone()))
-        } else if let State::PidfdWait(request) = p.state {
-            Some(crate::run_queue::WaitState::Child(
-                crate::run_queue::ChildWait::new(request),
-            ))
-        } else if let State::Blocked(number @ (95 | 260), args) = p.state {
-            Some(crate::run_queue::WaitState::Child(
-                crate::run_queue::ChildWait::new(
-                    trames_kernel::children::Wait::prepare(id, number, args)
-                        .expect("previously accepted child wait"),
-                ),
-            ))
-        } else if let State::Barrier(wait) = &p.state {
-            Some(crate::run_queue::WaitState::Barrier(wait.clone()))
-        } else if let State::Page(wait) = &p.state {
-            Some(crate::run_queue::WaitState::page(wait.clone()))
-        } else if let State::Policy(wait) = &p.state {
-            Some(crate::run_queue::WaitState::Policy(wait.clone()))
-        } else if let State::Namespace(wait) = &p.state {
-            Some(crate::run_queue::WaitState::Namespace(wait.clone()))
-        } else if let State::Completion(release) = &p.state {
-            Some(crate::run_queue::WaitState::Completion(
-                crate::run_queue::CompletionWait::new(release.clone()),
-            ))
-        } else if !matches!(p.state, State::Ready | State::Blocked(..))
-            && !source_io
-            && !p.worker_gpu_candidate()
-        {
-            Some(crate::run_queue::WaitState::OwnerEvent)
-        } else {
-            None
-        };
+        let waiting = p.take_worker_wait(id);
         {
             let task = &mut *p;
             task.linux.vfs.set_lock_owner(task.tgid);
@@ -328,17 +340,13 @@ impl Dispatch {
         }
         let io_retry = match p.state {
             State::Blocked(number, args)
-                if crate::structural::Call::decode(number, args).is_none()
-                    && !matches!(job.waiting, Some(crate::run_queue::WaitState::Child(_))) =>
+                if crate::structural::Call::decode(number, args).is_none() =>
             {
                 Some((number, args))
             }
             _ => None,
         };
         if let Some((number, args)) = io_retry {
-            // A child wait owns its accepted request, not a second I/O
-            // retry. Existing owner-event compatibility state still uses
-            // its legacy envelope until that resource is migrated.
             // Re-arm against the new epoch target. The owner's notification
             // target cannot schedule a parked worker in this cohort.
             if p.byte_wait

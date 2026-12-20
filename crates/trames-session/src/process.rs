@@ -110,7 +110,7 @@ mod vm;
 use crate::signal_actions::Action;
 
 use trames_kernel::signal::{Info, Signals};
-#[derive(Clone)]
+#[cfg_attr(all(test, trames_interpreter_conformance), derive(Clone))]
 enum State {
     Ready,
     Gpu {
@@ -1446,9 +1446,6 @@ impl<C: Cpu> Kernel<C> {
         Self::parent_thread_exited(p, None);
         p.linux.vfs.cgroup_exit(pid);
         Self::cancel_native_task(p);
-        if let State::Futex { wait, .. } = &p.state {
-            wait.cancel();
-        }
         // Cancel the original wait before clear_tid can wake a successor.
         p.state = State::Zombie(status);
         let address = p.linux.clear_tid_address();

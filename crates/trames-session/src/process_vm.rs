@@ -190,16 +190,7 @@ impl<C: Cpu> Kernel<C> {
                         assert!(self.processes.contains_key(&child));
                         created.push(child);
                     }
-                    if let State::Completion(release) = &p.state {
-                        let wait = crate::run_queue::CompletionWait::new(release.clone());
-                        if let Some(snapshot) = &job.work.syscalls {
-                            wait.bind(
-                                &snapshot.io_signals,
-                                snapshot.io_wake.as_ref().expect("bound parent"),
-                            );
-                        }
-                        job.waiting = Some(crate::run_queue::WaitState::Completion(wait));
-                    }
+                    p.bind_parent_wait(job);
                     p.signals.begin_io();
                     job.work.cpu = core::mem::take(&mut p.cpu);
                     control.finish(job.stop_hold());

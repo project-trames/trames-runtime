@@ -2131,6 +2131,53 @@ fn signal_copy_callback_can_retire_the_accepted_control() {
 }
 
 #[test]
+fn futex_signal_cannot_restart_a_claimed_wake_or_timeout() {
+    for timeout in [false, true] {
+        let snapshot = syscall_snapshot();
+        let mut memory = memory();
+        let table = crate::futex::Futexes::default();
+        let keys = [(0, 7, 0x1000), (0, 7, 0x2000)];
+        let wait = table
+            .wait_vector(&keys, 1, None, || Ok::<_, ()>(()))
+            .unwrap();
+        // Selection is committed, but the runnable job has not yet been published.
+        let expected = if timeout {
+            assert!(wait.timeout());
+            (-110i64) as u64
+        } else {
+            assert_eq!(table.wake(keys[1], 1, 1), 1);
+            1
+        };
+        let delivery = Delivery::new(
+            35,
+            selected(&snapshot, 17),
+            Action {
+                handler: 0x20000,
+                flags: 0x1000_0000,
+                ..Default::default()
+            },
+            Some(WaitState::Futex {
+                wait,
+                deadline: Some(Instant::now().into()),
+            }),
+            None,
+        );
+        let delivered = delivery.progress(&mut memory).unwrap();
+        assert!(delivery.progress(&mut memory).is_none());
+        let mut cpu = Cpu::new(0x30004, 0x40000);
+        cpu.set_x(8, 449);
+        cpu.set_x(0, 0x1000);
+        assert!(snapshot
+            .finish_delivery(&mut cpu, &mut memory, &mut Default::default(), delivered)
+            .unwrap()
+            .is_none());
+        assert_eq!(memory.read_u64(cpu.sp() + 568).unwrap(), 0x30004);
+        assert_eq!(memory.read_u64(cpu.sp() + 312).unwrap(), expected);
+        assert!(table.kernel().is_empty());
+    }
+}
+
+#[test]
 fn interrupted_futex_signal_frame_matches_native_restart_matrix() {
     for (number, op) in [(98, 128), (98, 137), (449, 0), (455, 0)] {
         for timed in [false, true] {

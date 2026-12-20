@@ -99,7 +99,7 @@ fn dispatch_exits(requests: ExitRequests) {
     });
 }
 
-#[derive(Clone)]
+/// A single continuation moves between dispatch, queue, worker and return.
 pub(super) enum WaitState {
     /// A lifecycle-owned wait; ring maintenance must not retire its syscall.
     OwnerEvent,
@@ -222,6 +222,17 @@ impl CompletionWait {
     }
 }
 impl WaitState {
+    /// Terminal retirement consumes the continuation before clear_tid or
+    /// parent notification. Session suspension instead returns it in Done.
+    pub fn retire(self) {
+        match self {
+            Self::Futex { wait, .. } => wait.cancel(),
+            Self::Delivery(wait) => wait.cancel(),
+            Self::Signal(wait) => wait.cancel(),
+            _ => {}
+        }
+    }
+
     pub fn page(wait: Arc<PageWait>) -> Self {
         Self::Page(wait, Review::Pending(None))
     }
@@ -929,6 +940,9 @@ impl<C: Cpu> Job<C> {
             // A retired task never resumes this syscall. Drop its accepted
             // wait before the parent can observe exit; the cold CPU return
             // must not keep unread FUSE requests (or other waits) alive.
+            if let Some(wait) = done.waiting.take() {
+                wait.retire();
+            }
             done.io = None;
             done.transfer = None;
             // The dying CPU can no longer access the old mm. Parent release
@@ -2783,13 +2797,13 @@ impl<C: Cpu> Epoch<C> {
         }
         if let Some(waiting) = waiting {
             job.stats.waits += 1;
-            if waiting.woken() {
-                let value = waiting.complete(FutexResume::Wake, &mut exits);
-                job.work.trace.finish(&mut job.work.cpu, value);
+            let woken = waiting.woken();
+            job.waiting = Some(waiting);
+            if woken {
+                job.finish_wake(&mut exits);
                 job.stats.resumes += 1;
                 self.ready(&mut q, job, &mut exits);
             } else {
-                job.waiting = Some(waiting);
                 self.publish_deadline(job.wake_deadline());
                 if job.ring_ready() {
                     self.ready(&mut q, job, &mut exits);
@@ -4571,6 +4585,53 @@ mod tests {
             assert_eq!(epoch.drain().len(), 1);
         }
     }
+    #[test]
+    fn futex_handoff_keeps_one_job_and_exit_retires_before_cpu_collection() {
+        let table = crate::futex::Futexes::default();
+        let epoch = Epoch::new(Arc::new(Control::new(100)));
+        let key = (0, 1, 0x1000);
+        let mut task = job(1, &epoch);
+        task.affinity = 3;
+        let original = core::ptr::from_ref(&*task);
+        epoch.add(task);
+        for slot in [0, 1, 0, 1] {
+            let running = epoch.take(slot).unwrap();
+            assert_eq!(core::ptr::from_ref(&*running), original);
+            assert!(running.waiting.is_none());
+            let wait = table
+                .wait_target(key, 1, 1, Some(epoch.futex_target()), || Ok::<_, ()>(()))
+                .unwrap();
+            epoch.park(
+                running,
+                Some(WaitState::Futex {
+                    wait,
+                    deadline: None,
+                }),
+            );
+            assert_eq!(table.wake(key, 1, 1), 1);
+        }
+        let mut running = epoch.take(0).unwrap();
+        assert_eq!(running.stats.resumes, 4);
+        let retained = table.wait(key, 1, 1, || Ok::<_, ()>(())).unwrap();
+        running.waiting = Some(WaitState::Futex {
+            wait: retained.clone(),
+            deadline: None,
+        });
+        let done = running.finish_retired(
+            Some(SliceOutcome::Yield { instructions: 0 }),
+            0,
+            crate::worker_syscalls::Exit {
+                status: 9,
+                groups: Vec::new(),
+            },
+        );
+        assert!(done.waiting.is_none());
+        assert_eq!(table.wake(key, 1, 1), 0);
+        assert!(table.kernel().is_empty());
+        epoch.finish(done);
+        assert_eq!(epoch.drain().len(), 1);
+    }
+
     #[test]
     fn wake_before_park_is_retained_and_cancellation_drops_blocked_leases() {
         let table = crate::futex::Futexes::default();

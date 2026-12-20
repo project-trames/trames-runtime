@@ -860,6 +860,46 @@ mod tests {
         empty(&table);
     }
     #[test]
+    fn futex_wake_timeout_and_interruption_report_the_same_winner() {
+        let table = Futexes::default();
+        let keys = [(0, 7, 0x1000), (0, 7, 0x2004)];
+        let waits: Vec<_> = (1..=256)
+            .map(|pid| {
+                table
+                    .wait_vector(&keys, pid, None, || Ok::<_, ()>(()))
+                    .unwrap()
+            })
+            .collect();
+        let start = Barrier::new(3);
+        thread::scope(|scope| {
+            let wake = scope.spawn(|| {
+                start.wait();
+                table.wake(keys[1], u32::MAX, 1)
+            });
+            let timer = scope.spawn(|| {
+                start.wait();
+                waits.iter().rev().filter(|wait| wait.timeout()).count()
+            });
+            start.wait();
+            let results: Vec<_> = waits.iter().map(|wait| wait.interrupt()).collect();
+            let woke = wake.join().unwrap() as usize;
+            let expired = timer.join().unwrap();
+            assert_eq!(results.iter().filter(|r| **r == Ok(1)).count(), woke);
+            assert_eq!(results.iter().filter(|r| **r == Err(110)).count(), expired);
+            assert_eq!(
+                results.iter().filter(|r| **r == Err(4)).count(),
+                waits.len() - woke - expired
+            );
+            let mut ready = Vec::new();
+            table.take_ready(&mut ready);
+            assert_eq!(ready.len(), woke);
+            for ticket in ready {
+                assert_eq!(results[ticket.pid as usize - 1], Ok(1));
+            }
+        });
+        empty(&table);
+    }
+    #[test]
     fn timeout_and_wake_race_have_one_winner() {
         let table = Futexes::default();
         let key = (0, 7, 0x1000);

@@ -498,11 +498,8 @@ impl<C: Cpu> Lifecycle<C> {
         };
         if !work.retired {
             if let Some(done) = &mut work.done {
-                if let Some(crate::run_queue::WaitState::Delivery(delivery)) = &done.waiting {
-                    delivery.cancel();
-                }
-                if let Some(crate::run_queue::WaitState::Signal(wait)) = &done.waiting {
-                    wait.cancel();
+                if let Some(wait) = done.waiting.take() {
+                    wait.retire();
                 }
                 if let Some(call) = done.io.as_ref().and_then(|io| io.binder.as_ref()) {
                     call.cancel();

@@ -236,15 +236,21 @@ impl<P: Platform> Wait<P> {
     /// could acquire one or more bucket locks. A claimed single was removed
     /// by selection, so the common path needs no deferred action.
     pub fn complete(self: Arc<Self>, cause: Resume, defer: impl FnOnce(Arc<Self>)) -> u64 {
-        let value = if cause == Resume::Deadline && self.timeout() {
-            0u64.wrapping_sub(110)
-        } else {
-            self.value()
-        };
+        if cause == Resume::Deadline {
+            self.timeout();
+        }
+        let value = self.ticket.registration.result.settled();
         if self.needs_unlink() {
             defer(self);
         }
-        value
+        value.unwrap_or_else(|errno| 0u64.wrapping_sub(errno as u64))
+    }
+
+    /// An interrupted task still returns a previously claimed wake (including
+    /// its waitv index) or timeout. Exit uses cancel without writing registers.
+    pub fn interrupt(&self) -> Result<u64, u32> {
+        self.cancel();
+        self.ticket.registration.result.settled()
     }
 
     fn needs_unlink(&self) -> bool {

@@ -804,9 +804,7 @@ impl<C: Cpu> Starter<C> {
                                     if let (Some(pending),Some(authority)) = (job.gpu_pending.as_mut(),work.gpu.as_ref()) {
                                         if let Some(compile) = pending.compile.take() { authority.context.abandon(compile.job); }
                                     }
-                                    if let Some(crate::run_queue::WaitState::Futex { wait, .. }) = &job.waiting { wait.cancel(); }
-                                    if let Some(crate::run_queue::WaitState::Delivery(wait)) = &job.waiting { wait.cancel(); }
-                                    if let Some(crate::run_queue::WaitState::Signal(wait)) = &job.waiting { wait.cancel(); }
+                                    if let Some(wait) = job.waiting.take() { wait.retire(); }
                                     if let Some(call) = job.io.as_ref().and_then(|io|io.binder.as_ref()).or_else(||job.retry.as_ref()?.binder.as_ref()) { call.cancel(); }
                                     if let Some(io) = &job.io { io.cancel_copies(); }
                                     if let Some(io) = &job.retry {
