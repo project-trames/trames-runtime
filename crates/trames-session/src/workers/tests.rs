@@ -137,22 +137,10 @@ fn cohort_blocked_recvmsg_checkpoint_restores_original_arguments() {
         0,
         None,
     );
-    job.retry = Some(crate::run_queue::IoCall {
-        binder: None,
-        aio: None,
-        message: None,
-        file: None,
-        file_checkpoint: None,
-        uring: None,
+    job.io = crate::run_queue::Io::Retry(crate::run_queue::IoCall {
         number: 212,
         args,
-        deadline: None,
-        flock: None,
-        record: None,
-        retained_socket: None,
-        retained_byte: None,
-        tcp_liveness: None,
-        retained_poll: None,
+        ..Default::default()
     });
     epoch.add(job);
     let mut pool = Pool::new(1);
@@ -1475,7 +1463,9 @@ fn host_console_releases_only_slot_and_retains_original_output_across_stop_and_f
         memory.commit_parallel().unwrap();
         let pending = source
             .io
+            .into_retry()
             .unwrap()
+            .held
             .file
             .expect("retain original file completion");
         v.close(1).unwrap();
@@ -1586,7 +1576,7 @@ fn aio_releases_the_only_slot_and_retains_its_batch_across_cohort_handoff() {
         audio: None,
     };
     let mut source = crate::run_queue::Job::new(source, 1, 0, None);
-    source.io = Some(pending);
+    source.io = crate::run_queue::Io::Armed(pending);
     epoch.add(source);
     epoch.add(crate::run_queue::Job::new(
         work(2, &[0xd4000001], 0, control),
@@ -1607,7 +1597,7 @@ fn aio_releases_the_only_slot_and_retains_its_batch_across_cohort_handoff() {
         results[0].instructions, 1,
         "peer must use the only slot while disk is pending"
     );
-    assert!(source.io.as_ref().unwrap().aio.is_some());
+    assert!(source.io.retry().unwrap().held.aio.is_some());
     assert_eq!(source.serviced_syscalls, 0);
     memory.commit_parallel().unwrap();
     let (work, result) = disk.0.lock().unwrap().take().unwrap();
@@ -1630,7 +1620,7 @@ fn aio_releases_the_only_slot_and_retains_its_batch_across_cohort_handoff() {
         audio: None,
     };
     let mut job = crate::run_queue::Job::new(work, 1, 0, None);
-    job.retry = source.io;
+    job.io = crate::run_queue::Io::Retry(source.io.into_retry().unwrap());
     epoch.add(job);
     pool.launch(0, epoch.clone()).unwrap();
     assert!(matches!(
@@ -2443,7 +2433,7 @@ fn byte_resource_and_epoll_handoff_release_one_slot_and_retire_each_svc_once() {
         assert_eq!(results.iter().map(|r| r.direct_syscalls).sum::<u64>(), 2);
         assert!(results
             .iter()
-            .all(|r| r.serviced_syscalls == 0 && r.io.is_none()));
+            .all(|r| r.serviced_syscalls == 0 && !r.io.active()));
         memory.commit_parallel().unwrap();
         if matches!(mode, 2 | 4) {
             assert_eq!(u64::from_le_bytes(memory.read_array(0x3208).unwrap()), 42);
@@ -2589,7 +2579,7 @@ fn log_readers_park_and_resume_on_one_slot_without_services_or_svc_replay() {
         assert_eq!(done.iter().map(|d| d.direct_syscalls).sum::<u64>(), 2);
         assert!(done
             .iter()
-            .all(|d| d.serviced_syscalls == 0 && d.io.is_none()));
+            .all(|d| d.serviced_syscalls == 0 && !d.io.active()));
         memory.commit_parallel().unwrap();
         let mut bytes = vec![0; done[0].cpu.x(0) as usize];
         memory.read(0x3100, &mut bytes).unwrap();
@@ -2672,7 +2662,7 @@ fn blocking_flock_releases_one_host_slot_and_retires_each_svc_once() {
     assert_eq!(control.budget.available(), 994);
     assert!(done
         .iter()
-        .all(|d| d.serviced_syscalls == 0 && d.io.is_none()));
+        .all(|d| d.serviced_syscalls == 0 && !d.io.active()));
     assert_eq!(vfs.flock(b, 6), Err(trames_vfs::Errno(11)));
     files.finish();
 }
@@ -2917,7 +2907,7 @@ fn native_notification_source_can_appear_after_park_and_fd_close_without_owner_s
         1,
         "outcome={:?} io={} x0={} data={:?} waits={}",
         done.entry.outcome,
-        done.io.is_some(),
+        done.io.active(),
         done.cpu.x(0),
         memory.read_u64(0x2000),
         done.waits

@@ -16,7 +16,7 @@ impl<C: Cpu> Wait for Box<Job<C>> {
     fn interest(&self) -> Interest {
         // Producer changes notify the original job signal and rearm the
         // registration. No native fd or backend handle is copied here.
-        let external = self.io.as_ref().is_some_and(|io| io.external_wait())
+        let external = self.io.waiting().is_some_and(|io| io.external_wait())
             || self.uring.as_ref().is_some_and(|ring| ring.external())
             || matches!(self.waiting, Some(super::WaitState::Page(..)))
             || matches!(&self.waiting, Some(super::WaitState::Signal(wait)) if wait.external())

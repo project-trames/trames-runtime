@@ -29,6 +29,46 @@ impl<C: Cpu> Kernel<C> {
 }
 
 impl<C: Cpu> Process<C> {
+    /// Release the old notification target once. The armed wait owns its
+    /// imported ABI, deadline and descriptors. Also consume any task-local
+    /// leases so the dormant task cannot delay last close.
+    pub(super) fn take_io_call(&mut self, number: u32, args: [u64; 6]) -> crate::run_queue::IoCall {
+        let held = core::mem::take(&mut self.held_io);
+        let mut call = if let Some(wait) = self.byte_wait.take() {
+            // The bound operation is authoritative. Joined fixtures may
+            // retain an associated checkpoint until the next dispatch.
+            let mut call = crate::run_queue::IoCall::from(wait);
+            call.held.file_checkpoint = held.file_checkpoint;
+            call
+        } else {
+            crate::run_queue::IoCall {
+                number,
+                args,
+                held,
+                ..Default::default()
+            }
+        };
+        let deadline = if matches!(number, 63..=66 | 202 | 203 | 242) {
+            self.socket_deadline.take()
+        } else {
+            self.poll_deadline.take()
+        };
+        call.deadline = call.deadline.or(deadline);
+        self.file_entry = None;
+        call.flock = call.flock.or_else(|| {
+            if self
+                .flock_wait
+                .as_ref()
+                .is_some_and(|(r, _)| r.retains_file())
+            {
+                self.flock_wait.take().map(|(request, _)| request)
+            } else {
+                // Owner-only controls keep their joined descriptor lease.
+                self.flock_wait.as_ref().map(|(request, _)| request.clone())
+            }
+        });
+        call
+    }
     /// A vfork parent already owns a job. Hand its release to that job
     /// immediately, using the same transfer as initial dispatch.
     pub(super) fn bind_parent_wait(&mut self, job: &mut crate::run_queue::Job<C>) {
@@ -299,112 +339,56 @@ impl Dispatch {
             waiting,
         );
         job.entry = core::mem::take(&mut p.entry);
-        if let State::Gpu {
-            job: compile,
-            pc,
-            operation,
-            began,
-            retired: true,
-            instructions,
-            peer_instructions,
-        } = p.state
-        {
-            job.gpu_pending = Some(crate::gpu::Pending::adopted(crate::gpu::Compile {
-                call: crate::gpu::Call {
-                    pc,
-                    operation,
-                    args: [operation, 0, 0],
-                },
+        // Once admitted, only the job can complete this operation. Owner
+        // events stay on the task until their own handler has consumed them.
+        match p.state {
+            State::Gpu {
                 job: compile,
+                pc,
+                operation,
                 began,
-                peer_instructions: peer_instructions
-                    + self.instructions.saturating_sub(instructions),
-            }));
-        }
-        if let State::Blocked(number, args) = p.state {
-            if crate::structural::Call::decode(number, args).is_some()
-                && job.entry.outcome.is_none()
-            {
-                crate::profile::restore_number(&mut job.work.cpu, number as u64);
-                for (i, value) in args.iter().enumerate() {
-                    crate::profile::restore_argument(&mut job.work.cpu, i, *value);
+                retired: true,
+                instructions,
+                peer_instructions,
+            } => {
+                job.gpu_pending = Some(crate::gpu::Pending::adopted(crate::gpu::Compile {
+                    call: crate::gpu::Call {
+                        pc,
+                        operation,
+                        args: [operation, 0, 0],
+                    },
+                    job: compile,
+                    began,
+                    peer_instructions: peer_instructions
+                        + self.instructions.saturating_sub(instructions),
+                }));
+                p.state = State::Ready;
+            }
+            State::Blocked(number, args) => {
+                p.state = State::Ready;
+                if p.byte_wait
+                    .as_ref()
+                    .is_some_and(trames_linux::PendingIo::process_transfer)
+                {
+                    job.io = crate::run_queue::Io::Armed(p.byte_wait.take().unwrap());
+                } else if p.byte_wait.is_some()
+                    || p.held_io.file.is_some()
+                    || p.held_io.file_checkpoint.is_some()
+                    || p.held_io.aio.is_some()
+                    || crate::structural::Call::decode(number, args).is_none()
+                {
+                    // Even a structural call can be waiting *after* its edit,
+                    // e.g. on close of the last mapping or detached AIO.
+                    job.io = crate::run_queue::Io::Retry(p.take_io_call(number, args));
+                } else if job.entry.outcome.is_none() {
+                    crate::profile::restore_number(&mut job.work.cpu, number as u64);
+                    for (i, value) in args.into_iter().enumerate() {
+                        crate::profile::restore_argument(&mut job.work.cpu, i, value);
+                    }
+                    job.entry.outcome = Some(SliceOutcome::Syscall { instructions: 0 });
                 }
-                job.entry.outcome = Some(SliceOutcome::Syscall { instructions: 0 });
             }
-        }
-        let io_retry = match p.state {
-            State::Blocked(number, args)
-                if crate::structural::Call::decode(number, args).is_none() =>
-            {
-                Some((number, args))
-            }
-            _ => None,
-        };
-        if let Some((number, args)) = io_retry {
-            // Re-arm against the new epoch target. The owner's notification
-            // target cannot schedule a parked worker in this cohort.
-            if p.byte_wait
-                .as_ref()
-                .is_some_and(trames_linux::PendingIo::process_transfer)
-            {
-                job.io = p.byte_wait.take();
-                return job;
-            }
-            let previous = p.byte_wait.take();
-            let tcp_liveness = previous
-                .as_ref()
-                .and_then(trames_linux::PendingIo::tcp_liveness)
-                .or_else(|| p.tcp_liveness.take());
-            let retained_socket = previous
-                .as_ref()
-                .and_then(|wait| wait.retained_socket.clone())
-                .or_else(|| p.retained_socket.take());
-            let retained_file = previous
-                .as_ref()
-                .and_then(trames_linux::PendingIo::file_pending)
-                .or_else(|| p.retained_file.take());
-            let retained_message = previous
-                .as_ref()
-                .and_then(|wait| wait.message.clone())
-                .or_else(|| p.retained_message.take());
-            let retained_binder = previous
-                .as_ref()
-                .and_then(|wait| wait.binder.clone())
-                .or_else(|| p.retained_binder.take());
-            let retained_aio = previous
-                .as_ref()
-                .and_then(|wait| wait.aio.clone())
-                .or_else(|| p.retained_aio.take());
-            let retained_byte = previous
-                .and_then(|wait| wait.retained_byte)
-                .or_else(|| p.retained_byte.take());
-            job.retry = Some(crate::run_queue::IoCall {
-                binder: retained_binder,
-                aio: retained_aio,
-                message: retained_message,
-                file: retained_file,
-                file_checkpoint: p.file_checkpoint.take(),
-                uring: p.uring_wait.take(),
-                flock: if p.flock_wait.as_ref().is_some_and(|(r, _)| r.retains_file()) {
-                    // The parked owner must not delay a worker's final
-                    // close/notification until the next cohort join.
-                    p.flock_wait.take().map(|(request, _)| request)
-                } else {
-                    p.flock_wait.as_ref().map(|(request, _)| request.clone())
-                },
-                record: p.record_wait.take(),
-                retained_byte,
-                retained_socket,
-                tcp_liveness,
-                retained_poll: p.retained_poll.take(),
-                number,
-                args,
-                deadline: if matches!(number, 63..=66 | 202 | 203 | 242) {
-                    p.socket_deadline
-                } else {
-                    p.poll_deadline
-                },
-            });
+            _ => {}
         }
         job
     }

@@ -21,7 +21,7 @@ impl<C: Cpu> Kernel<C> {
         let target = Arc::downgrade(&self.byte_target);
         let attempt = if let Some(wait) = p.byte_wait.take() {
             source.resume(wait, &mut p.memory)
-        } else if let Some(file) = p.retained_file.take() {
+        } else if let Some(file) = p.held_io.file.take() {
             source.start_retained_file(file, number, args, &mut p.memory, pid, &target)
         } else {
             let result = match number {
@@ -66,16 +66,16 @@ impl<C: Cpu> Kernel<C> {
         };
         match attempt {
             trames_linux::IoAttempt::Complete(result) => {
-                p.retained_file = None;
+                p.held_io.file = None;
                 result.map(Some)
             }
             trames_linux::IoAttempt::Blocked(wait) => {
-                p.retained_file = wait.file_pending();
+                p.held_io.file = wait.file_pending();
                 p.byte_wait = Some(wait);
                 Ok(None)
             }
             trames_linux::IoAttempt::FileCheckpoint(file) => {
-                p.file_checkpoint = Some(file);
+                p.held_io.file_checkpoint = Some(file);
                 Ok(None)
             }
             trames_linux::IoAttempt::HostError(error) => {
@@ -92,7 +92,7 @@ impl<C: Cpu> Kernel<C> {
         p: &mut Process<C>,
         args: [u64; 6],
     ) -> Result<Option<u64>, Errno> {
-        if p.byte_wait.is_some() || p.uring_wait.is_some() {
+        if p.byte_wait.is_some() || p.held_io.uring.is_some() {
             p.signals.finish_io();
         } else {
             p.signals.begin_io();
@@ -118,7 +118,7 @@ impl<C: Cpu> Kernel<C> {
         let target = Arc::downgrade(&self.byte_target);
         let attempt = if let Some(wait) = p.byte_wait.take() {
             source.resume(wait, &mut p.memory)
-        } else if let Some(call) = p.uring_wait.take() {
+        } else if let Some(call) = p.held_io.uring.take() {
             source.start_retained_uring(call, args, &mut p.memory, pid, &target)
         } else {
             source
@@ -128,17 +128,17 @@ impl<C: Cpu> Kernel<C> {
         p.signals.finish_io();
         match attempt {
             trames_linux::IoAttempt::Complete(result) => {
-                p.uring_wait = None;
+                p.held_io.uring = None;
                 result.map(Some)
             }
             trames_linux::IoAttempt::Blocked(wait) => {
-                p.uring_wait = wait.uring_enter();
-                p.retained_file = wait.file_pending();
+                p.held_io.uring = wait.uring_enter();
+                p.held_io.file = wait.file_pending();
                 p.byte_wait = Some(wait);
                 Ok(None)
             }
             trames_linux::IoAttempt::FileCheckpoint(call) => {
-                p.file_checkpoint = Some(call);
+                p.held_io.file_checkpoint = Some(call);
                 Ok(None)
             }
             trames_linux::IoAttempt::HostError(error) => {
@@ -200,7 +200,7 @@ impl<C: Cpu> Kernel<C> {
         _number: u32,
         _args: [u64; 6],
     ) -> Result<Option<u64>, Errno> {
-        match p.file_checkpoint.take().unwrap().take() {
+        match p.held_io.file_checkpoint.take().unwrap().take() {
             trames_linux::FileBoundary::WaitInput(call) => {
                 if call.has_native_mask() {
                     p.signals.finish_io();
@@ -220,18 +220,18 @@ impl<C: Cpu> Kernel<C> {
                 match attempt {
                     trames_linux::IoAttempt::Complete(result) => result.map(Some),
                     trames_linux::IoAttempt::Blocked(wait) => {
-                        p.retained_file = wait.file_pending();
+                        p.held_io.file = wait.file_pending();
                         p.byte_wait = Some(wait);
                         Ok(None)
                     }
                     trames_linux::IoAttempt::WaitCheckpoint(wait) => {
                         p.file_entry = None;
                         p.poll_deadline = wait.deadline;
-                        p.retained_poll = Some(wait);
+                        p.held_io.poll = Some(wait);
                         Ok(None)
                     }
                     trames_linux::IoAttempt::FileCheckpoint(file) => {
-                        p.file_checkpoint = Some(file);
+                        p.held_io.file_checkpoint = Some(file);
                         Ok(None)
                     }
                     trames_linux::IoAttempt::HostError(error) => {
@@ -260,7 +260,7 @@ impl<C: Cpu> Kernel<C> {
                 ) {
                     trames_linux::IoAttempt::Complete(result) => result.map(Some),
                     trames_linux::IoAttempt::Blocked(wait) => {
-                        p.retained_file = wait.file_pending();
+                        p.held_io.file = wait.file_pending();
                         p.byte_wait = Some(wait);
                         Ok(None)
                     }
@@ -323,13 +323,13 @@ impl<C: Cpu> Kernel<C> {
                 match attempt {
                     trames_linux::IoAttempt::Complete(value) => value.map(Some),
                     trames_linux::IoAttempt::Blocked(wait) => {
-                        p.uring_wait = wait.uring_enter();
-                        p.retained_file = wait.file_pending();
+                        p.held_io.uring = wait.uring_enter();
+                        p.held_io.file = wait.file_pending();
                         p.byte_wait = Some(wait);
                         Ok(None)
                     }
                     trames_linux::IoAttempt::FileCheckpoint(file) => {
-                        p.file_checkpoint = Some(file);
+                        p.held_io.file_checkpoint = Some(file);
                         Ok(None)
                     }
                     _ => Err(Errno(5)),
@@ -339,7 +339,7 @@ impl<C: Cpu> Kernel<C> {
                 let target = work.target().cloned();
                 let result = Arc::new(trames_linux::FileResult::wake_joined());
                 result.complete(work.resume_owner(&mut p.linux.vfs));
-                p.retained_file = Some(trames_linux::FilePending::new(result, output, target));
+                p.held_io.file = Some(trames_linux::FilePending::new(result, output, target));
                 Ok(None)
             }
             trames_linux::FileBoundary::Signal { value } => {
@@ -351,7 +351,7 @@ impl<C: Cpu> Kernel<C> {
                 let target = work.target().cloned();
                 let result = Arc::new(trames_linux::FileResult::wake_joined());
                 let pending = trames_linux::FilePending::new(result.clone(), output, target);
-                p.retained_file = Some(pending);
+                p.held_io.file = Some(pending);
                 if let Err(work) = self.file_layout_work().submit(work, result) {
                     // Layout outcomes always retain a regular-file target.
                     drop(work);
@@ -429,7 +429,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             k.call(1, &mut p, 56, args, &mut io);
-            resumed |= p.retained_file.is_some();
+            resumed |= p.held_io.file.is_some();
             while let Ok(request) = p.linux.vfs.read(daemon, 8192) {
                 let opcode = u32::from_le_bytes(request[4..8].try_into().unwrap());
                 match opcode {
@@ -476,7 +476,7 @@ mod tests {
         let fd = p.cpu.x(0) as u32;
         assert_ne!(fd, original);
         assert_eq!(p.linux.vfs.read(fd, 32).unwrap(), b"original bytes");
-        assert!(p.retained_file.is_none());
+        assert!(p.held_io.file.is_none());
     }
 
     #[test]
@@ -697,7 +697,7 @@ mod tests {
             assert!(Instant::now() < deadline);
             std::thread::yield_now();
         }
-        assert!(p.file_checkpoint.is_none());
+        assert!(p.held_io.file_checkpoint.is_none());
         let result = p.byte_wait.as_ref().unwrap().file_pending().unwrap().result;
         assert_eq!(p.linux.vfs.seek(fd, 0, 2).unwrap(), PAGE_SIZE);
         k.processes.insert(1, p);
@@ -747,7 +747,7 @@ mod tests {
             .unwrap();
         let result = Arc::new(trames_linux::FileResult::default());
         let args = [fd as u64, 0x1000, 7, 0, 0, 0];
-        p.retained_file = Some(trames_linux::FilePending::new(
+        p.held_io.file = Some(trames_linux::FilePending::new(
             result.clone(),
             trames_linux::FileOutput::None,
             target,

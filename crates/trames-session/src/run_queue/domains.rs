@@ -1927,7 +1927,7 @@ mod tests {
             (two, one)
         };
         assert!(core::ptr::eq(&*waiting, address));
-        let pending = waiting.io.take().unwrap();
+        let pending = waiting.io.take_wait().unwrap();
         assert!(matches!(
             direct.resume(pending, waiting.work.memory.as_deref_mut().unwrap()),
             trames_linux::IoAttempt::Complete(Ok(1))

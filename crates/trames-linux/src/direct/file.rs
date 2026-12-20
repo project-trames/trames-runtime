@@ -613,7 +613,7 @@ impl DirectSyscalls {
             action: PreparedAction::Fifo(open),
         });
     }
-    fn start_fifo_open(
+    pub(super) fn start_fifo_open(
         &self,
         open: trames_vfs::FifoOpen,
         number: u32,

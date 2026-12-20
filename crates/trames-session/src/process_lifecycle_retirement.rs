@@ -501,7 +501,7 @@ impl<C: Cpu> Lifecycle<C> {
                 if let Some(wait) = done.waiting.take() {
                     wait.retire();
                 }
-                if let Some(call) = done.io.as_ref().and_then(|io| io.binder.as_ref()) {
+                if let Some(call) = done.io.retry().and_then(|io| io.held.binder.as_ref()) {
                     call.cancel();
                 }
                 Kernel::<C>::log_worker_diagnostics(p, done);
@@ -544,7 +544,8 @@ impl<C: Cpu> Lifecycle<C> {
                 let view = view.as_mut().unwrap();
                 C::prepare_hardware_view(view);
                 if let Some(call) = p
-                    .retained_aio
+                    .held_io
+                    .aio
                     .as_ref()
                     .or_else(|| p.byte_wait.as_ref()?.aio.as_ref())
                     .filter(|call| call.must_finish_on_exit())
@@ -566,12 +567,12 @@ impl<C: Cpu> Lifecycle<C> {
                     match source.drain_aio_exit(call, view, work.pid, &target) {
                         trames_linux::IoAttempt::Complete(result) => {
                             p.signals.io.io.complete(number, args[3], result);
-                            p.retained_aio = None;
+                            p.held_io.aio = None;
                             p.byte_wait = None;
                         }
                         trames_linux::IoAttempt::Blocked(wait) => {
                             let signal = wait.signal.clone();
-                            p.retained_aio = wait.aio.clone();
+                            p.held_io.aio = None;
                             p.byte_wait = Some(wait);
                             return Ok(Some(Wait::Resource(tasks::AdmissionWait {
                                 signal,
@@ -589,7 +590,8 @@ impl<C: Cpu> Lifecycle<C> {
                 }
                 let task = p.signals.io.clone();
                 if let Some(call) = p
-                    .retained_binder
+                    .held_io
+                    .binder
                     .as_ref()
                     .or_else(|| p.byte_wait.as_ref()?.binder.as_ref())
                 {
@@ -631,8 +633,7 @@ impl<C: Cpu> Lifecycle<C> {
             p.linux.vfs.collect_retired_descriptors();
             Kernel::<C>::clear_exit_resources(p);
             if let Some(done) = &mut work.done {
-                done.io = None;
-                done.transfer = None;
+                done.io = crate::run_queue::Io::Idle;
             }
             work.retired = true;
         }

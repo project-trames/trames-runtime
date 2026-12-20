@@ -32,6 +32,12 @@ linux = (root / 'crates/trames-linux/src/lib.rs').read_text()
 assert not re.search(r'fn host_memory\(', linux)
 workers = production((source / 'workers.rs').read_text())
 assert 'crate::syscall_dispatch::execute_deferred(' in workers
+# An accepted operation has one owner, regardless of whether its current
+# executor has armed a wake target. A wake must not snapshot a second call.
+for body in (workers, queue, cold):
+    assert not re.search(r'\b(?:job|done|self)\.retry\b|\bsaved_call\b', body)
+assert 'impl From<PendingIo> for IoCall' in (
+    root / 'crates/trames-linux/src/direct/accepted.rs').read_text()
 # Workers retain their native register owner; cold original-mm custody passes
 # a complete input bank. Both entry adapters must keep the same syscall body.
 dispatch = production((source / 'syscall_dispatch.rs').read_text())

@@ -523,7 +523,9 @@ fn process_vm_pending_remote_request_defers_handler_until_peer_wakes() {
         assert_eq!(job.stop_hold(), Some(true));
         let snapshot = job.work.syscalls.as_ref().unwrap();
         assert!(matches!(
-            snapshot.direct.resume(job.io.take().unwrap(), &mut local),
+            snapshot
+                .direct
+                .resume(job.io.take_wait().unwrap(), &mut local),
             trames_linux::IoAttempt::Complete(Ok(_))
         ));
         assert_eq!(job.stop_hold(), Some(false));
@@ -578,13 +580,18 @@ fn ioctl_source_keeps_original_snapshot_and_ofd_across_cpu_return_and_new_owner_
         Some(SliceOutcome::Yield { instructions: 0 })
     ));
     job.waiting = step.parked;
-    job.io = step.io;
-    assert!(job.io.is_some());
+    job.io = step
+        .io
+        .map_or(crate::run_queue::Io::Idle, crate::run_queue::Io::Armed);
+    assert!(job.io.active());
     assert_eq!(job.stop_hold(), Some(true));
     assert_eq!(job.work.cpu.x(0), fd as u64);
     let done = job.finish(None, 0);
-    let io = done.io.expect("original ioctl must survive the CPU return");
-    let file = io.file.expect("original ioctl copy receipt");
+    let io = done
+        .io
+        .into_retry()
+        .expect("original ioctl must survive the CPU return");
+    let file = io.held.file.expect("original ioctl copy receipt");
     vfs.close(fd).unwrap();
     assert_eq!(vfs.eventfd(99, 0).unwrap(), fd);
     assert_eq!(vfs.write(writer, b"more"), Ok(4));

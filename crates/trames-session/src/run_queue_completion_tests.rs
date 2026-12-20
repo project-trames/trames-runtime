@@ -372,7 +372,7 @@ fn new_deadline_interrupts_native_host_wait_without_socket_traffic() {
     let drained = epoch.drain();
     assert_eq!(drained.len(), 2);
     assert!(
-        drained.iter().any(|j| j.pid == 1 && j.io.is_some()),
+        drained.iter().any(|j| j.pid == 1 && j.io.active()),
         "TCP wait lost its original pending call"
     );
 }

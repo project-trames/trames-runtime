@@ -10,11 +10,13 @@ use trames_shared::prelude::*;
 use trames_shared::time::Instant;
 use trames_vfs::{DirectFds, Errno};
 use trames_vfs::{IoSignal, IoSubscription, IoWake};
+mod accepted;
 mod aio;
 mod binder;
 #[cfg(test)]
 mod binder_copy_tests;
 mod byte_read;
+pub use accepted::{IoCall, IoResources};
 mod event_input;
 pub(crate) mod file;
 pub(crate) mod file_input;
@@ -114,8 +116,7 @@ pub struct PendingIo {
     pub record: Option<trames_vfs::RecordWait>,
     pub retained_byte: Option<RetainedByte>,
     pub retained_socket: Option<RetainedSocket>,
-    // Cohort-local accepted TCP authority. Joined policy/signal transitions
-    // keep their original owner restart path, rather than exporting this lease.
+    // The original TCP lease outlives the current wake subscriptions.
     native_tcp: Option<trames_vfs::DirectTcpFd>,
     resource_deadline: Option<Instant>,
     pub retained_poll: Option<Arc<crate::RetainedWait>>,
@@ -300,19 +301,6 @@ impl PendingIo {
     }
     pub fn is_binder(&self) -> bool {
         self.binder.is_some()
-    }
-    /// Passive original-socket lifetime across a cohort handoff. Accepted TCP
-    /// retries observe that socket's live policy, independently of numeric reuse.
-    pub fn tcp_liveness(&self) -> Option<trames_net::TcpLease> {
-        self.native_tcp
-            .as_ref()
-            .map(|fd| fd.tcp.retain().expect("accepted TCP transport"))
-            .or_else(|| {
-                self.retained_byte
-                    .as_ref()?
-                    .tcp()
-                    .map(|fd| fd.tcp.retain().expect("accepted TCP transport"))
-            })
     }
     #[cfg(not(target_os = "none"))]
     pub fn native_wait_fds(&self) -> Vec<trames_vfs::HostFd> {
@@ -1700,7 +1688,7 @@ impl DirectSyscalls {
     #[allow(clippy::too_many_arguments)]
     fn start_tcp(
         &self,
-        fd: trames_vfs::DirectTcpFd,
+        original: &mut Option<trames_vfs::DirectTcpFd>,
         number: u32,
         args: [u64; 6],
         memory: &mut impl CpuMemory,
@@ -1708,7 +1696,8 @@ impl DirectSyscalls {
         target: &Weak<dyn IoWake>,
         saved_deadline: Option<Instant>,
     ) -> IoAttempt {
-        match self.transfer_tcp(&fd, number, args, memory) {
+        let fd = original.as_ref().expect("accepted TCP file");
+        match self.transfer_tcp(fd, number, args, memory) {
             Err(Errno(11)) if !fd.nonblocking() => {}
             result => return self.complete_tcp(self.pipe_signal(number, args, result)),
         }
@@ -1721,7 +1710,7 @@ impl DirectSyscalls {
             Ok(Some(subscription)) => subscription,
             Ok(None) => return IoAttempt::Checkpoint,
             Err(error) => {
-                return match self.transfer_tcp(&fd, number, args, memory) {
+                return match self.transfer_tcp(fd, number, args, memory) {
                     Err(Errno(11)) => IoAttempt::HostError(error),
                     result => self.complete_tcp(self.pipe_signal(number, args, result)),
                 };
@@ -1737,7 +1726,7 @@ impl DirectSyscalls {
                 args,
                 deadline,
                 signal,
-                native_tcp: Some(fd),
+                native_tcp: original.take(),
                 retained_socket: None,
                 retained_byte: None,
                 flock: None,
@@ -2188,7 +2177,15 @@ impl DirectSyscalls {
         }
         if matches!(number, 63..=66) && !memory.async_faults_possible() {
             if let Some(fd) = self.network.get(args[0] as u32) {
-                return Some(self.start_tcp(fd, number, args, memory, pid, target, saved_deadline));
+                return Some(self.start_tcp(
+                    &mut Some(fd),
+                    number,
+                    args,
+                    memory,
+                    pid,
+                    target,
+                    saved_deadline,
+                ));
             }
         }
         if let Some(attempt) = self.start_prepared_file(number, args, memory, pid, target) {
@@ -2287,6 +2284,7 @@ impl DirectSyscalls {
         };
         let signal = IoSignal::new(pid, target.clone());
         let mut tcp_interest = None;
+        let mut native_tcp = None;
         let subscriptions = if number == 116 {
             vec![self.kernel_log.as_ref().unwrap().subscribe(&signal)]
         } else if let Some(fd) = self
@@ -2305,6 +2303,7 @@ impl DirectSyscalls {
                 }
             };
             tcp_interest = Some(subscription);
+            native_tcp = Some(fd);
             Vec::new()
         } else {
             self.descriptors
@@ -2329,7 +2328,7 @@ impl DirectSyscalls {
                 record: None,
                 retained_socket: None,
                 retained_byte: None,
-                native_tcp: None,
+                native_tcp,
                 terminal_job: false,
                 _subscriptions: subscriptions,
                 #[cfg(not(target_os = "none"))]
@@ -2844,11 +2843,7 @@ impl DirectSyscalls {
                         target,
                     );
                 }
-                return if file.message().is_some() || file.fd.is_pty() || file.fd.is_unix() {
-                    IoAttempt::ByteCheckpoint(file)
-                } else {
-                    IoAttempt::Checkpoint
-                };
+                return IoAttempt::ByteCheckpoint(file);
             }
         }
         let signal = IoSignal::new(pid, target.clone());
@@ -3149,10 +3144,7 @@ impl DirectSyscalls {
                         &pending.target,
                     );
                 }
-                if file.fd.is_pty() || file.fd.is_unix() {
-                    return IoAttempt::ByteCheckpoint(pending.retained_byte.take().unwrap());
-                }
-                return IoAttempt::Checkpoint;
+                return IoAttempt::ByteCheckpoint(pending.retained_byte.take().unwrap());
             };
             result
         } else if let Some(poll) = &pending.retained_poll {

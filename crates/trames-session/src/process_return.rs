@@ -16,26 +16,15 @@ pub(super) fn publish<C: Cpu>(
     p.trace = core::mem::take(&mut done.trace);
     p.entry = core::mem::take(&mut done.entry);
     p.signals.finish_io();
-    p.retain_worker_flock(done.io.as_ref());
-    p.retained_byte = done.io.as_ref().and_then(|call| call.retained_byte.clone());
-    p.retained_socket = done
-        .io
+    let (transfer, mut call) = match core::mem::take(&mut done.io) {
+        crate::run_queue::Io::Armed(wait) => (Some(wait), None),
+        crate::run_queue::Io::Idle => (None, None),
+        crate::run_queue::Io::Retry(call) => (None, Some(call)),
+    };
+    p.retain_worker_flock(call.as_mut());
+    p.file_entry = call
         .as_ref()
-        .and_then(|call| call.retained_socket.clone());
-    p.tcp_liveness = done.io.as_ref().and_then(|call| call.tcp_liveness.clone());
-    p.retained_poll = done.io.as_ref().and_then(|call| call.retained_poll.clone());
-    p.retained_file = done.io.as_ref().and_then(|call| call.file.clone());
-    p.retained_aio = done.io.as_ref().and_then(|call| call.aio.clone());
-    p.retained_binder = done.io.as_ref().and_then(|call| call.binder.clone());
-    p.retained_message = done.io.as_ref().and_then(|call| call.message.clone());
-    p.file_checkpoint = done
-        .io
-        .as_ref()
-        .and_then(|call| call.file_checkpoint.clone());
-    p.file_entry = done
-        .io
-        .as_ref()
-        .filter(|call| call.file.is_some() || call.file_checkpoint.is_some())
+        .filter(|call| call.held.file.is_some() || call.held.file_checkpoint.is_some())
         .map(|call| (p.cpu.program_counter(), call.number, call.args));
     p.state = if let Some(compile) = done.gpu_pending.take() {
         State::Gpu {
@@ -47,14 +36,12 @@ pub(super) fn publish<C: Cpu>(
             began: compile.began,
             instructions,
         }
-    } else if let Some(wait) = done.transfer.take() {
+    } else if let Some(wait) = transfer {
         let state = State::Blocked(wait.number, wait.args);
         p.byte_wait = Some(*wait);
         state
-    } else if let Some(call) = done.io.take() {
-        if let Some(uring) = call.uring {
-            p.uring_wait = Some(uring);
-        }
+    } else if let Some(call) = call {
+        p.held_io = call.held;
         if matches!(call.number, 63..=66 | 202 | 203 | 242) {
             p.socket_deadline = call.deadline;
         } else {

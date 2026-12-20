@@ -197,12 +197,11 @@ impl<C: Cpu> Lifecycle<C> {
                     // or installed slots before an asynchronous memory fault.
                     | crate::structural::Memory::Register { .. }
                 ) {
-                    let retained = job
-                        .retry
-                        .as_mut()
-                        .and_then(|call| call.file_checkpoint.take());
-                    let attempt = if let Some(file) = retained {
-                        job.retry = None;
+                    let attempt = if let Some(call) = job.io.take_retry() {
+                        let file = call
+                            .held
+                            .file_checkpoint
+                            .expect("accepted mapping checkpoint");
                         let original_args = args(&p.cpu);
                         self.file_boundary(epoch, job, p, file, number, original_args)
                     } else {
@@ -236,7 +235,7 @@ impl<C: Cpu> Lifecycle<C> {
                                     self.layouts.close_mappings(closed, 0),
                                 );
                             }
-                            job.io = Some(wait);
+                            job.io = crate::run_queue::Io::Armed(wait);
                             break;
                         }
                         _ => unreachable!("original AIO mapping authority"),
@@ -272,7 +271,7 @@ impl<C: Cpu> Lifecycle<C> {
                                 .set_syscall_result(value.unwrap_or_else(super::super::error));
                         }
                         trames_linux::IoAttempt::Blocked(wait) => {
-                            job.io = Some(wait);
+                            job.io = crate::run_queue::Io::Armed(wait);
                         }
                         _ => unreachable!("retained VMA-close completion"),
                     }
@@ -291,7 +290,7 @@ impl<C: Cpu> Lifecycle<C> {
                 report.time[3] += elapsed;
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if !batch
-                    || job.io.is_some()
+                    || job.io.active()
                     || p.stopped()
                     || p.frozen(pid)
                     || p.seccomp.mode() != 0

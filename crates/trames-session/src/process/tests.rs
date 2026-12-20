@@ -446,29 +446,19 @@ fn flock_wait_survives_owner_handoff_close_reuse_and_cleans_up_on_completion() {
     let b = p.linux.vfs.open_at(-100, b"/lock", 2, 0).unwrap();
     p.linux.vfs.flock(b, 6).unwrap();
     let (request, file) = p.linux.vfs.retain_flock(a, 2).unwrap();
-    let call = crate::run_queue::IoCall {
-        binder: None,
-        aio: None,
-        message: None,
-        file: None,
-        file_checkpoint: None,
-        uring: None,
+    let mut call = crate::run_queue::IoCall {
         number: 32,
         args: [a as u64, 2, 0, 0, 0, 0],
-        deadline: None,
         flock: Some(request),
-        record: None,
-        retained_socket: None,
-        retained_byte: None,
-        tcp_liveness: None,
-        retained_poll: None,
+        ..Default::default()
     };
     drop(file);
-    p.retain_worker_flock(Some(&call)); // Joined before close/dup.
+    p.retain_worker_flock(Some(&mut call)); // Joined before close/dup.
     p.linux.vfs.close(a).unwrap();
     assert_eq!(p.linux.vfs.open_at(-100, b"/new", 0x42, 0o600).unwrap(), a);
     p.linux.vfs.flock(a, 6).unwrap();
-    p.retain_worker_flock(Some(&call)); // Next join must not switch to /new.
+    call = p.take_io_call(32, call.args);
+    p.retain_worker_flock(Some(&mut call)); // Next join must not switch to /new.
     p.state = State::Blocked(32, call.args);
     assert!(p.worker_io_candidate(1));
     let mut io = trames_linux::CapturedOutput::default();
@@ -512,6 +502,147 @@ fn joined_pipe_wait_skips_unrelated_retries_and_keeps_original_ofd() {
 }
 
 #[test]
+fn mapping_close_wait_moves_without_replaying_the_structural_syscall() {
+    // munmap has already removed its VMA. Only the last backing close is
+    // outstanding, even though the original number decodes as a memory edit.
+    let mut k = kernel();
+    let mut p = process();
+    let direct = trames_linux::DirectSyscalls::new(p.linux.vfs.direct_descriptors());
+    let result = Arc::new(trames_linux::FileResult::default());
+    let args = [0x4000, 4096, 0, 0, 0, 0];
+    let file = trames_linux::FilePending::new(result.clone(), trames_linux::FileOutput::None, None);
+    let trames_linux::IoAttempt::Blocked(wait) = direct.start_retained_file(
+        file,
+        215,
+        args,
+        &mut p.memory,
+        1,
+        &Arc::downgrade(&k.byte_target),
+    ) else {
+        panic!("mapping close not pending")
+    };
+    p.byte_wait = Some(wait);
+    p.state = State::Blocked(215, args);
+    k.processes.insert(1, p);
+    k.publish_io_tasks(None);
+    for round in 0..2 {
+        let mut job = k.capture_worker(
+            1,
+            None,
+            &Arc::new(crate::workers::Control::new(1)),
+            &mut Default::default(),
+            &mut Default::default(),
+            &mut Default::default(),
+        );
+        assert!(
+            job.entry.outcome.is_none(),
+            "mapping operation scheduled twice"
+        );
+        assert!(job.io.file().is_some());
+        let mut p = k.processes.get_mut(&1).unwrap();
+        assert!(matches!(p.state, State::Ready));
+        assert!(p.held_io.file.is_none() && p.byte_wait.is_none());
+        if round == 1 {
+            result.fail(5);
+            let (number, original, attempt) = job.io.resume(
+                &direct,
+                &mut p.memory,
+                1,
+                Some(&Arc::downgrade(&k.byte_target)),
+            );
+            assert_eq!((number, original), (215, args));
+            assert!(matches!(
+                attempt,
+                trames_linux::IoAttempt::Complete(Err(Errno(5)))
+            ));
+        }
+        drop(p);
+        let done = job.finish(Some(SliceOutcome::Yield { instructions: 0 }), 0);
+        k.adopt_worker_return(done, true);
+    }
+    let p = k.processes.read(&1);
+    assert!(matches!(p.state, State::Ready));
+    assert_eq!(Arc::strong_count(&result), 1);
+}
+#[test]
+fn armed_ppoll_moves_original_wait_and_deadline_through_dispatch_and_return() {
+    let mut k = kernel();
+    let mut p = process();
+    let [reader, writer] = p.linux.vfs.pipe(0).unwrap();
+    p.memory.write_array(0x1000, reader.to_le_bytes()).unwrap();
+    p.memory.write_array(0x1004, 1u32.to_le_bytes()).unwrap();
+    p.memory.write_array(0x1100, 60u64.to_le_bytes()).unwrap();
+    p.memory.write_array(0x1108, 0u64.to_le_bytes()).unwrap();
+    let args = [0x1000, 1, 0x1100, 0, 0, 0];
+    let direct = trames_linux::DirectSyscalls::new(p.linux.vfs.direct_descriptors());
+    let Some(trames_linux::IoAttempt::Blocked(wait)) = direct.start(
+        73,
+        args,
+        &mut p.memory,
+        1,
+        &Arc::downgrade(&k.byte_target),
+        None,
+    ) else {
+        panic!("original poll wait");
+    };
+    let original = Arc::downgrade(wait.retained_poll.as_ref().unwrap());
+    let deadline = wait.deadline.expect("original timeout");
+    let binding = Arc::downgrade(&wait.signal);
+    p.byte_wait = Some(wait);
+    p.state = State::Blocked(73, args);
+    p.linux.vfs.close(reader).unwrap();
+    let [replacement, new_writer] = p.linux.vfs.pipe(0).unwrap();
+    assert_eq!(replacement, reader);
+    p.linux.vfs.write(new_writer, b"new").unwrap();
+    p.memory.write_array(0x1000, writer.to_le_bytes()).unwrap();
+    p.memory.write_array(0x1100, 0u64.to_le_bytes()).unwrap();
+    k.processes.insert(1, p);
+    k.publish_io_tasks(None);
+    for round in 0..2 {
+        let job = k.capture_worker(
+            1,
+            None,
+            &Arc::new(crate::workers::Control::new(1)),
+            &mut Default::default(),
+            &mut Default::default(),
+            &mut Default::default(),
+        );
+        assert!(
+            binding.upgrade().is_none(),
+            "old notification survived handoff"
+        );
+        let call = job.io.retry().expect("rearm the original wait");
+        let poll = call.held.poll.as_ref().expect("accepted poll");
+        assert!(Arc::ptr_eq(poll, &original.upgrade().unwrap()));
+        assert_eq!(Arc::strong_count(poll), 1);
+        assert_eq!(call.deadline, Some(deadline));
+        assert!(k.processes.read(&1).held_io.poll.is_none());
+        let mut p = k.processes.get_mut(&1).unwrap();
+        assert!(matches!(p.state, State::Ready));
+        assert_eq!(poll.check(&mut p.memory), Err(Errno(11)));
+        if round == 1 {
+            p.linux.vfs.write(writer, b"old").unwrap();
+            assert_eq!(poll.check(&mut p.memory), Ok(1));
+        }
+        drop(p);
+        if round == 0 {
+            let done = job.finish(Some(SliceOutcome::Yield { instructions: 0 }), 0);
+            k.adopt_worker_return(done, true);
+        }
+    }
+    assert!(original.upgrade().is_none());
+    assert_eq!(
+        k.processes
+            .get_mut(&1)
+            .unwrap()
+            .linux
+            .vfs
+            .write(writer, b"x"),
+        Err(Errno(32))
+    );
+}
+
+#[test]
 fn joined_ppoll_keeps_imported_fds_and_timeout_through_close_and_guest_buffer_changes() {
     let mut k = kernel();
     let mut p = process();
@@ -525,7 +656,7 @@ fn joined_ppoll_keeps_imported_fds_and_timeout_through_close_and_guest_buffer_ch
     let mut io = trames_linux::CapturedOutput::default();
     k.call(1, &mut p, 73, args, &mut io);
     let deadline = p.poll_deadline;
-    assert!(deadline.is_some() && p.retained_poll.is_some());
+    assert!(deadline.is_some() && p.held_io.poll.is_some());
     p.linux.vfs.close(reader).unwrap();
     let [replacement, new_writer] = p.linux.vfs.pipe(0).unwrap();
     assert_eq!(replacement, reader);
@@ -537,11 +668,11 @@ fn joined_ppoll_keeps_imported_fds_and_timeout_through_close_and_guest_buffer_ch
     assert!(matches!(p.state, State::Blocked(73, _)));
     assert_eq!(p.poll_deadline, deadline);
     p.poll_deadline = Some(Instant::now());
-    Arc::make_mut(p.retained_poll.as_mut().unwrap()).deadline = p.poll_deadline;
+    Arc::make_mut(p.held_io.poll.as_mut().unwrap()).deadline = p.poll_deadline;
     k.call(1, &mut p, 73, args, &mut io);
     assert!(matches!(p.state, State::Ready));
     assert_eq!(p.cpu.x(0), 0);
-    assert!(p.retained_poll.is_none() && p.poll_deadline.is_none());
+    assert!(p.held_io.poll.is_none() && p.poll_deadline.is_none());
     assert_eq!(
         p.memory.read_array::<2>(0x1006).unwrap(),
         0u16.to_le_bytes()
@@ -565,7 +696,7 @@ fn pselect_keeps_original_set_and_shared_ofd_after_close_reuse_and_timeout_buffe
     let mut io = trames_linux::CapturedOutput::default();
     k.call(1, &mut p, 72, args, &mut io);
     assert!(matches!(p.state, State::Blocked(72, _)));
-    assert!(p.retained_poll.is_some());
+    assert!(p.held_io.poll.is_some());
     assert!(p.worker_io_candidate(1));
     let deadline = p.poll_deadline;
     p.linux.vfs.close(reader).unwrap();
@@ -587,7 +718,7 @@ fn pselect_keeps_original_set_and_shared_ofd_after_close_reuse_and_timeout_buffe
         p.memory.read_array::<8>(0x1000).unwrap(),
         (1u64 << reader).to_le_bytes()
     );
-    assert!(p.retained_poll.is_none() && p.poll_deadline.is_none());
+    assert!(p.held_io.poll.is_none() && p.poll_deadline.is_none());
     assert_eq!(p.linux.vfs.write(writer, b"x"), Err(Errno(32)));
     assert_eq!(p.linux.vfs.read(replacement, 3).unwrap(), b"new");
 }
@@ -605,13 +736,13 @@ fn retained_ppoll_stop_continue_signal_and_exit_preserve_or_release_original_ofd
     Kernel::queue_one(1, &mut p, 19, 1);
     k.deliver(1, &mut p).unwrap();
     assert!(p.stopped());
-    assert!(p.retained_poll.is_some());
+    assert!(p.held_io.poll.is_some());
     Kernel::queue_one(1, &mut p, 18, 1);
     assert!(matches!(p.state, State::Blocked(73, _)));
     p.signals.actions.set_handler(10, 0x5000);
     Kernel::queue_one(1, &mut p, 10, 1);
     k.deliver(1, &mut p).unwrap();
-    assert!(p.retained_poll.is_none());
+    assert!(p.held_io.poll.is_none());
     assert_eq!(p.linux.vfs.write(writer, b"x"), Err(Errno(32)));
 
     let mut p = process();
@@ -621,9 +752,9 @@ fn retained_ppoll_stop_continue_signal_and_exit_preserve_or_release_original_ofd
     k.call(1, &mut p, 73, [0x1000, 1, 0, 0, 0, 0], &mut io);
     p.linux.vfs.close(reader).unwrap();
     let mut peer = p.fork();
-    assert!(peer.retained_poll.is_none());
+    assert!(peer.held_io.poll.is_none());
     k.exit(1, &mut p, 0);
-    assert!(p.retained_poll.is_none());
+    assert!(p.held_io.poll.is_none());
     assert_eq!(peer.linux.vfs.write(writer, b"x"), Err(Errno(32)));
 }
 
@@ -667,7 +798,7 @@ fn mixed_ppoll_keeps_shared_pipe_and_signalfd_ofds_after_close_reuse() {
         p.memory.read_array::<2>(0x100e).unwrap(),
         0u16.to_le_bytes()
     );
-    assert!(p.retained_poll.is_none());
+    assert!(p.held_io.poll.is_none());
     assert_eq!(p.linux.vfs.write(writer, b"x"), Err(Errno(32)));
     assert_eq!(p.linux.vfs.read(replacement, 3).unwrap(), b"new");
 }
@@ -701,13 +832,13 @@ fn actual_ppoll_worker_handoff_releases_original_reader_before_the_next_join() {
     p.memory.write(0x4000, &parent_code).unwrap();
     let mut io = trames_linux::CapturedOutput::default();
     k.call(1, &mut p, 73, [0x1000, 1, 0, 0, 0, 0], &mut io);
-    assert!(p.retained_poll.is_some());
+    assert!(p.held_io.poll.is_some());
     p.linux.vfs.close(reader).unwrap();
     let [replacement, new_writer] = p.linux.vfs.pipe(0).unwrap();
     assert_eq!(replacement, reader);
     p.linux.vfs.write(new_writer, b"new").unwrap();
     let mut producer = p.fork();
-    assert!(producer.retained_poll.is_none());
+    assert!(producer.held_io.poll.is_none());
     producer.tgid = 2;
     producer.vm_id = 2;
     producer.family.set_parent(1);
@@ -755,7 +886,7 @@ fn actual_ppoll_worker_handoff_releases_original_reader_before_the_next_join() {
     assert_eq!(k.processes.read(&2).cpu.x(0), error(Errno(32)));
     assert!(k.worker_poll_syscalls > 0);
     let p = &mut *k.processes.get_mut(&1).unwrap();
-    assert!(p.retained_poll.is_none());
+    assert!(p.held_io.poll.is_none());
     assert_eq!(p.cpu.x(0), 1);
     assert_eq!(
         p.memory.read_array::<2>(0x1006).unwrap(),
@@ -782,7 +913,7 @@ fn solo_cpu_adopts_related_retained_poll_after_all_original_numeric_fds_are_clos
     waiter.linux.vfs.close(reader).unwrap();
     let producer = waiter.fork();
     waiter.linux.vfs.close(writer).unwrap();
-    assert!(waiter.retained_poll.is_some());
+    assert!(waiter.held_io.poll.is_some());
     assert!(waiter.worker_io_candidate(1));
     k.processes.insert(1, waiter);
     k.processes.insert(2, producer);
@@ -825,7 +956,7 @@ fn stopped_pipe_wait_survives_continue_but_caught_signal_releases_it() {
     Kernel::queue_one(1, &mut p, 10, 1);
     k.deliver(1, &mut p).unwrap();
     assert!(p.byte_wait.is_none());
-    assert!(p.retained_byte.is_none());
+    assert!(p.held_io.byte.is_none());
     assert_eq!(p.linux.vfs.write(writer, b"x"), Err(Errno(32)));
 }
 
@@ -840,8 +971,7 @@ fn retained_writer_delivers_sigpipe_from_original_endpoint_on_source() {
     let mut io = trames_linux::CapturedOutput::default();
     k.call(1, &mut p, 64, args, &mut io);
     let wait = p.byte_wait.take().unwrap();
-    let call = crate::run_queue::IoCall::from(&wait);
-    drop(wait);
+    let call = crate::run_queue::IoCall::from(wait);
     p.linux.vfs.close(writer).unwrap();
     let [replacement, _] = p.linux.vfs.pipe(0).unwrap();
     assert_eq!(replacement, writer);
@@ -850,7 +980,7 @@ fn retained_writer_delivers_sigpipe_from_original_endpoint_on_source() {
     let result = trames_linux::DirectSyscalls::default()
         .with_task_signal(p.signals.io.clone())
         .start_retained_byte(
-            call.retained_byte.clone().unwrap(),
+            call.held.byte.clone().unwrap(),
             64,
             args,
             &mut p.memory,
@@ -862,7 +992,7 @@ fn retained_writer_delivers_sigpipe_from_original_endpoint_on_source() {
         trames_linux::IoAttempt::Complete(Err(Errno(32)))
     ));
     assert_ne!(p.pending_bits() & (1 << 12), 0);
-    assert!(p.retained_byte.is_none());
+    assert!(p.held_io.byte.is_none());
 }
 
 #[test]
@@ -921,7 +1051,7 @@ fn owner_pipe_wait_rearms_on_worker_and_reads_original_after_fd_reuse() {
     assert_eq!(byte, *b"o");
     assert!(matches!(p.state, State::Ready));
     assert!(p.byte_wait.is_none());
-    assert!(p.retained_byte.is_none());
+    assert!(p.held_io.byte.is_none());
     assert_eq!(p.linux.vfs.read(replacement, 1).unwrap(), b"n");
 }
 
@@ -1046,30 +1176,19 @@ fn flock_handoff_reuses_file_but_replaces_a_completed_requests_operation() {
     let b = p.linux.vfs.open_at(-100, b"/lock", 2, 0).unwrap();
     let (shared, _) = p.linux.vfs.retain_flock(a, 1).unwrap();
     let mut call = crate::run_queue::IoCall {
-        binder: None,
-        aio: None,
-        message: None,
-        file: None,
-        file_checkpoint: None,
-        uring: None,
         number: 32,
         args: [a as u64, 1, 0, 0, 0, 0],
-        deadline: None,
         flock: Some(shared.clone()),
-        record: None,
-        retained_socket: None,
-        retained_byte: None,
-        tcp_liveness: None,
-        retained_poll: None,
+        ..Default::default()
     };
-    p.retain_worker_flock(Some(&call));
+    p.retain_worker_flock(Some(&mut call));
     shared.try_lock().unwrap(); // First SH wait completed on the worker.
     p.linux.vfs.flock(b, 5).unwrap();
     let (exclusive, _) = p.linux.vfs.retain_flock(a, 2).unwrap();
     assert_eq!(exclusive.try_lock(), Err(Errno(11)));
     call.args[1] = 2;
     call.flock = Some(exclusive);
-    p.retain_worker_flock(Some(&call));
+    p.retain_worker_flock(Some(&mut call));
     p.state = State::Blocked(32, call.args);
     let mut io = trames_linux::CapturedOutput::default();
     assert_eq!(k.syscall(1, &mut p, 32, call.args, &mut io), Ok(None));
@@ -1469,7 +1588,7 @@ fn one_runnable_actor_admits_an_original_record_wait_and_releases_it_on_source()
         .prepare_record_lock(&mut peer.memory, args)
         .unwrap();
     assert_eq!(request.try_lock(), Err(Errno(11)));
-    peer.record_wait = Some(request.wait().unwrap());
+    peer.held_io.record = Some(request.wait().unwrap());
     peer.state = State::Blocked(25, args);
     k.processes.insert(1, root);
     k.processes.insert(2, peer);
@@ -1536,21 +1655,11 @@ fn process_with_presence(presence: Arc<trames_kernel::task::Presence>) -> Box<Pr
         children: Default::default(),
         poll_deadline: None,
         socket_deadline: None,
-        uring_wait: None,
-        retained_file: None,
-        retained_aio: None,
-        retained_binder: None,
-        retained_message: None,
-        file_checkpoint: None,
+        held_io: Default::default(),
         file_entry: None,
         layout_wait: None,
         flock_wait: None,
-        record_wait: None,
         byte_wait: None,
-        retained_socket: None,
-        retained_byte: None,
-        tcp_liveness: None,
-        retained_poll: None,
         pending_open: None,
         exec_pending: None,
         auto_reap: false,
@@ -3280,7 +3389,7 @@ fn process_vm_cpu_return_keeps_the_request_and_rebinds_its_executor() {
             panic!("expected remote request");
         };
         let original = wait.signal.clone();
-        job.io = Some(wait);
+        job.io = crate::run_queue::Io::Armed(wait);
         if early {
             assert!(peer.memory.activate_proc_reads());
             peer.memory.write(0x2000, b"replaced").unwrap();
@@ -3288,7 +3397,7 @@ fn process_vm_cpu_return_keeps_the_request_and_rebinds_its_executor() {
         k.restore_worker_return(job.finish(Some(SliceOutcome::Yield { instructions: 0 }), 0));
         let job = captured_task(&mut k, &control);
         assert!(
-            job.io.is_some() && job.retry.is_none(),
+            job.io.active() && job.io.retry().is_none(),
             "lost transfer on return"
         );
         let next = crate::run_queue::Epoch::new(control);
@@ -3300,7 +3409,7 @@ fn process_vm_cpu_return_keeps_the_request_and_rebinds_its_executor() {
         }
         next.await_ready_job(1);
         let mut job = next.take(0).unwrap();
-        let wait = job.io.take().unwrap();
+        let wait = job.io.take_wait().unwrap();
         assert!(!Arc::ptr_eq(&original, &wait.signal));
         assert_eq!(original.ready(), early);
         assert!(wait.signal.ready());

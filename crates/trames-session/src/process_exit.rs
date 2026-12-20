@@ -240,7 +240,8 @@ impl<C: Cpu> Kernel<C> {
         }
         C::prepare_hardware_view(view.as_mut().unwrap());
         if let Some(call) = p
-            .retained_aio
+            .held_io
+            .aio
             .as_ref()
             .or_else(|| p.byte_wait.as_ref()?.aio.as_ref())
             .filter(|call| call.must_finish_on_exit())
@@ -268,12 +269,12 @@ impl<C: Cpu> Kernel<C> {
                     p.signals.io.io.complete(number, args[3], result);
                     p.cpu
                         .set_syscall_result(result.unwrap_or_else(super::error));
-                    p.retained_aio = None;
+                    p.held_io.aio = None;
                     p.byte_wait = None;
                 }
                 trames_linux::IoAttempt::Blocked(wait) => {
                     let signal = wait.signal.clone();
-                    p.retained_aio = wait.aio.clone();
+                    p.held_io.aio = None;
                     p.byte_wait = Some(wait);
                     self.exits.waits.insert(
                         pid,
@@ -493,7 +494,7 @@ mod tests {
             else {
                 panic!("original pipe request");
             };
-            child.retained_aio = wait.aio.clone();
+            child.held_io.aio = None;
             child.byte_wait = Some(wait);
             child.state = State::Blocked(2, args);
             let family = child.family.clone();

@@ -34,7 +34,8 @@ use trames_shared::{queue::Gate, Published};
 mod accepted;
 pub(super) use accepted::{ChildWait, SignalWait};
 mod control;
-pub(super) use control::Retained;
+pub(super) use control::Io;
+pub(super) use trames_linux::IoCall;
 mod delivery;
 mod domains;
 #[cfg(all(test, trames_interpreter_conformance))]
@@ -308,129 +309,6 @@ impl WaitState {
         }
     }
 }
-#[derive(Clone)]
-pub(super) struct IoCall {
-    pub binder: Option<trames_linux::RetainedBinder>,
-    pub aio: Option<trames_linux::RetainedAio>,
-    pub message: Option<trames_linux::RetainedMessage>,
-    pub number: u32,
-    pub args: [u64; 6],
-    pub flock: Option<trames_vfs::FlockRequest>,
-    pub record: Option<trames_vfs::RecordWait>,
-    pub retained_byte: Option<trames_linux::RetainedByte>,
-    pub retained_socket: Option<trames_linux::RetainedSocket>,
-    pub tcp_liveness: Option<trames_net::TcpLease>,
-    pub retained_poll: Option<Arc<trames_linux::RetainedWait>>,
-    pub uring: Option<trames_linux::UringEnter>,
-    pub file: Option<trames_linux::FilePending>,
-    pub file_checkpoint: Option<trames_linux::FileCheckpoint>,
-    pub deadline: Option<Instant>,
-}
-impl IoCall {
-    pub fn from_wait(wait: Arc<trames_linux::RetainedWait>) -> Self {
-        Self {
-            binder: None,
-            number: wait.number,
-            args: wait.args,
-            deadline: wait.deadline,
-            retained_poll: Some(wait),
-            retained_byte: None,
-            retained_socket: None,
-            flock: None,
-            record: None,
-            tcp_liveness: None,
-            uring: None,
-            file: None,
-            file_checkpoint: None,
-            aio: None,
-            message: None,
-        }
-    }
-    pub fn from_file_checkpoint(
-        file: trames_linux::FileCheckpoint,
-        number: u32,
-        args: [u64; 6],
-    ) -> Self {
-        Self {
-            binder: None,
-            number,
-            args,
-            flock: None,
-            record: None,
-            retained_byte: None,
-            retained_socket: None,
-            tcp_liveness: None,
-            retained_poll: None,
-            uring: None,
-            file: None,
-            file_checkpoint: Some(file),
-            aio: None,
-            message: None,
-            deadline: None,
-        }
-    }
-
-    pub fn from_byte(file: trames_linux::RetainedByte, number: u32, args: [u64; 6]) -> Self {
-        let (number, args) = file.local_message_entry().unwrap_or((number, args));
-        Self {
-            binder: None,
-            number,
-            args,
-            deadline: None,
-            retained_byte: Some(file),
-            retained_socket: None,
-            flock: None,
-            record: None,
-            tcp_liveness: None,
-            retained_poll: None,
-            uring: None,
-            file: None,
-            file_checkpoint: None,
-            aio: None,
-            message: None,
-        }
-    }
-    pub fn from_socket(call: trames_linux::RetainedSocket) -> Self {
-        Self {
-            binder: None,
-            number: call.number,
-            args: call.args,
-            deadline: call.deadline,
-            retained_socket: Some(call),
-            flock: None,
-            record: None,
-            retained_byte: None,
-            tcp_liveness: None,
-            retained_poll: None,
-            uring: None,
-            file: None,
-            file_checkpoint: None,
-            aio: None,
-            message: None,
-        }
-    }
-}
-impl From<&trames_linux::PendingIo> for IoCall {
-    fn from(io: &trames_linux::PendingIo) -> Self {
-        Self {
-            binder: io.binder.clone(),
-            number: io.number,
-            args: io.args,
-            flock: io.flock.clone(),
-            record: io.record.clone(),
-            retained_byte: io.retained_byte.clone(),
-            retained_socket: io.retained_socket.clone(),
-            tcp_liveness: io.tcp_liveness(),
-            retained_poll: io.retained_poll.clone(),
-            uring: io.uring_enter(),
-            file: io.file_pending(),
-            file_checkpoint: None,
-            aio: io.aio.clone(),
-            message: io.message.clone(),
-            deadline: io.deadline,
-        }
-    }
-}
 #[derive(Default)]
 pub(super) struct Stats {
     pub elapsed: Duration,
@@ -568,9 +446,8 @@ pub(super) struct Job<C: Cpu> {
     claim: Claim,
     pub waiting: Option<WaitState>,
     pub sleep_stop_generation: u64,
-    pub io: Option<trames_linux::PendingIo>,
+    pub io: Io,
     pub uring: Option<trames_linux::UringBackground>,
-    pub retry: Option<IoCall>,
     pub hardware_wait: Option<Arc<trames_memory::HardwareWait>>,
     pub gpu_pending: Option<crate::gpu::Pending>,
     pub domain: Option<Arc<Domain>>,
@@ -661,9 +538,8 @@ impl<C: Cpu> Job<C> {
             claim: Claim::default(),
             waiting,
             parked_interest: Default::default(),
-            io: None,
+            io: Io::Idle,
             uring: None,
-            retry: None,
             hardware_wait: None,
             gpu_pending: None,
             domain: None,
@@ -740,7 +616,7 @@ impl<C: Cpu> Job<C> {
                 .as_ref()
                 .is_some_and(|wait| !wait.ready())
             || self.waiting.as_ref().is_some_and(|wait| !wait.woken())
-            || self.io.as_ref().is_some_and(|io| {
+            || self.io.waiting().is_some_and(|io| {
                 !io.signal.ready() && !io.wake_deadline().is_some_and(|d| d <= Instant::now())
             })
             || self.gpu_pending.as_ref().is_some_and(|gpu| gpu.waiting())
@@ -772,7 +648,7 @@ impl<C: Cpu> Job<C> {
         self.work.syscalls.as_ref().is_some_and(|s| s.quiesced())
     }
     fn boundary(&self) -> trames_kernel::signal::Boundary {
-        Retained::new(self.io.as_ref(), self.retry.as_ref()).boundary(
+        self.io.boundary(
             self.waiting.as_ref(),
             self.work
                 .syscalls
@@ -806,8 +682,8 @@ impl<C: Cpu> Job<C> {
                 })
                 .and_then(WaitState::deadline),
             self.io
-                .as_ref()
-                .filter(|io| !stopped || Retained::io_committed(io))
+                .waiting()
+                .filter(|io| !stopped || Io::io_committed(io))
                 .and_then(|io| io.wake_deadline()),
             self.gpu_pending
                 .as_ref()
@@ -845,11 +721,11 @@ impl<C: Cpu> Job<C> {
         {
             if self
                 .io
-                .as_ref()
+                .waiting()
                 .and_then(|io| io.aio.as_ref())
                 .is_some_and(|call| call.exit_waiting())
             {
-                return self.io.as_ref().is_some_and(|io| {
+                return self.io.waiting().is_some_and(|io| {
                     io.signal.ready()
                         || io
                             .wake_deadline()
@@ -880,8 +756,8 @@ impl<C: Cpu> Job<C> {
                         || matches!(&self.waiting, Some(WaitState::Child(wait)) if !wait.interruptible() && wait.ready(&snapshot.children, &snapshot.io_routes.namespace, snapshot.io_signals.group()))
                 })
                 || matches!(&self.waiting, Some(WaitState::Completion(wait)) if wait.release.resumable(||self.work.syscalls.as_ref().is_some_and(|s| s.io_signals.trace_stopped())))
-                || self.io.as_ref().is_some_and(|io| {
-                    Retained::io_committed(io)
+                || self.io.waiting().is_some_and(|io| {
+                    Io::io_committed(io)
                         && io.signal.ready()
                 });
         }
@@ -928,7 +804,7 @@ impl<C: Cpu> Job<C> {
                     trames_kernel::signal::disposition(sig, action),
                     || self.boundary(),
                     || {
-                        Retained::new(self.io.as_ref(), self.retry.as_ref())
+                        self.io
                             .file()
                             .is_some_and(|file| file.fuse_interrupt_needed())
                     },
@@ -945,11 +821,7 @@ impl<C: Cpu> Job<C> {
         if entry.outcome.is_none() || outcome.is_none() {
             entry.outcome = outcome;
         }
-        let (io, transfer) = match self.io {
-            Some(wait) if wait.process_transfer() => (None, Some(Box::new(wait))),
-            Some(wait) => (Some(IoCall::from(&wait)), None),
-            None => (self.retry, None),
-        };
+        let io = self.io.close();
         let gpu_pending = self.gpu_pending.as_ref().and_then(|p| p.checkpoint(peer));
         drop(self.gpu_pending);
         let work = self.work;
@@ -958,7 +830,6 @@ impl<C: Cpu> Job<C> {
         let mut done = self
             .stats
             .finish(work.pid, work.cpu, entry, self.waiting, io, gpu_pending);
-        done.transfer = transfer;
         done.task = work.task;
         done.trace = work.trace;
         done
@@ -982,8 +853,7 @@ impl<C: Cpu> Job<C> {
             if let Some(wait) = done.waiting.take() {
                 wait.retire();
             }
-            done.io = None;
-            done.transfer = None;
+            done.io = Io::Idle;
             done.entry = crate::entry::Entry {
                 outcome: done.entry.outcome.take(),
                 ..Default::default()
@@ -1007,11 +877,10 @@ impl Stats {
         cpu: C,
         entry: crate::entry::Entry,
         waiting: Option<WaitState>,
-        io: Option<IoCall>,
+        io: Io<Box<trames_linux::PendingIo>>,
         gpu_pending: Option<crate::gpu::Compile>,
     ) -> Done<C> {
         Done::<C> {
-            transfer: None,
             task: None,
             thread_exit: None,
             trace: Default::default(),
@@ -1697,7 +1566,7 @@ impl<C: Cpu> Epoch<C> {
     pub fn expire_parked_io(&self, pid: u32) {
         let until = Instant::now() + Duration::from_secs(5);
         let mut q = self.queues.lock();
-        while !q.parked.get(&pid).is_some_and(|job| job.io.is_some()) {
+        while !q.parked.get(&pid).is_some_and(|job| job.io.active()) {
             assert!(!self.control.stopped(), "cohort stopped before I/O park");
             let left = until.saturating_duration_since(Instant::now());
             assert!(!left.is_zero(), "I/O did not park");
@@ -1705,7 +1574,7 @@ impl<C: Cpu> Epoch<C> {
         }
         let deadline = Instant::now();
         parked::update(&mut q.parked, pid, |job| {
-            let io = job.io.as_mut().unwrap();
+            let io = job.io.waiting_mut().unwrap();
             io.deadline = Some(deadline);
             if let Some(wait) = io.retained_poll.as_mut() {
                 Arc::make_mut(wait).deadline = Some(deadline);
@@ -1733,7 +1602,7 @@ impl<C: Cpu> Epoch<C> {
     /// Bind original readiness before publishing either an initial or new job.
     fn bind_job(&self, job: &mut Job<C>) {
         let pid = job.work.pid;
-        if let Some(io) = &mut job.io {
+        if let Some(io) = job.io.waiting_mut() {
             io.rebind_transfer(pid, &self.io_target);
         }
         if let Some(snapshot) = &mut job.work.syscalls {
@@ -1823,7 +1692,7 @@ impl<C: Cpu> Epoch<C> {
         } else if job.uring.is_none()
             && job
                 .io
-                .as_ref()
+                .waiting()
                 .is_some_and(|io| io.process_transfer() && !io.signal.ready())
             && !job.ring_ready()
         {
@@ -2374,7 +2243,7 @@ impl<C: Cpu> Epoch<C> {
             }
             let pending = job.hardware_wait.as_ref().is_some_and(|w| !w.ready())
                 || job.waiting.is_some()
-                || job.io.as_ref().is_some_and(|io| !io.signal.ready())
+                || job.io.waiting().is_some_and(|io| !io.signal.ready())
                 || job.gpu_pending.as_ref().is_some_and(|gpu| gpu.waiting());
             if pending && !job.ring_ready() {
                 self.publish_deadline(job.wake_deadline());
@@ -2969,7 +2838,7 @@ impl<C: Cpu> Epoch<C> {
         }
         job.stats.io_waits += 1;
         let ready = pending.signal.ready();
-        job.io = Some(pending);
+        job.io = crate::run_queue::Io::Armed(pending);
         if q.domains.paused(job.work.pid) {
             q.domains.hold(job);
             if q.domains.notify_ready() {
@@ -3039,7 +2908,7 @@ impl<C: Cpu> Epoch<C> {
     pub fn await_io_park(&self, pid: u32) {
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut q = self.queues.lock();
-        while !q.parked.get(&pid).is_some_and(|j| j.io.is_some()) {
+        while !q.parked.get(&pid).is_some_and(|j| j.io.active()) {
             assert!(!self.control.stopped(), "cohort stopped before I/O park");
             let left = deadline.saturating_duration_since(Instant::now());
             assert!(!left.is_zero(), "I/O did not park");
@@ -3305,7 +3174,7 @@ impl<C: Cpu> trames_vfs::IoWake for Epoch<C> {
                 .is_some_and(|s| Arc::ptr_eq(s, signal))
                 || job
                     .io
-                    .as_ref()
+                    .waiting()
                     .is_some_and(|io| Arc::ptr_eq(&io.signal, signal))
                 || job
                     .gpu_pending
@@ -3740,26 +3609,17 @@ mod tests {
         let mut current = job(1, &epoch);
         let result = Arc::new(trames_linux::FileResult::default());
         result.complete(trames_vfs::FileOutcome::Waiting(work));
-        current.retry = Some(IoCall {
-            binder: None,
-            file: Some(trames_linux::FilePending::new(
-                result,
-                trames_linux::FileOutput::None,
-                None,
-            )),
+        current.io = Io::Retry(IoCall {
             number: 43,
-            args: [0; 6],
-            deadline: None,
-            retained_poll: None,
-            retained_byte: None,
-            retained_socket: None,
-            flock: None,
-            record: None,
-            tcp_liveness: None,
-            uring: None,
-            file_checkpoint: None,
-            aio: None,
-            message: None,
+            held: trames_linux::IoResources {
+                file: Some(trames_linux::FilePending::new(
+                    result,
+                    trames_linux::FileOutput::None,
+                    None,
+                )),
+                ..Default::default()
+            },
+            ..Default::default()
         });
         let done = current.finish_retired(
             Some(SliceOutcome::Yield { instructions: 0 }),
@@ -3772,7 +3632,7 @@ mod tests {
         // Keep Done alive, just as the original parent runs after waitpid while
         // its child's returned CPU is still awaiting cold resource retirement.
         assert_eq!(v.read(fd, 8192), Err(trames_vfs::Errno(11)));
-        assert!(done.io.is_none());
+        assert!(!done.io.active());
         assert_eq!(done.thread_exit, Some(9));
     }
     #[test]
@@ -4191,7 +4051,7 @@ mod tests {
             let Some(mut running) = epoch.take(0) else {
                 break;
             };
-            let wait = running.io.take().unwrap();
+            let wait = running.io.take_wait().unwrap();
             let trames_linux::IoAttempt::Blocked(wait) =
                 direct.resume(wait, running.work.memory.as_deref_mut().unwrap())
             else {
@@ -4240,6 +4100,78 @@ mod tests {
         }
     }
     #[test]
+    fn accepted_tcp_read_follows_the_socket_across_epoch_and_fd_reuse() {
+        use trames_shared::io::{Read, Write};
+        let (mut v, fd, mut peer) = tcp();
+        v.socket_fd(fd)
+            .unwrap()
+            .set_io_timeout(true, Some(Duration::from_secs(3)));
+        let direct = trames_linux::DirectSyscalls::new(v.direct_descriptors())
+            .with_network(v.direct_network());
+        let old = Epoch::new(Arc::new(Control::new(100)));
+        tcp_wait(&old, &direct, fd, 1);
+        old.stop();
+        let call = old
+            .drain()
+            .pop()
+            .unwrap()
+            .io
+            .into_retry()
+            .expect("accepted read");
+        let deadline = call.deadline.expect("original deadline");
+        drop(old);
+        drop(direct);
+        v.close(fd).unwrap();
+        let [other, writer] = v.pipe(0).unwrap();
+        assert_eq!(other, fd);
+        v.write(writer, b"n").unwrap();
+        let next = Epoch::new(Arc::new(Control::new(100)));
+        next.add(job(1, &next));
+        let mut running = next.take(0).unwrap();
+        let direct = trames_linux::DirectSyscalls::new(v.direct_descriptors())
+            .with_network(v.direct_network());
+        let result = Io::Retry(call)
+            .resume(
+                &direct,
+                running.work.memory.as_deref_mut().unwrap(),
+                1,
+                Some(&next.io_target),
+            )
+            .2;
+        let trames_linux::IoAttempt::Blocked(wait) = result else {
+            panic!("the reused pipe fd must not complete the original socket read");
+        };
+        assert_eq!(wait.deadline, Some(deadline));
+        next.park_io(running, wait);
+        peer.write_all(b"o").unwrap();
+        let mut running = next.take(0).unwrap();
+        assert!(matches!(
+            direct.resume(
+                running.io.take_wait().unwrap(),
+                running.work.memory.as_deref_mut().unwrap()
+            ),
+            trames_linux::IoAttempt::Complete(Ok(1))
+        ));
+        assert_eq!(
+            running
+                .work
+                .memory
+                .as_ref()
+                .unwrap()
+                .read_array::<1>(0x1000)
+                .unwrap(),
+            *b"o"
+        );
+        assert_eq!(v.read(other, 1).unwrap(), b"n");
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert_eq!(
+            peer.read(&mut [0; 1]).unwrap(),
+            0,
+            "last accepted socket reference"
+        );
+    }
+
+    #[test]
     fn tcp_readiness_resumes_parked_view_and_socket_deadline_survives_retry() {
         use trames_shared::io::Write;
         let (v, fd, mut peer) = tcp();
@@ -4252,7 +4184,7 @@ mod tests {
         tcp_wait(&epoch, &direct, fd, 1);
         let deadline = epoch.queues.lock().parked[&1]
             .io
-            .as_ref()
+            .waiting()
             .unwrap()
             .deadline
             .unwrap();
@@ -4262,7 +4194,7 @@ mod tests {
         assert_eq!(running.stats.resumes, 1);
         assert!(matches!(
             direct.resume(
-                running.io.take().unwrap(),
+                running.io.take_wait().unwrap(),
                 running.work.memory.as_deref_mut().unwrap()
             ),
             trames_linux::IoAttempt::Complete(Ok(1))
@@ -4380,7 +4312,7 @@ mod tests {
         let epoch = Epoch::new(Arc::new(Control::new(100)));
         tcp_wait(&epoch, &direct, fd, 1);
         let mut running = epoch.take(0).unwrap();
-        let pending = running.io.take().unwrap();
+        let pending = running.io.take_wait().unwrap();
         assert!(pending.deadline.unwrap() <= Instant::now());
         assert!(matches!(
             direct.resume(pending, running.work.memory.as_deref_mut().unwrap()),
@@ -4418,7 +4350,7 @@ mod tests {
         assert_eq!(running.work.pid, 2);
         assert!(matches!(
             direct.resume(
-                running.io.take().unwrap(),
+                running.io.take_wait().unwrap(),
                 running.work.memory.as_deref_mut().unwrap()
             ),
             trames_linux::IoAttempt::Complete(Ok(1))
@@ -4457,13 +4389,13 @@ mod tests {
         assert!(signal.upgrade().is_none());
         assert!(done[0]
             .io
-            .as_ref()
+            .retry()
             .unwrap()
             .flock
             .as_ref()
             .unwrap()
             .same_owner(&request));
-        assert_eq!(done[0].io.as_ref().unwrap().args, args);
+        assert_eq!(done[0].io.retry().unwrap().args, args);
         vfs.flock(b, 8).unwrap(); // Old callback cannot resurrect this stopped epoch.
         assert!(epoch.take(0).is_none());
         assert_eq!(request.try_lock(), Ok(()));
@@ -4498,7 +4430,7 @@ mod tests {
         epoch.park_io(running, pending);
         let mut running = epoch.take(0).unwrap();
         assert_eq!(running.stats.resumes, 1);
-        let pending = running.io.take().unwrap();
+        let pending = running.io.take_wait().unwrap();
         assert!(matches!(
             direct.resume(pending, running.work.memory.as_deref_mut().unwrap()),
             trames_linux::IoAttempt::Complete(Ok(1))
@@ -4520,7 +4452,7 @@ mod tests {
         epoch.park_io(running, pending);
         epoch.stop();
         let done = epoch.drain();
-        assert_eq!(done[0].io.as_ref().unwrap().args, args);
+        assert_eq!(done[0].io.retry().unwrap().args, args);
         assert!(signal.upgrade().is_none());
         // Old callbacks cannot resurrect a stopped cohort or retain a View.
         vfs.write(write, b"y").unwrap();

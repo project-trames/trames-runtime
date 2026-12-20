@@ -29,7 +29,7 @@ impl<C: Cpu> Kernel<C> {
         a: [u64; 6],
         io: &mut impl GuestOutput,
     ) -> Result<Option<u64>, Errno> {
-        if p.retained_poll.is_some()
+        if p.held_io.poll.is_some()
             || p.linux
                 .vfs
                 .direct_descriptors()

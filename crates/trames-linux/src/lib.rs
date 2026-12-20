@@ -32,9 +32,10 @@ pub use entropy::getrandom;
 mod direct;
 pub use direct::{
     epoll_parameters, epoll_scatter, Aio, DirectSyscalls, EnterControl, FileBoundary,
-    FileCheckpoint, FileExecutor, FileOutput, FilePending, FileResult, IoAttempt, PendingIo,
-    Registration, RetainedAio, RetainedBinder, RetainedByte, RetainedMessage, RetainedSocket,
-    UringActor, UringBackground, UringEnter, UringEpoch, UringSnapshot, WaitInput,
+    FileCheckpoint, FileExecutor, FileOutput, FilePending, FileResult, IoAttempt, IoCall,
+    IoResources, PendingIo, Registration, RetainedAio, RetainedBinder, RetainedByte,
+    RetainedMessage, RetainedSocket, UringActor, UringBackground, UringEnter, UringEpoch,
+    UringSnapshot, WaitInput,
 };
 mod file_advice;
 mod file_calls;

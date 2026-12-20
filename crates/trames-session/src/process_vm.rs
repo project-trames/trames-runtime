@@ -210,7 +210,10 @@ impl<C: Cpu> Kernel<C> {
                 job.work.trace = core::mem::take(&mut p.trace);
                 self.vm_checkpoint_time[3] += call_began.elapsed();
                 if number == 1 && p.byte_wait.is_some() {
-                    job.io = p.byte_wait.take();
+                    job.io = p
+                        .byte_wait
+                        .take()
+                        .map_or(crate::run_queue::Io::Idle, crate::run_queue::Io::Armed);
                     p.state = State::Ready;
                 }
                 assert!(matches!(p.state, State::Ready), "mapping call cannot park");
@@ -1737,7 +1740,7 @@ mod tests {
             assert_eq!(k.worker_direct_syscalls, 2);
             assert_eq!(k.service_requests, 0);
             for (id, mut p) in k.processes.iter_mut() {
-                assert!(p.retained_byte.is_none());
+                assert!(p.held_io.byte.is_none());
                 if id == 1 {
                     assert_eq!(p.linux.vfs.read(reader, 8).unwrap(), 9u64.to_le_bytes());
                 } else {

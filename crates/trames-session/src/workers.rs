@@ -149,8 +149,6 @@ impl GpuStats {
     }
 }
 pub(super) struct Done<C: Cpu> {
-    /// A cross-mm operation cannot be reduced to its syscall arguments.
-    pub transfer: Option<Box<trames_linux::PendingIo>>,
     pub task: Option<crate::process::tasks::Handle<C>>,
     pub thread_exit: Option<i32>,
     pub entry: crate::entry::Entry,
@@ -180,7 +178,7 @@ pub(super) struct Done<C: Cpu> {
     pub native: trames_accel::native::Metrics,
     pub rejected_native: Option<(u64, u64, u64)>,
     pub waiting: Option<crate::run_queue::WaitState>,
-    pub io: Option<crate::run_queue::IoCall>,
+    pub io: crate::run_queue::Io<Box<trames_linux::PendingIo>>,
     pub cpu_times: [Duration; 32],
     pub assignments: u64,
     pub waits: u64,
@@ -722,7 +720,7 @@ impl<C: Cpu> Starter<C> {
                     let mut outcome = crate::catch_unwind(core::panic::AssertUnwindSafe(|| {
                         loop {
                             if let Some(perf)=&perf_execution {
-                                perf.kernel(job.io.is_some() || job.retry.is_some()
+                                perf.kernel(job.io.active()
                                     || job.waiting.as_ref().is_some_and(crate::run_queue::WaitState::copy_pending)
                                     || job.work.syscalls.as_ref().is_some_and(|s|s.io_signals.has_pending_frame())
                                     || matches!(job.entry.outcome,Some(SliceOutcome::Syscall {..})));
@@ -770,24 +768,24 @@ impl<C: Cpu> Starter<C> {
                                     break SliceOutcome::Yield { instructions: 0 };
                                 }
                                 if let Some(status) = snapshot.io_signals.lifecycle().termination() {
-                                    if let Some(call) = job.io.as_ref().and_then(|io|io.aio.as_ref())
-                                        .or_else(||job.retry.as_ref()?.aio.as_ref()).filter(|call|call.must_finish_on_exit()).cloned() {
-                                        if call.exit_waiting() && job.io.as_ref().is_some_and(|io|!io.signal.ready()
+                                    if let Some(call) = job.io.waiting().and_then(|io|io.aio.as_ref())
+                                        .or_else(||job.io.retry()?.held.aio.as_ref()).filter(|call|call.must_finish_on_exit()).cloned() {
+                                        if call.exit_waiting() && job.io.waiting().is_some_and(|io|!io.signal.ready()
                                             && !io.wake_deadline().is_some_and(|deadline|deadline<=Instant::now())) {
-                                            parked_io=job.io.take();
+                                            parked_io=job.io.take_wait();
                                             break SliceOutcome::Yield { instructions: 0 };
                                         }
                                         let (number,args)=call.entry();
                                         let target=&epoch.as_ref().expect("source AIO wake authority").io_target;
                                         match crate::profile::user(work.memory.as_deref_mut().expect("original exit View"), |memory| snapshot.direct.drain_aio_exit(call,memory,work.pid,target)) {
                                             trames_linux::IoAttempt::Complete(result) => {
-                                                job.io=None;job.retry=None;
+                                                job.io=crate::run_queue::Io::Idle;
                                                 snapshot.io_signals.io.complete(number,args[3],result);
                                                 work.trace.finish(&mut work.cpu,result.unwrap_or_else(|error|0u64.wrapping_sub(error.0 as u64)));
                                                 syscalls+=1;
                                             }
                                             trames_linux::IoAttempt::Blocked(wait) => {
-                                                job.io=None;job.retry=None;parked_io=Some(wait);
+                                                job.io=crate::run_queue::Io::Idle;parked_io=Some(wait);
                                                 break SliceOutcome::Yield { instructions: 0 };
                                             }
                                             trames_linux::IoAttempt::HostError(error) => {
@@ -804,18 +802,18 @@ impl<C: Cpu> Starter<C> {
                                         if let Some(compile) = pending.compile.take() { authority.context.abandon(compile.job); }
                                     }
                                     if let Some(wait) = job.waiting.take() { wait.retire(); }
-                                    if let Some(call) = job.io.as_ref().and_then(|io|io.binder.as_ref()).or_else(||job.retry.as_ref()?.binder.as_ref()) { call.cancel(); }
-                                    if let Some(io) = &job.io { io.cancel_copies(); }
-                                    if let Some(io) = &job.retry {
-                                        if let Some(call) = &io.aio { call.cancel(); }
-                                        if let Some(call) = &io.uring { call.cancel(); }
-                                        if let Some(file) = &io.file { file.cancel_import(); }
-                                        if let Some(call) = &io.file_checkpoint { call.cancel(); }
+                                    if let Some(call) = job.io.waiting().and_then(|io|io.binder.as_ref()).or_else(||job.io.retry()?.held.binder.as_ref()) { call.cancel(); }
+                                    if let Some(io) = job.io.waiting() { io.cancel_copies(); }
+                                    if let Some(io) = job.io.retry() {
+                                        if let Some(call) = &io.held.aio { call.cancel(); }
+                                        if let Some(call) = &io.held.uring { call.cancel(); }
+                                        if let Some(file) = &io.held.file { file.cancel_import(); }
+                                        if let Some(call) = &io.held.file_checkpoint { call.cancel(); }
                                     }
                                     thread_exit = crate::profile::user(work.memory.as_deref_mut().expect("exit View"), |memory| snapshot.exit_thread(work.pid, status, memory));
                                     break SliceOutcome::Yield { instructions: 0 };
                                 }
-                                let retained = crate::run_queue::Retained::new(job.io.as_ref(), job.retry.as_ref());
+                                let retained = &job.io;
                                 let copying_control = snapshot.io_signals.has_pending_frame()
                                     || job.waiting.as_ref().is_some_and(crate::run_queue::WaitState::copy_pending)
                                     || retained.copying();
@@ -920,7 +918,7 @@ impl<C: Cpu> Starter<C> {
                                         #[cfg(feature = "guest-amd64")]
                                         work.trace.resolve_pause_restart(&mut work.cpu, true);
                                         if let Some((action, info)) = snapshot.actions.take_handler(&snapshot.io_signals, sig, shared) {
-                                            let io = job.io.take().as_ref().map(crate::run_queue::IoCall::from).or(job.retry.take());
+                                            let io = job.io.interrupt();
                                             let delivery = crate::run_queue::Delivery::new(sig, info, action, job.waiting.take(), io);
                                             let Some(delivered) = crate::profile::user(work.memory.as_deref_mut().expect("signal completion View"), |memory| delivery.progress(memory)) else {
                                                 if let Some(signal) = &snapshot.io_wake { delivery.bind(signal); }
@@ -1027,7 +1025,7 @@ impl<C: Cpu> Starter<C> {
                                 if job.hardware_wait.as_ref().is_some_and(|w|w.ready()) {job.hardware_wait=None;}
                                 let kernel_pending=job.entry.outcome.is_some()
                                     || job.gpu_pending.as_ref().is_some_and(|g|g.compile.is_some())
-                                    || crate::run_queue::Retained::new(job.io.as_ref(), job.retry.as_ref()).committed();
+                                    || job.io.committed();
                                 if !kernel_pending {maintenance=true;break SliceOutcome::Yield {instructions:0};}
                             }
                             if let Some(epoch) = &epoch {
@@ -1052,7 +1050,7 @@ impl<C: Cpu> Starter<C> {
                                 }
                                 if job.hardware_wait.as_ref().is_some_and(|wait| !wait.ready())
                                     || job.waiting.is_some()
-                                    || job.io.as_ref().is_some_and(|io| !io.signal.ready() && !io.wake_deadline().is_some_and(|d| d <= Instant::now()))
+                                    || job.io.waiting().is_some_and(|io| !io.signal.ready() && !io.wake_deadline().is_some_and(|d| d <= Instant::now()))
                                     || job.gpu_pending.as_ref().is_some_and(|gpu| gpu.waiting()) {
                                     maintenance = true; break SliceOutcome::Yield { instructions: 0 };
                                 }
@@ -1094,110 +1092,55 @@ impl<C: Cpu> Starter<C> {
                                     }
                                 }
                             }
-                            if job.io.is_some() || job.retry.is_some() {
+                            if job.io.active() {
                                 let snapshot = work.syscalls.as_ref().expect("retained I/O authority");
                                 let began = snapshot.profile.then(Instant::now);
-                                let saved_call = job.io.as_ref().map(crate::run_queue::IoCall::from)
-                                    .or_else(|| job.retry.clone());
-                                let result = crate::profile::user(work.memory.as_deref_mut().expect("retained I/O View"), |memory| { if let Some(pending) = job.io.take() {
-                                    snapshot.direct.resume(pending, memory)
-                                } else {
-                                    let call = job.retry.take().unwrap();
-                                    let tcp_handoff=call.tcp_liveness.is_some();
-                                    let _tcp_liveness=call.tcp_liveness;
-                                    if let Some(message) = call.message {
-                                        snapshot.direct.start_retained_message(message, memory, work.pid, &epoch.as_ref().unwrap().io_target)
-                                    } else if let Some(binder) = call.binder {
-                                        snapshot.direct.start_retained_binder(binder, memory, work.pid, &epoch.as_ref().unwrap().io_target)
-                                    } else if let Some(aio) = call.aio {
-                                        snapshot.direct.start_retained_aio(aio, memory, work.pid, &epoch.as_ref().unwrap().io_target)
-                                    } else if let Some(file) = call.file {
-                                        snapshot.direct.start_retained_file(file,call.number,call.args,memory,work.pid,&epoch.as_ref().unwrap().io_target)
-                                    } else if let Some(uring) = call.uring {
-                                        snapshot.direct.start_retained_uring(uring, call.args, memory, work.pid, &epoch.as_ref().unwrap().io_target)
-                                    } else if let Some(socket) = call.retained_socket {
-                                        snapshot.direct.start_retained_socket(socket,memory,work.pid,&epoch.as_ref().unwrap().io_target)
-                                    } else if let Some(request) = call.flock {
-                                        snapshot.direct.start_flock(request, call.args, memory,
-                                            work.pid, &epoch.as_ref().unwrap().io_target)
-                                    } else if let Some(request) = call.record {
-                                        snapshot.direct.start_record_wait(request,call.args,memory,work.pid,&epoch.as_ref().unwrap().io_target)
-                                    } else if let Some(file) = call.retained_byte {
-                                        snapshot.direct.start_retained_byte(file, call.number, call.args,
-                                            memory, work.pid,
-                                            &epoch.as_ref().unwrap().io_target)
-                                    } else if let Some(poll) = call.retained_poll {
-                                        snapshot.direct.start_retained_poll(poll, call.args,
-                                            memory, work.pid,
-                                            &epoch.as_ref().unwrap().io_target, call.deadline)
-                                    } else {
-                                        snapshot.direct.start(call.number, call.args, memory,
-                                            work.pid, &epoch.as_ref().unwrap().io_target, call.deadline).unwrap_or_else(||if tcp_handoff {trames_linux::IoAttempt::Checkpoint} else {panic!("admitted I/O retry")})
-                                    }
-                                } });
+                                let (number, args, result) = crate::profile::user(
+                                    work.memory.as_deref_mut().expect("retained I/O View"),
+                                    |memory| job.io.resume(&snapshot.direct, memory, work.pid,
+                                        epoch.as_ref().map(|e| &e.io_target)),
+                                );
                                 if let Some(began) = began { syscall_time += began.elapsed(); }
-                                match result {
-                                    trames_linux::IoAttempt::HostError(error) => { epoch.as_ref().expect("native I/O execution epoch").fail_host_io(error); maintenance=true; break SliceOutcome::Yield {instructions:0}; },
-                                    trames_linux::IoAttempt::Complete(result) => {
-                                        if let Some(call) = &saved_call { snapshot.io_signals.io.complete(call.number, call.args[3], result); }
-                                        if saved_call.as_ref().is_some_and(|c|trames_linux::event_wait(c.number)) { snapshot.finish_event_mask(result); }
+                                use trames_linux::{IoAttempt, IoCall};
+                                let retry = match result {
+                                    IoAttempt::HostError(error) => {
+                                        epoch.as_ref().unwrap().fail_host_io(error);
+                                        maintenance = true;
+                                        break SliceOutcome::Yield { instructions: 0 };
+                                    }
+                                    IoAttempt::Complete(result) => {
+                                        snapshot.io_signals.io.complete(number, args[3], result);
+                                        if trames_linux::event_wait(number) { snapshot.finish_event_mask(result); }
                                         work.trace.finish(&mut work.cpu, result.unwrap_or_else(|e| 0u64.wrapping_sub(e.0 as u64)));
                                         syscalls += 1;
                                         continue;
                                     }
-                                    trames_linux::IoAttempt::Blocked(pending) => {
- if let Some(wait)=&pending.retained_poll {snapshot.begin_wait_mask(wait);}
+                                    IoAttempt::Blocked(pending) => {
+                                        if let Some(wait) = &pending.retained_poll { snapshot.begin_wait_mask(wait); }
                                         parked_io = Some(pending);
                                         break SliceOutcome::Yield { instructions: 0 };
                                     }
-                                    trames_linux::IoAttempt::FileCheckpoint(file) => {
-    let saved = saved_call.as_ref().expect("retained byte call");
-    let call = crate::run_queue::IoCall::from_file_checkpoint(file, saved.number, saved.args);
-    for (i,value) in call.args.iter().enumerate() {crate::profile::restore_argument(&mut work.cpu, i,*value);}
-    crate::profile::restore_number(&mut work.cpu, call.number as u64);
-    job.retry=Some(call);
-    break SliceOutcome::Syscall {instructions:0};
-},
-trames_linux::IoAttempt::ByteCheckpoint(file) => {
-    let saved = saved_call.as_ref().expect("retained byte call");
-    let call = crate::run_queue::IoCall::from_byte(file, saved.number, saved.args);
-    for (i,value) in call.args.iter().enumerate() {crate::profile::restore_argument(&mut work.cpu, i,*value);}
-    crate::profile::restore_number(&mut work.cpu, call.number as u64);
-    job.retry=Some(call);
-    break SliceOutcome::Syscall {instructions:0};
-},
-trames_linux::IoAttempt::SocketCheckpoint(socket) => {
-                                        for (i,value) in socket.args.iter().enumerate() {crate::profile::restore_argument(&mut work.cpu, i,*value);}
-                                        crate::profile::restore_number(&mut work.cpu, socket.number as u64);
-                                        job.retry=Some(crate::run_queue::IoCall::from_socket(socket));
-                                        break SliceOutcome::Syscall {instructions:0};
-                                    }
-                                    trames_linux::IoAttempt::WaitCheckpoint(wait) => {
- let call=crate::run_queue::IoCall::from_wait(wait);
- for(i,value) in call.args.iter().enumerate(){crate::profile::restore_argument(&mut work.cpu, i,*value);}
- crate::profile::restore_number(&mut work.cpu, call.number as u64);job.retry=Some(call);
- break SliceOutcome::Syscall{instructions:0};
-},
-                                    trames_linux::IoAttempt::Checkpoint => {
-                                        // An owner-blocked call can leave -EAGAIN
-                                        // in x0. The joined path needs the original
-                                        // entry ABI, including when SCM_RIGHTS
-                                        // causes an ordinary byte wait to defer.
-                                        let call = saved_call.as_ref().expect("accepted I/O arguments");
-                                        for (i, value) in call.args.iter().enumerate() {
-                                            crate::profile::restore_argument(&mut work.cpu, i, *value);
-                                        }
-                                        crate::profile::restore_number(&mut work.cpu,  call.number as u64);
-                                        // A SIGPIPE/checkpoint must still reach the
-                                        // original accepted OFD in the joined kernel.
-                                        job.retry = saved_call.filter(|call| call.binder.is_some() || call.retained_socket.is_some() || call.retained_byte.is_some() || call.retained_poll.is_some() || call.tcp_liveness.is_some());
-                                        break SliceOutcome::Syscall { instructions: 0 };
-                                    }
+                                    IoAttempt::FileCheckpoint(file) => Some(IoCall::from_file_checkpoint(file, number, args)),
+                                    IoAttempt::ByteCheckpoint(file) => Some(IoCall::from_byte(file, number, args)),
+                                    IoAttempt::SocketCheckpoint(socket) => Some(IoCall::from_socket(socket)),
+                                    IoAttempt::WaitCheckpoint(wait) => Some(IoCall::from_wait(wait)),
+                                    IoAttempt::Checkpoint => None,
+                                };
+                                // Only a checkpoint needs the entry ABI back in
+                                // registers. No resource is cloned in anticipation.
+                                let (number, args) = if let Some(call) = retry {
+                                    let abi = (call.number, call.args);
+                                    job.io = crate::run_queue::Io::Retry(call);
+                                    abi
+                                } else { (number, args) };
+                                for (i, value) in args.into_iter().enumerate() {
+                                    crate::profile::restore_argument(&mut work.cpu, i, value);
                                 }
+                                crate::profile::restore_number(&mut work.cpu, number as u64);
+                                break SliceOutcome::Syscall { instructions: 0 };
                             }
-                            // A pending SVC at ptrace entry has no accepted effects yet.
-                            // Remote-memory servicing may wake this job while the
-                            // debugger still owns that stop; retain the entry until resume.
+                            // Remote servicing can wake a job while the tracer
+                            // still owns its entry stop. Keep the accepted SVC.
                             if work.syscalls.as_ref().is_some_and(|s| if job.entry.outcome.is_some() { s.io_signals.trace_stopped() } else { s.quiesced() }) {
                                 maintenance=true;break SliceOutcome::Yield {instructions:0};
                             }
@@ -1565,7 +1508,7 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                             if !ring.active() { job.uring = None; }
                         }
                     }
-                    if matches!(outcome, Some(SliceOutcome::Syscall { .. })) && job.entry.decision.is_none() && job.retry.is_none() && thread_exit.is_none() {
+                    if matches!(outcome, Some(SliceOutcome::Syscall { .. })) && job.entry.decision.is_none() && job.io.retry().is_none() && thread_exit.is_none() {
                         if let Some(snapshot)=work.syscalls.as_ref() {
                             job.entry.decision=Some(snapshot.seccomp.entry_cpu(&work.cpu));
                         }
@@ -1661,7 +1604,7 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                     if let Some(epoch) = &epoch {
                         if vm_checkpoint {
                             if let Some(wait) = parked.take() { job.waiting = Some(wait); }
-                            if let Some(wait) = parked_io.take() { job.io = Some(wait); }
+                            if let Some(wait) = parked_io.take() { job.io = crate::run_queue::Io::Armed(wait); }
                             if let Some(wait) = parked_hardware.take() { job.hardware_wait = Some(wait); }
                             if let Some(wait) = parked_gpu.take() { job.gpu_pending = Some(wait); }
                             epoch.checkpoint(job, outcome.expect("scoped CPU outcome"));

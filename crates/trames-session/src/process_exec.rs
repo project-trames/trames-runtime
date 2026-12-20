@@ -370,7 +370,7 @@ impl<C: Cpu> Kernel<C> {
                     ..core::mem::take(&mut job.entry)
                 },
                 None,
-                None,
+                crate::run_queue::Io::Idle,
                 None,
             );
             done.task = job.work.task.clone();
@@ -1061,7 +1061,7 @@ mod tests {
                                 ..Default::default()
                             },
                             None,
-                            None,
+                            crate::run_queue::Io::Idle,
                             None,
                         );
                         done.task = Some(original.clone());

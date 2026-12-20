@@ -185,21 +185,11 @@ pub(crate) struct Process<C: Cpu> {
     children: Arc<trames_kernel::children::Children>,
     poll_deadline: Option<Instant>,
     socket_deadline: Option<Instant>,
-    uring_wait: Option<trames_linux::UringEnter>,
-    retained_file: Option<trames_linux::FilePending>,
-    retained_aio: Option<trames_linux::RetainedAio>,
-    retained_binder: Option<trames_linux::RetainedBinder>,
-    retained_message: Option<trames_linux::RetainedMessage>,
-    file_checkpoint: Option<trames_linux::FileCheckpoint>,
+    held_io: trames_linux::IoResources,
     file_entry: Option<(u64, u32, [u64; 6])>,
     layout_wait: Option<tasks::AdmissionWait>,
     flock_wait: Option<(trames_vfs::FlockRequest, Option<trames_vfs::RetainedFd>)>,
-    record_wait: Option<trames_vfs::RecordWait>,
     byte_wait: Option<trames_linux::PendingIo>,
-    retained_byte: Option<trames_linux::RetainedByte>,
-    retained_socket: Option<trames_linux::RetainedSocket>,
-    tcp_liveness: Option<trames_net::TcpLease>,
-    retained_poll: Option<Arc<trames_linux::RetainedWait>>,
     pending_open: Option<trames_vfs::FifoOpen>,
     exec_pending: Option<exec::Preparation<C>>,
     auto_reap: bool,
@@ -218,8 +208,18 @@ pub(crate) struct Process<C: Cpu> {
     trace: crate::syscall_trace::Trace,
 }
 impl<C: Cpu> Process<C> {
+    fn release_io(&mut self) {
+        self.pending_open = None;
+        self.poll_deadline = None;
+        self.socket_deadline = None;
+        self.flock_wait = None;
+        self.byte_wait = None;
+        self.file_entry = None;
+        self.held_io = Default::default();
+    }
     fn aio_must_finish_on_exit(&self) -> bool {
-        self.retained_aio
+        self.held_io
+            .aio
             .as_ref()
             .or_else(|| self.byte_wait.as_ref()?.aio.as_ref())
             .is_some_and(|call| call.must_finish_on_exit())
@@ -248,23 +248,26 @@ impl<C: Cpu> Process<C> {
             }
             || self.exec_pending.is_some()
             || self.linux.has_pending_mmap()
-            || self.file_checkpoint.is_some()
+            || self.held_io.file_checkpoint.is_some()
             || self
-                .retained_aio
+                .held_io
+                .aio
                 .as_ref()
                 .is_some_and(|call| !call.interruptible())
             || self
-                .retained_binder
+                .held_io
+                .binder
                 .as_ref()
                 .is_some_and(|call| !call.interruptible())
             || self
-                .retained_file
+                .held_io
+                .file
                 .as_ref()
                 .is_some_and(|file| !file.interruptible())
             || self
                 .byte_wait
                 .as_ref()
-                .is_some_and(crate::run_queue::Retained::io_committed);
+                .is_some_and(crate::run_queue::Io::io_committed);
         Boundary {
             committed,
             device: match self.state {
@@ -352,7 +355,8 @@ impl<C: Cpu> Process<C> {
         self.linux.vfs.share_controlling(&original.linux.vfs);
     }
     fn shares_wait_resources(&self, fds: &trames_vfs::DirectFds) -> bool {
-        self.retained_socket
+        self.held_io
+            .socket
             .as_ref()
             .or_else(|| {
                 self.byte_wait
@@ -361,11 +365,13 @@ impl<C: Cpu> Process<C> {
             })
             .is_some_and(|socket| socket.shares_resources(fds))
             || self
-                .retained_poll
+                .held_io
+                .poll
                 .as_ref()
                 .is_some_and(|poll| poll.shares_resources(fds))
             || self
-                .retained_byte
+                .held_io
+                .byte
                 .as_ref()
                 .is_some_and(|byte| byte.shares_resources(fds))
             || self
@@ -384,14 +390,16 @@ impl<C: Cpu> Process<C> {
         {
             return true;
         }
-        if self.retained_file.is_some()
-            || self.retained_aio.is_some()
-            || self.retained_binder.is_some()
-            || self.retained_message.is_some()
+        if self.held_io.file.is_some()
+            || self.held_io.fifo_open.is_some()
+            || self.held_io.native_tcp.is_some()
+            || self.held_io.aio.is_some()
+            || self.held_io.binder.is_some()
+            || self.held_io.message.is_some()
         {
             return true;
         }
-        if self.retained_socket.is_some()
+        if self.held_io.socket.is_some()
             || self
                 .byte_wait
                 .as_ref()
@@ -400,13 +408,13 @@ impl<C: Cpu> Process<C> {
             return true;
         }
         let owner = self.memory.instruction_identity().0;
-        if let Some(call) = &self.uring_wait {
+        if let Some(call) = &self.held_io.uring {
             return call.result().is_some()
                 || call.ring().is_some_and(|ring| {
                     trames_linux::UringEpoch::has_event_wait(&ring, owner, id, call.deadline())
                 });
         }
-        if let Some(poll) = &self.retained_poll {
+        if let Some(poll) = &self.held_io.poll {
             return poll.owner_controls().into_iter().any(|(fd, original)| {
                 self.linux.vfs.matches_open_description(fd, &original)
                     && self.linux.vfs.uring(fd).is_ok_and(|ring| {
@@ -452,22 +460,22 @@ impl<C: Cpu> Process<C> {
         if !matches!(self.state, State::Blocked(..)) {
             return false;
         }
-        if self.file_checkpoint.is_some() {
+        if self.held_io.file_checkpoint.is_some() {
             return false;
         }
-        if self.retained_file.is_some()
-            || self.retained_aio.is_some()
-            || self.retained_binder.is_some()
-            || self.retained_message.is_some()
+        if self.held_io.file.is_some()
+            || self.held_io.aio.is_some()
+            || self.held_io.binder.is_some()
+            || self.held_io.message.is_some()
         {
             return true;
         }
-        if let Some(poll) = &self.retained_poll {
+        if let Some(poll) = &self.held_io.poll {
             // This original wait has already passed its entry policy. A
             // cohort handoff must not turn an admitted wait into a new SVC.
             return poll.supports_worker(&self.linux.vfs);
         }
-        if self.retained_socket.is_some()
+        if self.held_io.socket.is_some()
             || self
                 .byte_wait
                 .as_ref()
@@ -475,9 +483,10 @@ impl<C: Cpu> Process<C> {
         {
             return true;
         }
-        if self.retained_byte.is_some() || self.byte_wait.is_some() {
+        if self.held_io.byte.is_some() || self.byte_wait.is_some() {
             if self
-                .retained_byte
+                .held_io
+                .byte
                 .as_ref()
                 .or_else(|| {
                     self.byte_wait
@@ -497,12 +506,12 @@ impl<C: Cpu> Process<C> {
             return self.seccomp.mode() == 0 && self.flock_wait.is_some();
         }
         if matches!(self.state, State::Blocked(25,args) if matches!(args[1],7|38)) {
-            return self.record_wait.is_some();
+            return self.held_io.record.is_some();
         }
         if let State::Blocked(426, a) = self.state {
             return self.seccomp.mode() == 0
                 && a[3] as u32 & !(1 | 2 | 4 | 8 | 32) == 0
-                && self.uring_wait.as_ref().is_some_and(|call| {
+                && self.held_io.uring.as_ref().is_some_and(|call| {
                     call.result().is_some()
                         || call
                             .ring()
@@ -573,21 +582,20 @@ impl<C: Cpu> Process<C> {
     }
 
     /// Preserve the complete OFD before owner-side close/dup can resume.
-    fn retain_worker_flock(&mut self, call: Option<&crate::run_queue::IoCall>) {
-        self.record_wait = call.and_then(|call| call.record.clone());
-        if let Some(request) = call.and_then(|call| call.flock.as_ref()) {
+    fn retain_worker_flock(&mut self, mut call: Option<&mut crate::run_queue::IoCall>) {
+        if let Some(request) = call.as_mut().and_then(|call| call.flock.take()) {
             if request.retains_file() {
                 // Already accepted on the executing worker. Numeric membership
                 // may have changed before this join, so never look it up again.
-                self.flock_wait = Some((request.clone(), None));
+                self.flock_wait = Some((request, None));
                 return;
             }
             match self.flock_wait.as_mut() {
-                Some((saved, _)) if saved.same_owner(request) => {
+                Some((saved, _)) if saved.same_owner(&request) => {
                     // The previous wait may have completed and this same OFD
                     // started a different lock operation before the join.
                     // Reuse the full file lease, but always update the request.
-                    *saved = request.clone();
+                    *saved = request;
                 }
                 _ => {
                     // Every worker has stopped; no cold close/dup has run yet.
@@ -598,8 +606,8 @@ impl<C: Cpu> Process<C> {
                         .vfs
                         .retain_flock(call.args[0] as u32, call.args[1] as u32)
                         .expect("frozen flock descriptor");
-                    assert!(current.same_owner(request));
-                    self.flock_wait = Some((request.clone(), file));
+                    assert!(current.same_owner(&request));
+                    self.flock_wait = Some((request, file));
                 }
             }
         } else {
@@ -673,21 +681,11 @@ impl<C: Cpu> Process<C> {
             children: Default::default(),
             poll_deadline: None,
             socket_deadline: None,
-            uring_wait: None,
-            retained_file: None,
-            retained_aio: None,
-            retained_binder: None,
-            retained_message: None,
-            file_checkpoint: None,
+            held_io: Default::default(),
             file_entry: None,
             layout_wait: None,
             flock_wait: None,
-            record_wait: None,
             byte_wait: None,
-            retained_socket: None,
-            retained_byte: None,
-            tcp_liveness: None,
-            retained_poll: None,
             pending_open: None,
             exec_pending: None,
             auto_reap: false,
@@ -1379,14 +1377,16 @@ impl<C: Cpu> Kernel<C> {
             _ => {}
         }
         if let Some(call) = p
-            .retained_binder
+            .held_io
+            .binder
             .as_ref()
             .or_else(|| p.byte_wait.as_ref()?.binder.as_ref())
         {
             call.cancel();
         }
         if let Some(call) = p
-            .uring_wait
+            .held_io
+            .uring
             .as_ref()
             .cloned()
             .or_else(|| p.byte_wait.as_ref()?.uring_enter())
@@ -1396,13 +1396,13 @@ impl<C: Cpu> Kernel<C> {
         if let Some(wait) = &p.byte_wait {
             wait.cancel_copies();
         }
-        if let Some(call) = &p.retained_aio {
+        if let Some(call) = &p.held_io.aio {
             call.cancel();
         }
-        if let Some(file) = &p.retained_file {
+        if let Some(file) = &p.held_io.file {
             file.cancel_import();
         }
-        if let Some(call) = &p.file_checkpoint {
+        if let Some(call) = &p.held_io.file_checkpoint {
             call.cancel();
         }
     }
@@ -1467,22 +1467,8 @@ impl<C: Cpu> Kernel<C> {
         Self::cancel_task_waits(p);
         p.linux.cancel_pending_mmap();
         p.layout_wait = None;
-        p.uring_wait = None;
-        p.flock_wait = None;
-        p.record_wait = None;
-        p.byte_wait = None;
-        p.retained_file = None;
-        p.retained_aio = None;
-        p.retained_binder = None;
-        p.retained_message = None;
-        p.pending_open = None;
+        p.release_io();
         p.exec_pending = None;
-        p.file_checkpoint = None;
-        p.file_entry = None;
-        p.retained_socket = None;
-        p.retained_byte = None;
-        p.tcp_liveness = None;
-        p.retained_poll = None;
         p.linux.executing_file = None;
         p.linux.executable_file = None;
     }
@@ -1949,7 +1935,7 @@ impl<C: Cpu> Kernel<C> {
                 && (!boundary.allows_handler()
                     || matches!(p.state, State::Blocked(..))
                         && p.file_entry.is_some()
-                        && p.retained_file.is_none()
+                        && p.held_io.file.is_none()
                         && p.byte_wait
                             .as_ref()
                             .and_then(trames_linux::PendingIo::interruptible_file_wait)
@@ -2031,7 +2017,7 @@ impl<C: Cpu> Kernel<C> {
         Option<crate::run_queue::WaitState>,
         Option<crate::run_queue::IoCall>,
     ) {
-        use crate::run_queue::{ChildWait, IoCall, WaitState};
+        use crate::run_queue::{ChildWait, WaitState};
         let mut io = None;
         let waiting = match p.state.clone() {
             State::Child(wait) => Some(WaitState::Child(wait)),
@@ -2046,27 +2032,7 @@ impl<C: Cpu> Kernel<C> {
                 )),
             )),
             State::Blocked(number, args) => {
-                io = Some(if let Some(wait) = p.byte_wait.take() {
-                    IoCall::from(&wait)
-                } else {
-                    IoCall {
-                        binder: p.retained_binder.take(),
-                        number,
-                        args,
-                        deadline: p.socket_deadline.or(p.poll_deadline),
-                        aio: p.retained_aio.take(),
-                        message: p.retained_message.take(),
-                        retained_byte: p.retained_byte.take(),
-                        retained_socket: p.retained_socket.take(),
-                        retained_poll: p.retained_poll.take(),
-                        tcp_liveness: p.tcp_liveness.take(),
-                        file: p.retained_file.take(),
-                        file_checkpoint: p.file_checkpoint.take(),
-                        flock: p.flock_wait.take().map(|(wait, _)| wait),
-                        record: p.record_wait.take(),
-                        uring: None,
-                    }
-                });
+                io = Some(p.take_io_call(number, args));
                 None
             }
             State::Sleep(deadline, remaining) => Some(WaitState::Sleep {
@@ -2084,33 +2050,19 @@ impl<C: Cpu> Kernel<C> {
             _ => None,
         };
         if io.as_ref().is_some_and(|io| {
-            io.retained_poll
-                .as_ref()
-                .is_some_and(|wait| wait.native_mask())
-                || io.uring.as_ref().is_some_and(|call| call.native_mask())
-                || io.aio.as_ref().is_some_and(|call| call.native_mask())
+            io.held.poll.as_ref().is_some_and(|wait| wait.native_mask())
+                || io
+                    .held
+                    .uring
+                    .as_ref()
+                    .is_some_and(|call| call.native_mask())
+                || io.held.aio.as_ref().is_some_and(|call| call.native_mask())
         }) {
             p.signals.finish_io();
         } else {
             p.signals.begin_io();
         }
-        p.pending_open = None;
-        p.poll_deadline = None;
-        p.socket_deadline = None;
-        p.uring_wait = None;
-        p.flock_wait = None;
-        p.record_wait = None;
-        p.byte_wait = None;
-        p.retained_file = None;
-        p.retained_aio = None;
-        p.retained_binder = None;
-        p.retained_message = None;
-        p.file_checkpoint = None;
-        p.file_entry = None;
-        p.retained_socket = None;
-        p.retained_byte = None;
-        p.tcp_liveness = None;
-        p.retained_poll = None;
+        p.release_io();
         (waiting, io)
     }
     #[cfg(all(test, trames_interpreter_conformance))]
@@ -2642,7 +2594,7 @@ impl<C: Cpu> Kernel<C> {
             113|114|168|169 => self.metadata_call(pid,p,number,a,None),
             160..=162 | 278 => self.metadata_call(pid,p,number,a,None),
             179 => {
-                if p.byte_wait.is_some() || p.retained_file.is_some() {
+                if p.byte_wait.is_some() || p.held_io.file.is_some() {
                     return self.metadata_call(pid,p,number,a,None);
                 }
                 let vm_id = p.vm_id;
@@ -2680,7 +2632,7 @@ impl<C: Cpu> Kernel<C> {
                 }
             },
             25 if matches!(a[1], 7 | 38) => {
-                let request = match p.record_wait.take() {
+                let request = match p.held_io.record.take() {
                     Some(r) => r,
                     None => {
                         let request=crate::profile::prepare_record_lock(&p.linux,&mut p.memory,a)?;
@@ -2694,7 +2646,7 @@ impl<C: Cpu> Kernel<C> {
                 match request.try_lock() {
                     Ok(()) => Ok(Some(0)),
                     Err(Errno(11)) => {
-                        p.record_wait = Some(request);
+                        p.held_io.record = Some(request);
                         Ok(None)
                     }
                     Err(e) => Err(e),
@@ -2735,9 +2687,9 @@ impl<C: Cpu> Kernel<C> {
                 if outcome == SyscallOutcome::Deferred {
                     if let Some(call)=p.linux.take_task_copy(pid) {return self.begin_task_copy_call(pid,p,call);}
                     p.byte_wait = p.linux.take_ioctl_wait(pid).or_else(||p.linux.take_uring_wait(pid));
-                    p.retained_file = p.byte_wait.as_ref().and_then(|wait|wait.file_pending());
-                    p.uring_wait = p.byte_wait.as_ref().and_then(|wait|wait.uring_enter());
-                    p.file_checkpoint = p.linux.take_ioctl_checkpoint(pid).or_else(||p.linux.take_uring_checkpoint(pid));
+                    p.held_io.file = p.byte_wait.as_ref().and_then(|wait|wait.file_pending());
+                    p.held_io.uring = p.byte_wait.as_ref().and_then(|wait|wait.uring_enter());
+                    p.held_io.file_checkpoint = p.linux.take_ioctl_checkpoint(pid).or_else(||p.linux.take_uring_checkpoint(pid));
                     return Ok(None);
                 }
                 let raw = crate::profile::argument(&p.cpu, 0);
@@ -2877,7 +2829,7 @@ impl<C: Cpu> Kernel<C> {
         let began = self.profile_syscalls.then(Instant::now);
         self.syscalls += 1;
         if !matches!(p.state, State::Blocked(..)) && self.filter_syscall(pid, p, number, a) {
-            p.tcp_liveness = None;
+            p.held_io.native_tcp = None;
             if matches!(p.state, State::Zombie(_))
                 || p.signals.io.lifecycle().termination().is_some()
             {
@@ -3015,13 +2967,13 @@ impl<C: Cpu> Kernel<C> {
             .byte_wait
             .as_ref()
             .and_then(|wait| wait.retained_socket.clone())
-            .or_else(|| p.retained_socket.take());
+            .or_else(|| p.held_io.socket.take());
         let socket_signal_source = socket.clone();
         let local = p
             .byte_wait
             .as_ref()
             .and_then(|wait| wait.retained_byte.as_ref())
-            .or(p.retained_byte.as_ref())
+            .or(p.held_io.byte.as_ref())
             .filter(|file| file.local_message_entry().is_some())
             .cloned();
         let batch_signal_source = local.clone();
@@ -3040,9 +2992,9 @@ impl<C: Cpu> Kernel<C> {
             false
         };
         let accepted_file = p.file_entry == Some((p.cpu.program_counter(), number, a));
-        let file_boundary = accepted_file && p.file_checkpoint.is_some();
+        let file_boundary = accepted_file && p.held_io.file_checkpoint.is_some();
         let retained_file = if accepted_file {
-            p.retained_file.take().or_else(|| {
+            p.held_io.file.take().or_else(|| {
                 p.byte_wait
                     .as_ref()
                     .and_then(trames_linux::PendingIo::file_pending)
@@ -3070,7 +3022,7 @@ impl<C: Cpu> Kernel<C> {
         }
         let byte = if file_boundary {
             Some(trames_linux::IoAttempt::FileCheckpoint(
-                p.file_checkpoint.take().unwrap(),
+                p.held_io.file_checkpoint.take().unwrap(),
             ))
         } else if let Some(file) = retained_file {
             p.byte_wait = None;
@@ -3103,7 +3055,7 @@ impl<C: Cpu> Kernel<C> {
             owned_file
         } else if let Some(file) = local {
             p.byte_wait = None;
-            p.retained_byte = None;
+            p.held_io.byte = None;
             Some(
                 trames_linux::DirectSyscalls::default()
                     .start_local_transfer(
@@ -3140,14 +3092,14 @@ impl<C: Cpu> Kernel<C> {
                 .with_file_layouts(self.file_layout_work());
             if let Some(wait) = p.byte_wait.take() {
                 Some(direct.resume(wait, &mut p.memory))
-            } else if let Some(call) = p.retained_message.take() {
+            } else if let Some(call) = p.held_io.message.take() {
                 Some(direct.start_retained_message(
                     call,
                     &mut p.memory,
                     pid,
                     &Arc::downgrade(&self.byte_target),
                 ))
-            } else if let Some(call) = p.retained_aio.take() {
+            } else if let Some(call) = p.held_io.aio.take() {
                 Some(direct.start_retained_aio(
                     call,
                     &mut p.memory,
@@ -3201,7 +3153,7 @@ impl<C: Cpu> Kernel<C> {
                 .with_terminal_task(p.linux.vfs.terminal_task());
             if let Some(wait) = p.byte_wait.take() {
                 Some(direct.resume(wait, &mut p.memory))
-            } else if let Some(call) = p.retained_binder.take() {
+            } else if let Some(call) = p.held_io.binder.take() {
                 Some(direct.start_retained_binder(
                     call,
                     &mut p.memory,
@@ -3219,7 +3171,7 @@ impl<C: Cpu> Kernel<C> {
                 )
             }
         } else if number == 29
-            && (p.retained_binder.is_some()
+            && (p.held_io.binder.is_some()
                 || p.byte_wait
                     .as_ref()
                     .is_some_and(trames_linux::PendingIo::is_binder)
@@ -3234,7 +3186,7 @@ impl<C: Cpu> Kernel<C> {
                 .with_resources(p.linux.vfs.descriptor_factory());
             if let Some(wait) = p.byte_wait.take() {
                 Some(direct.resume(wait, &mut p.memory))
-            } else if let Some(call) = p.retained_binder.take() {
+            } else if let Some(call) = p.held_io.binder.take() {
                 Some(direct.start_retained_binder(
                     call,
                     &mut p.memory,
@@ -3267,7 +3219,8 @@ impl<C: Cpu> Kernel<C> {
         } else if matches!(number, 63..=66)
             || number == 29
                 && (p
-                    .retained_byte
+                    .held_io
+                    .byte
                     .as_ref()
                     .is_some_and(trames_linux::RetainedByte::is_pty)
                     || p.byte_wait
@@ -3290,7 +3243,7 @@ impl<C: Cpu> Kernel<C> {
                 Some(direct.resume_owned_byte(wait, &mut p.memory))
             } else {
                 direct.start_owned_byte(
-                    p.retained_byte.take(),
+                    p.held_io.byte.take(),
                     number,
                     a,
                     &mut p.memory,
@@ -3346,7 +3299,7 @@ impl<C: Cpu> Kernel<C> {
                 Ok(None)
             }
             Some(trames_linux::IoAttempt::FileCheckpoint(checkpoint)) => {
-                p.file_checkpoint = Some(checkpoint);
+                p.held_io.file_checkpoint = Some(checkpoint);
                 p.file_entry = Some((p.cpu.program_counter(), number, a));
                 self.start_file_checkpoint(pid, p, number, a)
             }
@@ -3354,14 +3307,14 @@ impl<C: Cpu> Kernel<C> {
                 // Capability-less/bootstrap callers bind their originals once;
                 // production PTY job-control never takes this checkpoint.
                 assert!(file.pty_endpoint().is_some(), "owner local message retry");
-                p.retained_byte = Some(file);
+                p.held_io.byte = Some(file);
                 self.terminal_call(pid, p, number, a, io)
             }
             Some(trames_linux::IoAttempt::SocketCheckpoint(_)) => {
                 unreachable!("owner socket retry")
             }
             Some(trames_linux::IoAttempt::WaitCheckpoint(wait)) => {
-                p.retained_poll = Some(wait);
+                p.held_io.poll = Some(wait);
                 self.poll(pid, p, number, a, io)
             }
             Some(trames_linux::IoAttempt::Checkpoint) => {
@@ -3383,7 +3336,7 @@ impl<C: Cpu> Kernel<C> {
             Ok(Some(raw)) => {
                 if trames_linux::event_wait(number) {
                     p.poll_deadline = None;
-                    p.retained_poll = None;
+                    p.held_io.poll = None;
                     if let Some(mask) = p.signals.wait_mask.take() {
                         p.signals.set_mask(mask);
                     }
@@ -3407,7 +3360,7 @@ impl<C: Cpu> Kernel<C> {
                     // does. Do not leak its deadline or temporary signal mask
                     // into a later read, poll, or runnable CPU epoch.
                     p.poll_deadline = None;
-                    p.retained_poll = None;
+                    p.held_io.poll = None;
                     if e.0 != 4 {
                         if let Some(mask) = p.signals.wait_mask.take() {
                             p.signals.set_mask(mask);
@@ -3432,10 +3385,10 @@ impl<C: Cpu> Kernel<C> {
         if raw.is_some() {
             p.entry.decision = None;
             p.file_entry = None;
-            p.retained_file = None;
-            p.file_checkpoint = None;
-            p.tcp_liveness = None;
-            p.retained_byte = None;
+            p.held_io.file = None;
+            p.held_io.file_checkpoint = None;
+            p.held_io.native_tcp = None;
+            p.held_io.byte = None;
         }
         let batch_pipe_signal = p.linux.take_batch_pipe_signal()
             || socket_signal_source
@@ -3483,11 +3436,13 @@ impl<C: Cpu> Kernel<C> {
                 p.linux.vfs.fd_kind(a[0] as u32).ok() == Some(FdKind::Stdin)
             }
             State::Blocked(73, _) => p
-                .retained_poll
+                .held_io
+                .poll
                 .as_ref()
                 .is_some_and(|poll| poll.waits_for_stdin(&p.linux.vfs)),
             State::Blocked(72, _) => p
-                .retained_poll
+                .held_io
+                .poll
                 .as_ref()
                 .is_some_and(|select| select.waits_for_stdin(&p.linux.vfs)),
             State::Blocked(22 | 441, a) => p
@@ -3508,7 +3463,7 @@ impl<C: Cpu> Kernel<C> {
         a: [u64; 6],
         io: &mut impl GuestOutput,
     ) -> Result<Option<u64>, Errno> {
-        if p.retained_poll.is_none()
+        if p.held_io.poll.is_none()
             && (trames_memory::CpuMemory::async_faults_possible(&p.memory)
                 || trames_linux::WaitInput::masked(number, a))
         {
@@ -3527,16 +3482,16 @@ impl<C: Cpu> Kernel<C> {
             match attempt {
                 trames_linux::IoAttempt::Complete(result) => return result.map(Some),
                 trames_linux::IoAttempt::Blocked(wait) => {
-                    p.retained_file = wait.file_pending();
+                    p.held_io.file = wait.file_pending();
                     p.file_entry = Some((p.cpu.program_counter(), number, a));
                     p.byte_wait = Some(wait);
                     return Ok(None);
                 }
                 trames_linux::IoAttempt::WaitCheckpoint(wait) => {
-                    p.retained_poll = Some(wait);
+                    p.held_io.poll = Some(wait);
                 }
                 trames_linux::IoAttempt::FileCheckpoint(file) => {
-                    p.file_checkpoint = Some(file);
+                    p.held_io.file_checkpoint = Some(file);
                     p.file_entry = Some((p.cpu.program_counter(), number, a));
                     return Ok(None);
                 }
@@ -3547,7 +3502,7 @@ impl<C: Cpu> Kernel<C> {
                 _ => unreachable!("original poll input"),
             }
         }
-        let wait = if let Some(retained) = p.retained_poll.take() {
+        let wait = if let Some(retained) = p.held_io.poll.take() {
             retained
         } else {
             Arc::new(
@@ -3587,7 +3542,7 @@ impl<C: Cpu> Kernel<C> {
                 p.signals.set_mask(mask & !UNBLOCKABLE);
             }
             p.poll_deadline = wait.deadline;
-            p.retained_poll = Some(wait);
+            p.held_io.poll = Some(wait);
             Ok(None)
         } else {
             let result = wait.finish(&mut p.memory, result);
@@ -3634,8 +3589,8 @@ impl<C: Cpu> Kernel<C> {
             p.signals.set_mask(mask & !UNBLOCKABLE);
         }
         p.poll_deadline = None;
-        p.retained_poll = Some(call.clone());
-        p.retained_file = wait.file_pending();
+        p.held_io.poll = Some(call.clone());
+        p.held_io.file = wait.file_pending();
         p.file_entry = Some((p.cpu.program_counter(), call.number, call.args));
         p.byte_wait = Some(wait);
         true
@@ -3649,7 +3604,8 @@ impl<C: Cpu> Kernel<C> {
         a: [u64; 6],
         io: &mut impl GuestOutput,
     ) -> Result<Option<u64>, Errno> {
-        if p.retained_byte
+        if p.held_io
+            .byte
             .as_ref()
             .and_then(|file| file.pty_endpoint())
             .is_some()
@@ -3668,7 +3624,7 @@ impl<C: Cpu> Kernel<C> {
             } else {
                 direct
                     .start_owned_byte(
-                        p.retained_byte.take(),
+                        p.held_io.byte.take(),
                         number,
                         a,
                         &mut p.memory,
@@ -3980,7 +3936,7 @@ impl<C: Cpu> Kernel<C> {
             // Interactive transports can wake retained I/O while every CPU is
             // parked. The solo-CPU admission branch below remains unchanged.
             if (host_events
-                || self.processes.values().any(|p| p.retained_file.is_some())
+                || self.processes.values().any(|p| p.held_io.file.is_some())
                 || self
                     .processes
                     .get(&1)
@@ -4038,7 +3994,7 @@ impl<C: Cpu> Kernel<C> {
                             .flock_wait
                             .as_ref()
                             .is_some_and(|(r, _)| first.linux.vfs.shares_flock(r))
-                            || p.record_wait.as_ref().is_some_and(|wait|first.linux.vfs.shares_record_wait(wait))
+                            || p.held_io.record.as_ref().is_some_and(|wait|first.linux.vfs.shares_record_wait(wait))
                             || matches!(p.state, State::Blocked(116, _))
                                 && first.linux.vfs.can_write_kernel_log_for(&p.linux.vfs)
                             || fds.shares_resources(&p.linux.vfs.direct_descriptors())
@@ -5029,7 +4985,7 @@ impl<C: Cpu> Kernel<C> {
             for deadline in [
                 (!local_wait).then(|| p.linux.uring_deadline()).flatten(),
                 (!local_wait)
-                    .then(|| p.uring_wait.as_ref().and_then(|call| call.deadline()))
+                    .then(|| p.held_io.uring.as_ref().and_then(|call| call.deadline()))
                     .flatten(),
             ]
             .into_iter()
@@ -5221,21 +5177,11 @@ pub(super) fn run<C: Cpu>(
         children: Default::default(),
         poll_deadline: None,
         socket_deadline: None,
-        uring_wait: None,
-        retained_file: None,
-        retained_aio: None,
-        retained_binder: None,
-        retained_message: None,
-        file_checkpoint: None,
+        held_io: Default::default(),
         file_entry: None,
         layout_wait: None,
         flock_wait: None,
-        record_wait: None,
         byte_wait: None,
-        retained_socket: None,
-        retained_byte: None,
-        tcp_liveness: None,
-        retained_poll: None,
         pending_open: None,
         exec_pending: None,
         auto_reap: false,
@@ -5879,7 +5825,7 @@ mod boundary_tests {
         let mut p = process();
         let (fd, ring) = p.linux.vfs.uring_create(2, 4).unwrap();
         p.state = State::Blocked(426, [fd as u64, 0, 1, 1, 0, 0]);
-        p.uring_wait = Some(trames_linux::UringEnter::retained(
+        p.held_io.uring = Some(trames_linux::UringEnter::retained(
             ring.clone(),
             1,
             [fd as u64, 0, 1, 1, 0, 0],
@@ -5893,7 +5839,7 @@ mod boundary_tests {
             "logging preserves the original ring admission"
         );
         p.linux.trace = false;
-        p.uring_wait = Some(trames_linux::UringEnter::retained(
+        p.held_io.uring = Some(trames_linux::UringEnter::retained(
             ring.clone(),
             1,
             [fd as u64, 0, 1, 1, 0, 0],
@@ -5901,7 +5847,7 @@ mod boundary_tests {
             Some(Instant::now()),
         ));
         assert!(p.worker_io_candidate(1));
-        p.uring_wait = Some(trames_linux::UringEnter::retained(
+        p.held_io.uring = Some(trames_linux::UringEnter::retained(
             ring.clone(),
             1,
             [fd as u64, 0, 1, 1, 0, 0],
@@ -5938,11 +5884,14 @@ mod boundary_tests {
         p.memory.write_array(0x1208, 0u64.to_le_bytes()).unwrap();
         let args = [fd as u64, 0, 1, 9, 0x1100, 24];
         assert_eq!(k.syscall(1, &mut p, 426, args, &mut io), Ok(None));
-        let wait = p.uring_wait.as_mut().unwrap();
+        let wait = p.held_io.uring.as_mut().unwrap();
         let original_deadline = wait.deadline();
         p.memory.write(0x1100, &[255; 24]).unwrap();
         assert_eq!(k.syscall(1, &mut p, 426, args, &mut io), Ok(None));
-        assert_eq!(p.uring_wait.as_ref().unwrap().deadline(), original_deadline);
+        assert_eq!(
+            p.held_io.uring.as_ref().unwrap().deadline(),
+            original_deadline
+        );
     }
     #[test]
     fn blocked_uring_enter_retains_original_ring_across_fd_close_and_reuse() {
@@ -5979,7 +5928,7 @@ mod boundary_tests {
         p.memory.write_array(0x10004, 1u32.to_le_bytes()).unwrap();
         let args = [fd as u64, 1, 1, 1, 0, 0];
         assert_eq!(k.syscall(1, &mut p, 426, args, &mut io), Ok(None));
-        assert!(p.uring_wait.is_some());
+        assert!(p.held_io.uring.is_some());
         p.linux.vfs.close(fd).unwrap();
         let replacement = p
             .linux
@@ -5990,7 +5939,7 @@ mod boundary_tests {
         assert!(p.linux.vfs.uring(fd).is_err());
         p.linux.vfs.write(write, b"x").unwrap();
         assert_eq!(k.syscall(1, &mut p, 426, args, &mut io), Ok(Some(1)));
-        assert!(p.uring_wait.is_none());
+        assert!(p.held_io.uring.is_none());
         assert_eq!(p.memory.read_array::<1>(0x1f00).unwrap(), *b"x");
         // A new enter sees the replacement regular file (EOPNOTSUPP).
         assert_eq!(k.syscall(1, &mut p, 426, args, &mut io), Err(Errno(95)));

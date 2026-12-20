@@ -567,7 +567,7 @@ fn execute_user<C: Cpu>(
                                     crate::profile::restore_argument(&mut work.cpu, i, *value);
                                 }
                                 crate::profile::restore_number(&mut work.cpu, call.number as u64);
-                                job.retry = Some(call);
+                                job.io = crate::run_queue::Io::Retry(call);
                                 break 'entry Some(result);
                             }
                             trames_linux::IoAttempt::ByteCheckpoint(file) => {
@@ -576,7 +576,7 @@ fn execute_user<C: Cpu>(
                                     crate::profile::restore_argument(&mut work.cpu, i, *value);
                                 }
                                 crate::profile::restore_number(&mut work.cpu, call.number as u64);
-                                job.retry = Some(call);
+                                job.io = crate::run_queue::Io::Retry(call);
                                 break 'entry Some(result);
                             }
                             trames_linux::IoAttempt::SocketCheckpoint(socket) => {
@@ -584,7 +584,9 @@ fn execute_user<C: Cpu>(
                                     crate::profile::restore_argument(&mut work.cpu, i, *value);
                                 }
                                 crate::profile::restore_number(&mut work.cpu, socket.number as u64);
-                                job.retry = Some(crate::run_queue::IoCall::from_socket(socket));
+                                job.io = crate::run_queue::Io::Retry(
+                                    crate::run_queue::IoCall::from_socket(socket),
+                                );
                                 break 'entry Some(result);
                             }
                             trames_linux::IoAttempt::WaitCheckpoint(wait) => {
@@ -593,7 +595,7 @@ fn execute_user<C: Cpu>(
                                     crate::profile::restore_argument(&mut work.cpu, i, *value);
                                 }
                                 crate::profile::restore_number(&mut work.cpu, call.number as u64);
-                                job.retry = Some(call);
+                                job.io = crate::run_queue::Io::Retry(call);
                                 break 'entry Some(SliceOutcome::Syscall { instructions: 0 });
                             }
                             trames_linux::IoAttempt::Checkpoint => {
@@ -634,9 +636,11 @@ fn execute_user<C: Cpu>(
                                 break 'entry Some(SliceOutcome::Yield { instructions: 0 });
                             }
                             trames_linux::IoAttempt::FileCheckpoint(file) => {
-                                job.retry = Some(crate::run_queue::IoCall::from_file_checkpoint(
-                                    file, number, args,
-                                ));
+                                job.io = crate::run_queue::Io::Retry(
+                                    crate::run_queue::IoCall::from_file_checkpoint(
+                                        file, number, args,
+                                    ),
+                                );
                                 job.entry.decision = Some(entry);
                                 break 'entry Some(result);
                             }
@@ -695,7 +699,7 @@ fn execute_user<C: Cpu>(
                                     crate::profile::restore_argument(&mut work.cpu, i, *value);
                                 }
                                 crate::profile::restore_number(&mut work.cpu, call.number as u64);
-                                job.retry = Some(call);
+                                job.io = crate::run_queue::Io::Retry(call);
                                 break 'entry Some(result);
                             }
                             trames_linux::IoAttempt::ByteCheckpoint(file) => {
@@ -704,7 +708,7 @@ fn execute_user<C: Cpu>(
                                     crate::profile::restore_argument(&mut work.cpu, i, *value);
                                 }
                                 crate::profile::restore_number(&mut work.cpu, call.number as u64);
-                                job.retry = Some(call);
+                                job.io = crate::run_queue::Io::Retry(call);
                                 break 'entry Some(result);
                             }
                             trames_linux::IoAttempt::SocketCheckpoint(socket) => {
@@ -712,7 +716,9 @@ fn execute_user<C: Cpu>(
                                     crate::profile::restore_argument(&mut work.cpu, i, *value);
                                 }
                                 crate::profile::restore_number(&mut work.cpu, socket.number as u64);
-                                job.retry = Some(crate::run_queue::IoCall::from_socket(socket));
+                                job.io = crate::run_queue::Io::Retry(
+                                    crate::run_queue::IoCall::from_socket(socket),
+                                );
                                 break 'entry Some(result);
                             }
                             trames_linux::IoAttempt::WaitCheckpoint(wait) => {
@@ -721,7 +727,7 @@ fn execute_user<C: Cpu>(
                                     crate::profile::restore_argument(&mut work.cpu, i, *value);
                                 }
                                 crate::profile::restore_number(&mut work.cpu, call.number as u64);
-                                job.retry = Some(call);
+                                job.io = crate::run_queue::Io::Retry(call);
                                 break 'entry Some(SliceOutcome::Syscall { instructions: 0 });
                             }
                             trames_linux::IoAttempt::Checkpoint => {
@@ -779,7 +785,7 @@ fn execute_user<C: Cpu>(
                                         &mut work.cpu,
                                         call.number as u64,
                                     );
-                                    job.retry = Some(call);
+                                    job.io = crate::run_queue::Io::Retry(call);
                                     break 'entry Some(result);
                                 }
                                 trames_linux::IoAttempt::ByteCheckpoint(file) => {
@@ -792,7 +798,7 @@ fn execute_user<C: Cpu>(
                                         &mut work.cpu,
                                         call.number as u64,
                                     );
-                                    job.retry = Some(call);
+                                    job.io = crate::run_queue::Io::Retry(call);
                                     break 'entry Some(result);
                                 }
                                 trames_linux::IoAttempt::WaitCheckpoint(wait) => {
@@ -804,7 +810,7 @@ fn execute_user<C: Cpu>(
                                         &mut work.cpu,
                                         call.number as u64,
                                     );
-                                    job.retry = Some(call);
+                                    job.io = crate::run_queue::Io::Retry(call);
                                     break 'entry Some(SliceOutcome::Syscall { instructions: 0 });
                                 }
                                 trames_linux::IoAttempt::Checkpoint => {
@@ -1603,13 +1609,17 @@ fn execute_user<C: Cpu>(
                                 break 'entry Some(SliceOutcome::Yield { instructions: 0 });
                             }
                             trames_linux::IoAttempt::WaitCheckpoint(wait) => {
-                                job.retry = Some(crate::run_queue::IoCall::from_wait(wait));
+                                job.io = crate::run_queue::Io::Retry(
+                                    crate::run_queue::IoCall::from_wait(wait),
+                                );
                                 break 'entry Some(result);
                             }
                             trames_linux::IoAttempt::FileCheckpoint(file) => {
-                                job.retry = Some(crate::run_queue::IoCall::from_file_checkpoint(
-                                    file, number, args,
-                                ));
+                                job.io = crate::run_queue::Io::Retry(
+                                    crate::run_queue::IoCall::from_file_checkpoint(
+                                        file, number, args,
+                                    ),
+                                );
                                 break 'entry Some(result);
                             }
                             trames_linux::IoAttempt::Checkpoint => {
@@ -1694,7 +1704,7 @@ fn execute_user<C: Cpu>(
                                 crate::profile::restore_argument(&mut work.cpu, i, *value);
                             }
                             crate::profile::restore_number(&mut work.cpu, call.number as u64);
-                            job.retry = Some(call);
+                            job.io = crate::run_queue::Io::Retry(call);
                             break 'entry Some(result);
                         }
                         trames_linux::IoAttempt::ByteCheckpoint(file) => {
@@ -1703,7 +1713,7 @@ fn execute_user<C: Cpu>(
                                 crate::profile::restore_argument(&mut work.cpu, i, *value);
                             }
                             crate::profile::restore_number(&mut work.cpu, call.number as u64);
-                            job.retry = Some(call);
+                            job.io = crate::run_queue::Io::Retry(call);
                             break 'entry Some(result);
                         }
                         trames_linux::IoAttempt::SocketCheckpoint(socket) => {
@@ -1711,7 +1721,9 @@ fn execute_user<C: Cpu>(
                                 crate::profile::restore_argument(&mut work.cpu, i, *value);
                             }
                             crate::profile::restore_number(&mut work.cpu, socket.number as u64);
-                            job.retry = Some(crate::run_queue::IoCall::from_socket(socket));
+                            job.io = crate::run_queue::Io::Retry(
+                                crate::run_queue::IoCall::from_socket(socket),
+                            );
                             break 'entry Some(result);
                         }
                         trames_linux::IoAttempt::WaitCheckpoint(wait) => {
@@ -1720,7 +1732,7 @@ fn execute_user<C: Cpu>(
                                 crate::profile::restore_argument(&mut work.cpu, i, *value);
                             }
                             crate::profile::restore_number(&mut work.cpu, call.number as u64);
-                            job.retry = Some(call);
+                            job.io = crate::run_queue::Io::Retry(call);
                             break 'entry Some(SliceOutcome::Syscall { instructions: 0 });
                         }
                         trames_linux::IoAttempt::Checkpoint => break 'entry Some(result),
@@ -1762,7 +1774,7 @@ fn execute_user<C: Cpu>(
                                 crate::profile::restore_argument(&mut work.cpu, i, *value);
                             }
                             crate::profile::restore_number(&mut work.cpu, call.number as u64);
-                            job.retry = Some(call);
+                            job.io = crate::run_queue::Io::Retry(call);
                             break 'entry Some(result);
                         }
                         trames_linux::IoAttempt::ByteCheckpoint(file) => {
@@ -1771,7 +1783,7 @@ fn execute_user<C: Cpu>(
                                 crate::profile::restore_argument(&mut work.cpu, i, *value);
                             }
                             crate::profile::restore_number(&mut work.cpu, call.number as u64);
-                            job.retry = Some(call);
+                            job.io = crate::run_queue::Io::Retry(call);
                             break 'entry Some(result);
                         }
                         trames_linux::IoAttempt::SocketCheckpoint(socket) => {
@@ -1779,7 +1791,9 @@ fn execute_user<C: Cpu>(
                                 crate::profile::restore_argument(&mut work.cpu, i, *value);
                             }
                             crate::profile::restore_number(&mut work.cpu, socket.number as u64);
-                            job.retry = Some(crate::run_queue::IoCall::from_socket(socket));
+                            job.io = crate::run_queue::Io::Retry(
+                                crate::run_queue::IoCall::from_socket(socket),
+                            );
                             break 'entry Some(result);
                         }
                         trames_linux::IoAttempt::WaitCheckpoint(wait) => {
@@ -1788,7 +1802,7 @@ fn execute_user<C: Cpu>(
                                 crate::profile::restore_argument(&mut work.cpu, i, *value);
                             }
                             crate::profile::restore_number(&mut work.cpu, call.number as u64);
-                            job.retry = Some(call);
+                            job.io = crate::run_queue::Io::Retry(call);
                             break 'entry Some(SliceOutcome::Syscall { instructions: 0 });
                         }
                         trames_linux::IoAttempt::Checkpoint => break 'entry Some(result),
@@ -1832,9 +1846,9 @@ fn execute_user<C: Cpu>(
                             break 'entry Some(SliceOutcome::Yield { instructions: 0 });
                         }
                         trames_linux::IoAttempt::FileCheckpoint(file) => {
-                            job.retry = Some(crate::run_queue::IoCall::from_file_checkpoint(
-                                file, number, args,
-                            ));
+                            job.io = crate::run_queue::Io::Retry(
+                                crate::run_queue::IoCall::from_file_checkpoint(file, number, args),
+                            );
                             break 'entry Some(result);
                         }
                         _ => unreachable!("typed file entry"),
@@ -1876,9 +1890,9 @@ fn execute_user<C: Cpu>(
                             break 'entry Some(SliceOutcome::Yield { instructions: 0 });
                         }
                         trames_linux::IoAttempt::FileCheckpoint(file) => {
-                            job.retry = Some(crate::run_queue::IoCall::from_file_checkpoint(
-                                file, number, args,
-                            ));
+                            job.io = crate::run_queue::Io::Retry(
+                                crate::run_queue::IoCall::from_file_checkpoint(file, number, args),
+                            );
                             break 'entry Some(result);
                         }
                         trames_linux::IoAttempt::HostError(error) => {

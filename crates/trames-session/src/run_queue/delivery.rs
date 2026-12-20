@@ -65,19 +65,19 @@ impl State {
     }
     fn cancel(self) {
         if let Finish::Io(io) = self.finish {
-            if let Some(binder) = &io.binder {
+            if let Some(binder) = &io.held.binder {
                 binder.cancel();
             }
-            if let Some(uring) = &io.uring {
+            if let Some(uring) = &io.held.uring {
                 uring.cancel();
             }
-            if let Some(aio) = &io.aio {
+            if let Some(aio) = &io.held.aio {
                 aio.cancel();
             }
-            if let Some(file) = &io.file {
+            if let Some(file) = &io.held.file {
                 file.cancel_import();
             }
-            if let Some(call) = &io.file_checkpoint {
+            if let Some(call) = &io.held.file_checkpoint {
                 call.cancel();
             }
         }
@@ -195,29 +195,35 @@ impl State {
         let mut fault = None;
         let completion = match &mut self.finish {
             Finish::Io(io) => {
-                if let Some(binder) = &io.binder {
+                if let Some(binder) = &io.held.binder {
                     let result = binder.interrupted(memory);
                     fault = binder.copy_fault();
                     result.map(|result| {
                         Interrupted::io(self.action, io.number, io.args, result, IoWait::Binder)
                     })
                 } else {
-                    let result = if let Some(wait) = &io.retained_poll {
+                    let result = if let Some(wait) = &io.held.poll {
                         wait.finish(memory, Err(Errno(4)))
                     } else {
-                        io.uring
+                        io.held
+                            .uring
                             .as_ref()
                             .map(trames_linux::UringEnter::interrupted)
-                            .or_else(|| io.aio.as_ref().map(trames_linux::RetainedAio::interrupted))
-                            .or_else(|| io.file.as_ref()?.interrupted(memory))
-                            .or_else(|| io.retained_byte.as_ref()?.interrupted(memory))
-                            .or_else(|| io.retained_socket.as_ref()?.interrupted(memory))
+                            .or_else(|| {
+                                io.held
+                                    .aio
+                                    .as_ref()
+                                    .map(trames_linux::RetainedAio::interrupted)
+                            })
+                            .or_else(|| io.held.file.as_ref()?.interrupted(memory))
+                            .or_else(|| io.held.byte.as_ref()?.interrupted(memory))
+                            .or_else(|| io.held.socket.as_ref()?.interrupted(memory))
                             .unwrap_or(Err(Errno(4)))
                     };
                     fault = trames_linux::DirectSyscalls::interrupted_copy_fault(
-                        io.retained_byte.as_ref(),
-                        io.retained_socket.as_ref(),
-                        io.retained_poll.as_ref(),
+                        io.held.byte.as_ref(),
+                        io.held.socket.as_ref(),
+                        io.held.poll.as_ref(),
                     );
                     let wait = if io.deadline.is_some() {
                         IoWait::Timed

@@ -1853,6 +1853,55 @@ fn complete(attempt: IoAttempt) -> Result<u64, Errno> {
     }
 }
 #[test]
+fn fifo_open_moves_across_targets_without_reimporting_path_or_releasing_reservation() {
+    for number in [56, 437] {
+        let mut v = Vfs::default();
+        v.mknod_at(-100, b"/original", 0o10666, 0).unwrap();
+        let d = DirectSyscalls::new(v.direct_descriptors())
+            .with_resources(v.descriptor_factory())
+            .with_paths(v.path_queries());
+        let mut m = memory();
+        m.write(0x1800, &[0; 24]).unwrap();
+        let args = if number == 56 {
+            [(-100i64) as u64, 0x1100, 0, 0, 0, 0]
+        } else {
+            [(-100i64) as u64, 0x1100, 0x1800, 24, 0, 0]
+        };
+        for cancel in [false, true] {
+            m.write(0x1100, b"/original\0").unwrap();
+            let t: Arc<dyn IoWake> = Arc::new(Target);
+            let wait = pending(
+                d.start_file_call(number, args, &mut m, 1, &Arc::downgrade(&t))
+                    .unwrap(),
+            );
+            let previous = Arc::downgrade(&wait.signal);
+            let mut call = IoCall::from(wait);
+            assert!(previous.upgrade().is_none());
+            m.write(0x1100, b"/missing\0").unwrap();
+            let writer = v
+                .open_at(-100, b"/original", 1 | trames_vfs::O_NONBLOCK, 0)
+                .expect("accepted FIFO reader survives notification handoff");
+            assert_eq!(writer, 4);
+            v.write(writer, b"old").unwrap();
+            if cancel {
+                drop(call);
+                assert_eq!(v.write(writer, b"gone"), Err(Errno(32)));
+            } else {
+                let next: Arc<dyn IoWake> = Arc::new(Target);
+                let reader = complete(
+                    d.rearm(&mut call, &mut m, 1, &Arc::downgrade(&next))
+                        .unwrap(),
+                )
+                .unwrap() as u32;
+                assert_eq!(reader, 3);
+                assert_eq!(v.read(reader, 3).unwrap(), b"old");
+                v.close(reader).unwrap();
+            }
+            v.close(writer).unwrap();
+        }
+    }
+}
+#[test]
 fn fifo_open_waits_on_original_endpoint_and_cancellation_releases_hidden_fd() {
     for number in [56, 437] {
         let mut v = Vfs::default();
