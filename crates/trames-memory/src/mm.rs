@@ -100,9 +100,7 @@ impl Memory {
         }
         // Complete the previous backend's writes before replacing its root.
         // Failure preserves the owner and any still-journaled work.
-        if self.parallel_cache.is_some() {
-            self.commit_parallel()?;
-        }
+        self.flush_before_edit()?;
         let state = init()?;
         // No new user can enter through this exclusive Memory.
         Arc::get_mut(&mut self.mm).expect("joined mm").state = Some(state.clone());

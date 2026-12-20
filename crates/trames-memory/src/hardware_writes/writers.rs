@@ -60,7 +60,7 @@ impl Writer {
 
 // A dirty store can outlive the binding that allowed it.
 // Fold the version into retired immediately, but leave a weak observation
-// for a packed store if it has not yet been published to its provider.
+// for the store if it has not yet been published to its provider.
 #[derive(Clone)]
 enum Origin {
     Live(Writer),
@@ -161,7 +161,7 @@ impl PageWriters {
         })
     }
     /// smaps can be queried through another mm sharing the same physical
-    /// page. A packed replay updates only the originating mm's journal.
+    /// page. Each unique grant lives in the originating mm's journal.
     pub(crate) fn pending(&self) -> bool {
         self.0
             .inspect(|writers| writers.origins.iter().any(Origin::pending))

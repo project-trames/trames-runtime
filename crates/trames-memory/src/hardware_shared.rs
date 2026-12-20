@@ -668,6 +668,254 @@ mod tests {
     }
 
     #[test]
+    fn mm_publication_missing_cache_cannot_release_a_failed_mapping() {
+        for op in 0..6 {
+            use crate::Permissions;
+            let page = PublishedPage::new();
+            let mut registry = Default::default();
+            let (mut memory, writes) =
+                retained_writers(core::slice::from_ref(&page), &mut registry);
+            let initial = page.published.load(Ordering::Relaxed);
+            let view = writer_view(&mut memory, &mut registry);
+            writes.publish(&view).unwrap();
+            drop(view);
+            drop(writes);
+            let _file = memory.userfaultfd(true);
+            let apply = |m: &mut crate::Memory| match op {
+                0 => m.unmap(PAGE_SIZE, PAGE_SIZE),
+                1 => m.protect(PAGE_SIZE, PAGE_SIZE, Permissions::R),
+                2 => m.discard(PAGE_SIZE, PAGE_SIZE),
+                3 => m.remap(PAGE_SIZE, PAGE_SIZE, PAGE_SIZE * 8, PAGE_SIZE, false),
+                4 => m.release_process_memory(),
+                _ => m.set_total_limit(1 << 26),
+            };
+            page.fail.store(true, Ordering::Relaxed);
+            assert_eq!(
+                apply(&mut memory),
+                Err(crate::MemoryError::BackingIo(5)),
+                "edit {op}"
+            );
+            assert!(memory.pages.get(&PAGE_SIZE).is_some());
+            assert_eq!(memory.worker_dirty_backing(PAGE_SIZE), Some(false));
+            assert_eq!(page.published.load(Ordering::Relaxed), initial);
+            assert!(!memory.memory_report().process_reaped());
+            apply(&mut memory).unwrap();
+            assert_eq!(page.published.load(Ordering::Relaxed), initial + 1);
+            if op == 0 {
+                memory.map(PAGE_SIZE, PAGE_SIZE, Permissions::RW).unwrap();
+                memory.write_array(PAGE_SIZE, [71]).unwrap();
+                assert_eq!(memory.read_array::<1>(PAGE_SIZE), Ok([71]));
+            }
+            memory.commit_parallel().unwrap();
+            assert_eq!(page.published.load(Ordering::Relaxed), initial + 1);
+        }
+    }
+
+    #[test]
+    fn mm_publication_does_not_replay_an_alias_after_an_unrelated_failure() {
+        use crate::{CpuMemory, HardwareWrites, Memory, Permissions};
+        let a = PublishedPage::new();
+        let b = PublishedPage::new();
+        let mut m = Memory::default();
+        let mut registry = Default::default();
+        let mut writes = HardwareWrites::default();
+        m.map_backed(
+            PAGE_SIZE,
+            vec![a.clone(), b.clone(), a.clone()],
+            true,
+            Permissions::RW,
+            false,
+        )
+        .unwrap();
+        let mut v = writer_view(&mut m, &mut registry);
+        for base in [PAGE_SIZE, PAGE_SIZE * 2, PAGE_SIZE * 3] {
+            v.write_array(base, [8]).unwrap();
+            writes.replace(base, Some(v.hardware_write_frame(base).unwrap()));
+        }
+        writes.publish(&v).unwrap();
+        drop(v);
+        drop(writes);
+        let _file = m.userfaultfd(true);
+        let count = || {
+            [
+                a.published.load(Ordering::Relaxed),
+                b.published.load(Ordering::Relaxed),
+            ]
+        };
+        let [x, y] = count();
+        b.fail.store(true, Ordering::Relaxed);
+        assert_eq!(m.commit_parallel(), Err(crate::MemoryError::BackingIo(5)));
+        assert_eq!(count(), [x + 1, y]);
+        m.commit_parallel().unwrap();
+        assert_eq!(count(), [x + 1, y + 1]);
+    }
+
+    #[test]
+    fn mm_publication_preserves_mixed_fragments_without_duplicating_grants() {
+        use crate::CpuMemory;
+        for n in [1, 65] {
+            let pages: Vec<_> = (0..n).map(|_| PublishedPage::new()).collect();
+            let mut registry = Default::default();
+            let (mut memory, writes) = retained_writers(&pages, &mut registry);
+            let (peer, _) = retained_writers(&pages, &mut registry);
+            let initial = pages[0].published.load(Ordering::Relaxed);
+            let mut view = writer_view(&mut memory, &mut registry);
+            writes.publish(&view).unwrap();
+            let last = n as u64 * PAGE_SIZE;
+            assert_eq!(peer.worker_dirty_backing(last), Some(false));
+            assert_eq!(pages[n - 1].bytes.dirty.load(Ordering::Relaxed), 0);
+            view.write_array(last + 73, [47]).unwrap();
+            assert_eq!(pages[n - 1].bytes.dirty.load(Ordering::Relaxed), 2);
+            drop(view);
+            drop(writes);
+            let _file = memory.userfaultfd(true);
+            assert!(memory.parallel_view(&mut registry).is_none());
+            pages[n - 1].fail.store(true, Ordering::Relaxed);
+            assert_eq!(
+                memory.commit_parallel(),
+                Err(crate::MemoryError::BackingIo(5))
+            );
+            assert_eq!(peer.worker_dirty_backing(last), Some(false));
+            assert!(memory.parallel_view(&mut registry).is_none());
+            memory.commit_parallel().unwrap();
+            assert_eq!(peer.worker_dirty_backing(last), None);
+            assert_eq!(peer.read_array::<1>(last + 73), Ok([47]));
+            assert!(pages
+                .iter()
+                .all(|p| p.published.load(Ordering::Relaxed) == initial + 1));
+            let mut next = writer_view(&mut memory, &mut registry);
+            next.write_array(last + 137, [48]).unwrap();
+            drop(next);
+            memory.commit_parallel().unwrap();
+            assert_eq!(peer.read_array::<1>(last + 137), Ok([48]));
+            assert_eq!(pages[n - 1].published.load(Ordering::Relaxed), initial + 2);
+        }
+    }
+    #[test]
+    fn mm_publication_outlives_cached_shared_translations() {
+        use crate::CpuMemory;
+        for n in [1, 3, 65, 130] {
+            for software in [false, true] {
+                let pages: Vec<_> = (0..n).map(|_| PublishedPage::new()).collect();
+                let mut registry = Default::default();
+                let (mut memory, writes) = retained_writers(&pages, &mut registry);
+                let initial = pages[0].published.load(Ordering::Relaxed);
+                let mut view = writer_view(&mut memory, &mut registry);
+                if software {
+                    for i in 1..=n as u64 {
+                        view.write_array(i * PAGE_SIZE + 129, [29]).unwrap();
+                    }
+                } else {
+                    writes.publish(&view).unwrap();
+                }
+                drop(writes);
+                drop(view);
+                let _file = memory.userfaultfd(true);
+                assert!(memory.parallel_cache.is_none());
+                let failed = n / 2;
+                pages[failed].fail.store(true, Ordering::Relaxed);
+                assert_eq!(
+                    memory.commit_parallel(),
+                    Err(crate::MemoryError::BackingIo(5))
+                );
+                for (i, p) in pages.iter().enumerate() {
+                    assert_eq!(
+                        p.published.load(Ordering::Relaxed),
+                        initial + usize::from(i < failed)
+                    );
+                    assert_eq!(
+                        memory.worker_dirty_backing((i as u64 + 1) * PAGE_SIZE),
+                        (i >= failed).then_some(false)
+                    );
+                }
+                memory.commit_parallel().unwrap();
+                memory.commit_parallel().unwrap();
+                for (i, p) in pages.iter().enumerate() {
+                    assert_eq!(p.published.load(Ordering::Relaxed), initial + 1);
+                    assert_eq!(
+                        memory.worker_dirty_backing((i as u64 + 1) * PAGE_SIZE),
+                        None
+                    );
+                    if software {
+                        assert_eq!(
+                            memory.read_array::<1>((i as u64 + 1) * PAGE_SIZE + 129),
+                            Ok([29])
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mm_publication_outlives_hardware_harvest_and_alias_removal() {
+        use crate::{ExecutionState, HardwareWrites, Memory, Permissions};
+        struct Backend(parking_lot::Mutex<Vec<u64>>);
+        impl ExecutionState for Backend {
+            fn invalidate_instructions(&self) {}
+            fn harvest_hardware_writes(&self, mark: &mut dyn FnMut(u64)) -> bool {
+                for va in self.0.lock().drain(..) {
+                    mark(va);
+                }
+                true
+            }
+        }
+        let backend = Arc::new(Backend(Default::default()));
+        let mut memory = Memory::default();
+        memory
+            .get_or_init_execution_state(|| Ok(backend.clone()))
+            .unwrap();
+        let pages = [
+            PublishedPage::new(),
+            PublishedPage::new(),
+            PublishedPage::new(),
+        ];
+        let addresses = [0x1000, 0x80000, 0x20_1000, 0x40_2000];
+        for (a, i) in addresses.into_iter().zip([0, 0, 1, 2]) {
+            memory
+                .map_backed(a, vec![pages[i].clone()], true, Permissions::RW, false)
+                .unwrap();
+            memory.write_array(a, [0]).unwrap();
+        }
+        let count = || {
+            pages
+                .each_ref()
+                .map(|p| p.published.load(Ordering::Relaxed))
+        };
+        let [x, y, z] = count();
+        let mut registry = Default::default();
+        let view = writer_view(&mut memory, &mut registry);
+        let mut writes = HardwareWrites::with_dirty_tracking();
+        for va in addresses {
+            writes.replace(va, Some(view.hardware_write_frame(va).unwrap()));
+        }
+        writes.publish(&view).unwrap();
+        drop(view);
+        backend
+            .0
+            .lock()
+            .extend([addresses[0], addresses[1], addresses[3]]);
+        let _file = memory.userfaultfd(true);
+        assert!(memory.parallel_cache.is_none());
+        pages[2].fail.store(true, Ordering::Relaxed);
+        assert_eq!(
+            memory.commit_parallel(),
+            Err(crate::MemoryError::BackingIo(5))
+        );
+        assert_eq!(count(), [x + 1, y, z]);
+        writes.remove_range(0..0x80_0000);
+        assert!(backend.0.lock().is_empty());
+        memory.commit_parallel().unwrap();
+        assert_eq!(count(), [x + 1, y, z + 1]);
+        memory.unmap(addresses[3], PAGE_SIZE).unwrap();
+        memory
+            .map(addresses[3], PAGE_SIZE, Permissions::RW)
+            .unwrap();
+        memory.commit_parallel().unwrap();
+        assert_eq!(count(), [x + 1, y, z + 1]);
+    }
+
+    #[test]
     fn mm_publication_rebind_drains_the_old_writer_before_changing_ownership() {
         let pages: Vec<_> = (0..3).map(|_| PublishedPage::new()).collect();
         let mut registry = Default::default();
@@ -1705,6 +1953,9 @@ mod tests {
         assert!(again.info.writable);
         assert!(!report.has_requested_reads());
         drop(view);
+        // Exercise both cached joins and the same COW split after the
+        // last projection was retired. No second byte allocation is legal.
+        let _file = (readers == 0).then(|| child.userfaultfd(true));
         child.commit_parallel().unwrap();
         if let Some(slot) = child_slot {
             assert!(Arc::ptr_eq(&slot, &physical(&child).unwrap()));

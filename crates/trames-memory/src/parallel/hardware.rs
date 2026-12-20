@@ -471,28 +471,32 @@ impl View {
     pub(crate) fn arm_hardware_write(
         &self,
         token: &crate::HardwareWriteFrame,
+        aliased: bool,
     ) -> Result<(), MemoryError> {
         let frame = self
             .snapshot
             .frames
             .get(token.root)
             .ok_or(MemoryError::InvalidRange)?;
+        let bytes = frame.bytes.mutable().ok_or(MemoryError::InvalidRange)?;
         if token.vm != self.snapshot.identity
             || token.base != frame.base
             || !frame.permissions.write
             || !frame.hardware_writer_versions
-            || !frame
-                .bytes
-                .mutable()
-                .is_some_and(|p| p.identity == token.storage)
+            || bytes.identity != token.storage
         {
             return Err(MemoryError::InvalidRange);
         }
         if let Some(error) = &frame.error {
             return Err(error.clone());
         }
-        // Keep live smaps and native observers of other aliases up to date.
-        frame.bytes.dirty.store(u64::MAX, Ordering::Relaxed);
+        // A single writer is observable directly through PageWriters.
+        // Multiple grants for one physical page have no unique root.
+        if aliased {
+            bytes.dirty.store(u64::MAX, Ordering::Relaxed);
+            frame.hold_write();
+            self.snapshot.dirty_pages.mark(token.root, false);
+        }
         self.snapshot.dirty_pages.arm(token.root);
         Ok(())
     }
@@ -567,11 +571,17 @@ impl View {
             if let Some(error) = &frame.error {
                 return Err(error.clone());
             }
-            frame.bytes.dirty.store(u64::MAX, Ordering::Relaxed);
+            frame
+                .bytes
+                .mutable()
+                .expect("hardware writer storage")
+                .dirty
+                .store(u64::MAX, Ordering::Relaxed);
             frame.bytes.version().fetch_add(1, Ordering::Relaxed);
             if frame.permissions.execute {
                 frame.bytes.code_epoch.fetch_add(1, Ordering::Release);
             }
+            frame.hold_write();
             published.2 |= 1 << bit;
             remaining &= remaining - 1;
         }
@@ -700,11 +710,17 @@ impl View {
             self.mm().mark_private_writes();
             return;
         }
-        frame.bytes.dirty.store(u64::MAX, Ordering::Relaxed);
+        frame
+            .bytes
+            .mutable()
+            .expect("hardware writer storage")
+            .dirty
+            .store(u64::MAX, Ordering::Relaxed);
         frame.bytes.version().fetch_add(1, Ordering::Relaxed);
         if frame.root_frame == usize::MAX {
             self.mm().mark_private_writes();
         } else {
+            frame.hold_write();
             self.snapshot.dirty_pages.mark(frame.root_frame, false);
         }
         if frame.permissions.execute {
@@ -920,7 +936,13 @@ impl MappingRead<'_> {
             if frame.bytes.loaded.set(split).is_err() {
                 return Ok(None);
             }
-            frame.bytes.dirty.store(u64::MAX, Ordering::Relaxed);
+            frame
+                .bytes
+                .mutable()
+                .expect("hardware writer storage")
+                .dirty
+                .store(u64::MAX, Ordering::Relaxed);
+            frame.hold_write();
             self.snapshot.dirty_pages.mark(frame.root_frame, false);
             self.remember_hardware_frame(base, frame);
             withdraw(base);

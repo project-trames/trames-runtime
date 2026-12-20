@@ -102,7 +102,6 @@ pub(super) struct ConcurrentPage {
     source: Option<Arc<dyn PageSource>>,
     source_generation: u64,
     private_source: bool,
-    dirty: AtomicU64,
     version: AtomicU64,
     executable: core::sync::atomic::AtomicBool,
     code_epoch: Arc<AtomicU64>,
@@ -118,7 +117,6 @@ impl ConcurrentPage {
             source_generation: 0,
             private_source: false,
             constant: None,
-            dirty: AtomicU64::new(0),
             version: AtomicU64::new(0),
             executable: core::sync::atomic::AtomicBool::new(false),
             code_epoch,
@@ -140,7 +138,6 @@ impl ConcurrentPage {
             source: Some(source),
             source_generation,
             private_source,
-            dirty: AtomicU64::new(0),
             version: AtomicU64::new(0),
             executable: core::sync::atomic::AtomicBool::new(false),
             code_epoch,
@@ -189,6 +186,10 @@ impl ConcurrentPage {
             }
         }
         Ok(())
+    }
+    fn dirty(&self) -> u64 {
+        self.mutable()
+            .map_or(0, |page| page.dirty.load(Ordering::Relaxed))
     }
     fn version(&self) -> &AtomicU64 {
         self.mutable().map_or(&self.version, |bytes| &bytes.version)
@@ -257,7 +258,6 @@ impl ConcurrentPage {
             source: None,
             source_generation: 0,
             private_source: false,
-            dirty: AtomicU64::new(0),
             version: AtomicU64::new(0),
             executable: core::sync::atomic::AtomicBool::new(false),
             code_epoch,
@@ -273,9 +273,8 @@ impl ConcurrentPage {
         if len == 0 {
             return;
         }
-        if let Some(storage) = self.mutable() {
-            storage.observed_write();
-        }
+        let storage = self.mutable().expect("writable physical bytes");
+        storage.observed_write();
         // One bit per 64-byte fragment. No unrelated clean bytes are written
         // back over an alias; full-page snapshots would lose concurrent edits.
         let first = offset / 64;
@@ -302,12 +301,14 @@ impl ConcurrentPage {
         }
         // Only the joined coordinator clears dirty bits. Once this region is
         // dirty in an epoch, another RMW per store/copy adds no information.
-        if self.dirty.load(Ordering::Relaxed) & mask != mask {
+        if storage.dirty.load(Ordering::Relaxed) & mask != mask {
             if state.is_exclusive() {
-                self.dirty
-                    .store(self.dirty.load(Ordering::Relaxed) | mask, Ordering::Relaxed);
+                storage.dirty.store(
+                    storage.dirty.load(Ordering::Relaxed) | mask,
+                    Ordering::Relaxed,
+                );
             } else {
-                self.dirty.fetch_or(mask, Ordering::Relaxed);
+                storage.dirty.fetch_or(mask, Ordering::Relaxed);
             }
         }
         if self.executable.load(Ordering::Relaxed) {
@@ -376,6 +377,24 @@ pub(super) struct Frame {
 }
 
 impl Frame {
+    // The original page already owns ordinary anonymous and resident
+    // shared bytes. Retain only a split or temporary write buffer which
+    // has not yet reached its destination. Pin before publishing the bit.
+    #[inline]
+    fn hold_write(&self) {
+        use crate::residency::WriteSource;
+        let source = if !self.direct {
+            WriteSource::Copy
+        } else if self.fork_source.is_some() {
+            WriteSource::Split
+        } else if self.bytes.source.is_some() {
+            WriteSource::Deferred
+        } else {
+            return;
+        };
+        self.charge
+            .hold_write(self.bytes.mutable().expect("writer storage"), source);
+    }
     #[inline]
     fn pending_fork(&self) -> bool {
         self.fork_source.is_some() && self.bytes.loaded.get().is_none()
@@ -576,9 +595,6 @@ impl SnapshotCache {
             snapshot.invalidate_tlb_epoch();
             snapshot.anonymous.shrink_hardware_cache();
         }
-    }
-    pub(super) fn has_uncommitted(&self) -> bool {
-        self.snapshot.dirty_pages.pending()
     }
     pub(super) fn code_epoch(&self) -> u64 {
         if self.snapshot.dynamic_code {

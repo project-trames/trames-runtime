@@ -51,6 +51,9 @@ pub fn take_x86_dirty(pte: &AtomicU64) -> Option<bool> {
 }
 
 pub struct DirtyPages {
+    // Software fragments and whole hardware grants are independent.
+    // A hardware-only word never touches the fragment bitmap. A mixed
+    // word drains both in slot order under the same join.
     words: Box<[AtomicU64]>,
     hardware: Box<[AtomicU64]>,
     // One bit per 64 frames. A summary word covers 4096 frames (16 MiB).
@@ -61,6 +64,12 @@ pub struct DirtyPages {
     // A later reuse of the same slot does not name the old allocation.
     round: AtomicU64,
     aliases: AtomicBool,
+    // Structural edits consult the root before allowing a slot to be
+    // reused. An empty set must not require a scan proportional to mm size.
+    present: AtomicBool,
+    // Retained borrows can keep valid work after a successful publication.
+    // A failed provider, in contrast, must be retried before a new admission.
+    retry: AtomicBool,
 }
 
 impl DirtyPages {
@@ -74,6 +83,8 @@ impl DirtyPages {
             stamp: AtomicU64::new(0),
             round: AtomicU64::new(0),
             aliases: AtomicBool::new(false),
+            present: AtomicBool::new(false),
+            retry: AtomicBool::new(false),
         }
     }
     /// A conservative grant may outlive its mapping. Software fastmem
@@ -105,13 +116,31 @@ impl DirtyPages {
     pub fn word_count(&self) -> usize {
         self.words.len()
     }
+    pub fn retry_required(&self) -> bool {
+        self.retry.load(Relaxed)
+    }
     pub fn pending(&self) -> bool {
-        let index = if self.summary.is_empty() {
-            &self.words
-        } else {
-            &self.summary
-        };
-        index.iter().any(|word| word.load(Relaxed) != 0)
+        self.present.load(Relaxed)
+    }
+    /// Called after a provider failure with the hardware actors stopped.
+    /// A second address of an already published allocation may follow the failed
+    /// page. Do not replay it. Software fragments remain independently live.
+    pub fn retire_published(&self, mut published: impl FnMut(usize) -> bool) {
+        for (word, hardware) in self.hardware.iter().enumerate() {
+            let bits = hardware.load(Relaxed);
+            let mut check = bits;
+            let mut keep = bits;
+            while check != 0 {
+                let index = check.trailing_zeros() as usize;
+                if published(word * 64 + index) {
+                    keep &= !(1 << index);
+                }
+                check &= check - 1;
+            }
+            if keep != bits {
+                hardware.store(keep, Relaxed);
+            }
+        }
     }
     pub fn stamp(&self) -> u64 {
         self.stamp.load(Relaxed)
@@ -135,7 +164,7 @@ impl DirtyPages {
         self.aliases.load(Relaxed)
     }
     #[inline]
-    pub fn contains(&self, frame: usize) -> bool {
+    pub fn has_fragments(&self, frame: usize) -> bool {
         self.words[frame / 64].load(Relaxed) & (1 << (frame % 64)) != 0
     }
     #[inline]
@@ -144,6 +173,9 @@ impl DirtyPages {
     }
     #[inline]
     fn first(&self, index: usize) {
+        if !self.present.load(Relaxed) {
+            self.present.store(true, Relaxed);
+        }
         if !self.summary.is_empty() {
             self.summary[index / 64].fetch_or(1 << (index % 64), Relaxed);
         }
@@ -181,8 +213,9 @@ impl DirtyPages {
     /// Re-arm validated grants without walking the pages in each word.
     #[inline]
     pub fn arm_word(&self, index: usize, bits: u64) {
-        self.hardware[index].fetch_or(bits, Relaxed);
-        self.mark_word(index, bits);
+        if bits != 0 && self.hardware[index].fetch_or(bits, Relaxed) == 0 {
+            self.first(index);
+        }
     }
 
     /// The full join already excludes writers to this mm's bitmap. Unlike
@@ -191,15 +224,29 @@ impl DirtyPages {
     pub fn arm_joined(&self, frame: usize) {
         let index = frame / 64;
         let bit = 1 << (frame % 64);
-        let hardware = &self.hardware[index];
-        hardware.store(hardware.load(Relaxed) | bit, Relaxed);
-        let word = &self.words[index];
+        let word = &self.hardware[index];
         let old = word.load(Relaxed);
         word.store(old | bit, Relaxed);
+        if old == 0 && !self.present.load(Relaxed) {
+            self.present.store(true, Relaxed);
+        }
         if old == 0 && !self.summary.is_empty() {
             let summary = &self.summary[index / 64];
             summary.store(summary.load(Relaxed) | 1 << (index % 64), Relaxed);
         }
+    }
+
+    /// End an idle round without walking a bitmap, retaining a writer
+    /// reference or visiting a page. Full joins exclude all writers.
+    pub fn finish_empty(&self) -> bool {
+        if self.pending() {
+            return false;
+        }
+        if self.stamp() != 0 {
+            self.set_stamp(0);
+        }
+        self.finish_round();
+        true
     }
 
     /// Consume in ascending frame order. On error, retain the failed page
@@ -211,8 +258,10 @@ impl DirtyPages {
         retain: bool,
         mut publish: impl FnMut(usize, bool) -> Result<(), E>,
     ) -> Result<(), E> {
-        let conservative = self.stamp() != 0;
-        if conservative {
+        if self.finish_empty() {
+            return Ok(());
+        }
+        if self.stamp() != 0 {
             self.set_stamp(0);
         }
         if self.summary.is_empty() {
@@ -240,6 +289,16 @@ impl DirtyPages {
                 }
             }
         }
+        if !retain {
+            self.present.store(false, Relaxed);
+        }
+        self.finish_round();
+        Ok(())
+    }
+    fn finish_round(&self) {
+        if self.retry_required() {
+            self.retry.store(false, Relaxed);
+        }
         // An error exits before this point. Keep the unvisited suffix
         // observable on retry. Even a retained join drained all hardware.
         let ambiguous = self.may_alias();
@@ -250,7 +309,6 @@ impl DirtyPages {
         if round != 0 {
             self.round.store(round.wrapping_add(1).max(1), Relaxed);
         }
-        Ok(())
     }
     #[inline]
     fn commit_word<E>(
@@ -260,20 +318,21 @@ impl DirtyPages {
         publish: &mut impl FnMut(usize, bool) -> Result<(), E>,
     ) -> Result<(), E> {
         let word = &self.words[index];
-        let mut pending = word.load(Relaxed);
+        let fragments = word.load(Relaxed);
+        let hardware = &self.hardware[index];
+        let armed = hardware.load(Relaxed);
+        let mut pending = fragments | armed;
         if pending == 0 {
             return Ok(());
         }
         // Hardware actors have joined even for retirement. Clear only the
         // successfully published prefix, once per word on either outcome.
-        let hardware = &self.hardware[index];
-        let armed = hardware.load(Relaxed);
         let finish = |remaining| {
             if armed != 0 {
                 hardware.store(armed & remaining, Relaxed);
             }
-            if !retain {
-                word.store(remaining, Relaxed);
+            if !retain && fragments != 0 {
+                word.store(fragments & remaining, Relaxed);
             }
         };
         while pending != 0 {
@@ -281,6 +340,7 @@ impl DirtyPages {
             if let Err(error) = publish(index * 64 + offset, armed & (1 << offset) != 0) {
                 // A retry may also harvest a different set of PTEs.
                 self.require_coalescing();
+                self.retry.store(true, Relaxed);
                 finish(pending);
                 return Err(error);
             }
@@ -463,8 +523,43 @@ mod tests {
                 Ok::<_, ()>(())
             })
             .unwrap();
-        assert_eq!(calls, [1, 4096]);
+        // 4096 only had a hardware grant. Once harvested, it has no
+        // software fragments to revisit even under a retained borrow.
+        assert_eq!(calls, [1]);
         assert!(!journal.pending());
+    }
+    #[test]
+    fn hardware_retirement_preserves_independent_fragments_after_a_fault() {
+        for last in [67, 8194] {
+            let journal = DirtyPages::new(last + 1);
+            journal.arm(1);
+            journal.arm_joined(63);
+            journal.arm(64);
+            journal.arm_joined(last);
+            journal.mark(last, false);
+            assert!(!journal.has_fragments(1));
+            assert!(journal.has_fragments(last));
+            assert_eq!(
+                journal.commit(false, |root, _| if root == 63 { Err(5) } else { Ok(()) }),
+                Err(5)
+            );
+            assert!(journal.retry_required());
+            journal.retire_published(|root| root == 64 || root == last);
+            journal.mark(1, false);
+            let mut calls = Vec::new();
+            journal
+                .commit(false, |root, armed| {
+                    calls.push((root, armed, journal.has_fragments(root)));
+                    Ok::<_, ()>(())
+                })
+                .unwrap();
+            assert_eq!(
+                calls,
+                [(1, false, true), (63, true, false), (last, false, true)]
+            );
+            assert!(!journal.retry_required());
+            assert!(!journal.pending());
+        }
     }
     #[test]
     fn first_writers_share_a_summary_word_without_lost_pages() {

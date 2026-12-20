@@ -345,11 +345,7 @@ impl Memory {
     fn reclaim_clean_mappings(&mut self, group: &MemoryCgroup) -> bool {
         // The source checkpoint already committed all returned workers. An
         // external View/byte pin keeps its real physical lease independently.
-        if self
-            .parallel_cache
-            .as_ref()
-            .is_some_and(|cache| cache.has_uncommitted())
-        {
+        if self.has_uncommitted() {
             return false;
         }
         let _stall = CgroupMemoryTarget::pressure_task().map(|task| task.stall());

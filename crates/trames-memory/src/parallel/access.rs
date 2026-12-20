@@ -563,6 +563,7 @@ impl View {
             self.mm().mark_private_writes();
         }
         if len != 0 && frame.root_frame != usize::MAX {
+            frame.hold_write();
             self.snapshot
                 .dirty_pages
                 .mark(frame.root_frame, state.is_exclusive());
@@ -571,7 +572,7 @@ impl View {
     #[inline]
     pub(super) fn native_write_published(&self, frame: &Frame) -> bool {
         !frame.permissions.execute
-            && frame.bytes.dirty.load(Ordering::Relaxed) == u64::MAX
+            && frame.bytes.dirty() == u64::MAX
             && frame
                 .bytes
                 .mutable()
@@ -579,7 +580,7 @@ impl View {
             && if frame.root_frame == usize::MAX {
                 self.mm().private_writes_pending()
             } else {
-                self.snapshot.dirty_pages.contains(frame.root_frame)
+                self.snapshot.dirty_pages.has_fragments(frame.root_frame)
             }
     }
     pub(super) fn load_frame(&self, frame: &Frame, address: u64) -> Result<(), MemoryError> {
@@ -1347,7 +1348,7 @@ impl CpuMemory for View {
             }
             let frame = self.frame(address, Access::Read)?;
             if frame.proc_anonymous.load(Ordering::Relaxed)
-                || frame.bytes.private_source && frame.bytes.dirty.load(Ordering::Relaxed) != 0
+                || frame.bytes.private_source && frame.bytes.dirty() != 0
             {
                 self.ensure_resident(frame, address)?;
                 self.read_fragment(frame, (address % PAGE_SIZE) as usize, out)?;

@@ -628,6 +628,10 @@ impl Clone for Backed {
     }
 }
 impl Backed {
+    pub(super) fn mapped_address(&self) -> u64 {
+        debug_assert!(!self.template);
+        self.base
+    }
     fn new(object: Arc<dyn PageBacking>, shared: bool, base: u64) -> Self {
         Self {
             object,
@@ -1175,6 +1179,7 @@ impl Memory {
         if !reaper && self.locks.overlaps(address, end) {
             return Err(MemoryError::InvalidRange);
         }
+        self.flush_before_edit()?;
         if let Some(faults) = &self.userfaults {
             faults.remove(address, end, false, None);
         }
@@ -1266,6 +1271,7 @@ impl Memory {
             return Err(MemoryError::Overlap(new));
         }
         let source = source.object.clone();
+        self.flush_before_edit()?;
         let origins = self
             .region_layout
             .read()
@@ -1315,6 +1321,7 @@ impl Memory {
             self.check_mapping_boundary(new)?;
             self.check_mapping_boundary(new + new_len)?;
         }
+        self.flush_before_edit()?;
         let origins = self
             .region_layout
             .read()

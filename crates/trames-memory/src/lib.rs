@@ -137,6 +137,7 @@ mod root;
 mod slots;
 mod user_copy;
 mod vma_policy;
+mod writeback;
 use alloc::{collections::BTreeMap, collections::BTreeSet, sync::Arc};
 use backing::Backed;
 pub use backing::{
@@ -456,6 +457,9 @@ pub struct Memory {
     mm_close_resources: BTreeMap<u64, Arc<dyn SyncResource>>,
     mapping_cleanup: Option<Arc<mapping_cleanup::Cleanup>>,
     cpu_borrow_safe: bool,
+    // One root-slot dirty set per admitted mapping generation. Dropping a
+    // translation cache cannot forgive a hardware or provider obligation.
+    writes: Option<Arc<trames_execution::memory::dirty::DirtyPages>>,
     parallel_cache: Option<parallel::SnapshotCache>,
     layout_publication: Option<Arc<layout::Publication>>,
     layout_cold_revision: Option<u64>,
@@ -638,6 +642,7 @@ impl Memory {
             mm_close_resources: BTreeMap::new(),
             mapping_cleanup: None,
             cpu_borrow_safe: true,
+            writes: None,
             parallel_cache: None,
             layout_publication: None,
             layout_cold_revision: None,
@@ -1047,6 +1052,7 @@ impl Memory {
         let len = end - address;
         self.check_mapping_boundary(address)?;
         self.check_mapping_boundary(end)?;
+        self.flush_before_edit()?;
         self.attachments.remove(address, end);
         self.vma_policy.remove(address, end);
         self.locks.remove(address, end);
@@ -1333,6 +1339,7 @@ impl Memory {
             }
         }
         self.admit_protection(address, end, permissions)?;
+        self.flush_before_edit()?;
         let guards: Vec<_> = if permissions != Permissions::NONE
             && self
                 .region_layout

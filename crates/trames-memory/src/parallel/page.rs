@@ -158,9 +158,11 @@ pub struct MutablePage {
     bytes: UnsafeCell<Bytes>,
     // Keep cold hardware binding metadata between the scalar read path
     // and the contended region mask without padding every page.
-    pub(super) hardware_writers: Published<alloc::sync::Arc<crate::hardware_writes::PageWriters>>,
+    pub(crate) hardware_writers: Published<alloc::sync::Arc<crate::hardware_writes::PageWriters>>,
     reservations: Published<Box<ReservationRows>>,
-    reservation_written: AtomicU64,
+    // Pending 64-byte writes belong to the physical bytes, including
+    // aliases held by another address space or a previous executor.
+    pub(crate) dirty: AtomicU64,
     pub(crate) version: AtomicU64,
     // Cached file bytes retain their original physical charge owner.
     pub(crate) cgroup: crate::charge_cell::Cell<
@@ -178,6 +180,9 @@ struct Observation {
 }
 
 struct ReservationRows {
+    // Only software exclusive monitors use row overrides. Unmonitored
+    // physical pages have no row and pay no per-page bitmap for it.
+    written: AtomicU64,
     // A losing constructor must never overwrite a live monitor's base.
     // Publish it with the winning table, then reset under all regions.
     base: AtomicU64,
@@ -1069,7 +1074,7 @@ impl MutablePage {
             reservations: Published::new(),
             cgroup: Default::default(),
             cgroup_ready: AtomicBool::new(false),
-            reservation_written: AtomicU64::new(0),
+            dirty: AtomicU64::new(0),
             monitored_regions: AtomicU64::new(0),
         }
     }
@@ -1749,6 +1754,7 @@ impl<'a> Guard<'a> {
             // acquire. Disjoint initialization cannot monitor their bytes.
             self.page().unmonitored.store(false, Ordering::Relaxed);
             Box::new(ReservationRows {
+                written: AtomicU64::new(0),
                 base: AtomicU64::new(self.page().version.load(Ordering::Relaxed)),
                 values: core::array::from_fn(|_| UnsafeCell::new([0; 4])),
                 overrides: core::array::from_fn(|_| UnsafeCell::new(0)),
@@ -1761,7 +1767,7 @@ impl<'a> Guard<'a> {
                 .monitored_regions
                 .fetch_or(bit, Ordering::Relaxed);
         }
-        if self.page().reservation_written.load(Ordering::Relaxed) & (1 << region) == 0 {
+        if rows.written.load(Ordering::Relaxed) & (1 << region) == 0 {
             return rows.base.load(Ordering::Relaxed).wrapping_add(external);
         }
         // SAFETY: this region's ownership also protects its reservation row and
@@ -1796,9 +1802,9 @@ impl<'a> Guard<'a> {
         };
         if offset == 0 && len == PAGE {
             rows.base.store(version, Ordering::Relaxed);
-            self.page().reservation_written.store(0, Ordering::Relaxed);
+            rows.written.store(0, Ordering::Relaxed);
         } else {
-            let active = self.page().reservation_written.load(Ordering::Relaxed);
+            let active = rows.written.load(Ordering::Relaxed);
             let base = rows.base.load(Ordering::Relaxed);
             let mut added = 0;
             for region in offset / REGION..=(offset + len - 1) / REGION {
@@ -1843,13 +1849,9 @@ impl<'a> Guard<'a> {
             }
             if added != 0 {
                 if self.is_exclusive() {
-                    self.page()
-                        .reservation_written
-                        .store(active | added, Ordering::Relaxed);
+                    rows.written.store(active | added, Ordering::Relaxed);
                 } else {
-                    self.page()
-                        .reservation_written
-                        .fetch_or(added, Ordering::Relaxed);
+                    rows.written.fetch_or(added, Ordering::Relaxed);
                 }
             }
         }

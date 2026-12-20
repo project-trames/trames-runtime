@@ -121,6 +121,7 @@ impl Memory {
         if !self.parallel_views_quiescent() {
             return Err(MemoryError::InvalidRange);
         }
+        self.flush_before_edit()?;
         self.materialize_descriptors(base, PAGE_SIZE as usize);
         let frame = self.frame(base).unwrap();
         let page = self.frames[frame].as_mut().unwrap();

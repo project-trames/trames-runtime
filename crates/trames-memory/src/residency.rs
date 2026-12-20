@@ -313,16 +313,89 @@ pub(super) struct Charge {
     state: AtomicResidency,
     ownership: Cell<Ownership>,
     major: AtomicBool,
+    // Only an exceptional write needs a retained buffer in ownership.
+    // The kind is published before marking the root slot and reset only
+    // at a full join. Ordinary shared pages never enter the quota guard.
+    write: core::sync::atomic::AtomicU8,
 }
 #[derive(Clone, Default)]
 struct Ownership {
+    // An indirect writer or COW fault temporarily owns bytes which cannot
+    // yet be reached through the backing. Never inherited by another mm.
+    written: Option<Arc<crate::SharedPage>>,
     physical: Option<Arc<crate::cgroup_memory::PhysicalCharge>>,
-    native: Option<(Arc<crate::cgroup_memory::NativeCharge>, usize)>,
-    // Virtual addresses are page aligned. Keep MAP_PRIVATE in the low
-    // bit so the existing cache link still occupies two words.
-    cache: Option<(Arc<crate::cgroup_memory::SharedCharge>, u64)>,
+    link: Link,
 }
+
+// A charge can refer to an anonymous extent or a page-cache alias. They
+// cannot be live together. This leaves room for a temporary write loan
+// without growing the original per-page accounting record.
+type CacheLink = (Arc<crate::cgroup_memory::SharedCharge>, u64);
+#[derive(Clone, Default)]
+enum Link {
+    #[default]
+    None,
+    Native(Arc<crate::cgroup_memory::NativeCharge>, usize),
+    // Virtual addresses are aligned. Preserve MAP_PRIVATE in the low bit.
+    Cache(CacheLink),
+}
+impl Link {
+    fn cache(&self) -> Option<&CacheLink> {
+        match self {
+            Self::Cache(link) => Some(link),
+            _ => None,
+        }
+    }
+    fn native(&self) -> (Arc<crate::cgroup_memory::NativeCharge>, usize) {
+        let Self::Native(owner, offset) = self else {
+            unreachable!("native charge must retain its extent")
+        };
+        (owner.clone(), *offset)
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum WriteSource {
+    // 0 is the original page, with no extra reference.
+    Deferred = 1,
+    Copy = 2,
+    Split = 3,
+}
+
 impl Charge {
+    pub(super) fn hold_write(&self, bytes: &Arc<crate::SharedPage>, source: WriteSource) {
+        if self.write.load(Ordering::Relaxed) != 0 {
+            return;
+        }
+        self.ownership.edit(|o| {
+            let current = o.written.get_or_insert_with(|| bytes.clone());
+            debug_assert!(Arc::ptr_eq(current, bytes));
+            self.write.store(source as u8, Ordering::Relaxed);
+        });
+    }
+    #[inline]
+    pub(super) fn written(&self) -> Option<(WriteSource, Arc<crate::SharedPage>)> {
+        if self.write.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        self.ownership.read(|o| {
+            let bytes = o.written.as_ref()?;
+            let kind = match self.write.load(Ordering::Relaxed) {
+                1 => WriteSource::Deferred,
+                2 => WriteSource::Copy,
+                3 => WriteSource::Split,
+                _ => unreachable!("write source is live"),
+            };
+            Some((kind, bytes.clone()))
+        })
+    }
+    pub(super) fn release_write(&self) {
+        drop(self.ownership.edit(|o| {
+            self.write.store(0, Ordering::Relaxed);
+            o.written.take()
+        }));
+    }
+
     pub(super) fn fresh(&self) -> Arc<Self> {
         Self::new(&self.account)
     }
@@ -350,6 +423,7 @@ impl Charge {
             state: AtomicResidency::new(Residency::ABSENT),
             ownership: Default::default(),
             major: AtomicBool::new(false),
+            write: Default::default(),
         })
     }
     /// A fresh fork charge has no concurrent consumers until task publication.
@@ -379,7 +453,7 @@ impl Charge {
                         state,
                         Residency::RESIDENT | Residency::STORED | Residency::FORK_SHARED
                     )
-                    && owner.cache.is_none();
+                    && owner.link.cache().is_none();
                 (state, cow, cow && owner.physical.is_none())
             });
             let ticket = state
@@ -393,7 +467,10 @@ impl Charge {
                 if needs_root {
                     owner.physical = root.take();
                 }
-                owner.clone()
+                Ownership {
+                    written: None,
+                    ..owner.clone()
+                }
             }) else {
                 continue;
             };
@@ -407,6 +484,7 @@ impl Charge {
                 state: AtomicResidency::new(state),
                 ownership: Cell::new(owner),
                 major: AtomicBool::new(fork.is_none() && old.major.load(Ordering::Relaxed)),
+                write: Default::default(),
             };
             // From here Charge::drop owns the RSS refund, including when
             // allocating the Arc fails and drops the unboxed charge.
@@ -429,7 +507,7 @@ impl Charge {
     /// Called only after all child RSS admissions and fork policies succeeded.
     pub(super) fn commit_fork(&self) {
         self.ownership.edit(|owner| {
-            if owner.cache.is_none()
+            if owner.link.cache().is_none()
                 && owner.physical.is_some()
                 && self.state.load() == Residency::RESIDENT
             {
@@ -446,10 +524,11 @@ impl Charge {
             account: account.clone(),
             state: AtomicResidency::new(Residency::NATIVE),
             ownership: Cell::new(Ownership {
-                native: Some((native.clone(), offset)),
+                link: Link::Native(native.clone(), offset),
                 ..Default::default()
             }),
             major: AtomicBool::new(false),
+            write: Default::default(),
         })
     }
     pub(super) fn promote_native(&self) -> Result<(), MemoryError> {
@@ -466,10 +545,10 @@ impl Charge {
     }
     fn transfer_native(&self, promote: bool) -> Result<(), MemoryError> {
         let permit = self.ownership.claim()?;
-        let Some((native, offset)) = self.ownership.read(|owner| {
-            (self.state.load() == Residency::NATIVE)
-                .then(|| owner.native.clone().expect("native allocation owner"))
-        }) else {
+        let Some((native, offset)) = self
+            .ownership
+            .read(|owner| (self.state.load() == Residency::NATIVE).then(|| owner.link.native()))
+        else {
             // A concurrent fork can materialize an untouched extent as
             // ABSENT between the optimistic read and this admission.
             drop(permit);
@@ -487,7 +566,7 @@ impl Charge {
         let mut physical = native.materialize(offset, lease);
         let (old, extent, live) = self.ownership.edit(|owner| {
             let live = self.state.load() == Residency::NATIVE;
-            let extent = owner.native.take();
+            let extent = core::mem::take(&mut owner.link);
             let old = core::mem::replace(&mut owner.physical, physical.take());
             if live {
                 self.state.store(if resident {
@@ -579,7 +658,7 @@ impl Charge {
     pub(super) fn relocate_cache(&self, base: u64) {
         debug_assert!(base.is_multiple_of(PAGE_SIZE));
         let stale = self.ownership.edit(|owner| {
-            let Some((_, alias)) = &mut owner.cache else {
+            let Link::Cache((_, alias)) = &mut owner.link else {
                 return false;
             };
             *alias = base | (*alias & 1);
@@ -596,11 +675,12 @@ impl Charge {
         base: u64,
     ) {
         debug_assert!(base.is_multiple_of(PAGE_SIZE));
-        let mut next = Some((cache, base | u64::from(private)));
+        let next = Link::Cache((cache, base | u64::from(private)));
         let old = self.ownership.edit(|owner| {
-            let prev = core::mem::replace(&mut owner.cache, next.take());
+            debug_assert!(!matches!(owner.link, Link::Native(..)));
+            let prev = core::mem::replace(&mut owner.link, next);
             let old = if self.resident() {
-                let physical = owner.cache.as_ref().unwrap().0.existing();
+                let physical = owner.link.cache().unwrap().0.existing();
                 core::mem::replace(&mut owner.physical, physical)
             } else {
                 None
@@ -626,8 +706,8 @@ impl Charge {
     ) {
         let (old, released, base) = self.ownership.edit(|owner| {
             let Some((_, mapping)) = owner
-                .cache
-                .as_ref()
+                .link
+                .cache()
                 .filter(|(original, _)| Arc::ptr_eq(original, cache))
             else {
                 return (None, false, None);
@@ -710,7 +790,7 @@ impl Charge {
                         .physical
                         .as_ref()
                         .is_some_and(|p| Arc::strong_count(p) > 1);
-                (action, owner.cache.clone(), shared)
+                (action, owner.link.cache().cloned(), shared)
             });
             if action == Admission::Ready {
                 drop(permit);
@@ -752,8 +832,12 @@ impl Charge {
                 } else {
                     core::mem::replace(&mut owner.physical, next.take())
                 };
-                let link = if detach { owner.cache.take() } else { None };
-                let tracked = if first && owner.cache.is_some() {
+                let link = if detach {
+                    core::mem::take(&mut owner.link)
+                } else {
+                    Link::None
+                };
+                let tracked = if first && owner.link.cache().is_some() {
                     owner.physical.clone()
                 } else {
                     None
@@ -800,9 +884,7 @@ struct NativeTransfer {
 impl Rebind<'_> {
     pub(super) fn charge(&mut self, old: &Arc<Charge>) -> Result<Arc<Charge>, MemoryError> {
         if old.state.load() == Residency::NATIVE {
-            let (source, offset) = old
-                .ownership
-                .read(|o| o.native.clone().expect("native owner"));
+            let (source, offset) = old.ownership.read(|o| o.link.native());
             return self.subpage(&source, offset);
         }
         if Arc::ptr_eq(&old.account, self.account) {
@@ -944,9 +1026,7 @@ impl Memory {
         // Quiescence alone does not imply publication. Drain the old
         // backend before staging RSS or detaching any mapping. A provider
         // error leaves both the old policy and the unpaid suffix in place.
-        if self.parallel_cache.is_some() {
-            self.commit_parallel()?;
-        }
+        self.flush_before_edit()?;
         let same = Arc::ptr_eq(&account, &self.account);
         if same && !native && !account.has_native() {
             // A control which only prevents future grants does not touch

@@ -360,22 +360,6 @@ impl Memory {
             self.revision = self.revision.wrapping_add(1);
         }
     }
-
-    /// Workers journal mapped writes before the next original-mm commit. Aliases
-    /// of the same file page share the physical frame's dirty fragments.
-    pub(crate) fn worker_dirty_backing(&self, base: u64) -> Option<bool> {
-        let snapshot = &self.parallel_cache.as_ref()?.snapshot;
-        let frame = snapshot.explicit(base)?;
-
-        (frame.bytes.dirty.load(Ordering::Relaxed) != 0
-            || snapshot.dirty_pages.armed(frame.root_frame)
-            || frame
-                .bytes
-                .mutable()
-                .and_then(|page| page.hardware_writers.get())
-                .is_some_and(|writers| writers.pending()))
-        .then_some(frame.bytes.private_source)
-    }
 }
 
 impl Memory {
@@ -388,7 +372,9 @@ impl Memory {
         if let Some(memory) = &self.shared {
             return memory.borrow().current_parallel_view();
         }
-        if self.mapping_cleanup_pending() {
+        if self.mapping_cleanup_pending()
+            || self.writes.as_ref().is_some_and(|j| j.retry_required())
+        {
             return None;
         }
         let cache = self.parallel_cache.as_ref()?;
@@ -529,6 +515,15 @@ impl Memory {
         if !self.reap_mapping_cleanup().ok()? {
             return None;
         }
+        // Never refresh or replace a projection over failed writes. A
+        // projection cannot report the provider error to its caller. Leave
+        // those effects with the original mm for an explicit joined retry.
+        if self.writes.as_ref().is_some_and(|j| {
+            j.retry_required()
+                || (j.pending() && self.parallel_cache.is_none() && !self.has_parallel_users())
+        }) {
+            return None;
+        }
         // Standalone View users may have no session read waker. A joined
         // retry services their pending descriptors through the same path.
         if !self.has_parallel_users() {
@@ -638,9 +633,17 @@ impl Memory {
             self.parallel_cache = Some(cache);
             return Some(view);
         }
+        if self
+            .writes
+            .as_ref()
+            .is_some_and(|j| j.pending() && j.word_count() < self.frames.len().div_ceil(64))
+        {
+            // Never retire a live writer's slot bitmap to admit a larger mapping.
+            return None;
+        }
         if self.parallel_cache.as_ref().is_some_and(|cache| {
             Arc::strong_count(&cache.snapshot) == 1
-                && Arc::strong_count(&cache.snapshot.dirty_pages) == 1
+                && Arc::strong_count(&cache.snapshot.dirty_pages) == 2
         }) {
             return self.update_parallel_snapshot(registry, backing_revision, publication);
         }
@@ -720,21 +723,7 @@ impl Memory {
             locks: self.locks.clone(),
             code_revision: self.code_revision,
             source,
-            // Backing-epoch refreshes can retain the same ConcurrentPages in
-            // earlier views. Keep their publication tracker in that domain too.
-            // Mapping changes require joined workers and get a fresh tracker.
-            dirty_pages: old
-                .as_ref()
-                .filter(|c| {
-                    c.snapshot.code_revision == self.code_revision
-                        && c.snapshot.identity == self.identity
-                        && self.parallel_mappings.is_empty()
-                        && !self.parallel_anonymous_dirty
-                })
-                .map_or_else(
-                    || Arc::new(DirtyPages::new(self.frames.len())),
-                    |c| c.snapshot.dirty_pages.clone(),
-                ),
+            dirty_pages: self.write_set()?,
             frames,
             code_epoch: registry.code_epoch.clone(),
             users: Generation::new(&self.parallel_users),
@@ -770,7 +759,7 @@ impl Memory {
     /// source pages already contain the writes; only legacy/custom backings copy
     /// dirty fragments through the provider's write method.
     pub fn commit_parallel(&mut self) -> Result<(), MemoryError> {
-        self.commit_parallel_state(false)
+        self.publish_writes(false)
     }
     /// Publish a retired task's writes while guarded external borrows remain.
     /// No private execution actor may run: the unsafe private-epoch admission
@@ -778,182 +767,51 @@ impl Memory {
     /// mm's dirty-word journal until every retained generation returns; a later
     /// borrower can write another frame while a provider is publishing this one.
     pub fn commit_retired_parallel(&mut self) -> Result<(), MemoryError> {
-        self.commit_parallel_state(true)?;
+        self.publish_writes(true)?;
         if self.parallel_views_quiescent() {
-            self.commit_parallel_state(false)?;
+            self.publish_writes(false)?;
         }
         Ok(())
     }
-    pub(super) fn commit_parallel_state(&mut self, retain_dirty: bool) -> Result<(), MemoryError> {
-        if let Some(shared) = &self.shared {
-            return shared.borrow_mut().commit_parallel_state(retain_dirty);
-        }
-        self.publish_private_writes();
-        let Some(mut cache) = self.parallel_cache.take() else {
-            self.release_layout_publication();
-            return Ok(());
+    // Projections observe the result of an original page write. They are
+    // disposable. The original mapping supplies the bytes and provider.
+    pub(crate) fn observe_page_write(&mut self, root: usize, split: bool) {
+        let Some(frame) = self
+            .parallel_cache
+            .as_ref()
+            .and_then(|c| c.snapshot.frames.get(root))
+        else {
+            return;
         };
-        let result = {
-            // Allocate only for actual dirty observations in an ambiguous
-            // grant set. A single set of distinct writers needs no index.
-            let mut published = trames_shared::collections::HashSet::default();
-            let mut joined = JoinedWrites::default();
-            let journal = &cache.snapshot.dirty_pages;
-            // Harvest before draining anything. A provider failure leaves
-            // even the unvisited suffix journaled after the CPU bits clear.
-            let mut coalesce = journal.may_alias();
-            if let Some(state) = &self.mm.state {
-                let conservative = journal.stamp() != 0;
-                let aliases = state.harvest_hardware_writes(&mut |va| {
-                    coalesce |= conservative;
-                    let frame = cache.snapshot.explicit(va).expect("mapped write");
-                    debug_assert!(frame.hardware_writer_versions && frame.permissions.write);
-                    if retain_dirty {
-                        journal.arm(frame.root_frame);
-                    } else {
-                        journal.arm_joined(frame.root_frame);
-                    }
-                });
-                coalesce |= aliases;
-            }
-            journal.commit(retain_dirty, |root, armed| {
-                let frame = cache.snapshot.frames.get(root).expect("dirty mapped frame");
-                debug_assert!(frame.permissions.write);
-                let mut dirty = frame.bytes.dirty.swap(0, Ordering::Relaxed);
-                // Another mm may already have taken the physical mask.
-                if armed && (!coalesce || published.insert(frame.bytes.identity)) {
-                    dirty = u64::MAX;
-                }
-                if dirty == 0 {
-                    return Ok(());
-                }
-                if frame.direct {
-                    let page = self.frames[frame.root_frame]
-                        .as_mut()
-                        .expect("mapped shared bytes");
-                    if frame.fork_source.is_some() {
-                        if let Some(split) = frame.bytes.loaded.get() {
-                            // The sole hardware actor installed this byte
-                            // owner on its first write. Keep that allocation,
-                            // including subsequent stores in the same slice.
-                            if !page.bytes.shared().is_some_and(|p| Arc::ptr_eq(p, split)) {
-                                page.bytes = Arc::new(PageBytes::Concurrent(split.clone()));
-                                self.parallel_mappings.insert(frame.base);
-                            }
-                        }
-                    }
-                    assert!(
-                        direct_matches(page, frame),
-                        "mapping changes require joined commit"
-                    );
-                    if let Some(backing) = page.backing.as_ref().filter(|b| b.shared) {
-                        // Dirty byte ranges still drive persistence/version
-                        // hooks; the backing already owns these exact bytes.
-                        while dirty != 0 {
-                            let first = dirty.trailing_zeros() as usize;
-                            let count = (dirty >> first).trailing_ones() as usize;
-                            if let Err(error) = backing.object.publish_joined_write(
-                                first * 64,
-                                count * 64,
-                                &mut joined,
-                            ) {
-                                frame.bytes.dirty.fetch_or(dirty, Ordering::Relaxed);
-                                return Err(error);
-                            }
-                            dirty &= if count == 64 {
-                                0
-                            } else {
-                                !(((1u64 << count) - 1) << first)
-                            };
-                        }
-                    }
-                    // The bytes are already authoritative. Only publish the
-                    // coordinator's instruction/data generations here.
-                    page.data_revision = page.data_revision.wrapping_add(1);
-                    self.revision = self.revision.wrapping_add(1);
-                    if page.permissions.execute {
-                        page.instruction_revision = self.code_revision.wrapping_add(1);
-                        self.advance_code_revision();
-                    }
-                } else {
-                    let guard = frame
-                        .bytes
-                        .mutable()
-                        .expect("dirty writable page")
-                        .lock(0, PAGE_SIZE as usize);
-                    while dirty != 0 {
-                        let first = dirty.trailing_zeros() as usize;
-                        let count = (dirty >> first).trailing_ones() as usize;
-                        if let Err(error) = guard.with_read(first * 64, count * 64, |bytes| {
-                            self.write(frame.base + (first * 64) as u64, bytes)
-                        }) {
-                            frame.bytes.dirty.fetch_or(dirty, Ordering::Relaxed);
-                            return Err(error);
-                        }
-                        // Coalesce adjacent dirty fragments without writing through
-                        // a clean hole or overwriting another backing alias's bytes.
-                        if count == 64 {
-                            dirty = 0;
-                        } else {
-                            dirty &= !(((1u64 << count) - 1) << first);
-                        }
-                    }
-                }
-                let page = self.frames[frame.root_frame]
+        let page = self.frames[root].as_ref().unwrap();
+        if split
+            || page.instruction_revision != frame.code_revision
+            || (!frame.direct
+                && page
+                    .backing
                     .as_ref()
-                    .expect("committed page");
-                if page.instruction_revision != frame.code_revision
-                    || (!frame.direct
-                        && page
-                            .backing
-                            .as_ref()
-                            .is_some_and(|b| !b.shared && b.private_copy))
-                {
-                    self.parallel_mappings.insert(frame.base);
-                }
-                frame
-                    .native_retryable
-                    .store(page.native_retryable(), Ordering::Relaxed);
-                frame
-                    .native_one_shot
-                    .store(page.native_one_shot(), Ordering::Relaxed);
-                frame.native_live_private.store(
-                    page.backing
-                        .as_ref()
-                        .is_some_and(|b| !b.shared && !b.private_copy && !frame.direct),
-                    Ordering::Relaxed,
-                );
-                frame
-                    .data_revision
-                    .store(page.data_revision, Ordering::Relaxed);
-                frame.backing_version.store(
-                    page.backing.as_ref().map_or(0, |b| b.object.version()),
-                    Ordering::Relaxed,
-                );
-                Ok(())
-            })
-        };
-        // Frame generations are rebuilt after kernel writes. Keep data-only
-        // worker rounds cheap when there was no coordinator mutation.
-        cache.source_revision = self.revision;
-        // Retain the captured backing epoch: writes through another mapping
-        // may require refreshing an undetached private file view next round.
-        if cache.snapshot.code_revision != self.code_revision
-            || !self.parallel_mappings.is_empty()
-            || self.parallel_anonymous_dirty
+                    .is_some_and(|b| !b.shared && b.private_copy))
         {
-            cache.source_revision = self.revision.wrapping_sub(1);
+            self.parallel_mappings.insert(frame.base);
         }
-        self.parallel_cache = Some(cache);
-        // Do not unblock the writer before publishing every dirty fragment.
-        // Retained guarded generations can write again until their last View
-        // returns; their root publication survives a partial retirement commit.
-        if result.is_ok() {
-            self.release_layout_publication();
-        }
-        result
+        frame.refresh_content_metadata(page);
     }
-    pub(super) fn release_layout_publication(&mut self) {
+    pub(crate) fn observe_join(&mut self) {
+        if let Some(cache) = &mut self.parallel_cache {
+            // Preserve the backing epoch so a peer still invalidates stale
+            // private file translations. Layout/code edits require a refresh.
+            cache.source_revision = if cache.snapshot.code_revision != self.code_revision
+                || !self.parallel_mappings.is_empty()
+                || self.parallel_anonymous_dirty
+                || !self.parallel_dirty.is_empty()
+            {
+                self.revision.wrapping_sub(1)
+            } else {
+                self.revision
+            };
+        }
+    }
+    pub(crate) fn release_layout_publication(&mut self) {
         if !self.has_parallel_users()
             && self
                 .layout_publication

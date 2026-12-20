@@ -25,7 +25,7 @@ fn unmonitored_data_writes_keep_dirty_bytes_without_a_version_rmw() {
     let after = frame.bytes.instruction_revision();
     assert_eq!(after, before);
     assert_eq!(v.read_array::<8>(BASE), Ok(127u64.to_le_bytes()));
-    assert_ne!(frame.bytes.dirty.load(Ordering::Relaxed), 0);
+    assert_ne!(frame.bytes.dirty(), 0);
     // Public native slice writes retain the existing SharedPage version API.
     frame
         .bytes

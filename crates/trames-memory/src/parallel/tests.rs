@@ -416,6 +416,16 @@ fn commit_coalesces_dirty_runs_and_preserves_clean_backing_alias_holes() {
     drop(view);
     object.fail_once.store(true, Ordering::Relaxed);
     assert_eq!(memory.commit_parallel(), Err(MemoryError::BackingIo(5)));
+    assert!(memory.current_parallel_view().is_none());
+    assert!(memory.parallel_view(&mut registry).is_none());
+    let _file = memory.userfaultfd(true);
+    assert!(memory.parallel_cache.is_none());
+    // A replacement projection must not copy the old bytes over a
+    // failed temporary writer. Only an explicit retry can report I/O.
+    assert!(memory.parallel_view(&mut Registry::default()).is_none());
+    assert!(memory.parallel_cache.is_none());
+    object.fail_once.store(true, Ordering::Relaxed);
+    assert_eq!(memory.commit_parallel(), Err(MemoryError::BackingIo(5)));
     memory.commit_parallel().unwrap();
     assert_eq!(memory.read_u64(0x1020).unwrap(), 42);
     // The dispatched wrapper can retire while a blocked, undispatched

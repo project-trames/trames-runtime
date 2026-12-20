@@ -371,11 +371,7 @@ impl Memory {
         if self.has_parallel_users() {
             return 0;
         }
-        if self
-            .parallel_cache
-            .as_ref()
-            .is_some_and(|cache| cache.snapshot.dirty_pages.pending())
-        {
+        if self.has_uncommitted() {
             return 0;
         }
         let generation = backing::private_invalidation_revision();
@@ -593,6 +589,7 @@ impl Memory {
             // page identity or exclusive-monitor generation.
             debug_assert!(!snapshot.dirty_pages.pending());
             snapshot.dirty_pages = Arc::new(snapshot.dirty_pages.resized(self.frames.len()));
+            self.writes = Some(snapshot.dirty_pages.clone());
         }
         // Remove the whole changed set before adding it: munmap may have reused
         // a stable root-frame slot at a different virtual address.

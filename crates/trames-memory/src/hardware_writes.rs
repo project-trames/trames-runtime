@@ -311,11 +311,26 @@ impl HardwareWrites {
             }
         }
 
+        // The physical writer observes this mm's grants even for a scalar
+        // publish or an accepted prefix followed by a stale token.
+        let old = self.batch.clock.publication.with(|p| {
+            if p.journal.as_ptr() == Arc::as_ptr(journal) {
+                return None;
+            }
+            Some(core::mem::replace(
+                p,
+                Publication {
+                    journal: Arc::downgrade(journal),
+                    replay: None,
+                },
+            ))
+        });
+        drop(old);
         // Validate the exact token/frame pairs before caching root slots.
         // Keep accepted prefixes armed if a later token is stale.
         let mut words = Vec::<(usize, u64)>::new();
         for token in self.bindings.values().filter(|t| t.writers.is_some()) {
-            memory.arm_hardware_write(token)?;
+            memory.arm_hardware_write(token, self.has_write_aliases())?;
             if pack {
                 let word = token.root / 64;
                 let bit = 1 << (token.root % 64);
@@ -363,7 +378,7 @@ impl HardwareWrites {
                     for va in &batch.added {
                         if let Some(token) = self.bindings.get(va).filter(|t| t.writers.is_some()) {
                             memory
-                                .arm_hardware_write(token)
+                                .arm_hardware_write(token, self.has_write_aliases())
                                 .inspect_err(|_| journal.require_coalescing())?;
                         }
                     }

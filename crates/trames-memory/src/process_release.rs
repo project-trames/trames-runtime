@@ -22,7 +22,9 @@ impl Memory {
         // Committed snapshots and read exports retain real bytes. Revoke them
         // before reporting completion; a separately accepted external pin still
         // owns its own lease, just as a Linux pinned page does.
+        self.flush_before_edit()?;
         drop(self.parallel_cache.take());
+        drop(self.writes.take());
         let regions = self.regions();
         for (base, end, _) in regions {
             self.discard_for_reaper(base, end - base)?;
