@@ -545,6 +545,22 @@ impl Charge {
         self.account.targets.push(base);
         self.account.reclaim_epoch.fetch_add(1, Ordering::Release);
     }
+    /// Commit an address change without acquiring a second cache lease.
+    /// A racing invalidation either sees the new base under this same
+    /// ownership guard, or has already marked this ticket for republication.
+    pub(super) fn relocate_cache(&self, base: u64) {
+        debug_assert!(base.is_multiple_of(PAGE_SIZE));
+        let stale = self.ownership.edit(|owner| {
+            let Some((_, alias)) = &mut owner.cache else {
+                return false;
+            };
+            *alias = base | (*alias & 1);
+            self.evicted()
+        });
+        if stale {
+            self.publish_eviction(base);
+        }
+    }
     pub(super) fn attach_cache(
         &self,
         cache: Arc<crate::cgroup_memory::SharedCharge>,

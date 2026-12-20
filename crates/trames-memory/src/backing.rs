@@ -565,10 +565,13 @@ impl MappedResidents {
             let next = Arc::downgrade(charge);
             match owners {
                 Members::Empty => *owners = Members::One(next),
+                // Permission changes, relocation and later promotion reuse
+                // the existing mapping ticket, not an extra resident alias.
+                Members::One(first) if first.ptr_eq(&next) => {}
                 Members::One(first) if first.strong_count() == 0 => *first = next,
                 Members::One(first) => *owners = Members::Several(vec![first.clone(), next]),
                 Members::Several(items) => {
-                    items.retain(|w| w.strong_count() != 0);
+                    items.retain(|w| w.strong_count() != 0 && !w.ptr_eq(&next));
                     items.push(next);
                 }
             }
@@ -634,6 +637,12 @@ impl Backed {
             base,
             private_generation: 0,
             refault: Default::default(),
+        }
+    }
+    fn provider(object: Arc<dyn PageBacking>, shared: bool, base: u64) -> Self {
+        Self {
+            template: true,
+            ..Self::new(object, shared, base)
         }
     }
     pub(super) fn try_resolve(&mut self, base: u64) -> Result<(), MemoryError> {
@@ -916,34 +925,6 @@ impl Memory {
                 .and_then(|p| p.backing.as_ref())
                 .is_none_or(|b| b.object.dumpable())
     }
-    fn install_provider(
-        &mut self,
-        start: u64,
-        end: u64,
-        source: Arc<dyn PageBacking>,
-        shared: bool,
-        mapping: Option<u64>,
-    ) {
-        let mut template = Backed::new(source, shared, start);
-        template.template = true;
-        self.anonymous.update_templates(start, end, |_, r| {
-            let page = &mut r.page;
-            page.backing = Some(template.clone());
-            if let Some(id) = mapping {
-                page.mapping = id;
-            }
-        });
-        for (&at, &i) in self.pages.range(start..end) {
-            let page = self.frames[i].as_mut().unwrap();
-            let mut backing = template.clone();
-            backing.resolve(at);
-            page.backing = Some(backing);
-            if let Some(id) = mapping {
-                page.mapping = id;
-            }
-            page.register_backing();
-        }
-    }
     pub fn map_backed(
         &mut self,
         address: u64,
@@ -1053,24 +1034,38 @@ impl Memory {
         if fixed {
             self.unmap_inner(address, end)?;
         }
-        self.install_anonymous(address, end, permissions)?;
-        self.publish_layout(|layout| layout.origins.insert(address, mapping));
-        if objects.len() == 1 && len > PAGE_SIZE {
-            self.install_provider(address, end, objects[0].clone(), shared_mapping, None);
-        } else {
-            self.materialize_descriptors(address, len as usize);
-            let zero = Arc::new(PageBytes::Zero);
-            for (i, object) in objects.into_iter().enumerate() {
-                let frame = self.pages[&(address + i as u64 * PAGE_SIZE)];
-                let page = self.frames[frame].as_mut().expect("mapped page");
-                page.bytes = zero.clone();
-                page.backing = Some(Backed::new(
-                    object,
-                    shared_mapping,
-                    address + i as u64 * PAGE_SIZE,
-                ));
-                page.register_backing();
-            }
+        let linear = objects.len() == 1 && len > PAGE_SIZE;
+        self.publish_vma(
+            address,
+            end,
+            permissions,
+            |layout| layout.origins.insert(address, mapping),
+            |mm| {
+                if linear {
+                    let mut page = mm.anonymous_page(permissions);
+                    page.backing = Some(Backed::provider(
+                        objects[0].clone(),
+                        shared_mapping,
+                        address,
+                    ));
+                    mm.anonymous.insert(address, end, page, &mm.account);
+                    mm.note_anonymous_change(address, end);
+                } else {
+                    // A non-linear source already supplies the actual page
+                    // objects. Install each mapping once, with a fresh ticket.
+                    let zero = Arc::new(PageBytes::Zero);
+                    for (i, object) in objects.into_iter().enumerate() {
+                        let base = address + i as u64 * PAGE_SIZE;
+                        let mut page = mm.mapping_page(permissions, zero.clone());
+                        page.backing = Some(Backed::new(object, shared_mapping, base));
+                        page.register_backing();
+                        mm.insert_owned_page(base, page);
+                    }
+                }
+            },
+        );
+        if linear {
+            self.project_small_mapping(address, len);
         }
         self.refresh_mapping_mmu(address, len);
         self.invalidate_translations();
@@ -1380,6 +1375,14 @@ impl Memory {
         self.vma_policy.extend(policy);
         Ok(())
     }
+    fn install_moved_page(&mut self, base: u64, mut page: Page) {
+        if let Some(backing) = &mut page.backing {
+            backing.base = base;
+        }
+        page.register_backing();
+        page.instruction_revision = self.code_revision;
+        self.insert_owned_page(base, page);
+    }
     fn remap_inner(
         &mut self,
         old: u64,
@@ -1417,20 +1420,6 @@ impl Memory {
         if new_len > old_len && !self.mapping_expandable(old) {
             return Err(MemoryError::BackingIo(14));
         }
-        // A hardware VMA can move its sparse residents without promoting
-        // every touched page of this process to a software frame descriptor.
-        // The live writer (or the joined owner) excludes new fault installs.
-        let sparse_private = self
-            .parallel_cache
-            .as_ref()
-            .is_some_and(parallel::SnapshotCache::hardware)
-            && self.pages.range(old..old_end).next().is_none()
-            && self.anonymous.overlapping(old, old_end).all(|(_, r)| {
-                r.template.page.backing.is_none() && !r.template.page.permissions.execute
-            });
-        if !sparse_private {
-            self.adopt_anonymous();
-        }
         let first = self
             .page_for_access_unchecked(old)
             .ok_or(MemoryError::Unmapped(old))?
@@ -1465,7 +1454,12 @@ impl Memory {
                 return Err(MemoryError::Overlap(new));
             }
             self.admit_move(old, old_end, new, new_end, first.permissions)?;
-            let relocated = sparse_private
+            // A VMA can contain a mixture of explicit and sparse pages.
+            // Transfer just the covered owners. No other VMA is a party
+            // to this move, and hidden holes need no zero descriptors.
+            let relocated = self
+                .anonymous
+                .overlaps(old, old_end)
                 .then(|| {
                     self.anonymous.relocated_store(
                         old,
@@ -1484,39 +1478,49 @@ impl Memory {
             if fixed {
                 self.unmap_inner(new, new_end)?;
             }
-            // One range replaces the VMA; only reached pages move individually.
-            self.install_anonymous(new, new_end, first.permissions)?;
-            if let Some(b) = &first.backing {
-                self.install_provider(
-                    new,
-                    new_end,
-                    b.object.clone(),
-                    b.shared,
-                    Some(first.mapping),
-                );
-            } else {
-                self.anonymous.update_templates(new, new_end, |end, r| {
-                    if let Some(store) = &relocated {
-                        debug_assert_eq!(end, new_end);
-                        r.store = store.clone();
-                    }
-                    r.page.mapping = first.mapping;
-                });
-            }
-            for (base, mut page) in pages {
-                page.instruction_revision = self.code_revision;
-                self.anonymous.remove(base, base + PAGE_SIZE);
-                if let Some(backing) = &mut page.backing {
-                    backing.base = base;
+            if old != new && first.backing.is_some() {
+                if let Some(store) = &relocated {
+                    store.relocate_cache_links();
                 }
-                page.register_backing();
-                self.insert_owned_page(base, page);
             }
-            // Small mappings may already have materialized zero descriptors.
-            for (_, &i) in self.pages.range(new..new_end) {
-                self.frames[i].as_mut().unwrap().mapping = first.mapping;
-            }
-            self.parallel_anonymous_dirty = true;
+            self.publish_vma(
+                new,
+                new_end,
+                first.permissions,
+                |_| {},
+                |mm| {
+                    // The explicit index is ordered. Install templates only
+                    // for intervening spans, never one placeholder per page.
+                    let mut template = None;
+                    let mut gap = |mm: &mut Self, start, end| {
+                        if start == end {
+                            return;
+                        }
+                        let range = template.get_or_insert_with(|| {
+                            let mut page = mm.anonymous_page(first.permissions);
+                            page.mapping = first.mapping;
+                            page.backing = first
+                                .backing
+                                .as_ref()
+                                .map(|b| Backed::provider(b.object.clone(), b.shared, new));
+                            let store = relocated
+                                .clone()
+                                .unwrap_or_else(|| anonymous::Store::new(mm.account.clone()));
+                            Arc::new(anonymous::Template::new(page, store))
+                        });
+                        mm.anonymous.insert_template(start, end, range.clone());
+                    };
+                    let mut start = new;
+                    for (base, page) in pages {
+                        gap(mm, start, base);
+                        mm.install_moved_page(base, page);
+                        start = base + PAGE_SIZE;
+                    }
+                    gap(mm, start, new_end);
+                    mm.note_anonymous_change(new, new_end);
+                },
+            );
+            self.project_small_mapping(new, new_len);
             self.refresh_mapping_mmu(new, new_len);
             self.invalidate_translations();
             return Ok(());
@@ -1579,22 +1583,22 @@ impl Memory {
         if fixed && old != new {
             self.unmap_inner(new, new_end)?;
         }
-        self.install_anonymous(new, new_end, permissions)?;
-        self.materialize_descriptors(new, new_len as usize);
-        self.cpu_borrow_safe &= pages.iter().all(|p| {
-            p.backing
-                .as_ref()
-                .is_none_or(|b| b.object.cpu_borrow_safe())
-        });
-        for (i, mut page) in pages.into_iter().take(count).enumerate() {
-            if let Some(backing) = &mut page.backing {
-                backing.base = new + i as u64 * PAGE_SIZE;
-            }
-            page.register_backing();
-            page.instruction_revision = self.code_revision;
-            let frame = self.pages[&(new + i as u64 * PAGE_SIZE)];
-            self.frames[frame] = Some(page);
-        }
+        self.publish_vma(
+            new,
+            new_end,
+            permissions,
+            |_| {},
+            |mm| {
+                mm.cpu_borrow_safe &= pages.iter().all(|p| {
+                    p.backing
+                        .as_ref()
+                        .is_none_or(|b| b.object.cpu_borrow_safe())
+                });
+                for (i, page) in pages.into_iter().take(count).enumerate() {
+                    mm.install_moved_page(new + i as u64 * PAGE_SIZE, page);
+                }
+            },
+        );
         self.refresh_mapping_mmu(new, new_len);
         self.invalidate_translations();
         Ok(())

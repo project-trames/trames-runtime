@@ -224,9 +224,6 @@ struct Page {
     parallel_dirty: bool,
 }
 
-// Small VMAs already receive direct descriptors at installation, even
-// when a linear file provider is available.
-const DIRECT_MAPPING_BYTES: u64 = 64 * 1024;
 const TRANSLATION_SLOTS: usize = 256;
 /// Single-level direct-mapped page TLB: guest tag, stable frame ID, and an
 /// optional hardware-protected CPU page address. Local mapping/COW mutations
@@ -1038,7 +1035,8 @@ impl Memory {
         let end = Self::mapping_end(address, len)?;
         self.admit_region(address, end, Some(permissions), None)?;
         self.unmap_inner(address, end)?;
-        self.install_anonymous(address, end, permissions)
+        self.publish_anonymous(address, end, permissions, |_| {});
+        Ok(())
     }
 
     /// Linux munmap permits holes; validate the range before removing mapped pages.
@@ -1151,14 +1149,6 @@ impl Memory {
             return Err(MemoryError::Overlap(address));
         }
         self.admit_region(address, end, Some(permissions), None)?;
-        self.install_anonymous(address, end, permissions)
-    }
-    fn install_anonymous(
-        &mut self,
-        address: u64,
-        end: u64,
-        permissions: Permissions,
-    ) -> Result<(), MemoryError> {
         self.publish_anonymous(address, end, permissions, |_| {});
         Ok(())
     }
@@ -1169,33 +1159,34 @@ impl Memory {
         permissions: Permissions,
         origin: impl FnOnce(&mut region_layout::RegionLayout),
     ) {
+        self.publish_vma(address, end, permissions, origin, |mm| {
+            mm.anonymous
+                .insert(address, end, mm.anonymous_page(permissions), &mm.account);
+            mm.note_anonymous_change(address, end);
+        });
         let len = end - address;
+        if self.project_small_mapping(address, len) {
+            self.refresh_mapping_mmu(address, len);
+        }
+    }
+
+    // Finish the template before publishing the range. No eager software
+    // projection or provisional zero page may hide a transferred owner.
+    fn publish_vma(
+        &mut self,
+        address: u64,
+        end: u64,
+        permissions: Permissions,
+        origin: impl FnOnce(&mut region_layout::RegionLayout),
+        install: impl FnOnce(&mut Self),
+    ) {
         self.invalidate_proc_reads(address, end);
         self.advance_code_revision();
+        install(self);
         self.publish_layout(|layout| {
             layout.replace(address, end, Some(permissions));
             origin(layout);
         });
-        self.anonymous.insert(
-            address,
-            end,
-            self.anonymous_page(permissions),
-            &self.account,
-        );
-        self.note_anonymous_change(address, end);
-        // A hardware mm installs even a one-page VMA on demand. Creating
-        // software descriptors here would also force its next permission
-        // change through the explicit-frame join. Initial loader mappings and
-        // software CPUs retain their original compact direct indexing.
-        if len <= DIRECT_MAPPING_BYTES
-            && !self
-                .parallel_cache
-                .as_ref()
-                .is_some_and(parallel::SnapshotCache::hardware)
-        {
-            self.materialize_descriptors(address, len as usize);
-            self.refresh_mapping_mmu(address, len);
-        }
         self.revision = self.revision.wrapping_add(1);
         self.invalidate_translations();
     }

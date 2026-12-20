@@ -477,54 +477,118 @@ fn one_eviction_inspects_only_its_alias_in_a_populated_address_space() {
     }
 }
 
+struct File(Arc<Vec<Arc<CachePage>>>, usize);
+impl PageBacking for File {
+    fn refault_extent(&self) -> Option<(u64, u64)> {
+        Some((self.0[0].identity, self.1 as u64 * PAGE_SIZE))
+    }
+    fn linear_mapping(&self) -> bool {
+        true
+    }
+    fn reclaimed(&self, _: &MemoryCgroup) -> bool {
+        true
+    }
+    fn mapped_residents(&self) -> Option<&MappedResidents> {
+        Some(&self.0[self.1].owners)
+    }
+    fn shared_page(&self) -> Option<Arc<SharedPage>> {
+        self.0[self.1].shared_page()
+    }
+    fn parallel_key(&self) -> Option<(u64, u64)> {
+        self.0[self.1].parallel_key()
+    }
+    fn check(&self, _: u64) -> Result<(), MemoryError> {
+        Ok(())
+    }
+    fn read(&self, off: usize, out: &mut [u8]) -> Result<(), MemoryError> {
+        self.0[self.1].read(off, out)
+    }
+    fn write(&self, off: usize, bytes: &[u8]) -> Result<(), MemoryError> {
+        self.0[self.1].write(off, bytes)
+    }
+    fn version(&self) -> u64 {
+        0
+    }
+    fn writable(&self) -> bool {
+        true
+    }
+    fn sync(&self) -> Result<(), MemoryError> {
+        Ok(())
+    }
+    fn next_page(&self, n: u64) -> Result<Arc<dyn PageBacking>, MemoryError> {
+        let i = self.1 + n as usize;
+        if i >= self.0.len() {
+            return Err(MemoryError::InvalidRange);
+        }
+        Ok(Arc::new(Self(self.0.clone(), i)))
+    }
+}
+
+#[test]
+fn sparse_remap_keeps_file_offsets_and_one_cache_link_per_alias() {
+    let n = 32;
+    let p = PAGE_SIZE;
+    let size = n * p;
+    let dest = 1 << 32;
+    for shared in [false, true] {
+        let raw: Arc<Vec<_>> = Arc::new(
+            (0..n + 8)
+                .map(|i| {
+                    let page = CachePage::new();
+                    page.write(0, &[i as u8]).unwrap();
+                    page
+                })
+                .collect(),
+        );
+        let source = || Arc::new(File(raw.clone(), 4)) as Arc<dyn PageBacking>;
+        let mut mm = Memory::unprojected(1 << 24);
+        mm.map_linear(BASE, size, source(), shared, Permissions::RW, false)
+            .unwrap();
+        assert_eq!(mm.read_array::<1>(BASE + 7 * p).unwrap(), [11]);
+        assert_eq!(mm.read_array::<1>(BASE + 9 * p).unwrap(), [13]);
+        mm.protect(BASE, size, Permissions::R).unwrap();
+        assert_eq!(mm.read_array::<1>(BASE + 9 * p).unwrap(), [13]);
+        assert_eq!(raw[13].owners.resident_count(), 1);
+        mm.map(dest, p, Permissions::RW).unwrap();
+        assert_eq!(
+            mm.remap(BASE, size, dest, size, false),
+            Err(MemoryError::Overlap(dest))
+        );
+        assert_eq!(mm.read_array::<1>(BASE + 7 * p).unwrap(), [11]);
+        mm.remap(BASE, size, dest, size, true).unwrap();
+        assert!(mm.pages.is_empty());
+        mm.map(BASE, size, Permissions::RW).unwrap();
+        // No access to the moved page before eviction may be required
+        // to make the new target visible to reclaim.
+        raw[11].owners.invalidate_evicted_cache();
+        assert_eq!(mm.account.targets.take_addresses(), [dest + 7 * p]);
+        assert_eq!(mm.read_array::<1>(BASE + 7 * p).unwrap(), [0]);
+        assert_eq!(mm.read_array::<1>(dest + 7 * p).unwrap(), [11]);
+        assert_eq!(mm.read_array::<1>(dest + 9 * p).unwrap(), [13]);
+        assert_eq!(raw[13].owners.resident_count(), 1);
+        let alias = dest * 2;
+        mm.map_linear(alias, size, source(), shared, Permissions::R, false)
+            .unwrap();
+        assert_eq!(mm.read_array::<1>(alias + 9 * p).unwrap(), [13]);
+        assert_eq!(raw[13].owners.resident_count(), 2);
+        let third = dest * 3;
+        mm.remap(dest + 9 * p, p, third, p, false).unwrap();
+        assert_eq!(mm.read_array::<1>(third).unwrap(), [13]);
+        assert_eq!(raw[13].owners.resident_count(), 2);
+        mm.protect(third, p, Permissions::RW).unwrap();
+        mm.write_array(third, [97]).unwrap();
+        assert_eq!(
+            mm.read_array::<1>(alias + 9 * p).unwrap(),
+            if shared { [97] } else { [13] }
+        );
+        assert_eq!(raw[13].owners.resident_count(), if shared { 2 } else { 1 });
+        drop(mm);
+        assert_eq!(raw[13].owners.resident_count(), 0);
+    }
+}
+
 #[test]
 fn evicted_linear_extents_refault_with_original_offsets_and_isolate_cow() {
-    struct File(Arc<Vec<Arc<CachePage>>>, usize);
-    impl PageBacking for File {
-        fn refault_extent(&self) -> Option<(u64, u64)> {
-            Some((self.0[0].identity, self.1 as u64 * PAGE_SIZE))
-        }
-        fn linear_mapping(&self) -> bool {
-            true
-        }
-        fn reclaimed(&self, _: &MemoryCgroup) -> bool {
-            true
-        }
-        fn mapped_residents(&self) -> Option<&MappedResidents> {
-            Some(&self.0[self.1].owners)
-        }
-        fn shared_page(&self) -> Option<Arc<SharedPage>> {
-            self.0[self.1].shared_page()
-        }
-        fn parallel_key(&self) -> Option<(u64, u64)> {
-            self.0[self.1].parallel_key()
-        }
-        fn check(&self, _: u64) -> Result<(), MemoryError> {
-            Ok(())
-        }
-        fn read(&self, off: usize, out: &mut [u8]) -> Result<(), MemoryError> {
-            self.0[self.1].read(off, out)
-        }
-        fn write(&self, off: usize, bytes: &[u8]) -> Result<(), MemoryError> {
-            self.0[self.1].write(off, bytes)
-        }
-        fn version(&self) -> u64 {
-            0
-        }
-        fn writable(&self) -> bool {
-            true
-        }
-        fn sync(&self) -> Result<(), MemoryError> {
-            Ok(())
-        }
-        fn next_page(&self, n: u64) -> Result<Arc<dyn PageBacking>, MemoryError> {
-            let i = self.1 + n as usize;
-            if i >= self.0.len() {
-                return Err(MemoryError::InvalidRange);
-            }
-            Ok(Arc::new(Self(self.0.clone(), i)))
-        }
-    }
     let group = MemoryCgroup::new(None);
     let target = Arc::new(CgroupMemoryTarget::default());
     let _scope = target.scope();

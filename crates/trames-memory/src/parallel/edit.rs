@@ -698,10 +698,15 @@ mod tests {
         memory
             .map(BASE - PAGE_SIZE, PAGE_SIZE, Permissions::RW)
             .unwrap();
+        // A short VMA is sparse even before initial admission. Use a real
+        // original-mm write to exercise the explicit-page exclusion.
+        memory.write_array(BASE - PAGE_SIZE, [37]).unwrap();
+        assert!(memory.pages.contains_key(&(BASE - PAGE_SIZE)));
         let view = memory.parallel_view(&mut registry).unwrap();
         assert!(memory
             .edit_anonymous_live(BASE - PAGE_SIZE, PAGE_SIZE, AnonymousEdit::Discard)
             .is_none());
+        assert_eq!(view.read_array::<1>(BASE - PAGE_SIZE).unwrap(), [37]);
         // Force an original destructive edit while a prior generation survives.
         memory.unmap(BASE, PAGE_SIZE).unwrap();
         let next = memory.parallel_view(&mut registry).unwrap();

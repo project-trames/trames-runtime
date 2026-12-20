@@ -471,6 +471,15 @@ impl Store {
         }
         Ok(())
     }
+    /// The destination is still private to the move. It includes only
+    /// previously instantiated descriptors within the retained length.
+    pub(super) fn relocate_cache_links(&self) {
+        for shard in self.snapshots(0, ADDRESS_LIMIT) {
+            for (&base, resident) in shard.pages.iter() {
+                resident.charge.relocate_cache(base);
+            }
+        }
+    }
     pub fn native_contains(&self, address: u64) -> bool {
         self.native
             && self
@@ -844,26 +853,6 @@ impl Anonymous {
         let old = self.ranges.remove(&base).unwrap();
         self.executable -= usize::from(old.template.page.permissions.execute);
         old
-    }
-    // Provider setup and remap change only the template or backing store.
-    pub(super) fn update_templates(
-        &mut self,
-        start: u64,
-        end: u64,
-        mut apply: impl FnMut(u64, &mut Template),
-    ) {
-        let entries: Vec<_> = self
-            .ranges
-            .range(start..end)
-            .map(|(&base, _)| base)
-            .collect();
-        for base in entries {
-            let mut range = self.take(base);
-            let exec = range.template.page.permissions.execute;
-            apply(range.end, Arc::make_mut(&mut range.template));
-            debug_assert_eq!(exec, range.template.page.permissions.execute);
-            self.put(base, range);
-        }
     }
     pub fn containing(&self, address: u64) -> Option<(u64, &Range)> {
         covering(&self.ranges, address)
@@ -1241,8 +1230,11 @@ impl Memory {
         merged
     }
     pub(super) fn anonymous_page(&self, permissions: Permissions) -> Page {
+        self.mapping_page(permissions, Arc::new(PageBytes::Zero))
+    }
+    pub(super) fn mapping_page(&self, permissions: Permissions, bytes: Arc<PageBytes>) -> Page {
         Page {
-            bytes: Arc::new(PageBytes::Zero),
+            bytes,
             charge: Charge::new(&self.account),
             permissions,
             instruction_revision: self.code_revision,

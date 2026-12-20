@@ -642,7 +642,7 @@ fn twenty_native_cpus_share_one_mm_and_deduplicate_atomic_counter_faults() {
 #[test]
 #[ignore = "requires real Linux/amd64 KVM"]
 fn active_peer_shootdowns_preserve_gprs_and_sse_without_full_handoffs() {
-    use std::sync::{mpsc, Barrier};
+    use std::sync::mpsc;
     use trames_memory::AnonymousEdit;
     const LIVE: u64 = 0x2_0000_0000;
     // No guest data access in the loop. Edits target a different large mapping;
@@ -659,15 +659,25 @@ fn active_peer_shootdowns_preserve_gprs_and_sse_without_full_handoffs() {
     let space = view.mm().execution_state::<SharedSpace>().unwrap();
     let mut controller = Executor::new().unwrap();
     controller.synchronize(&view).unwrap();
+    // A cold instruction #PF can consume the first quantum. Its saved RF is
+    // valid until retry, so it is not a steady-state PAUSE/JMP canary. Install
+    // the shared code PTE before starting the unrelated data shootdowns.
+    controller
+        .map_page(
+            &mut view,
+            CODE,
+            Access::Execute,
+            &X86_64UserState::for_exec(CODE, 0x7fff_ffff_e000),
+        )
+        .unwrap();
+    assert!(space.tables.lock(CODE).satisfies(CODE, Access::Execute));
     let workers = std::thread::available_parallelism().unwrap().get().min(32);
-    let barrier = Arc::new(Barrier::new(workers + 1));
     let (send, receive) = mpsc::channel();
     let mut timings = Vec::new();
     std::thread::scope(|scope| {
         let mut readers = Vec::new();
         for worker in 0..workers {
             let mut view = view.clone();
-            let barrier = barrier.clone();
             let send = send.clone();
             readers.push(scope.spawn(move || {
                 let mut e = Executor::new().unwrap();
@@ -690,14 +700,20 @@ fn active_peer_shootdowns_preserve_gprs_and_sse_without_full_handoffs() {
                 for (i, byte) in state.fp.0[160..416].iter_mut().enumerate() {
                     *byte = (i + worker) as u8;
                 }
+                let mut expected = state.clone();
                 assert!(matches!(
                     e.run(&mut state, &mut view, Duration::from_millis(2)),
                     Outcome::Yield { .. }
                 ));
-                let expected = state.clone();
+                assert_eq!(e.shadow_faults, 0);
+                assert!([CODE, CODE + 2].contains(&state.regs.rip));
+                expected.regs.rip = state.regs.rip;
+                assert_eq!(state, expected, "initial PAUSE/JMP canaries");
                 let captures = e.machine.captures;
-                send.send(e.interrupt.clone()).unwrap();
-                barrier.wait();
+                let (release, ready) = mpsc::channel();
+                send.send((e.interrupt.clone(), release)).unwrap();
+                drop(send);
+                ready.recv().unwrap();
                 let result = e.run(&mut state, &mut view, Duration::from_secs(10));
                 assert!(matches!(result, Outcome::Yield { .. }), "{result:?}");
                 assert_eq!(
@@ -705,15 +721,23 @@ fn active_peer_shootdowns_preserve_gprs_and_sse_without_full_handoffs() {
                     1,
                     "only final scheduler handoff exports a full context"
                 );
-                state.regs.rip = expected.regs.rip; // PAUSE/JMP has two valid interruption PCs
+                assert_eq!(e.shadow_faults, 0);
+                assert!([CODE, CODE + 2].contains(&state.regs.rip));
+                expected.regs.rip = state.regs.rip;
                 assert_eq!(state, expected, "GPR/flags/x87/16 XMM/TLS canaries");
                 e.interrupt
                     .tlb_kicks
                     .load(std::sync::atomic::Ordering::Relaxed)
             }));
         }
-        let interrupts: Vec<_> = (0..workers).map(|_| receive.recv().unwrap()).collect();
-        barrier.wait();
+        // A failed setup assertion must close the channel and release its
+        // waiting siblings instead of leaving them stuck at the barrier.
+        drop(send);
+        let (interrupts, releases): (Vec<_>, Vec<_>) = receive.into_iter().unzip();
+        assert_eq!(interrupts.len(), workers);
+        for release in releases {
+            release.send(()).unwrap();
+        }
         for round in 0..96 {
             let deadline = Instant::now() + Duration::from_secs(5);
             while !interrupts.iter().all(|i| i.requests.running()) {

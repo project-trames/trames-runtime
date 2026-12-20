@@ -107,6 +107,14 @@ impl Targets {
         });
         // Drop an unused allocation outside the short object gate.
     }
+    #[cfg(test)]
+    pub(crate) fn take_addresses(&self) -> Vec<u64> {
+        let mut addresses = Vec::new();
+        self.take()
+            .expect("targeted eviction")
+            .visit(|base| addresses.push(base));
+        addresses
+    }
     fn take(&self) -> Option<Pending> {
         let pending = self.0.replace(Pending::default());
         (!pending.scan).then_some(pending)

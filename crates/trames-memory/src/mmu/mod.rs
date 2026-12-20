@@ -493,7 +493,26 @@ impl Arena {
     }
 }
 
+// Eager direct indexing is a software CPU policy, independent of
+// whether a particular execution has started, yielded or dropped its cache.
+pub(super) const DIRECT_MAPPING_BYTES: u64 = 64 * 1024;
+
 impl Memory {
+    pub(super) fn project_small_mapping(&mut self, address: u64, len: u64) -> bool {
+        if self.mmu.is_none()
+            || len > DIRECT_MAPPING_BYTES
+            || self
+                .mm
+                .state
+                .as_ref()
+                .is_some_and(|backend| !backend.software_mappings())
+        {
+            return false;
+        }
+        self.materialize_descriptors(address, len as usize);
+        true
+    }
+
     pub(super) fn retire_cpu_aliases(&self) {
         if let Some(mmu) = &self.mmu {
             mmu.retire();

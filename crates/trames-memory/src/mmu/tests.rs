@@ -900,3 +900,85 @@ fn fixed_operands_reject_cached_alias_permissions_without_host_fault() {
         })
     );
 }
+
+#[test]
+fn unprojected_vmas_never_need_execution_admission_to_stay_sparse() {
+    const BASE: u64 = 1 << 32;
+    const OUT: u64 = 1 << 34;
+    let p = PAGE_SIZE;
+    for mut mm in [Memory::unprojected(1 << 24), Memory::new(1 << 24)] {
+        if mm.mmu.is_some() {
+            mm.prepare_hardware().unwrap();
+        }
+        for i in 0..256 {
+            let at = BASE + i * 32 * p;
+            mm.map(at, p * (1 + i % 20), Permissions::RW).unwrap();
+        }
+        assert_eq!(mm.pages.len(), 0);
+        assert_eq!(mm.frames.len(), 0);
+        assert_eq!(mm.resident_bytes(), 0);
+        assert!(mm.parallel_cache.is_none());
+        let mut child = mm.try_fork().unwrap();
+        child.remap(BASE, p, OUT, p, false).unwrap();
+        child.protect(OUT, p, Permissions::R).unwrap();
+        child.map(BASE, p, Permissions::RW).unwrap();
+        assert_eq!(child.pages.len(), 0);
+        assert_eq!(child.frames.len(), 0);
+        assert_eq!(child.resident_bytes(), 0);
+        assert_eq!(child.read_array::<1>(OUT), Ok([0]));
+        assert!(matches!(
+            child.write_array(OUT, [3]),
+            Err(MemoryError::Permission { .. })
+        ));
+    }
+}
+
+#[test]
+fn moving_an_explicit_or_mixed_vma_never_promotes_other_ranges() {
+    let p = PAGE_SIZE;
+    let a = 1 << 32;
+    let b = 1 << 34;
+    let c = 1 << 36;
+    for software in [false, true] {
+        let mut mm = if software {
+            Memory::default()
+        } else {
+            Memory::unprojected(1 << 24)
+        };
+        mm.map(a, 64 * p, Permissions::RW).unwrap();
+        mm.map(b, 64 * p, Permissions::RW).unwrap();
+        let mut registry = crate::parallel::Registry::default();
+        if !software {
+            registry.use_hardware();
+        }
+        let mut view = mm.parallel_view(&mut registry).unwrap();
+        if !software {
+            view.enable_hardware();
+        }
+        view.write_array(a + 23 * p, [44]).unwrap();
+        view.write_array(b + 9 * p, [77]).unwrap();
+        drop(view);
+        mm.commit_parallel().unwrap();
+        mm.write_array(a, [11]).unwrap();
+        assert!(!mm.pages.contains_key(&(b + 9 * p)));
+        assert!(mm.pages.contains_key(&a));
+        mm.remap(a, 64 * p, c, 64 * p, false).unwrap();
+        assert_eq!(mm.read_array::<1>(b + 9 * p), Ok([77]));
+        assert_eq!(mm.read_array::<1>(c), Ok([11]));
+        assert_eq!(mm.read_array::<1>(c + 23 * p), Ok([44]));
+        assert!(
+            !mm.pages.contains_key(&(b + 9 * p)),
+            "promoted unrelated resident, software={software}"
+        );
+        assert!(
+            !mm.pages.contains_key(&(c + 23 * p)),
+            "promoted moved resident, software={software}"
+        );
+        assert!(mm.pages.contains_key(&c));
+        mm.remap(c + 23 * p, p, a, p, false).unwrap();
+        assert_eq!(mm.read_array::<1>(a), Ok([44]));
+        mm.discard(a, p).unwrap();
+        assert_eq!(mm.read_array::<1>(a), Ok([0]));
+        assert_eq!(mm.read_array::<1>(b + 9 * p), Ok([77]));
+    }
+}

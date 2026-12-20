@@ -121,7 +121,7 @@ impl Memory {
         if trames_shared::memory::sparse_backing(len) {
             return true;
         }
-        if len <= DIRECT_MAPPING_BYTES {
+        if len <= mmu::DIRECT_MAPPING_BYTES {
             return false;
         }
         if let Some(shared) = &self.shared {
@@ -392,9 +392,9 @@ mod tests {
     fn physical_provider_clusters_follow_residency_in_both_directions() {
         let (free, domain, _) = setup();
         let mut mm = parent_in(&domain);
-        assert!(!mm.prefers_linear_source(DIRECT_MAPPING_BYTES));
-        assert!(mm.prefers_linear_source(DIRECT_MAPPING_BYTES + PAGE_SIZE));
-        assert!(!Memory::default().prefers_linear_source(DIRECT_MAPPING_BYTES + PAGE_SIZE));
+        assert!(!mm.prefers_linear_source(mmu::DIRECT_MAPPING_BYTES));
+        assert!(mm.prefers_linear_source(mmu::DIRECT_MAPPING_BYTES + PAGE_SIZE));
+        assert!(!Memory::default().prefers_linear_source(mmu::DIRECT_MAPPING_BYTES + PAGE_SIZE));
         assert!(Memory::default().prefers_linear_source(4 << 20));
 
         let mut registry = parallel::Registry::default();
