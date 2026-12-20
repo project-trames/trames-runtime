@@ -87,22 +87,24 @@ impl Layer {
         let Some(root) = self.current_root(&fs) else {
             return Tree::from([(b"/".to_vec(), self.at.root.clone())]);
         };
-        fs.paths
-            .iter()
-            .filter_map(|(p, n)| {
-                if !below(p, &root) {
-                    return None;
-                }
-                let relative = if p == &root {
-                    b"/".to_vec()
-                } else if root == b"/" {
-                    p.clone()
-                } else {
-                    p[root.len()..].to_vec()
-                };
-                Some((relative, n.clone()))
-            })
-            .collect()
+        if root == b"/" {
+            return fs
+                .paths
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+        }
+        let mut tree = Tree::from([(b"/".to_vec(), self.at.root.clone())]);
+        let mut prefix = root.clone();
+        prefix.push(b'/');
+        // Other Docker layers are siblings in the same backing store.
+        for (path, node) in fs.paths.range(prefix.clone()..) {
+            if !path.starts_with(&prefix) {
+                break;
+            }
+            tree.insert(path[root.len()..].to_vec(), node.clone());
+        }
+        tree
     }
     /// If the layer has no entry, indicate whether a preceding whiteout or
     /// opaque directory prevents a lookup in the remaining lower layers.
@@ -503,7 +505,27 @@ fn whiteout(n: &Node, userxattr: bool) -> bool {
         || matches!(&n.content, Content::File(data) if data.len() == 0)
             && attribute(n, b"whiteout", userxattr)
 }
-fn merge(layers: impl Iterator<Item = Tree>, userxattr: bool) -> Tree {
+// Remove only the exact dentry and its slash-delimited descendants. A
+// neighbouring name such as "dir-old" can sort before "dir/child".
+fn hide_subtree(tree: &mut Tree, path: &[u8]) {
+    if path == b"/" {
+        tree.clear();
+        return;
+    }
+    tree.remove(path);
+    let mut prefix = path.to_vec();
+    prefix.push(b'/');
+    let keys: Vec<_> = tree
+        .range(prefix.clone()..)
+        .take_while(|(key, _)| key.starts_with(&prefix))
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in keys {
+        tree.remove(&key);
+    }
+}
+
+fn merge<'a>(layers: impl Iterator<Item = &'a Tree>, userxattr: bool) -> Tree {
     let mut merged = Tree::new();
     for tree in layers {
         for (p, n) in tree {
@@ -513,11 +535,11 @@ fn merge(layers: impl Iterator<Item = Tree>, userxattr: bool) -> Tree {
                 || !matches!(nref.content, Content::Directory)
                 || attribute(&nref, b"opaque", userxattr)
             {
-                merged.retain(|key, _| !below(key, &p));
+                hide_subtree(&mut merged, p);
             }
             drop(nref);
             if !hidden {
-                merged.insert(p, n);
+                merged.insert(p.clone(), n.clone());
             }
         }
     }
@@ -1397,11 +1419,16 @@ impl Vfs {
                 self.insert(at, Content::Directory, 0o40700)?;
             }
         }
-        let lower = merge(lowers.iter().rev().map(Layer::tree), userxattr);
-        let mut merged = lower.clone();
-        if let Some(u) = &upper {
-            merged = merge([merged, u.tree()].into_iter(), userxattr);
-        }
+        // Retain each layer snapshot through inode projection. Rebuilding
+        // a complete layer for each visible path made large images quadratic
+        // and could resolve a different source after a concurrent rename.
+        let lower_trees: Vec<_> = lowers.iter().map(Layer::tree).collect();
+        let lower = merge(lower_trees.iter().rev(), userxattr);
+        let upper_tree = upper.as_ref().map(Layer::tree);
+        let merged = match &upper_tree {
+            Some(tree) => merge([&lower, tree].into_iter(), userxattr),
+            None => lower.clone(),
+        };
         let budget = upper.as_ref().unwrap_or(&lowers[0]).fs.borrow().limits;
         if merged.len() > budget.nodes {
             return Err(Errno(28));
@@ -1431,10 +1458,9 @@ impl Vfs {
             creator: creator.cloned().unwrap_or_else(|| self.credentials.clone()),
             upper_nodes: SharedCell::default(),
         });
-        let upper_nodes: BTreeSet<_> = o
-            .upper
+        let upper_nodes: BTreeSet<_> = upper_tree
             .as_ref()
-            .map(|u| u.tree().values().map(pointer).collect())
+            .map(|u| u.values().map(pointer).collect())
             .unwrap_or_default();
         let mut clones = BTreeMap::new();
         let mut paths = Tree::new();
@@ -1470,9 +1496,13 @@ impl Vfs {
                 let layer = if is_upper {
                     o.upper.as_ref()
                 } else {
-                    o.lowers
+                    lower_trees
                         .iter()
-                        .find(|l| l.tree().get(&path).is_some_and(|n| Arc::ptr_eq(n, &source)))
+                        .position(|tree| {
+                            tree.get(&path)
+                                .is_some_and(|node| Arc::ptr_eq(node, &source))
+                        })
+                        .map(|index| &o.lowers[index])
                 }
                 .ok_or(Errno(5))?;
                 let copy = Self::overlay_layer_inode(&source, inode, Some((layer, is_upper)))?;
@@ -1580,6 +1610,37 @@ mod tests {
         )
         .unwrap();
     }
+    #[test]
+    fn layer_ranges_do_not_hide_lexical_neighbours() {
+        let mut v = Vfs::default();
+        dirs(&mut v);
+        for path in [
+            b"/lower2/dir".as_slice(),
+            b"/lower2/dir/child",
+            b"/lower2/dir-old",
+            b"/lower2/dir.old",
+            b"/lower2/dir0",
+            b"/lower2-extra",
+            b"/lower2-extra/other",
+        ] {
+            v.mkdir_at(AT_FDCWD, path, 0o755).unwrap();
+        }
+        let fd = v
+            .open_at(AT_FDCWD, b"/lower/dir", O_CREAT | 2, 0o644)
+            .unwrap();
+        v.close(fd).unwrap();
+        mount(&mut v);
+        for path in [
+            b"/merged/dir-old".as_slice(),
+            b"/merged/dir.old",
+            b"/merged/dir0",
+        ] {
+            v.stat_at(AT_FDCWD, path).unwrap();
+        }
+        assert!(v.stat_at(AT_FDCWD, b"/merged/dir/child").is_err());
+        assert!(v.stat_at(AT_FDCWD, b"/merged/other").is_err());
+    }
+
     #[test]
     fn file_epoch_stat_needs_no_overlay_namespace_lock() {
         use core::time::Duration;
