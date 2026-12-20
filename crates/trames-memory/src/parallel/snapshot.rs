@@ -336,15 +336,6 @@ impl Snapshot {
             self.backings
                 .remove(base, frame.backing_domain, frame.bytes.identity);
         }
-        let count = self
-            .identities
-            .get_mut(&frame.bytes.identity)
-            .expect("indexed identity");
-        self.alias_count -= usize::from(*count == 2);
-        *count -= 1;
-        if *count == 0 {
-            self.identities.remove(&frame.bytes.identity);
-        }
         self.dynamic_code_pages -= usize::from(frame.dynamic_code);
         Some(frame)
     }
@@ -355,9 +346,6 @@ impl Snapshot {
         futex: Option<(u64, u64)>,
     ) -> Result<(), MemoryError> {
         self.publication_membership_changed();
-        let count = self.identities.entry(frame.bytes.identity).or_insert(0);
-        self.alias_count += usize::from(*count == 1);
-        *count += 1;
         self.dynamic_code_pages += usize::from(frame.dynamic_code);
         if let Some(backing) = backing {
             self.backings.insert(
@@ -552,7 +540,7 @@ impl Memory {
         registry.metrics.incremental_pages += changed.len() as u64;
         // Canonical direct bytes already include file/worker writes. Content
         // publication does not change a frame's mapping schema. Keep its slab
-        // position, alias/backing indices and hardware generation untouched.
+        // position, backing indices and hardware generation untouched.
         // Actual mapping/admission changes and executable code remain on the
         // normal replacement path; unknown providers keep full preparation.
         changed.retain(|base| {
@@ -1089,7 +1077,10 @@ mod tests {
             .unwrap();
         let mut registry = Registry::default();
         let mut view = memory.parallel_view(&mut registry).unwrap();
-        assert_ne!(view.snapshot.alias_count, 0);
+        assert_eq!(
+            view.snapshot.explicit(0x1000).unwrap().bytes.identity,
+            view.snapshot.explicit(0x3000).unwrap().bytes.identity,
+        );
         view.write_array(0x1000, [42u8]).unwrap();
         assert_eq!(view.read_array::<1>(0x3000).unwrap(), [42]);
         drop(view);
@@ -1103,7 +1094,11 @@ mod tests {
         drop(view);
         memory.unmap(0x3000, PAGE_SIZE).unwrap();
         let view = memory.parallel_view(&mut registry).unwrap();
-        assert_eq!(view.snapshot.alias_count, 0);
+        assert!(view.snapshot.explicit(0x3000).is_none());
+        assert_ne!(
+            view.snapshot.explicit(0x1000).unwrap().bytes.identity,
+            view.snapshot.explicit(0x5000).unwrap().bytes.identity,
+        );
         assert_eq!(view.read_array::<1>(0x5000).unwrap(), [88]);
         drop(view);
         assert_eq!(registry.metrics.full_rebuilds, 1);

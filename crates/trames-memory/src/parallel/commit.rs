@@ -650,8 +650,6 @@ impl Memory {
         let old = self.parallel_cache.take();
         let mut frames = crate::slots::Sparse::new();
         let source = self.pages.clone();
-        let mut identities = BTreeMap::new();
-        let mut alias_count = 0usize;
         let mut backings = snapshot::BackingIndex::default();
         for (&base, &root_frame) in &source {
             self.prepare_shared_storage(base, root_frame, registry);
@@ -666,9 +664,6 @@ impl Memory {
                 can_refault,
                 registry,
             )?;
-            let count = identities.entry(frame.bytes.identity).or_insert(0usize);
-            alias_count += usize::from(*count == 1);
-            *count += 1;
             if let Some(backing) = &page.backing {
                 backings.insert(
                     base,
@@ -710,8 +705,6 @@ impl Memory {
             external_code: self.has_external_code,
             userfaults: self.userfaults.clone(),
             async_sources: self.has_async_sources,
-            identities,
-            alias_count,
             backings,
             backing_revision,
             identity: self.identity,
@@ -791,13 +784,18 @@ impl Memory {
             return Ok(());
         };
         let result = {
+            // Allocate only for actual dirty observations in an ambiguous
+            // grant set. A single set of distinct writers needs no index.
             let mut published = trames_shared::collections::HashSet::default();
             let mut joined = JoinedWrites::default();
             let journal = &cache.snapshot.dirty_pages;
             // Harvest before draining anything. A provider failure leaves
             // even the unvisited suffix journaled after the CPU bits clear.
+            let mut coalesce = journal.may_alias();
             if let Some(state) = &self.mm.state {
-                state.harvest_hardware_writes(&mut |va| {
+                let conservative = journal.stamp() != 0;
+                let aliases = state.harvest_hardware_writes(&mut |va| {
+                    coalesce |= conservative;
                     let frame = cache.snapshot.explicit(va).expect("mapped write");
                     debug_assert!(frame.hardware_writer_versions && frame.permissions.write);
                     if retain_dirty {
@@ -806,16 +804,14 @@ impl Memory {
                         journal.arm_joined(frame.root_frame);
                     }
                 });
+                coalesce |= aliases;
             }
             journal.commit(retain_dirty, |root, armed| {
                 let frame = cache.snapshot.frames.get(root).expect("dirty mapped frame");
                 debug_assert!(frame.permissions.write);
                 let mut dirty = frame.bytes.dirty.swap(0, Ordering::Relaxed);
                 // Another mm may already have taken the physical mask.
-                // Keep the original per-allocation alias coalescing here.
-                if armed
-                    && (cache.snapshot.alias_count == 0 || published.insert(frame.bytes.identity))
-                {
+                if armed && (!coalesce || published.insert(frame.bytes.identity)) {
                     dirty = u64::MAX;
                 }
                 if dirty == 0 {

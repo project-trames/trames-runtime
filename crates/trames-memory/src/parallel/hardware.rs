@@ -467,9 +467,6 @@ impl View {
     pub(crate) fn hardware_journal(&self) -> &Arc<DirtyPages> {
         &self.snapshot.dirty_pages
     }
-    pub(crate) fn hardware_aliases(&self) -> bool {
-        self.snapshot.alias_count != 0
-    }
     pub(crate) fn arm_hardware_write(
         &self,
         token: &crate::HardwareWriteFrame,

@@ -4,7 +4,7 @@
 //! The execution join supplies ordering. Relaxed bits never publish bytes.
 extern crate alloc;
 use alloc::boxed::Box;
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 /// Inspect only registered 4 KiB writers within one 2 MiB leaf table.
 /// All hardware users have joined. A lost descriptor is conservatively
@@ -57,6 +57,10 @@ pub struct DirtyPages {
     // Small address spaces avoid this second level entirely.
     summary: Box<[AtomicU64]>,
     stamp: AtomicU64,
+    // Valid until the last hardware bit in this publication drains.
+    // A later reuse of the same slot does not name the old allocation.
+    round: AtomicU64,
+    aliases: AtomicBool,
 }
 
 impl DirtyPages {
@@ -68,8 +72,18 @@ impl DirtyPages {
             hardware: zeros(n),
             summary: zeros(if n > 64 { n.div_ceil(64) } else { 0 }),
             stamp: AtomicU64::new(0),
+            round: AtomicU64::new(0),
+            aliases: AtomicBool::new(false),
         }
     }
+    /// Conservative backends may detach a packed grant before it drains.
+    pub fn grant_round(&self) -> u64 {
+        self.round.load(Relaxed)
+    }
+    pub fn still_armed(&self, frame: usize, round: u64) -> bool {
+        self.armed(frame) && self.grant_round() == round
+    }
+
     pub fn word_count(&self) -> usize {
         self.words.len()
     }
@@ -85,7 +99,22 @@ impl DirtyPages {
         self.stamp.load(Relaxed)
     }
     pub fn set_stamp(&self, stamp: u64) {
-        self.stamp.store(stamp, Relaxed)
+        if stamp == 0 {
+            self.stamp.store(0, Relaxed);
+        } else {
+            let old = self.stamp.swap(stamp, Relaxed);
+            // Even two individually unique sets of grants may refer to
+            // the same physical page through different root slots.
+            if old != 0 && old != stamp {
+                self.require_coalescing();
+            }
+        }
+    }
+    pub fn require_coalescing(&self) {
+        self.aliases.store(true, Relaxed);
+    }
+    pub fn may_alias(&self) -> bool {
+        self.aliases.load(Relaxed)
     }
     #[inline]
     pub fn contains(&self, frame: usize) -> bool {
@@ -164,7 +193,8 @@ impl DirtyPages {
         retain: bool,
         mut publish: impl FnMut(usize, bool) -> Result<(), E>,
     ) -> Result<(), E> {
-        if self.stamp() != 0 {
+        let conservative = self.stamp() != 0;
+        if conservative {
             self.set_stamp(0);
         }
         if self.summary.is_empty() {
@@ -191,6 +221,16 @@ impl DirtyPages {
                     summary.store(0, Relaxed);
                 }
             }
+        }
+        // An error exits before this point. Keep the unvisited suffix
+        // observable on retry. Even a retained join drained all hardware.
+        let ambiguous = self.may_alias();
+        if ambiguous {
+            self.aliases.store(false, Relaxed);
+        }
+        if conservative || ambiguous {
+            self.round
+                .store(self.grant_round().wrapping_add(1), Relaxed);
         }
         Ok(())
     }
@@ -221,6 +261,8 @@ impl DirtyPages {
         while pending != 0 {
             let offset = pending.trailing_zeros() as usize;
             if let Err(error) = publish(index * 64 + offset, armed & (1 << offset) != 0) {
+                // A retry may also harvest a different set of PTEs.
+                self.require_coalescing();
                 finish(pending);
                 return Err(error);
             }
@@ -235,6 +277,32 @@ impl DirtyPages {
 mod tests {
     use super::*;
     use alloc::vec::Vec;
+
+    #[test]
+    fn detached_observation_expires_after_retry_even_if_its_slot_is_rearmed() {
+        for retain in [false, true] {
+            let journal = DirtyPages::new(128);
+            journal.arm(1);
+            journal.arm(67);
+            journal.set_stamp(11);
+            journal.set_stamp(11);
+            assert!(!journal.may_alias());
+            let round = journal.grant_round();
+            journal.set_stamp(12);
+            assert!(journal.may_alias());
+            let failed =
+                journal.commit(retain, |root, _| if root == 67 { Err(()) } else { Ok(()) });
+            assert!(failed.is_err());
+            assert!(journal.may_alias());
+            assert!(!journal.still_armed(1, round));
+            assert!(journal.still_armed(67, round));
+            journal.commit(retain, |_, _| Ok::<_, ()>(())).unwrap();
+            assert!(!journal.may_alias());
+            journal.arm(67);
+            assert!(!journal.still_armed(67, round));
+            assert!(journal.still_armed(67, journal.grant_round()));
+        }
+    }
 
     #[test]
     fn joined_leaf_scan_rearms_only_registered_writers_and_keeps_other_bits() {

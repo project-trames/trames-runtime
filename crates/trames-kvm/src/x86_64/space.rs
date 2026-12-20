@@ -42,8 +42,8 @@ impl trames_memory::ExecutionState for SharedSpace {
     }
     fn invalidate_instructions(&self) { /* amd64 coherent instruction fetch */
     }
-    fn harvest_hardware_writes(&self, mark: &mut dyn FnMut(u64)) {
-        self.tables.harvest_writes(mark);
+    fn harvest_hardware_writes(&self, mark: &mut dyn FnMut(u64)) -> bool {
+        self.tables.harvest_writes(mark)
     }
     fn concurrent_mappings(&self) -> bool {
         true

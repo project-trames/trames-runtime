@@ -365,7 +365,11 @@ pub trait ExecutionState: core::any::Any + Send + Sync {
     /// At an mm join all hardware actors are stopped. Report dirty virtual
     /// pages for backends using HardwareWrites::with_dirty_tracking. They
     /// must also arrange invalidation before any processor re-enters.
-    fn harvest_hardware_writes(&self, _mark: &mut dyn FnMut(u64)) {}
+    /// Return true if multiple reported VAs may refer to the same physical
+    /// page. Backends without an exact grant count must return true.
+    fn harvest_hardware_writes(&self, _mark: &mut dyn FnMut(u64)) -> bool {
+        false
+    }
     /// Notify the owner of a joined mapping edit before journal eviction.
     /// Only installed translations may need a durable invalidation marker.
     /// A live edit already goes through invalidate_mappings and acknowledgement.

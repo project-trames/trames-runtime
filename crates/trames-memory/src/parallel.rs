@@ -538,8 +538,6 @@ pub(super) struct Snapshot {
     dynamic_code_pages: usize,
     external_code: bool,
     async_sources: bool,
-    identities: BTreeMap<u64, usize>,
-    alias_count: usize,
     backings: snapshot::BackingIndex,
     backing_revision: u64,
     identity: u64,

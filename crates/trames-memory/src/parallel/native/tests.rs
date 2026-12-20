@@ -187,6 +187,41 @@ fn directional_moves_code_tokens_and_fork_cow_match_owned_memory() {
 }
 
 #[test]
+fn reordered_shared_aliases_copy_from_the_original_two_pages() {
+    let pages = crate::SharedAnonymousPages::default().mapping(2);
+    let mut memory = Memory::default();
+    memory
+        .map_backed(0x1000, pages.clone(), true, Permissions::RW, false)
+        .unwrap();
+    memory
+        .map_backed(
+            0x5000,
+            pages.into_iter().rev().collect(),
+            true,
+            Permissions::RW,
+            false,
+        )
+        .unwrap();
+    memory.write(0x1000, &[11; 4096]).unwrap();
+    memory.write(0x2000, &[22; 4096]).unwrap();
+    let mut registry = Registry::default();
+    let mut view = memory.parallel_view(&mut registry).unwrap();
+    let mut copied = false;
+    let direct = view
+        .copy_native_impl(0x5000, 0x1000, 8192, true, |_, _| copied = true)
+        .unwrap();
+    assert!(direct.is_none() && !copied);
+    let transfer = view
+        .copy_with(0x5000, 0x1000, 8192, |d, s| d.copy_from_slice(s))
+        .unwrap();
+    assert_eq!(transfer.buffered_read, 8192);
+    drop(view);
+    memory.commit_parallel().unwrap();
+    assert_eq!(memory.read_array::<8>(0x1000).unwrap(), [22; 8]);
+    assert_eq!(memory.read_array::<8>(0x2ff8).unwrap(), [11; 8]);
+}
+
+#[test]
 fn backing_alias_moves_snapshot_source_and_pair_reads_lock_once() {
     let mut memory = Memory::default();
     memory

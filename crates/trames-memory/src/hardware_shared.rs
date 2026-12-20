@@ -668,6 +668,122 @@ mod tests {
     }
 
     #[test]
+    fn packed_observation_survives_binding_changes_until_the_last_dirty_bit_drains() {
+        let pages: Vec<_> = (0..130).map(|_| PublishedPage::new()).collect();
+        let mut registry = Default::default();
+        let (mut memory, mut writes) = retained_writers(&pages, &mut registry);
+        let (peer, _) = retained_writers(&pages, &mut registry);
+        let view = writer_view(&mut memory, &mut registry);
+        writes.publish(&view).unwrap();
+        assert_eq!(writes.replayed_words.load(Ordering::Relaxed), 3);
+        writes.replace(PAGE_SIZE, None);
+        assert_eq!(peer.worker_dirty_backing(PAGE_SIZE), Some(false));
+        assert_eq!(peer.worker_dirty_backing(130 * PAGE_SIZE), Some(false));
+        writes.publish(&view).unwrap();
+        drop(writes);
+        drop(view);
+        pages[64].fail.store(true, Ordering::Relaxed);
+        assert_eq!(
+            memory.commit_parallel(),
+            Err(crate::MemoryError::BackingIo(5))
+        );
+        assert_eq!(peer.worker_dirty_backing(PAGE_SIZE), None);
+        assert_eq!(peer.worker_dirty_backing(65 * PAGE_SIZE), Some(false));
+        assert_eq!(peer.worker_dirty_backing(130 * PAGE_SIZE), Some(false));
+        memory.commit_parallel().unwrap();
+        assert_eq!(peer.worker_dirty_backing(130 * PAGE_SIZE), None);
+        assert_eq!(peer.worker_dirty_backing(65 * PAGE_SIZE), None);
+    }
+
+    #[test]
+    fn replacing_a_dirty_grant_does_not_follow_its_recycled_slot() {
+        use crate::Permissions;
+        let pages: Vec<_> = (0..12).map(|_| PublishedPage::new()).collect();
+        let mut registry = Default::default();
+        let (mut memory, mut writes) = retained_writers(&pages, &mut registry);
+        let (peer, _) = retained_writers(&pages, &mut registry);
+        let view = writer_view(&mut memory, &mut registry);
+        let old = view.hardware_write_frame(PAGE_SIZE).unwrap();
+        writes.publish(&view).unwrap();
+        writes.replace(PAGE_SIZE, None);
+        assert_eq!(peer.worker_dirty_backing(PAGE_SIZE), Some(false));
+        drop(view);
+        memory.commit_parallel().unwrap();
+        let fresh = PublishedPage::new();
+        memory.unmap(PAGE_SIZE, PAGE_SIZE).unwrap();
+        memory
+            .map_backed(PAGE_SIZE, vec![fresh.clone()], true, Permissions::RW, false)
+            .unwrap();
+        memory.write_array(PAGE_SIZE, [3]).unwrap();
+        let view = writer_view(&mut memory, &mut registry);
+        let new = view.hardware_write_frame(PAGE_SIZE).unwrap();
+        assert_eq!(old.root, new.root);
+        assert_ne!(old.storage, new.storage);
+        writes.replace(PAGE_SIZE, Some(new));
+        writes.publish(&view).unwrap();
+        assert!(view.hardware_journal().armed(old.root));
+        assert_eq!(peer.worker_dirty_backing(PAGE_SIZE), None);
+        assert_eq!(peer.worker_dirty_backing(2 * PAGE_SIZE), Some(false));
+        drop(view);
+        memory.commit_parallel().unwrap();
+    }
+
+    #[test]
+    fn only_multiple_writable_grants_require_scalar_alias_publication() {
+        use crate::Permissions;
+        let pages: Vec<_> = (0..12).map(|_| PublishedPage::new()).collect();
+        let mut registry = Default::default();
+        let (mut memory, mut writes) = retained_writers(&pages, &mut registry);
+        let (peer, _) = retained_writers(&pages, &mut registry);
+        let ro = 0x30000;
+        let rw = 0x40000;
+        memory
+            .map_backed(ro, vec![pages[0].clone()], true, Permissions::R, false)
+            .unwrap();
+        memory
+            .map_backed(rw, vec![pages[0].clone()], true, Permissions::RW, false)
+            .unwrap();
+        memory.write_array(rw, [1]).unwrap();
+        let view = writer_view(&mut memory, &mut registry);
+        writes.publish(&view).unwrap();
+        drop(view);
+        memory.commit_parallel().unwrap();
+        let before = pages[0].published.load(Ordering::Relaxed);
+        let view = writer_view(&mut memory, &mut registry);
+        writes.publish(&view).unwrap();
+        assert_eq!(writes.replayed_words.load(Ordering::Relaxed), 1);
+        assert_eq!(memory.worker_dirty_backing(ro), Some(false));
+        assert_eq!(peer.worker_dirty_backing(PAGE_SIZE), Some(false));
+        writes.replace(rw, Some(view.hardware_write_frame(rw).unwrap()));
+        assert_eq!(memory.worker_dirty_backing(ro), Some(false));
+        assert_eq!(peer.worker_dirty_backing(PAGE_SIZE), Some(false));
+        writes.publish(&view).unwrap();
+        drop(view);
+        memory.commit_parallel().unwrap();
+        assert_eq!(pages[0].published.load(Ordering::Relaxed), before + 1);
+        for _ in 0..2 {
+            let view = writer_view(&mut memory, &mut registry);
+            writes.publish(&view).unwrap();
+            drop(view);
+            memory.commit_parallel().unwrap();
+        }
+        assert_eq!(pages[0].published.load(Ordering::Relaxed), before + 3);
+        assert_eq!(writes.replayed_words.load(Ordering::Relaxed), 1);
+        writes.replace(PAGE_SIZE, None);
+        for _ in 0..2 {
+            let view = writer_view(&mut memory, &mut registry);
+            writes.publish(&view).unwrap();
+            assert_eq!(peer.worker_dirty_backing(PAGE_SIZE), Some(false));
+            drop(view);
+            memory.commit_parallel().unwrap();
+        }
+        assert_eq!(pages[0].published.load(Ordering::Relaxed), before + 5);
+        assert_eq!(writes.replayed_words.load(Ordering::Relaxed), 2);
+        assert_eq!(memory.worker_dirty_backing(ro), None);
+        assert_eq!(peer.worker_dirty_backing(PAGE_SIZE), None);
+    }
+
+    #[test]
     fn packed_writers_keep_cross_mm_visibility_retry_suffix_and_reject_stale_slots() {
         let pages: Vec<_> = (0..130).map(|_| PublishedPage::new()).collect();
         let mut registry = Default::default();
@@ -762,10 +878,11 @@ mod tests {
         struct Dirty(parking_lot::Mutex<Vec<u64>>);
         impl crate::ExecutionState for Dirty {
             fn invalidate_instructions(&self) {}
-            fn harvest_hardware_writes(&self, mark: &mut dyn FnMut(u64)) {
+            fn harvest_hardware_writes(&self, mark: &mut dyn FnMut(u64)) -> bool {
                 for va in self.0.lock().drain(..) {
                     mark(va);
                 }
+                true
             }
         }
 
@@ -890,10 +1007,11 @@ mod tests {
         struct Backend(parking_lot::Mutex<Vec<u64>>);
         impl crate::ExecutionState for Backend {
             fn invalidate_instructions(&self) {}
-            fn harvest_hardware_writes(&self, mark: &mut dyn FnMut(u64)) {
+            fn harvest_hardware_writes(&self, mark: &mut dyn FnMut(u64)) -> bool {
                 for va in self.0.lock().drain(..) {
                     mark(va);
                 }
+                true
             }
         }
         let backend = Arc::new(Backend(Default::default()));

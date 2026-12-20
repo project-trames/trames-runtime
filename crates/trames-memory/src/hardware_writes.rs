@@ -8,7 +8,7 @@ use trames_shared::Published;
 
 mod writers;
 pub(crate) use writers::PageWriters;
-use writers::{Clock, Replay};
+use writers::{Clock, Publication, Replay};
 
 /// Entry to a live hardware root. A guest PTE records the actual stores.
 /// This handle owns no translation, backing or execution permit. Its clock
@@ -46,6 +46,7 @@ impl HardwareWriteEntry {
 struct Batch {
     clock: Arc<Clock>,
     count: usize,
+    aliased: usize,
     previous: u64,
     stamp: Published<u64>,
     added: Vec<u64>,
@@ -53,9 +54,9 @@ struct Batch {
 impl Batch {
     fn change(&mut self) {
         if let Some(stamp) = self.stamp.take() {
-            // No old root may be observed through a replacement binding.
-            // This lock is released before any physical writer is edited.
-            drop(self.clock.replay.replace(None));
+            // Drop invalid words outside the gate. Observers of earlier
+            // stores still need the weak reference to the original journal.
+            drop(self.clock.publication.with(|p| p.replay.take()));
             self.previous = stamp;
             self.added.clear();
         }
@@ -86,7 +87,7 @@ impl Drop for HardwareWrites {
     fn drop(&mut self) {
         for token in self.bindings.values() {
             if let Some(writers) = &token.writers {
-                writers.unbind(&self.batch.clock, token.root);
+                writers.unbind(&self.batch.clock, token.root, self.tracked.is_none());
             }
         }
     }
@@ -138,6 +139,10 @@ impl HardwareWrites {
             self.replace(va, None);
         }
     }
+    /// Valid for the current binding set under the backend's editor lock.
+    pub fn has_write_aliases(&self) -> bool {
+        self.batch.aliased != 0
+    }
     pub fn is_empty(&self) -> bool {
         self.bindings.is_empty()
     }
@@ -165,7 +170,8 @@ impl HardwareWrites {
                     && same_writers
                     && old.publication_word() == new.publication_word()
                     && (old.writers.is_none()
-                        || (old.vm, old.base, old.storage) == (new.vm, new.base, new.storage))
+                        || (old.vm, old.base, old.storage, old.root)
+                            == (new.vm, new.base, new.storage, new.root))
                 {
                     *old = write.expect("present replacement");
                     return;
@@ -198,10 +204,14 @@ impl HardwareWrites {
         }) = &previous
         {
             self.batch.change();
-            writers.unbind(&self.batch.clock, *root);
+            self.batch.aliased -=
+                usize::from(writers.unbind(&self.batch.clock, *root, self.tracked.is_none()));
             self.batch.count -= 1;
             if self.batch.count == 0 {
                 self.batch.added.clear();
+                if self.tracked.is_none() {
+                    drop(self.batch.clock.publication.replace(Publication::default()));
+                }
             }
         }
         if let Some(HardwareWriteFrame {
@@ -211,7 +221,8 @@ impl HardwareWrites {
         }) = &write
         {
             self.batch.change();
-            writers.bind(&self.batch.clock, *root);
+            self.batch.aliased +=
+                usize::from(writers.bind(&self.batch.clock, *root, self.tracked.is_none()));
             self.batch.count += 1;
             if self.tracked.is_none() {
                 self.batch.added.push(va);
@@ -274,15 +285,23 @@ impl HardwareWrites {
     fn arm_batch(&self, memory: &View, stamp: u64) -> Result<(), MemoryError> {
         let journal = memory.hardware_journal();
         let schema = memory.hardware_publication().identity();
-        // Aliased mappings also need their shared physical dirty mask.
-        let pack = self.batch.count >= 8 && !memory.hardware_aliases();
+        // Multiple grants to one physical page use the shared dirty mask.
+        // Read-only aliases and unrelated pages need no registration here.
+        let pack = self.batch.count >= 8 && self.batch.aliased == 0;
         #[cfg(test)]
         let pack = pack && !self.force_scalar;
         if pack {
-            let cached = self.batch.clock.replay.load();
-            if let Some(previous) = cached.as_ref().filter(|r| {
-                r.stamp == stamp && r.schema == schema && r.journal.as_ptr() == Arc::as_ptr(journal)
-            }) {
+            let cached = self.batch.clock.publication.with(|p| {
+                p.replay
+                    .as_ref()
+                    .filter(|r| {
+                        r.stamp == stamp
+                            && r.schema == schema
+                            && p.journal.as_ptr() == Arc::as_ptr(journal)
+                    })
+                    .cloned()
+            });
+            if let Some(previous) = cached {
                 #[cfg(test)]
                 self.replayed_words.fetch_add(previous.words.len(), Relaxed);
                 for &(word, bits) in &previous.words {
@@ -307,12 +326,14 @@ impl HardwareWrites {
             }
         }
         if pack {
-            drop(self.batch.clock.replay.replace(Some(Arc::new(Replay {
-                stamp,
-                schema,
+            drop(self.batch.clock.publication.replace(Publication {
                 journal: Arc::downgrade(journal),
-                words: words.into_boxed_slice(),
-            }))));
+                replay: Some(Arc::new(Replay {
+                    stamp,
+                    schema,
+                    words: words.into_boxed_slice(),
+                })),
+            }));
         }
         Ok(())
     }
@@ -332,18 +353,27 @@ impl HardwareWrites {
         }
         if batch.count != 0 && self.tracked.is_none() {
             let stamp = *batch.stamp.get_or_publish(crate::new_backing_identity);
-            let seen = memory.hardware_journal().stamp();
+            let journal = memory.hardware_journal();
+            let seen = journal.stamp();
             if seen != stamp {
+                if self.has_write_aliases() {
+                    journal.require_coalescing();
+                }
                 if seen != 0 && seen == batch.previous {
                     for va in &batch.added {
                         if let Some(token) = self.bindings.get(va).filter(|t| t.writers.is_some()) {
-                            memory.arm_hardware_write(token)?;
+                            memory
+                                .arm_hardware_write(token)
+                                .inspect_err(|_| journal.require_coalescing())?;
                         }
                     }
                 } else {
-                    self.arm_batch(memory, stamp)?;
+                    self.arm_batch(memory, stamp).inspect_err(|_| {
+                        // A checked prefix can outlive a stale suffix.
+                        journal.require_coalescing();
+                    })?;
                 }
-                memory.hardware_journal().set_stamp(stamp);
+                journal.set_stamp(stamp);
             }
         }
         // Private canonical RAM still needs the joined dirty bit above, even

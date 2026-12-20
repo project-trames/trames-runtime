@@ -79,11 +79,14 @@ impl<P: TablePage + Send + Sync> SharedTables<P> {
     /// Only at the original mm's join, with no live CPU installers.
     /// Clearing D advances the same mandatory pre-entry TLB generation as
     /// revocation, including for dormant vCPUs on a later root switch.
-    pub fn harvest_writes(&self, mark: &mut dyn FnMut(u64)) {
-        if self.writers.present.load(Relaxed) {
-            let writers = self.writers.bindings.read();
-            self.harvest_dirty(writers.tracked_chunks(), mark);
+    /// Return whether the harvested grants may alias one physical page.
+    pub fn harvest_writes(&self, mark: &mut dyn FnMut(u64)) -> bool {
+        if !self.writers.present.load(Relaxed) {
+            return false;
         }
+        let writers = self.writers.bindings.read();
+        self.harvest_dirty(writers.tracked_chunks(), mark);
+        writers.has_write_aliases()
     }
 
     /// Cold diagnostics only. Count registered publications and tracked chunks.

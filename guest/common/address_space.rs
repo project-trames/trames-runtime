@@ -245,13 +245,16 @@ impl ExecutionState for Space {
     fn invalidate_instructions(&self) {
         arch::sync_code();
     }
-    fn harvest_hardware_writes(&self, mark: &mut dyn FnMut(u64)) {
+    fn harvest_hardware_writes(&self, mark: &mut dyn FnMut(u64)) -> bool {
+        let mut aliases = false;
         self.joined(|tables| {
             // A dormant root may still describe an older mapping generation.
             if tables.root.pending.swap(false, Relaxed) {
+                aliases = tables.writes.has_write_aliases();
                 tables.harvest(mark);
             }
         });
+        aliases
     }
     fn reclaim_joined_translations(&self) -> bool {
         assert!(!self.users.any_except(None));
