@@ -157,7 +157,7 @@ impl View {
     pub(super) fn qualify_private_read(&self, mut entry: Translation) -> Translation {
         let checked = (self.private_mode as u64) << Translation::CHECK_SHIFT;
         let frame = self.snapshot.frame_token(entry.frame);
-        if !self.snapshot.fast_reads
+        if !self.snapshot.fast_reads()
             || self.hardware_mode
             || self.userfaults_active()
             || frame.backed
@@ -207,7 +207,7 @@ mod tests {
         assert_eq!(v.read_array::<8>(BASE), Ok(73u64.to_le_bytes()));
         let entry = v.operands().entry(BASE).get();
         assert_eq!(entry.cpu, alias);
-        if v.snapshot.fast_reads {
+        if v.snapshot.fast_reads() {
             assert_ne!(entry.read_data, 0);
         }
         // SAFETY: same live page-contained row; Guarded must decline before
@@ -234,7 +234,7 @@ mod tests {
         assert_eq!(v.operands().entry(BASE).get().read_data, 0);
         v.write_array(BASE, [29; 8]).unwrap();
         assert_eq!(v.read_array::<8>(BASE), Ok([29; 8]));
-        if v.snapshot.fast_reads {
+        if v.snapshot.fast_reads() {
             assert_ne!(v.operands().entry(BASE).get().read_data, 0);
         }
     }
@@ -256,7 +256,7 @@ mod tests {
                 v.read_array::<16>(BASE + at as u64).unwrap(),
                 bytes[at..at + 16]
             );
-            if v.snapshot.fast_reads {
+            if v.snapshot.fast_reads() {
                 assert_ne!(v.operands().entry(BASE).get().read_data, 0);
             }
         }

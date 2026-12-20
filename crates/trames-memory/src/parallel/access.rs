@@ -348,8 +348,7 @@ impl View {
         if self.operands.is_some() {
             return Ok(self
                 .snapshot
-                .anonymous
-                .get(self.mm(), address, access)?
+                .anonymous_frame(self.mm(), address, access)?
                 .map(|f| self.pin_frame(f)));
         }
         let key = Pin::Anonymous(address & !(PAGE_SIZE - 1));
@@ -357,7 +356,7 @@ impl View {
         let pointer = if let Some(pointer) = admitted {
             pointer
         } else {
-            let Some(frame) = self.snapshot.anonymous.get(self.mm(), address, access)? else {
+            let Some(frame) = self.snapshot.anonymous_frame(self.mm(), address, access)? else {
                 return Ok(None);
             };
             // A provider may have reentered. Always take the pointer from
@@ -398,11 +397,7 @@ impl View {
                 if frame.bytes.mutable().is_some_and(|page| page.is_striped()) {
                     entry.tag |= Translation::STRIPED;
                 }
-                if self.snapshot.fast_reads
-                    && !self.hardware_mode
-                    && !self.snapshot.hardware
-                    && !frame.backed
-                {
+                if self.snapshot.fast_reads() && !self.hardware_mode && !frame.backed {
                     entry.tag |= Translation::SOFTWARE_READ;
                 }
                 self.install_translation(entry);
@@ -478,7 +473,10 @@ impl View {
             if self.hardware_mode {
                 0
             } else {
-                self.snapshot.mmu.page_alias(&operands.loans.aliases, base)
+                self.snapshot
+                    .interpreter
+                    .as_ref()
+                    .map_or(0, |i| i.mmu.page_alias(&operands.loans.aliases, base))
             },
         );
         if frame.charge.write_ready() {
@@ -487,11 +485,7 @@ impl View {
         if frame.bytes.mutable().is_some_and(|page| page.is_striped()) {
             entry.tag |= Translation::STRIPED;
         }
-        if self.snapshot.fast_reads
-            && !self.hardware_mode
-            && !self.snapshot.hardware
-            && !frame.backed
-        {
+        if self.snapshot.fast_reads() && !self.hardware_mode && !frame.backed {
             entry.tag |= Translation::SOFTWARE_READ;
         }
         self.install_translation(entry);
@@ -555,7 +549,7 @@ impl View {
             state,
             offset,
             len,
-            frame.has_backing || self.snapshot.hardware || self.hardware_mode,
+            frame.has_backing || self.snapshot.hardware() || self.hardware_mode,
         );
         if len != 0
             && frame.root_frame == usize::MAX
@@ -741,20 +735,23 @@ impl View {
                 true,
             ));
         }
-        if frame
-            .bytes
-            .mutable()
-            .is_some_and(|page| page.raw_compatible() && !page.has_reservations())
-        {
-            // A legacy software monitor on a non-raw View must invalidate raw
-            // cached selection at the next complete idle admission.
-            self.snapshot.striped_tlb_epoch.store(
-                self.snapshot
+        if let Some(interpreter) = &self.snapshot.interpreter {
+            if frame
+                .bytes
+                .mutable()
+                .is_some_and(|page| page.raw_compatible() && !page.has_reservations())
+            {
+                // A legacy software monitor on a non-raw View must invalidate
+                // raw selection at the next complete idle admission.
+                let epoch = self
+                    .snapshot
+                    .translations()
                     .tlb_epoch
-                    .load(Ordering::Relaxed)
-                    .wrapping_sub(1),
-                Ordering::Relaxed,
-            );
+                    .load(Ordering::Relaxed);
+                interpreter
+                    .striped_tlb_epoch
+                    .store(epoch.wrapping_sub(1), Ordering::Relaxed);
+            }
         }
         let guard = self.request_guard(frame, offset, len, false)?;
         let value = guard.with_read(offset, len, operation);
@@ -797,8 +794,12 @@ impl CpuMemory for View {
         View::refresh_mappings(self);
     }
     fn interpreter_mapping_epoch(&self) -> Option<u64> {
-        self.software_mapping_edits()
-            .then(|| self.snapshot.tlb_epoch.load(Ordering::Acquire))
+        self.software_mapping_edits().then(|| {
+            self.snapshot
+                .translations()
+                .tlb_epoch
+                .load(Ordering::Acquire)
+        })
     }
     fn refresh_interpreter_mappings(
         &mut self,
@@ -807,8 +808,14 @@ impl CpuMemory for View {
     ) -> u64 {
         // Never acknowledge an edit that arrived during invalidation. A
         // newer publication retains its owners until the next CPU boundary.
-        let epoch = self.mapping_epoch_for_entry();
-        let changes = self.snapshot.mapping.since(previous, epoch);
+        let Some(epoch) = self.mapping_epoch_for_entry() else {
+            // A caller switching away from software execution must discard
+            // every previous capability, even if its last epoch was zero.
+            invalidate(None);
+            self.scoped_frames.get_mut().clear();
+            return 0;
+        };
+        let changes = self.snapshot.translations().mapping.since(previous, epoch);
         invalidate(changes.as_deref());
         self.refresh_to(epoch);
         epoch
@@ -1211,7 +1218,13 @@ impl CpuMemory for View {
             // Bare RAM has no CPU alias and always declines the lazy mapping.
             frame
                 .lazy_cpu
-                .get_or_publish(|| self.snapshot.anonymous.cpu_page(frame))
+                .get_or_publish(|| {
+                    self.snapshot
+                        .interpreter
+                        .as_ref()?
+                        .anonymous
+                        .cpu_page(frame)
+                })
                 .as_ref()
                 .map_or(0, mmu::LazyPage::address)
         } else {

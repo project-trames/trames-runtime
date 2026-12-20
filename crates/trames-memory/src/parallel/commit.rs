@@ -153,11 +153,9 @@ pub(super) fn prepare_frame(
             });
             let slot = (owned.is_zero() && page.charge.resident())
                 .then(|| {
-                    if registry.hardware {
-                        None
-                    } else {
-                        registry.mmu.slot(space, base)
-                    }
+                    registry
+                        .interpreter_pool()
+                        .and_then(|pool| pool.slot(space, base))
                 })
                 .flatten();
             let shared = SharedPage::from_owned(owned, slot);
@@ -227,11 +225,9 @@ pub(super) fn prepare_frame(
                 !page.permissions.write || error.is_some(),
                 registry.code_epoch.clone(),
                 if page.backing.is_none() {
-                    if registry.hardware {
-                        None
-                    } else {
-                        registry.mmu.slot(space, base)
-                    }
+                    registry
+                        .interpreter_pool()
+                        .and_then(|pool| pool.slot(space, base))
                 } else {
                     None
                 },
@@ -556,7 +552,7 @@ impl Memory {
         // shared pages must join that registry's alias/code domain, not silently
         // retain an earlier one while fork peers allocate duplicate snapshots.
         if self.parallel_cache.as_ref().is_some_and(|c| {
-            c.snapshot.hardware != registry.hardware
+            c.snapshot.hardware() != registry.hardware
                 || c.snapshot.hardware_cow != registry.hardware_cow
                 || c.snapshot.va_limit != self.va_limit()
                 || !Arc::ptr_eq(&c.snapshot.code_epoch, &registry.code_epoch)
@@ -639,7 +635,9 @@ impl Memory {
             return None;
         }
         registry.shared.prune();
-        registry.mmu.prune();
+        if let Some(pool) = registry.interpreter_pool() {
+            pool.prune();
+        }
         registry.metrics.full_rebuilds += 1;
         registry.metrics.full_rebuild_pages += self.pages.len() as u64;
         if let Some(cache) = &self.parallel_cache {
@@ -684,26 +682,17 @@ impl Memory {
         }
         let dynamic_code_pages = frames.iter().filter(|frame| frame.dynamic_code).count();
         let hardware_generation = new_backing_identity();
-        let anonymous = anonymous::Anonymous::freeze(
-            self,
-            registry.code_epoch.clone(),
-            registry.hardware,
-            &registry.mmu,
-        );
+        let anonymous = anonymous::Anonymous::freeze(self, registry.code_epoch.clone());
         let anonymous_executable = self.anonymous.executable();
         let mut snapshot = Snapshot {
             hardware_publication: (crate::new_backing_identity(), 0),
             va_limit: self.va_limit(),
-            tlb_epoch: AtomicU64::new(0),
-            mapping: Default::default(),
-            tlbs: Default::default(),
-            fast_reads: crate::acceleration::fast_paths(),
-            striped_tlb_epoch: AtomicU64::new(u64::MAX),
-            striped_anonymous_epoch: AtomicU64::new(u64::MAX),
-            prepared_raw: core::sync::atomic::AtomicBool::new(false),
+            translations: Default::default(),
+            interpreter: registry
+                .interpreter_pool()
+                .map(|pool| operands::Interpreter::new(pool, self.identity)),
             account: self.account.clone(),
             anonymous,
-            hardware: registry.hardware,
             hardware_cow: registry.hardware_cow,
             hardware_generation,
             hardware_changes: Default::default(),
@@ -716,7 +705,6 @@ impl Memory {
                     || Arc::new(core::sync::atomic::AtomicBool::new(false)),
                     |cache| cache.snapshot.anonymous_dirty.clone(),
                 ),
-            mmu: mmu::Frozen::default(),
             dynamic_code: dynamic_code_pages != 0 || anonymous_executable,
             dynamic_code_pages,
             external_code: self.has_external_code,

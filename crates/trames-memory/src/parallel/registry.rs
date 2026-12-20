@@ -3,10 +3,20 @@
 use super::*;
 use trames_shared::memory::WeakIndex;
 
+#[derive(Default)]
+struct Resources {
+    pages: WeakIndex<ConcurrentPage>,
+    interpreter: trames_shared::Published<mmu::Pool>,
+}
 #[derive(Clone, Default)]
-pub(super) struct SharedPages(Arc<WeakIndex<ConcurrentPage>>);
+pub(super) struct SharedPages(Arc<Resources>);
 
 impl SharedPages {
+    #[cfg(test)]
+    pub(super) fn has_interpreter_pool(&self) -> bool {
+        self.0.interpreter.get().is_some()
+    }
+
     /// Preserve one canonical live wrapper even when two address spaces prepare
     /// the same backing concurrently. Creation, page-in, byte refresh and final
     /// candidate destruction happen outside membership custody.
@@ -17,15 +27,19 @@ impl SharedPages {
         make: impl FnOnce() -> Arc<ConcurrentPage>,
     ) -> (Arc<ConcurrentPage>, bool) {
         let key = (u128::from(key.0) << 64) | u128::from(key.1);
-        self.0.intern(key, matches, make)
+        self.0.pages.intern(key, matches, make)
     }
 
     pub(super) fn prune(&self) {
-        self.0.prune();
+        self.0.pages.prune();
     }
 }
 
 impl Registry {
+    pub(super) fn interpreter_pool(&self) -> Option<&mmu::Pool> {
+        (!self.hardware).then(|| self.shared.0.interpreter.get_or_publish(Default::default))
+    }
+
     /// New preparation cursor over the original session's frame, code and
     /// physical-window resources. Metrics stay local to the caller; this does
     /// not create a second memory/alias domain or retain any Memory root.
@@ -33,7 +47,6 @@ impl Registry {
         Self {
             hardware: self.hardware,
             hardware_cow: self.hardware_cow,
-            mmu: self.mmu.clone(),
             shared: self.shared.clone(),
             code_epoch: self.code_epoch.clone(),
             metrics: Metrics::default(),
@@ -61,6 +74,7 @@ mod tests {
                 false,
             )
             .unwrap();
+        assert!(!registry.shared.has_interpreter_pool());
         let start = Arc::new(Barrier::new(4));
         let joins: Vec<_> = (0..4)
             .map(|_| {
@@ -81,7 +95,13 @@ mod tests {
             .unwrap()
             .bytes
             .clone();
+        assert!(registry.shared.has_interpreter_pool());
         for (_, cursor, view) in &results {
+            assert!(core::ptr::eq(
+                cursor.interpreter_pool().unwrap(),
+                registry.interpreter_pool().unwrap()
+            ));
+            assert!(view.snapshot.interpreter.is_some());
             assert!(Arc::ptr_eq(&cursor.code_epoch, &registry.code_epoch));
             assert!(Arc::ptr_eq(
                 &canonical,
@@ -165,10 +185,10 @@ mod tests {
             assert!(Arc::ptr_eq(page, &pages[0].0));
         }
         registry.shared.prune();
-        assert_eq!(registry.shared.0.slots(), 1);
+        assert_eq!(registry.shared.0.pages.slots(), 1);
         drop(pages);
         registry.shared.prune();
-        assert_eq!(registry.shared.0.slots(), 0);
+        assert_eq!(registry.shared.0.pages.slots(), 0);
     }
 
     #[test]

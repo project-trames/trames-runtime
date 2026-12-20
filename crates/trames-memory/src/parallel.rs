@@ -42,7 +42,6 @@ use alloc::sync::{Arc, Weak};
 pub struct Registry {
     hardware: bool,
     hardware_cow: bool,
-    mmu: mmu::Pool,
     shared: registry::SharedPages,
     code_epoch: Arc<AtomicU64>,
     pub metrics: Metrics,
@@ -528,14 +527,13 @@ pub(super) struct Snapshot {
     account: Arc<Account>,
     locks: locking::Locks,
     pub(super) anonymous: anonymous::Anonymous,
-    hardware: bool,
+    interpreter: Option<Box<operands::Interpreter>>,
     hardware_cow: bool,
     hardware_generation: u64,
     hardware_changes: trames_execution::memory::revocation::HardwareHistory,
     hardware_writes: AtomicU64,
     hardware_private_dirty: core::sync::atomic::AtomicBool,
     anonymous_dirty: Arc<core::sync::atomic::AtomicBool>,
-    mmu: mmu::Frozen,
     dynamic_code: bool,
     dynamic_code_pages: usize,
     external_code: bool,
@@ -553,13 +551,7 @@ pub(super) struct Snapshot {
     // Workers mark reached frames; only the joined coordinator clears bits.
     dirty_pages: Arc<DirtyPages>,
     code_epoch: Arc<AtomicU64>,
-    tlb_epoch: AtomicU64,
-    mapping: mapping::Publication,
-    tlbs: trames_shared::state::Slot<Vec<translation::Retired>>,
-    fast_reads: bool,
-    striped_tlb_epoch: AtomicU64,
-    striped_anonymous_epoch: AtomicU64,
-    prepared_raw: core::sync::atomic::AtomicBool,
+    translations: trames_shared::Published<Box<translation::Translations>>,
     // Last field: retire the generation after all its cached capabilities.
     users: Generation,
 }
@@ -571,7 +563,7 @@ pub(super) struct SnapshotCache {
 }
 impl SnapshotCache {
     pub(super) fn hardware(&self) -> bool {
-        self.snapshot.hardware
+        self.snapshot.hardware()
     }
     pub(super) fn instruction_epoch(&self) -> Option<&AtomicU64> {
         self.snapshot
@@ -584,7 +576,7 @@ impl SnapshotCache {
         self.snapshot.anonymous.cached(address).is_some()
     }
     pub(super) fn shrink_joined_hardware_cache(&mut self) {
-        if let Some(snapshot) = Arc::get_mut(&mut self.snapshot).filter(|s| s.hardware) {
+        if let Some(snapshot) = Arc::get_mut(&mut self.snapshot).filter(|s| s.hardware()) {
             debug_assert!(!snapshot.dirty_pages.pending());
             snapshot.invalidate_tlb_epoch();
             snapshot.anonymous.shrink_hardware_cache();
@@ -698,7 +690,6 @@ pub struct View {
     stack_limits: Option<Arc<regions::MemoryPolicy>>,
     nodes: vma_policy::NodePolicies,
     publication: Option<Arc<layout::Publication>>,
-    cached_tlb_epoch: u64,
     // Cold borrowed metadata survives row collisions until the mutable scope
     // boundary. Hot rows own their exact anonymous Frames, not the whole mm.
     scoped_frames: core::cell::RefCell<trames_shared::collections::HashMap<Pin, Arc<Frame>>>,
@@ -754,7 +745,7 @@ impl View {
         nodes: vma_policy::NodePolicies,
     ) -> Self {
         // The backing format alone does not grant CPU execution rights.
-        let software = !snapshot.hardware;
+        let software = !snapshot.hardware();
         Self::from_mapping(mm, snapshot, publication, nodes, software)
     }
     fn from_mapping(
@@ -766,17 +757,12 @@ impl View {
     ) -> Self {
         snapshot.users.count.fetch_add(1, Ordering::Relaxed);
         let operands = software.then(|| translation::ActiveOperands::acquire(&snapshot));
-        let cached_tlb_epoch = operands.as_ref().map_or_else(
-            || snapshot.tlb_epoch.load(Ordering::Acquire),
-            |active| active.actor.epoch(),
-        );
         Self {
             stack_limits: None,
             mm: Some(mm.clone()),
             snapshot,
             nodes,
             publication,
-            cached_tlb_epoch,
             private_mode: PrivateMode::Guarded,
             hardware_mode: false,
             operands,
@@ -904,13 +890,20 @@ impl View {
             return false;
         }
         let mut reset_epoch = None;
-        if views.len() > 1 && first.snapshot.fast_reads {
-            let snapshot = &first.snapshot;
-            let anonymous_epoch = snapshot.anonymous.frame_generation();
-            let epoch = snapshot.tlb_epoch.load(Ordering::Relaxed);
-            let full = snapshot.striped_tlb_epoch.load(Ordering::Relaxed) != epoch
-                || snapshot.prepared_raw.load(Ordering::Relaxed) != RAW;
-            if full || snapshot.striped_anonymous_epoch.load(Ordering::Relaxed) != anonymous_epoch {
+        let snapshot = &first.snapshot;
+        if let Some(interpreter) = snapshot
+            .interpreter
+            .as_ref()
+            .filter(|i| views.len() > 1 && i.fast_reads)
+        {
+            let translations = snapshot.translations();
+            let anonymous_epoch = interpreter.anonymous.frame_generation();
+            let epoch = translations.tlb_epoch.load(Ordering::Relaxed);
+            let full = interpreter.striped_tlb_epoch.load(Ordering::Relaxed) != epoch
+                || interpreter.prepared_raw.load(Ordering::Relaxed) != RAW;
+            if full
+                || interpreter.striped_anonymous_epoch.load(Ordering::Relaxed) != anonymous_epoch
+            {
                 let mut changed = false;
                 let mut invalidate = |base| {
                     changed = true;
@@ -933,32 +926,35 @@ impl View {
                             }
                         }
                     }
-                    snapshot
-                        .anonymous
-                        .prepare_backend::<RAW>(full, &mut invalidate);
+                    interpreter.anonymous.prepare_backend::<RAW>(
+                        &snapshot.anonymous,
+                        full,
+                        &mut invalidate,
+                    );
                 }
                 let epoch = if changed {
                     // SAFETY: every affected active cell was cleared; cached
                     // epochs below retag all actors before releasing the cohort.
-                    let epoch = unsafe { snapshot.invalidate_admitted_tlb_epoch() };
+                    let epoch = unsafe { translations.invalidate_admitted_tlb_epoch() };
                     reset_epoch = Some(epoch);
                     epoch
                 } else {
                     epoch
                 };
-                snapshot.prepared_raw.store(RAW, Ordering::Relaxed);
-                snapshot.striped_tlb_epoch.store(epoch, Ordering::Relaxed);
-                snapshot
+                interpreter.prepared_raw.store(RAW, Ordering::Relaxed);
+                interpreter
+                    .striped_tlb_epoch
+                    .store(epoch, Ordering::Relaxed);
+                interpreter
                     .striped_anonymous_epoch
                     .store(anonymous_epoch, Ordering::Relaxed);
             }
         }
         if let Some(epoch) = reset_epoch {
             for view in views.iter_mut() {
-                view.cached_tlb_epoch = epoch;
-                if let Some(active) = &view.operands {
-                    active.actor.acknowledge(epoch);
-                }
+                let active = view.operands.as_mut().unwrap();
+                active.loans.epoch = epoch;
+                active.actor.acknowledge(epoch);
             }
         }
         let mode = if views.len() == 1 {
@@ -970,7 +966,7 @@ impl View {
             view.private_mode = mode;
             view.operands.as_mut().unwrap().loans.scope = Some(crate::InterpreterScope::new());
             view.raw_enabled = RAW
-                && view.snapshot.fast_reads
+                && view.snapshot.fast_reads()
                 && cfg!(target_arch = "aarch64")
                 && !view.userfaults_active();
         }
@@ -1035,10 +1031,10 @@ impl Memory {
                 // Heap -> Hardware can free their allocation. Keep spare table
                 // allocations; the next borrower clears their old-generation rows.
                 snapshot.invalidate_tlb_epoch();
-            } else {
+            } else if let Some(translations) = cache.snapshot.translations.get() {
                 // A retained non-View snapshot may still own metadata. At this
                 // quiescent boundary no worker can return another stale table.
-                drop(cache.snapshot.tlbs.replace(Vec::new()));
+                drop(translations.tlbs.replace(Vec::new()));
             }
         }
         if self.mmu.cpu_aliases_enabled() {

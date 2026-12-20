@@ -49,17 +49,19 @@ impl Memory {
 
 impl View {
     pub(super) fn software_mapping_edits(&self) -> bool {
-        self.mm()
-            .state
-            .as_ref()
-            .is_some_and(|state| state.software_mappings())
+        self.operands.is_some()
+            && self
+                .mm()
+                .state
+                .as_ref()
+                .is_some_and(|state| state.software_mappings())
     }
     fn park_mapping_issuer(&mut self) -> Option<u64> {
         if !self.software_mapping_edits() {
             return None;
         }
         self.refresh_mappings();
-        let target = self.cached_tlb_epoch;
+        let target = self.operands().loans.epoch;
         // Two issuers must not wait on each other's completed access scopes.
         self.park_mappings();
         Some(target)
@@ -70,7 +72,7 @@ impl View {
     #[must_use]
     pub fn request_mapping_completion(&mut self) -> Option<Arc<PageWait>> {
         let target = self.park_mapping_issuer()?;
-        if let Some(wait) = self.snapshot.mapping.completion(target) {
+        if let Some(wait) = self.snapshot.translations().mapping.completion(target) {
             return Some(PageWait::resource(wait));
         }
         self.refresh_mappings();
@@ -80,7 +82,7 @@ impl View {
     #[cfg(not(target_os = "none"))]
     pub fn finish_mapping_edit(&mut self) {
         if let Some(target) = self.park_mapping_issuer() {
-            self.snapshot.mapping.wait(target);
+            self.snapshot.translations().mapping.wait(target);
             self.refresh_mappings();
         }
     }
@@ -105,9 +107,10 @@ impl View {
         self.retire_raw_writes();
         self.scoped_frames.get_mut().clear();
         if let Some(active) = &self.operands {
-            self.snapshot
+            let translations = self.snapshot.translations();
+            translations
                 .mapping
-                .park(&active.actor, &self.snapshot.tlb_epoch);
+                .park(&active.actor, &translations.tlb_epoch);
         }
     }
     /// End the previous CPU/native access scope and admit the current mapping
@@ -115,56 +118,57 @@ impl View {
     /// The mutable borrow excludes outstanding safe Frame borrows. Unsafe CPU
     /// capabilities must observe the new interpreter_scope before reuse.
     pub fn refresh_mappings(&mut self) {
-        let epoch = self.mapping_epoch_for_entry();
-        self.refresh_to(epoch);
-    }
-    pub(super) fn mapping_epoch_for_entry(&self) -> u64 {
-        if let Some(active) = &self.operands {
-            self.snapshot
-                .mapping
-                .activate(&active.actor, &self.snapshot.tlb_epoch);
+        if let Some(epoch) = self.mapping_epoch_for_entry() {
+            self.refresh_to(epoch);
+        } else {
+            self.scoped_frames.get_mut().clear();
         }
-        self.snapshot.tlb_epoch.load(Ordering::Acquire)
+    }
+    pub(super) fn mapping_epoch_for_entry(&self) -> Option<u64> {
+        let active = self.operands.as_ref()?;
+        let translations = self.snapshot.translations();
+        translations
+            .mapping
+            .activate(&active.actor, &translations.tlb_epoch);
+        Some(translations.tlb_epoch.load(Ordering::Acquire))
     }
     pub(super) fn refresh_to(&mut self, epoch: u64) {
-        if epoch == self.cached_tlb_epoch {
+        let previous = self.operands().loans.epoch;
+        if epoch == previous {
             self.scoped_frames.get_mut().clear();
             return;
         }
-        if self.operands.is_some() {
-            if !self.software_mapping_edits() {
-                self.operands.as_mut().unwrap().loans.scope = None;
-            }
-            if let Some(ranges) = self.snapshot.mapping.since(self.cached_tlb_epoch, epoch) {
-                let affected = |base| ranges.iter().any(|range| range.contains(&base));
-                // Iterate only dirty software table slots, never the full table or virtual range.
-                for slot in self.operands().dirty_slots() {
-                    let entry = self.operands().entries[slot].get();
-                    let base = entry.tag & !(PAGE_SIZE - 1);
-                    if entry.tag & Translation::VALID != 0 && affected(base) {
-                        self.clear_cached_page(base);
-                    }
+        if !self.software_mapping_edits() {
+            self.operands.as_mut().unwrap().loans.scope = None;
+        }
+        if let Some(ranges) = self.snapshot.translations().mapping.since(previous, epoch) {
+            let affected = |base| ranges.iter().any(|range| range.contains(&base));
+            // Iterate only dirty software table slots, never the full table or virtual range.
+            for slot in self.operands().dirty_slots() {
+                let entry = self.operands().entries[slot].get();
+                let base = entry.tag & !(PAGE_SIZE - 1);
+                if entry.tag & Translation::VALID != 0 && affected(base) {
+                    self.clear_cached_page(base);
                 }
-                self.operands
-                    .as_mut()
-                    .unwrap()
-                    .loans
-                    .read_leases
-                    .get_mut()
-                    .retain(|(base, _), _| !affected(*base));
-            } else {
-                self.clear_tlb();
             }
+            self.operands
+                .as_mut()
+                .unwrap()
+                .loans
+                .read_leases
+                .get_mut()
+                .retain(|(base, _), _| !affected(*base));
+        } else {
+            self.clear_tlb();
         }
         // InterpreterRead carries auxiliary lease addresses. The CPU revokes
         // affected accessors before acknowledgement; unaffected leases and hot
         // translations remain stable. A history gap revokes the whole scope.
         self.scoped_frames.get_mut().clear();
-        self.cached_tlb_epoch = epoch;
-        if let Some(active) = &self.operands {
-            active.actor.acknowledge(epoch);
-            self.snapshot.mapping.reclaim();
-        }
+        let active = self.operands.as_mut().unwrap();
+        active.loans.epoch = epoch;
+        active.actor.acknowledge(epoch);
+        self.snapshot.translations().mapping.reclaim();
     }
 }
 
@@ -241,12 +245,12 @@ mod tests {
         }
         let snapshot = issuer.snapshot.clone();
         let quiet = |view: &mut View| {
-            let before = snapshot.mapping.reclaims();
+            let before = snapshot.translations().mapping.reclaims();
             for _ in 0..1024 {
                 view.park_mappings();
                 view.refresh_mappings();
             }
-            assert_eq!(snapshot.mapping.reclaims(), before);
+            assert_eq!(snapshot.translations().mapping.reclaims(), before);
         };
         quiet(&mut issuer);
         for index in 0..2 {
@@ -313,15 +317,21 @@ mod tests {
         let mut memory = Memory::default();
         let mut view = memory.parallel_view(&mut Registry::default()).unwrap();
         let snapshot = view.snapshot.clone();
-        let previous = view.cached_tlb_epoch;
-        let first = snapshot.mapping.publish(&snapshot.tlb_epoch, 1..2, vec![]);
+        let previous = view.operands().loans.epoch;
+        let first = snapshot.translations().mapping.publish(
+            &snapshot.translations().tlb_epoch,
+            1..2,
+            vec![],
+        );
         let owner = Arc::new(32u64);
         let weak = Arc::downgrade(&owner);
         let acknowledged = view.refresh_interpreter_mappings(previous, |ranges| {
             assert_eq!(ranges.unwrap(), core::slice::from_ref(&(1..2)));
-            snapshot
-                .mapping
-                .publish(&snapshot.tlb_epoch, 2..3, vec![owner]);
+            snapshot.translations().mapping.publish(
+                &snapshot.translations().tlb_epoch,
+                2..3,
+                vec![owner],
+            );
         });
         assert_eq!(acknowledged, first);
         assert_eq!(view.operands.as_ref().unwrap().actor.epoch(), first);
@@ -384,7 +394,7 @@ mod tests {
         memory.prepare_interpreter_mappings().unwrap();
         let mut issuer = memory.parallel_view(&mut Registry::default()).unwrap();
         let mut reader = issuer.clone();
-        assert!(!issuer.snapshot.hardware);
+        assert!(!issuer.snapshot.hardware());
         reader.read_array::<8>(base).unwrap();
         let mut parked: Vec<_> = (0..20).map(|_| issuer.clone()).collect();
         for view in &mut parked {
@@ -574,15 +584,17 @@ mod tests {
         view.read_array::<8>(0x40000).unwrap();
         view.read_array::<8>(0x41000).unwrap();
         let kept = view.operands().entry(0x41000).get();
-        view.snapshot
-            .mapping
-            .publish(&view.snapshot.tlb_epoch, 0x40000..0x41000, vec![]);
+        view.snapshot.translations().mapping.publish(
+            &view.snapshot.translations().tlb_epoch,
+            0x40000..0x41000,
+            vec![],
+        );
         view.refresh_mappings();
         assert_eq!(view.operands().entry(0x40000).get().tag, 0);
         assert_eq!(view.operands().entry(0x41000).get().tag, kept.tag);
         for i in 0..9 {
-            view.snapshot.mapping.publish(
-                &view.snapshot.tlb_epoch,
+            view.snapshot.translations().mapping.publish(
+                &view.snapshot.translations().tlb_epoch,
                 i * PAGE_SIZE..(i + 1) * PAGE_SIZE,
                 vec![],
             );

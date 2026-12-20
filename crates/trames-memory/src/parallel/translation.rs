@@ -110,6 +110,8 @@ pub(super) struct Operands {
 }
 
 pub(super) struct Loans {
+    // Travels with these exact rows even when the actor parks or retires.
+    pub(super) epoch: u64,
     owners: core::cell::RefCell<Vec<Option<Arc<Frame>>>>,
     dirty_entries: Box<[Cell<u64>]>,
     dirty_owners: Box<[Cell<u64>]>,
@@ -128,8 +130,12 @@ pub(super) struct ActiveOperands {
 
 impl ActiveOperands {
     pub(super) fn acquire(snapshot: &Snapshot) -> Self {
-        let actor = snapshot.mapping.register(&snapshot.tlb_epoch);
-        let rows = snapshot.take_operands(actor.epoch());
+        // Publish before registration. The first reader cannot borrow an
+        // anonymous frame until it has also entered the mm read side.
+        let translations = snapshot.translations.get_or_publish(Default::default);
+        let actor = translations.mapping.register(&translations.tlb_epoch);
+        let mut rows = translations.take_operands(actor.epoch(), snapshot.hardware());
+        rows.loans.epoch = actor.epoch();
         Self { actor, rows }
     }
 }
@@ -153,6 +159,7 @@ impl Operands {
         Self {
             entries: (0..slots).map(|_| Cell::new(Translation::EMPTY)).collect(),
             loans: Box::new(Loans {
+                epoch: 0,
                 owners: core::cell::RefCell::new((0..slots).map(|_| None).collect()),
                 dirty_entries: (0..words).map(|_| Cell::new(0)).collect(),
                 dirty_owners: (0..words).map(|_| Cell::new(0)).collect(),
@@ -245,12 +252,26 @@ impl Operands {
         core::mem::replace(&mut self.loans.owners.borrow_mut()[slot], owner)
     }
 }
-pub(super) struct Retired {
-    operands: Operands,
-    epoch: u64,
+/// Shared only by the software users of a mapping, including JIT fallback.
+/// A hardware-only mapping has no journal, wait object, epoch or spare rows.
+#[derive(Default)]
+pub(super) struct Translations {
+    pub(super) tlb_epoch: AtomicU64,
+    pub(super) mapping: mapping::Publication,
+    pub(super) tlbs: trames_shared::state::Slot<Vec<Operands>>,
 }
 impl Snapshot {
+    pub(super) fn translations(&self) -> &Translations {
+        self.translations.get().expect("active operand table")
+    }
     pub(super) fn invalidate_tlb_epoch(&mut self) {
+        if let Some(translations) = self.translations.get_mut() {
+            translations.invalidate();
+        }
+    }
+}
+impl Translations {
+    fn invalidate(&mut self) {
         let epoch = self.tlb_epoch.get_mut();
         *epoch = epoch.wrapping_add(1);
         if *epoch == 0 {
@@ -261,7 +282,7 @@ impl Snapshot {
             // Release their old exact owners now, before quota reclamation.
             let mut tables = self.tlbs.replace(Vec::new());
             for spare in &mut tables {
-                spare.operands.clear_owners();
+                spare.clear_owners();
             }
             drop(self.tlbs.replace(tables));
         }
@@ -279,17 +300,17 @@ impl Snapshot {
         }
         epoch
     }
-    pub(super) fn take_operands(&self, actor_epoch: u64) -> Operands {
+    fn take_operands(&self, actor_epoch: u64, physical: bool) -> Operands {
         if let Some(mut retired) = self.tlbs.with(Vec::pop) {
-            if retired.epoch != actor_epoch
-                || retired.epoch != self.tlb_epoch.load(Ordering::Relaxed)
+            if retired.loans.epoch != actor_epoch
+                || retired.loans.epoch != self.tlb_epoch.load(Ordering::Relaxed)
             {
-                retired.operands.clear();
+                retired.clear();
             }
-            retired.operands.loans.aliases = mmu::Cache::default();
-            return retired.operands;
+            retired.loans.aliases = mmu::Cache::default();
+            return retired;
         }
-        Operands::new(if self.hardware {
+        Operands::new(if physical {
             FASTMEM_TRANSLATION_SLOTS
         } else {
             2048
@@ -352,18 +373,16 @@ impl View {
         if self.hardware_mode {
             operands.clear();
         }
-        self.snapshot.mapping.unregister(&actor);
+        let translations = self.snapshot.translations();
+        translations.mapping.unregister(&actor);
         // Cache retention only. Active views are never limited by this size.
         // Grow outside the gate, swap an empty buffer on first use, and let
         // overflow rows (including physical owners) drop after publication.
         const CACHE: usize = 64;
-        let mut retired = Some(Retired {
-            operands,
-            epoch: self.cached_tlb_epoch,
-        });
+        let mut retired = Some(operands);
         let mut prepared = Vec::new();
         loop {
-            if self.snapshot.tlbs.with(|spare| {
+            if translations.tlbs.with(|spare| {
                 if spare.capacity() == 0 {
                     if prepared.capacity() == 0 {
                         return false;
@@ -453,7 +472,7 @@ mod tests {
         let (mut memory, mut registry, base) = source();
         let view = memory.parallel_view(&mut registry).unwrap();
         let snapshot = view.snapshot.clone();
-        let epoch = view.cached_tlb_epoch;
+        let epoch = view.operands().loans.epoch;
         assert_eq!(view.read_array::<8>(base), Ok([0; 8]));
         assert_ne!(
             view.operands().entry(base).get().tag,
@@ -463,7 +482,9 @@ mod tests {
         // Simulate a publication between joining the domain and taking a
         // table from a newer reader. The snapshot's current epoch matches
         // the retired table, but the incoming actor has not observed it.
-        let rows = snapshot.take_operands(epoch.wrapping_sub(1));
+        let rows = snapshot
+            .translations()
+            .take_operands(epoch.wrapping_sub(1), false);
         assert_eq!(rows.entry(base).get().tag, Translation::EMPTY.tag);
     }
     #[test]
@@ -476,7 +497,7 @@ mod tests {
         let view = memory.parallel_view(&mut registry).unwrap();
         view.read_array::<8>(base).unwrap();
         let snapshot = Arc::as_ptr(&view.snapshot) as usize;
-        let epoch = view.cached_tlb_epoch;
+        let epoch = view.operands().loans.epoch;
         drop(view);
         memory
             .protect(base, 32 * PAGE_SIZE, Permissions::R)
@@ -487,7 +508,7 @@ mod tests {
             snapshot,
             "exercise in-place refresh"
         );
-        assert_ne!(view.cached_tlb_epoch, epoch);
+        assert_ne!(view.operands().loans.epoch, epoch);
         assert_eq!(view.operands().entry(base).get().tag, 0);
         assert_eq!(view.read_array::<8>(base), Ok([0x73; 8]));
         assert_eq!(
@@ -507,13 +528,13 @@ mod tests {
         memory.commit_parallel().unwrap();
         let view = memory.parallel_view(&mut registry).unwrap();
         view.read_array::<8>(base).unwrap();
-        let epoch = view.cached_tlb_epoch;
+        let epoch = view.operands().loans.epoch;
         drop(view);
         memory.unmap(base, PAGE_SIZE).unwrap();
         memory.reclaim_unused();
         memory.map(base, PAGE_SIZE, Permissions::RW).unwrap();
         let mut view = memory.parallel_view(&mut registry).unwrap();
-        assert_ne!(view.cached_tlb_epoch, epoch);
+        assert_ne!(view.operands().loans.epoch, epoch);
         assert_eq!(view.read_array::<8>(base), Ok([0; 8]));
         view.write_array(base, [0x2a; 8]).unwrap();
         assert_eq!(view.read_array::<8>(base), Ok([0x2a; 8]));
@@ -540,7 +561,9 @@ mod tests {
             second.write_array(cross, [0x31; 4]).unwrap();
             assert_eq!(first.read_array::<4>(cross), Ok([0x31; 4]));
             drop((first, second));
-            assert_eq!(snapshot.tlbs.with(|spare| spare.len()), 0);
+            assert!(snapshot.translations.get().is_none());
+            assert!(snapshot.interpreter.is_none());
+            assert!(!registry.shared.has_interpreter_pool());
             drop(snapshot);
             memory.commit_parallel().unwrap();
             assert_eq!(memory.read_array::<4>(cross), Ok([0x31; 4]));
@@ -553,7 +576,11 @@ mod tests {
         registry.use_hardware();
         let mut jit = memory.parallel_view(&mut registry).unwrap();
         assert!(!jit.hardware_mode && jit.operands.is_none());
+        assert!(jit.snapshot.translations.get().is_none());
         jit.enable_fastmem();
+        assert!(jit.snapshot.translations.get().is_some());
+        assert!(jit.snapshot.interpreter.is_none());
+        assert!(!registry.shared.has_interpreter_pool());
         let mut cpu = jit.clone();
         assert!(cpu.operands.is_some());
         cpu.enable_hardware();
@@ -562,13 +589,13 @@ mod tests {
         assert_eq!(cpu.read_array::<8>(base), Ok([31; 8]));
         let snapshot = cpu.snapshot.clone();
         drop(jit);
-        assert_eq!(snapshot.tlbs.with(|spare| spare.len()), 1);
+        assert_eq!(snapshot.translations().tlbs.with(|spare| spare.len()), 1);
         let mut peer = memory.parallel_view(&mut registry).unwrap();
         peer.enable_hardware();
         assert!(peer.operands.is_none());
-        assert_eq!(snapshot.tlbs.with(|spare| spare.len()), 1);
+        assert_eq!(snapshot.translations().tlbs.with(|spare| spare.len()), 1);
         peer.enable_fastmem();
-        assert_eq!(snapshot.tlbs.with(|spare| spare.len()), 0);
+        assert_eq!(snapshot.translations().tlbs.with(|spare| spare.len()), 0);
         assert_eq!(peer.operands().entry(base).get().tag, 0);
         cpu.write_array(base, [42u8; 8]).unwrap();
         assert_eq!(peer.read_array::<8>(base), Ok([42; 8]));

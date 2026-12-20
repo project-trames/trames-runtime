@@ -2,19 +2,48 @@
 //! Protected CPU aliases and single-page operand accesses for software execution.
 use super::*;
 
+/// The interpreter alone projects pages into process CPU windows and
+/// negotiates striped/raw shared access. JIT fallback only needs operands.
+pub(super) struct Interpreter {
+    pub(super) mmu: mmu::Frozen,
+    pub(super) anonymous: anonymous::SoftwareFrames,
+    pub(super) fast_reads: bool,
+    pub(super) striped_tlb_epoch: AtomicU64,
+    pub(super) striped_anonymous_epoch: AtomicU64,
+    pub(super) prepared_raw: core::sync::atomic::AtomicBool,
+}
+impl Interpreter {
+    pub(super) fn new(pool: &mmu::Pool, space: u64) -> Box<Self> {
+        Box::new(Self {
+            mmu: mmu::Frozen::default(),
+            anonymous: anonymous::SoftwareFrames::new(pool, space),
+            fast_reads: crate::acceleration::fast_paths(),
+            striped_tlb_epoch: AtomicU64::new(u64::MAX),
+            striped_anonymous_epoch: AtomicU64::new(u64::MAX),
+            prepared_raw: core::sync::atomic::AtomicBool::new(false),
+        })
+    }
+}
+
 impl Snapshot {
+    pub(super) fn hardware(&self) -> bool {
+        self.interpreter.is_none()
+    }
+    pub(super) fn fast_reads(&self) -> bool {
+        self.interpreter.as_ref().is_some_and(|i| i.fast_reads)
+    }
     pub(super) fn refresh_mmu_all(&mut self) {
-        if self.hardware {
+        if self.hardware() {
             return;
         }
         let source = self.source.clone();
         self.refresh_mmu(source.keys().copied());
     }
     pub(super) fn refresh_mmu(&mut self, changed: impl IntoIterator<Item = u64>) {
-        if self.hardware {
+        let Some(interpreter) = &mut self.interpreter else {
             return;
-        }
-        let granule = self.mmu.granule();
+        };
+        let granule = interpreter.mmu.granule();
         if granule == 0 {
             return;
         }
@@ -46,7 +75,7 @@ impl Snapshot {
                 permissions = Some(frame.permissions);
                 physical.push((mapping, offset, frame.root_frame));
             }
-            self.mmu.update(base, permissions, &physical);
+            interpreter.mmu.update(base, permissions, &physical);
         }
     }
 }

@@ -158,7 +158,10 @@ impl View {
                 .get_or_insert_with(|| translation::ActiveOperands::acquire(&self.snapshot));
             self.refresh_mappings();
         } else if let Some(active) = self.operands.take() {
-            self.snapshot.mapping.unregister(&active.actor);
+            self.snapshot
+                .translations()
+                .mapping
+                .unregister(&active.actor);
         }
     }
     /// Mapping identity is independent of ordinary data writes. The second

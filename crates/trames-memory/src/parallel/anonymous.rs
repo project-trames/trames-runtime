@@ -15,15 +15,19 @@ pub(crate) struct Anonymous {
     // after the first reference to one of its anonymous pages.
     pages: Shards<Table<Arc<Frame>>>,
     code_epoch: Arc<AtomicU64>,
-    hardware: bool,
     pub(super) native_allowed: bool,
+    pub(super) report: crate::MemoryReport,
+}
+
+/// Window projections and the pending list belong to the interpreter only.
+/// Anonymous hardware faults use the original store directly.
+pub(super) struct SoftwareFrames {
     // Performance-only cold Frame publication generation, not a store counter.
     frame_generation: AtomicU64,
     pending_enabled: core::sync::atomic::AtomicBool,
     pending_frames: Catalog<Table<Weak<Frame>>>,
     mmu: mmu::Pool,
     space: u64,
-    pub(super) report: crate::MemoryReport,
     #[cfg(feature = "native-code")]
     cpu: mmu::Lazy,
 }
@@ -75,7 +79,20 @@ impl Anonymous {
         current.publish(&self.mappings, layout);
         retired
     }
+}
 
+impl SoftwareFrames {
+    pub(super) fn new(pool: &mmu::Pool, space: u64) -> Self {
+        Self {
+            mmu: pool.clone(),
+            space,
+            #[cfg(feature = "native-code")]
+            cpu: mmu::Lazy::default(),
+            frame_generation: AtomicU64::new(0),
+            pending_enabled: core::sync::atomic::AtomicBool::new(false),
+            pending_frames: Default::default(),
+        }
+    }
     pub(super) fn frame_generation(&self) -> u64 {
         self.frame_generation.load(Ordering::Relaxed)
     }
@@ -83,6 +100,7 @@ impl Anonymous {
     /// Complete idle execution set, inherited from View::try_private_epoch.
     pub(super) unsafe fn prepare_backend<const RAW: bool>(
         &self,
+        anonymous: &Anonymous,
         full: bool,
         invalidate: &mut impl FnMut(u64),
     ) -> usize {
@@ -106,7 +124,7 @@ impl Anonymous {
             if !self.pending_frames.inspect(Table::is_empty) {
                 drop(self.pending_frames.edit(core::mem::take));
             }
-            self.for_each_cached_frame(&mut prepare);
+            anonymous.for_each_cached_frame(&mut prepare);
         } else if !self.pending_frames.inspect(Table::is_empty) {
             let pending = self.pending_frames.edit(core::mem::take);
             for (_, frame) in &pending {
@@ -117,12 +135,18 @@ impl Anonymous {
         }
         visited
     }
+    #[cfg(feature = "native-code")]
+    pub(super) fn cpu_page(&self, frame: &Frame) -> Option<mmu::LazyPage> {
+        self.cpu
+            .page(frame.base, frame.bytes.mutable()?, frame.permissions)
+    }
+}
+
+impl Anonymous {
     // The joined hardware backend has dropped every root and the TLB
     // epoch has advanced. Resident bytes and charges belong to Store.
     // A subsequent fault republishes the wrapper against the same bytes.
     pub(super) fn shrink_hardware_cache(&mut self) {
-        debug_assert!(self.hardware);
-        self.pending_frames = Catalog::default();
         self.pages = Default::default();
     }
     fn for_each_cached_frame(&self, mut visit: impl FnMut(&Frame)) {
@@ -133,39 +157,20 @@ impl Anonymous {
             }
         }
     }
-    #[cfg(feature = "native-code")]
-    pub(super) fn cpu_page(&self, frame: &Frame) -> Option<mmu::LazyPage> {
-        if self.hardware {
-            return None;
-        }
-        self.cpu
-            .page(frame.base, frame.bytes.mutable()?, frame.permissions)
-    }
-    pub(super) fn freeze(
-        memory: &mut Memory,
-        epoch: Arc<AtomicU64>,
-        hardware: bool,
-        _mmu: &mmu::Pool,
-    ) -> Self {
+    pub(super) fn freeze(memory: &mut Memory, epoch: Arc<AtomicU64>) -> Self {
         Self {
-            mmu: _mmu.clone(),
-            space: memory.identity,
             report: memory.memory_report(),
-            #[cfg(feature = "native-code")]
-            cpu: mmu::Lazy::default(),
             mappings: memory.anonymous.observe(&memory.region_layout),
             pages: Default::default(),
             code_epoch: epoch,
-            hardware,
             native_allowed: memory.account.native_allowed(),
-            frame_generation: AtomicU64::new(0),
-            pending_enabled: core::sync::atomic::AtomicBool::new(false),
-            pending_frames: Default::default(),
         }
     }
+}
+impl Snapshot {
     // Unique joined cache. Surviving users of older generations keep
     // their own immutable roots. Only reached pages require reconciliation.
-    pub(super) fn refresh(
+    pub(super) fn refresh_anonymous(
         &mut self,
         current: &mut crate::anonymous::Anonymous,
         layout: &Layout,
@@ -173,12 +178,16 @@ impl Anonymous {
     ) {
         // Joined mapping refresh invalidates backend admission. Its next full
         // scan supersedes old candidates, including dead Weak control blocks.
-        self.pending_frames = Catalog::default();
-        self.prune_against(current, changes);
-        #[cfg(feature = "native-code")]
-        self.cpu.prune();
-        current.publish(&self.mappings, layout);
+        if let Some(interpreter) = &mut self.interpreter {
+            interpreter.anonymous.pending_frames = Catalog::default();
+            #[cfg(feature = "native-code")]
+            interpreter.anonymous.cpu.prune();
+        }
+        self.anonymous.prune_against(current, changes);
+        current.publish(&self.anonymous.mappings, layout);
     }
+}
+impl Anonymous {
     pub(super) fn hardware_block_range(
         &self,
         base: u64,
@@ -348,17 +357,22 @@ impl Anonymous {
             .get(shard(address))?
             .inspect(|pages| pages.get(&address).cloned())
     }
-    pub(super) fn get(
+}
+impl Snapshot {
+    pub(super) fn anonymous_frame(
         &self,
         mm: &Mm,
         address: u64,
         access: Access,
     ) -> Result<Option<Arc<Frame>>, MemoryError> {
-        self.resolve(mm, address, Some(access), |r, base| {
-            self.software_frame(r, base)
-        })
+        self.anonymous
+            .resolve(mm, address, Some(access), |r, base| {
+                let software = self.interpreter.as_ref().map(|i| &i.anonymous);
+                self.anonymous.software_frame(r, base, software)
+            })
     }
-
+}
+impl Anonymous {
     pub(super) fn physical(
         &self,
         mm: &Mm,
@@ -366,7 +380,7 @@ impl Anonymous {
         access: Option<Access>,
     ) -> Result<Option<Physical>, MemoryError> {
         self.resolve(mm, address, access, |r, base| {
-            Physical::new(base, r, self.resident(r, base))
+            Physical::new(base, r, r.template.store.get(base))
         })
     }
 
@@ -397,12 +411,13 @@ impl Anonymous {
         Ok(Some(acquire(&r, address & !(PAGE_SIZE - 1))))
     }
 
-    fn resident(&self, r: &Range, base: u64) -> Arc<Resident> {
+    fn resident(r: &Range, base: u64, interpreter: Option<&SoftwareFrames>) -> Arc<Resident> {
         r.template.store.get_with_slot(base, || {
+            let software = interpreter?;
             let windows = crate::acceleration::fast_paths() || {
                 #[cfg(feature = "native-code")]
                 {
-                    self.cpu.available()
+                    software.cpu.available()
                 }
                 #[cfg(not(feature = "native-code"))]
                 {
@@ -411,18 +426,23 @@ impl Anonymous {
             };
             // Physical 4KiB slots do not require 4KiB CPU protection.
             // Pool budget/allocation failure retains the existing heap fallback.
-            (!self.hardware && windows && !r.template.page.permissions.execute)
-                .then(|| self.mmu.slot(self.space, base))
+            (windows && !r.template.page.permissions.execute)
+                .then(|| software.mmu.slot(software.space, base))
                 .flatten()
         })
     }
 
-    fn software_frame(&self, r: &Range, base: u64) -> Arc<Frame> {
+    fn software_frame(
+        &self,
+        r: &Range,
+        base: u64,
+        interpreter: Option<&SoftwareFrames>,
+    ) -> Arc<Frame> {
         let pages = self.pages.open(shard(base));
         if let Some(frame) = pages.inspect(|pages| pages.get(&base).cloned()) {
             return frame;
         }
-        let resident = self.resident(r, base);
+        let resident = Self::resident(r, base, interpreter);
         // This store is private to the VM: fork adopts reached pages and
         // gives unreached child ranges a new store. Existing coordinator
         // wrappers/pins retain another Arc and stay guarded. Registering a
@@ -485,11 +505,14 @@ impl Anonymous {
         }
         // Only the installing worker records a candidate. Backend admission
         // requires all workers to be idle, including this publisher.
-        if !self.hardware && crate::acceleration::fast_paths() {
-            self.frame_generation.fetch_add(1, Ordering::Relaxed);
+        let Some(software) = interpreter else {
+            return frame;
+        };
+        if crate::acceleration::fast_paths() {
+            software.frame_generation.fetch_add(1, Ordering::Relaxed);
         }
-        if self.pending_enabled.load(Ordering::Relaxed) {
-            self.pending_frames.edit(|pending| {
+        if software.pending_enabled.load(Ordering::Relaxed) {
+            software.pending_frames.edit(|pending| {
                 pending.insert(pending.len() as u64, Arc::downgrade(&frame));
             });
         }
@@ -526,10 +549,12 @@ mod tests {
         memory.map(base, 512 * PAGE_SIZE, Permissions::RW).unwrap();
         let view = memory.parallel_view(&mut Default::default()).unwrap();
         let mm = view.mm();
-        let anonymous = &view.snapshot.anonymous;
+        let snapshot = &view.snapshot;
+        let anonymous = &snapshot.anonymous;
+        let software = &snapshot.interpreter.as_ref().unwrap().anonymous;
         // SAFETY: no worker has entered this snapshot yet.
         assert_eq!(
-            unsafe { anonymous.prepare_backend::<true>(true, &mut |_| {}) },
+            unsafe { software.prepare_backend::<true>(anonymous, true, &mut |_| {}) },
             0
         );
         let start = std::sync::Barrier::new(12);
@@ -538,7 +563,10 @@ mod tests {
                 .map(|_| {
                     scope.spawn(|| {
                         start.wait();
-                        anonymous.get(mm, base, Access::Read).unwrap().unwrap()
+                        snapshot
+                            .anonymous_frame(mm, base, Access::Read)
+                            .unwrap()
+                            .unwrap()
                     })
                 })
                 .collect();
@@ -546,13 +574,13 @@ mod tests {
         });
         assert!(frames.iter().all(|f| Arc::ptr_eq(f, &frames[0])));
         drop(frames);
-        assert_eq!(anonymous.pending_frames.inspect(Table::len), 1);
+        assert_eq!(software.pending_frames.inspect(Table::len), 1);
         // SAFETY: all publishers have joined and released their frames.
         assert_eq!(
-            unsafe { anonymous.prepare_backend::<true>(false, &mut |_| {}) },
+            unsafe { software.prepare_backend::<true>(anonymous, false, &mut |_| {}) },
             1
         );
-        assert!(anonymous.pending_frames.inspect(Table::is_empty));
+        assert!(software.pending_frames.inspect(Table::is_empty));
     }
 
     #[test]
@@ -567,27 +595,28 @@ mod tests {
         }
         let snapshot = a.snapshot.clone();
         let anonymous = &snapshot.anonymous;
-        assert!(!anonymous.pending_enabled.load(Ordering::Relaxed));
-        assert!(anonymous.pending_frames.inspect(Table::is_empty));
+        let software = &snapshot.interpreter.as_ref().unwrap().anonymous;
+        assert!(!software.pending_enabled.load(Ordering::Relaxed));
+        assert!(software.pending_frames.inspect(Table::is_empty));
         assert_eq!(
-            unsafe { anonymous.prepare_backend::<true>(true, &mut |_| {}) },
+            unsafe { software.prepare_backend::<true>(anonymous, true, &mut |_| {}) },
             3
         );
         assert_eq!(
-            unsafe { anonymous.prepare_backend::<true>(false, &mut |_| {}) },
+            unsafe { software.prepare_backend::<true>(anonymous, false, &mut |_| {}) },
             0
         );
         a.write_array(base + 30 * PAGE_SIZE, [9]).unwrap();
         assert_eq!(
-            unsafe { anonymous.prepare_backend::<true>(false, &mut |_| {}) },
+            unsafe { software.prepare_backend::<true>(anonymous, false, &mut |_| {}) },
             1
         );
         assert_eq!(
-            unsafe { anonymous.prepare_backend::<true>(false, &mut |_| {}) },
+            unsafe { software.prepare_backend::<true>(anonymous, false, &mut |_| {}) },
             0
         );
         assert_eq!(
-            unsafe { anonymous.prepare_backend::<false>(true, &mut |_| {}) },
+            unsafe { software.prepare_backend::<false>(anonymous, true, &mut |_| {}) },
             4
         );
     }
@@ -599,13 +628,12 @@ mod tests {
         let mut a = memory.parallel_view(&mut Default::default()).unwrap();
         let b = a.clone();
         a.write_array(base, [1]).unwrap();
+        let software = &b.snapshot.interpreter.as_ref().unwrap().anonymous;
         unsafe {
-            a.snapshot
-                .anonymous
-                .prepare_backend::<true>(true, &mut |_| {});
+            software.prepare_backend::<true>(&a.snapshot.anonymous, true, &mut |_| {});
         }
         a.write_array(base + PAGE_SIZE, [2]).unwrap();
-        assert_eq!(a.snapshot.anonymous.pending_frames.inspect(Table::len), 1);
+        assert_eq!(software.pending_frames.inspect(Table::len), 1);
         drop(a);
         drop(b);
         memory.commit_parallel().unwrap();
@@ -614,6 +642,9 @@ mod tests {
         if let Some(cache) = &memory.parallel_cache {
             assert!(cache
                 .snapshot
+                .interpreter
+                .as_ref()
+                .unwrap()
                 .anonymous
                 .pending_frames
                 .inspect(Table::is_empty));

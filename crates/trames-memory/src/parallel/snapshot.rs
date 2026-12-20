@@ -300,7 +300,7 @@ impl Snapshot {
         addresses: impl Iterator<Item = u64>,
         mut ranges: Vec<core::ops::Range<u64>>,
     ) {
-        if !self.hardware {
+        if !self.hardware() {
             return;
         }
         for address in addresses {
@@ -422,9 +422,7 @@ impl Memory {
         }
         if self.parallel_anonymous_dirty || !changes.is_empty() {
             snapshot.invalidate_tlb_epoch();
-            snapshot
-                .anonymous
-                .refresh(&mut self.anonymous, &self.region_layout, &changes);
+            snapshot.refresh_anonymous(&mut self.anonymous, &self.region_layout, &changes);
             self.anonymous_retired.clear();
             self.parallel_anonymous_dirty = false;
         }
@@ -659,7 +657,7 @@ impl Memory {
         }
         if self.parallel_anonymous_dirty || !anonymous_changes.is_empty() {
             let joined = !self.has_parallel_users();
-            snapshot.anonymous.refresh(
+            snapshot.refresh_anonymous(
                 &mut self.anonymous,
                 &self.region_layout,
                 &anonymous_changes,
