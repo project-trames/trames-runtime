@@ -26,11 +26,12 @@ impl ExecutionState for Software {
 impl Memory {
     /// Cold executor admission. Does not create a hardware map or extra worker.
     pub fn prepare_interpreter_mappings(&mut self) -> Result<(), MemoryError> {
-        if let Some(shared) = self.shared.clone() {
+        if let Some(shared) = self.owner.shared().cloned() {
             return shared.borrow_mut().prepare_interpreter_mappings();
         }
-        if self.mm.state.is_some()
+        if self.owner.mm.state.is_some()
             || self
+                .owner
                 .parallel_cache
                 .as_ref()
                 .is_some_and(|cache| cache.hardware())
@@ -40,7 +41,7 @@ impl Memory {
         // Service users may predate first execution. Preserve their admission
         // and the journal until every active user has returned. A retained
         // cache alone never prevents attaching the software backend.
-        if let Some(mm) = Arc::get_mut(&mut self.mm) {
+        if let Some(mm) = Arc::get_mut(&mut self.owner.mm) {
             mm.state = Some(Arc::new(Software));
         }
         Ok(())
@@ -367,18 +368,18 @@ mod tests {
         old.write_array(base, [37; 8]).unwrap();
         memory.prepare_interpreter_mappings().unwrap();
         assert!(
-            memory.mm.state.is_none(),
+            memory.owner.mm.state.is_none(),
             "retained actor must keep old admission"
         );
         assert_eq!(
-            Arc::as_ptr(&memory.parallel_cache.as_ref().unwrap().snapshot),
+            Arc::as_ptr(&memory.owner.parallel_cache.as_ref().unwrap().snapshot),
             identity
         );
         drop(old);
         memory.prepare_interpreter_mappings().unwrap();
-        assert!(memory.mm.state.as_ref().unwrap().software_mappings());
+        assert!(memory.owner.mm.state.as_ref().unwrap().software_mappings());
         assert_eq!(
-            Arc::as_ptr(&memory.parallel_cache.as_ref().unwrap().snapshot),
+            Arc::as_ptr(&memory.owner.parallel_cache.as_ref().unwrap().snapshot),
             identity
         );
         let view = memory.parallel_view(&mut Registry::default()).unwrap();

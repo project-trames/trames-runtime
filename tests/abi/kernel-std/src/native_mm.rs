@@ -203,11 +203,18 @@ fn state_fields(source: &str) -> Edges {
                 "View" | "Snapshot" | "Registry" | "Frame" => {
                     name.starts_with("hardware") || name == "execution_state"
                 }
-                "Memory" => name.starts_with("parallel_"),
+                "Memory" | "Original" | "Mm" => name.starts_with("parallel_"),
                 _ => false,
             };
             if legacy {
-                fields.insert(format!("{}\t{name}", s.ident), 1);
+                // Splitting off a task handle changes neither the owner's
+                // debt nor the allowance for copies of the same field.
+                let owner = if s.ident == "Original" {
+                    "Memory".to_owned()
+                } else {
+                    s.ident.to_string()
+                };
+                *fields.entry(format!("{owner}\t{name}")).or_default() += 1;
             }
         }
     }
@@ -387,6 +394,18 @@ mod tests {
                 std::panic::catch_unwind(|| check_reductions(&base, &manifest(change))).is_err()
             );
         }
+    }
+
+    #[test]
+    fn extracting_the_address_space_is_not_removing_parallel_state() {
+        let before = state_fields("struct Memory { parallel_cache: Cache }");
+        let after = state_fields("struct Original { parallel_cache: Cache }");
+        assert_eq!(before, after);
+        let duplicate = state_fields(
+            "struct Memory { parallel_cache: Cache } struct Original { parallel_cache: Cache }",
+        );
+        assert_eq!(duplicate["Memory\tparallel_cache"], 2);
+        assert_eq!(state_fields("struct Mm { parallel_cache: Cache }").len(), 1);
     }
 
     #[test]

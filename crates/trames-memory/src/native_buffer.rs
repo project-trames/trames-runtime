@@ -34,7 +34,7 @@ impl Memory {
         address: u64,
         length: usize,
     ) -> Result<NativeBuffer, MemoryError> {
-        if let Some(root) = &self.shared {
+        if let Some(root) = self.owner.shared() {
             return root.borrow_mut().pin_native_rw(address, length);
         }
         if !self.parallel_views_quiescent() {
@@ -142,10 +142,12 @@ impl Memory {
         // bindings. Ordinary loads do not acquire new counters or barriers.
         let start = (address & 0x00ff_ffff_ffff_ffff) & !(PAGE_SIZE - 1);
         for i in 0..pages.len() {
-            self.parallel_mappings.insert(start + i as u64 * PAGE_SIZE);
+            self.owner
+                .parallel_mappings
+                .insert(start + i as u64 * PAGE_SIZE);
         }
-        self.revision = self.revision.wrapping_add(1);
-        self.parallel_cache = None;
+        self.owner.revision = self.owner.revision.wrapping_add(1);
+        self.owner.parallel_cache = None;
         self.refresh_mapping_mmu(start, pages.len() as u64 * PAGE_SIZE);
         self.invalidate_translations();
         Ok(NativeBuffer {

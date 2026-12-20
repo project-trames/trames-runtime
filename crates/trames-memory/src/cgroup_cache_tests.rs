@@ -402,7 +402,7 @@ fn eviction_hints_survive_other_groups_and_follow_moved_aliases() {
     assert_eq!(memory.read_array::<1>(moved).unwrap(), [9]);
     assert!(cache.owners.mark_reclaimed());
     cache.owners.invalidate_evicted_cache();
-    let stale = memory.frames[memory.pages[&moved]]
+    let stale = memory.owner.frames[memory.owner.pages[&moved]]
         .as_ref()
         .unwrap()
         .charge
@@ -411,7 +411,10 @@ fn eviction_hints_survive_other_groups_and_follow_moved_aliases() {
     for (i, controller) in [&unrelated, &group].into_iter().enumerate() {
         let wait = controller.release_mappings(PAGE_SIZE as usize).unwrap();
         assert!(memory.activate_proc_reads() && wait.ready());
-        let current = &memory.frames[memory.pages[&moved]].as_ref().unwrap().charge;
+        let current = &memory.owner.frames[memory.owner.pages[&moved]]
+            .as_ref()
+            .unwrap()
+            .charge;
         assert_eq!(Arc::ptr_eq(&stale, current), i == 0);
         assert_eq!(pressure.scanned_pages(), 1 + i as u64);
     }
@@ -536,17 +539,17 @@ fn sparse_budget_rebind_commits_file_links_only_after_all_charges() {
         for n in [1, 3] {
             assert_eq!(mm.read_array::<1>(BASE + n * p), Ok([9]));
         }
-        assert!(mm.pages.is_empty());
-        let old = mm.mm.account.clone();
+        assert!(mm.owner.pages.is_empty());
+        let old = mm.owner.mm.account.clone();
         assert_eq!(mm.set_total_limit(p as usize), Err(MemoryError::Limit));
-        assert!(mm.pages.is_empty());
+        assert!(mm.owner.pages.is_empty());
         assert_eq!(old.resident_bytes(), (2 * p) as usize);
         assert_eq!(raw[3].owners.resident_count(), 1);
         raw[3].owners.invalidate_evicted_cache();
         assert_eq!(old.resident_bytes(), p as usize);
         assert_eq!(mm.read_array::<1>(BASE + p), Ok([9]));
         mm.set_total_limit((2 * p) as usize).unwrap();
-        assert!(mm.pages.is_empty());
+        assert!(mm.owner.pages.is_empty());
         assert_eq!(old.resident_bytes(), 0);
         assert_eq!(mm.resident_bytes(), (2 * p) as usize);
         for i in [3, 5] {
@@ -594,12 +597,12 @@ fn sparse_remap_keeps_file_offsets_and_one_cache_link_per_alias() {
         );
         assert_eq!(mm.read_array::<1>(BASE + 7 * p).unwrap(), [11]);
         mm.remap(BASE, size, dest, size, true).unwrap();
-        assert!(mm.pages.is_empty());
+        assert!(mm.owner.pages.is_empty());
         mm.map(BASE, size, Permissions::RW).unwrap();
         // No access to the moved page before eviction may be required
         // to make the new target visible to reclaim.
         raw[11].owners.invalidate_evicted_cache();
-        assert_eq!(mm.mm.account.targets.take_addresses(), [dest + 7 * p]);
+        assert_eq!(mm.owner.mm.account.targets.take_addresses(), [dest + 7 * p]);
         assert_eq!(mm.read_array::<1>(BASE + 7 * p).unwrap(), [0]);
         assert_eq!(mm.read_array::<1>(dest + 7 * p).unwrap(), [11]);
         assert_eq!(mm.read_array::<1>(dest + 9 * p).unwrap(), [13]);
@@ -639,6 +642,7 @@ fn evicted_linear_extents_refault_with_original_offsets_and_isolate_cow() {
         available: 96 << 20,
     }));
     assert!(mm
+        .owner
         .mm
         .account
         .total
@@ -686,7 +690,7 @@ fn evicted_linear_extents_refault_with_original_offsets_and_isolate_cow() {
     }
     let wait = group.release_mappings(PAGE_SIZE as usize).unwrap();
     assert!(mm.activate_proc_reads() && wait.ready());
-    assert_eq!(mm.pages.len(), 1);
+    assert_eq!(mm.owner.pages.len(), 1);
     assert_eq!(mm.resident_bytes(), PAGE_SIZE as usize);
     assert_eq!(mm.read_array::<1>(at(48)).unwrap(), [237]);
     let view = mm.parallel_view(&mut registry).unwrap();
@@ -749,6 +753,7 @@ fn physical_translation_reclaim_requires_low_watermark_and_complete_join() {
     let mut mm = mapped(&cache, true);
     mm.set_total_limit(128 << 20).unwrap();
     assert!(mm
+        .owner
         .mm
         .account
         .total
@@ -797,7 +802,8 @@ fn physical_translation_reclaim_requires_low_watermark_and_complete_join() {
         assert_eq!(roots.targeted.load(Relaxed), targeted);
         assert_eq!(mm.resident_bytes(), resident);
         assert_eq!(
-            mm.parallel_cache
+            mm.owner
+                .parallel_cache
                 .as_ref()
                 .unwrap()
                 .anonymous_frame_cached(anon),

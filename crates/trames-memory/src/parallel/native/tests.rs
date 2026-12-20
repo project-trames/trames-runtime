@@ -227,7 +227,7 @@ fn backing_alias_moves_snapshot_source_and_pair_reads_lock_once() {
     memory
         .map_shared_anonymous(0x1000, PAGE_SIZE, Permissions::RW, false)
         .unwrap();
-    let object = memory.frames[memory.pages[&0x1000]]
+    let object = memory.owner.frames[memory.owner.pages[&0x1000]]
         .as_ref()
         .unwrap()
         .backing

@@ -50,16 +50,17 @@ impl HardwareWriteFrame {
 pub use trames_execution::memory::HardwarePageInfo;
 impl Memory {
     pub fn hardware_page_info(&self, base: u64) -> Result<HardwarePageInfo, MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().hardware_page_info(base);
         }
         if !base.is_multiple_of(PAGE_SIZE) {
             return Err(MemoryError::InvalidRange);
         }
         let page = if let Some(frame) = self.frame(base) {
-            self.frames[frame].as_ref().unwrap()
+            self.owner.frames[frame].as_ref().unwrap()
         } else {
-            self.anonymous
+            self.owner
+                .anonymous
                 .page(base)
                 .ok_or(MemoryError::Unmapped(base))?;
             self.sparse_page(base)
@@ -67,7 +68,7 @@ impl Memory {
         page.check_backing(base)?;
         // Shared providers need a common physical export, not a private shadow
         // that silently diverges from file I/O or another VM. Pins remain actors.
-        if page.backing.as_ref().is_some_and(|b| b.shared) || self.page_pinned(page) {
+        if page.backing.as_ref().is_some_and(|b| b.shared) || self.owner.page_pinned(page) {
             return Err(MemoryError::BackingIo(95));
         }
         Ok(HardwarePageInfo {
@@ -109,7 +110,7 @@ impl Memory {
         write: bool,
         initially_zero: bool,
     ) -> Result<HardwarePageInfo, MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             // SAFETY: same original VM ownership contract, with one local borrow.
             return unsafe {
                 shared
@@ -124,7 +125,7 @@ impl Memory {
         self.flush_before_edit()?;
         self.materialize_descriptors(base, PAGE_SIZE as usize);
         let frame = self.frame(base).unwrap();
-        let page = self.frames[frame].as_mut().unwrap();
+        let page = self.owner.frames[frame].as_mut().unwrap();
         page.refresh_private_backing();
         if write {
             if !page.permissions.write {
@@ -160,12 +161,12 @@ impl Memory {
             }
         }
         page.bytes = Arc::new(PageBytes::Concurrent(storage));
-        self.parallel_cache = None;
-        if self.mm.tracking_mappings() {
-            self.parallel_mappings.insert(base);
+        self.owner.parallel_cache = None;
+        if self.owner.mm.tracking_mappings() {
+            self.owner.parallel_mappings.insert(base);
         }
         self.retire_cpu_aliases();
-        self.revision = self.revision.wrapping_add(1);
+        self.owner.revision = self.owner.revision.wrapping_add(1);
         self.hardware_page_info(base)
     }
     /// Publish a stopped hardware CPU's possibly-written page conservatively.
@@ -174,18 +175,21 @@ impl Memory {
     /// All hardware stores have stopped and no concurrent byte accessor exists.
     /// `base` must identify a page bound under bind_hardware_page's contract.
     pub unsafe fn finish_hardware_write(&mut self, base: u64) -> Result<(), MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             // SAFETY: same stopped original VM.
             return unsafe { shared.borrow_mut().finish_hardware_write(base) };
         }
         let frame = self.frame(base).ok_or(MemoryError::Unmapped(base))?;
-        let page = self.frames[frame].as_mut().unwrap();
+        let page = self.owner.frames[frame].as_mut().unwrap();
         let bytes = page.bytes.shared().ok_or(MemoryError::InvalidRange)?;
         bytes.with_write(0, PAGE_SIZE as usize, |_| {});
         page.data_revision = page.data_revision.wrapping_add(1);
         if page.permissions.execute {
             self.advance_code_revision();
-            self.frames[frame].as_mut().unwrap().instruction_revision = self.code_revision;
+            self.owner.frames[frame]
+                .as_mut()
+                .unwrap()
+                .instruction_revision = self.owner.code_revision;
         }
         Ok(())
     }

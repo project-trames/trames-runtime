@@ -132,12 +132,12 @@ impl Memory {
         maximum: Permissions,
         owner: Arc<dyn SegmentAttachment>,
     ) {
-        if let Some(root) = &self.shared {
+        if let Some(root) = self.owner.shared() {
             return root
                 .borrow_mut()
                 .track_attachment(address, length, maximum, owner);
         }
-        self.attachments.0.push(Piece {
+        self.owner.attachments.0.push(Piece {
             start: address,
             end: address + length,
             offset: 0,
@@ -146,11 +146,12 @@ impl Memory {
         });
     }
     pub fn detach_segment(&mut self, address: u64, pid: u32) -> Result<(), MemoryError> {
-        if let Some(root) = &self.shared {
+        if let Some(root) = self.owner.shared() {
             return root.borrow_mut().detach_segment(address, pid);
         }
         let matches = |p: &Piece| p.start.checked_sub(p.offset) == Some(address);
         let first = self
+            .owner
             .attachments
             .0
             .iter()
@@ -159,6 +160,7 @@ impl Memory {
             .ok_or(MemoryError::InvalidRange)?;
         let owner = first.owner.clone();
         let spans: Vec<_> = self
+            .owner
             .attachments
             .0
             .iter()

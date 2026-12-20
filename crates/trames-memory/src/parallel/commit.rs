@@ -321,14 +321,14 @@ impl Memory {
     /// already paid for its physical owner. A changed mapping or a newer
     /// fork must retry against the new generation instead.
     pub(crate) fn activate_fork_write(&mut self, base: u64, identity: u64) {
-        let Some(snapshot) = self.parallel_cache.as_ref().map(|c| &c.snapshot) else {
+        let Some(snapshot) = self.owner.parallel_cache.as_ref().map(|c| &c.snapshot) else {
             return;
         };
         let Some(old) = snapshot.explicit(base) else {
             // A joined write that cannot replace a live PTE uses the
             // original mm's ordinary single-page write path. Never charge
             // or move a replacement mapping on behalf of a stale waiter.
-            let Some(range) = self.anonymous.containing(base).map(|(_, r)| r) else {
+            let Some(range) = self.owner.anonymous.containing(base).map(|(_, r)| r) else {
                 return;
             };
             if range.template.page.permissions.write
@@ -346,18 +346,18 @@ impl Memory {
         {
             return;
         }
-        let Some(&index) = self.pages.get(&base) else {
+        let Some(&index) = self.owner.pages.get(&base) else {
             return;
         };
-        let page = self.frames[index].as_ref().unwrap();
+        let page = self.owner.frames[index].as_ref().unwrap();
         if !Arc::ptr_eq(&page.charge, &old.charge) || !page.permissions.write {
             return;
         }
         // Frozen readers keep the old storage until they all leave. The
         // next prepare_frame can take sole ownership or detach one page.
-        if self.parallel_mappings.insert(base) {
+        if self.owner.parallel_mappings.insert(base) {
             self.invalidate_translations();
-            self.revision = self.revision.wrapping_add(1);
+            self.owner.revision = self.owner.revision.wrapping_add(1);
         }
     }
 }
@@ -369,23 +369,27 @@ impl Memory {
     /// private execution actor. Guarded external borrows may remain. This does
     /// not rebuild mappings, change permissions or extend a private epoch.
     pub fn current_parallel_view(&self) -> Option<View> {
-        if let Some(memory) = &self.shared {
+        if let Some(memory) = self.owner.shared() {
             return memory.borrow().current_parallel_view();
         }
         if self.mapping_cleanup_pending()
-            || self.writes.as_ref().is_some_and(|j| j.retry_required())
+            || self
+                .owner
+                .writes
+                .as_ref()
+                .is_some_and(|j| j.retry_required())
         {
             return None;
         }
-        let cache = self.parallel_cache.as_ref()?;
-        if self.layout_publication.is_none() && cache.snapshot.backings.has_layouts() {
+        let cache = self.owner.parallel_cache.as_ref()?;
+        if self.owner.layout_publication.is_none() && cache.snapshot.backings.has_layouts() {
             return None;
         }
         Some(View::new(
-            &self.mm,
+            &self.owner.mm,
             cache.snapshot.clone(),
-            self.layout_publication.clone(),
-            self.vma_policy.nodes.clone(),
+            self.owner.layout_publication.clone(),
+            self.owner.vma_policy.nodes.clone(),
         ))
     }
     /// Park a byte operation performed by the owner of a stopped mm. An
@@ -425,33 +429,38 @@ impl Memory {
         &self,
         signal: &Arc<trames_shared::IoSignal>,
     ) -> trames_shared::IoSubscription {
-        if let Some(memory) = &self.shared {
+        if let Some(memory) = self.owner.shared() {
             return memory.borrow().subscribe_parallel_idle(signal);
         }
-        self.parallel_users
+        self.owner
+            .parallel_users
+            .get_or_init(Default::default)
             .idle
             .get_or_publish(Default::default)
             .subscribe(signal)
     }
     pub fn parallel_views_quiescent(&self) -> bool {
-        self.shared.as_ref().map_or_else(
+        self.owner.shared().map_or_else(
             || !self.has_parallel_users(),
             |memory| memory.borrow().parallel_views_quiescent(),
         )
     }
     #[inline]
     pub(crate) fn note_parallel_write(&mut self, frame: usize) {
-        if self.parallel_cache.is_some() {
-            let page = self.frames[frame].as_mut().expect("written page");
+        if self.owner.parallel_cache.is_some() {
+            let page = self.owner.frames[frame].as_mut().expect("written page");
             if !page.parallel_dirty {
                 page.data_revision = page.data_revision.wrapping_add(1);
                 page.parallel_dirty = true;
-                self.parallel_dirty.push(frame);
+                self.owner.parallel_dirty.push(frame);
             }
         }
     }
     pub(crate) fn has_parallel_users(&self) -> bool {
-        self.parallel_users.count.load(Ordering::Acquire) != 0
+        self.owner
+            .parallel_users
+            .get()
+            .is_some_and(|users| users.count.load(Ordering::Acquire) != 0)
     }
     pub(crate) fn prepare_shared_storage(
         &mut self,
@@ -465,7 +474,7 @@ impl Memory {
         if registry.hardware {
             return;
         }
-        let page = self.frames[frame].as_ref().expect("mapped frame");
+        let page = self.owner.frames[frame].as_ref().expect("mapped frame");
         // Untouched anonymous zeros need neither RAM nor a physical VA owner.
         // Publishing them into mapped storage would retain whole windows over
         // fork even though no guest store has ever charged these bytes. The
@@ -482,7 +491,7 @@ impl Memory {
             // A true fork detaches a writable COW page once, into mapped RAM;
             // worker Arc owners alone never trigger that copy.
             let data = copy.then(|| page.bytes.snapshot());
-            if let Some(mut bytes) = self.mmu.as_ref().and_then(|mmu| mmu.page(base)) {
+            if let Some(mut bytes) = self.owner.mmu.as_ref().and_then(|mmu| mmu.page(base)) {
                 if let Some(data) = data {
                     Arc::get_mut(&mut bytes)
                         .expect("fresh page owner")
@@ -491,7 +500,7 @@ impl Memory {
                         registry.metrics.cow_detach_bytes += PAGE_SIZE;
                     }
                 }
-                self.frames[frame].as_mut().unwrap().bytes = bytes;
+                self.owner.frames[frame].as_mut().unwrap().bytes = bytes;
             }
         }
     }
@@ -499,7 +508,7 @@ impl Memory {
     /// virtual addresses and after fork. Private/anonymous addresses use mm+VA.
     pub fn shared_futex_key(&self, address: u64) -> Result<Option<(u64, u64, u64)>, MemoryError> {
         let address = address & 0x00ffffffffffffff;
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().shared_futex_key(address);
         }
         let page = self.page_for_access(address, 4, Access::Read)?;
@@ -509,7 +518,7 @@ impl Memory {
     /// Freeze mapping metadata while retaining coherent shared bytes. The host
     /// must join every view user before kernel operations or backing commit.
     pub fn parallel_view(&mut self, registry: &mut Registry) -> Option<View> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().parallel_view(registry);
         }
         if !self.reap_mapping_cleanup().ok()? {
@@ -518,9 +527,11 @@ impl Memory {
         // Never refresh or replace a projection over failed writes. A
         // projection cannot report the provider error to its caller. Leave
         // those effects with the original mm for an explicit joined retry.
-        if self.writes.as_ref().is_some_and(|j| {
+        if self.owner.writes.as_ref().is_some_and(|j| {
             j.retry_required()
-                || (j.pending() && self.parallel_cache.is_none() && !self.has_parallel_users())
+                || (j.pending()
+                    && self.owner.parallel_cache.is_none()
+                    && !self.has_parallel_users())
         }) {
             return None;
         }
@@ -528,6 +539,7 @@ impl Memory {
         // retry services their pending descriptors through the same path.
         if !self.has_parallel_users() {
             let report = self
+                .owner
                 .report_cache
                 .borrow()
                 .as_ref()
@@ -544,9 +556,9 @@ impl Memory {
         // A CPU which can fault on COW consumes the original sparse
         // owners directly. Eager projections are confined to execution
         // modes which cannot resume a write at the original instruction.
-        if self.fork_epoch.get() != 0
-            && self.parallel_cache.as_ref().is_none_or(|cache| {
-                cache.source_fork_epoch != self.fork_epoch.get()
+        if self.owner.fork_epoch.get() != 0
+            && self.owner.parallel_cache.as_ref().is_none_or(|cache| {
+                cache.source_fork_epoch != self.owner.fork_epoch.get()
                     || (cache.snapshot.hardware_cow && !registry.hardware_cow)
             })
             && !(registry.hardware_cow && self.memory_report().supports_reads())
@@ -559,55 +571,58 @@ impl Memory {
         // A resumed runtime can construct a new coordinator registry. Cached
         // shared pages must join that registry's alias/code domain, not silently
         // retain an earlier one while fork peers allocate duplicate snapshots.
-        if self.parallel_cache.as_ref().is_some_and(|c| {
+        if self.owner.parallel_cache.as_ref().is_some_and(|c| {
             c.snapshot.hardware() != registry.hardware
                 || c.snapshot.hardware_cow != registry.hardware_cow
                 || c.snapshot.va_limit != self.va_limit()
                 || !Arc::ptr_eq(&c.snapshot.code_epoch, &registry.code_epoch)
-                || c.source_fork_epoch != self.fork_epoch.get()
+                || c.source_fork_epoch != self.owner.fork_epoch.get()
         }) {
-            self.parallel_cache = None;
+            self.owner.parallel_cache = None;
         }
         let backing_revision = self.backing_epoch();
-        if let Some(c) = &self.parallel_cache {
-            if c.source_revision == self.revision
+        if let Some(c) = &self.owner.parallel_cache {
+            if c.source_revision == self.owner.revision
                 && c.source_backing_revision == backing_revision
-                && !self.parallel_anonymous_dirty
+                && !self.owner.parallel_anonymous_dirty
             {
                 registry.metrics.cache_hits += 1;
                 return Some(View::new(
-                    &self.mm,
+                    &self.owner.mm,
                     c.snapshot.clone(),
                     publication,
-                    self.vma_policy.nodes.clone(),
+                    self.owner.vma_policy.nodes.clone(),
                 ));
             }
         }
         // Data-only coordinator writes reuse the immutable mapping table and
         // refresh just dirty frames. No Arc/map rebuild or full page-table walk
         // for each libc call. Executable/mapping/EOF changes take the slow path.
-        if self.parallel_cache.as_ref().is_some_and(|c| {
-            c.snapshot.code_revision == self.code_revision
+        if self.owner.parallel_cache.as_ref().is_some_and(|c| {
+            c.snapshot.code_revision == self.owner.code_revision
                 && c.source_backing_revision == backing_revision
-                && c.snapshot.identity == self.identity
-                && self.parallel_mappings.is_empty()
-                && !self.parallel_anonymous_dirty
-                && self.parallel_dirty.iter().all(|&index| {
+                && c.snapshot.code_identity == self.owner.code_identity
+                && self.owner.parallel_mappings.is_empty()
+                && !self.owner.parallel_anonymous_dirty
+                && self.owner.parallel_dirty.iter().all(|&index| {
                     let frame = c.snapshot.frames.get(index).expect("dirty frame");
-                    !frame.direct || direct_matches(self.frames[index].as_ref().unwrap(), frame)
+                    !frame.direct
+                        || direct_matches(self.owner.frames[index].as_ref().unwrap(), frame)
                 })
         }) {
             registry.metrics.dirty_refreshes += 1;
-            let mut cache = self.parallel_cache.take().expect("checked cache");
-            let dirty = core::mem::take(&mut self.parallel_dirty);
+            let mut cache = self.owner.parallel_cache.take().expect("checked cache");
+            let dirty = core::mem::take(&mut self.owner.parallel_dirty);
             for &index in &dirty {
-                self.frames[index]
+                self.owner.frames[index]
                     .as_mut()
                     .expect("same mapped frame")
                     .parallel_dirty = false;
             }
             for index in dirty {
-                let page = self.frames[index].as_mut().expect("same mapped frame");
+                let page = self.owner.frames[index]
+                    .as_mut()
+                    .expect("same mapped frame");
                 let frame = cache.snapshot.frames.get(index).expect("same mapped frame");
                 if !frame.direct {
                     let mut data = [0; PAGE_SIZE as usize];
@@ -618,25 +633,26 @@ impl Memory {
                 }
                 frame.refresh_content_metadata(page);
             }
-            cache.source_revision = self.revision;
+            cache.source_revision = self.owner.revision;
             let view = View::new(
-                &self.mm,
+                &self.owner.mm,
                 cache.snapshot.clone(),
                 publication,
-                self.vma_policy.nodes.clone(),
+                self.owner.vma_policy.nodes.clone(),
             );
-            self.parallel_cache = Some(cache);
+            self.owner.parallel_cache = Some(cache);
             return Some(view);
         }
         if self
+            .owner
             .writes
             .as_ref()
-            .is_some_and(|j| j.pending() && j.word_count() < self.frames.len().div_ceil(64))
+            .is_some_and(|j| j.pending() && j.word_count() < self.owner.frames.len().div_ceil(64))
         {
             // Never retire a live writer's slot bitmap to admit a larger mapping.
             return None;
         }
-        if self.parallel_cache.as_ref().is_some_and(|cache| {
+        if self.owner.parallel_cache.as_ref().is_some_and(|cache| {
             Arc::strong_count(&cache.snapshot) == 1
                 && Arc::strong_count(&cache.snapshot.dirty_pages) == 2
         }) {
@@ -644,12 +660,12 @@ impl Memory {
             if view.is_none() {
                 // The failed provider may have consumed the staged slot set.
                 // No later standalone install may accept the previous root.
-                self.reset_active_mappings(self.mm.hardware_ranges_enabled());
+                self.reset_active_mappings(self.owner.mm.hardware_ranges_enabled());
             }
             return view;
         }
         // Unknown mutable backings retain the existing serial path.
-        if self.frames.iter().flatten().any(|p| {
+        if self.owner.frames.iter().flatten().any(|p| {
             p.backing
                 .as_ref()
                 .is_some_and(|b| b.object.parallel_key().is_none())
@@ -661,30 +677,31 @@ impl Memory {
             pool.prune();
         }
         registry.metrics.full_rebuilds += 1;
-        registry.metrics.full_rebuild_pages += self.pages.len() as u64;
-        if let Some(cache) = &self.parallel_cache {
+        registry.metrics.full_rebuild_pages += self.owner.pages.len() as u64;
+        if let Some(cache) = &self.owner.parallel_cache {
             registry.metrics.backing_invalidations +=
                 u64::from(cache.source_backing_revision != backing_revision);
             registry.metrics.code_invalidations +=
-                u64::from(cache.snapshot.code_revision != self.code_revision);
+                u64::from(cache.snapshot.code_revision != self.owner.code_revision);
         }
         let can_refault = registry.hardware_cow && self.memory_report().supports_reads();
         // A complete admission may replace provider or slot identities.
         // Revoke previous grants even if a later admission fails.
-        if registry.hardware || self.mm.tracking_mappings() {
-            let enabled = self.mm.account.native_allowed();
-            Mm::reset_mappings(&mut self.mm, enabled);
+        if registry.hardware || self.owner.mm.tracking_mappings() {
+            let enabled = self.owner.mm.account.native_allowed();
+            Mm::reset_mappings(&mut self.owner.mm, enabled);
         }
-        let old = self.parallel_cache.take();
+        let old = self.owner.parallel_cache.take();
         let mut frames = crate::slots::Sparse::new();
-        let source = self.pages.clone();
+        let source = self.owner.pages.clone();
         let mut backings = snapshot::BackingIndex::default();
         for (&base, &root_frame) in &source {
             self.prepare_shared_storage(base, root_frame, registry);
-            let page = self.frames[root_frame].as_mut().expect("mapped frame");
+            let original = &mut *self.owner;
+            let page = original.frames[root_frame].as_mut().expect("mapped frame");
             let previous = old.as_ref().and_then(|c| c.snapshot.explicit(base));
             let frame = prepare_frame(
-                self.identity,
+                original.code_identity,
                 page,
                 base,
                 root_frame,
@@ -705,54 +722,54 @@ impl Memory {
         }
         let dynamic_code_pages = frames.iter().filter(|frame| frame.dynamic_code).count();
         let anonymous = anonymous::Anonymous::freeze(self, registry.code_epoch.clone());
-        let anonymous_executable = self.anonymous.executable();
+        let anonymous_executable = self.owner.anonymous.executable();
         let mut snapshot = Snapshot {
             va_limit: self.va_limit(),
             translations: Default::default(),
             interpreter: registry
                 .interpreter_pool()
-                .map(|pool| operands::Interpreter::new(pool, self.identity)),
+                .map(|pool| operands::Interpreter::new(pool, self.owner.code_identity)),
             anonymous,
             hardware_cow: registry.hardware_cow,
             dynamic_code: dynamic_code_pages != 0 || anonymous_executable,
             dynamic_code_pages,
-            external_code: self.has_external_code,
-            userfaults: self.userfaults.clone(),
-            async_sources: self.has_async_sources,
+            external_code: self.owner.has_external_code,
+            userfaults: self.owner.userfaults.clone(),
+            async_sources: self.owner.has_async_sources,
             backings,
             backing_revision,
-            identity: self.identity,
-            locks: self.locks.clone(),
-            code_revision: self.code_revision,
+            code_identity: self.owner.code_identity,
+            code_revision: self.owner.code_revision,
             source,
             dirty_pages: self.write_set()?,
             frames,
             code_epoch: registry.code_epoch.clone(),
-            users: Generation::new(&self.parallel_users),
+            users: Generation::new(self.owner.parallel_users.get_or_init(Default::default)),
         };
         snapshot.refresh_mmu_all();
         let snapshot = Arc::new(snapshot);
-        self.parallel_cache = Some(SnapshotCache {
+        self.owner.parallel_cache = Some(SnapshotCache {
             snapshot: snapshot.clone(),
-            source_revision: self.revision,
-            source_fork_epoch: self.fork_epoch.get(),
+            source_revision: self.owner.revision,
+            source_fork_epoch: self.owner.fork_epoch.get(),
             source_backing_revision: backing_revision,
         });
         // The child's first table is now accounted by the physical heap.
-        self.fork_view = None;
-        self.parallel_mappings.clear();
-        self.parallel_anonymous_dirty = false;
-        self.parallel_anonymous_changes.clear();
-        for index in self.parallel_dirty.drain(..) {
-            if let Some(page) = self.frames[index].as_mut() {
+        self.owner.fork_view = None;
+        self.owner.parallel_mappings.clear();
+        self.owner.parallel_anonymous_dirty = false;
+        self.owner.parallel_anonymous_changes.clear();
+        let original = &mut *self.owner;
+        for index in original.parallel_dirty.drain(..) {
+            if let Some(page) = original.frames[index].as_mut() {
                 page.parallel_dirty = false;
             }
         }
         Some(View::new(
-            &self.mm,
+            &original.mm,
             snapshot,
             publication,
-            self.vma_policy.nodes.clone(),
+            original.vma_policy.nodes.clone(),
         ))
     }
     /// This mm's joined CPUs publish dirty metadata and persistence/code hooks.
@@ -778,14 +795,15 @@ impl Memory {
     // Projections observe the result of an original page write. They are
     // disposable. The original mapping supplies the bytes and provider.
     pub(crate) fn observe_page_write(&mut self, root: usize, split: bool) {
-        let Some(frame) = self
+        let original = &mut *self.owner;
+        let Some(frame) = original
             .parallel_cache
             .as_ref()
             .and_then(|c| c.snapshot.frames.get(root))
         else {
             return;
         };
-        let page = self.frames[root].as_ref().unwrap();
+        let page = original.frames[root].as_ref().unwrap();
         if split
             || page.instruction_revision != frame.code_revision
             || (!frame.direct
@@ -794,34 +812,36 @@ impl Memory {
                     .as_ref()
                     .is_some_and(|b| !b.shared && b.private_copy))
         {
-            self.parallel_mappings.insert(frame.base);
+            original.parallel_mappings.insert(frame.base);
         }
         frame.refresh_content_metadata(page);
     }
     pub(crate) fn observe_join(&mut self) {
-        if let Some(cache) = &mut self.parallel_cache {
+        let original = &mut *self.owner;
+        if let Some(cache) = &mut original.parallel_cache {
             // Preserve the backing epoch so a peer still invalidates stale
             // private file translations. Layout/code edits require a refresh.
-            cache.source_revision = if cache.snapshot.code_revision != self.code_revision
-                || !self.parallel_mappings.is_empty()
-                || self.parallel_anonymous_dirty
-                || !self.parallel_dirty.is_empty()
+            cache.source_revision = if cache.snapshot.code_revision != original.code_revision
+                || !original.parallel_mappings.is_empty()
+                || original.parallel_anonymous_dirty
+                || !original.parallel_dirty.is_empty()
             {
-                self.revision.wrapping_sub(1)
+                original.revision.wrapping_sub(1)
             } else {
-                self.revision
+                original.revision
             };
         }
     }
     pub(crate) fn release_layout_publication(&mut self) {
         if !self.has_parallel_users()
             && self
+                .owner
                 .layout_publication
                 .as_ref()
                 .is_some_and(|p| p.pending())
         {
-            self.layout_publication = None;
-            self.layout_cold_revision = None;
+            self.owner.layout_publication = None;
+            self.owner.layout_cold_revision = None;
         }
     }
 }

@@ -129,7 +129,7 @@ impl Memory {
         len: u64,
         mapping: SharedMapping,
     ) -> Result<MappingLease, MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared
                 .borrow_mut()
                 .map_imported_resource(address, len, mapping);
@@ -153,7 +153,7 @@ impl Memory {
         len: u64,
         mapping: SharedMapping,
     ) -> Result<(), MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().import_mapping(address, len, mapping);
         }
         Self::mapping_end(address, len)?;

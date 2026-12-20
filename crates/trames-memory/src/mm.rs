@@ -17,11 +17,42 @@ use trames_execution::memory::{
     revocation::HardwareHistory,
 };
 
+/// One short read of the installed hardware root. The permit is local
+/// to the installing CPU and cannot survive a scheduling point. Page
+/// faults still acquire their own storage and backing references.
+#[must_use]
+pub struct RootRead<'a> {
+    mm: &'a Mm,
+    _permit: trames_shared::access::Reader<'a, false>,
+}
+impl RootRead<'_> {
+    pub fn mm(&self) -> &Mm {
+        self.mm
+    }
+    /// Keep only the admission identity for the joined root assertion.
+    #[cfg(target_os = "none")]
+    pub fn admission(&self) -> Arc<trames_shared::access::Gate<false>> {
+        self.mm.admission.clone()
+    }
+    /// Prevent new installers across every generation of this mm. The
+    /// backend separately withdraws any users of the previous translation.
+    #[cfg(target_os = "none")]
+    pub fn replace_root<R>(&self, replace: impl FnOnce() -> R) -> Result<R, Arc<crate::PageWait>> {
+        self._permit
+            .try_exclusive(replace)
+            .ok_or_else(|| crate::PageWait::resource(self.mm.admission.drain()))
+    }
+}
+
 pub struct Mm {
     pub(super) identity: u64,
     // All current users observe the original residency and COW owner.
     // A detached report may still retain a previous accounting domain.
     pub(super) account: Arc<Account>,
+    // The same live residency policy applies to every task and MS_INVALIDATE
+    // observer. A fork starts with no locks, even while the parent runs.
+    pub(super) locks: crate::locking::Locks,
+    pub(super) region_layout: Arc<crate::anonymous::Layout>,
     pub(super) ic_epoch: AtomicU64,
     // Private bytes are already canonical. A change in any actor survives
     // retirement of that actor and replacement of its translation caches.
@@ -40,10 +71,16 @@ pub struct Mm {
 }
 
 impl Mm {
-    pub(super) fn new(identity: u64, account: Arc<Account>) -> Self {
+    pub(super) fn new(
+        identity: u64,
+        account: Arc<Account>,
+        region_layout: Arc<crate::anonymous::Layout>,
+    ) -> Self {
         Self {
             identity,
             account,
+            region_layout,
+            locks: Default::default(),
             ic_epoch: AtomicU64::new(0),
             private_dirty: AtomicBool::new(false),
             admission: Arc::default(),
@@ -56,6 +93,19 @@ impl Mm {
         }
     }
 
+    /// The caller must finish installing or revalidating the root and
+    /// register as a user before giving up this permit. On contention
+    /// the caller parks outside this stack and retries the entire install.
+    #[inline]
+    pub fn read_root(&self) -> Result<RootRead<'_>, Arc<crate::PageWait>> {
+        Ok(RootRead {
+            mm: self,
+            _permit: self
+                .admission
+                .install()
+                .map_err(crate::PageWait::resource)?,
+        })
+    }
     pub fn execution_state<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
         let state: Arc<dyn Any + Send + Sync> = self.state.as_ref()?.clone();
         state.downcast().ok()
@@ -93,16 +143,17 @@ impl Mm {
 
 impl Memory {
     pub(super) fn publish_private_writes(&mut self) {
-        if self.mm.private_writes_pending() && self.mm.private_dirty.swap(false, Ordering::Relaxed)
+        if self.owner.mm.private_writes_pending()
+            && self.owner.mm.private_dirty.swap(false, Ordering::Relaxed)
         {
-            self.revision = self.revision.wrapping_add(1);
+            self.owner.revision = self.owner.revision.wrapping_add(1);
         }
     }
     pub fn execution_state<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().execution_state();
         }
-        self.mm.execution_state()
+        self.owner.mm.execution_state()
     }
 
     /// CLONE_VM must perform both lookup and creation under the same custody.
@@ -112,13 +163,13 @@ impl Memory {
         &mut self,
         init: impl FnOnce() -> Result<Arc<T>, MemoryError>,
     ) -> Result<Arc<T>, MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().get_or_init_execution_state(init);
         }
-        if let Some(state) = self.mm.execution_state() {
+        if let Some(state) = self.owner.mm.execution_state() {
             return Ok(state);
         }
-        if self.has_parallel_users() || Arc::get_mut(&mut self.mm).is_none() {
+        if self.has_parallel_users() || Arc::get_mut(&mut self.owner.mm).is_none() {
             return Err(MemoryError::BackingIo(95));
         }
         // Complete the previous backend's writes before replacing its root.
@@ -126,9 +177,9 @@ impl Memory {
         self.flush_before_edit()?;
         let state = init()?;
         // No new user can enter through this exclusive Memory.
-        Arc::get_mut(&mut self.mm).expect("joined mm").state = Some(state.clone());
-        self.parallel_cache = None;
-        self.reset_active_mappings(self.mm.account.native_allowed());
+        Arc::get_mut(&mut self.owner.mm).expect("joined mm").state = Some(state.clone());
+        self.owner.parallel_cache = None;
+        self.reset_active_mappings(self.owner.mm.account.native_allowed());
         Ok(state)
     }
 }
@@ -307,25 +358,25 @@ impl Memory {
     // Standalone hardware consumers have no projection to refresh. Drain
     // the original VMA edits at the same joined preparation boundary.
     pub(super) fn prepare_mappings(&mut self) {
-        self.mm.start_mapping_domain();
-        if self.parallel_cache.is_none() {
+        self.owner.mm.start_mapping_domain();
+        if self.owner.parallel_cache.is_none() {
             if self.mapping_retirements_pending() {
                 self.reclaim_unused();
             }
-            let slots = core::mem::take(&mut self.parallel_mappings);
-            let ranges = core::mem::take(&mut self.parallel_anonymous_changes);
-            Mm::publish_mappings(&mut self.mm, slots.into_iter(), ranges);
+            let slots = core::mem::take(&mut self.owner.parallel_mappings);
+            let ranges = core::mem::take(&mut self.owner.parallel_anonymous_changes);
+            Mm::publish_mappings(&mut self.owner.mm, slots.into_iter(), ranges);
         }
     }
     pub(super) fn mapping_retirements_pending(&self) -> bool {
-        !self.anonymous_retired.is_empty()
-            || self.has_backings
-                && self.private_invalidation_revision
+        !self.owner.anonymous_retired.is_empty()
+            || self.owner.has_backings
+                && self.owner.private_invalidation_revision
                     != crate::backing::private_invalidation_revision()
     }
     pub(super) fn reset_active_mappings(&mut self, enabled: bool) {
-        if self.mm.tracking_mappings() {
-            Mm::reset_mappings(&mut self.mm, enabled);
+        if self.owner.mm.tracking_mappings() {
+            Mm::reset_mappings(&mut self.owner.mm, enabled);
         }
     }
 }
@@ -346,11 +397,11 @@ mod tests {
         }
     }
     fn expect(memory: &mut Memory, installed: &Installed, expected: &[Range<u64>]) {
-        let since = memory.mm.hardware_generation();
-        let domain = memory.mm.hardware_publication().identity().0;
+        let since = memory.owner.mm.hardware_generation();
+        let domain = memory.owner.mm.hardware_publication().identity().0;
         memory.prepare_hardware().unwrap();
-        let now = memory.mm.hardware_generation();
-        let ranges = memory.mm.hardware_sync_ranges(since, domain).unwrap();
+        let now = memory.owner.mm.hardware_generation();
+        let ranges = memory.owner.mm.hardware_sync_ranges(since, domain).unwrap();
         assert_eq!(ranges, expected);
         if !expected.is_empty() {
             assert!(now > since);
@@ -358,10 +409,31 @@ mod tests {
         } else {
             assert_eq!(now, since);
         }
-        assert!(memory.parallel_cache.is_none());
-        assert!(memory.mmu.is_none());
-        assert!(memory.parallel_anonymous_changes.is_empty());
-        assert!(memory.parallel_mappings.is_empty());
+        assert!(memory.owner.parallel_cache.is_none());
+        assert!(memory.owner.mmu.is_none());
+        assert!(memory.owner.parallel_anonymous_changes.is_empty());
+        assert!(memory.owner.parallel_mappings.is_empty());
+    }
+
+    #[test]
+    fn root_read_excludes_edits_without_an_execution_cache() {
+        let mut m = Memory::unprojected(1 << 24);
+        m.prepare_hardware().unwrap();
+        let mm = &m.owner.mm;
+        let old = mm.hardware_publication();
+        let first = mm.read_root().ok().unwrap();
+        assert!(first.mm().hardware_publication_matches(&old));
+        let other = mm.read_root().ok().unwrap();
+        assert!(mm.admission.try_write().is_none());
+        drop(first);
+        assert!(mm.admission.try_write().is_none());
+        drop(other);
+        let writer = mm.admission.try_write().unwrap();
+        assert!(mm.read_root().is_err());
+        drop(writer);
+        assert!(mm.read_root().is_ok());
+        assert!(m.owner.parallel_cache.is_none() && m.owner.mmu.is_none());
+        assert!(m.owner.parallel_users.get().is_none());
     }
 
     #[test]
@@ -377,18 +449,18 @@ mod tests {
         let dst = 1 << 36;
         let p = PAGE_SIZE;
         let low = p * 2;
-        let sparse_token = m.mm.hardware_publication();
+        let sparse_token = m.owner.mm.hardware_publication();
         m.map(base, len, Permissions::RW).unwrap();
         assert_eq!(m.resident_bytes(), 0);
-        assert!(m.pages.is_empty());
+        assert!(m.owner.pages.is_empty());
         expect(&mut m, &installed, core::slice::from_ref(&(base..end)));
-        assert!(m.mm.hardware_publication_matches(&sparse_token));
+        assert!(m.owner.mm.hardware_publication_matches(&sparse_token));
         m.map_shared_anonymous(low, p, Permissions::RW, false)
             .unwrap();
-        assert_eq!(m.pages.len(), 1);
+        assert_eq!(m.owner.pages.len(), 1);
         expect(&mut m, &installed, core::slice::from_ref(&(low..low + p)));
-        assert!(!m.mm.hardware_publication_matches(&sparse_token));
-        let with_file = m.mm.hardware_publication();
+        assert!(!m.owner.mm.hardware_publication_matches(&sparse_token));
+        let with_file = m.owner.mm.hardware_publication();
         assert!(m.protect(end, p, Permissions::R).is_err());
         expect(&mut m, &installed, &[]);
         m.protect(base, p, Permissions::R).unwrap();
@@ -400,7 +472,7 @@ mod tests {
             &installed,
             &[low..low + p, base..base + p * 2, end - p..end],
         );
-        assert!(!m.mm.hardware_publication_matches(&with_file));
+        assert!(!m.owner.mm.hardware_publication_matches(&with_file));
         m.remap(base, p, dst, p, false).unwrap();
         expect(&mut m, &installed, &[base..base + p, dst..dst + p]);
         m.unmap(dst, p).unwrap();
@@ -408,7 +480,7 @@ mod tests {
         expect(&mut m, &installed, &[base + p..end, dst..dst + p]);
         expect(&mut m, &installed, &[]);
         assert_eq!(m.resident_bytes(), 0);
-        assert!(m.anonymous_retired.is_empty());
+        assert!(m.owner.anonymous_retired.is_empty());
     }
 
     #[test]
@@ -457,10 +529,10 @@ mod tests {
         )
         .unwrap();
         assert!(m.parallel_view(&mut registry).is_none());
-        assert!(m.parallel_cache.is_none());
+        assert!(m.owner.parallel_cache.is_none());
         m.prepare_hardware().unwrap();
-        assert!(!m.mm.hardware_publication_matches(&grants));
-        assert!(m.mm.hardware_mapping_delta(old).is_err());
+        assert!(!m.owner.mm.hardware_publication_matches(&grants));
+        assert!(m.owner.mm.hardware_mapping_delta(old).is_err());
         assert_eq!(m.read_u64(PAGE_SIZE).unwrap(), u64::from_ne_bytes([17; 8]));
         m.unmap(PAGE_SIZE, PAGE_SIZE).unwrap();
         m.map(PAGE_SIZE, PAGE_SIZE, Permissions::R).unwrap();
@@ -486,13 +558,13 @@ mod tests {
             &installed,
             core::slice::from_ref(&(PAGE_SIZE..PAGE_SIZE * 2)),
         );
-        let reader = m.mm.clone();
+        let reader = m.owner.mm.clone();
         let first = reader.hardware_generation();
         let grants = reader.hardware_publication();
         let n = reader.recorded_ranges();
         m.unmap(PAGE_SIZE, PAGE_SIZE).unwrap();
         m.prepare_hardware().unwrap();
-        assert!(Arc::ptr_eq(&m.mm, &reader));
+        assert!(Arc::ptr_eq(&m.owner.mm, &reader));
         assert_eq!(reader.recorded_ranges(), n);
         assert!(!reader.hardware_publication_matches(&grants));
         assert!(matches!(
@@ -507,9 +579,11 @@ mod tests {
             &installed,
             core::slice::from_ref(&(PAGE_SIZE..PAGE_SIZE * 2)),
         );
-        assert!(m.mm.hardware_mapping_delta(first).is_err());
+        assert!(m.owner.mm.hardware_mapping_delta(first).is_err());
         assert_eq!(
-            m.mm.hardware_mapping_changes(now)
+            m.owner
+                .mm
+                .hardware_mapping_changes(now)
                 .unwrap()
                 .collect::<Vec<_>>(),
             [PAGE_SIZE]
@@ -522,43 +596,48 @@ mod tests {
         m.map(base, PAGE_SIZE, Permissions::RW).unwrap();
         m.write(base, &[31]).unwrap();
         m.prepare_hardware().unwrap();
-        let old = m.mm.hardware_generation();
+        let old = m.owner.mm.hardware_generation();
         let mut child = m.try_fork().unwrap();
         assert!(matches!(
-            m.mm.hardware_mapping_delta(old),
+            m.owner.mm.hardware_mapping_delta(old),
             Err(HardwareMappingReset::Cow)
         ));
         child.prepare_hardware().unwrap();
-        assert_ne!(child.mm.hardware_publication(), m.mm.hardware_publication());
-        let confirmed = m.mm.hardware_generation();
+        assert_ne!(
+            child.owner.mm.hardware_publication(),
+            m.owner.mm.hardware_publication()
+        );
+        let confirmed = m.owner.mm.hardware_generation();
         m.protect(base, PAGE_SIZE, Permissions::R).unwrap();
         m.prepare_hardware().unwrap();
         assert_eq!(
-            m.mm.hardware_mapping_changes(confirmed)
+            m.owner
+                .mm
+                .hardware_mapping_changes(confirmed)
                 .unwrap()
                 .collect::<Vec<_>>(),
             [base]
         );
         m.protect(base, PAGE_SIZE, Permissions::RW).unwrap();
         m.prepare_hardware().unwrap();
-        let domain = m.mm.hardware_publication();
+        let domain = m.owner.mm.hardware_publication();
         assert_eq!(m.set_limit(0), Err(MemoryError::Limit));
-        assert!(m.mm.hardware_publication_matches(&domain));
+        assert!(m.owner.mm.hardware_publication_matches(&domain));
         m.set_limit(crate::ADDRESS_LIMIT as usize).unwrap();
         m.prepare_hardware().unwrap();
-        assert!(m.mm.hardware_ranges_enabled());
-        assert!(!m.mm.hardware_publication_matches(&domain));
+        assert!(m.owner.mm.hardware_ranges_enabled());
+        assert!(!m.owner.mm.hardware_publication_matches(&domain));
         m.set_cgroup_controlled(true).unwrap();
         m.prepare_hardware().unwrap();
-        assert!(!m.mm.hardware_ranges_enabled());
-        assert!(!child.mm.hardware_ranges_enabled());
-        let before = m.mm.hardware_generation();
+        assert!(!m.owner.mm.hardware_ranges_enabled());
+        assert!(!child.owner.mm.hardware_ranges_enabled());
+        let before = m.owner.mm.hardware_generation();
         let mut thread = m.share();
         thread.protect(base, PAGE_SIZE, Permissions::R).unwrap();
         m.prepare_hardware().unwrap();
-        let mm = m.shared.as_ref().unwrap().borrow();
-        assert!(mm.mm.hardware_generation() > before);
-        assert!(mm.parallel_cache.is_none());
-        assert!(mm.mmu.is_none());
+        let mm = m.owner.shared().unwrap().borrow();
+        assert!(mm.owner.mm.hardware_generation() > before);
+        assert!(mm.owner.parallel_cache.is_none());
+        assert!(mm.owner.mmu.is_none());
     }
 }

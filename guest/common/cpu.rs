@@ -170,11 +170,14 @@ impl User {
         if !engine
             .active
             .as_ref()
-            .is_some_and(|a| a.matches(view, &engine.resident))
+            .is_some_and(|a| a.matches(view.mm(), &engine.resident))
         {
             engine.active = None;
+            // End any transient kernel access scope before entering user
+            // code. Installing the hardware root only borrows the mm.
+            view.refresh_mappings();
             engine.active = Some(Active::install(
-                view,
+                view.mm(),
                 self.0.program_counter(),
                 &mut engine.resident,
             )?);

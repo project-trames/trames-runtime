@@ -68,20 +68,20 @@ impl Memory {
         rollup: bool,
         root: Option<&MappingRoot>,
     ) -> Result<Arc<[u8]>, MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().smaps_at_root(rollup, root);
         }
         let mut total = Totals::default();
         let mut result = Ok(());
-        let stack = self.image_ranges.map(|r| r.start_stack);
-        let layout = self.region_layout.read();
+        let stack = self.owner.image_ranges.map(|r| r.start_stack);
+        let layout = self.owner.mm.region_layout.read();
         let text = layout.describe_maps(stack, !rollup, root, |out, start, end, perm, mapping| {
             if result.is_err() {
                 return;
             }
             let mut area = Totals::default();
-            let locked = self.locks.overlaps(start, end);
-            for (a, r) in self.anonymous.overlapping(start, end) {
+            let locked = self.owner.mm.locks.overlaps(start, end);
+            for (a, r) in self.owner.anonymous.overlapping(start, end) {
                 let lo = a.max(start);
                 let hi = r.end.min(end);
                 result = r.template.store.visit_resident(lo, hi, |base, resident| {
@@ -90,15 +90,15 @@ impl Memory {
                         owners,
                         true,
                         true,
-                        locked && self.locks.overlaps(base, base + PAGE_SIZE),
+                        locked && self.owner.mm.locks.overlaps(base, base + PAGE_SIZE),
                     );
                 });
                 if result.is_err() {
                     return;
                 }
             }
-            for (&base, &index) in self.pages.range(start..end) {
-                let p = self.frames[index].as_ref().expect("mapped frame");
+            for (&base, &index) in self.owner.pages.range(start..end) {
+                let p = self.owner.frames[index].as_ref().expect("mapped frame");
                 if p.check_backing(base).is_err() {
                     continue;
                 }
@@ -131,7 +131,7 @@ impl Memory {
                     owners,
                     dirty,
                     anon,
-                    locked && self.locks.overlaps(base, base + PAGE_SIZE),
+                    locked && self.owner.mm.locks.overlaps(base, base + PAGE_SIZE),
                 );
             }
             if rollup {
@@ -162,7 +162,7 @@ impl Memory {
                     ("dd", !self.mapping_dumpable(start)),
                     (
                         "dc",
-                        self.vma_policy.nofork.contains(start)
+                        self.owner.vma_policy.nofork.contains(start)
                             || self
                                 .page_for_access_unchecked(start)
                                 .and_then(|p| p.backing.as_ref())
@@ -335,6 +335,7 @@ mod tests {
         assert_eq!(fields(&parent, false)["Rss"], 0);
         assert_eq!(parent.resident_bytes(), 0);
         assert!(parent
+            .owner
             .anonymous
             .containing(PAGE_SIZE)
             .unwrap()
@@ -343,7 +344,7 @@ mod tests {
             .store
             .lookup(PAGE_SIZE)
             .is_none());
-        assert!(parent.pages.is_empty());
+        assert!(parent.owner.pages.is_empty());
         parent.write(PAGE_SIZE, &[1]).unwrap();
         parent.write(1 << 36, &[1]).unwrap();
         let mut child = parent.try_fork().unwrap();

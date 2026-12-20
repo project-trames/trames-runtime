@@ -37,15 +37,16 @@ impl Page {
 }
 impl Memory {
     pub(crate) fn has_uncommitted(&self) -> bool {
-        self.writes.as_ref().is_some_and(|j| j.pending())
+        self.owner.writes.as_ref().is_some_and(|j| j.pending())
     }
     pub(super) fn write_set(&mut self) -> Option<Arc<DirtyPages>> {
-        let words = self.frames.len().div_ceil(64);
-        if let Some(current) = &self.writes {
+        let words = self.owner.frames.len().div_ceil(64);
+        if let Some(current) = &self.owner.writes {
             // A page-table edit can leave read-only observers holding
             // retired slot numbers. Do not let those name a new mapping.
             if current.word_count() >= words
-                && ((self.parallel_mappings.is_empty() && !self.parallel_anonymous_dirty)
+                && ((self.owner.parallel_mappings.is_empty()
+                    && !self.owner.parallel_anonymous_dirty)
                     || Arc::strong_count(current) == 1)
             {
                 return Some(current.clone());
@@ -54,17 +55,18 @@ impl Memory {
                 return None;
             }
         }
-        let current = Arc::new(DirtyPages::new(self.frames.len()));
-        self.writes = Some(current.clone());
+        let current = Arc::new(DirtyPages::new(self.owner.frames.len()));
+        self.owner.writes = Some(current.clone());
         Some(current)
     }
     /// Workers journal mapped writes before the next original-mm commit. Aliases
     /// of the same file page share the physical frame's dirty fragments.
     pub(crate) fn worker_dirty_backing(&self, base: u64) -> Option<bool> {
-        let index = *self.pages.get(&base)?;
-        let page = self.frames[index].as_ref()?;
+        let index = *self.owner.pages.get(&base)?;
+        let page = self.owner.frames[index].as_ref()?;
         let backing = page.backing.as_ref()?;
         let pending = self
+            .owner
             .writes
             .as_ref()
             .is_some_and(|journal| index / 64 < journal.word_count() && journal.armed(index));
@@ -85,7 +87,7 @@ impl Memory {
     /// execution handle has returned. Do not revoke a slot while its writes are pending.
     /// Live anonymous edits already exclude the affected physical writers.
     pub(super) fn flush_before_edit(&mut self) -> Result<(), MemoryError> {
-        if (self.mm.private_writes_pending() || self.has_uncommitted())
+        if (self.owner.mm.private_writes_pending() || self.has_uncommitted())
             && !self.has_parallel_users()
         {
             self.publish_writes(false)?;
@@ -94,11 +96,11 @@ impl Memory {
     }
 
     pub(super) fn publish_writes(&mut self, retain: bool) -> Result<(), MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().publish_writes(retain);
         }
         self.publish_private_writes();
-        let Some(journal) = self.writes.as_ref() else {
+        let Some(journal) = self.owner.writes.as_ref() else {
             self.release_layout_publication();
             return Ok(());
         };
@@ -106,13 +108,13 @@ impl Memory {
             coalesce: journal.may_alias(),
             ..Default::default()
         };
-        if let Some(state) = &self.mm.state {
+        if let Some(state) = &self.owner.mm.state {
             // Harvest every leaf first. After a fault in the provider the
             // backend has cleared its bits, but the entire suffix survives.
             let conservative = journal.stamp() != 0;
             let aliases = state.harvest_hardware_writes(&mut |va| {
                 batch.coalesce |= conservative;
-                let root = self.pages[&va];
+                let root = self.owner.pages[&va];
                 if retain {
                     journal.arm(root);
                 } else {
@@ -134,7 +136,7 @@ impl Memory {
                 // Keep remaining software fragments, but never replay a
                 // hardware observation after its last writer has detached.
                 journal.retire_published(|root| {
-                    let page = self.frames[root].as_ref().unwrap();
+                    let page = self.owner.frames[root].as_ref().unwrap();
                     let bytes = page
                         .charge
                         .written()
@@ -163,7 +165,9 @@ impl Memory {
         retain: bool,
         batch: &mut Batch,
     ) -> Result<(), MemoryError> {
-        let page = self.frames[root].as_ref().expect("live dirty mapping");
+        let page = self.owner.frames[root]
+            .as_ref()
+            .expect("live dirty mapping");
         // A whole PTE grant names an original shared provider. Only
         // fragment writers, splits and aliases need the physical bytes.
         let loan = if fragments {
@@ -218,7 +222,8 @@ impl Memory {
                         }
                     })?;
                 }
-                let page = self.frames[root].as_mut().unwrap();
+                let original = &mut *self.owner;
+                let page = original.frames[root].as_mut().unwrap();
                 if let Some(new) = physical
                     .as_ref()
                     .filter(|_| kind == Some(WriteSource::Split))
@@ -229,9 +234,9 @@ impl Memory {
                     }
                 }
                 page.data_revision = page.data_revision.wrapping_add(1);
-                self.revision = self.revision.wrapping_add(1);
+                original.revision = original.revision.wrapping_add(1);
                 if page.permissions.execute {
-                    page.instruction_revision = self.code_revision.wrapping_add(1);
+                    page.instruction_revision = original.code_revision.wrapping_add(1);
                     self.advance_code_revision();
                 }
             }

@@ -195,7 +195,7 @@ fn sparse_demand_lives_with_parked_subscriptions_and_retires_on_last_cancel() {
     assert!(!report.has_requested_reads());
     assert!(!first.ready() && peer.ready());
     assert!(original.upgrade().unwrap().ready());
-    assert_eq!(mm.pages.len(), 1);
+    assert_eq!(mm.owner.pages.len(), 1);
     drop(b);
     assert!(original.upgrade().is_none());
 }

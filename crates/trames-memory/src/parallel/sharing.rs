@@ -12,7 +12,7 @@ fn futex_keys_match_owner_aliases_and_forks_and_follow_incremental_mapping_chang
     let objects: Vec<_> = [0x10000, 0x10000 + PAGE_SIZE]
         .into_iter()
         .map(|at| {
-            memory.frames[memory.pages[&at]]
+            memory.owner.frames[memory.owner.pages[&at]]
                 .as_ref()
                 .unwrap()
                 .backing
@@ -81,7 +81,7 @@ fn coordinator_and_four_workers_share_one_allocation_and_atomic_domain() {
     let mut memory = Memory::default();
     memory.map(0x40000, 4 * PAGE_SIZE, Permissions::RW).unwrap();
     memory.write_array(0x40000, 0u64.to_le_bytes()).unwrap();
-    let physical = memory.frames[memory.pages[&0x40000]]
+    let physical = memory.owner.frames[memory.owner.pages[&0x40000]]
         .as_ref()
         .unwrap()
         .bytes
@@ -89,7 +89,7 @@ fn coordinator_and_four_workers_share_one_allocation_and_atomic_domain() {
         .map(|(owner, at)| (owner.kernel.as_ptr() as usize, at));
     let mut registry = Registry::default();
     let view = memory.parallel_view(&mut registry).unwrap();
-    let source = memory.frames[memory.pages[&0x40000]]
+    let source = memory.owner.frames[memory.owner.pages[&0x40000]]
         .as_ref()
         .unwrap()
         .bytes
@@ -145,7 +145,7 @@ fn coordinator_and_four_workers_share_one_allocation_and_atomic_domain() {
     memory.commit_parallel().unwrap();
     assert!(Arc::ptr_eq(
         &source,
-        memory.frames[memory.pages[&0x40000]]
+        memory.owner.frames[memory.owner.pages[&0x40000]]
             .as_ref()
             .unwrap()
             .bytes
@@ -246,7 +246,7 @@ fn a_private_file_copy_rejoins_shared_storage_after_its_first_cow_write() {
     memory
         .map_shared_anonymous(0x1000, PAGE_SIZE, Permissions::RW, false)
         .unwrap();
-    let backing = memory.frames[memory.pages[&0x1000]]
+    let backing = memory.owner.frames[memory.owner.pages[&0x1000]]
         .as_ref()
         .unwrap()
         .backing

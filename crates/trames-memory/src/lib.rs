@@ -63,7 +63,7 @@ pub use mapping_cleanup::{MappingCleanup, MappingCleanupStatus, MappingLease};
 ))]
 mod fastmem;
 mod mm;
-pub use mm::Mm;
+pub use mm::{Mm, RootRead};
 mod mmu;
 #[cfg(feature = "native-code")]
 mod native_code;
@@ -411,8 +411,53 @@ pub trait ExecutionState: core::any::Any + Send + Sync {
     }
 }
 
+// A shared handle owns the original structural root. Looking up the
+// current mm requires custody of that root, including for a backend switch.
+// Do not keep a second (possibly stale) mm pointer on the handle.
+enum Owner {
+    // A task that handed off its mm has no state to release. Only an
+    // actual reuse of that vacant handle needs a fresh address space.
+    Local(core::cell::OnceCell<Box<Original>>),
+    Shared(Arc<Root<Memory>>),
+}
+impl Owner {
+    #[inline]
+    fn shared(&self) -> Option<&Arc<Root<Memory>>> {
+        match self {
+            Self::Shared(root) => Some(root),
+            Self::Local(_) => None,
+        }
+    }
+}
+// Only the original entered under task or shared-root custody can access
+// structural fields. Keep deref private to the implementation. A public
+// handle delegates to the root before borrowing any of its fields.
+impl core::ops::Deref for Owner {
+    type Target = Original;
+    #[inline]
+    fn deref(&self) -> &Original {
+        let Self::Local(slot) = self else {
+            unreachable!("borrow the shared memory root first")
+        };
+        slot.get_or_init(Memory::new_vacant)
+    }
+}
+impl core::ops::DerefMut for Owner {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Original {
+        let Self::Local(slot) = self else {
+            unreachable!("borrow the shared memory root first")
+        };
+        slot.get_or_init(Memory::new_vacant);
+        slot.get_mut().expect("initialized above")
+    }
+}
+/// A task's handle to its address space. Structural ownership is either
+/// exclusive or shared by CLONE_VM, independent of the executing backend.
 pub struct Memory {
-    // Backend ownership follows this address space, never a dormant worker.
+    owner: Owner,
+}
+struct Original {
     mm: Arc<Mm>,
     // Placement policy for automatically allocated guest mappings. Fixed guest
     // addresses retain architectural validation and may use a checked backend.
@@ -430,7 +475,6 @@ pub struct Memory {
     pages: trames_shared::intervals::Index<usize>,
     attachments: attachments::Mappings,
     vma_policy: vma_policy::Policy,
-    locks: locking::Locks,
     future_lock: Option<bool>,
     anonymous: anonymous::Anonymous,
     parallel_anonymous_dirty: bool,
@@ -440,15 +484,15 @@ pub struct Memory {
     free_frames: Slots<usize>,
     limit: usize,
     report_cache: RefCell<Option<(u64, MemoryReport, alloc::sync::Arc<report::ReportOwner>)>>,
-    region_layout: Arc<trames_shared::state::SingleWriter<region_layout::RegionLayout>>,
     image_ranges: Option<ImageRanges>,
     revision: u64,
     code_revision: u64,
     // Proc/layout observers follow virtual ownership and permissions, not JIT
     // writes or physical-page materialization. Keep their publication separate.
     layout_revision: u64,
-    identity: u64,
-    shared: Option<Arc<Root<Memory>>>,
+    // Only instruction-cache keys change at revision wrap. Linux mm
+    // identity and the owners of a grant or callback remain stable.
+    code_identity: u64,
     has_backings: bool,
     private_invalidation_revision: u64,
     has_external_code: bool,
@@ -460,6 +504,9 @@ pub struct Memory {
     // One root-slot dirty set per admitted mapping generation. Dropping a
     // translation cache cannot forgive a hardware or provider obligation.
     writes: Option<Arc<trames_execution::memory::dirty::DirtyPages>>,
+    // Lifetime of the remaining execution views, not the hardware roots.
+    // Only the structural owner creates a counter or subscribes to it.
+    parallel_users: core::cell::OnceCell<Arc<parallel::Users>>,
     parallel_cache: Option<parallel::SnapshotCache>,
     layout_publication: Option<Arc<layout::Publication>>,
     layout_cold_revision: Option<u64>,
@@ -468,7 +515,6 @@ pub struct Memory {
     next_pin_sweep: usize,
     fork_epoch: Cell<u64>,
     fork_view: Option<pressure::ForkView>,
-    parallel_users: alloc::sync::Arc<parallel::Users>,
     parallel_dirty: Vec<usize>,
     parallel_mappings: BTreeSet<u64>,
 }
@@ -545,23 +591,31 @@ impl SharedRoot {
 }
 
 impl Memory {
-    /// Move the original mm into execution or retirement. The vacated
-    /// task no longer has a CPU and must not allocate translation state.
+    /// Move a handle into execution or retirement. A vacated task
+    /// allocates no new mm unless the caller subsequently reuses it.
     pub fn take_address_space(&mut self) -> Self {
-        core::mem::replace(self, Self::unprojected(DEFAULT_MEMORY_LIMIT))
+        core::mem::replace(
+            self,
+            Self {
+                owner: Owner::Local(core::cell::OnceCell::new()),
+            },
+        )
     }
 
     /// CLONE_VM shares mappings, protections, bytes and the decoder revision.
     /// The inner address space remains private. A local CPU slice may borrow it
     /// once; no guard crosses a scheduler turn or native/host callback.
     pub fn share(&mut self) -> Self {
-        if self.shared.is_none() {
-            let owned = core::mem::replace(self, Self::unprojected(self.limit));
-            self.shared = Some(Arc::new(Root::new(owned)));
-        }
+        let root = match self.owner.shared() {
+            Some(root) => root.clone(),
+            None => {
+                let root = Arc::new(Root::new(self.take_address_space()));
+                self.owner = Owner::Shared(root.clone());
+                root
+            }
+        };
         Self {
-            shared: self.shared.clone(),
-            ..Self::unprojected(self.limit)
+            owner: Owner::Shared(root),
         }
     }
     /// Address-space identity and number of original `Memory` owners.
@@ -569,26 +623,27 @@ impl Memory {
     /// exclusive worker access. This includes aliases retained by host callbacks;
     /// published worker Views are counted separately across all generations.
     pub fn coordinator_ownership(&self) -> (u64, usize) {
-        self.shared.as_ref().map_or((self.identity, 1), |shared| {
-            (shared.borrow().identity, Arc::strong_count(shared))
-        })
+        match self.owner.shared() {
+            Some(root) => (root.borrow().owner.mm.identity, Arc::strong_count(root)),
+            None => (self.owner.mm.identity, 1),
+        }
     }
     pub fn shared_root(&self) -> Option<SharedRoot> {
-        self.shared
-            .as_ref()
+        self.owner
+            .shared()
             .map(|memory| SharedRoot(Arc::downgrade(memory)))
     }
     pub fn limit(&self) -> usize {
-        self.shared
-            .as_ref()
-            .map_or(self.limit, |shared| shared.borrow().limit())
+        self.owner
+            .shared()
+            .map_or_else(|| self.owner.limit, |shared| shared.borrow().limit())
     }
     pub fn set_limit(&mut self, limit: usize) -> Result<(), MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().set_limit(limit);
         }
         let native_policy_changed =
-            (self.limit >= ADDRESS_LIMIT as usize) != (limit >= ADDRESS_LIMIT as usize);
+            (self.owner.limit >= ADDRESS_LIMIT as usize) != (limit >= ADDRESS_LIMIT as usize);
         if native_policy_changed && self.has_parallel_users() {
             return Err(MemoryError::InvalidRange);
         }
@@ -600,15 +655,28 @@ impl Memory {
     /// Standalone software CPU embedding, including protected host aliases.
     pub fn new(limit: usize) -> Self {
         let mut memory = Self::unprojected(limit);
-        memory.mmu = Some(Box::default());
+        memory.owner.mmu = Some(Box::default());
         memory
     }
     /// An mm before any software CPU has been selected. ELF construction,
     /// hardware execution and CLONE_VM handles need no CPU projection.
     pub fn unprojected(limit: usize) -> Self {
-        let identity = NEXT_SPACE.fetch_add(1, Ordering::Relaxed);
+        Self::local(Self::allocate(limit))
+    }
+    fn local(original: Box<Original>) -> Self {
         Self {
-            mm: Arc::new(Mm::new(identity, Account::new(limit))),
+            owner: Owner::Local(original.into()),
+        }
+    }
+    #[cold]
+    fn new_vacant() -> Box<Original> {
+        Self::allocate(DEFAULT_MEMORY_LIMIT)
+    }
+    fn allocate(limit: usize) -> Box<Original> {
+        let code_identity = NEXT_SPACE.fetch_add(1, Ordering::Relaxed);
+        let mm = Arc::new(Mm::new(code_identity, Account::new(limit), Arc::default()));
+        Box::new(Original {
+            mm,
             va_limit: ADDRESS_LIMIT,
             max_map_count: None,
             userfaults: None,
@@ -616,7 +684,6 @@ impl Memory {
             pages: Default::default(),
             attachments: Default::default(),
             vma_policy: Default::default(),
-            locks: Default::default(),
             future_lock: None,
             anonymous: anonymous::Anonymous::default(),
             parallel_anonymous_dirty: false,
@@ -626,13 +693,11 @@ impl Memory {
             free_frames: Slots::new(),
             limit,
             report_cache: RefCell::new(None),
-            region_layout: Arc::default(),
             image_ranges: None,
             revision: 0,
             code_revision: 0,
             layout_revision: 0,
-            identity,
-            shared: None,
+            code_identity,
             has_backings: false,
             private_invalidation_revision: backing::private_invalidation_revision(),
             has_external_code: false,
@@ -642,6 +707,7 @@ impl Memory {
             mapping_cleanup: None,
             cpu_borrow_safe: true,
             writes: None,
+            parallel_users: Default::default(),
             parallel_cache: None,
             layout_publication: None,
             layout_cold_revision: None,
@@ -650,51 +716,50 @@ impl Memory {
             next_pin_sweep: trames_shared::memory::next_weak_sweep(0),
             fork_epoch: Cell::new(0),
             fork_view: None,
-            parallel_users: Default::default(),
             parallel_dirty: Vec::new(),
             parallel_mappings: BTreeSet::new(),
-        }
+        })
     }
     pub fn invalidate_instruction_cache(&mut self) {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             shared.borrow_mut().invalidate_instruction_cache();
             return;
         }
         self.advance_code_revision();
-        self.mm.invalidate_instructions();
+        self.owner.mm.invalidate_instructions();
     }
     pub fn mapped_bytes(&self) -> usize {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().mapped_bytes();
         }
-        self.pages.len() * PAGE_SIZE as usize + self.anonymous.bytes()
+        self.owner.pages.len() * PAGE_SIZE as usize + self.owner.anonymous.bytes()
     }
 
     /// Contiguous guest mappings for procfs; no native address is exposed.
     pub fn regions(&self) -> Vec<(u64, u64, Permissions)> {
         #[cfg(test)]
         anonymous::note_region_list();
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().regions();
         }
-        self.region_layout.read().index.regions()
+        self.owner.mm.region_layout.read().index.regions()
     }
 
     fn invalidate_translations(&self) {
-        if let Some(mmu) = &self.mmu {
+        if let Some(mmu) = &self.owner.mmu {
             mmu.invalidate();
         }
     }
 
     #[inline]
     fn cached_translation(&self, base: u64) -> Option<Translation> {
-        Some(self.mmu.as_ref()?.translations[Translation::slot(base)].get())
+        Some(self.owner.mmu.as_ref()?.translations[Translation::slot(base)].get())
     }
 
     #[inline]
     fn frame(&self, base: u64) -> Option<usize> {
-        if self.mmu.is_none() {
-            return self.pages.get(&base).copied();
+        if self.owner.mmu.is_none() {
+            return self.owner.pages.get(&base).copied();
         }
         self.translation(base)
             .filter(|entry| entry.frame & anonymous::TOKEN == 0)
@@ -711,10 +776,13 @@ impl Memory {
     #[cold]
     #[inline(never)]
     fn fill_translation(&self, base: u64) -> Option<Translation> {
-        let (frame, page) = if let Some(&frame) = self.pages.get(&base) {
-            (frame, self.frames[frame].as_ref().expect("mapped frame"))
+        let (frame, page) = if let Some(&frame) = self.owner.pages.get(&base) {
+            (
+                frame,
+                self.owner.frames[frame].as_ref().expect("mapped frame"),
+            )
         } else {
-            let mut page = self.anonymous.page(base)?;
+            let mut page = self.owner.anonymous.page(base)?;
             if page.backing.is_some() {
                 page = self.sparse_page(base);
             }
@@ -722,6 +790,7 @@ impl Memory {
         };
         let mut permissions = page.permissions;
         if self
+            .owner
             .userfaults
             .as_ref()
             .is_some_and(|faults| faults.missing(base))
@@ -734,14 +803,15 @@ impl Memory {
             frame,
             permissions,
             page.backing.is_some(),
-            self.mmu
+            self.owner
+                .mmu
                 .as_ref()
                 .map_or(0, |mmu| mmu.page_alias(base, &page.bytes)),
         );
         if page.charge.write_ready() {
             entry.tag |= Translation::RESIDENT;
         }
-        if let Some(mmu) = &self.mmu {
+        if let Some(mmu) = &self.owner.mmu {
             mmu.translations[Translation::slot(base)].set(entry);
         }
         Some(entry)
@@ -778,6 +848,7 @@ impl Memory {
     ) -> Result<Translation, MemoryError> {
         Self::end(address, len as u64)?;
         if self
+            .owner
             .report_cache
             .borrow()
             .as_ref()
@@ -793,7 +864,12 @@ impl Memory {
             .is_some_and(|p| p.permissions.allows(access))
         {
             self.check_userfault(address, access)?;
-            if let Some(mmu) = self.mmu.as_ref().filter(|_| self.userfaults.is_some()) {
+            if let Some(mmu) = self
+                .owner
+                .mmu
+                .as_ref()
+                .filter(|_| self.owner.userfaults.is_some())
+            {
                 mmu.translations[Translation::slot(address & !(PAGE_SIZE - 1))]
                     .set(Translation::EMPTY);
             }
@@ -816,10 +892,10 @@ impl Memory {
     #[inline]
     fn page_for_access_unchecked(&self, address: u64) -> Option<&Page> {
         let base = address & !(PAGE_SIZE - 1);
-        if let Some(&i) = self.pages.get(&base) {
-            return self.frames[i].as_ref();
+        if let Some(&i) = self.owner.pages.get(&base) {
+            return self.owner.frames[i].as_ref();
         }
-        let page = self.anonymous.page(base)?;
+        let page = self.owner.anonymous.page(base)?;
         Some(if page.backing.is_some() {
             self.sparse_page(base)
         } else {
@@ -837,9 +913,14 @@ impl Memory {
             // mapping/descriptor mutation clears the TLB before dropping it.
             return self.sparse_page(entry.tag & !(PAGE_SIZE - 1));
         }
-        debug_assert!(self.frames.get(entry.frame).is_some_and(Option::is_some));
+        debug_assert!(self
+            .owner
+            .frames
+            .get(entry.frame)
+            .is_some_and(Option::is_some));
         unsafe {
-            self.frames
+            self.owner
+                .frames
                 .get_unchecked(entry.frame)
                 .as_ref()
                 .unwrap_unchecked()
@@ -855,9 +936,14 @@ impl Memory {
             0,
             "write descriptor must be materialized"
         );
-        debug_assert!(self.frames.get(entry.frame).is_some_and(Option::is_some));
+        debug_assert!(self
+            .owner
+            .frames
+            .get(entry.frame)
+            .is_some_and(Option::is_some));
         unsafe {
-            self.frames
+            self.owner
+                .frames
                 .get_unchecked_mut(entry.frame)
                 .as_mut()
                 .unwrap_unchecked()
@@ -865,10 +951,12 @@ impl Memory {
     }
 
     pub fn highest_mapped_end(&self) -> u64 {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().highest_mapped_end();
         }
-        self.region_layout
+        self.owner
+            .mm
+            .region_layout
             .read()
             .index
             .bounds()
@@ -878,38 +966,43 @@ impl Memory {
     // purely anonymous mm. Keep externally invalidatable providers on the
     // conservative epoch until their own layout protocol supplies a stamp.
     fn backing_epoch(&self) -> u64 {
-        if self.has_backings {
+        if self.owner.has_backings {
             backing::backing_revision()
         } else {
             0
         }
     }
     pub fn revision(&self) -> u64 {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().revision();
         }
-        self.revision.wrapping_add(self.backing_epoch())
+        self.owner.revision.wrapping_add(self.backing_epoch())
     }
     /// Decode-cache epoch: data stores preserve checked executable blocks.
     /// Mapping/protection changes and writes into executable pages invalidate.
     pub fn instruction_revision(&self) -> u64 {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().instruction_revision();
         }
-        self.code_revision
+        self.owner.code_revision
     }
     /// A decoder must also distinguish independent spaces with equal epochs.
     pub fn instruction_identity(&self) -> (u64, u64, u64) {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().instruction_identity();
         }
         (
-            self.identity,
-            self.code_revision,
+            self.owner.code_identity,
+            self.owner.code_revision,
             self.backing_epoch()
-                .wrapping_add(self.mm.ic_epoch.load(Ordering::Acquire))
-                .wrapping_add(self.parallel_cache.as_ref().map_or(0, |c| c.code_epoch()))
-                .wrapping_add(if self.has_external_code {
+                .wrapping_add(self.owner.mm.ic_epoch.load(Ordering::Acquire))
+                .wrapping_add(
+                    self.owner
+                        .parallel_cache
+                        .as_ref()
+                        .map_or(0, |c| c.code_epoch()),
+                )
+                .wrapping_add(if self.owner.has_external_code {
                     backing::external_revision()
                 } else {
                     0
@@ -923,12 +1016,12 @@ impl Memory {
         if !address.is_multiple_of(4) {
             return Err(MemoryError::Alignment(address));
         }
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().instruction_page_identity(address);
         }
         let page = self.page_for_access(address, 4, Access::Execute)?;
         Ok((
-            self.identity,
+            self.owner.code_identity,
             page.instruction_revision,
             page.backing
                 .as_ref()
@@ -939,10 +1032,10 @@ impl Memory {
     }
 
     fn advance_code_revision(&mut self) {
-        self.code_revision = self.code_revision.wrapping_add(1);
-        if self.code_revision == 0 {
+        self.owner.code_revision = self.owner.code_revision.wrapping_add(1);
+        if self.owner.code_revision == 0 {
             // Repeated page tokens after wrap must belong to a new space key.
-            self.identity = NEXT_SPACE.fetch_add(1, Ordering::Relaxed);
+            self.owner.code_identity = NEXT_SPACE.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -954,43 +1047,51 @@ impl Memory {
     // The original mm is the only structural writer. Publish the revision
     // together with its permission and origin edits, including remap rollback.
     fn publish_layout(&mut self, edit: impl FnOnce(&mut region_layout::RegionLayout)) {
-        self.layout_revision = self.layout_revision.wrapping_add(1);
-        let rev = self.layout_revision;
+        self.owner.layout_revision = self.owner.layout_revision.wrapping_add(1);
+        let rev = self.owner.layout_revision;
         let apply = |layout: &mut region_layout::RegionLayout| {
             edit(layout);
             layout.revision = rev;
         };
-        if let Some(region_layout) = Arc::get_mut(&mut self.region_layout) {
+        if let Some(region_layout) =
+            Arc::get_mut(&mut self.owner.mm).and_then(|mm| Arc::get_mut(&mut mm.region_layout))
+        {
             region_layout.edit_exclusive(apply);
         } else {
-            self.region_layout.edit(apply);
+            self.owner.mm.region_layout.edit(apply);
         }
-        if self.layout_revision == 0 {
+        if self.owner.layout_revision == 0 {
             self.invalidate_report_layout_cache();
-            if let Some((generation, _, _)) = &mut *self.report_cache.borrow_mut() {
+            if let Some((generation, _, _)) = &mut *self.owner.report_cache.borrow_mut() {
                 *generation = u64::MAX;
             }
         }
     }
 
     pub fn is_free(&self, address: u64, len: u64) -> bool {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().is_free(address, len);
         }
-        Self::mapping_end(address, len)
-            .is_ok_and(|end| self.region_layout.read().index.vacant(address..end))
+        Self::mapping_end(address, len).is_ok_and(|end| {
+            self.owner
+                .mm
+                .region_layout
+                .read()
+                .index
+                .vacant(address..end)
+        })
     }
     /// Upper bound for automatic guest VA placement, independent of RAM quota.
     pub fn va_limit(&self) -> u64 {
-        self.shared
-            .as_ref()
-            .map_or(self.va_limit, |shared| shared.borrow().va_limit())
+        self.owner
+            .shared()
+            .map_or_else(|| self.owner.va_limit, |shared| shared.borrow().va_limit())
     }
     /// Configure before loading the image/stack. Explicit fixed guest addresses
     /// still use the architecture's address range; they can fall back outside a
     /// JIT arena. Ordinary allocations never silently wrap around this bound.
     pub fn set_va_limit(&mut self, limit: u64) -> Result<(), MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().set_va_limit(limit);
         }
         if !(1 << 32..=ADDRESS_LIMIT).contains(&limit)
@@ -999,18 +1100,18 @@ impl Memory {
         {
             return Err(MemoryError::InvalidRange);
         }
-        self.va_limit = limit;
+        self.owner.va_limit = limit;
         Ok(())
     }
     pub fn find_free(&self, start: u64, len: u64) -> Option<u64> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().find_free(start, len);
         }
         let mut candidate = start.checked_add(PAGE_SIZE - 1)? & !(PAGE_SIZE - 1);
-        let layout = self.region_layout.read().index.clone();
+        let layout = self.owner.mm.region_layout.read().index.clone();
         loop {
             let end = Self::mapping_end(candidate, len).ok()?;
-            if end > self.va_limit {
+            if end > self.owner.va_limit {
                 return None;
             }
             match layout.preceding(end) {
@@ -1027,7 +1128,7 @@ impl Memory {
         len: u64,
         permissions: Permissions,
     ) -> Result<(), MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().map_fixed(address, len, permissions);
         }
         let end = Self::mapping_end(address, len)?;
@@ -1039,7 +1140,7 @@ impl Memory {
 
     /// Linux munmap permits holes; validate the range before removing mapped pages.
     pub fn unmap(&mut self, address: u64, len: u64) -> Result<(), MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().unmap(address, len);
         }
         let end = Self::mapping_end(address, len)?;
@@ -1052,35 +1153,37 @@ impl Memory {
         self.check_mapping_boundary(address)?;
         self.check_mapping_boundary(end)?;
         self.flush_before_edit()?;
-        self.attachments.remove(address, end);
-        self.vma_policy.remove(address, end);
-        self.locks.remove(address, end);
+        self.owner.attachments.remove(address, end);
+        self.owner.vma_policy.remove(address, end);
+        self.owner.mm.locks.remove(address, end);
         self.invalidate_proc_reads(address, end);
         self.invalidate_sparse_translations();
         self.retire_anonymous_range(address, end);
-        if self.anonymous.overlaps(address, end) {
+        if self.owner.anonymous.overlaps(address, end) {
             self.note_anonymous_change(address, end);
-            self.anonymous.remove(address, end);
+            self.owner.anonymous.remove(address, end);
         }
 
         let keys: Vec<_> = self
+            .owner
             .pages
             .range(address..end)
             .map(|(&base, _)| base)
             .collect();
         for base in keys {
-            if self.parallel_cache.is_some() || self.mm.tracking_mappings() {
-                self.parallel_mappings.insert(base);
+            if self.owner.parallel_cache.is_some() || self.owner.mm.tracking_mappings() {
+                self.owner.parallel_mappings.insert(base);
             }
-            let frame = self.pages.remove(&base).expect("mapped frame");
-            if let Some(p) = self.frames[frame].as_ref() {
+            let frame = self.owner.pages.remove(&base).expect("mapped frame");
+            let original = &mut *self.owner;
+            if let Some(p) = original.frames[frame].as_ref() {
                 if let Some(backing) = &p.backing {
                     backing.detach(&p.charge);
                     if backing.shared {
                         let key = backing.object.sync_key();
-                        if key.is_none_or(|key| !self.closed_resources.contains_key(&key)) {
+                        if key.is_none_or(|key| !original.closed_resources.contains_key(&key)) {
                             if let Some(resource) = backing.object.close_resource() {
-                                self.closed_resources.insert(
+                                original.closed_resources.insert(
                                     key.unwrap_or_else(new_backing_identity),
                                     Arc::new(backing::BackingClose {
                                         resource,
@@ -1093,13 +1196,13 @@ impl Memory {
                     backing.object.unmapped();
                 }
             }
-            self.frames[frame] = None;
-            self.free_frames.push(frame);
+            original.frames[frame] = None;
+            original.free_frames.push(frame);
         }
-        if let Some(faults) = &self.userfaults {
+        if let Some(faults) = &self.owner.userfaults {
             faults.remove(address, end, true, None);
         }
-        self.revision = self.revision.wrapping_add(1);
+        self.owner.revision = self.owner.revision.wrapping_add(1);
         self.advance_mapping_revision(address, end, None);
         self.refresh_mapping_mmu(address, len);
         self.invalidate_translations();
@@ -1110,7 +1213,7 @@ impl Memory {
     /// Read a bounded NUL-terminated byte string, without UTF-8 assumptions.
     pub fn read_c_string(&self, address: u64, limit: usize) -> Result<Vec<u8>, MemoryError> {
         let address = address & 0x00ffffffffffffff;
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().read_c_string(address, limit);
         }
         cpu_memory::c_string(self, address, limit)
@@ -1140,7 +1243,7 @@ impl Memory {
         len: u64,
         permissions: Permissions,
     ) -> Result<(), MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().map(address, len, permissions);
         }
         let end = Self::mapping_end(address, len)?;
@@ -1159,8 +1262,11 @@ impl Memory {
         origin: impl FnOnce(&mut region_layout::RegionLayout),
     ) {
         self.publish_vma(address, end, permissions, origin, |mm| {
-            mm.anonymous
-                .insert(address, end, mm.anonymous_page(permissions), &mm.mm.account);
+            let page = mm.anonymous_page(permissions);
+            let original = &mut *mm.owner;
+            original
+                .anonymous
+                .insert(address, end, page, &original.mm.account);
             mm.note_anonymous_change(address, end);
         });
         let len = end - address;
@@ -1186,7 +1292,7 @@ impl Memory {
             layout.replace(address, end, Some(permissions));
             origin(layout);
         });
-        self.revision = self.revision.wrapping_add(1);
+        self.owner.revision = self.owner.revision.wrapping_add(1);
         self.invalidate_translations();
     }
 
@@ -1198,7 +1304,7 @@ impl Memory {
         len: u64,
         permissions: Permissions,
     ) -> Result<bool, MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared
                 .borrow_mut()
                 .protect_additive(address, len, permissions);
@@ -1214,20 +1320,27 @@ impl Memory {
         let Ok(end) = Self::mapping_end(address, len) else {
             return Ok(false);
         };
-        if end > self.va_limit
-            || self.userfaults.is_some()
+        if end > self.owner.va_limit
+            || self.owner.userfaults.is_some()
             || self.mapping_cleanup_pending()
             || !self.reservation(address, end)
-            || self.locks.overlaps(address, end)
+            || self.owner.mm.locks.overlaps(address, end)
         {
             return Ok(false);
         }
-        self.region_layout
+        self.owner
+            .mm
+            .region_layout
             .read()
             .origins
             .check_vvar_protection(address, end, permissions)?;
-        self.attachments.check_protect(address, end, permissions)?;
-        let observing = self.anonymous.live_reader(&self.region_layout);
+        self.owner
+            .attachments
+            .check_protect(address, end, permissions)?;
+        let observing = self
+            .owner
+            .anonymous
+            .live_reader(&self.owner.mm.region_layout);
         if observing.is_none() && self.has_parallel_users() {
             return Ok(false);
         }
@@ -1236,17 +1349,19 @@ impl Memory {
         self.admit_protection(address, end, permissions)?;
         self.invalidate_proc_reads(address, end);
         self.advance_mapping_revision(address, end, Some(permissions));
-        self.anonymous.insert(
-            address,
-            end,
-            self.anonymous_page(permissions),
-            &self.mm.account,
-        );
+        let page = self.anonymous_page(permissions);
+        let original = &mut *self.owner;
+        original
+            .anonymous
+            .insert(address, end, page, &original.mm.account);
         self.note_anonymous_change(address, end);
         if let Some(reader) = observing {
-            self.anonymous.publish(&reader, &self.region_layout);
+            let original = &mut *self.owner;
+            original
+                .anonymous
+                .publish(&reader, &original.mm.region_layout);
         }
-        self.revision = self.revision.wrapping_add(1);
+        self.owner.revision = self.owner.revision.wrapping_add(1);
         self.invalidate_translations();
         Ok(true)
     }
@@ -1256,11 +1371,13 @@ impl Memory {
         len: u64,
         permissions: Permissions,
     ) -> Result<(), MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().protect(address, len, permissions);
         }
         let end = Self::mapping_end(address, len)?;
-        self.region_layout
+        self.owner
+            .mm
+            .region_layout
             .read()
             .origins
             .check_vvar_protection(address, end, permissions)?;
@@ -1269,11 +1386,11 @@ impl Memory {
 
     /// Update the original special mapping while the session owns its mm.
     pub fn update_vvar(&mut self, address: u64, bytes: &[u8; 32]) -> Result<(), MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().update_vvar(address, bytes);
         }
         let end = Self::mapping_end(address, PAGE_SIZE)?;
-        if !self.region_layout.read().origins.vvar_at(address)
+        if !self.owner.mm.region_layout.read().origins.vvar_at(address)
             || self.check(address, 1, Access::Read).is_err()
         {
             return Ok(());
@@ -1287,11 +1404,13 @@ impl Memory {
     /// VMA checks include cold provider templates. Walking page slots alone
     /// misses untouched file and shared ranges.
     fn mapping_descriptors(&self, address: u64, end: u64) -> impl Iterator<Item = (u64, &Page)> {
-        self.pages
+        self.owner
+            .pages
             .range(address..end)
-            .map(move |(&base, &frame)| (base, self.frames[frame].as_ref().expect("page")))
+            .map(move |(&base, &frame)| (base, self.owner.frames[frame].as_ref().expect("page")))
             .chain(
-                self.anonymous
+                self.owner
+                    .anonymous
                     .overlapping(address, end)
                     .map(move |(base, r)| (base.max(address), &r.template.page)),
             )
@@ -1314,7 +1433,9 @@ impl Memory {
                 self.check_mapping_boundary(boundary)?;
             }
         }
-        self.attachments.check_protect(address, end, permissions)?;
+        self.owner
+            .attachments
+            .check_protect(address, end, permissions)?;
         for (base, p) in self.mapping_descriptors(address, end) {
             if permissions.execute && p.backing.as_ref().is_some_and(|b| !b.object.executable()) {
                 return Err(MemoryError::Permission {
@@ -1341,6 +1462,8 @@ impl Memory {
         self.flush_before_edit()?;
         let guards: Vec<_> = if permissions != Permissions::NONE
             && self
+                .owner
+                .mm
                 .region_layout
                 .read()
                 .index
@@ -1354,32 +1477,34 @@ impl Memory {
         self.invalidate_proc_reads(address, end);
         self.invalidate_sparse_translations();
         self.advance_mapping_revision(address, end, Some(permissions));
-        for (a, mut r) in self.anonymous.extract(address, end) {
+        for (a, mut r) in self.owner.anonymous.extract(address, end) {
             let template = Arc::make_mut(&mut r.template);
             template.writable_aliases |= permissions.write;
             template.page.permissions = permissions;
-            template.page.instruction_revision = self.code_revision;
-            self.anonymous.insert_template(a, r.end, r.template);
+            template.page.instruction_revision = self.owner.code_revision;
+            self.owner.anonymous.insert_template(a, r.end, r.template);
         }
         for (a, b) in guards {
-            self.anonymous
-                .insert(a, b, self.anonymous_page(permissions), &self.mm.account);
+            let page = self.anonymous_page(permissions);
+            let original = &mut *self.owner;
+            original.anonymous.insert(a, b, page, &original.mm.account);
         }
         self.note_anonymous_change(address, end);
-        for (&base, &frame) in self.pages.range(address..end) {
-            if self.parallel_cache.is_some() || self.mm.tracking_mappings() {
-                self.parallel_mappings.insert(base);
+        let original = &mut *self.owner;
+        for (&base, &frame) in original.pages.range(address..end) {
+            if original.parallel_cache.is_some() || original.mm.tracking_mappings() {
+                original.parallel_mappings.insert(base);
             }
-            let page = self.frames[frame].as_mut().expect("validated page");
+            let page = original.frames[frame].as_mut().expect("validated page");
             page.permissions = permissions;
-            page.instruction_revision = self.code_revision;
-            self.has_external_code |= permissions.execute
+            page.instruction_revision = original.code_revision;
+            original.has_external_code |= permissions.execute
                 && page
                     .backing
                     .as_ref()
                     .is_some_and(|b| b.object.external_code_updates());
         }
-        self.revision = self.revision.wrapping_add(1);
+        original.revision = original.revision.wrapping_add(1);
         self.refresh_mapping_mmu(address, len);
         self.invalidate_translations();
         Ok(())
@@ -1388,11 +1513,19 @@ impl Memory {
     /// Cache maintenance translates a virtual address without doing a data read.
     pub fn check_translation(&self, address: u64) -> Result<(), MemoryError> {
         let address = address & 0x00ffffffffffffff;
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().check_translation(address);
         }
         Self::end(address, 1)?;
-        if self.region_layout.read().index.at(address).is_some() {
+        if self
+            .owner
+            .mm
+            .region_layout
+            .read()
+            .index
+            .at(address)
+            .is_some()
+        {
             Ok(())
         } else {
             Err(MemoryError::Unmapped(address))
@@ -1405,7 +1538,7 @@ impl Memory {
         } else {
             address & 0x00ffffffffffffff
         };
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().check(address, len, access);
         }
         self.checked_pages(address, len, access, |_| true)
@@ -1473,7 +1606,7 @@ impl Memory {
 
     pub fn read(&self, address: u64, out: &mut [u8]) -> Result<(), MemoryError> {
         let address = address & 0x00ffffffffffffff;
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().read(address, out);
         }
         if out.is_empty() {
@@ -1493,7 +1626,7 @@ impl Memory {
 
     pub fn write(&mut self, mut address: u64, mut input: &[u8]) -> Result<(), MemoryError> {
         address &= 0x00ffffffffffffff;
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().write(address, input);
         }
         if input.is_empty() {
@@ -1507,7 +1640,7 @@ impl Memory {
                 entry = self.access_translation(address, input.len(), Access::Write)?;
             }
             let frame = entry.frame;
-            let next_code_revision = self.code_revision.wrapping_add(1);
+            let next_code_revision = self.owner.code_revision.wrapping_add(1);
             let page = self.translated_page_mut(entry);
             if entry.tag & Translation::BACKED != 0 {
                 page.check_backing(address)?;
@@ -1518,7 +1651,7 @@ impl Memory {
             if executable {
                 page.instruction_revision = next_code_revision;
             }
-            self.revision = self.revision.wrapping_add(1);
+            self.owner.revision = self.owner.revision.wrapping_add(1);
             if executable {
                 self.advance_code_revision();
             }
@@ -1527,7 +1660,7 @@ impl Memory {
         }
         self.check(address, input.len(), Access::Write)?;
         if !input.is_empty() {
-            self.revision = self.revision.wrapping_add(1);
+            self.owner.revision = self.owner.revision.wrapping_add(1);
         }
         self.prepare_mmu_write(address, input.len())?;
         let mut executable = false;
@@ -1536,10 +1669,11 @@ impl Memory {
             let offset = (address - base) as usize;
             let len = input.len().min(PAGE_SIZE as usize - offset);
             let frame = self.frame(base).expect("validated page");
-            let page = self.frames[frame].as_mut().expect("mapped frame");
+            let original = &mut *self.owner;
+            let page = original.frames[frame].as_mut().expect("mapped frame");
             executable |= page.permissions.execute;
             if page.permissions.execute {
-                page.instruction_revision = self.code_revision.wrapping_add(1);
+                page.instruction_revision = original.code_revision.wrapping_add(1);
             }
             page.write_bytes(offset, &input[..len])
                 .map_err(|e| e.at_access(address))?;
@@ -1563,7 +1697,7 @@ impl Memory {
         if words.is_empty() {
             return Ok(0);
         }
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().fetch_instruction_words(address, words);
         }
         if !address.is_multiple_of(4) {
@@ -1586,7 +1720,7 @@ impl Memory {
     }
 
     pub fn fetch_u32(&self, address: u64) -> Result<u32, MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().fetch_u32(address);
         }
         if !address.is_multiple_of(4) {
@@ -1606,7 +1740,7 @@ impl Memory {
     #[inline]
     pub fn read_array<const N: usize>(&self, address: u64) -> Result<[u8; N], MemoryError> {
         let address = address & 0x00ffffffffffffff;
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().read_array(address);
         }
         if N == 0 {
@@ -1645,7 +1779,7 @@ impl Memory {
         bytes: [u8; N],
     ) -> Result<(), MemoryError> {
         let address = address & 0x00ffffffffffffff;
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().write_array(address, bytes);
         }
         if N == 0 {
@@ -1672,7 +1806,7 @@ impl Memory {
             false
         };
         if stored {
-            self.revision = self.revision.wrapping_add(1);
+            self.owner.revision = self.owner.revision.wrapping_add(1);
             self.note_parallel_write(entry.frame);
             return Ok(());
         }
@@ -1682,7 +1816,7 @@ impl Memory {
             entry = self.access_translation(address, N, Access::Write)?;
         }
         let frame = entry.frame;
-        let next_code_revision = self.code_revision.wrapping_add(1);
+        let next_code_revision = self.owner.code_revision.wrapping_add(1);
         let page = self.translated_page_mut(entry);
         if entry.tag & Translation::BACKED != 0 {
             page.check_backing(address)?;
@@ -1693,7 +1827,7 @@ impl Memory {
         if executable {
             page.instruction_revision = next_code_revision;
         }
-        self.revision = self.revision.wrapping_add(1);
+        self.owner.revision = self.owner.revision.wrapping_add(1);
         if executable {
             self.advance_code_revision();
         }
@@ -1768,7 +1902,7 @@ mod tests {
             .is_err());
         assert_eq!(memory.instruction_page_identity(0x1000).unwrap(), updated);
         // Wrap invalidates the space key, including otherwise unchanged pages.
-        memory.code_revision = u64::MAX;
+        memory.owner.code_revision = u64::MAX;
         memory.map(0xa000, PAGE_SIZE, Permissions::RW).unwrap();
         assert_ne!(
             memory.instruction_page_identity(0x1000).unwrap().0,
@@ -1832,9 +1966,9 @@ mod tests {
         memory.write(0, b"first").unwrap();
         let mut bytes = [0; 5];
         memory.read(0, &mut bytes).unwrap();
-        let frame = memory.pages[&0];
+        let frame = memory.owner.pages[&0];
         assert_eq!(
-            Arc::strong_count(&memory.frames[frame].as_ref().unwrap().bytes),
+            Arc::strong_count(&memory.owner.frames[frame].as_ref().unwrap().bytes),
             1
         );
         let mut child = memory.clone();
@@ -1873,7 +2007,7 @@ mod tests {
             memory.unmap(PAGE_SIZE, PAGE_SIZE).unwrap();
             memory.map(PAGE_SIZE, PAGE_SIZE, Permissions::RW).unwrap();
         }
-        assert_eq!(memory.frames.len(), 2);
+        assert_eq!(memory.owner.frames.len(), 2);
         memory
             .protect(
                 PAGE_SIZE,

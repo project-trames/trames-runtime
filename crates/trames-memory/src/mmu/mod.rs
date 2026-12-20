@@ -499,9 +499,10 @@ pub(super) const DIRECT_MAPPING_BYTES: u64 = 64 * 1024;
 
 impl Memory {
     pub(super) fn project_small_mapping(&mut self, address: u64, len: u64) -> bool {
-        if self.mmu.is_none()
+        if self.owner.mmu.is_none()
             || len > DIRECT_MAPPING_BYTES
             || self
+                .owner
                 .mm
                 .state
                 .as_ref()
@@ -514,7 +515,7 @@ impl Memory {
     }
 
     pub(super) fn retire_cpu_aliases(&self) {
-        if let Some(mmu) = &self.mmu {
+        if let Some(mmu) = &self.owner.mmu {
             mmu.retire();
         }
     }
@@ -523,7 +524,7 @@ impl Memory {
         address: u64,
         len: usize,
     ) -> Result<(), MemoryError> {
-        let granule = self.mmu.as_ref().map_or(0, |mmu| mmu.granule as u64);
+        let granule = self.owner.mmu.as_ref().map_or(0, |mmu| mmu.granule as u64);
         let base = address & !(PAGE_SIZE - 1);
         if granule > PAGE_SIZE
             && !self.has_parallel_users()
@@ -543,7 +544,9 @@ impl Memory {
         if self.materialize_zero(address, len)? {
             self.invalidate_translations();
         }
-        let Some(mmu) = &self.mmu else { return Ok(()) };
+        let Some(mmu) = &self.owner.mmu else {
+            return Ok(());
+        };
         if len <= P - (address as usize & (P - 1)) {
             if mmu.prepared(address) {
                 return Ok(());
@@ -553,7 +556,7 @@ impl Memory {
             // store can never make this page eligible.
             let base = address & !(PAGE_SIZE - 1);
             if self.frame(base).is_some_and(|frame| {
-                self.frames[frame]
+                self.owner.frames[frame]
                     .as_ref()
                     .is_some_and(|page| page.backing.is_some())
             }) {
@@ -571,7 +574,9 @@ impl Memory {
     /// strong references to the current cached Snapshot. Runtime joined paths
     /// normally have no users and retain their existing source windows.
     pub(super) fn refresh_mapping_mmu(&mut self, address: u64, len: u64) -> bool {
-        let Some(mmu) = &self.mmu else { return false };
+        let Some(mmu) = &self.owner.mmu else {
+            return false;
+        };
         if self.has_parallel_users() {
             mmu.retire();
         }
@@ -580,7 +585,10 @@ impl Memory {
     /// Called only at quiescent mapping/COW boundaries. Hardware groups with
     /// holes, mixed permissions or backing I/O stay on the shared software path.
     pub(super) fn refresh_mmu(&mut self, address: u64, len: u64) -> bool {
-        let Some(mmu) = &self.mmu else { return false };
+        let original = &mut *self.owner;
+        let Some(mmu) = &original.mmu else {
+            return false;
+        };
         #[cfg(test)]
         mmu.preparations.set(mmu.preparations.get() + 1);
         let granule = mmu.granule;
@@ -594,7 +602,7 @@ impl Memory {
             .saturating_add(granule as u64 - 1)
             & !(granule as u64 - 1);
         let window_mask = !(WINDOW as u64 - 1);
-        let mut windows: BTreeSet<_> = self
+        let mut windows: BTreeSet<_> = original
             .pages
             .range(begin..end)
             .map(|(&base, _)| base & window_mask)
@@ -614,9 +622,10 @@ impl Memory {
         for window_base in windows {
             let mut at = begin.max(window_base);
             let stop = end.min(window_base + WINDOW as u64);
-            let Some(window) = mmu.window(at, self.pages.range(at..stop).next().is_some()) else {
+            let Some(window) = mmu.window(at, original.pages.range(at..stop).next().is_some())
+            else {
                 let base = at & !(WINDOW as u64 - 1);
-                if self
+                if original
                     .pages
                     .range(base..base + WINDOW as u64)
                     .next()
@@ -628,7 +637,7 @@ impl Memory {
                 // entire sparse window instead of inspecting every 4KiB page.
                 continue;
             };
-            if self
+            if original
                 .pages
                 .range(window.base..window.base + WINDOW as u64)
                 .next()
@@ -652,15 +661,15 @@ impl Memory {
                 let mut frames = Vec::new();
                 let mut permissions = None;
                 for base in (at..at + granule as u64).step_by(P) {
-                    let Some(&frame) = self.pages.get(&base) else {
+                    let Some(&frame) = original.pages.get(&base) else {
                         break;
                     };
-                    let page = self.frames[frame].as_ref().expect("mapped page");
+                    let page = original.frames[frame].as_ref().expect("mapped page");
                     // Physical pins must survive regrouping, mprotect and
                     // arena retirement. Keep only affected host groups on the
                     // software path instead of rehoming pinned byte owners.
                     if page.backing.is_some()
-                        || (!self.pinned.is_empty() && self.page_pinned(page))
+                        || (!original.pinned.is_empty() && original.page_pinned(page))
                         || permissions.is_some_and(|p| p != page.permissions)
                     {
                         break;
@@ -680,17 +689,20 @@ impl Memory {
                     // boundaries. Preserve native bytes even if the host
                     // has paged them out and their RSS ticket is deferred.
                     for (index, &frame) in frames.iter().enumerate() {
-                        let page = self.frames[frame].as_mut().expect("mapped page");
+                        let page = original.frames[frame].as_mut().expect("mapped page");
                         if !page.charge.retains_contents() && !page.bytes.is_zero() {
                             page.bytes = Arc::new(PageBytes::Zero);
-                            if self.parallel_cache.is_some() || self.mm.tracking_mappings() {
-                                self.parallel_mappings.insert(at + index as u64 * PAGE_SIZE);
+                            if original.parallel_cache.is_some() || original.mm.tracking_mappings()
+                            {
+                                original
+                                    .parallel_mappings
+                                    .insert(at + index as u64 * PAGE_SIZE);
                             }
                             changed = true;
                         }
                     }
                     if frames.iter().enumerate().any(|(index, &frame)| {
-                        let page = self.frames[frame].as_ref().expect("mapped page");
+                        let page = original.frames[frame].as_ref().expect("mapped page");
                         !page.bytes.is_zero()
                             && (Arc::strong_count(&page.bytes) != 1
                                 || !page.bytes.belongs(mapping, first + index * P))
@@ -701,7 +713,7 @@ impl Memory {
                         let data: Vec<_> = frames
                             .iter()
                             .map(|&frame| {
-                                let page = self.frames[frame].as_ref().unwrap();
+                                let page = original.frames[frame].as_ref().unwrap();
                                 (!page.bytes.is_zero()).then(|| page.bytes.snapshot())
                             })
                             .collect();
@@ -726,14 +738,17 @@ impl Memory {
                             // its host group. Refresh those neighbors too: a
                             // cached worker frame must not retain their old
                             // SharedPage after the coordinator replaces it.
-                            if self.parallel_cache.is_some() || self.mm.tracking_mappings() {
-                                self.parallel_mappings.insert(at + index as u64 * PAGE_SIZE);
+                            if original.parallel_cache.is_some() || original.mm.tracking_mappings()
+                            {
+                                original
+                                    .parallel_mappings
+                                    .insert(at + index as u64 * PAGE_SIZE);
                             }
-                            self.frames[frame].as_mut().unwrap().bytes = replacement;
+                            original.frames[frame].as_mut().unwrap().bytes = replacement;
                         }
                     }
                     for (index, &frame) in frames.iter().enumerate() {
-                        if self.frames[frame].as_ref().unwrap().bytes.is_zero() {
+                        if original.frames[frame].as_ref().unwrap().bytes.is_zero() {
                             window.zero_page(first + index * P);
                         }
                         window.frames[first / P + index].store(frame, Ordering::Relaxed);

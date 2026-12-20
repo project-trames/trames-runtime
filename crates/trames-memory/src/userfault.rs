@@ -360,7 +360,7 @@ impl UserfaultFile {
             // minor and WP registration are deliberately not negotiated.
             let mut at = start;
             while at < end {
-                if let Some((_, range)) = memory.anonymous.containing(at) {
+                if let Some((_, range)) = memory.owner.anonymous.containing(at) {
                     if range.template.page.backing.is_some() {
                         return Err(22);
                     }
@@ -382,10 +382,11 @@ impl UserfaultFile {
                 return Err(16);
             }
             let mut present: BTreeSet<u64> = memory
+                .owner
                 .pages
                 .range(start..end)
                 .filter_map(|(&a, &i)| {
-                    memory.frames[i]
+                    memory.owner.frames[i]
                         .as_ref()
                         .unwrap()
                         .charge
@@ -397,6 +398,7 @@ impl UserfaultFile {
             // including native subpages. Wrappers do not own residency.
             present.extend(
                 memory
+                    .owner
                     .anonymous
                     .populated()
                     .into_iter()
@@ -405,7 +407,7 @@ impl UserfaultFile {
             memory.set_userfault_controlled()?;
             // Only registered ranges can introduce missing-fault imports.
             // API-only ART probes retain ordinary syscall and native paths.
-            memory.has_async_sources = true;
+            memory.owner.has_async_sources = true;
             file.faults.update_ranges(|state| {
                 for &page in &present {
                     state.present.insert(page, ());
@@ -421,7 +423,7 @@ impl UserfaultFile {
                 );
             });
             memory.invalidate_translations();
-            memory.parallel_cache = None;
+            memory.owner.parallel_cache = None;
             Ok(((1u64 << 2) | (1 << 3) | (1 << 4)).to_le_bytes().to_vec())
         })
     }
@@ -430,6 +432,8 @@ impl UserfaultFile {
         let file = self.clone();
         self.report.submit_control(move |memory| {
             if !memory
+                .owner
+                .mm
                 .region_layout
                 .read()
                 .index
@@ -441,7 +445,7 @@ impl UserfaultFile {
             }
             file.faults.remove(start, end, true, None);
             memory.invalidate_translations();
-            memory.parallel_cache = None;
+            memory.owner.parallel_cache = None;
             Ok(Vec::new())
         })
     }
@@ -513,11 +517,15 @@ impl Drop for UserfaultFile {
 }
 impl Memory {
     pub fn userfaultfd(&mut self, user_only: bool) -> Arc<UserfaultFile> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().userfaultfd(user_only);
         }
-        let faults = self.userfaults.get_or_insert_with(Arc::default).clone();
-        self.parallel_cache = None;
+        let faults = self
+            .owner
+            .userfaults
+            .get_or_insert_with(Arc::default)
+            .clone();
+        self.owner.parallel_cache = None;
         let report = self.memory_report();
         report
             .0
@@ -538,7 +546,7 @@ impl Memory {
         self.set_native_control(None, Some(true)).map_err(|_| 11)
     }
     pub(super) fn check_userfault(&self, address: u64, access: Access) -> Result<(), MemoryError> {
-        if let Some(faults) = &self.userfaults {
+        if let Some(faults) = &self.owner.userfaults {
             faults.check(address, access)?;
         }
         Ok(())

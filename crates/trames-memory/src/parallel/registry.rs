@@ -121,12 +121,14 @@ mod tests {
         let (mut memory, cursor, view) = results.pop().unwrap();
         let mut other = cursor.share();
         let before = memory
+            .owner
             .parallel_cache
             .as_ref()
             .unwrap()
             .source_backing_revision;
         let resumed = memory.parallel_view(&mut other).unwrap();
         let after = memory
+            .owner
             .parallel_cache
             .as_ref()
             .unwrap()

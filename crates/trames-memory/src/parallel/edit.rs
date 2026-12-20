@@ -3,7 +3,7 @@
 use super::*;
 
 /// A short loan covers index lookup and PTE installation, never user code.
-/// Only this mapping reader can request a nonblocking upgrade on a fault.
+/// Only this fault reader can request a nonblocking storage split.
 pub struct MappingRead<'a> {
     view: &'a View,
     pub(super) permit: &'a trames_shared::access::Reader<'a, false>,
@@ -12,22 +12,6 @@ impl core::ops::Deref for MappingRead<'_> {
     type Target = View;
     fn deref(&self) -> &View {
         self.view
-    }
-}
-
-#[cfg(target_os = "none")]
-impl MappingRead<'_> {
-    /// Retain the stable gate for joined diagnostics, never a borrowed View.
-    pub fn admission(&self) -> Arc<trames_shared::access::Gate<false>> {
-        self.mm().admission.clone()
-    }
-
-    /// Exclude all other installers while rebinding the physical root.
-    /// The backend must also exclude any CPU still using that root.
-    pub fn replace_root<R>(&self, replace: impl FnOnce() -> R) -> Result<R, Arc<PageWait>> {
-        self.permit
-            .try_exclusive(replace)
-            .ok_or_else(|| PageWait::resource(self.mm().admission.drain()))
     }
 }
 
@@ -139,7 +123,7 @@ impl Memory {
         len: u64,
         edit: AnonymousEdit,
     ) -> Option<Result<MappingProgress, MemoryError>> {
-        if let Some(root) = &self.shared {
+        if let Some(root) = self.owner.shared() {
             return root.borrow_mut().edit_anonymous_live(address, len, edit);
         }
         let end = Self::mapping_end(address, len).ok()?;
@@ -157,7 +141,7 @@ impl Memory {
         live: bool,
         run: impl FnOnce(Remap<'_>) -> T,
     ) -> Option<Result<MappingProgress<T>, MemoryError>> {
-        if let Some(root) = &self.shared {
+        if let Some(root) = self.owner.shared() {
             return root.borrow_mut().with_remap(source, target, live, run);
         }
         if !live {
@@ -202,23 +186,26 @@ impl Memory {
         apply: impl FnOnce(&mut Memory) -> Result<T, MemoryError>,
     ) -> Option<Result<MappingProgress<T>, MemoryError>> {
         let state = self
+            .owner
             .mm
             .state
             .clone()
             .filter(|state| state.concurrent_mappings())?;
-        let snapshot = self.parallel_cache.as_ref()?.snapshot.clone();
-        let cache = self.parallel_cache.as_ref()?;
+        let snapshot = self.owner.parallel_cache.as_ref()?.snapshot.clone();
+        let cache = self.owner.parallel_cache.as_ref()?;
         if (!snapshot.hardware() && !state.software_mappings())
             || !self
+                .owner
                 .anonymous
-                .current(snapshot.anonymous.index(), &self.region_layout)
+                .current(snapshot.anonymous.index(), &self.owner.mm.region_layout)
             || !snapshot.users.sole()
-            || self.userfaults.is_some()
+            || self.owner.userfaults.is_some()
             || self.mapping_cleanup_pending()
-            || !self.parallel_mappings.is_empty()
-            || !self.parallel_dirty.is_empty()
-            || cache.source_fork_epoch != self.fork_epoch.get()
-            || (cache.source_revision != self.revision && !self.parallel_anonymous_dirty)
+            || !self.owner.parallel_mappings.is_empty()
+            || !self.owner.parallel_dirty.is_empty()
+            || cache.source_fork_epoch != self.owner.fork_epoch.get()
+            || (cache.source_revision != self.owner.revision
+                && !self.owner.parallel_anonymous_dirty)
             || matches!(edit, Some(AnonymousEdit::Protect(p)) if p.execute)
             || matches!(edit, Some(AnonymousEdit::Map { permissions, .. }) if permissions.execute)
             || (!snapshot.hardware()
@@ -232,7 +219,8 @@ impl Memory {
         let mut layout_only = matches!(edit, Some(AnonymousEdit::Reserve { .. }));
         for region in ranges {
             let (address, end) = (region.start, region.end);
-            if self.pages.range(address..end).next().is_some() || self.locks.overlaps(address, end)
+            if self.owner.pages.range(address..end).next().is_some()
+                || self.owner.mm.locks.overlaps(address, end)
             {
                 return None;
             }
@@ -245,13 +233,13 @@ impl Memory {
                         | AnonymousEdit::Map { replace: true, .. }
                         | AnonymousEdit::Reserve { replace: true }
                 )
-            ) && self.vma_policy.nodes.overlaps(address, end)
+            ) && self.owner.vma_policy.nodes.overlaps(address, end)
             {
                 return None;
             }
             let enabling_write = state.software_mappings()
                 && matches!(edit, Some(AnonymousEdit::Protect(p)) if p.write);
-            for (_, r) in self.anonymous.overlapping(address, end) {
+            for (_, r) in self.owner.anonymous.overlapping(address, end) {
                 layout_only = false;
                 // Upgrading a still-immutable software loan requires a join.
                 if r.template.page.permissions.execute
@@ -263,7 +251,7 @@ impl Memory {
             }
         }
 
-        let gate = self.mm.admission.clone();
+        let gate = self.owner.mm.admission.clone();
         let writer = match gate.edit() {
             Ok(writer) => writer,
             Err(wait) => return Some(Ok(MappingProgress::Retry(PageWait::resource(wait)))),
@@ -271,29 +259,31 @@ impl Memory {
         // Use the complete original VMA transaction and publish its root
         // once, including both ends of a remap. Losing or failing before
         // commit leaves every existing mapping and cache entry reachable.
-        let before = self.revision;
-        let pending = self.parallel_anonymous_dirty;
+        let before = self.owner.revision;
+        let pending = self.owner.parallel_anonymous_dirty;
         let result = apply(self);
         let value = match result {
             Ok(value) => value,
             Err(error) => return Some(Err(error)),
         };
-        if edit.is_none() && self.revision == before {
+        if edit.is_none() && self.owner.revision == before {
             return Some(Ok(MappingProgress::ready(value)));
         }
+        let original = &mut *self.owner;
         if layout_only {
             // A reservation over a gap or another guard changes address
             // ownership without superseding any translation. Do not acknowledge
             // unrelated pending work here.
-            self.anonymous
-                .publish(snapshot.anonymous.index(), &self.region_layout);
-            self.parallel_anonymous_dirty = pending;
-            self.parallel_cache.as_mut().unwrap().source_revision = self.revision;
+            original
+                .anonymous
+                .publish(snapshot.anonymous.index(), &original.mm.region_layout);
+            original.parallel_anonymous_dirty = pending;
+            original.parallel_cache.as_mut().unwrap().source_revision = original.revision;
             return Some(Ok(MappingProgress::ready(value)));
         }
         let retired = snapshot.anonymous.replace_live(
-            &mut self.anonymous,
-            &self.region_layout,
+            &mut original.anonymous,
+            &original.mm.region_layout,
             ranges,
             state.software_mappings() && matches!(edit, Some(AnonymousEdit::Protect(_))),
         );
@@ -330,11 +320,11 @@ impl Memory {
         };
         // Canonical residents may now leave the source index. Old software
         // Frames and hardware PTE owners still pin their physical allocations.
-        self.anonymous.prune(&self.anonymous_retired);
-        self.anonymous_retired.clear();
-        self.parallel_anonymous_dirty = false;
-        self.parallel_anonymous_changes.clear();
-        self.parallel_cache.as_mut().unwrap().source_revision = self.revision;
+        self.owner.anonymous.prune(&self.owner.anonymous_retired);
+        self.owner.anonymous_retired.clear();
+        self.owner.parallel_anonymous_dirty = false;
+        self.owner.parallel_anonymous_changes.clear();
+        self.owner.parallel_cache.as_mut().unwrap().source_revision = self.owner.revision;
         drop(writer);
         // Never wait with the writer held: an interrupted peer can be in its
         // original page-fault path and must acquire the read side to finish.
@@ -476,6 +466,7 @@ mod tests {
                 view.refresh_mappings();
                 assert_eq!(view.read_u64(BASE), Ok(77));
                 assert!(memory
+                    .owner
                     .pages
                     .range(range..range + 2 * PAGE_SIZE)
                     .next()
@@ -542,7 +533,7 @@ mod tests {
         assert_eq!(backend.edits.load(Ordering::Relaxed), 1);
         assert_eq!(*backend.withdrawn.lock().unwrap(), [source, destination]);
         assert_eq!(memory.resident_bytes(), resident);
-        assert!(memory.pages.is_empty());
+        assert!(memory.owner.pages.is_empty());
         original
             .mutable()
             .unwrap()
@@ -701,7 +692,7 @@ mod tests {
         // A short VMA is sparse even before initial admission. Use a real
         // original-mm write to exercise the explicit-page exclusion.
         memory.write_array(BASE - PAGE_SIZE, [37]).unwrap();
-        assert!(memory.pages.contains_key(&(BASE - PAGE_SIZE)));
+        assert!(memory.owner.pages.contains_key(&(BASE - PAGE_SIZE)));
         let view = memory.parallel_view(&mut registry).unwrap();
         assert!(memory
             .edit_anonymous_live(BASE - PAGE_SIZE, PAGE_SIZE, AnonymousEdit::Discard)

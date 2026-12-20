@@ -120,7 +120,7 @@ impl Memory {
         address: u64,
         write: Option<[u8; 8]>,
     ) -> Result<[u8; 8], MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().ptrace_word(address, write);
         }
         Self::end(address, 8)?;
@@ -164,7 +164,7 @@ impl Memory {
         data: &mut [u8],
         write: bool,
     ) -> Result<usize, MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().forced_bytes(address, data, write);
         }
         let mut done = 0;
@@ -181,7 +181,7 @@ impl Memory {
                     let entry = self
                         .translation(at & !(PAGE_SIZE - 1))
                         .expect("retained mapping");
-                    let revision = self.code_revision.wrapping_add(1);
+                    let revision = self.owner.code_revision.wrapping_add(1);
                     let page = self.translated_page_mut(entry);
                     page.write_bytes(offset, &data[done..done + len])
                         .map_err(|e| e.at_access(at))?;
@@ -190,7 +190,7 @@ impl Memory {
                         page.instruction_revision = revision;
                     }
                     self.note_parallel_write(entry.frame);
-                    self.revision = self.revision.wrapping_add(1);
+                    self.owner.revision = self.owner.revision.wrapping_add(1);
                     if executable {
                         self.advance_code_revision();
                     }

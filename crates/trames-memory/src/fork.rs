@@ -80,7 +80,7 @@ impl Memory {
     }
     pub fn try_fork_for(&self, pid: u32) -> Result<Self, MemoryError> {
         // fork always takes a COW snapshot, including when its parent has threads.
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().try_fork_for(pid);
         }
         // Retained guarded Views require an isolated child copy, not parent
@@ -95,21 +95,21 @@ impl Memory {
         let mut cow_parents = Slots::new();
         let mut excluded = BTreeSet::new();
         let mut wiped = BTreeSet::new();
-        if !self.vma_policy.nofork.is_empty() || !self.vma_policy.wipe.is_empty() {
-            for (i, (&base, &frame)) in self.pages.iter().enumerate() {
+        if !self.owner.vma_policy.nofork.is_empty() || !self.owner.vma_policy.wipe.is_empty() {
+            for (i, (&base, &frame)) in self.owner.pages.iter().enumerate() {
                 if i.is_multiple_of(BATCH) {
                     if let Some(v) = &view {
                         v.check()?;
                     }
                 }
-                if self.vma_policy.nofork.contains(base) {
+                if self.owner.vma_policy.nofork.contains(base) {
                     excluded.insert(frame);
-                } else if self.vma_policy.wipe.contains(base) {
+                } else if self.owner.vma_policy.wipe.contains(base) {
                     wiped.insert(frame);
                 }
             }
         }
-        for source in self.frames.iter() {
+        for source in self.owner.frames.iter() {
             if frames.len().is_multiple_of(BATCH) {
                 if let Some(v) = &mut view {
                     v.grow(inherited, frames.len())?;
@@ -137,7 +137,7 @@ impl Memory {
                 page.parallel_dirty = false;
                 page
             } else {
-                let pinned = !self.pinned.is_empty() && self.page_pinned(source);
+                let pinned = !self.owner.pinned.is_empty() && self.owner.page_pinned(source);
                 inherit(
                     source,
                     &account,
@@ -151,47 +151,49 @@ impl Memory {
             v.grow(inherited, frames.len())?;
         }
         let mut free_frames = Slots::new();
-        for &slot in self.free_frames.iter() {
+        for &slot in self.owner.free_frames.iter() {
             free_frames.try_push(slot)?;
         }
-        let anonymous = self.anonymous.try_fork(&account, view.as_ref())?;
-        let mut cloned = Self {
-            mm: try_arc(Mm::new(identity, account))?,
-            va_limit: self.va_limit,
-            max_map_count: self.max_map_count.clone(),
+        let anonymous = self.owner.anonymous.try_fork(&account, view.as_ref())?;
+        let child = Original {
+            mm: try_arc(Mm::new(
+                identity,
+                account,
+                try_arc(trames_shared::state::SingleWriter::new(
+                    self.owner.mm.region_layout.read().clone(),
+                ))?,
+            ))?,
+            va_limit: self.owner.va_limit,
+            max_map_count: self.owner.max_map_count.clone(),
             userfaults: None,
-            mmu: self.mmu.as_ref().map(|_| Box::default()),
-            pages: self.pages.clone(),
+            mmu: self.owner.mmu.as_ref().map(|_| Box::default()),
+            pages: self.owner.pages.clone(),
             anonymous,
             parallel_anonymous_dirty: false,
             parallel_anonymous_changes: Vec::new(),
             anonymous_retired: Vec::new(),
             attachments: Default::default(),
-            vma_policy: self.vma_policy.clone(),
-            locks: Default::default(),
+            vma_policy: self.owner.vma_policy.clone(),
             future_lock: None,
             frames,
             free_frames,
-            limit: self.limit,
+            limit: self.owner.limit,
             report_cache: RefCell::new(None),
-            region_layout: Arc::new(trames_shared::state::SingleWriter::new(
-                self.region_layout.read().clone(),
-            )),
-            image_ranges: self.image_ranges,
-            revision: self.revision,
-            code_revision: self.code_revision,
-            layout_revision: self.layout_revision,
-            identity,
-            shared: None,
-            has_backings: self.has_backings,
-            private_invalidation_revision: self.private_invalidation_revision,
-            has_external_code: self.has_external_code,
-            has_async_sources: self.has_async_sources,
+            image_ranges: self.owner.image_ranges,
+            revision: self.owner.revision,
+            code_revision: self.owner.code_revision,
+            layout_revision: self.owner.layout_revision,
+            code_identity: identity,
+            has_backings: self.owner.has_backings,
+            private_invalidation_revision: self.owner.private_invalidation_revision,
+            has_external_code: self.owner.has_external_code,
+            has_async_sources: self.owner.has_async_sources,
             closed_resources: BTreeMap::new(),
             mm_close_resources: BTreeMap::new(),
             mapping_cleanup: None,
-            cpu_borrow_safe: self.cpu_borrow_safe,
+            cpu_borrow_safe: self.owner.cpu_borrow_safe,
             writes: None,
+            parallel_users: Default::default(),
             parallel_cache: None,
             layout_publication: None,
             layout_cold_revision: None,
@@ -200,23 +202,28 @@ impl Memory {
             next_pin_sweep: trames_shared::memory::next_weak_sweep(0),
             fork_epoch: Cell::new(0),
             fork_view: None,
-            parallel_users: Default::default(),
             parallel_dirty: Vec::new(),
             parallel_mappings: BTreeSet::new(),
         };
+        #[cfg(target_os = "none")]
+        let child = Box::try_new(child).map_err(|_| MemoryError::Limit)?;
+        #[cfg(not(target_os = "none"))]
+        let child = Box::new(child);
+        let mut cloned = Self::local(child);
         if !excluded.is_empty() {
-            cloned.region_layout.edit(|layout| {
+            let original = &mut *cloned.owner;
+            original.mm.region_layout.edit(|layout| {
                 // Exclusions include both MADV_DONTFORK and non-inheritable
                 // providers. Drop the address and its layout together.
-                for (&base, frame) in &self.pages {
+                for (&base, frame) in &self.owner.pages {
                     if excluded.contains(frame) {
-                        cloned.pages.remove(&base);
+                        original.pages.remove(&base);
                         layout.replace(base, base + PAGE_SIZE, None);
                     }
                 }
             });
             for frame in excluded {
-                cloned.free_frames.try_push(frame)?;
+                cloned.owner.free_frames.try_push(frame)?;
             }
         }
         // A retained worker can have reached pages absent from the coordinator's
@@ -228,19 +235,28 @@ impl Memory {
         // each COW owner before it can run. Charge its anticipated rows
         // without actually constructing them in the child's Linux mm.
         let mut projected = 0;
-        for (i, base) in self.anonymous.try_populated()?.into_iter().enumerate() {
-            if self.vma_policy.nofork.contains(base) || self.vma_policy.wipe.contains(base) {
+        for (i, base) in self
+            .owner
+            .anonymous
+            .try_populated()?
+            .into_iter()
+            .enumerate()
+        {
+            if self.owner.vma_policy.nofork.contains(base)
+                || self.owner.vma_policy.wipe.contains(base)
+            {
                 continue;
             }
             if i.is_multiple_of(BATCH) {
                 if let Some(v) = &mut view {
                     v.grow(
-                        cloned.pages.len() + projected,
-                        cloned.frames.len() + projected,
+                        cloned.owner.pages.len() + projected,
+                        cloned.owner.frames.len() + projected,
                     )?;
                 }
             }
             let source = &self
+                .owner
                 .anonymous
                 .containing(base)
                 .expect("populated VMA")
@@ -251,41 +267,58 @@ impl Memory {
                 // a VMA hole or an execution slot for a sparse COW owner.
                 let resident = source.store.get(base);
                 let (bytes, pending) = resident.prepare_share()?;
-                let charge =
-                    inherit_charge(&resident.charge, &cloned.mm.account, true, &mut cow_parents)?;
+                let charge = inherit_charge(
+                    &resident.charge,
+                    &cloned.owner.mm.account,
+                    true,
+                    &mut cow_parents,
+                )?;
                 if let Some(parent) = pending {
                     owners.try_push(parent)?;
                 }
-                let range = cloned.anonymous.containing(base).expect("inherited VMA").1;
+                let range = cloned
+                    .owner
+                    .anonymous
+                    .containing(base)
+                    .expect("inherited VMA")
+                    .1;
                 range.template.store.inherit(base, bytes, charge)?;
-                cloned.fork_epoch.set(1);
-                projected += usize::from(cloned.mmu.is_some());
+                cloned.owner.fork_epoch.set(1);
+                projected += usize::from(cloned.owner.mmu.is_some());
             } else {
                 // Explicit file descriptors and isolated copies retain
                 // their original provider/immutable storage contract.
                 let owner = self.sparse_descriptor(base)?;
-                let page = inherit(&owner.page, &cloned.mm.account, retained, &mut cow_parents)?;
+                let page = inherit(
+                    &owner.page,
+                    &cloned.owner.mm.account,
+                    retained,
+                    &mut cow_parents,
+                )?;
                 if !retained {
                     if let Some(parent) = owner.into_pending() {
                         owners.try_push(parent)?;
                     }
                 }
-                cloned.anonymous.remove(base, base + PAGE_SIZE);
+                cloned.owner.anonymous.remove(base, base + PAGE_SIZE);
                 cloned.try_insert_owned_page(base, page)?;
             }
         }
         if let Some(v) = &mut view {
             v.grow(
-                cloned.pages.len() + projected,
-                cloned.frames.len() + projected,
+                cloned.owner.pages.len() + projected,
+                cloned.owner.frames.len() + projected,
             )?;
         }
-        cloned.apply_fork_policy(&self.vma_policy)?;
-        cloned.attachments = self.attachments.fork(&self.vma_policy.nofork, pid);
+        cloned.apply_fork_policy(&self.owner.vma_policy)?;
+        cloned.owner.attachments = self
+            .owner
+            .attachments
+            .fork(&self.owner.vma_policy.nofork, pid);
         if let Some(v) = &view {
             v.check()?;
         }
-        cloned.fork_view = view;
+        cloned.owner.fork_view = view;
         for owner in owners {
             owner.publish();
         }
@@ -295,13 +328,15 @@ impl Memory {
             for charge in cow_parents {
                 charge.commit_fork();
             }
-            self.mm.account.publish_cow();
+            self.owner.mm.account.publish_cow();
         }
         if retained {
             self.invalidate_translations();
         } else {
             self.retire_cpu_aliases();
-            self.fork_epoch.set(self.fork_epoch.get().wrapping_add(1));
+            self.owner
+                .fork_epoch
+                .set(self.owner.fork_epoch.get().wrapping_add(1));
         }
         Ok(cloned)
     }

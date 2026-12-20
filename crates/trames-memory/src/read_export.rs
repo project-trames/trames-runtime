@@ -261,13 +261,14 @@ impl Memory {
     /// execution Views and committed their effects. False means an external
     /// borrower remains: subscribe_parallel_idle, then retry; do not force it.
     pub fn activate_proc_reads(&mut self) -> bool {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().activate_proc_reads();
         }
         if !self.parallel_views_quiescent() {
             return false;
         }
         let report = self
+            .owner
             .report_cache
             .borrow()
             .as_ref()
@@ -312,6 +313,7 @@ impl Memory {
     }
     pub(super) fn invalidate_proc_reads(&self, start: u64, end: u64) {
         let report = self
+            .owner
             .report_cache
             .borrow()
             .as_ref()
@@ -405,7 +407,7 @@ mod tests {
         memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
         let (report, read, first) = reader(&memory, 0x1000);
         let identity = memory.proc_address_space();
-        memory.code_revision = u64::MAX;
+        memory.owner.code_revision = u64::MAX;
         memory.advance_code_revision();
         assert_eq!(memory.proc_address_space(), identity);
         assert_eq!(identity, Some(report.identity()));

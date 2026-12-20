@@ -159,7 +159,10 @@ impl Anonymous {
     pub(super) fn freeze(memory: &mut Memory, epoch: Arc<AtomicU64>) -> Self {
         Self {
             report: memory.memory_report(),
-            mappings: memory.anonymous.observe(&memory.region_layout),
+            mappings: {
+                let original = &mut *memory.owner;
+                original.anonymous.observe(&original.mm.region_layout)
+            },
             pages: Default::default(),
             code_epoch: epoch,
         }
@@ -536,8 +539,8 @@ impl Snapshot {
 }
 impl Memory {
     pub(super) fn project_fork_shares(&mut self) {
-        for base in self.anonymous.populated() {
-            let range = self.anonymous.containing(base).unwrap().1;
+        for base in self.owner.anonymous.populated() {
+            let range = self.owner.anonymous.containing(base).unwrap().1;
             if range.template.page.backing.is_none()
                 && range
                     .template
@@ -669,7 +672,7 @@ mod tests {
         memory.commit_parallel().unwrap();
         memory.unmap(base, 256 * PAGE_SIZE).unwrap();
         memory.reclaim_unused();
-        if let Some(cache) = &memory.parallel_cache {
+        if let Some(cache) = &memory.owner.parallel_cache {
             assert!(cache
                 .snapshot
                 .interpreter
@@ -702,8 +705,10 @@ mod tests {
             &ranges[0].template.store,
             &ranges[1].template.store
         ));
-        assert!(index.ranges.shares_root(&memory.anonymous.ranges));
-        assert!(index.layout.shares_root(&memory.region_layout.read().index));
+        assert!(index.ranges.shares_root(&memory.owner.anonymous.ranges));
+        assert!(index
+            .layout
+            .shares_root(&memory.owner.mm.region_layout.read().index));
         assert_eq!(anonymous.pages.populated().count(), 3);
         let mut visited = Vec::new();
         anonymous.for_each_cached_frame(|frame| visited.push(frame.base));

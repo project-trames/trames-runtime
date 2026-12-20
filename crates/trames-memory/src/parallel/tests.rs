@@ -419,11 +419,11 @@ fn commit_coalesces_dirty_runs_and_preserves_clean_backing_alias_holes() {
     assert!(memory.current_parallel_view().is_none());
     assert!(memory.parallel_view(&mut registry).is_none());
     let _file = memory.userfaultfd(true);
-    assert!(memory.parallel_cache.is_none());
+    assert!(memory.owner.parallel_cache.is_none());
     // A replacement projection must not copy the old bytes over a
     // failed temporary writer. Only an explicit retry can report I/O.
     assert!(memory.parallel_view(&mut Registry::default()).is_none());
-    assert!(memory.parallel_cache.is_none());
+    assert!(memory.owner.parallel_cache.is_none());
     object.fail_once.store(true, Ordering::Relaxed);
     assert_eq!(memory.commit_parallel(), Err(MemoryError::BackingIo(5)));
     memory.commit_parallel().unwrap();
@@ -817,6 +817,7 @@ fn raw_epoch_promotes_logical_zeros_without_charging_or_retaining_zero_byte_loan
     // Exercise an actual unmaterialized zero even when the default-feature
     // build would otherwise select an eagerly initialized software MMU slot.
     memory
+        .owner
         .anonymous
         .containing(base)
         .unwrap()
@@ -981,13 +982,13 @@ fn additive_protection_preflights_holes_permissions_locks_and_reservation_split_
             .unwrap();
     }
     let bytes = memory.virtual_bytes();
-    let revision = memory.revision;
+    let revision = memory.owner.revision;
     assert_eq!(
         memory.protect_additive(BASE + PAGE_SIZE, PAGE_SIZE, Permissions::RW),
         Err(MemoryError::Limit)
     );
     assert_eq!(memory.virtual_bytes(), bytes);
-    assert_eq!(memory.revision, revision);
+    assert_eq!(memory.owner.revision, revision);
     assert!(memory.is_reserved(BASE, 3 * PAGE_SIZE));
     assert!(
         memory

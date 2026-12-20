@@ -542,7 +542,6 @@ use trames_execution::memory::dirty::DirtyPages;
 pub(super) struct Snapshot {
     va_limit: u64,
     userfaults: Option<Arc<userfault::Faults>>,
-    locks: locking::Locks,
     pub(super) anonymous: anonymous::Anonymous,
     interpreter: Option<Box<operands::Interpreter>>,
     hardware_cow: bool,
@@ -552,7 +551,7 @@ pub(super) struct Snapshot {
     async_sources: bool,
     backings: snapshot::BackingIndex,
     backing_revision: u64,
-    identity: u64,
+    code_identity: u64,
     code_revision: u64,
     // Both the original owner and its readers use the same root slot numbers.
     source: trames_shared::intervals::Index<usize>,
@@ -1002,10 +1001,10 @@ impl Memory {
         if domains.is_empty() {
             return false;
         }
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().uses_backing_domains(domains);
         }
-        self.frames.iter().flatten().any(|page| {
+        self.owner.frames.iter().flatten().any(|page| {
             page.backing.as_ref().is_some_and(|backing| {
                 backing
                     .object
@@ -1019,7 +1018,7 @@ impl Memory {
         })
     }
     pub fn prepare_hardware(&mut self) -> Result<(), MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().prepare_hardware();
         }
         // Pins retain the original SharedPage, never a cached byte pointer.
@@ -1033,8 +1032,8 @@ impl Memory {
         self.prepare_mappings();
         // No live views. Discard any software projection inherited from a
         // standalone embedding before canonical storage can move to RAM.
-        self.mmu = None;
-        if let Some(cache) = &mut self.parallel_cache {
+        self.owner.mmu = None;
+        if let Some(cache) = &mut self.owner.parallel_cache {
             if let Some(snapshot) = Arc::get_mut(&mut cache.snapshot) {
                 // No live View: retire derived canonical read addresses before
                 // Heap -> Hardware can free their allocation. Keep spare table

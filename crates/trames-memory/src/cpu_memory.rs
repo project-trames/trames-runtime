@@ -826,7 +826,7 @@ impl Memory {
         address: u64,
         write: bool,
     ) -> Option<InterpreterPage> {
-        if self.shared.is_some() || self.userfaults_active() {
+        if self.owner.shared().is_some() || self.userfaults_active() {
             return None;
         }
         let base = address & 0x00ff_ffff_ffff_f000;
@@ -861,7 +861,7 @@ impl Memory {
         if PUBLISH && write {
             let page = self.translated_page_mut(entry);
             page.data_revision = page.data_revision.wrapping_add(1);
-            self.revision = self.revision.wrapping_add(1);
+            self.owner.revision = self.owner.revision.wrapping_add(1);
             self.note_parallel_write(entry.frame);
         }
         Some(InterpreterPage {
@@ -920,7 +920,7 @@ impl Memory {
             }
             let page = self.translated_page_mut(entry);
             page.data_revision = page.data_revision.wrapping_add(1);
-            self.revision = self.revision.wrapping_add(1);
+            self.owner.revision = self.owner.revision.wrapping_add(1);
             self.note_parallel_write(entry.frame);
         }
         Some(crate::NativePage {
@@ -944,7 +944,7 @@ impl Memory {
         acquire: bool,
         operation: impl FnOnce(&[u8]) -> T,
     ) -> Result<(T, u128, bool), MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared
                 .borrow_mut()
                 .with_exclusive_read(a, len, acquire, operation);
@@ -965,7 +965,7 @@ impl Memory {
             // non-atomic pages acquire no new monitor bookkeeping.
             let base = a & !(crate::PAGE_SIZE - 1);
             let frame = self.frame(base).expect("checked exclusive page");
-            let page = self.frames[frame].as_mut().unwrap();
+            let page = self.owner.frames[frame].as_mut().unwrap();
             // Private file reads may borrow the page cache; an exclusive store
             // must instead reserve private COW bytes, never the file's bytes.
             page.detach_private()?;
@@ -981,18 +981,18 @@ impl Memory {
                 }
             });
             if owned.is_zero() {
-                if let Some(bytes) = self.mmu.as_ref().and_then(|mmu| mmu.page(base)) {
+                if let Some(bytes) = self.owner.mmu.as_ref().and_then(|mmu| mmu.page(base)) {
                     owned = alloc::sync::Arc::try_unwrap(bytes)
                         .unwrap_or_else(|_| unreachable!("fresh MMU page"));
                 }
             }
             let storage = crate::SharedPage::from_owned(owned, None);
-            self.frames[frame].as_mut().unwrap().bytes =
+            self.owner.frames[frame].as_mut().unwrap().bytes =
                 alloc::sync::Arc::new(crate::mmu::PageBytes::Concurrent(storage));
-            if self.parallel_cache.is_some() || self.mm.tracking_mappings() {
-                self.parallel_mappings.insert(base);
+            if self.owner.parallel_cache.is_some() || self.owner.mm.tracking_mappings() {
+                self.owner.parallel_mappings.insert(base);
             }
-            self.revision = self.revision.wrapping_add(1);
+            self.owner.revision = self.owner.revision.wrapping_add(1);
             self.invalidate_translations();
         }
         let page = self.page_for_access(a, len, Access::Read)?;
@@ -1020,7 +1020,7 @@ impl Memory {
         release: bool,
         operation: impl FnOnce(&mut [u8]) -> bool,
     ) -> Result<(bool, bool), MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared
                 .borrow_mut()
                 .with_exclusive_write(a, len, token, release, operation);
@@ -1089,7 +1089,7 @@ impl CpuMemory for Memory {
         self.va_limit()
     }
     fn interpreter_available(&self) -> bool {
-        self.shared.is_none() && !self.userfaults_active()
+        self.owner.shared().is_none() && !self.userfaults_active()
     }
 
     unsafe fn interpreter_page(&mut self, address: u64, write: bool) -> Option<InterpreterPage> {
@@ -1139,7 +1139,7 @@ impl CpuMemory for Memory {
         acquire: bool,
         operation: impl FnOnce(&mut [u8]) -> (T, bool),
     ) -> Result<(T, bool), MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared
                 .borrow_mut()
                 .cpu_atomic_chunk(address, len, release, acquire, operation);
@@ -1187,7 +1187,7 @@ impl CpuMemory for Memory {
     }
     #[cfg(feature = "native-code")]
     fn cpu_native_available(&self) -> bool {
-        self.shared.is_none() && !self.async_faults_possible() && !self.userfaults_active()
+        self.owner.shared().is_none() && !self.async_faults_possible() && !self.userfaults_active()
     }
     #[cfg(feature = "native-code")]
     unsafe fn cpu_native_page(&mut self, address: u64, write: bool) -> Option<crate::NativePage> {
@@ -1225,16 +1225,17 @@ impl CpuMemory for Memory {
         if !address.is_multiple_of(len as u64) {
             return None;
         }
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return unsafe { shared.borrow_mut().cpu_exclusive_page(address, len) };
         }
         self.export_native_page(address, true, true).map(Into::into)
     }
     #[inline]
     fn userfaults_active(&self) -> bool {
-        self.shared.as_ref().map_or_else(
+        self.owner.shared().map_or_else(
             || {
-                self.userfaults
+                self.owner
+                    .userfaults
                     .as_ref()
                     .is_some_and(|faults| faults.active())
             },
@@ -1242,30 +1243,29 @@ impl CpuMemory for Memory {
         )
     }
     fn mapped_at_or_after(&self, address: u64) -> bool {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().mapped_at_or_after(address);
         }
         let address = address & 0x00ff_ffff_ffff_ffff;
-        self.region_layout
+        self.owner
+            .mm
+            .region_layout
             .read()
             .index
             .bounds()
             .is_some_and(|(_, end)| address < end)
     }
     fn async_faults_possible(&self) -> bool {
-        self.mm.account.copy_may_wait()
-            || self
-                .shared
-                .as_ref()
-                .map_or(self.has_async_sources, |shared| {
-                    shared.borrow().has_async_sources
-                })
+        if let Some(root) = self.owner.shared() {
+            return root.borrow().async_faults_possible();
+        }
+        self.owner.mm.account.copy_may_wait() || self.owner.has_async_sources
     }
     fn numa_mode_at(&self, address: u64) -> u32 {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().numa_mode_at(address);
         }
-        self.vma_policy.nodes.at(address)
+        self.owner.vma_policy.nodes.at(address)
     }
     fn mapping_owner(&mut self) -> Option<&mut Memory> {
         Some(self)
@@ -1295,8 +1295,8 @@ impl CpuMemory for Memory {
         Some(Memory::resident(self, address, len))
     }
     fn proc_address_space(&self) -> Option<u64> {
-        self.shared.as_ref().map_or_else(
-            || Some(self.mm.identity),
+        self.owner.shared().map_or_else(
+            || Some(self.owner.mm.identity),
             |m| m.borrow().proc_address_space(),
         )
     }
@@ -1352,11 +1352,11 @@ impl CpuMemory for Memory {
     #[inline]
     fn cpu_slice(&mut self) -> CpuSlice<'_, Self> {
         if self
-            .shared
-            .as_ref()
-            .is_some_and(|m| m.borrow().cpu_borrow_safe)
+            .owner
+            .shared()
+            .is_some_and(|m| m.borrow().owner.cpu_borrow_safe)
         {
-            CpuSlice::Shared(self.shared.as_ref().expect("shared space").borrow_mut())
+            CpuSlice::Shared(self.owner.shared().expect("shared space").borrow_mut())
         } else {
             CpuSlice::Direct(self)
         }
@@ -1400,15 +1400,18 @@ impl CpuMemory for Memory {
         Memory::instruction_identity(self)
     }
     fn instruction_epochs(&self) -> Option<InstructionEpochs<'_>> {
-        if self.shared.is_some() {
+        if self.owner.shared().is_some() {
             return None;
         }
         Some(InstructionEpochs([
-            self.parallel_cache
+            self.owner
+                .parallel_cache
                 .as_ref()
                 .and_then(|cache| cache.instruction_epoch()),
-            self.has_backings.then(crate::backing::revision_epoch),
-            self.has_external_code.then(crate::backing::external_epoch),
+            self.owner.has_backings.then(crate::backing::revision_epoch),
+            self.owner
+                .has_external_code
+                .then(crate::backing::external_epoch),
         ]))
     }
 
@@ -1417,7 +1420,7 @@ impl CpuMemory for Memory {
         Memory::instruction_page_identity(self, a)
     }
     fn data_page_identity(&mut self, address: u64) -> Option<(u64, u64, u64)> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().data_page_identity(address);
         }
         if self.userfaults_active() {
@@ -1466,7 +1469,7 @@ impl CpuMemory for Memory {
         len: usize,
         operation: crate::AtomicOp,
     ) -> Result<u128, MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().atomic_op(address, len, operation);
         }
         if !matches!(len, 1 | 2 | 4 | 8 | 16) {
@@ -1492,7 +1495,7 @@ impl CpuMemory for Memory {
         n: usize,
         f: impl FnOnce(&mut [u8]) -> (T, bool),
     ) -> Result<T, MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().atomic_update(a, n, f);
         }
         let a = a & 0x00ffffffffffffff;
@@ -1963,7 +1966,7 @@ mod tests {
             }
         }
         let object = Arc::new(Reentrant {
-            owner: Arc::downgrade(memory.shared.as_ref().unwrap()),
+            owner: Arc::downgrade(memory.owner.shared().unwrap()),
         });
         memory
             .map_backed(0x3000, vec![object], false, Permissions::R, false)
@@ -2072,7 +2075,7 @@ mod direct_page_tests {
         let mut m = Memory::default();
         m.map(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
         m.write_array(0x2000, 42u64.to_le_bytes()).unwrap();
-        let before = m.revision;
+        let before = m.owner.revision;
         {
             let mut s = m.cpu_slice();
             let p = unsafe { s.cpu_direct_page(0x2000, true) }.unwrap();
@@ -2083,7 +2086,7 @@ mod direct_page_tests {
                 core::ptr::copy_nonoverlapping(99u64.to_le_bytes().as_ptr(), p.write as *mut u8, 8);
             }
         }
-        assert!(m.revision > before);
+        assert!(m.owner.revision > before);
         assert_eq!(m.read_array::<8>(0x2000).unwrap(), 99u64.to_le_bytes());
         let child = m.clone();
         assert!(unsafe { m.cpu_direct_page(0x2000, true) }.is_none());

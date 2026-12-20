@@ -103,7 +103,7 @@ impl Policy {
 }
 impl Memory {
     pub fn bind_numa_policy(&mut self, start: u64, len: u64, mode: u32) -> Result<(), MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().bind_numa_policy(start, len, mode);
         }
         let end = Self::mapping_end(start, len)?;
@@ -112,26 +112,27 @@ impl Memory {
         } else if self.is_free(start, len) {
             return Err(MemoryError::Unmapped(start));
         }
-        self.vma_policy.nodes.remove(start, end);
+        self.owner.vma_policy.nodes.remove(start, end);
         if mode != 0 {
-            self.vma_policy.nodes.insert(mode, start, end);
+            self.owner.vma_policy.nodes.insert(mode, start, end);
         }
         Ok(())
     }
     /// A single-node guest already uses node zero as the home of every bound
     /// range. Report the policies intersected without walking or faulting pages.
     pub fn numa_modes_in(&self, start: u64, end: u64) -> Vec<u32> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().numa_modes_in(start, end);
         }
-        self.vma_policy
+        self.owner
+            .vma_policy
             .nodes
             .ranges()
             .filter_map(|(&m, r)| r.pieces(start, end).next().map(|_| m))
             .collect()
     }
     pub fn advise_fork(&mut self, address: u64, len: u64, advice: u32) -> Result<(), MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().advise_fork(address, len, advice);
         }
         let end = Self::mapping_end(address, len)?;
@@ -146,12 +147,12 @@ impl Memory {
             return Err(MemoryError::InvalidRange);
         }
         match advice {
-            16 => self.vma_policy.nodump.insert(address, end),
-            17 => self.vma_policy.nodump.remove(address, end),
-            10 => self.vma_policy.nofork.insert(address, end),
-            11 => self.vma_policy.nofork.remove(address, end),
-            18 => self.vma_policy.wipe.insert(address, end),
-            19 => self.vma_policy.wipe.remove(address, end),
+            16 => self.owner.vma_policy.nodump.insert(address, end),
+            17 => self.owner.vma_policy.nodump.remove(address, end),
+            10 => self.owner.vma_policy.nofork.insert(address, end),
+            11 => self.owner.vma_policy.nofork.remove(address, end),
+            18 => self.owner.vma_policy.wipe.insert(address, end),
+            19 => self.owner.vma_policy.wipe.remove(address, end),
             _ => return Err(MemoryError::InvalidRange),
         }
         Ok(())

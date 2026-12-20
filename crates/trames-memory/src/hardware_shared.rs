@@ -695,7 +695,7 @@ mod tests {
                 Err(crate::MemoryError::BackingIo(5)),
                 "edit {op}"
             );
-            assert!(memory.pages.get(&PAGE_SIZE).is_some());
+            assert!(memory.owner.pages.get(&PAGE_SIZE).is_some());
             assert_eq!(memory.worker_dirty_backing(PAGE_SIZE), Some(false));
             assert_eq!(page.published.load(Ordering::Relaxed), initial);
             assert!(!memory.memory_report().process_reaped());
@@ -811,7 +811,7 @@ mod tests {
                 drop(writes);
                 drop(view);
                 let _file = memory.userfaultfd(true);
-                assert!(memory.parallel_cache.is_none());
+                assert!(memory.owner.parallel_cache.is_none());
                 let failed = n / 2;
                 pages[failed].fail.store(true, Ordering::Relaxed);
                 assert_eq!(
@@ -896,7 +896,7 @@ mod tests {
             .lock()
             .extend([addresses[0], addresses[1], addresses[3]]);
         let _file = memory.userfaultfd(true);
-        assert!(memory.parallel_cache.is_none());
+        assert!(memory.owner.parallel_cache.is_none());
         pages[2].fail.store(true, Ordering::Relaxed);
         assert_eq!(
             memory.commit_parallel(),
@@ -968,7 +968,7 @@ mod tests {
             // Opening a userfault descriptor discards execution caches.
             // The ordinary mm, its canonical RAM and the dirty obligation live on.
             let _file = memory.userfaultfd(true);
-            assert!(memory.parallel_cache.is_none());
+            assert!(memory.owner.parallel_cache.is_none());
             memory.commit_parallel().unwrap();
             assert_eq!(memory.revision(), before.wrapping_add(1));
             assert_eq!(memory.read_array::<1>(0x1000), Ok([93]));
@@ -1822,7 +1822,8 @@ mod tests {
         parent.commit_parallel().unwrap();
         let mut child = parent.try_fork().unwrap();
         let physical = |mm: &Memory| {
-            mm.anonymous
+            mm.owner
+                .anonymous
                 .containing(base)
                 .and_then(|(_, r)| r.template.store.lookup(base))
         };
@@ -1969,8 +1970,8 @@ mod tests {
         );
         assert_eq!(parent.read_array::<2>(base).unwrap(), [8, 0]);
         if sparse {
-            assert!(child.pages.is_empty() && child.frames.is_empty());
-            assert!(parent.pages.is_empty() && parent.frames.is_empty());
+            assert!(child.owner.pages.is_empty() && child.owner.frames.is_empty());
+            assert!(parent.owner.pages.is_empty() && parent.owner.frames.is_empty());
         }
     }
 
@@ -2259,8 +2260,8 @@ mod tests {
         memory
             .map(0x1000, PAGE_SIZE, crate::Permissions::RW)
             .unwrap();
-        let frame = memory.pages[&0x1000];
-        memory.frames[frame].as_mut().unwrap().bytes =
+        let frame = memory.owner.pages[&0x1000];
+        memory.owner.frames[frame].as_mut().unwrap().bytes =
             alloc::sync::Arc::new(crate::mmu::PageBytes::Concurrent(Arc::new(page)));
         for word in 0..32u64 {
             memory.write_array(0x1018, word.to_le_bytes()).unwrap();
@@ -2777,7 +2778,7 @@ mod tests {
         assert_eq!(info.permissions, Permissions::RX);
         assert_eq!(
             info.instruction_revision.0,
-            mm.anonymous.page(BASE).unwrap().instruction_revision
+            mm.owner.anonymous.page(BASE).unwrap().instruction_revision
         );
         for lease in &leases {
             assert!(Arc::ptr_eq(&leases[0].owner, &lease.owner));
@@ -2799,6 +2800,7 @@ mod tests {
         assert_eq!(mm.resident_bytes(), PAGE_SIZE as usize);
         for base in [BASE, second] {
             assert!(!mm
+                .owner
                 .parallel_cache
                 .as_ref()
                 .unwrap()
@@ -2830,6 +2832,7 @@ mod tests {
         assert!(!before.writable);
         assert_eq!(memory.resident_bytes(), 0);
         let backing = memory
+            .owner
             .anonymous
             .containing(BASE)
             .unwrap()
@@ -2844,11 +2847,12 @@ mod tests {
         );
         let unframed = |memory: &Memory| {
             assert!(!memory
+                .owner
                 .parallel_cache
                 .as_ref()
                 .unwrap()
                 .anonymous_frame_cached(BASE));
-            assert!(!memory.pages.contains_key(&BASE));
+            assert!(!memory.owner.pages.contains_key(&BASE));
             assert!(backing.lookup(cold).is_none());
         };
         unframed(&memory);
@@ -2925,6 +2929,7 @@ mod tests {
             Err(MemoryError::InvalidRange)
         );
         assert!(memory
+            .owner
             .anonymous
             .containing(BASE)
             .unwrap()
@@ -3039,6 +3044,7 @@ mod tests {
         assert_eq!(memory.resident_bytes(), resident);
         for base in [BASE + 8 * PAGE_SIZE, BASE + 9 * PAGE_SIZE] {
             assert!(!memory
+                .owner
                 .parallel_cache
                 .as_ref()
                 .unwrap()

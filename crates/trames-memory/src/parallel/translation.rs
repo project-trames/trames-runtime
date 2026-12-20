@@ -456,7 +456,7 @@ mod tests {
         // Test the unchanged Snapshot's pool directly. An unrelated parallel
         // test can legitimately advance the process-wide backing revision,
         // making Memory::parallel_view refresh even this anonymous mapping.
-        let view = View::new(&memory.mm, snapshot, publication, nodes);
+        let view = View::new(&memory.owner.mm, snapshot, publication, nodes);
         assert_eq!(view.operands().entries.as_ptr(), allocation);
         assert_eq!(view.operands().entry(base).get().tag, tag);
         let clone = view.clone();

@@ -50,6 +50,7 @@ pub(crate) struct ForkView {
 impl ForkView {
     pub(crate) fn begin(memory: &Memory) -> Result<Option<Self>, MemoryError> {
         let Some(domain) = memory
+            .owner
             .mm
             .account
             .total
@@ -95,7 +96,8 @@ impl ForkView {
 
 impl Memory {
     pub(crate) fn shares_physical_heap(&self) -> bool {
-        self.mm
+        self.owner
+            .mm
             .account
             .total
             .as_ref()
@@ -104,7 +106,8 @@ impl Memory {
     }
 
     pub(crate) fn below_physical_low(&self) -> bool {
-        self.mm
+        self.owner
+            .mm
             .account
             .total
             .as_ref()
@@ -127,7 +130,7 @@ impl Memory {
         if len <= mmu::DIRECT_MAPPING_BYTES {
             return false;
         }
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().prefers_linear_source(len);
         }
         self.shares_physical_heap()
@@ -138,10 +141,11 @@ impl Memory {
     /// already admitted tasks (including a parent's next stack COW fault).
     /// Check after the child resources are built, before publishing any PID.
     pub fn admit_task(&self) -> Result<(), MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().admit_task();
         }
         if let Some(domain) = self
+            .owner
             .mm
             .account
             .total
@@ -359,7 +363,7 @@ mod tests {
     fn parent_in(domain: &Arc<MemoryPressure>) -> Memory {
         let mut mm = Memory::default();
         mm.set_total_limit(128 << 20).unwrap();
-        let total = mm.mm.account.total.as_ref().unwrap();
+        let total = mm.owner.mm.account.total.as_ref().unwrap();
         assert!(total.pressure.set(domain.clone()).is_ok());
         mm
     }
@@ -429,25 +433,25 @@ mod tests {
                     first - i * PAGE_SIZE
                 }
             };
-            let before = mm.pages.len();
+            let before = mm.owner.pages.len();
             demand(&mut mm, &mut registry, first);
             // Queued adjacent demands did not read a single page yet.
             demand(&mut mm, &mut registry, at(1u64));
-            assert_eq!(mm.pages.len(), before + 2);
+            assert_eq!(mm.owner.pages.len(), before + 2);
             let mut view = mm.parallel_view(&mut registry).unwrap();
             view.write_array(first, [41]).unwrap();
             view.write_array(at(1u64), [42]).unwrap();
             drop(view);
             mm.commit_parallel().unwrap();
             demand(&mut mm, &mut registry, at(2u64));
-            assert_eq!(mm.pages.len(), before + 5);
+            assert_eq!(mm.owner.pages.len(), before + 5);
             let mut view = mm.parallel_view(&mut registry).unwrap();
             view.write_array(at(4u64), [43]).unwrap();
             drop(view);
             mm.commit_parallel().unwrap();
             free.store(domain.watermarks()[1] - 1, Ordering::Relaxed);
             demand(&mut mm, &mut registry, at(5u64));
-            assert_eq!(mm.pages.len(), before + 6);
+            assert_eq!(mm.owner.pages.len(), before + 6);
             free.store(128 << 20, Ordering::Relaxed);
             assert_eq!(mm.read_array::<1>(at(1u64)).unwrap(), [42]);
         }
@@ -470,6 +474,7 @@ mod tests {
         mm.commit_parallel().unwrap();
         assert_eq!(mm.read_array::<1>(base).unwrap(), [1]);
         let store = mm
+            .owner
             .anonymous
             .containing(base)
             .unwrap()
@@ -486,8 +491,8 @@ mod tests {
         };
         let before = count();
         assert_eq!(before, 1);
-        let epoch = mm.fork_epoch.get();
-        let total = mm.mm.account.total.as_ref().unwrap();
+        let epoch = mm.owner.fork_epoch.get();
+        let total = mm.owner.mm.account.total.as_ref().unwrap();
         let rss = total.used.load(Ordering::Relaxed);
         let zone = domain.physical.as_ref().unwrap();
         let min = domain.watermarks()[0];
@@ -500,7 +505,7 @@ mod tests {
             assert_eq!(count(), before);
             assert!(Arc::ptr_eq(&descriptor(base).unwrap(), &original));
             assert_eq!(total.used.load(Ordering::Relaxed), rss);
-            assert_eq!(mm.fork_epoch.get(), epoch);
+            assert_eq!(mm.owner.fork_epoch.get(), epoch);
             assert_eq!(zone.fork_views.load(Ordering::Relaxed), 0);
         }
         free.store(128 << 20, Ordering::Relaxed);
@@ -531,10 +536,11 @@ mod tests {
         }
         drop(view);
         mm.commit_parallel().unwrap();
-        let total = mm.mm.account.total.as_ref().unwrap();
+        let total = mm.owner.mm.account.total.as_ref().unwrap();
         let zone = domain.physical.as_ref().unwrap();
-        let epoch = mm.fork_epoch.get();
+        let epoch = mm.owner.fork_epoch.get();
         let store = mm
+            .owner
             .anonymous
             .containing(base)
             .unwrap()
@@ -553,13 +559,13 @@ mod tests {
             assert!(matches!(mm.try_fork(), Err(MemoryError::Limit)));
             assert_eq!(total.used.load(Ordering::Relaxed), 512 * page);
             assert_eq!(owners(), 0);
-            assert_eq!(mm.fork_epoch.get(), epoch);
+            assert_eq!(mm.owner.fork_epoch.get(), epoch);
             assert_eq!(zone.fork_views.load(Ordering::Relaxed), 0);
         }
         total.limit.store(1024 * page, Ordering::Relaxed);
         free.store(domain.watermarks()[0], Ordering::Relaxed);
         let child = mm.try_fork().unwrap();
-        assert!(child.frames.is_empty() && child.pages.is_empty());
+        assert!(child.owner.frames.is_empty() && child.owner.pages.is_empty());
         assert_eq!(owners(), 512);
         assert!(store.lookup(base).unwrap().descriptor().is_none());
         assert_eq!(zone.fork_views.load(Ordering::Relaxed), 0);
@@ -572,7 +578,7 @@ mod tests {
         resumed.enable_hardware();
         resumed.write_array(base, [9]).unwrap();
         assert_eq!(resumed.read_array::<1>(base).unwrap(), [9]);
-        assert!(mm.pages.is_empty() && mm.frames.is_empty());
+        assert!(mm.owner.pages.is_empty() && mm.owner.frames.is_empty());
     }
 
     #[test]

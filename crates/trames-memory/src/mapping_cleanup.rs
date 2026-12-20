@@ -49,10 +49,10 @@ impl MappingLease {
         self.objects = None;
     }
     pub fn cancel(&mut self, memory: &mut Memory) -> Result<bool, MemoryError> {
-        if let Some(root) = &memory.shared {
+        if let Some(root) = memory.owner.shared() {
             return self.cancel(&mut root.borrow_mut());
         }
-        if memory.mm.identity != self.identity {
+        if memory.owner.mm.identity != self.identity {
             return Err(MemoryError::InvalidRange);
         }
         if !memory.parallel_views_quiescent() {
@@ -83,37 +83,44 @@ impl Memory {
     /// Called with original mapping custody after this allocation is mapped.
     /// The lease carries neither a VM owner nor a borrowed guest pointer.
     pub fn mapping_lease(&mut self, objects: Vec<Arc<dyn PageBacking>>) -> MappingLease {
-        if let Some(root) = &self.shared {
+        if let Some(root) = self.owner.shared() {
             return root.borrow_mut().mapping_lease(objects);
         }
-        let cleanup = self.mapping_cleanup.get_or_insert_with(Default::default);
+        let original = &mut *self.owner;
+        let cleanup = original
+            .mapping_cleanup
+            .get_or_insert_with(Default::default);
         MappingLease {
-            identity: self.mm.identity,
+            identity: original.mm.identity,
             cleanup: Arc::downgrade(cleanup),
             objects: Some(Target::Objects(objects)),
         }
     }
     pub fn mapping_cleanup_lease(&mut self, resource: Arc<dyn MappingCleanup>) -> MappingLease {
-        if let Some(root) = &self.shared {
+        if let Some(root) = self.owner.shared() {
             return root.borrow_mut().mapping_cleanup_lease(resource);
         }
-        let cleanup = self.mapping_cleanup.get_or_insert_with(Default::default);
+        let original = &mut *self.owner;
+        let cleanup = original
+            .mapping_cleanup
+            .get_or_insert_with(Default::default);
         MappingLease {
-            identity: self.mm.identity,
+            identity: original.mm.identity,
             cleanup: Arc::downgrade(cleanup),
             objects: Some(Target::Resource(resource)),
         }
     }
     pub fn mapping_cleanup_pending(&self) -> bool {
-        if let Some(root) = &self.shared {
+        if let Some(root) = self.owner.shared() {
             return root.borrow().mapping_cleanup_pending();
         }
-        self.mapping_cleanup
+        self.owner
+            .mapping_cleanup
             .as_ref()
             .is_some_and(|cleanup| cleanup.pending.load(Ordering::Relaxed))
     }
     pub fn reap_mapping_cleanup(&mut self) -> Result<bool, MemoryError> {
-        if let Some(root) = &self.shared {
+        if let Some(root) = self.owner.shared() {
             return root.borrow_mut().reap_mapping_cleanup();
         }
         if !self.mapping_cleanup_pending() {
@@ -123,7 +130,7 @@ impl Memory {
             return Ok(false);
         }
         self.commit_parallel()?;
-        let cleanup = self.mapping_cleanup.as_ref().unwrap().clone();
+        let cleanup = self.owner.mapping_cleanup.as_ref().unwrap().clone();
         loop {
             let mut pending = cleanup.objects.with(|objects| {
                 cleanup.pending.store(false, Ordering::Relaxed);
@@ -159,8 +166,8 @@ impl Memory {
             .map(|object| Arc::as_ptr(object) as *const () as usize)
             .collect();
         let mut ranges: Vec<(u64, u64)> = Vec::new();
-        for (&base, &frame) in &self.pages {
-            let original = self.frames[frame]
+        for (&base, &frame) in &self.owner.pages {
+            let original = self.owner.frames[frame]
                 .as_ref()
                 .unwrap()
                 .backing

@@ -36,13 +36,13 @@ def verify(case, code, payload, err):
         raise ValueError((case, code, err[:128], payload[:64]))
 
 
-def run(work, kernel, monitor, case, elf):
+def run(work, kernel, monitor, case, elf, *, validate=verify):
     ram = work / 'sparse.ram'
     ram.write_bytes(pack(kernel, elf))
     child = subprocess.run([monitor, ram, '--capture', '45'], capture_output=True,
                            timeout=55, check=True)
     header, code, payload, err = capture(child.stdout)
-    verify(case, code, payload, err)
+    validate(case, code, payload, err)
     counters = re.search(rb'^RAM bytes=(\d+) heap=(\d+) reserved=(\d+) peak=(\d+)', header, re.M)
     if not counters:
         raise ValueError(('missing RAM accounting', case))

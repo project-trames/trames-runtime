@@ -160,7 +160,7 @@ impl Memory {
         length: usize,
         write: bool,
     ) -> Result<PinnedBuffer, MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().pin_anonymous(address, length, write);
         }
         if length == 0 {
@@ -179,7 +179,7 @@ impl Memory {
         // All unsupported providers are rejected before promoting any page.
         while cursor < end {
             let frame = self.frame(cursor & !(PAGE_SIZE - 1)).unwrap();
-            let page = self.frames[frame].as_ref().unwrap();
+            let page = self.owner.frames[frame].as_ref().unwrap();
             if page.backing.is_some() && (write || !page.proc_anonymous()) {
                 return Err(MemoryError::BackingIo(95));
             }
@@ -194,7 +194,8 @@ impl Memory {
             // Reuse the interpreter's existing coherent page promotion. It
             // detaches pre-existing COW owners and preserves hardware aliases.
             self.exclusive_read(cursor, &mut [0u8; 1])?;
-            let page = self.frames[frame].as_mut().unwrap();
+            let original = &mut *self.owner;
+            let page = original.frames[frame].as_mut().unwrap();
             page.charge.ensure()?;
             if let Some(storage) = page
                 .bytes
@@ -213,12 +214,12 @@ impl Memory {
             // already promoted by an earlier epoch/registration. Rebuild only
             // this frame's private-access bits before publishing another View;
             // cached unique ownership must not bypass the pin's region guards.
-            if self.parallel_cache.is_some() || self.mm.tracking_mappings() {
-                self.parallel_mappings.insert(base);
+            if original.parallel_cache.is_some() || original.mm.tracking_mappings() {
+                original.parallel_mappings.insert(base);
             }
-            self.revision = self.revision.wrapping_add(1);
+            original.revision = original.revision.wrapping_add(1);
             let bytes = page.bytes.shared().expect("promoted private page");
-            let pin = self
+            let pin = original
                 .pinned
                 .get(&bytes.identity)
                 .and_then(alloc::sync::Weak::upgrade)
@@ -229,23 +230,24 @@ impl Memory {
                         _charge: page.charge.clone(),
                     })
                 });
-            if self
+            if original
                 .pinned
                 .insert(bytes.identity, Arc::downgrade(&pin))
                 .is_none()
-                && self.pinned.len() >= self.next_pin_sweep
+                && original.pinned.len() >= original.next_pin_sweep
             {
                 // Structural owner only. Do not scan all live pins on every
                 // single-page proc activation or add a lock to the MMU.
-                self.pinned.retain(|_, page| page.strong_count() != 0);
-                self.next_pin_sweep = trames_shared::memory::next_weak_sweep(self.pinned.len());
+                original.pinned.retain(|_, page| page.strong_count() != 0);
+                original.next_pin_sweep =
+                    trames_shared::memory::next_weak_sweep(original.pinned.len());
             }
             let at = (cursor - base) as usize;
             let count = (end - cursor).min(PAGE_SIZE - at as u64) as usize;
             parts.push((pin, at, count));
             cursor += count as u64;
         }
-        self.has_backings = true;
+        self.owner.has_backings = true;
         self.refresh_mapping_mmu(address, length as u64);
         self.invalidate_translations();
         Ok(PinnedBuffer {
@@ -254,6 +256,8 @@ impl Memory {
             parts,
         })
     }
+}
+impl Original {
     pub(crate) fn page_pinned(&self, page: &Page) -> bool {
         let Some(bytes) = page.bytes.shared() else {
             return false;

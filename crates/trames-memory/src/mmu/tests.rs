@@ -3,7 +3,7 @@ use super::*;
 
 impl Memory {
     fn arena(&self) -> &Arena {
-        self.mmu.as_deref().expect("standalone software CPU")
+        self.owner.mmu.as_deref().expect("standalone software CPU")
     }
 }
 
@@ -88,7 +88,7 @@ fn reclaim_retires_cached_frames_after_the_last_execution_view() {
     let mut registry = parallel::Registry::default();
     let view = memory.parallel_view(&mut registry).unwrap();
     let frame = memory.frame(base).unwrap();
-    let owner = memory.frames[frame]
+    let owner = memory.owner.frames[frame]
         .as_ref()
         .unwrap()
         .bytes
@@ -141,7 +141,7 @@ fn software_zero_publication_keeps_coordinator_reads_coherent() {
 fn untouched_worker_pages_release_physical_va_on_fork() {
     let base = 0x400000;
     let mut parent = Memory::default();
-    parent.mmu.as_mut().unwrap().granule = 16384;
+    parent.owner.mmu.as_mut().unwrap().granule = 16384;
     parent
         .map(base, 4 * WINDOW as u64, Permissions::RW)
         .unwrap();
@@ -184,18 +184,18 @@ fn forked_untouched_parallel_pages_stay_sparse_when_host_groups_relocate() {
     let base = 0x40000;
     let len = 16 * PAGE_SIZE;
     let mut parent = Memory::default();
-    parent.mmu.as_mut().unwrap().granule = 16384;
+    parent.owner.mmu.as_mut().unwrap().granule = 16384;
     parent.map(base, len, Permissions::RW).unwrap();
     let mut registry = crate::parallel::Registry::default();
     drop(parent.parallel_view(&mut registry).unwrap());
     parent.commit_parallel().unwrap();
     assert_eq!(parent.resident_bytes(), 0);
     let mut child = parent.clone();
-    child.mmu.as_mut().unwrap().granule = 16384;
+    child.owner.mmu.as_mut().unwrap().granule = 16384;
     child.refresh_mapping_mmu(base, len);
     assert!(
-        child.pages.values().all(|&i| {
-            let page = child.frames[i].as_ref().unwrap();
+        child.owner.pages.values().all(|&i| {
+            let page = child.owner.frames[i].as_ref().unwrap();
             page.bytes.is_zero() && !page.charge.resident()
         }),
         "relocating untouched aliases must not copy/materialize zero RAM"
@@ -350,7 +350,7 @@ fn actual_cpu_alias_obeys_hardware_protections_and_keeps_kernel_bytes_coherent()
 #[test]
 fn sixteen_kib_host_groups_demote_and_recover_without_permission_leaks() {
     let mut memory = Memory::default();
-    memory.mmu.as_mut().unwrap().granule = 16384.max(host::page_size().unwrap());
+    memory.owner.mmu.as_mut().unwrap().granule = 16384.max(host::page_size().unwrap());
     let base = 0x40000;
     memory.map(base, 65536, Permissions::RW).unwrap();
     memory.write_array(base, [42; 8]).unwrap();
@@ -377,7 +377,7 @@ fn sixteen_kib_host_groups_demote_and_recover_without_permission_leaks() {
 #[test]
 fn software_only_host_groups_do_not_rebuild_on_each_store() {
     let mut memory = Memory::default();
-    memory.mmu.as_mut().unwrap().granule = 16384.max(host::page_size().unwrap());
+    memory.owner.mmu.as_mut().unwrap().granule = 16384.max(host::page_size().unwrap());
     let base = 0x40000;
     // One guest page leaves holes in a 16KiB host group. This is ordinary
     // small-heap RAM, not a file/device backing that can be skipped separately.
@@ -733,7 +733,7 @@ fn native_cow_promotion_invalidates_cached_neighbor_pages() {
 fn host_group_relocation_refreshes_unchanged_parallel_neighbors() {
     let mut memory = Memory::default();
     let granule = 16384.max(host::page_size().unwrap());
-    memory.mmu.as_mut().unwrap().granule = granule;
+    memory.owner.mmu.as_mut().unwrap().granule = granule;
     let base = 0x40000;
     memory.map(base, granule as u64, Permissions::RW).unwrap();
     let mut registry = parallel::Registry::default();
@@ -765,16 +765,20 @@ fn host_group_relocation_refreshes_unchanged_parallel_neighbors() {
 fn clone_vm_handles_never_allocate_a_second_cpu_projection() {
     const BASE: u64 = 0x40000;
     for mut owner in [Memory::new(1 << 24), Memory::unprojected(1 << 24)] {
-        let software = owner.mmu.is_some();
+        let software = owner.owner.mmu.is_some();
         owner.map(BASE, 64 * PAGE_SIZE, Permissions::RW).unwrap();
         owner.write_array(BASE, [0x27; 8]).unwrap();
         let mut peers: Vec<_> = (0..96).map(|_| owner.share()).collect();
-        assert!(owner.mmu.is_none() && peers.iter().all(|peer| peer.mmu.is_none()));
-        let root = owner.shared.as_ref().unwrap();
-        assert_eq!(root.borrow().mmu.is_some(), software);
+        // A shared handle cannot contain a second arena. All operations,
+        // including the original owner's, select the same structural root.
+        let root = owner.owner.shared().unwrap();
+        assert!(peers
+            .iter()
+            .all(|peer| alloc::sync::Arc::ptr_eq(peer.owner.shared().unwrap(), root)));
+        assert_eq!(root.borrow().owner.mmu.is_some(), software);
         assert_eq!(owner.coordinator_ownership().1, 97);
         let child = peers[0].try_fork().unwrap();
-        assert_eq!(child.mmu.is_some(), software);
+        assert_eq!(child.owner.mmu.is_some(), software);
         peers[95].write_array(BASE, [0x42; 8]).unwrap();
         assert_eq!(child.read_array::<8>(BASE), Ok([0x27; 8]));
         assert_eq!(peers[0].read_array::<8>(BASE), Ok([0x42; 8]));
@@ -787,7 +791,7 @@ fn clone_vm_handles_never_allocate_a_second_cpu_projection() {
         assert_eq!(owner.coordinator_ownership().1, 1);
         assert_eq!(owner.read_array::<8>(BASE), Ok([0x42; 8]));
         owner.prepare_hardware().unwrap();
-        assert!(owner.shared.as_ref().unwrap().borrow().mmu.is_none());
+        assert!(owner.owner.shared().unwrap().borrow().owner.mmu.is_none());
     }
 }
 
@@ -797,16 +801,16 @@ fn hardware_admission_keeps_software_cpu_windows_disabled_across_mapping_writes_
     parent.map(0x40000, 4 * PAGE_SIZE, Permissions::RW).unwrap();
     parent.write_array(0x40000, [0x31; 8]).unwrap();
     parent.prepare_hardware().unwrap();
-    assert!(parent.mmu.is_none());
+    assert!(parent.owner.mmu.is_none());
     for i in 0..8 {
         let address = 0x100000 + i * 4 * PAGE_SIZE;
         parent.map(address, 4 * PAGE_SIZE, Permissions::RW).unwrap();
         parent.write_array(address, [i as u8; 8]).unwrap();
         parent.protect(address, PAGE_SIZE, Permissions::R).unwrap();
-        assert!(parent.mmu.is_none());
+        assert!(parent.owner.mmu.is_none());
     }
     let mut child = parent.clone();
-    assert!(child.mmu.is_none());
+    assert!(child.owner.mmu.is_none());
     let mut registry = crate::parallel::Registry::default();
     registry.use_hardware();
     let mut view = child.parallel_view(&mut registry).unwrap();
@@ -816,26 +820,26 @@ fn hardware_admission_keeps_software_cpu_windows_disabled_across_mapping_writes_
     child.commit_parallel().unwrap();
     assert_eq!(child.read_array::<8>(0x40000).unwrap(), [0x72; 8]);
     assert_eq!(parent.read_array::<8>(0x40000).unwrap(), [0x31; 8]);
-    assert!(child.mmu.is_none());
-    assert!(parent.mmu.is_none());
+    assert!(child.owner.mmu.is_none());
+    assert!(parent.owner.mmu.is_none());
     // A fresh interpreter address space keeps its protected alias fast path.
     let mut software = Memory::default();
     software
         .map(0x40000, 4 * PAGE_SIZE, Permissions::RW)
         .unwrap();
-    assert!(software.mmu.is_some());
+    assert!(software.owner.mmu.is_some());
     assert!(!software.arena().windows.borrow().is_empty());
 }
 
 #[test]
 fn sparse_large_vma_reaches_only_one_host_granule_and_keeps_cpu_aliases() {
     let mut memory = Memory::new(PAGE_SIZE as usize);
-    memory.mmu.as_mut().unwrap().granule = 16384;
+    memory.owner.mmu.as_mut().unwrap().granule = 16384;
     let base = 0x400000;
     memory.map(base, 1 << 30, Permissions::RW).unwrap();
-    assert!(memory.pages.is_empty());
+    assert!(memory.owner.pages.is_empty());
     memory.write_array(base + 8, [42; 8]).unwrap();
-    assert_eq!(memory.pages.len(), 4);
+    assert_eq!(memory.owner.pages.len(), 4);
     assert_eq!(memory.resident_bytes(), PAGE_SIZE as usize);
     let entry = memory.translation(base).unwrap();
     assert_ne!(entry.cpu, 0);
@@ -907,23 +911,23 @@ fn unprojected_vmas_never_need_execution_admission_to_stay_sparse() {
     const OUT: u64 = 1 << 34;
     let p = PAGE_SIZE;
     for mut mm in [Memory::unprojected(1 << 24), Memory::new(1 << 24)] {
-        if mm.mmu.is_some() {
+        if mm.owner.mmu.is_some() {
             mm.prepare_hardware().unwrap();
         }
         for i in 0..256 {
             let at = BASE + i * 32 * p;
             mm.map(at, p * (1 + i % 20), Permissions::RW).unwrap();
         }
-        assert_eq!(mm.pages.len(), 0);
-        assert_eq!(mm.frames.len(), 0);
+        assert_eq!(mm.owner.pages.len(), 0);
+        assert_eq!(mm.owner.frames.len(), 0);
         assert_eq!(mm.resident_bytes(), 0);
-        assert!(mm.parallel_cache.is_none());
+        assert!(mm.owner.parallel_cache.is_none());
         let mut child = mm.try_fork().unwrap();
         child.remap(BASE, p, OUT, p, false).unwrap();
         child.protect(OUT, p, Permissions::R).unwrap();
         child.map(BASE, p, Permissions::RW).unwrap();
-        assert_eq!(child.pages.len(), 0);
-        assert_eq!(child.frames.len(), 0);
+        assert_eq!(child.owner.pages.len(), 0);
+        assert_eq!(child.owner.frames.len(), 0);
         assert_eq!(child.resident_bytes(), 0);
         assert_eq!(child.read_array::<1>(OUT), Ok([0]));
         assert!(matches!(
@@ -960,21 +964,21 @@ fn moving_an_explicit_or_mixed_vma_never_promotes_other_ranges() {
         drop(view);
         mm.commit_parallel().unwrap();
         mm.write_array(a, [11]).unwrap();
-        assert!(!mm.pages.contains_key(&(b + 9 * p)));
-        assert!(mm.pages.contains_key(&a));
+        assert!(!mm.owner.pages.contains_key(&(b + 9 * p)));
+        assert!(mm.owner.pages.contains_key(&a));
         mm.remap(a, 64 * p, c, 64 * p, false).unwrap();
         assert_eq!(mm.read_array::<1>(b + 9 * p), Ok([77]));
         assert_eq!(mm.read_array::<1>(c), Ok([11]));
         assert_eq!(mm.read_array::<1>(c + 23 * p), Ok([44]));
         assert!(
-            !mm.pages.contains_key(&(b + 9 * p)),
+            !mm.owner.pages.contains_key(&(b + 9 * p)),
             "promoted unrelated resident, software={software}"
         );
         assert!(
-            !mm.pages.contains_key(&(c + 23 * p)),
+            !mm.owner.pages.contains_key(&(c + 23 * p)),
             "promoted moved resident, software={software}"
         );
-        assert!(mm.pages.contains_key(&c));
+        assert!(mm.owner.pages.contains_key(&c));
         mm.remap(c + 23 * p, p, a, p, false).unwrap();
         assert_eq!(mm.read_array::<1>(a), Ok([44]));
         mm.discard(a, p).unwrap();

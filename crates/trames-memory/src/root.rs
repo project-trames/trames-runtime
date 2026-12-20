@@ -11,7 +11,7 @@ pub struct MemoryAdmission {
 impl crate::Memory {
     pub fn try_admit(&self) -> Option<MemoryAdmission> {
         Some(MemoryAdmission {
-            _permit: match &self.shared {
+            _permit: match self.owner.shared() {
                 Some(root) => Some(root.try_admit()?),
                 None => None,
             },
@@ -24,8 +24,8 @@ impl crate::Memory {
     ) -> Result<MemoryAdmission, trames_shared::IoSubscription> {
         Ok(MemoryAdmission {
             _permit: self
-                .shared
-                .as_ref()
+                .owner
+                .shared()
                 .map(|root| root.admit_on(signal))
                 .transpose()?,
         })
@@ -36,6 +36,6 @@ impl crate::Memory {
         &self,
         signal: &alloc::sync::Arc<trames_shared::IoSignal>,
     ) -> Option<trames_shared::IoSubscription> {
-        self.shared.as_ref().map(|root| root.subscribe(signal))
+        self.owner.shared().map(|root| root.subscribe(signal))
     }
 }

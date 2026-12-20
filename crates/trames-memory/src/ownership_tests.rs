@@ -44,7 +44,7 @@ fn fork_bytes(parent: &Memory) -> Arc<PageBytes> {
     let mut child = parent.clone();
     child.materialize_descriptors(BASE, 1);
     let frame = child.frame(BASE).unwrap();
-    child.frames[frame].take().unwrap().bytes
+    child.owner.frames[frame].take().unwrap().bytes
 }
 
 fn adopt_bytes(bytes: Arc<PageBytes>) -> Memory {
@@ -63,16 +63,20 @@ fn source(kind: u32) -> Memory {
     if kind == 0 {
         // A software-only host group uses heap storage on the same COW path.
         let frame = memory.frame(BASE).unwrap();
-        let bytes = memory.frames[frame].as_ref().unwrap().bytes.snapshot();
+        let bytes = memory.owner.frames[frame]
+            .as_ref()
+            .unwrap()
+            .bytes
+            .snapshot();
         memory.retire_cpu_aliases();
-        memory.frames[frame].as_mut().unwrap().bytes = Arc::new(PageBytes::new(bytes));
+        memory.owner.frames[frame].as_mut().unwrap().bytes = Arc::new(PageBytes::new(bytes));
     } else if kind == 2 {
         let mut registry = parallel::Registry::default();
         let view = memory.parallel_view(&mut registry).unwrap();
         drop(view);
         memory.commit_parallel().unwrap();
         let frame = memory.frame(BASE).unwrap();
-        assert!(memory.frames[frame]
+        assert!(memory.owner.frames[frame]
             .as_ref()
             .unwrap()
             .bytes
@@ -81,7 +85,7 @@ fn source(kind: u32) -> Memory {
     } else {
         let frame = memory.frame(BASE).unwrap();
         assert_eq!(
-            memory.frames[frame]
+            memory.owner.frames[frame]
                 .as_ref()
                 .unwrap()
                 .bytes
@@ -164,7 +168,7 @@ fn execution_views_never_inflate_fork_byte_ownership() {
     let mut view = parent.parallel_view(&mut registry).unwrap();
     let peers: Vec<_> = (0..8).map(|_| view.clone()).collect();
     assert_eq!(
-        Arc::strong_count(&parent.frames[frame].as_ref().unwrap().bytes),
+        Arc::strong_count(&parent.owner.frames[frame].as_ref().unwrap().bytes),
         1
     );
     view.write_array(BASE, [97; 64]).unwrap();
@@ -233,4 +237,88 @@ fn clone_vm_roots_share_structural_changes_after_executor_handoff() {
     assert!(parent.read_array::<1>(BASE + 8 * PAGE_SIZE).is_err());
     drop(peer);
     assert_eq!(parent.coordinator_ownership().1, 1);
+}
+
+#[test]
+fn shared_handles_do_not_pin_the_mm_during_rebind_or_outlive_the_last_user() {
+    #[derive(Default)]
+    struct Backend;
+    impl ExecutionState for Backend {
+        fn invalidate_instructions(&self) {}
+    }
+    let mut parent = Memory::unprojected(1 << 24);
+    let id = parent.coordinator_ownership().0;
+    let identity = Arc::as_ptr(&parent.owner.mm);
+    let mut first = parent.share();
+    let mut peer = first.share();
+    assert_eq!(parent.coordinator_ownership(), (id, 3));
+    assert!(!peer.async_faults_possible());
+    let installed = peer
+        .get_or_init_execution_state(|| Ok(Arc::new(Backend)))
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        &first.execution_state::<Backend>().unwrap(),
+        &installed
+    ));
+    first.map(BASE, PAGE_SIZE, Permissions::RW).unwrap();
+    first.write_array(BASE, [9u8]).unwrap();
+    let mut registry = parallel::Registry::default();
+    registry.use_hardware();
+    parent.prepare_hardware().unwrap();
+    let view = first.parallel_view(&mut registry).unwrap();
+    assert!(!parent.parallel_views_quiescent());
+    assert_eq!(
+        peer.set_cgroup_controlled(true),
+        Err(MemoryError::InvalidRange)
+    );
+    assert!(!first.cgroup_controlled());
+    drop(view);
+    assert!(peer.parallel_views_quiescent());
+    first.set_cgroup_controlled(true).unwrap();
+    assert!(parent.cgroup_controlled());
+    peer.set_limit(1 << 25).unwrap();
+    assert_eq!(parent.limit(), 1 << 25);
+    assert_eq!(first.read_array::<1>(BASE).unwrap(), [9]);
+    let mut child = first.try_fork().unwrap();
+    assert_ne!(child.coordinator_ownership().0, id);
+    assert!(child.execution_state::<Backend>().is_none());
+    child.write_array(BASE, [7u8]).unwrap();
+    let weak = {
+        let root = parent.owner.shared().unwrap().borrow();
+        let mm = &root.owner.mm;
+        assert_eq!(identity, Arc::as_ptr(mm));
+        assert_eq!(Arc::strong_count(mm), 1);
+        Arc::downgrade(mm)
+    };
+    let cleanup = peer.shared_root().unwrap();
+    drop((parent, peer));
+    assert_eq!(first.coordinator_ownership(), (id, 1));
+    assert_eq!(first.read_array::<1>(BASE).unwrap(), [9]);
+    drop(first);
+    assert!(weak.upgrade().is_none());
+    assert!(cleanup.0.upgrade().is_none());
+    assert_eq!(Arc::strong_count(&installed), 1);
+    assert_eq!(child.read_array::<1>(BASE).unwrap(), [7]);
+}
+
+#[test]
+fn decoder_wrap_does_not_rekey_ownership_or_physical_writers() {
+    let mut memory = Memory::unprojected(1 << 24);
+    memory.map(BASE, PAGE_SIZE, Permissions::RW).unwrap();
+    memory.write_array(BASE, [3u8]).unwrap();
+    let id = memory.coordinator_ownership().0;
+    memory.owner.code_revision = u64::MAX;
+    memory.advance_code_revision();
+    let decoder = memory.instruction_identity().0;
+    assert_ne!(decoder, id);
+    let mut peer = memory.share();
+    assert_eq!(peer.instruction_identity().0, decoder);
+    assert_eq!(peer.coordinator_ownership(), (id, 2));
+    let mut registry = parallel::Registry::default();
+    registry.use_hardware();
+    peer.prepare_hardware().unwrap();
+    let view = peer.parallel_view(&mut registry).unwrap();
+    assert_eq!(view.instruction_identity().0, decoder);
+    assert_eq!(view.hardware_write_frame(BASE).unwrap().vm, id);
+    assert_eq!(memory.coordinator_ownership(), (id, 2));
 }

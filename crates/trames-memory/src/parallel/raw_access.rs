@@ -198,7 +198,8 @@ mod tests {
     fn zero_source() -> Memory {
         let mut m = Memory::default();
         m.map(0x10000, PAGE_SIZE * 256, Permissions::RW).unwrap();
-        m.anonymous
+        m.owner
+            .anonymous
             .containing(0x10000)
             .unwrap()
             .1

@@ -1321,7 +1321,7 @@ impl CpuMemory for View {
         self.nodes.at(address)
     }
     fn range_locked(&self, address: u64, length: u64) -> bool {
-        self.snapshot
+        self.mm()
             .locks
             .overlaps(address, address.saturating_add(length))
     }
@@ -1635,7 +1635,7 @@ impl CpuMemory for View {
     }
     fn instruction_identity(&self) -> (u64, u64, u64) {
         (
-            self.snapshot.identity,
+            self.snapshot.code_identity,
             self.snapshot.code_revision,
             (if self.snapshot.dynamic_code {
                 self.snapshot.code_epoch.load(Ordering::Acquire)
@@ -1658,7 +1658,7 @@ impl CpuMemory for View {
         Memory::end(address, 4)?;
         let frame = self.frame(address, Access::Execute)?;
         Ok((
-            self.snapshot.identity,
+            self.snapshot.code_identity,
             frame.bytes.identity,
             // W^X edits can keep the physical allocation and its byte version:
             // unmonitored ordinary RW writes need no per-store version update.

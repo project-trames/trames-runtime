@@ -1370,58 +1370,63 @@ impl Memory {
     /// As for protect_additive, false requests the original joined operation
     /// before any side effect if the current readers need a different root.
     pub fn map_anonymous_live(&mut self, address: u64, len: u64) -> Result<bool, MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().map_anonymous_live(address, len);
         }
         let end = Self::mapping_end(address, len)?;
         if !self.is_free(address, len) {
             return Err(MemoryError::Overlap(address));
         }
-        let observing = self.anonymous.live_reader(&self.region_layout);
+        let observing = self
+            .owner
+            .anonymous
+            .live_reader(&self.owner.mm.region_layout);
         if observing.is_none() && self.has_parallel_users() {
             return Ok(false);
         }
         self.admit_region(address, end, Some(Permissions::RW), None)?;
         self.invalidate_proc_reads(address, end);
         self.advance_mapping_revision(address, end, Some(Permissions::RW));
-        self.anonymous.insert(
-            address,
-            end,
-            self.anonymous_page(Permissions::RW),
-            &self.mm.account,
-        );
+        let page = self.anonymous_page(Permissions::RW);
+        let original = &mut *self.owner;
+        original
+            .anonymous
+            .insert(address, end, page, &original.mm.account);
         if let Some(reader) = observing {
-            self.anonymous.publish(&reader, &self.region_layout);
+            original
+                .anonymous
+                .publish(&reader, &original.mm.region_layout);
         }
         self.note_anonymous_change(address, end);
-        self.revision = self.revision.wrapping_add(1);
+        self.owner.revision = self.owner.revision.wrapping_add(1);
         self.invalidate_translations();
         Ok(true)
     }
     pub(super) fn note_anonymous_change(&mut self, start: u64, end: u64) {
-        self.parallel_anonymous_dirty = true;
-        if self.parallel_cache.is_none() && !self.mm.tracking_mappings() {
+        self.owner.parallel_anonymous_dirty = true;
+        if self.owner.parallel_cache.is_none() && !self.owner.mm.tracking_mappings() {
             return;
         }
-        if let Some(last) = self.parallel_anonymous_changes.last_mut() {
+        if let Some(last) = self.owner.parallel_anonymous_changes.last_mut() {
             if start >= last.start && start <= last.end {
                 last.end = last.end.max(end);
                 return;
             }
         }
-        self.parallel_anonymous_changes.push(start..end);
+        self.owner.parallel_anonymous_changes.push(start..end);
     }
     pub(super) fn retire_anonymous_range(&mut self, start: u64, end: u64) {
-        for (base, r) in self.anonymous.overlapping(start, end) {
+        let original = &mut *self.owner;
+        for (base, r) in original.anonymous.overlapping(start, end) {
             let a = base.max(start);
             let b = r.end.min(end);
-            if let Some(last) = self.anonymous_retired.last_mut() {
+            if let Some(last) = original.anonymous_retired.last_mut() {
                 if Arc::ptr_eq(&last.store, &r.template.store) && a >= last.start && a <= last.end {
                     last.end = last.end.max(b);
                     continue;
                 }
             }
-            self.anonymous_retired.push(Retirement {
+            original.anonymous_retired.push(Retirement {
                 start: a,
                 end: b,
                 store: r.template.store.clone(),
@@ -1429,10 +1434,11 @@ impl Memory {
         }
     }
     pub(super) fn anonymous_index_changes(&self) -> Vec<core::ops::Range<u64>> {
-        let mut ranges = self.parallel_anonymous_changes.clone();
-        ranges.extend(self.anonymous_retired.iter().map(|r| r.start..r.end));
+        let mut ranges = self.owner.parallel_anonymous_changes.clone();
+        ranges.extend(self.owner.anonymous_retired.iter().map(|r| r.start..r.end));
         ranges.extend(
-            self.parallel_mappings
+            self.owner
+                .parallel_mappings
                 .iter()
                 .map(|&base| base..base + PAGE_SIZE),
         );
@@ -1455,11 +1461,11 @@ impl Memory {
     pub(super) fn mapping_page(&self, permissions: Permissions, bytes: Arc<PageBytes>) -> Page {
         Page {
             bytes,
-            charge: Charge::new(&self.mm.account),
+            charge: Charge::new(&self.owner.mm.account),
             permissions,
-            instruction_revision: self.code_revision,
+            instruction_revision: self.owner.code_revision,
             backing: None,
-            mapping: self.code_revision,
+            mapping: self.owner.code_revision,
             data_revision: 0,
             parallel_dirty: false,
         }
@@ -1468,16 +1474,17 @@ impl Memory {
     /// proves a run, prepare a bounded cluster in that direction with one
     /// interval edit. Never cross a split, populate bytes or spend RSS here.
     fn activate_provider(&mut self, base: u64, mapping: u64) {
-        let Some((start, range)) = self.anonymous.containing(base) else {
+        let Some((start, range)) = self.owner.anonymous.containing(base) else {
             return;
         };
         if range.template.page.mapping != mapping || range.template.page.backing.is_none() {
             return;
         }
         let adjacent = |addr: &u64| {
-            self.pages
+            self.owner
+                .pages
                 .get(addr)
-                .and_then(|&i| self.frames[i].as_ref())
+                .and_then(|&i| self.owner.frames[i].as_ref())
                 .is_some_and(|p| p.mapping == mapping && p.backing.is_some())
         };
         let forward = base.checked_sub(PAGE_SIZE).as_ref().is_some_and(adjacent);
@@ -1497,8 +1504,8 @@ impl Memory {
                     } else {
                         base.checked_add(delta)
                     };
-                    addr.and_then(|at| self.pages.get(&at))
-                        .and_then(|&i| self.frames[i].as_ref())
+                    addr.and_then(|at| self.owner.pages.get(&at))
+                        .and_then(|&i| self.owner.frames[i].as_ref())
                         .is_some_and(|p| {
                             p.mapping == mapping && p.backing.is_some() && p.charge.resident()
                         })
@@ -1536,7 +1543,7 @@ impl Memory {
                 if page.backing.as_mut().unwrap().try_resolve(at).is_err() {
                     break;
                 }
-                page.charge = Charge::new(&self.mm.account);
+                page.charge = Charge::new(&self.owner.mm.account);
                 page.register_backing();
                 page
             };
@@ -1545,12 +1552,12 @@ impl Memory {
             self.insert_owned_page(at, page);
         }
         self.retire_anonymous_range(lo, hi);
-        self.anonymous.remove(lo, hi);
-        self.parallel_anonymous_dirty = true;
-        self.revision = self.revision.wrapping_add(1);
+        self.owner.anonymous.remove(lo, hi);
+        self.owner.parallel_anonymous_dirty = true;
+        self.owner.revision = self.owner.revision.wrapping_add(1);
     }
     pub(super) fn materialize_descriptors(&mut self, address: u64, len: usize) {
-        if self.anonymous.ranges.is_empty() || len == 0 {
+        if self.owner.anonymous.ranges.is_empty() || len == 0 {
             return;
         }
         let base = address & !(PAGE_SIZE - 1);
@@ -1563,23 +1570,23 @@ impl Memory {
         }
         let end = address + len as u64;
         for base in (address & !(PAGE_SIZE - 1)..end).step_by(PAGE_SIZE as usize) {
-            if self.anonymous.page(base).is_none() {
+            if self.owner.anonymous.page(base).is_none() {
                 continue;
             }
-            let range = self.anonymous.containing(base).unwrap().1;
+            let range = self.owner.anonymous.containing(base).unwrap().1;
             let mut page = if range.template.page.backing.is_none()
                 && !self.has_parallel_users()
                 && range.template.store.lookup(base).is_none()
                 && !range.template.store.native_contains(base)
             {
                 let mut page = range.template.page.clone();
-                page.charge = Charge::new(&self.mm.account);
+                page.charge = Charge::new(&self.owner.mm.account);
                 page
             } else {
                 self.take_sparse_page(base)
             };
             if !self.has_parallel_users() {
-                let range = self.anonymous.containing(base).unwrap().1;
+                let range = self.owner.anonymous.containing(base).unwrap().1;
                 range.template.store.remove(base);
                 if !page.charge.retains_contents() {
                     page.bytes = Arc::new(PageBytes::Zero);
@@ -1588,10 +1595,10 @@ impl Memory {
 
             self.invalidate_translations();
             self.retire_anonymous_range(base, base + PAGE_SIZE);
-            self.anonymous.remove(base, base + PAGE_SIZE);
+            self.owner.anonymous.remove(base, base + PAGE_SIZE);
             self.insert_owned_page(base, page);
-            self.parallel_anonymous_dirty = true;
-            self.revision = self.revision.wrapping_add(1);
+            self.owner.parallel_anonymous_dirty = true;
+            self.owner.revision = self.owner.revision.wrapping_add(1);
         }
     }
     pub(super) fn insert_owned_page(&mut self, base: u64, page: Page) {
@@ -1603,20 +1610,20 @@ impl Memory {
         base: u64,
         page: Page,
     ) -> Result<(), MemoryError> {
-        if let Some(&frame) = self.pages.get(&base) {
-            self.frames[frame] = Some(page);
+        if let Some(&frame) = self.owner.pages.get(&base) {
+            self.owner.frames[frame] = Some(page);
         } else {
-            let frame = if let Some(frame) = self.free_frames.pop() {
-                self.frames[frame] = Some(page);
+            let frame = if let Some(frame) = self.owner.free_frames.pop() {
+                self.owner.frames[frame] = Some(page);
                 frame
             } else {
-                self.frames.try_push(Some(page))?;
-                self.frames.len() - 1
+                self.owner.frames.try_push(Some(page))?;
+                self.owner.frames.len() - 1
             };
-            self.pages.insert(base, frame);
+            self.owner.pages.insert(base, frame);
         }
-        if self.parallel_cache.is_some() || self.mm.tracking_mappings() {
-            self.parallel_mappings.insert(base);
+        if self.owner.parallel_cache.is_some() || self.owner.mm.tracking_mappings() {
+            self.owner.parallel_mappings.insert(base);
         }
         Ok(())
     }
@@ -1642,6 +1649,7 @@ impl Memory {
     }
     pub(super) fn sparse_descriptor(&self, base: u64) -> Result<Descriptor, MemoryError> {
         let range = self
+            .owner
             .anonymous
             .containing(base)
             .expect("anonymous translation")
@@ -1684,8 +1692,8 @@ impl Memory {
     pub(super) fn invalidate_sparse_translations(&mut self) {
         // Readers of a retired generation must not follow a new root.
         // Metadata refresh at the next access preserves physical ownership.
-        self.anonymous.live = Default::default();
-        self.parallel_anonymous_dirty = true;
+        self.owner.anonymous.live = Default::default();
+        self.owner.parallel_anonymous_dirty = true;
         self.invalidate_translations();
     }
 }
@@ -1753,7 +1761,7 @@ mod tests {
             }
         }
         let memory = Memory::default();
-        let store = Store::new(memory.mm.account.clone());
+        let store = Store::new(memory.owner.mm.account.clone());
         let retired = Arc::new(Mutex::new(Vec::new()));
         let expected: Vec<_> = (1..257).map(|i| (i * PAGE_SIZE, true)).collect();
         for &(base, _) in &expected {
@@ -1765,7 +1773,7 @@ mod tests {
             }));
             let resident = Arc::new(Resident {
                 owner: Owner::Private(Arc::new(bytes)).into(),
-                charge: Charge::new(&memory.mm.account),
+                charge: Charge::new(&memory.owner.mm.account),
             });
             store
                 .shard(base)
@@ -1787,8 +1795,8 @@ mod tests {
         let base = 1 << 32;
         let len = 64 << 30;
         m.map(base, len, Permissions::RW).unwrap();
-        assert!(m.pages.is_empty());
-        assert_eq!(m.anonymous.ranges.len(), 1);
+        assert!(m.owner.pages.is_empty());
+        assert_eq!(m.owner.anonymous.ranges.len(), 1);
         assert_eq!(m.resident_bytes(), 0);
         let mut registry = Registry::default();
         let view = m.parallel_view(&mut registry).unwrap();
@@ -1848,7 +1856,7 @@ mod tests {
         m.commit_parallel().unwrap();
         assert_eq!(m.read_u64(base).unwrap(), 8);
         assert!(
-            m.pages.is_empty(),
+            m.owner.pages.is_empty(),
             "ordinary handoff must retain the sparse canonical page"
         );
         assert_eq!(m.resident_bytes(), PAGE_SIZE as usize);
@@ -1882,7 +1890,7 @@ mod tests {
                     view.write_array(base, [17; 8]).unwrap();
                     drop(view);
                     parent.commit_parallel().unwrap();
-                    assert!(parent.pages.is_empty());
+                    assert!(parent.owner.pages.is_empty());
                     let child = parent.try_fork().unwrap();
                     if protect {
                         parent.protect(base, PAGE_SIZE, Permissions::R).unwrap();
@@ -1930,7 +1938,7 @@ mod tests {
         }
         drop(writer);
         mm.commit_parallel().unwrap();
-        assert!(mm.frames.is_empty() && mm.pages.is_empty());
+        assert!(mm.owner.frames.is_empty() && mm.owner.pages.is_empty());
         mm
     }
 
@@ -1941,6 +1949,7 @@ mod tests {
         let mut mm = charged_sparse();
         let other = mm.try_fork().unwrap();
         let owner = mm
+            .owner
             .anonymous
             .containing(base)
             .unwrap()
@@ -1949,24 +1958,30 @@ mod tests {
             .store
             .clone();
         let original = owner.lookup(base).unwrap();
-        let old = mm.mm.account.clone();
-        let epoch = mm.fork_epoch.get();
+        let old = mm.owner.mm.account.clone();
+        let epoch = mm.owner.fork_epoch.get();
         for admitted in [0, 1, 31, 63] {
             assert_eq!(mm.set_total_limit(admitted * page), Err(MemoryError::Limit));
-            assert!(mm.frames.is_empty() && mm.pages.is_empty());
-            assert!(Arc::ptr_eq(&old, &mm.mm.account));
+            assert!(mm.owner.frames.is_empty() && mm.owner.pages.is_empty());
+            assert!(Arc::ptr_eq(&old, &mm.owner.mm.account));
             assert!(Arc::ptr_eq(
                 &owner,
-                &mm.anonymous.containing(base).unwrap().1.template.store
+                &mm.owner
+                    .anonymous
+                    .containing(base)
+                    .unwrap()
+                    .1
+                    .template
+                    .store
             ));
             assert!(Arc::ptr_eq(&original, &owner.lookup(base).unwrap()));
             assert_eq!(mm.resident_bytes(), 64 * page);
-            assert_eq!(mm.fork_epoch.get(), epoch);
+            assert_eq!(mm.owner.fork_epoch.get(), epoch);
             assert_eq!(original.owner_count(), 2);
         }
         drop((original, owner));
         mm.set_total_limit(64 * page).unwrap();
-        assert!(mm.frames.is_empty() && mm.pages.is_empty());
+        assert!(mm.owner.frames.is_empty() && mm.owner.pages.is_empty());
         assert_eq!(mm.resident_bytes(), 64 * page);
         assert_eq!(old.resident_bytes(), 0);
         assert_eq!(
@@ -2030,10 +2045,18 @@ mod tests {
         let mut mm = charged_sparse();
         mm.protect(base + PAGE_SIZE * 7, PAGE_SIZE, Permissions::R)
             .unwrap();
-        assert_eq!(mm.anonymous.ranges.len(), 3);
+        assert_eq!(mm.owner.anonymous.ranges.len(), 3);
         mm.set_total_limit(64 * PAGE_SIZE as usize).unwrap();
-        let first = &mm.anonymous.containing(base).unwrap().1.template.store;
+        let first = &mm
+            .owner
+            .anonymous
+            .containing(base)
+            .unwrap()
+            .1
+            .template
+            .store;
         assert!(mm
+            .owner
             .anonymous
             .ranges
             .iter()
@@ -2041,7 +2064,7 @@ mod tests {
         assert_eq!(mm.read_array::<1>(base + PAGE_SIZE * 7), Ok([12]));
         mm.protect(base + PAGE_SIZE * 7, PAGE_SIZE, Permissions::RW)
             .unwrap();
-        assert_eq!(mm.anonymous.ranges.len(), 1);
+        assert_eq!(mm.owner.anonymous.ranges.len(), 1);
         assert_eq!(mm.resident_bytes(), 64 * PAGE_SIZE as usize);
         let inner = base + PAGE_SIZE * 7;
         mm.protect(base, 1 << 30, Permissions::RX).unwrap();
@@ -2054,13 +2077,13 @@ mod tests {
         writer.write_array(inner, [87]).unwrap();
         drop(writer);
         mm.commit_parallel().unwrap();
-        assert!(mm.pages.is_empty());
+        assert!(mm.owner.pages.is_empty());
         mm.protect(inner, PAGE_SIZE, Permissions::RX).unwrap();
-        assert_eq!(mm.anonymous.ranges.len(), 3);
+        assert_eq!(mm.owner.anonymous.ranges.len(), 3);
         assert_ne!(mm.instruction_page_identity(inner).unwrap(), identity);
         assert_eq!(mm.read_array::<1>(inner), Ok([87]));
         mm.protect(base, 1 << 30, Permissions::RW).unwrap();
-        assert_eq!(mm.anonymous.ranges.len(), 1);
+        assert_eq!(mm.owner.anonymous.ranges.len(), 1);
     }
 
     #[test]
@@ -2089,6 +2112,7 @@ mod tests {
         let mut mm = charged_sparse();
         mm.set_total_limit(64 * PAGE_SIZE as usize).unwrap();
         let slot = mm
+            .owner
             .anonymous
             .containing(base)
             .unwrap()
@@ -2100,10 +2124,11 @@ mod tests {
         for (cgroup, userfault) in [(true, false), (true, true), (false, true), (false, false)] {
             mm.set_native_control(Some(cgroup), Some(userfault))
                 .unwrap();
-            assert!(mm.frames.is_empty() && mm.pages.is_empty());
+            assert!(mm.owner.frames.is_empty() && mm.owner.pages.is_empty());
             assert!(Arc::ptr_eq(
                 &slot,
-                &mm.anonymous
+                &mm.owner
+                    .anonymous
                     .containing(base)
                     .unwrap()
                     .1
@@ -2141,9 +2166,9 @@ mod tests {
             let mut v = mm.parallel_view(&mut registry).unwrap();
             v.enable_hardware();
             assert!(
-                mm.pages.is_empty() && mm.frames.is_empty(),
+                mm.owner.pages.is_empty() && mm.owner.frames.is_empty(),
                 "eagerly promoted {} pages",
-                mm.pages.len()
+                mm.owner.pages.len()
             );
             assert!(!v.hardware_page_info(base).unwrap().writable);
             assert_eq!(v.read_array::<1>(base + PAGE_SIZE).unwrap(), [20]);
@@ -2182,7 +2207,7 @@ mod tests {
         assert_eq!(second.read_array::<1>(base).unwrap(), [19]);
         assert_eq!(parent.read_array::<1>(base).unwrap(), [221]);
         assert_eq!(parent.read_array::<1>(fresh).unwrap(), [9]);
-        assert!(parent.pages.len() <= 1, "unrelated pages promoted");
+        assert!(parent.owner.pages.len() <= 1, "unrelated pages promoted");
         assert_eq!(registry.metrics.full_rebuild_pages, 0);
     }
 
@@ -2205,6 +2230,7 @@ mod tests {
         parent.commit_parallel().unwrap();
         let original = Arc::downgrade(
             &parent
+                .owner
                 .anonymous
                 .containing(base)
                 .unwrap()
@@ -2216,7 +2242,7 @@ mod tests {
         );
         let mut first = parent.try_fork().unwrap();
         parent.remap(base, size, moved, size, false).unwrap();
-        assert!(parent.pages.is_empty());
+        assert!(parent.owner.pages.is_empty());
         parent.map(base, size, Permissions::RW).unwrap();
         parent.write_array(base, [31]).unwrap();
         parent.discard(moved + PAGE_SIZE, PAGE_SIZE).unwrap();
@@ -2291,7 +2317,7 @@ mod tests {
         m.commit_parallel().unwrap();
         assert_eq!(m.read_u64(base).unwrap(), 8192);
         assert_ne!(m.revision(), before);
-        assert!(m.pages.is_empty());
+        assert!(m.owner.pages.is_empty());
         assert_eq!(m.resident_bytes(), PAGE_SIZE as usize);
     }
 
@@ -2308,7 +2334,7 @@ mod tests {
         }
         drop(view);
         m.commit_parallel().unwrap();
-        assert!(m.pages.is_empty());
+        assert!(m.owner.pages.is_empty());
         m.unmap(base + PAGE_SIZE, PAGE_SIZE).unwrap();
         assert_eq!(m.resident_bytes(), 3 * PAGE_SIZE as usize);
         let child = m.clone();
@@ -2339,7 +2365,7 @@ mod tests {
         }
         drop(view);
         m.commit_parallel().unwrap();
-        assert!(m.pages.is_empty());
+        assert!(m.owner.pages.is_empty());
         PRUNE_VISITS.set(0);
         m.unmap(a + PAGE_SIZE, PAGE_SIZE).unwrap();
         assert!(
@@ -2593,7 +2619,7 @@ mod native_tests {
     #[test]
     fn ordinary_page_can_win_while_extent_provider_runs_and_failed_claims_release() {
         let memory = Memory::default();
-        let store = Store::new(memory.mm.account.clone());
+        let store = Store::new(memory.owner.mm.account.clone());
         let base = HARDWARE_MAPPING_CHUNK_SIZE;
         let len = base as usize;
         let inner = base + PAGE_SIZE;
@@ -2634,7 +2660,7 @@ mod native_tests {
     #[test]
     fn coarse_publication_during_a_cold_slot_request_rebinds_the_same_page() {
         let memory = Memory::default();
-        let store = Store::new(memory.mm.account.clone());
+        let store = Store::new(memory.owner.mm.account.clone());
         let base = HARDWARE_MAPPING_CHUNK_SIZE;
         let native = Native::new();
         let address = base + 3 * PAGE_SIZE;
@@ -2968,7 +2994,7 @@ mod native_tests {
             assert!(block.is_some());
             drop(v);
             mm.commit_parallel().unwrap();
-            assert!(mm.pages.is_empty() && mm.frames.is_empty());
+            assert!(mm.owner.pages.is_empty() && mm.owner.frames.is_empty());
         }
     }
 
@@ -3017,8 +3043,9 @@ mod native_tests {
         native.resident.store(PAGE_SIZE as usize, Ordering::Relaxed);
         drop(v);
         mm.commit_parallel().unwrap();
-        let account = mm.mm.account.clone();
+        let account = mm.owner.mm.account.clone();
         let store = mm
+            .owner
             .anonymous
             .containing(0x200000)
             .unwrap()
@@ -3028,11 +3055,11 @@ mod native_tests {
             .clone();
         for _ in 0..2 {
             assert_eq!(mm.set_total_limit(0), Err(MemoryError::Limit));
-            assert!(Arc::ptr_eq(&mm.mm.account, &account));
+            assert!(Arc::ptr_eq(&mm.owner.mm.account, &account));
             assert_eq!(mm.resident_bytes(), PAGE_SIZE as usize);
             assert!(store.lookup(0x200000).is_none());
             assert!(store.lookup(0x203000).is_none());
-            assert!(mm.frames.is_empty() && mm.pages.is_empty());
+            assert!(mm.owner.frames.is_empty() && mm.owner.pages.is_empty());
             let mut v = mm.parallel_view(&mut registry).unwrap();
             v.enable_hardware();
             assert!(v.hardware_block_range(0x200000).is_some());
@@ -3043,7 +3070,7 @@ mod native_tests {
         assert_eq!(mm.resident_bytes(), PAGE_SIZE as usize);
         assert_eq!(mm.read_array::<1>(0x203000), Ok([85]));
         assert_eq!(account.resident_bytes(), 0);
-        assert!(mm.frames.is_empty() && mm.pages.is_empty());
+        assert!(mm.owner.frames.is_empty() && mm.owner.pages.is_empty());
     }
 
     #[test]
@@ -3055,7 +3082,7 @@ mod native_tests {
             } else {
                 mm.set_total_limit(PAGE_SIZE as usize).unwrap();
             }
-            assert!(mm.frames.is_empty() && mm.pages.is_empty());
+            assert!(mm.owner.frames.is_empty() && mm.owner.pages.is_empty());
             assert_eq!(mm.resident_bytes(), 0);
             let mut v = mm.parallel_view(&mut registry).unwrap();
             v.enable_hardware();
@@ -3064,7 +3091,7 @@ mod native_tests {
             assert_eq!(mm.resident_bytes(), PAGE_SIZE as usize);
             drop(v);
             mm.commit_parallel().unwrap();
-            assert!(mm.frames.is_empty() && mm.pages.is_empty());
+            assert!(mm.owner.frames.is_empty() && mm.owner.pages.is_empty());
         }
     }
 
@@ -3394,6 +3421,7 @@ mod native_tests {
             Some(Ok(vec![0, 1, 0]))
         );
         assert!(m
+            .owner
             .anonymous
             .containing(0x203000)
             .unwrap()
@@ -3410,7 +3438,7 @@ mod native_tests {
         native.resident.store(0, Ordering::Relaxed);
         assert_eq!(m.resident(0x203000, PAGE_SIZE).unwrap(), [0]);
         m.materialize_descriptors(0x203000, 1);
-        assert!(m.pages.contains_key(&0x203000));
+        assert!(m.owner.pages.contains_key(&0x203000));
         assert_eq!(m.resident(0x203000, PAGE_SIZE).unwrap(), [0]);
         let view = m.parallel_view(&mut r).unwrap();
         assert_eq!(
@@ -3435,7 +3463,7 @@ mod native_tests {
         m.map(0x10000, PAGE_SIZE, Permissions::RW).unwrap();
         m.write_array(0x10000, [7u8]).unwrap();
         let old_child = m.clone();
-        assert_ne!(m.mm.account.cow_epoch(), 0);
+        assert_ne!(m.owner.mm.account.cow_epoch(), 0);
         let mut v = m.parallel_view(&mut r).unwrap();
         v.enable_hardware();
         assert!(v.hardware_block_range(0x200000).is_none());
@@ -3453,6 +3481,7 @@ mod native_tests {
         // Uniform VMAs may remain split; inspect the original admitted store to
         // test the COW generation independently of VMA coalescing decisions.
         let store = m
+            .owner
             .anonymous
             .containing(0x200000)
             .unwrap()
@@ -3531,6 +3560,7 @@ mod native_tests {
                 .unwrap();
         }
         assert!(m
+            .owner
             .anonymous
             .containing(OLD)
             .unwrap()
@@ -3612,6 +3642,7 @@ mod native_tests {
         );
         assert_eq!(CpuMemory::resident(&v, PART, 2 * P), Some(Ok(vec![0, 1])));
         assert!(m
+            .owner
             .anonymous
             .containing(PART)
             .unwrap()
@@ -3674,26 +3705,33 @@ mod live_tests {
         for i in 1..=1024 {
             m.map(2 * i * unit, unit, Permissions::RW).unwrap();
         }
-        assert_eq!(m.anonymous.ranges.len(), 1024);
+        assert_eq!(m.owner.anonymous.ranges.len(), 1024);
         let mut registry = Registry::default();
         registry.use_hardware();
         let mut view = m.parallel_view(&mut registry).unwrap();
         view.enable_hardware();
         let count = |m: &Memory| {
-            m.anonymous
+            m.owner
+                .anonymous
                 .ranges
                 .values()
                 .filter(|r| !r.template.store.shards.slots().is_empty())
                 .count()
         };
         assert_eq!(m.resident_bytes(), 0);
-        assert_eq!(m.anonymous.resident_count(), 0);
-        assert!(m.anonymous.try_populated().unwrap().is_empty());
+        assert_eq!(m.owner.anonymous.resident_count(), 0);
+        assert!(m.owner.anonymous.try_populated().unwrap().is_empty());
         assert_eq!(count(&m), 0);
-        let reader = m.anonymous.live_reader(&m.region_layout).unwrap();
+        let reader = m
+            .owner
+            .anonymous
+            .live_reader(&m.owner.mm.region_layout)
+            .unwrap();
         let old = reader.read().clone();
-        assert!(old.ranges.shares_root(&m.anonymous.ranges));
-        assert!(old.layout.shares_root(&m.region_layout.read().index));
+        assert!(old.ranges.shares_root(&m.owner.anonymous.ranges));
+        assert!(old
+            .layout
+            .shares_root(&m.owner.mm.region_layout.read().index));
         let last = 2049 * unit;
         assert!(m.map_anonymous_live(last, unit).unwrap());
         assert_eq!(old.ranges.len(), 1024);
@@ -3707,12 +3745,12 @@ mod live_tests {
         assert!(reader
             .read()
             .layout
-            .shares_root(&m.region_layout.read().index));
-        assert!(reader.read().ranges.shares_root(&m.anonymous.ranges));
+            .shares_root(&m.owner.mm.region_layout.read().index));
+        assert!(reader.read().ranges.shares_root(&m.owner.anonymous.ranges));
         assert_eq!(count(&m), 0);
         view.write_array(last + unit - PAGE_SIZE, [11]).unwrap();
         assert_eq!(count(&m), 1);
-        assert_eq!(m.anonymous.resident_count(), 1);
+        assert_eq!(m.owner.anonymous.resident_count(), 1);
         drop(view);
         m.commit_parallel().unwrap();
         assert_eq!(m.read_array::<1>(last + unit - PAGE_SIZE), Ok([11]));

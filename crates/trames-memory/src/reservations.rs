@@ -3,28 +3,30 @@
 use super::*;
 impl Memory {
     pub fn virtual_bytes(&self) -> u64 {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().virtual_bytes();
         }
-        self.region_layout.read().index.bytes()
+        self.owner.mm.region_layout.read().index.bytes()
     }
     pub fn validate_mapped(&self, address: u64, len: u64) -> Result<(), MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().validate_mapped(address, len);
         }
         let end = Self::mapping_end(address, len)?;
         self.check_mapped_range(address, end)
     }
     pub fn is_reserved(&self, address: u64, len: u64) -> bool {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().is_reserved(address, len);
         }
         Self::mapping_end(address, len).is_ok_and(|end| self.reservation(address, end))
     }
     pub(super) fn reservation(&self, start: u64, end: u64) -> bool {
-        !self.anonymous.overlaps(start, end)
-            && self.pages.range(start..end).next().is_none()
+        !self.owner.anonymous.overlaps(start, end)
+            && self.owner.pages.range(start..end).next().is_none()
             && self
+                .owner
+                .mm
                 .region_layout
                 .read()
                 .index
@@ -39,11 +41,13 @@ impl Memory {
         end: u64,
     ) -> impl Iterator<Item = (u64, u64)> + '_ {
         let mut pages = self
+            .owner
             .pages
             .range(start..end)
             .map(|(&a, _)| (a, a + PAGE_SIZE))
             .peekable();
         let mut ranges = self
+            .owner
             .anonymous
             .overlapping(start, end)
             .map(|(a, r)| (a, r.end))
@@ -70,25 +74,29 @@ impl Memory {
         if limit == u64::MAX || len == 0 {
             return true;
         }
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().admits_growth(limit, len, replace);
         }
-        self.region_layout.read().admits_growth(limit, len, replace)
+        self.owner
+            .mm
+            .region_layout
+            .read()
+            .admits_growth(limit, len, replace)
     }
     pub(super) fn missing_page(&self, address: u64, access: Access) -> MemoryError {
-        if self.region_layout.read().index.at(address) == Some(Permissions::NONE) {
+        if self.owner.mm.region_layout.read().index.at(address) == Some(Permissions::NONE) {
             MemoryError::Permission { address, access }
         } else {
             MemoryError::Unmapped(address)
         }
     }
     pub(super) fn check_mapped_range(&self, start: u64, end: u64) -> Result<(), MemoryError> {
-        anonymous::validate(&self.region_layout.read().index, start, end)
+        anonymous::validate(&self.owner.mm.region_layout.read().index, start, end)
     }
     /// Reserve private anonymous PROT_NONE addresses, including guard ranges.
     /// Commit through protect(); committed bytes retain the normal memory cap.
     pub fn reserve(&mut self, address: u64, len: u64, fixed: bool) -> Result<(), MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().reserve(address, len, fixed);
         }
         let end = Self::mapping_end(address, len)?;
@@ -108,8 +116,8 @@ impl Memory {
     ) -> Result<(), MemoryError> {
         // Only the layout changes. A fixed replacement has already
         // registered the withdrawal of any previous backing.
-        self.parallel_anonymous_dirty = true;
-        self.revision = self.revision.wrapping_add(1);
+        self.owner.parallel_anonymous_dirty = true;
+        self.owner.revision = self.owner.revision.wrapping_add(1);
         self.advance_mapping_revision(address, end, Some(Permissions::NONE));
         Ok(())
     }
@@ -214,12 +222,12 @@ mod tests {
         for i in [0, 2, 4, 1, 3] {
             mm.reserve(B + i * P, P, false).unwrap();
         }
-        assert!(mm.anonymous.ranges.is_empty());
+        assert!(mm.owner.anonymous.ranges.is_empty());
         assert_eq!(mm.regions().len(), 1);
         mm.protect(B + P, 3 * P, Permissions::NONE).unwrap();
         assert!(mm.is_reserved(B, 5 * P));
         assert_eq!(mm.mapped_bytes(), 0);
-        assert!(mm.anonymous.ranges.is_empty());
+        assert!(mm.owner.anonymous.ranges.is_empty());
         assert_eq!(mm.regions().len(), 1);
         mm.protect(B + P, P, Permissions::RW).unwrap();
         mm.write_array(B + P, 42u64.to_le_bytes()).unwrap();
@@ -241,7 +249,7 @@ mod tests {
         mm.protect(B, 5 * P, Permissions::RW).unwrap();
         assert_eq!(mm.read_u64(B + P), Ok(42));
         mm.reserve(B, 5 * P, true).unwrap();
-        assert!(mm.anonymous.ranges.is_empty());
+        assert!(mm.owner.anonymous.ranges.is_empty());
         assert_eq!(mm.regions().len(), 1);
         mm.remap(B + P, 2 * P, B + 8 * P, 3 * P, false).unwrap();
         assert!(mm.is_reserved(B + 8 * P, 3 * P));

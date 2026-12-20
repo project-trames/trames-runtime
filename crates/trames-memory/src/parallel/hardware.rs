@@ -68,7 +68,7 @@ impl HardwarePage<'_> {
         match self {
             Self::Materialized(frame) => view.write_token(frame),
             Self::Private(page) => crate::HardwareWriteFrame {
-                vm: view.snapshot.identity,
+                vm: view.mm().identity,
                 base: page.base,
                 root: usize::MAX,
                 storage: page.bytes.identity,
@@ -346,7 +346,7 @@ impl View {
     }
     fn write_token(&self, frame: &Frame) -> crate::HardwareWriteFrame {
         crate::HardwareWriteFrame {
-            vm: self.snapshot.identity,
+            vm: self.mm().identity,
             base: frame.base,
             root: frame.root_frame,
             storage: frame
@@ -382,7 +382,7 @@ impl View {
             .get(token.root)
             .ok_or(MemoryError::InvalidRange)?;
         let bytes = frame.bytes.mutable().ok_or(MemoryError::InvalidRange)?;
-        if token.vm != self.snapshot.identity
+        if token.vm != self.mm().identity
             || token.base != frame.base
             || !frame.permissions.write
             || !frame.hardware_writer_versions
@@ -407,7 +407,7 @@ impl View {
         &self,
         token: crate::HardwareWriteFrame,
     ) -> Result<(), MemoryError> {
-        if token.vm != self.snapshot.identity {
+        if token.vm != self.mm().identity {
             return Err(MemoryError::InvalidRange);
         }
         if token.root == usize::MAX {

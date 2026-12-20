@@ -21,7 +21,7 @@ use residency::{Link, Pin};
 use trames_memory::{
     parallel::{HardwareAdmission, MappingRead, View},
     Access, ExecutionState, HardwarePublication, HardwareStorage, HardwareUsers, HardwareWrites,
-    MappingWithdrawal, MemoryError, Mm, PageWait,
+    MappingWithdrawal, MemoryError, Mm, PageWait, RootRead,
 };
 #[cfg(session_write_probe)]
 use trames_shared::state::Slot;
@@ -274,13 +274,13 @@ pub(crate) struct Tables {
     publication: HardwarePublication,
 }
 impl Tables {
-    fn new(view: &MappingRead<'_>) -> Result<Self, MemoryError> {
+    fn new(read: &RootRead<'_>) -> Result<Self, MemoryError> {
         Ok(Self {
             root: Pin::new()?,
             writes: HardwareWrites::with_dirty_tracking(),
-            admission: view.admission(),
-            version: view.mm().hardware_generation(),
-            publication: view.mm().hardware_publication(),
+            admission: read.admission(),
+            version: read.mm().hardware_generation(),
+            publication: read.mm().hardware_publication(),
         })
     }
     fn harvest(&self, mark: &mut dyn FnMut(u64)) {
@@ -498,25 +498,21 @@ impl Active {
         &self.space
     }
 
-    pub(super) fn matches(&self, view: &View, resident: &Resident) -> bool {
+    pub(super) fn matches(&self, mm: &Mm, resident: &Resident) -> bool {
         !self.space.users.stale(self.cpu)
-            && view.mm().uses_execution_state(self.space.as_ref())
-            && resident.matches(view.mm())
+            && mm.uses_execution_state(self.space.as_ref())
+            && resident.matches(mm)
     }
 
-    pub(super) fn install(
-        view: &mut View,
-        pc: u64,
-        resident: &mut Resident,
-    ) -> Result<Self, MemoryError> {
-        let space = view
-            .mm()
+    pub(super) fn install(mm: &Mm, pc: u64, resident: &mut Resident) -> Result<Self, MemoryError> {
+        let space = mm
             .execution_state::<Space>()
             .ok_or(MemoryError::InvalidRange)?;
         let cpu = session::trames_guest_cpu();
-        let result = view
-            .try_with_mapping_read(|read| Self::admit(read, &space, pc, resident, cpu))
-            .map_err(|wait| wait.fault(pc))?;
+        let result = {
+            let read = mm.read_root().map_err(|wait| wait.fault(pc))?;
+            Self::admit(&read, &space, pc, resident, cpu)
+        };
         if let Err(error) = result {
             // A root change can need older users to relinquish this mm.
             // Neither the installation reader nor the table loan is held.
@@ -527,16 +523,16 @@ impl Active {
     }
 
     fn admit(
-        view: &MappingRead<'_>,
+        read: &RootRead<'_>,
         space: &Arc<Space>,
         pc: u64,
         resident: &mut Resident,
         cpu: usize,
     ) -> Result<(), MemoryError> {
-        if !resident.resume(space, view.mm()) {
+        if !resident.resume(space, read.mm()) {
             #[cfg(session_write_probe)]
             session::local().translations.indexes.fetch_add(1, Relaxed);
-            Self::install_tables(view, pc, space, resident)?;
+            Self::install_tables(read, pc, space, resident)?;
         }
         let pin = resident.pin();
         #[cfg(session_write_probe)]
@@ -559,20 +555,20 @@ impl Active {
         if arch::HARDWARE_DIRTY && !pin.pending.load(Relaxed) {
             pin.pending.store(true, Relaxed);
         }
-        view.mm().mark_private_writes();
+        read.mm().mark_private_writes();
         space.users.enter(cpu);
         Ok(())
     }
 
     fn install_tables(
-        view: &MappingRead<'_>,
+        read: &RootRead<'_>,
         pc: u64,
         space: &Arc<Space>,
         resident: &mut Resident,
     ) -> Result<(), MemoryError> {
         let current = |tables: &Tables| {
-            tables.version == view.mm().hardware_generation()
-                && view.mm().hardware_publication_matches(&tables.publication)
+            tables.version == read.mm().hardware_generation()
+                && read.mm().hardware_publication_matches(&tables.publication)
         };
         let slot = space.tables.read_or_wait().map_err(busy(pc))?;
         if let Some(tables) = slot.as_ref().filter(|t| current(t)) {
@@ -583,16 +579,16 @@ impl Active {
         let mut slot = space.tables.write_or_wait().map_err(busy(pc))?;
         if let Some(tables) = slot.as_mut() {
             if !current(tables) {
-                // Atomic promotion excludes *all* snapshots of the mm.
+                // Atomic promotion excludes all other installers of the mm.
                 // Retire the cache token before touching an old binding,
                 // including failure to allocate its replacement.
-                let kept = view
+                let kept = read
                     .replace_root(|| {
                         if let Some(wait) = space.users.withdraw(Vec::new()) {
                             return Err(wait);
                         }
                         space.retire_binding();
-                        Ok(tables.synchronize(view.mm()))
+                        Ok(tables.synchronize(read.mm()))
                     })
                     .and_then(core::convert::identity)
                     .map_err(|wait| {
@@ -606,7 +602,7 @@ impl Active {
             }
         }
         if slot.is_none() {
-            *slot = Some(Tables::new(view)?);
+            *slot = Some(Tables::new(read)?);
         }
         resident.enter(slot.as_ref().unwrap(), space);
         Ok(())

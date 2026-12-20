@@ -9,7 +9,7 @@ impl MemoryReport {
 }
 impl Memory {
     pub fn release_process_memory(&mut self) -> Result<(), MemoryError> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().release_process_memory();
         }
         if !self.parallel_views_quiescent() {
@@ -23,8 +23,8 @@ impl Memory {
         // before reporting completion; a separately accepted external pin still
         // owns its own lease, just as a Linux pinned page does.
         self.flush_before_edit()?;
-        drop(self.parallel_cache.take());
-        drop(self.writes.take());
+        drop(self.owner.parallel_cache.take());
+        drop(self.owner.writes.take());
         let regions = self.regions();
         for (base, end, _) in regions {
             self.discard_for_reaper(base, end - base)?;

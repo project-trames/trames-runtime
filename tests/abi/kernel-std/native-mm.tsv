@@ -239,11 +239,6 @@ guest/amd64/session/cpu.rs	User::resume	parallel::View	1
 guest/amd64/session/cpu.rs	media_slot	parallel::MappingRead	1
 guest/amd64/session/cpu.rs	use	parallel::MappingRead	1
 guest/amd64/session/cpu.rs	use	parallel::View	1
-guest/common/address_space.rs	Active::admit	parallel::MappingRead	1
-guest/common/address_space.rs	Active::install	parallel::View	1
-guest/common/address_space.rs	Active::install	try_with_mapping_read	1
-guest/common/address_space.rs	Active::install_tables	parallel::MappingRead	1
-guest/common/address_space.rs	Active::matches	parallel::View	1
 guest/common/address_space.rs	Space::fault	parallel::View	1
 guest/common/address_space.rs	Space::fault	try_with_mapping_read	1
 guest/common/address_space.rs	Space::install_fault	admit_hardware_page	1
@@ -253,7 +248,6 @@ guest/common/address_space.rs	Space::install_fault	try_admit_existing_hardware_p
 guest/common/address_space.rs	Space::publish_explicit	parallel::View	1
 guest/common/address_space.rs	Tables::map_batch	parallel::HardwareAdmission	2
 guest/common/address_space.rs	Tables::map_in_leaves	parallel::HardwareAdmission	1
-guest/common/address_space.rs	Tables::new	parallel::MappingRead	1
 guest/common/address_space.rs	use	parallel::HardwareAdmission	1
 guest/common/address_space.rs	use	parallel::MappingRead	1
 guest/common/address_space.rs	use	parallel::View	1

@@ -123,31 +123,33 @@ impl Memory {
     /// Cold preflight before backend mapping preparation can consult providers.
     /// The root publication remains held until this mm's quiescent commit.
     pub fn admit_parallel_layouts(&mut self) -> bool {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().admit_parallel_layouts();
         }
         self.prepare_parallel_layouts().is_some()
     }
     pub(super) fn prepare_parallel_layouts(&mut self) -> Option<Option<Arc<layout::Publication>>> {
-        self.layout_wait.clear();
-        if !self.has_backings {
+        self.owner.layout_wait.clear();
+        if !self.owner.has_backings {
             return Some(None);
         }
-        if self.parallel_cache.is_none()
-            && self.layout_cold_revision == Some(self.revision)
+        if self.owner.parallel_cache.is_none()
+            && self.owner.layout_cold_revision == Some(self.owner.revision)
             && self
+                .owner
                 .layout_publication
                 .as_ref()
                 .is_none_or(|p| !p.pending())
         {
-            return Some(self.layout_publication.clone());
+            return Some(self.owner.layout_publication.clone());
         }
         if let Some(cache) = self
+            .owner
             .parallel_cache
             .as_ref()
-            .filter(|_| self.parallel_mappings.is_empty())
+            .filter(|_| self.owner.parallel_mappings.is_empty())
         {
-            if let Some(publication) = &self.layout_publication {
+            if let Some(publication) = &self.owner.layout_publication {
                 if !publication.pending() {
                     return Some(Some(publication.clone()));
                 }
@@ -160,14 +162,15 @@ impl Memory {
         // First compute layout deltas without cloning the full layout BTreeMap:
         // anonymous-only edits and edits within already-leased files reuse the
         // existing Publication directly.
-        let mut layouts = if let Some(cache) = &self.parallel_cache {
+        let mut layouts = if let Some(cache) = &self.owner.parallel_cache {
             let mut deltas: BTreeMap<u64, (Option<Arc<layout::Layout>>, isize)> = BTreeMap::new();
-            for base in &self.parallel_mappings {
+            for base in &self.owner.parallel_mappings {
                 let old_id = cache.snapshot.backings.layout_pages.get(base).copied();
                 let new_layout = self
+                    .owner
                     .pages
                     .get(base)
-                    .and_then(|index| self.frames[*index].as_ref())
+                    .and_then(|index| self.owner.frames[*index].as_ref())
                     .and_then(|page| page.backing.as_ref())
                     .and_then(|backing| backing.object.layout());
                 let new_id = new_layout.as_ref().map(|l| l.identity());
@@ -194,7 +197,7 @@ impl Memory {
                 (old_count == 0) != (new_count == 0)
             });
             if !set_changed {
-                if let Some(publication) = &self.layout_publication {
+                if let Some(publication) = &self.owner.layout_publication {
                     if publication.leases.len() == cache.snapshot.backings.layouts.len()
                         && !publication.pending()
                     {
@@ -226,7 +229,7 @@ impl Memory {
             layouts
         } else {
             let mut layouts = BTreeMap::new();
-            for page in self.frames.iter().flatten() {
+            for page in self.owner.frames.iter().flatten() {
                 if let Some(layout) = page.backing.as_ref().and_then(|b| b.object.layout()) {
                     layouts.entry(layout.identity()).or_insert((layout, 0)).1 += 1;
                 }
@@ -234,41 +237,42 @@ impl Memory {
             layouts
         };
         if layouts.is_empty() {
-            self.layout_publication = None;
-            self.layout_cold_revision = Some(self.revision);
+            self.owner.layout_publication = None;
+            self.owner.layout_cold_revision = Some(self.owner.revision);
             return Some(None);
         }
         let owner = self.memory_report();
         let mut publication = layout::Publication::default();
         for (identity, (layout, _)) in core::mem::take(&mut layouts) {
             if layout.pending() {
-                self.layout_wait.push(layout);
+                self.owner.layout_wait.push(layout);
                 return None;
             }
             let lease = self
+                .owner
                 .layout_publication
                 .as_ref()
                 .and_then(|old| old.leases.get(&identity))
                 .cloned()
                 .or_else(|| layout.try_read(owner.clone()));
             let Some(lease) = lease else {
-                self.layout_wait.push(layout);
+                self.owner.layout_wait.push(layout);
                 return None;
             };
             publication.leases.insert(identity, lease);
         }
         let publication = Arc::new(publication);
-        self.layout_publication = Some(publication.clone());
-        self.layout_cold_revision = Some(self.revision);
+        self.owner.layout_publication = Some(publication.clone());
+        self.owner.layout_cold_revision = Some(self.owner.revision);
         Some(Some(publication))
     }
     /// Present only after publication admission yielded to a backing writer.
     /// Subscribe before retrying parallel_view, which rechecks admission.
     pub fn parallel_layout_waits(&self) -> Vec<Arc<layout::Layout>> {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow().parallel_layout_waits();
         }
-        self.layout_wait.clone()
+        self.owner.layout_wait.clone()
     }
 }
 
@@ -325,7 +329,7 @@ impl Memory {
     /// Retained Views/pins/fork peers keep their own legitimate storage leases.
     /// The count is retired snapshot frames, not physical bytes or host RSS.
     pub fn reclaim_unused(&mut self) -> usize {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().reclaim_unused();
         }
         if self.has_parallel_users() {
@@ -336,9 +340,10 @@ impl Memory {
         }
         let generation = backing::private_invalidation_revision();
         let mut invalidated = BTreeSet::new();
-        if self.has_backings && self.private_invalidation_revision != generation {
-            for (&base, &index) in &self.pages {
-                if self.frames[index]
+        let original = &mut *self.owner;
+        if original.has_backings && original.private_invalidation_revision != generation {
+            for (&base, &index) in &original.pages {
+                if original.frames[index]
                     .as_mut()
                     .unwrap()
                     .refresh_private_backing()
@@ -347,31 +352,42 @@ impl Memory {
                 }
             }
         }
-        self.private_invalidation_revision = generation;
+        original.private_invalidation_revision = generation;
         if !invalidated.is_empty() {
-            self.parallel_mappings.extend(invalidated.iter().copied());
+            original
+                .parallel_mappings
+                .extend(invalidated.iter().copied());
             self.invalidate_translations();
         }
-        self.anonymous.prune(&self.anonymous_retired);
-        if self.parallel_cache.is_none() {
-            self.anonymous_retired.clear();
+        let original = &mut *self.owner;
+        original.anonymous.prune(&original.anonymous_retired);
+        if original.parallel_cache.is_none() {
+            original.anonymous_retired.clear();
             return 0;
         }
         let changes = self.anonymous_index_changes();
-        let cache = self.parallel_cache.as_mut().expect("retained projection");
+        let original = &mut *self.owner;
+        let cache = original
+            .parallel_cache
+            .as_mut()
+            .expect("retained projection");
         let Some(snapshot) = Arc::get_mut(&mut cache.snapshot) else {
             return 0;
         };
         if snapshot.dirty_pages.pending() {
             return 0; // uncommitted worker effects still own their original frames
         }
-        if self.parallel_anonymous_dirty || !changes.is_empty() {
+        if original.parallel_anonymous_dirty || !changes.is_empty() {
             snapshot.invalidate_tlb_epoch();
-            snapshot.refresh_anonymous(&mut self.anonymous, &self.region_layout, &changes);
-            self.anonymous_retired.clear();
-            self.parallel_anonymous_dirty = false;
+            snapshot.refresh_anonymous(
+                &mut original.anonymous,
+                &original.mm.region_layout,
+                &changes,
+            );
+            original.anonymous_retired.clear();
+            original.parallel_anonymous_dirty = false;
         }
-        let retired: Slots<_> = self
+        let retired: Slots<_> = original
             .parallel_mappings
             .iter()
             .copied()
@@ -380,8 +396,8 @@ impl Memory {
                     return false;
                 };
                 invalidated.contains(base)
-                    || self.pages.get(base).is_none_or(|&index| {
-                        let page = self.frames[index].as_ref().unwrap();
+                    || original.pages.get(base).is_none_or(|&index| {
+                        let page = original.frames[index].as_ref().unwrap();
                         (page.backing.is_none() && page.bytes.is_zero() && !page.charge.resident())
                             || !Arc::ptr_eq(&page.charge, &previous.charge)
                             || (previous.direct && !direct_matches(page, previous))
@@ -397,9 +413,9 @@ impl Memory {
         for base in retired.iter() {
             drop(snapshot.remove_frame(*base));
         }
-        Mm::publish_mappings(&mut self.mm, retired.iter().copied(), Vec::new());
+        Mm::publish_mappings(&mut original.mm, retired.iter().copied(), Vec::new());
         snapshot.refresh_mmu(retired.iter().copied());
-        snapshot.dynamic_code = snapshot.dynamic_code_pages != 0 || self.anonymous.executable();
+        snapshot.dynamic_code = snapshot.dynamic_code_pages != 0 || original.anonymous.executable();
         // Keep source_revision/parallel_mappings unchanged. The next normal
         // preparation still installs new permissions and bytes once.
         retired.len()
@@ -411,7 +427,7 @@ impl Memory {
         backing_revision: u64,
         publication: Option<Arc<layout::Publication>>,
     ) -> Option<View> {
-        let mut cache = self.parallel_cache.take().expect("checked cache");
+        let mut cache = self.owner.parallel_cache.take().expect("checked cache");
         // Workers release views before publishing Done. A retained external
         // view uses the immutable full-snapshot path instead. No raw pointer,
         // permission check or guest byte synchronization changes here.
@@ -419,14 +435,14 @@ impl Memory {
         snapshot.invalidate_tlb_epoch();
         registry.metrics.incremental_updates += 1;
         let anonymous_changes = self.anonymous_index_changes();
-        let mapping_changes = core::mem::take(&mut self.parallel_mappings);
+        let mapping_changes = core::mem::take(&mut self.owner.parallel_mappings);
         let mut changed = mapping_changes.clone();
-        let dirty = core::mem::take(&mut self.parallel_dirty);
+        let dirty = core::mem::take(&mut self.owner.parallel_dirty);
         for index in dirty {
             if let Some(frame) = snapshot.frames.get(index) {
                 changed.insert(frame.base);
             }
-            if let Some(page) = self.frames[index].as_mut() {
+            if let Some(page) = self.owner.frames[index].as_mut() {
                 page.parallel_dirty = false;
             }
         }
@@ -442,7 +458,7 @@ impl Memory {
                     continue;
                 };
                 let root = snapshot.source[base];
-                let page = self.frames[root].as_ref().expect("backed frame");
+                let page = self.owner.frames[root].as_ref().expect("backed frame");
                 registry.metrics.backing_domain_checks += 1;
                 let mut ranges = None;
                 match page.parallel_domain() {
@@ -480,7 +496,7 @@ impl Memory {
                 }
                 registry.metrics.backing_page_checks += 1;
                 let frame = snapshot.explicit(base).expect("indexed provider");
-                let page = self.frames[frame.root_frame]
+                let page = self.owner.frames[frame.root_frame]
                     .as_ref()
                     .expect("backed frame");
                 let backing = page.backing.as_ref().expect("indexed backing");
@@ -493,7 +509,7 @@ impl Memory {
             }
         }
         registry.metrics.code_invalidations +=
-            u64::from(snapshot.code_revision != self.code_revision);
+            u64::from(snapshot.code_revision != self.owner.code_revision);
         registry.metrics.incremental_pages += changed.len() as u64;
         // Canonical direct bytes already include file/worker writes. Content
         // publication does not change a frame's mapping schema. Keep its slab
@@ -507,7 +523,12 @@ impl Memory {
             let Some(frame) = snapshot.explicit(*base) else {
                 return true;
             };
-            let Some(page) = self.frames.get(frame.root_frame).and_then(Option::as_ref) else {
+            let Some(page) = self
+                .owner
+                .frames
+                .get(frame.root_frame)
+                .and_then(Option::as_ref)
+            else {
                 return true;
             };
             let stable_domain = page.backing.as_ref().is_none_or(|backing| {
@@ -539,18 +560,18 @@ impl Memory {
             snapshot
                 .explicit(*base)
                 .is_some_and(|frame| frame.permissions.execute)
-                || self.pages.get(base).is_some_and(|&i| {
-                    self.frames[i]
+                || self.owner.pages.get(base).is_some_and(|&i| {
+                    self.owner.frames[i]
                         .as_ref()
                         .is_some_and(|p| p.permissions.execute)
                 })
         });
-        if snapshot.dirty_pages.word_count() < self.frames.len().div_ceil(64) {
+        if snapshot.dirty_pages.word_count() < self.owner.frames.len().div_ceil(64) {
             // All worker writes have been committed. A new bitmap changes no
             // page identity or exclusive-monitor generation.
             debug_assert!(!snapshot.dirty_pages.pending());
-            snapshot.dirty_pages = Arc::new(snapshot.dirty_pages.resized(self.frames.len()));
-            self.writes = Some(snapshot.dirty_pages.clone());
+            snapshot.dirty_pages = Arc::new(snapshot.dirty_pages.resized(self.owner.frames.len()));
+            self.owner.writes = Some(snapshot.dirty_pages.clone());
         }
         // Remove the whole changed set before adding it: munmap may have reused
         // a stable root-frame slot at a different virtual address.
@@ -563,16 +584,17 @@ impl Memory {
             .collect();
         // Resolve the last removal against the old source before swapping roots.
         // Reuse of a root slot at a new VA cannot change an old entry.
-        snapshot.source = self.pages.clone();
+        snapshot.source = self.owner.pages.clone();
         let can_refault = registry.hardware_cow && snapshot.anonymous.report.supports_reads();
         let mut previous = removed.iter().peekable();
         for &base in &changed {
             let old = previous.next_if(|frame| frame.base == base);
-            let Some(&root_frame) = self.pages.get(&base) else {
+            let Some(&root_frame) = self.owner.pages.get(&base) else {
                 continue;
             };
             self.prepare_shared_storage(base, root_frame, registry);
-            let page = self.frames[root_frame].as_mut().expect("mapped frame");
+            let original = &mut *self.owner;
+            let page = original.frames[root_frame].as_mut().expect("mapped frame");
             if page
                 .backing
                 .as_ref()
@@ -583,7 +605,7 @@ impl Memory {
                 return None;
             }
             let frame = prepare_frame(
-                self.identity,
+                original.code_identity,
                 page,
                 base,
                 root_frame,
@@ -598,46 +620,48 @@ impl Memory {
                 .insert_frame(frame, page.backing.as_ref(), shared_futex_page_key(page))
                 .ok()?;
         }
-        if self.parallel_anonymous_dirty || !anonymous_changes.is_empty() {
+        if self.owner.parallel_anonymous_dirty || !anonymous_changes.is_empty() {
             let joined = !self.has_parallel_users();
+            let original = &mut *self.owner;
             snapshot.refresh_anonymous(
-                &mut self.anonymous,
-                &self.region_layout,
+                &mut original.anonymous,
+                &original.mm.region_layout,
                 &anonymous_changes,
             );
             if joined {
-                self.anonymous.prune(&self.anonymous_retired);
-                self.anonymous_retired.clear();
+                original.anonymous.prune(&original.anonymous_retired);
+                original.anonymous_retired.clear();
             }
-            self.parallel_anonymous_dirty = false;
+            original.parallel_anonymous_dirty = false;
         }
+        let original = &mut *self.owner;
         Mm::publish_mappings(
-            &mut self.mm,
+            &mut original.mm,
             changed.iter().copied(),
-            core::mem::take(&mut self.parallel_anonymous_changes),
+            core::mem::take(&mut original.parallel_anonymous_changes),
         );
         snapshot.refresh_mmu(changed);
-        snapshot.dynamic_code = snapshot.dynamic_code_pages != 0 || self.anonymous.executable();
-        snapshot.identity = self.identity;
-        snapshot.code_revision = self.code_revision;
-        snapshot.external_code = self.has_external_code;
-        snapshot.async_sources = self.has_async_sources;
-        snapshot.userfaults = self.userfaults.clone();
+        snapshot.dynamic_code = snapshot.dynamic_code_pages != 0 || original.anonymous.executable();
+        snapshot.code_identity = original.code_identity;
+        snapshot.code_revision = original.code_revision;
+        snapshot.external_code = original.has_external_code;
+        snapshot.async_sources = original.has_async_sources;
+        snapshot.userfaults = original.userfaults.clone();
         if executable_changed {
             snapshot.backing_revision = backing_revision;
         }
-        cache.source_revision = self.revision;
+        cache.source_revision = original.revision;
         cache.source_backing_revision = backing_revision;
         if registry.metrics.incremental_updates.is_multiple_of(256) {
             registry.shared.prune();
         }
         let view = View::new(
-            &self.mm,
+            &self.owner.mm,
             cache.snapshot.clone(),
             publication,
-            self.vma_policy.nodes.clone(),
+            self.owner.vma_policy.nodes.clone(),
         );
-        self.parallel_cache = Some(cache);
+        self.owner.parallel_cache = Some(cache);
         Some(view)
     }
 }
@@ -911,19 +935,19 @@ mod tests {
         m.advise_fork(0x2000, PAGE_SIZE, 10).unwrap();
         m.write_array(0x3000, [31]).unwrap();
         let mut child = m.try_fork().unwrap();
-        assert_eq!(child.pages.len(), 1);
+        assert_eq!(child.owner.pages.len(), 1);
         for base in [0x1000, 0x2000] {
             assert_eq!(
                 child.read_array::<1>(base),
                 Err(MemoryError::Unmapped(base))
             );
-            assert!(m.pages.contains_key(&base));
+            assert!(m.owner.pages.contains_key(&base));
         }
         assert_eq!(child.read_array::<1>(0x3000), Ok([31]));
         let sibling = child.try_fork().unwrap();
-        assert!(child.pages.shares_root(&sibling.pages));
+        assert!(child.owner.pages.shares_root(&sibling.owner.pages));
         child.unmap(0x3000, PAGE_SIZE).unwrap();
-        assert!(child.pages.is_empty());
+        assert!(child.owner.pages.is_empty());
         assert_eq!(sibling.read_array::<1>(0x3000), Ok([31]));
         assert_eq!(m.read_array::<1>(0x1000), Ok([2]));
     }
@@ -953,7 +977,7 @@ mod tests {
         let frame = view.snapshot.explicit(0x1000).unwrap();
         assert_eq!(
             frame.code_revision,
-            memory.frames[memory.pages[&0x1000]]
+            memory.owner.frames[memory.owner.pages[&0x1000]]
                 .as_ref()
                 .unwrap()
                 .instruction_revision
@@ -970,7 +994,7 @@ mod tests {
             memory
                 .map_shared_anonymous(0x10000, 64 * PAGE_SIZE, Permissions::RW, false)
                 .unwrap();
-            let object = memory.frames[memory.pages[&0x10000]]
+            let object = memory.owner.frames[memory.owner.pages[&0x10000]]
                 .as_ref()
                 .unwrap()
                 .backing
@@ -1027,7 +1051,7 @@ mod tests {
         memory
             .map_shared_anonymous(0x1000, PAGE_SIZE, Permissions::RW, false)
             .unwrap();
-        let object = memory.frames[memory.pages[&0x1000]]
+        let object = memory.owner.frames[memory.owner.pages[&0x1000]]
             .as_ref()
             .unwrap()
             .backing
@@ -1119,15 +1143,15 @@ mod tests {
             let mut mm = Memory::default();
             mm.map(BASE, LEN, Permissions::RW).unwrap();
             mm.materialize_descriptors(BASE, LEN as usize);
-            assert_eq!(mm.pages.len(), 512);
-            let slot = mm.pages[&OLD];
+            assert_eq!(mm.owner.pages.len(), 512);
+            let slot = mm.owner.pages[&OLD];
             let mut registry = Registry::default();
             if hardware {
                 mm.prepare_hardware().unwrap();
                 registry.use_hardware();
             }
             let first = mm.parallel_view(&mut registry).unwrap();
-            assert!(first.snapshot.source.shares_root(&mm.pages));
+            assert!(first.snapshot.source.shares_root(&mm.owner.pages));
             let last = BASE + LEN - PAGE_SIZE;
             let stable = core::ptr::from_ref(first.snapshot.explicit(last).unwrap());
             drop(first);
@@ -1135,34 +1159,34 @@ mod tests {
             mm.unmap(OLD, PAGE_SIZE).unwrap();
             assert_eq!(mm.reclaim_unused(), 0, "unmap already retired the slot");
             {
-                let old = &mm.parallel_cache.as_ref().unwrap().snapshot;
+                let old = &mm.owner.parallel_cache.as_ref().unwrap().snapshot;
                 assert_eq!(old.source.get(&OLD), Some(&slot));
                 assert_eq!(stable, core::ptr::from_ref(old.explicit(last).unwrap()));
                 assert!(old.explicit(OLD).is_none());
                 assert_eq!(old.entries(BASE..BASE + LEN).count(), 511);
                 for (base, frame) in old.entries(BASE..BASE + LEN).rev() {
                     assert_eq!(frame.base, base);
-                    assert_eq!(frame.root_frame, mm.pages[&base]);
+                    assert_eq!(frame.root_frame, mm.owner.pages[&base]);
                 }
             }
             mm.map(NEW, PAGE_SIZE, Permissions::RW).unwrap();
             mm.materialize_descriptors(NEW, PAGE_SIZE as usize);
-            assert_eq!(mm.pages[&NEW], slot);
+            assert_eq!(mm.owner.pages[&NEW], slot);
             mm.write_array(NEW, [35]).unwrap();
             let retained = mm.parallel_view(&mut registry).unwrap();
             assert_eq!(registry.metrics.full_rebuilds, 1);
-            assert!(retained.snapshot.source.shares_root(&mm.pages));
+            assert!(retained.snapshot.source.shares_root(&mm.owner.pages));
             assert_eq!(retained.snapshot.explicit(NEW).unwrap().root_frame, slot);
             assert!(retained.snapshot.explicit(OLD).is_none());
             assert_eq!(retained.read_array::<1>(NEW), Ok([35]));
             mm.unmap(NEW, PAGE_SIZE).unwrap();
             mm.map(OLD, PAGE_SIZE, Permissions::RW).unwrap();
             mm.materialize_descriptors(OLD, PAGE_SIZE as usize);
-            assert_eq!(mm.pages[&OLD], slot);
+            assert_eq!(mm.owner.pages[&OLD], slot);
             mm.write_array(OLD, [71]).unwrap();
             let current = mm.parallel_view(&mut registry).unwrap();
-            assert!(!retained.snapshot.source.shares_root(&mm.pages));
-            assert!(current.snapshot.source.shares_root(&mm.pages));
+            assert!(!retained.snapshot.source.shares_root(&mm.owner.pages));
+            assert!(current.snapshot.source.shares_root(&mm.owner.pages));
             assert_eq!(current.read_array::<1>(OLD), Ok([71]));
             assert_eq!(
                 current.read_array::<1>(NEW),

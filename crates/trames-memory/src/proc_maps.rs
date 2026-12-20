@@ -31,7 +31,7 @@ impl Mappings {
 
 impl Memory {
     pub fn identify_vdso(&mut self, base: u64) {
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().identify_vdso(base);
         }
         self.apply_proc_edits(vec![
@@ -55,15 +55,26 @@ impl Memory {
     }
     /// ARM permits loads through writable mappings. Procfs reports the requested VMA flags.
     pub fn report_write_only(&mut self, start: u64, len: u64, enabled: bool) {
-        if let Some(mm) = &self.shared {
+        if let Some(mm) = self.owner.shared() {
             return mm.borrow_mut().report_write_only(start, len, enabled);
         }
-        if !enabled && self.region_layout.read().origins.spans().is_empty() {
+        if !enabled
+            && self
+                .owner
+                .mm
+                .region_layout
+                .read()
+                .origins
+                .spans()
+                .is_empty()
+        {
             return;
         }
         let end = start + len;
         let mut edits = Vec::new();
-        self.region_layout
+        self.owner
+            .mm
+            .region_layout
             .read()
             .origins
             .pieces(start, end, |lo, hi, entry| {
@@ -83,7 +94,7 @@ impl Memory {
     }
     /// The initial Linux stack is a distinct VMA even next to another private RW map.
     pub fn map_initial_stack(&mut self, start: u64, length: u64) -> Result<(), MemoryError> {
-        if let Some(mm) = &self.shared {
+        if let Some(mm) = self.owner.shared() {
             return mm.borrow_mut().map_initial_stack(start, length);
         }
         let end = Self::mapping_end(start, length)?;
@@ -105,10 +116,15 @@ impl Memory {
     /// Revalidate under original-mm ownership. A concurrent unmap, protection
     /// change, limit exchange or another worker's growth may have won.
     pub fn expand_stack(&mut self, address: u64, soft: u64, space: u64) -> bool {
-        if let Some(mm) = &self.shared {
+        if let Some(mm) = self.owner.shared() {
             return mm.borrow_mut().expand_stack(address, soft, space);
         }
-        let Some((range, rights)) = self.region_layout.read().expansion(address, soft, space)
+        let Some((range, rights)) = self
+            .owner
+            .mm
+            .region_layout
+            .read()
+            .expansion(address, soft, space)
         else {
             return false;
         };
@@ -127,7 +143,7 @@ impl Memory {
         offset: u64,
         file: MappingFileInfo,
     ) {
-        if let Some(mm) = &self.shared {
+        if let Some(mm) = self.owner.shared() {
             return mm
                 .borrow_mut()
                 .record_image_file(start, length, offset, file);
@@ -151,7 +167,7 @@ impl Memory {
         len: u64,
         name: Option<Arc<[u8]>>,
     ) -> Result<(), MemoryError> {
-        if let Some(mm) = &self.shared {
+        if let Some(mm) = self.owner.shared() {
             return mm.borrow_mut().name_anonymous(start, len, name);
         }
         let end = Self::mapping_end(start, len)?;
@@ -159,7 +175,7 @@ impl Memory {
         let mut result = Ok(());
         let mut hole = None;
         let mut edits = Vec::new();
-        let layout = self.region_layout.read();
+        let layout = self.owner.mm.region_layout.read();
         for (a, b, _) in layout.index.overlapping(start, end) {
             if a >= end {
                 break;
