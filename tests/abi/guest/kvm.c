@@ -380,10 +380,18 @@ int main(int argc, char **argv) {
 #endif
     argc = avx_options(argc, argv);
     int session = (argc == 3 || argc == 4) && strcmp(argv[2], "--capture") == 0;
+#ifdef SESSION_DISK
+    // disk_options consumed the store path. A foreground launch still loads
+    // the Session template and reads its command from the control pipe.
+    if (disk_command) session = 1;
+#endif
     unsigned seconds = argc == 4 ? session_seconds(argv[3]) : 0;
     if (argc == 4 && !seconds) return 2;
     if (!session && argc != 2) return 2;
-    alarm(seconds ? seconds : (session ? 25 : 5));
+#ifdef SESSION_DISK
+    if (!disk_command)
+#endif
+        alarm(seconds ? seconds : (session ? 25 : 5));
     FILE *image = fopen(argv[1], "rb");
     size_t size = session ? session_size(image, DIRECT_LIMIT) : RAM;
     if (!size) return 2;

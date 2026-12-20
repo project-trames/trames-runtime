@@ -270,12 +270,12 @@ int main(int argc, char **argv) {
     fclose(image);
 
     UINT64 xsave_caps = 0;
-    UINT32 written = 0;
+    UINT32 capability_size = 0;
     int whpx_avx = 0;
     {
         HRESULT hr = WHvGetCapability(WHvCapabilityCodeProcessorXsaveFeatures, &xsave_caps,
-                                      sizeof(xsave_caps), &written);
-        if (SUCCEEDED(hr) && written == sizeof(xsave_caps) && (xsave_caps & 5) == 5) {
+                                      sizeof(xsave_caps), &capability_size);
+        if (SUCCEEDED(hr) && capability_size == sizeof(xsave_caps) && (xsave_caps & 5) == 5) {
             whpx_avx = 1;
         }
     }

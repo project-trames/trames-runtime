@@ -719,7 +719,7 @@ impl Vfs {
                     .as_ref()
                     .is_some_and(|a| !removed.contains_key(&a.parent.id));
                 if boundary {
-                    m.parent.set(None);
+                    m.set_parent(None);
                 }
                 m.set_propagation(State::default());
             }

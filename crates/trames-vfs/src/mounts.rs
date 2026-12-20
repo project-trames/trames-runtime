@@ -3,6 +3,7 @@
 use super::*;
 use alloc::borrow::Cow;
 pub(super) mod admin;
+mod children;
 mod detach;
 pub(crate) mod fd;
 mod groups;
@@ -399,7 +400,7 @@ pub(super) struct Mount {
     pub shared: Arc<MountData>,
     pub namespace: Option<linux_namespace::NamespaceHandle>,
     pub parent: MountParent,
-    children: trames_shared::state::Slot<Vec<alloc::sync::Weak<Mount>>>,
+    children: children::Children,
 }
 impl core::ops::Deref for Mount {
     type Target = MountData;
@@ -409,21 +410,21 @@ impl core::ops::Deref for Mount {
 }
 impl Mount {
     pub(super) fn push_child(&self, child: &Arc<Self>) {
-        let weak = Arc::downgrade(child);
-        self.children.with(|list| {
-            if list.len() >= 16 {
-                list.retain(|w| w.strong_count() != 0 && !w.ptr_eq(&weak));
-            } else if let Some(pos) = list.iter().position(|w| w.ptr_eq(&weak)) {
-                list.remove(pos);
-            }
-            list.push(weak);
-        });
+        self.children.push(child);
     }
     pub(super) fn set_parent(self: &Arc<Self>, attachment: Option<Attachment>) {
+        let previous = self.parent.borrow().filter(|old| {
+            !attachment
+                .as_ref()
+                .is_some_and(|a| Arc::ptr_eq(&a.parent, &old.parent))
+        });
         if let Some(a) = &attachment {
             a.parent.push_child(self);
         }
         self.parent.set(attachment);
+        if let Some(old) = previous {
+            old.parent.children.remove(self);
+        }
     }
     pub(super) fn shared_resources(&self) -> Option<Arc<MountData>> {
         Some(self.shared.clone())
@@ -1371,12 +1372,7 @@ impl Vfs {
                         }
                     })
             };
-            let next = current.children.with(|list| {
-                list.iter()
-                    .rev()
-                    .filter_map(alloc::sync::Weak::upgrade)
-                    .find(matches_child)
-            });
+            let next = current.children.find(matches_child);
             let Some(next) = next else {
                 return Ok(path);
             };
@@ -2933,42 +2929,34 @@ impl Mount {
         out
     }
 }
-pub(super) fn table_text(snapshot: &NamespaceSnapshot, info: bool, cgroup_root: &[u8]) -> Vec<u8> {
-    let Some(table) = snapshot.mount.upgrade() else {
-        return Vec::new();
-    };
-    let table = table.borrow();
-    let alive = if table
-        .mounts
-        .iter()
-        .any(|m| m.propagation().master.is_some())
-    {
-        propagation::live_groups(&table.admin.namespaces())
-    } else {
-        Default::default()
-    };
-    let mut text = String::new();
-    let max_steps = table.mounts.len();
-    let mut resolved: trames_shared::collections::HashMap<u64, Option<Vec<u8>>> =
-        trames_shared::collections::HashMap::with_capacity(max_steps);
-    resolved.insert(table.root.id, Some(b"/".to_vec()));
-    let view_root = snapshot
-        .root
-        .as_ref()
-        .and_then(|(m, n)| Some((m.upgrade()?, n.upgrade()?)));
-    let view_root_info = view_root.as_ref().and_then(|(root_mount, root_node)| {
-        let root_key = root_mount.key_of(root_node)?;
-        let root_path = mount_absolute(root_mount, &root_key, &table.root, max_steps)?;
-        Some((root_mount.clone(), root_key, root_path))
-    });
-    for m in &table.mounts {
-        if !resolved.contains_key(&m.id) {
+
+// Memoization is optional. A failed reservation must not make a valid
+// namespace unreadable or turn into an infallible growth on first insert.
+struct MountPaths {
+    paths: trames_shared::collections::HashMap<u64, Option<Vec<u8>>>,
+    max_steps: usize,
+}
+
+impl MountPaths {
+    fn new(root: &Mount, max_steps: usize) -> Self {
+        let mut paths = trames_shared::collections::HashMap::default();
+        if paths.try_reserve(max_steps).is_ok() {
+            paths.insert(root.id, Some(b"/".to_vec()));
+        }
+        Self { paths, max_steps }
+    }
+
+    fn target(&mut self, m: &Arc<Mount>, root: &Arc<Mount>) -> Option<Vec<u8>> {
+        if self.paths.is_empty() {
+            return mount_absolute(m, &m.root_path_view(), root, self.max_steps);
+        }
+        if !self.paths.contains_key(&m.id) {
             let mut chain: Vec<Arc<Mount>> = Vec::new();
             let mut cur = m.clone();
             let mut steps = 0usize;
             let mut base_path: Option<Vec<u8>> = None;
-            while steps <= max_steps {
-                if let Some(cached) = resolved.get(&cur.id) {
+            while steps <= self.max_steps {
+                if let Some(cached) = self.paths.get(&cur.id) {
                     base_path = cached.clone();
                     break;
                 }
@@ -3001,11 +2989,42 @@ pub(super) fn table_text(snapshot: &NamespaceSnapshot, info: bool, cgroup_root: 
                     }
                     Some(parent_abs)
                 });
-                resolved.insert(node.id, next.clone());
+                self.paths.insert(node.id, next.clone());
                 base_path = next;
             }
         }
-        let Some(mut target) = resolved.get(&m.id).and_then(|p| p.clone()) else {
+        self.paths.get(&m.id).cloned().flatten()
+    }
+}
+
+pub(super) fn table_text(snapshot: &NamespaceSnapshot, info: bool, cgroup_root: &[u8]) -> Vec<u8> {
+    let Some(table) = snapshot.mount.upgrade() else {
+        return Vec::new();
+    };
+    let table = table.borrow();
+    let alive = if table
+        .mounts
+        .iter()
+        .any(|m| m.propagation().master.is_some())
+    {
+        propagation::live_groups(&table.admin.namespaces())
+    } else {
+        Default::default()
+    };
+    let mut text = String::new();
+    let max_steps = table.mounts.len();
+    let mut resolved = MountPaths::new(&table.root, max_steps);
+    let view_root = snapshot
+        .root
+        .as_ref()
+        .and_then(|(m, n)| Some((m.upgrade()?, n.upgrade()?)));
+    let view_root_info = view_root.as_ref().and_then(|(root_mount, root_node)| {
+        let root_key = root_mount.key_of(root_node)?;
+        let root_path = mount_absolute(root_mount, &root_key, &table.root, max_steps)?;
+        Some((root_mount.clone(), root_key, root_path))
+    });
+    for m in &table.mounts {
+        let Some(mut target) = resolved.target(m, &table.root) else {
             continue;
         };
         let mut filesystem_root = m.root_path();
@@ -3581,6 +3600,93 @@ mod boundary_tests {
         }
         v
     }
+    #[test]
+    fn mount_paths_survive_failed_cache_reservation() {
+        let mut v = vfs();
+        v.mount(None, b"/a/sub", Some(b"tmpfs"), 0, None).unwrap();
+        v.mount(Some(b"/a"), b"/b", None, 4096 | 16384, None)
+            .unwrap();
+        let table = v.mounts.as_ref().unwrap().0.borrow();
+        let mut uncached = MountPaths::new(&table.root, usize::MAX);
+        assert!(uncached.paths.is_empty());
+        let mut cached = MountPaths::new(&table.root, table.mounts.len());
+        for m in table.mounts.iter().rev() {
+            assert_eq!(
+                uncached.target(m, &table.root),
+                cached.target(m, &table.root)
+            );
+        }
+        assert!(uncached.paths.is_empty());
+    }
+
+    #[test]
+    fn mount_children_keep_order_across_reentry_removal_and_draft_retirement() {
+        let v = vfs();
+        let root = v.mounts.as_ref().unwrap().0.borrow().root.clone();
+        let index = children::Children::default();
+        let children: Vec<_> = (0..257).map(|_| copy_mount(&root).unwrap()).collect();
+        for child in &children {
+            index.push(child);
+        }
+        let mut visited = Vec::new();
+        index.find(|child| {
+            if visited.is_empty() {
+                // A reader pins its order without excluding a publisher.
+                index.push(&children[0]);
+                index.remove(&children[1]);
+            }
+            visited.push(child.id);
+            false
+        });
+        assert_eq!(
+            visited,
+            children.iter().rev().map(|c| c.id).collect::<Vec<_>>()
+        );
+        assert_eq!(index.find(|_| true).unwrap().id, children[0].id);
+        assert_eq!(index.count_slots(), children.len() - 1);
+        index.remove(&children[0]);
+        assert_eq!(index.find(|_| true).unwrap().id, children[256].id);
+        assert_eq!(index.count_slots(), children.len() - 2);
+        drop(children);
+        assert!(index.find(|_| true).is_none());
+        // Once growth triggers a sweep, even the expired weak slots are gone.
+        let replacements: Vec<_> = (0..600).map(|_| copy_mount(&root).unwrap()).collect();
+        for child in &replacements {
+            index.push(child);
+        }
+        assert_eq!(index.count_slots(), replacements.len());
+        let mut count = 0;
+        index.find(|_| {
+            count += 1;
+            false
+        });
+        assert_eq!(count, replacements.len());
+    }
+
+    #[test]
+    fn concurrent_mount_child_publications_keep_every_sibling_once() {
+        let v = vfs();
+        let root = v.mounts.as_ref().unwrap().0.borrow().root.clone();
+        let children: Vec<_> = (0..512).map(|_| copy_mount(&root).unwrap()).collect();
+        let index = children::Children::default();
+        std::thread::scope(|scope| {
+            for group in children.chunks(128) {
+                let index = &index;
+                scope.spawn(move || {
+                    for child in group.iter().chain(group.iter().rev()) {
+                        index.push(child);
+                    }
+                });
+            }
+        });
+        let mut seen = alloc::collections::BTreeSet::new();
+        index.find(|child| {
+            assert!(seen.insert(child.id));
+            false
+        });
+        assert_eq!(seen.len(), children.len());
+    }
+
     #[test]
     fn proc_paths_keep_their_mount_identity_after_bind_and_namespace_clone() {
         let mut v = vfs();

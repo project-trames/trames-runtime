@@ -147,7 +147,7 @@ impl Invalidate {
                 .as_ref()
                 .is_some_and(|parent| !plan.removed.contains(&parent.parent.id))
             {
-                mount.parent.set(None);
+                mount.set_parent(None);
             }
             mount.set_propagation(propagation::State::default());
             detached.push(mount.clone());
