@@ -274,9 +274,6 @@ impl Memory {
 
 #[cfg(test)]
 use trames_execution::memory::revocation::HARDWARE_HISTORY_ENTRIES;
-// Different journal entries can overlap or arrive out of address order.
-// Normalize once before sharing the delta between table and writer indexes.
-pub(super) use trames_execution::memory::changes::merge_ranges;
 
 impl Snapshot {
     /// Reclaim can retire a cached frame before joined publication. Its
@@ -294,44 +291,8 @@ impl Snapshot {
             .range(range)
             .filter_map(|(&base, &root)| self.frames.get(root).map(|frame| (base, frame)))
     }
-    fn note_hardware_changes(
-        &mut self,
-        mm: &Mm,
-        addresses: impl Iterator<Item = u64>,
-        mut ranges: Vec<core::ops::Range<u64>>,
-    ) {
-        if !self.hardware() {
-            return;
-        }
-        for address in addresses {
-            // The page journal is ordered. Coalesce adjacent edits before
-            // mixing them with the (potentially unordered) anonymous ranges.
-            if let Some(last) = ranges.last_mut().filter(|r| r.end == address) {
-                last.end += PAGE_SIZE;
-            } else {
-                ranges.push(address..address + PAGE_SIZE);
-            }
-        }
-        if ranges.is_empty() {
-            return;
-        }
-        merge_ranges(&mut ranges);
-        let before = self.hardware_generation;
-        self.hardware_generation = new_backing_identity();
-        if let Some(owner) = &mm.state {
-            owner.note_joined_mappings(self.hardware_generation, &ranges);
-        }
-        self.hardware_changes.record(before, ranges);
-    }
-    fn publication_membership_changed(&mut self) {
-        match self.hardware_publication.1.checked_add(1) {
-            Some(revision) => self.hardware_publication.1 = revision,
-            None => self.hardware_publication = (crate::new_backing_identity(), 0),
-        }
-    }
     fn remove_frame(&mut self, base: u64) -> Option<Frame> {
         let frame = self.frames.remove(*self.source.get(&base)?)?;
-        self.publication_membership_changed();
         if frame.has_backing {
             self.backings
                 .remove(base, frame.backing_domain, frame.bytes.identity);
@@ -345,7 +306,6 @@ impl Snapshot {
         backing: Option<&Backed>,
         futex: Option<(u64, u64)>,
     ) -> Result<(), MemoryError> {
-        self.publication_membership_changed();
         self.dynamic_code_pages += usize::from(frame.dynamic_code);
         if let Some(backing) = backing {
             self.backings.insert(
@@ -393,11 +353,12 @@ impl Memory {
             self.invalidate_translations();
         }
         self.anonymous.prune(&self.anonymous_retired);
-        let changes = self.anonymous_index_changes();
-        let Some(cache) = &mut self.parallel_cache else {
+        if self.parallel_cache.is_none() {
             self.anonymous_retired.clear();
             return 0;
-        };
+        }
+        let changes = self.anonymous_index_changes();
+        let cache = self.parallel_cache.as_mut().expect("retained projection");
         let Some(snapshot) = Arc::get_mut(&mut cache.snapshot) else {
             return 0;
         };
@@ -436,7 +397,7 @@ impl Memory {
         for base in retired.iter() {
             drop(snapshot.remove_frame(*base));
         }
-        snapshot.note_hardware_changes(&self.mm, retired.iter().copied(), Vec::new());
+        Mm::publish_mappings(&mut self.mm, retired.iter().copied(), Vec::new());
         snapshot.refresh_mmu(retired.iter().copied());
         snapshot.dynamic_code = snapshot.dynamic_code_pages != 0 || self.anonymous.executable();
         // Keep source_revision/parallel_mappings unchanged. The next normal
@@ -605,11 +566,9 @@ impl Memory {
         snapshot.source = self.pages.clone();
         let can_refault = registry.hardware_cow && snapshot.anonymous.report.supports_reads();
         let mut previous = removed.iter().peekable();
-        let mut mmu_changed = Slots::new();
-        for base in changed {
+        for &base in &changed {
             let old = previous.next_if(|frame| frame.base == base);
             let Some(&root_frame) = self.pages.get(&base) else {
-                mmu_changed.push(base);
                 continue;
             };
             self.prepare_shared_storage(base, root_frame, registry);
@@ -635,7 +594,6 @@ impl Memory {
             // Materialization changes the address's authority to an explicit
             // slot. An anonymous token has no slot and can never identify it,
             // even if both mappings refer to the same physical bytes.
-            mmu_changed.push(base);
             snapshot
                 .insert_frame(frame, page.backing.as_ref(), shared_futex_page_key(page))
                 .ok()?;
@@ -653,12 +611,12 @@ impl Memory {
             }
             self.parallel_anonymous_dirty = false;
         }
-        snapshot.note_hardware_changes(
-            &self.mm,
-            mmu_changed.iter().copied(),
+        Mm::publish_mappings(
+            &mut self.mm,
+            changed.iter().copied(),
             core::mem::take(&mut self.parallel_anonymous_changes),
         );
-        snapshot.refresh_mmu(mmu_changed);
+        snapshot.refresh_mmu(changed);
         snapshot.dynamic_code = snapshot.dynamic_code_pages != 0 || self.anonymous.executable();
         snapshot.identity = self.identity;
         snapshot.code_revision = self.code_revision;
@@ -691,7 +649,7 @@ mod tests {
     #[test]
     fn journal_union_keeps_holes_and_merges_across_updates() {
         let mut ranges = vec![20..24, 12..16, 4..12, 6..9, 21..32, 2..2, 4..8];
-        super::merge_ranges(&mut ranges);
+        trames_execution::memory::changes::merge_ranges(&mut ranges);
         assert_eq!(ranges, [4..16, 20..32]);
     }
 
@@ -722,9 +680,9 @@ mod tests {
         memory.map(a, PAGE_SIZE, Permissions::RW).unwrap();
         memory.map(b, PAGE_SIZE, Permissions::RW).unwrap();
         let view = memory.parallel_view(&mut registry).unwrap();
-        let old = view.hardware_generation();
-        let domain = view.hardware_publication().identity().0;
-        let enabled = view.hardware_ranges_enabled();
+        let old = view.mm().hardware_generation();
+        let domain = view.mm().hardware_publication().identity().0;
+        let enabled = view.mm().hardware_ranges_enabled();
         assert!(view.has_mapping_in(a, a + PAGE_SIZE));
         assert!(view.has_mapping_in(b, b + PAGE_SIZE));
         assert!(!view.has_mapping_in(a + PAGE_SIZE, b));
@@ -744,23 +702,23 @@ mod tests {
             let view = memory.parallel_view(&mut registry).unwrap();
             if i + 1 == HARDWARE_HISTORY_ENTRIES {
                 assert_eq!(
-                    view.hardware_mapping_ranges(old).unwrap().count(),
+                    view.mm().hardware_mapping_ranges(old).unwrap().count(),
                     HARDWARE_HISTORY_ENTRIES
                 );
             }
             assert_eq!(
-                view.snapshot.hardware_changes.range_count(),
+                view.mm().recorded_ranges(),
                 (i + 1).min(HARDWARE_HISTORY_ENTRIES)
             );
             drop(view);
         }
         let view = memory.parallel_view(&mut registry).unwrap();
-        assert!(view.hardware_mapping_ranges(old).is_none());
+        assert!(view.mm().hardware_mapping_ranges(old).is_none());
         assert!(matches!(
-            view.hardware_mapping_delta(old),
-            Err(super::HardwareMappingReset::HistoryExpired)
+            view.mm().hardware_mapping_delta(old),
+            Err(crate::HardwareMappingReset::HistoryExpired)
         ));
-        let current = view.hardware_generation();
+        let current = view.mm().hardware_generation();
         {
             let edit = observer.0.lock().unwrap();
             assert_eq!(edit.0, current);
@@ -769,24 +727,30 @@ mod tests {
                 core::slice::from_ref(&(b..b + PAGE_SIZE))
             );
         }
-        let refresh = view.hardware_table_refresh(&*observer, old, domain, enabled);
+        let refresh = view
+            .mm()
+            .hardware_table_refresh(&*observer, old, domain, enabled);
         assert_eq!(refresh, TableRefresh::Expired { since: old });
         assert!(refresh.needs_check(current));
         assert!(!refresh.needs_check(old));
         assert_eq!(
-            view.hardware_table_refresh(&Observer::default(), old, domain, enabled),
+            view.mm()
+                .hardware_table_refresh(&Observer::default(), old, domain, enabled),
             TableRefresh::All
         );
         assert_eq!(
-            view.hardware_table_refresh(&*observer, old, domain, !enabled),
+            view.mm()
+                .hardware_table_refresh(&*observer, old, domain, !enabled),
             TableRefresh::All
         );
         assert_eq!(
-            view.hardware_table_refresh(&*observer, u64::MAX, domain, enabled),
+            view.mm()
+                .hardware_table_refresh(&*observer, u64::MAX, domain, enabled),
             TableRefresh::All
         );
         assert_eq!(
-            view.hardware_table_refresh(&*observer, current, domain, enabled),
+            view.mm()
+                .hardware_table_refresh(&*observer, current, domain, enabled),
             TableRefresh::Ranges(Vec::new())
         );
         drop(view);
@@ -795,7 +759,8 @@ mod tests {
         assert!(!view.has_mapping_in(b, b + PAGE_SIZE));
         assert!(view.has_mapping_in(a, a + PAGE_SIZE));
         assert_eq!(
-            view.hardware_table_refresh(&*observer, current, domain, enabled),
+            view.mm()
+                .hardware_table_refresh(&*observer, current, domain, enabled),
             TableRefresh::Ranges(core::iter::once(b..b + PAGE_SIZE).collect())
         );
         drop(view);
@@ -828,9 +793,10 @@ mod tests {
         let mut replacement = Registry::default();
         replacement.use_hardware();
         let view = memory.parallel_view(&mut replacement).unwrap();
-        assert_ne!(view.hardware_publication().identity().0, domain);
+        assert_ne!(view.mm().hardware_publication().identity().0, domain);
         assert_eq!(
-            view.hardware_table_refresh(&*observer, old, domain, enabled),
+            view.mm()
+                .hardware_table_refresh(&*observer, old, domain, enabled),
             TableRefresh::All
         );
         assert!(view.has_mapping_in(a, a + PAGE_SIZE));
@@ -854,7 +820,7 @@ mod tests {
         registry.use_hardware();
         memory.prepare_hardware().unwrap();
         let view = memory.parallel_view(&mut registry).unwrap();
-        let old = view.hardware_generation();
+        let old = view.mm().hardware_generation();
         drop(view);
         for page in (1..8195).step_by(2) {
             memory
@@ -862,20 +828,20 @@ mod tests {
                 .unwrap();
         }
         let view = memory.parallel_view(&mut registry).unwrap();
-        assert!(view.hardware_mapping_ranges(old).is_none());
+        assert!(view.mm().hardware_mapping_ranges(old).is_none());
         assert!(matches!(
-            view.hardware_mapping_delta(old),
-            Err(super::HardwareMappingReset::OversizedChange)
+            view.mm().hardware_mapping_delta(old),
+            Err(crate::HardwareMappingReset::OversizedChange)
         ));
-        let refresh = view.hardware_table_refresh(
+        let refresh = view.mm().hardware_table_refresh(
             &*observer,
             old,
-            view.hardware_publication().identity().0,
-            view.hardware_ranges_enabled(),
+            view.mm().hardware_publication().identity().0,
+            view.mm().hardware_ranges_enabled(),
         );
         assert_eq!(refresh, TableRefresh::Expired { since: old });
         let edit = observer.0.lock().unwrap();
-        assert_eq!(edit.0, view.hardware_generation());
+        assert_eq!(edit.0, view.mm().hardware_generation());
         assert!(refresh.needs_check(edit.0));
         assert_eq!(edit.1.len(), 4097);
         for (page, range) in (1..8195).step_by(2).zip(&edit.1) {
@@ -1018,7 +984,7 @@ mod tests {
                 registry.use_hardware();
             }
             let view = memory.parallel_view(&mut registry).unwrap();
-            let before = (view.hardware_generation(), view.fastmem_write_round());
+            let before = (view.mm().hardware_generation(), view.fastmem_write_round());
             drop(view);
             backing_changed(); // An unrelated resource wrote; these pages did not.
             let view = memory.parallel_view(&mut registry).unwrap();
@@ -1028,7 +994,7 @@ mod tests {
             );
             if hardware {
                 assert_eq!(
-                    (view.hardware_generation(), view.fastmem_write_round()),
+                    (view.mm().hardware_generation(), view.fastmem_write_round()),
                     before
                 );
             }
@@ -1044,7 +1010,7 @@ mod tests {
             );
             if hardware {
                 assert_eq!(
-                    (view.hardware_generation(), view.fastmem_write_round()),
+                    (view.mm().hardware_generation(), view.fastmem_write_round()),
                     before,
                     "canonical data writes do not change physical mapping schema"
                 );

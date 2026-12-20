@@ -418,7 +418,7 @@ fn hardware_fork_first_store_joins_its_original_mm_once_and_preserves_sibling_by
         assert_eq!(first.read_array::<1>(at).unwrap(), [1 + n as u8]);
     }
     assert_eq!(registry.metrics.cow_detach_bytes, 0);
-    let before = first.hardware_generation();
+    let before = first.mm().hardware_generation();
     let Err(MemoryError::Pending(a)) = first.write_array(base + 3, [42]) else {
         panic!("expected a joined COW")
     };
@@ -436,7 +436,7 @@ fn hardware_fork_first_store_joins_its_original_mm_once_and_preserves_sibling_by
     assert!(a.wait.ready());
     let mut next = child.parallel_view(&mut registry).unwrap();
     next.enable_hardware();
-    assert_ne!(before, next.hardware_generation());
+    assert_ne!(before, next.mm().hardware_generation());
     assert_eq!(registry.metrics.cow_detach_bytes, PAGE_SIZE);
     assert_eq!(registry.metrics.incremental_pages, 1);
     next.write_array(base, [23]).unwrap();

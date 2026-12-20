@@ -161,6 +161,9 @@ impl Memory {
         }
         page.bytes = Arc::new(PageBytes::Concurrent(storage));
         self.parallel_cache = None;
+        if self.mm.tracking_mappings() {
+            self.parallel_mappings.insert(base);
+        }
         self.retire_cpu_aliases();
         self.revision = self.revision.wrapping_add(1);
         self.hardware_page_info(base)

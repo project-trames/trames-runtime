@@ -170,13 +170,13 @@ impl Memory {
         }
         let mut cache = self.report_cache.borrow_mut();
         if let Some((_, report, _)) = &*cache {
-            if !report.alive() || Arc::ptr_eq(&report.0.state.load().account, &self.account) {
+            if !report.alive() || Arc::ptr_eq(&report.0.state.load().account, &self.mm.account) {
                 return report.clone();
             }
         }
         let layout = Arc::new(Layout::new(
             self.region_layout.clone(),
-            self.account.clone(),
+            self.mm.account.clone(),
         ));
         let owner = cache.as_ref().map_or_else(
             || Arc::new(ReportOwner::default()),
@@ -205,7 +205,7 @@ impl Memory {
             }))
         };
         owner.0.get_or_publish(|| Arc::downgrade(&report.0));
-        self.account.bind_reclaimer(&report.0);
+        self.mm.account.bind_reclaimer(&report.0);
         *cache = Some((self.layout_revision, report.clone(), owner));
         report
     }

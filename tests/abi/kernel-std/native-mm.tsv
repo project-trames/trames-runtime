@@ -77,7 +77,6 @@ crates/trames-kvm/src/x86_64/engine/probe.rs	probe	parallel_view	1
 crates/trames-kvm/src/x86_64/engine/probe.rs	step	parallel::Registry	1
 crates/trames-kvm/src/x86_64/engine/probe.rs	step	parallel_view	1
 crates/trames-kvm/src/x86_64/engine/probe.rs	use	parallel::Registry	1
-crates/trames-kvm/src/x86_64/space.rs	SharedSpace::current	parallel::View	1
 crates/trames-kvm/src/x86_64/space.rs	SharedSpace::ensure_prepared	parallel::View	1
 crates/trames-kvm/src/x86_64/space.rs	SharedSpace::prepare	parallel::Registry	1
 crates/trames-kvm/src/x86_64/space.rs	SharedSpace::prepare	parallel_view	1
@@ -96,10 +95,7 @@ crates/trames-memory/src/parallel.rs	Frame	hardware_write_epoch	1
 crates/trames-memory/src/parallel.rs	Frame	hardware_writer_versions	1
 crates/trames-memory/src/parallel.rs	Registry	hardware	1
 crates/trames-memory/src/parallel.rs	Registry	hardware_cow	1
-crates/trames-memory/src/parallel.rs	Snapshot	hardware_changes	1
 crates/trames-memory/src/parallel.rs	Snapshot	hardware_cow	1
-crates/trames-memory/src/parallel.rs	Snapshot	hardware_generation	1
-crates/trames-memory/src/parallel.rs	Snapshot	hardware_publication	1
 crates/trames-memory/src/parallel.rs	View	hardware_actors	1
 crates/trames-memory/src/parallel.rs	View	hardware_mode	1
 crates/trames-session/src/lib.rs	RuntimeMetrics	parallel::Metrics	1
@@ -228,7 +224,6 @@ crates/trames-whpx/src/windows/engine.rs	Executor::run_with_memory_pause	paralle
 crates/trames-whpx/src/windows/engine.rs	Executor::synchronize	parallel::View	1
 crates/trames-whpx/src/windows/engine.rs	use	parallel::HardwareAdmission	1
 crates/trames-whpx/src/windows/engine.rs	use	parallel::View	1
-crates/trames-whpx/src/windows/space.rs	SharedSpace::current	parallel::View	1
 crates/trames-whpx/src/windows/space.rs	SharedSpace::ensure_prepared	parallel::View	1
 crates/trames-whpx/src/windows/space.rs	SharedSpace::prepare	parallel::Registry	1
 crates/trames-whpx/src/windows/space.rs	SharedSpace::prepare	parallel_view	1
@@ -259,7 +254,6 @@ guest/common/address_space.rs	Space::publish_explicit	parallel::View	1
 guest/common/address_space.rs	Tables::map_batch	parallel::HardwareAdmission	2
 guest/common/address_space.rs	Tables::map_in_leaves	parallel::HardwareAdmission	1
 guest/common/address_space.rs	Tables::new	parallel::MappingRead	1
-guest/common/address_space.rs	Tables::synchronize	parallel::View	1
 guest/common/address_space.rs	use	parallel::HardwareAdmission	1
 guest/common/address_space.rs	use	parallel::MappingRead	1
 guest/common/address_space.rs	use	parallel::View	1
@@ -273,7 +267,3 @@ guest/common/cpu.rs	User::run_inner	parallel::View	1
 guest/common/cpu.rs	User::run_resident	parallel::View	1
 guest/common/cpu.rs	use	parallel::Registry	1
 guest/common/cpu.rs	use	parallel::View	1
-guest/common/residency.rs	Attached::matches	parallel::View	1
-guest/common/residency.rs	Resident::matches	parallel::View	1
-guest/common/residency.rs	Resident::resume	parallel::View	1
-guest/common/residency.rs	use	parallel::View	1

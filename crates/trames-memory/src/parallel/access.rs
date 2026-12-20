@@ -933,7 +933,7 @@ impl CpuMemory for View {
                     || frame.permissions.execute
                     || !frame.admits_write()
                     || !frame.charge.write_ready()
-                    || self.snapshot.account.pressure_possible()
+                    || self.mm().account.pressure_possible()
                     || crate::CgroupMemoryTarget::active()
                     || (self.private_mode != PrivateMode::Exclusive && !(self.raw_frame(frame)))))
         {
@@ -1131,7 +1131,7 @@ impl CpuMemory for View {
             // Async file mappings elsewhere do not affect an exported resident
             // private page. cpu_native_page rejects backed/unpaid/error frames;
             // their misses still use the original checked Pending path.
-            && !self.snapshot.account.pressure_possible()
+            && !self.mm().account.pressure_possible()
             && !crate::CgroupMemoryTarget::active()
             && !self.userfaults_active()
     }
@@ -1315,7 +1315,7 @@ impl CpuMemory for View {
             .is_some_and(|(_, end)| address < end)
     }
     fn async_faults_possible(&self) -> bool {
-        self.snapshot.async_sources || self.snapshot.account.copy_may_wait()
+        self.snapshot.async_sources || self.mm().account.copy_may_wait()
     }
     fn numa_mode_at(&self, address: u64) -> u32 {
         self.nodes.at(address)

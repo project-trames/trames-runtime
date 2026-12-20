@@ -683,7 +683,7 @@ impl Memory {
                         let page = self.frames[frame].as_mut().expect("mapped page");
                         if !page.charge.retains_contents() && !page.bytes.is_zero() {
                             page.bytes = Arc::new(PageBytes::Zero);
-                            if self.parallel_cache.is_some() {
+                            if self.parallel_cache.is_some() || self.mm.tracking_mappings() {
                                 self.parallel_mappings.insert(at + index as u64 * PAGE_SIZE);
                             }
                             changed = true;
@@ -726,7 +726,7 @@ impl Memory {
                             // its host group. Refresh those neighbors too: a
                             // cached worker frame must not retain their old
                             // SharedPage after the coordinator replaces it.
-                            if self.parallel_cache.is_some() {
+                            if self.parallel_cache.is_some() || self.mm.tracking_mappings() {
                                 self.parallel_mappings.insert(at + index as u64 * PAGE_SIZE);
                             }
                             self.frames[frame].as_mut().unwrap().bytes = replacement;

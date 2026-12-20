@@ -284,7 +284,7 @@ impl HardwareWrites {
     }
     fn arm_batch(&self, memory: &View, stamp: u64) -> Result<(), MemoryError> {
         let journal = memory.hardware_journal();
-        let schema = memory.hardware_publication().identity();
+        let schema = memory.mm().hardware_publication().identity();
         // Multiple grants to one physical page use the shared dirty mask.
         // Read-only aliases and unrelated pages need no registration here.
         let pack = self.batch.count >= 8 && self.batch.aliased == 0;

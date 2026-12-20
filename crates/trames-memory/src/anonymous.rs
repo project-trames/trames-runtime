@@ -1388,7 +1388,7 @@ impl Memory {
             address,
             end,
             self.anonymous_page(Permissions::RW),
-            &self.account,
+            &self.mm.account,
         );
         if let Some(reader) = observing {
             self.anonymous.publish(&reader, &self.region_layout);
@@ -1400,7 +1400,7 @@ impl Memory {
     }
     pub(super) fn note_anonymous_change(&mut self, start: u64, end: u64) {
         self.parallel_anonymous_dirty = true;
-        if self.parallel_cache.is_none() {
+        if self.parallel_cache.is_none() && !self.mm.tracking_mappings() {
             return;
         }
         if let Some(last) = self.parallel_anonymous_changes.last_mut() {
@@ -1455,7 +1455,7 @@ impl Memory {
     pub(super) fn mapping_page(&self, permissions: Permissions, bytes: Arc<PageBytes>) -> Page {
         Page {
             bytes,
-            charge: Charge::new(&self.account),
+            charge: Charge::new(&self.mm.account),
             permissions,
             instruction_revision: self.code_revision,
             backing: None,
@@ -1536,7 +1536,7 @@ impl Memory {
                 if page.backing.as_mut().unwrap().try_resolve(at).is_err() {
                     break;
                 }
-                page.charge = Charge::new(&self.account);
+                page.charge = Charge::new(&self.mm.account);
                 page.register_backing();
                 page
             };
@@ -1573,7 +1573,7 @@ impl Memory {
                 && !range.template.store.native_contains(base)
             {
                 let mut page = range.template.page.clone();
-                page.charge = Charge::new(&self.account);
+                page.charge = Charge::new(&self.mm.account);
                 page
             } else {
                 self.take_sparse_page(base)
@@ -1615,7 +1615,7 @@ impl Memory {
             };
             self.pages.insert(base, frame);
         }
-        if self.parallel_cache.is_some() {
+        if self.parallel_cache.is_some() || self.mm.tracking_mappings() {
             self.parallel_mappings.insert(base);
         }
         Ok(())
@@ -1753,7 +1753,7 @@ mod tests {
             }
         }
         let memory = Memory::default();
-        let store = Store::new(memory.account.clone());
+        let store = Store::new(memory.mm.account.clone());
         let retired = Arc::new(Mutex::new(Vec::new()));
         let expected: Vec<_> = (1..257).map(|i| (i * PAGE_SIZE, true)).collect();
         for &(base, _) in &expected {
@@ -1765,7 +1765,7 @@ mod tests {
             }));
             let resident = Arc::new(Resident {
                 owner: Owner::Private(Arc::new(bytes)).into(),
-                charge: Charge::new(&memory.account),
+                charge: Charge::new(&memory.mm.account),
             });
             store
                 .shard(base)
@@ -1949,12 +1949,12 @@ mod tests {
             .store
             .clone();
         let original = owner.lookup(base).unwrap();
-        let old = mm.account.clone();
+        let old = mm.mm.account.clone();
         let epoch = mm.fork_epoch.get();
         for admitted in [0, 1, 31, 63] {
             assert_eq!(mm.set_total_limit(admitted * page), Err(MemoryError::Limit));
             assert!(mm.frames.is_empty() && mm.pages.is_empty());
-            assert!(Arc::ptr_eq(&old, &mm.account));
+            assert!(Arc::ptr_eq(&old, &mm.mm.account));
             assert!(Arc::ptr_eq(
                 &owner,
                 &mm.anonymous.containing(base).unwrap().1.template.store
@@ -2593,7 +2593,7 @@ mod native_tests {
     #[test]
     fn ordinary_page_can_win_while_extent_provider_runs_and_failed_claims_release() {
         let memory = Memory::default();
-        let store = Store::new(memory.account.clone());
+        let store = Store::new(memory.mm.account.clone());
         let base = HARDWARE_MAPPING_CHUNK_SIZE;
         let len = base as usize;
         let inner = base + PAGE_SIZE;
@@ -2634,7 +2634,7 @@ mod native_tests {
     #[test]
     fn coarse_publication_during_a_cold_slot_request_rebinds_the_same_page() {
         let memory = Memory::default();
-        let store = Store::new(memory.account.clone());
+        let store = Store::new(memory.mm.account.clone());
         let base = HARDWARE_MAPPING_CHUNK_SIZE;
         let native = Native::new();
         let address = base + 3 * PAGE_SIZE;
@@ -2955,14 +2955,14 @@ mod native_tests {
             if control {
                 let mut v = mm.parallel_view(&mut registry).unwrap();
                 v.enable_hardware();
-                assert!(!v.hardware_ranges_enabled());
+                assert!(!v.mm().hardware_ranges_enabled());
                 drop(v);
                 mm.commit_parallel().unwrap();
                 mm.set_cgroup_controlled(false).unwrap();
             }
             let mut v = mm.parallel_view(&mut registry).unwrap();
             v.enable_hardware();
-            assert!(v.hardware_ranges_enabled());
+            assert!(v.mm().hardware_ranges_enabled());
             // SAFETY: the sole actor supplies an aligned, untouched allocation.
             let block = unsafe { v.export_hardware_range(0x200000, || Ok(Native::new())) }.unwrap();
             assert!(block.is_some());
@@ -3017,7 +3017,7 @@ mod native_tests {
         native.resident.store(PAGE_SIZE as usize, Ordering::Relaxed);
         drop(v);
         mm.commit_parallel().unwrap();
-        let account = mm.account.clone();
+        let account = mm.mm.account.clone();
         let store = mm
             .anonymous
             .containing(0x200000)
@@ -3028,7 +3028,7 @@ mod native_tests {
             .clone();
         for _ in 0..2 {
             assert_eq!(mm.set_total_limit(0), Err(MemoryError::Limit));
-            assert!(Arc::ptr_eq(&mm.account, &account));
+            assert!(Arc::ptr_eq(&mm.mm.account, &account));
             assert_eq!(mm.resident_bytes(), PAGE_SIZE as usize);
             assert!(store.lookup(0x200000).is_none());
             assert!(store.lookup(0x203000).is_none());
@@ -3191,7 +3191,7 @@ mod native_tests {
         let native = Native::new();
         let mut view = memory.parallel_view(&mut registry).unwrap();
         view.enable_hardware();
-        assert!(view.hardware_ranges_enabled());
+        assert!(view.mm().hardware_ranges_enabled());
         unsafe {
             view.export_hardware_range(0x200000, || Ok(native.clone()))
                 .unwrap()
@@ -3301,7 +3301,7 @@ mod native_tests {
         let native = Native::new();
         let mut view = m.parallel_view(&mut registry).unwrap();
         view.enable_hardware();
-        let old_version = view.hardware_generation();
+        let old_version = view.mm().hardware_generation();
         unsafe {
             view.export_hardware_range(0x200000, || Ok(native.clone()))
                 .unwrap()
@@ -3342,8 +3342,8 @@ mod native_tests {
         assert_eq!(other.current(), PAGE_SIZE as usize);
         let mut view = m.parallel_view(&mut registry).unwrap();
         view.enable_hardware();
-        assert_ne!(view.hardware_generation(), old_version);
-        assert!(!view.hardware_ranges_enabled());
+        assert_ne!(view.mm().hardware_generation(), old_version);
+        assert!(!view.mm().hardware_ranges_enabled());
         assert!(unsafe {
             view.export_hardware_range(0x200000, || panic!("controlled coarse export"))
         }
@@ -3360,7 +3360,7 @@ mod native_tests {
         let mut view = m.parallel_view(&mut registry).unwrap();
         view.enable_hardware();
         assert!(
-            view.hardware_ranges_enabled(),
+            view.mm().hardware_ranges_enabled(),
             "root can admit untouched extents again"
         );
         assert_eq!(view.read_array::<1>(0x204000), Ok([41]));
@@ -3435,7 +3435,7 @@ mod native_tests {
         m.map(0x10000, PAGE_SIZE, Permissions::RW).unwrap();
         m.write_array(0x10000, [7u8]).unwrap();
         let old_child = m.clone();
-        assert_ne!(m.account.cow_epoch(), 0);
+        assert_ne!(m.mm.account.cow_epoch(), 0);
         let mut v = m.parallel_view(&mut r).unwrap();
         v.enable_hardware();
         assert!(v.hardware_block_range(0x200000).is_none());
@@ -3500,13 +3500,13 @@ mod native_tests {
         let (mut m, mut r) = setup(ADDRESS_LIMIT as usize);
         let mut v = m.parallel_view(&mut r).unwrap();
         v.enable_hardware();
-        assert!(v.hardware_ranges_enabled());
+        assert!(v.mm().hardware_ranges_enabled());
         assert_eq!(m.set_limit(64 << 20), Err(MemoryError::InvalidRange));
         drop(v);
         m.set_limit(64 << 20).unwrap();
         let mut v = m.parallel_view(&mut r).unwrap();
         v.enable_hardware();
-        assert!(!v.hardware_ranges_enabled());
+        assert!(!v.mm().hardware_ranges_enabled());
         assert!(
             unsafe { v.export_hardware_range(0x200000, || panic!("withdrawn native policy")) }
                 .unwrap()

@@ -1052,7 +1052,7 @@ impl Memory {
                         shared_mapping,
                         address,
                     ));
-                    mm.anonymous.insert(address, end, page, &mm.account);
+                    mm.anonymous.insert(address, end, page, &mm.mm.account);
                     mm.note_anonymous_change(address, end);
                 } else {
                     // A non-linear source already supplies the actual page
@@ -1190,7 +1190,7 @@ impl Memory {
         for (a, mut r) in self.anonymous.extract(address, end) {
             let template = Arc::make_mut(&mut r.template);
             template.page.instruction_revision = self.code_revision;
-            template.store = anonymous::Store::new(self.account.clone());
+            template.store = anonymous::Store::new(self.mm.account.clone());
             self.anonymous.insert_template(a, r.end, r.template);
         }
         self.note_anonymous_change(address, end);
@@ -1208,7 +1208,7 @@ impl Memory {
                     continue;
                 }
             }
-            if self.parallel_cache.is_some() {
+            if self.parallel_cache.is_some() || self.mm.tracking_mappings() {
                 self.parallel_mappings.insert(base);
             }
             page.bytes = Arc::new(PageBytes::Zero);
@@ -1472,7 +1472,7 @@ impl Memory {
                         old,
                         old_end.min(old + new_len),
                         new,
-                        &self.account,
+                        &self.mm.account,
                     )
                 })
                 .transpose()?;
@@ -1512,7 +1512,7 @@ impl Memory {
                                 .map(|b| Backed::provider(b.object.clone(), b.shared, new));
                             let store = relocated
                                 .clone()
-                                .unwrap_or_else(|| anonymous::Store::new(mm.account.clone()));
+                                .unwrap_or_else(|| anonymous::Store::new(mm.mm.account.clone()));
                             Arc::new(anonymous::Template::new(page, store))
                         });
                         mm.anonymous.insert_template(start, end, range.clone());
@@ -1567,7 +1567,7 @@ impl Memory {
             for i in original_count..count {
                 let mut page = last.clone();
                 page.bytes = Arc::new(PageBytes::Zero);
-                page.charge = Charge::new(&self.account);
+                page.charge = Charge::new(&self.mm.account);
                 if let Some(b) = &mut page.backing {
                     b.object = if let Some(expected) = self
                         .attachments

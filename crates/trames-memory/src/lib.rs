@@ -32,6 +32,7 @@ mod page_fault_tests;
 pub use page_fault::{PageFault, PageWait};
 mod hardware;
 pub use hardware::{HardwarePageInfo, HardwarePublication, HardwareWriteFrame};
+pub use trames_execution::memory::revocation::HardwareMappingReset;
 #[cfg(not(target_os = "none"))]
 mod hardware_tlb;
 #[cfg(not(target_os = "none"))]
@@ -438,7 +439,6 @@ pub struct Memory {
     frames: Slots<Option<Page>>,
     free_frames: Slots<usize>,
     limit: usize,
-    account: alloc::sync::Arc<Account>,
     report_cache: RefCell<Option<(u64, MemoryReport, alloc::sync::Arc<report::ReportOwner>)>>,
     region_layout: Arc<trames_shared::state::SingleWriter<region_layout::RegionLayout>>,
     image_ranges: Option<ImageRanges>,
@@ -608,7 +608,7 @@ impl Memory {
     pub fn unprojected(limit: usize) -> Self {
         let identity = NEXT_SPACE.fetch_add(1, Ordering::Relaxed);
         Self {
-            mm: Arc::new(Mm::new(identity)),
+            mm: Arc::new(Mm::new(identity, Account::new(limit))),
             va_limit: ADDRESS_LIMIT,
             max_map_count: None,
             userfaults: None,
@@ -625,7 +625,6 @@ impl Memory {
             frames: Slots::new(),
             free_frames: Slots::new(),
             limit,
-            account: Account::new(limit),
             report_cache: RefCell::new(None),
             region_layout: Arc::default(),
             image_ranges: None,
@@ -1070,7 +1069,7 @@ impl Memory {
             .map(|(&base, _)| base)
             .collect();
         for base in keys {
-            if self.parallel_cache.is_some() {
+            if self.parallel_cache.is_some() || self.mm.tracking_mappings() {
                 self.parallel_mappings.insert(base);
             }
             let frame = self.pages.remove(&base).expect("mapped frame");
@@ -1161,7 +1160,7 @@ impl Memory {
     ) {
         self.publish_vma(address, end, permissions, origin, |mm| {
             mm.anonymous
-                .insert(address, end, mm.anonymous_page(permissions), &mm.account);
+                .insert(address, end, mm.anonymous_page(permissions), &mm.mm.account);
             mm.note_anonymous_change(address, end);
         });
         let len = end - address;
@@ -1241,7 +1240,7 @@ impl Memory {
             address,
             end,
             self.anonymous_page(permissions),
-            &self.account,
+            &self.mm.account,
         );
         self.note_anonymous_change(address, end);
         if let Some(reader) = observing {
@@ -1364,11 +1363,11 @@ impl Memory {
         }
         for (a, b) in guards {
             self.anonymous
-                .insert(a, b, self.anonymous_page(permissions), &self.account);
+                .insert(a, b, self.anonymous_page(permissions), &self.mm.account);
         }
         self.note_anonymous_change(address, end);
         for (&base, &frame) in self.pages.range(address..end) {
-            if self.parallel_cache.is_some() {
+            if self.parallel_cache.is_some() || self.mm.tracking_mappings() {
                 self.parallel_mappings.insert(base);
             }
             let page = self.frames[frame].as_mut().expect("validated page");

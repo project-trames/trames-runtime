@@ -21,7 +21,7 @@ use residency::{Link, Pin};
 use trames_memory::{
     parallel::{HardwareAdmission, MappingRead, View},
     Access, ExecutionState, HardwarePublication, HardwareStorage, HardwareUsers, HardwareWrites,
-    MappingWithdrawal, MemoryError, PageWait,
+    MappingWithdrawal, MemoryError, Mm, PageWait,
 };
 #[cfg(session_write_probe)]
 use trames_shared::state::Slot;
@@ -279,8 +279,8 @@ impl Tables {
             root: Pin::new()?,
             writes: HardwareWrites::with_dirty_tracking(),
             admission: view.admission(),
-            version: view.hardware_generation(),
-            publication: view.hardware_publication(),
+            version: view.mm().hardware_generation(),
+            publication: view.mm().hardware_publication(),
         })
     }
     fn harvest(&self, mark: &mut dyn FnMut(u64)) {
@@ -336,14 +336,14 @@ impl Tables {
             }
         }
     }
-    fn synchronize(&mut self, view: &View) -> bool {
-        let version = view.hardware_generation();
-        if self.version == version && view.hardware_publication_matches(&self.publication) {
+    fn synchronize(&mut self, mm: &Mm) -> bool {
+        let version = mm.hardware_generation();
+        if self.version == version && mm.hardware_publication_matches(&self.publication) {
             return true;
         }
         // Same joined journal as Hosted. COW, replaced publication domains
         // and expired histories require dropping the entire detached root.
-        let Some(ranges) = view.hardware_sync_ranges(self.version, self.publication.identity().0)
+        let Some(ranges) = mm.hardware_sync_ranges(self.version, self.publication.identity().0)
         else {
             return false;
         };
@@ -351,7 +351,7 @@ impl Tables {
             self.withdraw(ranges);
         }
         self.version = version;
-        self.publication = view.hardware_publication();
+        self.publication = mm.hardware_publication();
         true
     }
     // Only the faulting CPU can be attached. Keep all ancestor pages
@@ -501,7 +501,7 @@ impl Active {
     pub(super) fn matches(&self, view: &View, resident: &Resident) -> bool {
         !self.space.users.stale(self.cpu)
             && view.mm().uses_execution_state(self.space.as_ref())
-            && resident.matches(view)
+            && resident.matches(view.mm())
     }
 
     pub(super) fn install(
@@ -533,7 +533,7 @@ impl Active {
         resident: &mut Resident,
         cpu: usize,
     ) -> Result<(), MemoryError> {
-        if !resident.resume(space, view) {
+        if !resident.resume(space, view.mm()) {
             #[cfg(session_write_probe)]
             session::local().translations.indexes.fetch_add(1, Relaxed);
             Self::install_tables(view, pc, space, resident)?;
@@ -571,8 +571,8 @@ impl Active {
         resident: &mut Resident,
     ) -> Result<(), MemoryError> {
         let current = |tables: &Tables| {
-            tables.version == view.hardware_generation()
-                && view.hardware_publication_matches(&tables.publication)
+            tables.version == view.mm().hardware_generation()
+                && view.mm().hardware_publication_matches(&tables.publication)
         };
         let slot = space.tables.read_or_wait().map_err(busy(pc))?;
         if let Some(tables) = slot.as_ref().filter(|t| current(t)) {
@@ -592,7 +592,7 @@ impl Active {
                             return Err(wait);
                         }
                         space.retire_binding();
-                        Ok(tables.synchronize(view))
+                        Ok(tables.synchronize(view.mm()))
                     })
                     .and_then(core::convert::identity)
                     .map_err(|wait| {

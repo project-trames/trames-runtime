@@ -189,12 +189,12 @@ impl<T> Revocations<T> {
     }
 }
 
-/// Why the bounded mapping journal cannot describe an older hardware view.
+/// Why the bounded mapping journal cannot describe an older hardware translation.
 #[derive(Default, Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HardwareMappingReset {
     Cow,
     #[default]
-    Snapshot,
+    Domain,
     OversizedChange,
     HistoryExpired,
 }
@@ -350,7 +350,7 @@ mod tests {
         let spans = |n: usize| (0..n as u64).map(|i| 2 * i..2 * i + 1).collect();
         assert!(matches!(
             h.delta(1, 3, 0),
-            Err(HardwareMappingReset::Snapshot)
+            Err(HardwareMappingReset::Domain)
         ));
         h.record(3, spans(3));
         h.record(8, spans(HARDWARE_HISTORY_RANGES - 2));

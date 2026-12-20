@@ -213,7 +213,7 @@ impl Memory {
             // already promoted by an earlier epoch/registration. Rebuild only
             // this frame's private-access bits before publishing another View;
             // cached unique ownership must not bypass the pin's region guards.
-            if self.parallel_cache.is_some() {
+            if self.parallel_cache.is_some() || self.mm.tracking_mappings() {
                 self.parallel_mappings.insert(base);
             }
             self.revision = self.revision.wrapping_add(1);

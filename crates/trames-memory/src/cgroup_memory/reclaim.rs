@@ -310,12 +310,12 @@ impl Memory {
             {
                 let mut template = first.clone();
                 template.backing = Some(template.backing.take().unwrap().into_template(base));
-                let Ok(charge) = Charge::try_new(&self.account) else {
+                let Ok(charge) = Charge::try_new(&self.mm.account) else {
                     return;
                 };
                 template.charge = charge;
                 template.parallel_dirty = false;
-                let Ok(store) = anonymous::Store::try_new(self.account.clone()) else {
+                let Ok(store) = anonymous::Store::try_new(self.mm.account.clone()) else {
                     return;
                 };
                 let Ok(template) = crate::fork::try_arc(anonymous::Template::new(template, store))
@@ -349,7 +349,7 @@ impl Memory {
             return false;
         }
         let _stall = CgroupMemoryTarget::pressure_task().map(|task| task.stall());
-        let candidates = self.account.targets.take();
+        let candidates = self.mm.account.targets.take();
         let mut inspected = 0;
         // The provider already selected how many physical pages to evict.
         // Retire every stale alias, even when several map the same allocation.
@@ -397,7 +397,7 @@ impl Memory {
             if !backing.object.reclaimed(group) {
                 // Another controller may own this eviction. Its checkpoint
                 // needs the same address even if no further discard occurs.
-                self.account.targets.push(base);
+                self.mm.account.targets.push(base);
                 return;
             }
             page.charge.retire_mapping();
@@ -407,7 +407,7 @@ impl Memory {
             page.bytes = Arc::new(PageBytes::Zero);
             page.data_revision = page.data_revision.wrapping_add(1);
             page.instruction_revision = page.instruction_revision.wrapping_add(1);
-            if self.parallel_cache.is_some() {
+            if self.parallel_cache.is_some() || self.mm.tracking_mappings() {
                 self.parallel_mappings.insert(base);
             }
             if let Some(previous) = run.as_mut().filter(|r| r.end == base) {

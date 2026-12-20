@@ -15,7 +15,7 @@ use std::sync::{
 };
 use trames_memory::{
     parallel::{Registry, View},
-    Memory, MemoryError,
+    Memory, MemoryError, Mm,
 };
 use trames_x86_64::shared_paging::SharedTables;
 
@@ -142,25 +142,25 @@ impl SharedSpace {
         }
         Ok(())
     }
-    fn current(&self, memory: &View) -> bool {
-        let version = memory.hardware_generation();
-        let publication = memory.hardware_publication().identity();
-        self.ranges_enabled.load(Relaxed) == memory.hardware_ranges_enabled()
+    fn current(&self, mm: &Mm) -> bool {
+        let version = mm.hardware_generation();
+        let publication = mm.hardware_publication().identity();
+        self.ranges_enabled.load(Relaxed) == mm.hardware_ranges_enabled()
             && self.version.load(Acquire) == version
             && self.publication[0].load(Relaxed) == publication.0
             && self.publication[1].load(Relaxed) == publication.1
     }
     pub fn ensure_prepared(&self, memory: &View) -> Result<()> {
         self.check()?;
-        if self.current(memory) {
+        if self.current(memory.mm()) {
             return Ok(());
         }
         let _prepare = self.prepared.lock();
-        if self.current(memory) {
+        if self.current(memory.mm()) {
             return Ok(());
         }
         let since = self.version.load(Relaxed);
-        let refresh = memory.hardware_table_refresh(
+        let refresh = memory.mm().hardware_table_refresh(
             self,
             since,
             self.publication[0].load(Relaxed),
@@ -185,12 +185,13 @@ impl SharedSpace {
         unsafe {
             self.tables.reclaim_up_to(self.tables.tlb_generation());
         }
-        let publication = memory.hardware_publication().identity();
+        let publication = memory.mm().hardware_publication().identity();
         self.publication[0].store(publication.0, Relaxed);
         self.publication[1].store(publication.1, Relaxed);
         self.ranges_enabled
-            .store(memory.hardware_ranges_enabled(), Relaxed);
-        self.version.store(memory.hardware_generation(), Release);
+            .store(memory.mm().hardware_ranges_enabled(), Relaxed);
+        self.version
+            .store(memory.mm().hardware_generation(), Release);
         Ok(())
     }
     pub fn publish(&self, memory: &View) -> Result<()> {

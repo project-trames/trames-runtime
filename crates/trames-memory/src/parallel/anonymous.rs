@@ -15,7 +15,6 @@ pub(crate) struct Anonymous {
     // after the first reference to one of its anonymous pages.
     pages: Shards<Table<Arc<Frame>>>,
     code_epoch: Arc<AtomicU64>,
-    pub(super) native_allowed: bool,
     pub(super) report: crate::MemoryReport,
 }
 
@@ -163,7 +162,6 @@ impl Anonymous {
             mappings: memory.anonymous.observe(&memory.region_layout),
             pages: Default::default(),
             code_epoch: epoch,
-            native_allowed: memory.account.native_allowed(),
         }
     }
 }

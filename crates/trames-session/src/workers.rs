@@ -763,7 +763,7 @@ impl<C: Cpu> Starter<C> {
                             }
                             if let Some(snapshot) = &work.syscalls {
                                 if snapshot.io_signals.cgroup().is_some_and(trames_vfs::CgroupTask::memory_controlled)
-                                    && work.memory.as_ref().is_some_and(|memory| memory.hardware_ranges_enabled()) {
+                                    && work.memory.as_ref().is_some_and(|memory| memory.mm().hardware_ranges_enabled()) {
                                     // A live migration/controller update revokes the
                                     // original mm's coarse exports at its existing
                                     // joined checkpoint before executing new bytes.

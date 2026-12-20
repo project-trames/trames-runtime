@@ -537,7 +537,7 @@ fn sparse_budget_rebind_commits_file_links_only_after_all_charges() {
             assert_eq!(mm.read_array::<1>(BASE + n * p), Ok([9]));
         }
         assert!(mm.pages.is_empty());
-        let old = mm.account.clone();
+        let old = mm.mm.account.clone();
         assert_eq!(mm.set_total_limit(p as usize), Err(MemoryError::Limit));
         assert!(mm.pages.is_empty());
         assert_eq!(old.resident_bytes(), (2 * p) as usize);
@@ -599,7 +599,7 @@ fn sparse_remap_keeps_file_offsets_and_one_cache_link_per_alias() {
         // No access to the moved page before eviction may be required
         // to make the new target visible to reclaim.
         raw[11].owners.invalidate_evicted_cache();
-        assert_eq!(mm.account.targets.take_addresses(), [dest + 7 * p]);
+        assert_eq!(mm.mm.account.targets.take_addresses(), [dest + 7 * p]);
         assert_eq!(mm.read_array::<1>(BASE + 7 * p).unwrap(), [0]);
         assert_eq!(mm.read_array::<1>(dest + 7 * p).unwrap(), [11]);
         assert_eq!(mm.read_array::<1>(dest + 9 * p).unwrap(), [13]);
@@ -639,6 +639,7 @@ fn evicted_linear_extents_refault_with_original_offsets_and_isolate_cow() {
         available: 96 << 20,
     }));
     assert!(mm
+        .mm
         .account
         .total
         .as_ref()
@@ -748,6 +749,7 @@ fn physical_translation_reclaim_requires_low_watermark_and_complete_join() {
     let mut mm = mapped(&cache, true);
     mm.set_total_limit(128 << 20).unwrap();
     assert!(mm
+        .mm
         .account
         .total
         .as_ref()

@@ -1005,6 +1005,7 @@ impl Memory {
             return shared.borrow().memory_pressure(host);
         }
         let total = self
+            .mm
             .account
             .total
             .as_ref()
@@ -1041,6 +1042,7 @@ impl Memory {
     }
     pub(super) fn record_pressure_scan(&self, inspected: u64) {
         if let Some(pressure) = self
+            .mm
             .account
             .total
             .as_ref()
@@ -1051,6 +1053,7 @@ impl Memory {
     }
     pub(super) fn scan_pressure_pages(&self) -> u64 {
         let Some(pressure) = self
+            .mm
             .account
             .total
             .as_ref()

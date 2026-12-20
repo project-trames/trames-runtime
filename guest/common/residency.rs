@@ -15,9 +15,7 @@ use core::{
     ops::{Deref, DerefMut},
     ptr::NonNull,
 };
-use trames_memory::{
-    parallel::View, HardwarePublication, HardwareStorage, HardwareWriteEntry, MemoryError,
-};
+use trames_memory::{HardwarePublication, HardwareStorage, HardwareWriteEntry, MemoryError, Mm};
 use trames_shared::state::Slot;
 
 /// Each branch lives in the descriptor of its own physical table page.
@@ -243,9 +241,9 @@ struct Attached {
     writes: HardwareWriteEntry,
 }
 impl Attached {
-    fn matches(&self, view: &View) -> bool {
-        self.version == view.hardware_generation()
-            && view.hardware_publication_matches(&self.publication)
+    fn matches(&self, mm: &Mm) -> bool {
+        self.version == mm.hardware_generation()
+            && mm.hardware_publication_matches(&self.publication)
     }
     fn resume(&mut self) {
         let generation = self.root.generation();
@@ -272,20 +270,20 @@ impl Attached {
 pub(in super::super) struct Resident(Option<Attached>);
 
 impl Resident {
-    pub(super) fn matches(&self, view: &View) -> bool {
-        self.0.as_ref().is_some_and(|active| active.matches(view))
+    pub(super) fn matches(&self, mm: &Mm) -> bool {
+        self.0.as_ref().is_some_and(|active| active.matches(mm))
     }
 
     /// The caller has reentered the original mm admission. It excludes
     /// root replacement and mapping edits, but permits peer fault installs.
     /// Do not borrow the sparse page-table index on this path.
-    pub(super) fn resume(&mut self, space: &Space, view: &View) -> bool {
+    pub(super) fn resume(&mut self, space: &Space, mm: &Mm) -> bool {
         let Some(active) = &mut self.0 else {
             return false;
         };
         if !core::ptr::eq(active.space.as_ptr(), space)
             || active.incarnation != space.incarnation.load(Acquire)
-            || !active.matches(view)
+            || !active.matches(mm)
         {
             return false;
         }

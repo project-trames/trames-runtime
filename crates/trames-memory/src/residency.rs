@@ -960,13 +960,13 @@ impl Memory {
         if let Some(shared) = &self.shared {
             return shared.borrow().resident_bytes();
         }
-        self.account.resident_bytes()
+        self.mm.account.resident_bytes()
     }
     pub fn peak_resident_bytes(&self) -> usize {
         if let Some(shared) = &self.shared {
             return shared.borrow().peak_resident_bytes();
         }
-        self.account.peak_bytes()
+        self.mm.account.peak_bytes()
     }
     /// Bind a fresh runtime to one aggregate guest budget before workers start.
     pub fn set_total_limit(&mut self, limit: usize) -> Result<(), MemoryError> {
@@ -975,6 +975,7 @@ impl Memory {
         }
         // A resumed session retains its original aggregate quota and PSI OFDs.
         if self
+            .mm
             .account
             .total
             .as_ref()
@@ -987,8 +988,8 @@ impl Memory {
     /// An exec address space joins the old VM's aggregate accounting domain.
     pub fn inherit_total_limit(&mut self, old: &Memory) -> Result<(), MemoryError> {
         let total = match &old.shared {
-            Some(shared) => shared.borrow().account.total.clone(),
-            None => old.account.total.clone(),
+            Some(shared) => shared.borrow().mm.account.total.clone(),
+            None => old.mm.account.total.clone(),
         };
         self.bind_total(total)
     }
@@ -998,7 +999,7 @@ impl Memory {
         }
         // Two equally sized budgets may account different VMs. Conversely,
         // joining the very same aggregate must never reserve this mm twice.
-        if match (&self.account.total, &total) {
+        if match (&self.mm.account.total, &total) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             (None, None) => true,
             _ => false,
@@ -1008,8 +1009,8 @@ impl Memory {
         let account = Account::domain(
             self.limit,
             total,
-            self.account.cgroup_controlled.load(Ordering::Relaxed),
-            self.account.userfault_controlled.load(Ordering::Relaxed),
+            self.mm.account.cgroup_controlled.load(Ordering::Relaxed),
+            self.mm.account.userfault_controlled.load(Ordering::Relaxed),
         );
         let native = account.native_allowed();
         self.rebind(account, native, self.limit)
@@ -1020,21 +1021,22 @@ impl Memory {
         native: bool,
         limit: usize,
     ) -> Result<(), MemoryError> {
-        if self.has_parallel_users() {
+        if self.has_parallel_users() || Arc::get_mut(&mut self.mm).is_none() {
             return Err(MemoryError::InvalidRange);
         }
         // Quiescence alone does not imply publication. Drain the old
         // backend before staging RSS or detaching any mapping. A provider
         // error leaves both the old policy and the unpaid suffix in place.
         self.flush_before_edit()?;
-        let same = Arc::ptr_eq(&account, &self.account);
+        let same = Arc::ptr_eq(&account, &self.mm.account);
         if same && !native && !account.has_native() {
             // A control which only prevents future grants does not touch
             // existing ordinary owners or file links.
             self.parallel_cache = None;
+            self.reset_active_mappings(native);
             return Ok(());
         }
-        let peak = self.account.peak_bytes();
+        let peak = self.mm.account.peak_bytes();
         let mut transaction = Rebind {
             account: &account,
             native,
@@ -1054,6 +1056,7 @@ impl Memory {
 
         // No more fallible work. Only the owner may replace the mm roots.
         self.parallel_cache = None;
+        self.reset_active_mappings(native);
         transaction.publish();
         for (page, charge) in self.frames.iter_mut().flatten().zip(charges) {
             if Arc::ptr_eq(&page.charge, &charge) {
@@ -1074,7 +1077,7 @@ impl Memory {
         }
         self.invalidate_translations();
         account.record_peak(peak);
-        self.account = account;
+        Arc::get_mut(&mut self.mm).expect("joined account").account = account;
         if !same && self.report_cache.get_mut().is_some() {
             // Refresh open /proc and pressure links at publication. A reader
             // holding an existing report need never reopen it to see the RSS.
@@ -1088,10 +1091,10 @@ impl Memory {
         policy_changed: bool,
     ) -> Result<(), MemoryError> {
         if policy_changed {
-            let native = self.account.native_under(limit, None, None);
-            self.rebind(self.account.clone(), native, limit)?;
+            let native = self.mm.account.native_under(limit, None, None);
+            self.rebind(self.mm.account.clone(), native, limit)?;
         }
-        self.account.local.limit.store(limit, Ordering::Relaxed);
+        self.mm.account.local.limit.store(limit, Ordering::Relaxed);
         self.limit = limit;
         Ok(())
     }
@@ -1099,7 +1102,7 @@ impl Memory {
         if let Some(shared) = &self.shared {
             return shared.borrow().cgroup_controlled();
         }
-        self.account.cgroup_controlled.load(Ordering::Relaxed)
+        self.mm.account.cgroup_controlled.load(Ordering::Relaxed)
     }
     /// Change coarse extent admission only after the original mm's Views join.
     /// Populated old native granules keep their bytes and original ownership;
@@ -1116,29 +1119,31 @@ impl Memory {
         userfault: Option<bool>,
     ) -> Result<(), MemoryError> {
         if cgroup
-            .is_none_or(|value| self.account.cgroup_controlled.load(Ordering::Relaxed) == value)
+            .is_none_or(|value| self.mm.account.cgroup_controlled.load(Ordering::Relaxed) == value)
             && userfault.is_none_or(|value| {
-                self.account.userfault_controlled.load(Ordering::Relaxed) == value
+                self.mm.account.userfault_controlled.load(Ordering::Relaxed) == value
             })
         {
             return Ok(());
         }
-        let native = self.account.native_under(self.limit, cgroup, userfault);
-        self.rebind(self.account.clone(), native, self.limit)?;
+        let native = self.mm.account.native_under(self.limit, cgroup, userfault);
+        self.rebind(self.mm.account.clone(), native, self.limit)?;
         if let Some(value) = cgroup {
-            self.account
+            self.mm
+                .account
                 .cgroup_controlled
                 .store(value, Ordering::Relaxed);
         }
         if let Some(value) = userfault {
-            self.account
+            self.mm
+                .account
                 .userfault_controlled
                 .store(value, Ordering::Relaxed);
         }
         Ok(())
     }
     pub(super) fn fork_account(&self) -> Arc<Account> {
-        self.account.fork()
+        self.mm.account.fork()
     }
     /// Advisory quota query only. Independent mms can allocate after this
     /// check; guest task creation must use try_fork's fallible accounting.
@@ -1146,7 +1151,7 @@ impl Memory {
         if let Some(shared) = &self.shared {
             return shared.borrow().can_fork();
         }
-        self.account.total.as_ref().is_none_or(|total| {
+        self.mm.account.total.as_ref().is_none_or(|total| {
             total
                 .used
                 .load(Ordering::Relaxed)
@@ -1309,6 +1314,7 @@ mod tests {
             assert_eq!(child.resident_bytes(), 0);
             assert_eq!(
                 parent
+                    .mm
                     .account
                     .total
                     .as_ref()
@@ -1365,7 +1371,7 @@ mod tests {
                 .unwrap();
                 let epoch = parent.fork_epoch.get();
                 let identity = parent.instruction_identity();
-                let total = parent.account.total.as_ref().unwrap();
+                let total = parent.mm.account.total.as_ref().unwrap();
                 assert_eq!(total.used.load(Ordering::Relaxed), 5 * P);
                 assert!(matches!(parent.try_fork(), Err(MemoryError::Limit)));
                 assert_eq!(total.used.load(Ordering::Relaxed), 5 * P);

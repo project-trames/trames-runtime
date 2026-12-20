@@ -1632,7 +1632,7 @@ mod memory_policy_tests {
         let mut view = memory.parallel_view(&mut registry).unwrap();
         view.enable_hardware();
         assert!(
-            view.hardware_ranges_enabled(),
+            view.mm().hardware_ranges_enabled(),
             "the selected ABI must not disable native anonymous ranges"
         );
         drop(view);
@@ -1665,6 +1665,6 @@ mod memory_policy_tests {
         registry.use_hardware();
         let mut view = memory.parallel_view(&mut registry).unwrap();
         view.enable_hardware();
-        assert!(!view.hardware_ranges_enabled());
+        assert!(!view.mm().hardware_ranges_enabled());
     }
 }

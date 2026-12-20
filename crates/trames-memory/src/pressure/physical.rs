@@ -50,6 +50,7 @@ pub(crate) struct ForkView {
 impl ForkView {
     pub(crate) fn begin(memory: &Memory) -> Result<Option<Self>, MemoryError> {
         let Some(domain) = memory
+            .mm
             .account
             .total
             .as_ref()
@@ -94,7 +95,8 @@ impl ForkView {
 
 impl Memory {
     pub(crate) fn shares_physical_heap(&self) -> bool {
-        self.account
+        self.mm
+            .account
             .total
             .as_ref()
             .and_then(|t| t.pressure.get())
@@ -102,7 +104,8 @@ impl Memory {
     }
 
     pub(crate) fn below_physical_low(&self) -> bool {
-        self.account
+        self.mm
+            .account
             .total
             .as_ref()
             .and_then(|t| t.pressure.get())
@@ -138,7 +141,13 @@ impl Memory {
         if let Some(shared) = &self.shared {
             return shared.borrow().admit_task();
         }
-        if let Some(domain) = self.account.total.as_ref().and_then(|t| t.pressure.get()) {
+        if let Some(domain) = self
+            .mm
+            .account
+            .total
+            .as_ref()
+            .and_then(|t| t.pressure.get())
+        {
             domain.check_growth(true)?;
         }
         Ok(())
@@ -350,7 +359,7 @@ mod tests {
     fn parent_in(domain: &Arc<MemoryPressure>) -> Memory {
         let mut mm = Memory::default();
         mm.set_total_limit(128 << 20).unwrap();
-        let total = mm.account.total.as_ref().unwrap();
+        let total = mm.mm.account.total.as_ref().unwrap();
         assert!(total.pressure.set(domain.clone()).is_ok());
         mm
     }
@@ -478,7 +487,7 @@ mod tests {
         let before = count();
         assert_eq!(before, 1);
         let epoch = mm.fork_epoch.get();
-        let total = mm.account.total.as_ref().unwrap();
+        let total = mm.mm.account.total.as_ref().unwrap();
         let rss = total.used.load(Ordering::Relaxed);
         let zone = domain.physical.as_ref().unwrap();
         let min = domain.watermarks()[0];
@@ -522,7 +531,7 @@ mod tests {
         }
         drop(view);
         mm.commit_parallel().unwrap();
-        let total = mm.account.total.as_ref().unwrap();
+        let total = mm.mm.account.total.as_ref().unwrap();
         let zone = domain.physical.as_ref().unwrap();
         let epoch = mm.fork_epoch.get();
         let store = mm

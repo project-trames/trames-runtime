@@ -11,7 +11,7 @@ pub use edit::{MappingRead, Remap};
 #[cfg(test)]
 mod exclusive;
 mod hardware;
-pub use hardware::{HardwareAdmission, HardwareMappingReset};
+pub use hardware::HardwareAdmission;
 #[cfg(test)]
 mod layout_tests;
 mod mapping;
@@ -540,16 +540,12 @@ fn direct_matches(page: &Page, frame: &Frame) -> bool {
 use trames_execution::memory::dirty::DirtyPages;
 
 pub(super) struct Snapshot {
-    hardware_publication: (u64, u64),
     va_limit: u64,
     userfaults: Option<Arc<userfault::Faults>>,
-    account: Arc<Account>,
     locks: locking::Locks,
     pub(super) anonymous: anonymous::Anonymous,
     interpreter: Option<Box<operands::Interpreter>>,
     hardware_cow: bool,
-    hardware_generation: u64,
-    hardware_changes: trames_execution::memory::revocation::HardwareHistory,
     dynamic_code: bool,
     dynamic_code_pages: usize,
     external_code: bool,
@@ -1032,6 +1028,9 @@ impl Memory {
         if !self.parallel_views_quiescent() {
             return Err(MemoryError::BackingIo(95));
         }
+        // The original address space can prepare and reconcile an
+        // installed hardware root without any execution projection.
+        self.prepare_mappings();
         // No live views. Discard any software projection inherited from a
         // standalone embedding before canonical storage can move to RAM.
         self.mmu = None;

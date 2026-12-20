@@ -472,7 +472,7 @@ fn persistent_writable_fastmem_renews_once_per_join_without_remapping() {
         }
         let address = loan.base().unwrap() + 0x20000;
         let now = (
-            view.hardware_generation(),
+            view.mm().hardware_generation(),
             view.fastmem_write_round(),
             address,
         );

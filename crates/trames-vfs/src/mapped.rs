@@ -3406,7 +3406,7 @@ mod tests {
         memory.prepare_hardware().unwrap();
         let mut view = memory.parallel_view(&mut registry).unwrap();
         view.enable_hardware();
-        let original = view.hardware_generation();
+        let original = view.mm().hardware_generation();
         assert_eq!(view.read_array::<1>(0x10000).unwrap(), [0]);
         drop(view);
         for value in 1..=8u8 {
@@ -3414,7 +3414,7 @@ mod tests {
             let mut view = memory.parallel_view(&mut registry).unwrap();
             view.enable_hardware();
             assert_eq!(
-                view.hardware_generation(),
+                view.mm().hardware_generation(),
                 original,
                 "content publication cannot rebuild translations"
             );
@@ -3425,7 +3425,7 @@ mod tests {
         assert_eq!(registry.metrics.backing_page_checks, 0);
         v.truncate_fd(fd, 0).unwrap();
         let view = memory.parallel_view(&mut registry).unwrap();
-        assert_ne!(view.hardware_generation(), original);
+        assert_ne!(view.mm().hardware_generation(), original);
         assert!(matches!(
             view.read_array::<1>(0x10000),
             Err(MemoryError::Bus(_))

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Hardware aliases retain the same region, atomic and dirty-byte protocol.
 use super::*;
-use trames_execution::memory::changes::TableRefresh;
 
 /// One resolved fault. Publish write membership before exposing the new leaf.
 pub struct HardwareAdmission {
@@ -9,8 +8,6 @@ pub struct HardwareAdmission {
     pub info: HardwarePageInfo,
     pub write: Option<crate::HardwareWriteFrame>,
 }
-
-pub use trames_execution::memory::revocation::HardwareMappingReset;
 
 /// One fault or observation. Materialized pages carry provider, COW and
 /// shared write state. An anonymous PTE needs only the original resident
@@ -164,25 +161,10 @@ impl View {
                 .unregister(&active.actor);
         }
     }
-    /// Hardware translations depend only on mapping and COW identity.
-    pub fn hardware_generation(&self) -> u64 {
-        self.snapshot
-            .hardware_generation
-            .max(self.snapshot.account.cow_epoch())
-    }
     /// A software fastmem grant must rearm its writable loans after a join.
     /// The hardware translation path has no use for this counter.
     pub fn fastmem_write_round(&self) -> u64 {
         self.snapshot.dirty_pages.grant_round()
-    }
-    /// Identity of frame publication words/allocation-epoch owners. Joined
-    /// data commits retain it; frame membership edits advance its generation.
-    /// Structural/COW mapping validation remains independent.
-    pub fn hardware_publication(&self) -> crate::HardwarePublication {
-        crate::HardwarePublication(self.snapshot.hardware_publication)
-    }
-    pub fn hardware_publication_matches(&self, token: &crate::HardwarePublication) -> bool {
-        token.0 == self.snapshot.hardware_publication
     }
     /// Next mapped metadata interval, without materializing bytes or querying
     /// each page in an unmapped hole. Pure PROT_NONE reservations have no frame.
@@ -207,85 +189,6 @@ impl View {
             stop += PAGE_SIZE;
         }
         Some(lo..stop.min(end))
-    }
-    /// Deltas after a previously observed mapping token. None means history
-    /// expired or a full snapshot replacement: revalidate the cached mappings.
-    pub fn hardware_mapping_changes(&self, since: u64) -> Option<impl Iterator<Item = u64> + '_> {
-        Some(
-            self.hardware_mapping_ranges(since)?
-                .flat_map(|range| range.step_by(PAGE_SIZE as usize)),
-        )
-    }
-    /// Bounded interval journal for hardware backends. Intersect with cached
-    /// mappings rather than enumerating untouched pages in a large changed VMA.
-    /// Intervals from different updates can overlap or arrive out of order.
-    pub fn hardware_mapping_ranges(
-        &self,
-        since: u64,
-    ) -> Option<impl Iterator<Item = core::ops::Range<u64>> + Clone + '_> {
-        self.hardware_mapping_delta(since).ok()
-    }
-    /// Joined backends reconcile PTEs and writable tokens against one union.
-    /// Root slots stay stable across vector compaction. A replaced publication
-    /// domain, lost history or COW needs full revalidation of both indexes.
-    pub fn hardware_sync_ranges(
-        &self,
-        since: u64,
-        publication_domain: u64,
-    ) -> Option<Vec<core::ops::Range<u64>>> {
-        self.joined_ranges(since, publication_domain).ok()
-    }
-
-    fn joined_ranges(
-        &self,
-        since: u64,
-        publication_domain: u64,
-    ) -> Result<Vec<core::ops::Range<u64>>, HardwareMappingReset> {
-        if since == u64::MAX || publication_domain != self.snapshot.hardware_publication.0 {
-            return Err(HardwareMappingReset::Snapshot);
-        }
-        let mut ranges: Vec<_> = self.hardware_mapping_delta(since)?.collect();
-        super::snapshot::merge_ranges(&mut ranges);
-        Ok(ranges)
-    }
-
-    /// Only the installed execution state receives joined edits. A replaced
-    /// root, a different observer, COW or a change of block eligibility
-    /// cannot rely on that table's local edit history.
-    pub fn hardware_table_refresh<T: crate::ExecutionState>(
-        &self,
-        owner: &T,
-        since: u64,
-        publication_domain: u64,
-        ranges_enabled: bool,
-    ) -> TableRefresh {
-        if ranges_enabled != self.hardware_ranges_enabled()
-            || !self.mm().uses_execution_state(owner)
-        {
-            return TableRefresh::All;
-        }
-        match self.joined_ranges(since, publication_domain) {
-            Ok(ranges) => TableRefresh::Ranges(ranges),
-            Err(HardwareMappingReset::HistoryExpired | HardwareMappingReset::OversizedChange)
-                if since < self.snapshot.hardware_generation =>
-            {
-                TableRefresh::Expired { since }
-            }
-            Err(_) => TableRefresh::All,
-        }
-    }
-    /// Same journal lookup with a reason for full revalidation. Backends can
-    /// attribute an existing fallback without another scan or guest query.
-    pub fn hardware_mapping_delta(
-        &self,
-        since: u64,
-    ) -> Result<impl Iterator<Item = core::ops::Range<u64>> + Clone + '_, HardwareMappingReset>
-    {
-        self.snapshot.hardware_changes.delta(
-            since,
-            self.snapshot.hardware_generation,
-            self.snapshot.account.cow_epoch(),
-        )
     }
     /// Test a table span without constructing the whole first contiguous run.
     /// No bytes are populated, charged, or exported.
@@ -727,12 +630,6 @@ impl View {
             frame.bytes.code_epoch.fetch_add(1, Ordering::Release);
         }
     }
-    /// Immutable admission hint: bounded policies do no speculative range work
-    /// on their existing 4KiB fault path.
-    #[inline]
-    pub fn hardware_ranges_enabled(&self) -> bool {
-        self.snapshot.anonymous.native_allowed
-    }
     /// Bind one untouched uniform anonymous chunk without creating its page
     /// graph or touching its bytes. Unlimited host-managed accounting can admit
     /// it, including cgroups without a finite ancestor limit. A returned extent
@@ -778,7 +675,7 @@ impl View {
     /// optional hardware block leaf. This creates/touches no guest page and
     /// refuses bounded, userfault, cgroup and post-admission COW obligations.
     pub fn hardware_block_range(&self, address: u64) -> Option<Arc<dyn crate::HardwareRange>> {
-        if !self.hardware_mode || !self.hardware_ranges_enabled() {
+        if !self.hardware_mode || !self.mm().hardware_ranges_enabled() {
             return None;
         }
         let len = crate::HARDWARE_MAPPING_CHUNK_SIZE;
@@ -1044,7 +941,7 @@ impl View {
                 .is_some_and(|page| page.owns_private_storage());
         // SAFETY: the installer owns the mapping read scope until PTE
         // publication. The original SharedPage guards every byte actor.
-        let storage = if self.hardware_ranges_enabled() {
+        let storage = if self.mm().hardware_ranges_enabled() {
             unsafe {
                 page.export_hardware_with_mapping(
                     |bytes| {

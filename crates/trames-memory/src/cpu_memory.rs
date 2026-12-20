@@ -989,7 +989,7 @@ impl Memory {
             let storage = crate::SharedPage::from_owned(owned, None);
             self.frames[frame].as_mut().unwrap().bytes =
                 alloc::sync::Arc::new(crate::mmu::PageBytes::Concurrent(storage));
-            if self.parallel_cache.is_some() {
+            if self.parallel_cache.is_some() || self.mm.tracking_mappings() {
                 self.parallel_mappings.insert(base);
             }
             self.revision = self.revision.wrapping_add(1);
@@ -1253,7 +1253,7 @@ impl CpuMemory for Memory {
             .is_some_and(|(_, end)| address < end)
     }
     fn async_faults_possible(&self) -> bool {
-        self.account.copy_may_wait()
+        self.mm.account.copy_may_wait()
             || self
                 .shared
                 .as_ref()

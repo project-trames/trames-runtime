@@ -222,7 +222,7 @@ impl Executor {
         let vm = &self.vm;
         // Range admission precedes single-page materialization: otherwise check
         // would populate a 4KiB backing and permanently defeat 2MiB eligibility.
-        if memory.hardware_ranges_enabled() && !matches!(access, Access::Execute) {
+        if memory.mm().hardware_ranges_enabled() && !matches!(access, Access::Execute) {
             if let Some(range) = unsafe { memory.export_hardware_range(va, || vm.range()) }
                 .map_err(|error| Self::memory(pc, error))?
             {

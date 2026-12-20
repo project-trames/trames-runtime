@@ -156,7 +156,7 @@ impl Memory {
         }
         let anonymous = self.anonymous.try_fork(&account, view.as_ref())?;
         let mut cloned = Self {
-            mm: try_arc(Mm::new(identity))?,
+            mm: try_arc(Mm::new(identity, account))?,
             va_limit: self.va_limit,
             max_map_count: self.max_map_count.clone(),
             userfaults: None,
@@ -173,7 +173,6 @@ impl Memory {
             frames,
             free_frames,
             limit: self.limit,
-            account,
             report_cache: RefCell::new(None),
             region_layout: Arc::new(trames_shared::state::SingleWriter::new(
                 self.region_layout.read().clone(),
@@ -253,7 +252,7 @@ impl Memory {
                 let resident = source.store.get(base);
                 let (bytes, pending) = resident.prepare_share()?;
                 let charge =
-                    inherit_charge(&resident.charge, &cloned.account, true, &mut cow_parents)?;
+                    inherit_charge(&resident.charge, &cloned.mm.account, true, &mut cow_parents)?;
                 if let Some(parent) = pending {
                     owners.try_push(parent)?;
                 }
@@ -265,7 +264,7 @@ impl Memory {
                 // Explicit file descriptors and isolated copies retain
                 // their original provider/immutable storage contract.
                 let owner = self.sparse_descriptor(base)?;
-                let page = inherit(&owner.page, &cloned.account, retained, &mut cow_parents)?;
+                let page = inherit(&owner.page, &cloned.mm.account, retained, &mut cow_parents)?;
                 if !retained {
                     if let Some(parent) = owner.into_pending() {
                         owners.try_push(parent)?;
@@ -296,7 +295,7 @@ impl Memory {
             for charge in cow_parents {
                 charge.commit_fork();
             }
-            self.account.publish_cow();
+            self.mm.account.publish_cow();
         }
         if retained {
             self.invalidate_translations();

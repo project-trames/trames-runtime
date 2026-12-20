@@ -553,12 +553,7 @@ impl Memory {
         {
             self.project_fork_shares();
         }
-        if !self.has_parallel_users()
-            && (!self.anonymous_retired.is_empty()
-                || self.has_backings
-                    && self.private_invalidation_revision
-                        != backing::private_invalidation_revision())
-        {
+        if !self.has_parallel_users() && self.mapping_retirements_pending() {
             self.reclaim_unused();
         }
         // A resumed runtime can construct a new coordinator registry. Cached
@@ -645,7 +640,13 @@ impl Memory {
             Arc::strong_count(&cache.snapshot) == 1
                 && Arc::strong_count(&cache.snapshot.dirty_pages) == 2
         }) {
-            return self.update_parallel_snapshot(registry, backing_revision, publication);
+            let view = self.update_parallel_snapshot(registry, backing_revision, publication);
+            if view.is_none() {
+                // The failed provider may have consumed the staged slot set.
+                // No later standalone install may accept the previous root.
+                self.reset_active_mappings(self.mm.hardware_ranges_enabled());
+            }
+            return view;
         }
         // Unknown mutable backings retain the existing serial path.
         if self.frames.iter().flatten().any(|p| {
@@ -668,6 +669,12 @@ impl Memory {
                 u64::from(cache.snapshot.code_revision != self.code_revision);
         }
         let can_refault = registry.hardware_cow && self.memory_report().supports_reads();
+        // A complete admission may replace provider or slot identities.
+        // Revoke previous grants even if a later admission fails.
+        if registry.hardware || self.mm.tracking_mappings() {
+            let enabled = self.mm.account.native_allowed();
+            Mm::reset_mappings(&mut self.mm, enabled);
+        }
         let old = self.parallel_cache.take();
         let mut frames = crate::slots::Sparse::new();
         let source = self.pages.clone();
@@ -697,21 +704,16 @@ impl Memory {
             frames.insert(root_frame, frame).ok()?;
         }
         let dynamic_code_pages = frames.iter().filter(|frame| frame.dynamic_code).count();
-        let hardware_generation = new_backing_identity();
         let anonymous = anonymous::Anonymous::freeze(self, registry.code_epoch.clone());
         let anonymous_executable = self.anonymous.executable();
         let mut snapshot = Snapshot {
-            hardware_publication: (crate::new_backing_identity(), 0),
             va_limit: self.va_limit(),
             translations: Default::default(),
             interpreter: registry
                 .interpreter_pool()
                 .map(|pool| operands::Interpreter::new(pool, self.identity)),
-            account: self.account.clone(),
             anonymous,
             hardware_cow: registry.hardware_cow,
-            hardware_generation,
-            hardware_changes: Default::default(),
             dynamic_code: dynamic_code_pages != 0 || anonymous_executable,
             dynamic_code_pages,
             external_code: self.has_external_code,

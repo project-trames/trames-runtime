@@ -60,6 +60,10 @@ fn incrementer() -> impl FnMut(&mut trames_memory::parallel::View, u64) -> Slice
 
 #[test]
 #[cfg_attr(target_os = "linux", ignore = "requires native KVM")]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "requires signed HVF runner (tests/native/hvf-remap.py)"
+)]
 fn moving_two_populated_leaves_keeps_only_the_new_translation() {
     let mut memory = memory_with_increment();
     const BASE: u64 = 1 << 32;
@@ -135,6 +139,10 @@ fn moving_two_populated_leaves_keeps_only_the_new_translation() {
 
 #[test]
 #[cfg_attr(target_os = "linux", ignore = "requires native KVM")]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "requires signed HVF runner (tests/native/hvf-remap.py)"
+)]
 fn later_protection_edit_cannot_mask_cow_on_a_retained_writable_translation() {
     use std::sync::Arc;
     use trames_memory::{CgroupMemoryTarget, MemoryCgroup};
@@ -161,13 +169,13 @@ fn later_protection_edit_cannot_mask_cow_on_a_retained_writable_translation() {
         increment(&mut view, WORD),
         SliceOutcome::Syscall { .. }
     ));
-    let before = view.hardware_generation();
-    let domain = view.hardware_publication().identity().0;
+    let before = view.mm().hardware_generation();
+    let domain = view.mm().hardware_publication().identity().0;
     // A retained parent has no ordinary fork_epoch rebuild. This CPU still
     // has its writable PTE. A later unrelated delta cannot validate that PTE.
     let child = memory.try_fork().unwrap();
     assert_eq!(child.read_u64(WORD), Ok(1));
-    assert_ne!(before, view.hardware_generation());
+    assert_ne!(before, view.mm().hardware_generation());
     drop(view);
     memory.commit_parallel().unwrap();
     memory.protect(OTHER, PAGE, Permissions::R).unwrap();
@@ -175,10 +183,10 @@ fn later_protection_edit_cannot_mask_cow_on_a_retained_writable_translation() {
     Cpu::prepare_hardware_memory(&mut memory, &mut registry).unwrap();
     let mut view = memory.parallel_view(&mut registry).unwrap();
     Cpu::prepare_hardware_view(&mut view);
-    assert_eq!(view.hardware_publication().identity().0, domain);
+    assert_eq!(view.mm().hardware_publication().identity().0, domain);
     assert!(matches!(
-        view.hardware_mapping_delta(before),
-        Err(trames_memory::parallel::HardwareMappingReset::Cow)
+        view.mm().hardware_mapping_delta(before),
+        Err(trames_memory::HardwareMappingReset::Cow)
     ));
     let denied = increment(&mut view, WORD);
     assert!(

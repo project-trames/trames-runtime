@@ -776,7 +776,7 @@ impl Executor {
                 if chunk.satisfies(va, access) {
                     return Ok(Map::Present);
                 }
-                if access != Access::Execute && memory.hardware_ranges_enabled() {
+                if access != Access::Execute && memory.mm().hardware_ranges_enabled() {
                     if let Some(range) =
                         unsafe { memory.export_hardware_range(va, || self.vm.range()) }?
                     {

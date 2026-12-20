@@ -170,13 +170,13 @@ impl Arena {
             self.sync_calls += 1;
             self.checked_pages = 0;
         }
-        let generation = view.hardware_generation();
+        let generation = view.mm().hardware_generation();
         let writes = view.fastmem_write_round();
         let now = Version {
             mm: view.instruction_identity().0,
             generation,
             writes,
-            publication: view.hardware_publication().identity(),
+            publication: view.mm().hardware_publication().identity(),
         };
         if self.version == Some(now) {
             return;
@@ -188,6 +188,7 @@ impl Arena {
             } else if old.generation != now.generation || old.publication != now.publication {
                 let granule = trames_memory::host_mapping_granule() as u64;
                 let ranges = view
+                    .mm()
                     .hardware_sync_ranges(old.generation, old.publication.0)
                     .map(|ranges| {
                         trames_execution::memory::changes::MappingChanges::aligned(

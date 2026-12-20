@@ -12,7 +12,7 @@ use std::sync::{
 
 use trames_memory::{
     parallel::{Registry, View},
-    ExecutionState, HardwareStorage, HardwareWriteFrame, HardwareWrites, Memory, MemoryError,
+    ExecutionState, HardwareStorage, HardwareWriteFrame, HardwareWrites, Memory, MemoryError, Mm,
     TlbDomain, TlbInterrupt,
 };
 
@@ -101,25 +101,25 @@ impl<V: Transport> SharedSpace<V> {
         self.poisoned.store(true, Release);
         let _ = self.tlb.request_peers(None, u64::MAX);
     }
-    fn current(&self, memory: &View) -> bool {
-        let publication = memory.hardware_publication().identity();
-        self.version.load(Acquire) == memory.hardware_generation()
+    fn current(&self, mm: &Mm) -> bool {
+        let publication = mm.hardware_publication().identity();
+        self.version.load(Acquire) == mm.hardware_generation()
             && self.publication[0].load(Relaxed) == publication.0
             && self.publication[1].load(Relaxed) == publication.1
-            && self.ranges_enabled.load(Relaxed) == memory.hardware_ranges_enabled()
+            && self.ranges_enabled.load(Relaxed) == mm.hardware_ranges_enabled()
     }
     pub fn ensure_prepared(&self, memory: &View) -> Result<(), V::Error> {
         self.check()?;
-        if self.current(memory) {
+        if self.current(memory.mm()) {
             return Ok(());
         }
         let _prepare = self.prepared.lock();
-        if self.current(memory) {
+        if self.current(memory.mm()) {
             return Ok(());
         }
         let finish_sample = V::begin_sync();
         let since = self.version();
-        let refresh = memory.hardware_table_refresh(
+        let refresh = memory.mm().hardware_table_refresh(
             self,
             since,
             self.publication[0].load(Relaxed),
@@ -163,12 +163,13 @@ impl<V: Transport> SharedSpace<V> {
         // preentry barriers for dormant roots as well; only hardware walker
         // acknowledgement authorizes BBM make and physical/control retirement.
         self.complete(self.tables.generation())?;
-        let publication = memory.hardware_publication().identity();
+        let publication = memory.mm().hardware_publication().identity();
         self.publication[0].store(publication.0, Relaxed);
         self.publication[1].store(publication.1, Relaxed);
         self.ranges_enabled
-            .store(memory.hardware_ranges_enabled(), Relaxed);
-        self.version.store(memory.hardware_generation(), Release);
+            .store(memory.mm().hardware_ranges_enabled(), Relaxed);
+        self.version
+            .store(memory.mm().hardware_generation(), Release);
         finish_sample();
         Ok(())
     }
