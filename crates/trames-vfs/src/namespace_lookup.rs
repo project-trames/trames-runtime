@@ -149,12 +149,11 @@ impl Vfs {
         drop(fs);
         drop(parent_times);
         self.notification_link(&path, &node, true);
-        self.notification_entry(
-            &path,
-            inotify::CREATE,
-            0,
-            matches!(node.borrow().content, Content::Directory),
-        );
+        // Resolving the notification parent takes a filesystem read guard.
+        // Release the inode guard first: overlay publication holds the
+        // backing filesystem for writing before updating individual inodes.
+        let directory = matches!(node.borrow().content, Content::Directory);
+        self.notification_entry(&path, inotify::CREATE, 0, directory);
         Ok(node)
     }
     pub(super) fn node<P: PathArg + ?Sized>(&self, path: &P) -> Result<NodeRef> {

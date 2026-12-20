@@ -934,13 +934,26 @@ impl Overlay {
             };
             paths.insert(key(p), published);
         }
+        // Only changed dentries can affect link counts or orphan state.
+        // Never write-lock unrelated inodes in the backing filesystem.
+        // Count aliases across the entire store, including outside upper.
         let mut all = BTreeMap::new();
-        for n in old_paths.values().chain(paths.values()) {
-            all.insert(pointer(n), (n.clone(), n.borrow().links));
+        for (path, n) in old_paths.iter() {
+            if below(path, &root) && !paths.get(path).is_some_and(|new| Arc::ptr_eq(n, new)) {
+                all.insert(pointer(n), (n.clone(), n.borrow().links));
+            }
+        }
+        for (path, n) in paths.iter() {
+            if below(path, &root) && !old_paths.get(path).is_some_and(|old| Arc::ptr_eq(n, old)) {
+                all.insert(pointer(n), (n.clone(), n.borrow().links));
+            }
         }
         let mut counts = BTreeMap::<usize, u32>::new();
         for n in paths.values() {
-            *counts.entry(pointer(n)).or_default() += 1;
+            let id = pointer(n);
+            if all.contains_key(&id) {
+                *counts.entry(id).or_default() += 1;
+            }
         }
         for (id, (n, _)) in &all {
             n.borrow_mut().links = counts.get(id).copied().unwrap_or(0);
@@ -1708,6 +1721,37 @@ mod tests {
         metadata.join().unwrap();
         completed.unwrap();
     }
+    #[test]
+    fn checkpoint_does_not_write_lock_an_unrelated_backing_inode() {
+        use core::time::Duration;
+        let mut v = Vfs::default();
+        dirs(&mut v);
+        write(&mut v, b"/other/unrelated", b"elsewhere");
+        write(&mut v, b"/lower/file", b"lower");
+        mount(&mut v);
+        let other = v.fs.borrow().paths[b"/other/unrelated".as_slice()].clone();
+        let guard = other.borrow();
+        let work = v.path_queries().namespace_work(NamespaceCall::Rename {
+            oldfd: AT_FDCWD,
+            old: b"/merged/file".to_vec(),
+            newfd: AT_FDCWD,
+            new: b"/merged/next".to_vec(),
+            flags: 0,
+        });
+        let (done, finish) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            assert!(matches!(
+                work.run(),
+                FileOutcome::Complete(FileReply { result: Ok(_), .. })
+            ));
+            done.send(()).unwrap();
+        });
+        let result = finish.recv_timeout(Duration::from_secs(5));
+        drop(guard);
+        result.unwrap();
+        writer.join().unwrap();
+    }
+
     #[test]
     fn overlay_rename_checkpoint_and_directory_stat_share_one_lock_order() {
         use core::time::Duration;
