@@ -223,7 +223,7 @@ fn byte_borrow_revokes_cached_stage_two_and_wakes_without_polling() {
     storage.begin_host_access();
     let worker = std::thread::spawn(move || {
         let mut worker = Engine::default();
-        let result = cpu.run_parallel(&mut worker, &mut view, u64::MAX);
+        let result = cpu.run_scheduled(&mut worker, &mut view, None, false);
         assert!(matches!(result, SliceOutcome::Yield { .. }), "{result:?}");
         let wait = Cpu::take_hardware_wait(&mut worker)
             .expect("lease must return its execution slot with a wait");
@@ -241,7 +241,7 @@ fn byte_borrow_revokes_cached_stage_two_and_wakes_without_polling() {
     assert!(wait.ready());
     let start = std::time::Instant::now();
     loop {
-        match cpu.run_parallel(&mut engine, &mut view, u64::MAX) {
+        match cpu.run_scheduled(&mut engine, &mut view, None, false) {
             SliceOutcome::Syscall { .. } => break,
             SliceOutcome::Yield { .. } if start.elapsed() < std::time::Duration::from_secs(3) => {}
             other => panic!("resume after lease: {other:?}"),
@@ -402,12 +402,12 @@ fn duplicate_fd_aliases_share_revoke_counts_and_neighbor_pages_stay_live() {
     a.end_host_access();
     // The neighbor is independently accessible while the first 4KiB page is borrowed.
     assert!(matches!(
-        cpu.run_parallel(&mut engine, &mut view, u64::MAX),
+        cpu.run_scheduled(&mut engine, &mut view, None, false),
         SliceOutcome::Syscall { .. }
     ));
     cpu.set_x(10, DATA);
     assert!(matches!(
-        cpu.run_parallel(&mut engine, &mut view, u64::MAX),
+        cpu.run_scheduled(&mut engine, &mut view, None, false),
         SliceOutcome::Yield { .. }
     ));
     let wait = Cpu::take_hardware_wait(&mut engine).unwrap();
@@ -416,7 +416,7 @@ fn duplicate_fd_aliases_share_revoke_counts_and_neighbor_pages_stay_live() {
     assert!(wait.ready());
     let begin = std::time::Instant::now();
     loop {
-        match cpu.run_parallel(&mut engine, &mut view, u64::MAX) {
+        match cpu.run_scheduled(&mut engine, &mut view, None, false) {
             SliceOutcome::Syscall { .. } => break,
             SliceOutcome::Yield { .. } if begin.elapsed() < std::time::Duration::from_secs(2) => {}
             other => panic!("fd alias resume: {other:?}"),
@@ -498,7 +498,7 @@ fn retained_writes_republish_after_join_and_follow_original_address_space() {
         for _ in 0..3 {
             let start = std::time::Instant::now();
             loop {
-                match first.run_parallel(&mut engine, &mut view, u64::MAX) {
+                match first.run_scheduled(&mut engine, &mut view, None, false) {
                     SliceOutcome::Syscall { .. } => break,
                     SliceOutcome::Yield { .. } if start.elapsed().as_secs() < 3 => {}
                     other => panic!("shared write: {other:?}"),

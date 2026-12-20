@@ -15,7 +15,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use trames_engine::{Cpu, DecodeStats, SliceControl};
 use trames_memory::{
-    parallel::{MappingRead, Registry, View},
+    parallel::{Registry, View},
     Memory, MemoryError,
 };
 
@@ -150,44 +150,59 @@ impl Timer {
 pub struct User(pub(crate) State, pub(crate) bool);
 #[path = "address_space.rs"]
 mod address_space;
-use address_space::Active;
+use address_space::{Active, Resident};
 pub(crate) use address_space::{Space, Tables};
 
-// The worker owns an installed root only between immediate returns of
-// the same assignment. No reference into the job, View or stack survives
-// an entry. The ordinary dispatcher still sees the complete user state.
+// The execution permit ends with the assignment. A separate CPU-local
+// pin can keep a validated translation across handoffs. Fields drop in
+// order: relinquish user access before retiring the final hardware root.
 #[derive(Default)]
 pub struct Engine {
     timer: Timer,
     active: Option<Active>,
+    resident: Resident,
 }
 
 impl User {
     fn enter(&mut self, view: &mut View, engine: &mut Engine) -> Result<SliceOutcome, MemoryError> {
-        if !engine.active.as_ref().is_some_and(|a| a.matches(view)) {
+        if !engine
+            .active
+            .as_ref()
+            .is_some_and(|a| a.matches(view, &engine.resident))
+        {
             engine.active = None;
-            engine.active = Some(Active::install(view, self.0.program_counter())?);
+            engine.active = Some(Active::install(
+                view,
+                self.0.program_counter(),
+                &mut engine.resident,
+            )?);
         } else {
             #[cfg(session_write_probe)]
             session::local().returns.fetch_add(1, Relaxed);
         }
-        let active = engine.active.as_mut().unwrap();
-        let view = active.lease.read(view);
-        // Cross-mm observers and executable aliases still require their
-        // ordinary entry publication even with an unchanged local root.
-        active.space.publish(&view, self.0.program_counter())?;
+        let space = engine.active.as_ref().unwrap().space();
+        if !engine.resident.try_publish() {
+            let pc = self.0.program_counter();
+            view.try_with_mapping_read(|read| space.publish_explicit(read, pc))
+                .map_err(|wait| wait.fault(pc))??;
+        }
         session::entered();
-        self.execute(&view, &active.space, &mut engine.timer)
+        self.execute(view, space, &mut engine.timer)
     }
     // The original Session checks the complete executable stub before
     // resolving authority. Consume the trap before changing signal state.
     pub(crate) fn media_call(
         state: &State,
-        view: &MappingRead<'_>,
+        view: &mut View,
     ) -> Result<Option<SliceOutcome>, MemoryError> {
         let (module, function) = arch::media_selectors(state);
         let pc = state.program_counter();
-        if module == trames_vulkan::PROFILE && function == 1 && arch::media_slot(view, pc)? {
+        if module == trames_vulkan::PROFILE
+            && function == 1
+            && view
+                .try_with_mapping_read(|read| arch::media_slot(read, pc))
+                .map_err(|wait| wait.fault(pc))??
+        {
             return Ok(Some(SliceOutcome::NativeCall {
                 instructions: 0,
                 pc,
@@ -214,8 +229,11 @@ fn preempt_ipi(cpu: usize) {
 
 impl Cpu<Abi> for User {
     type Engine = Engine;
+    type Options = ();
     const MAPPING_IPI: Option<fn(usize)> = if CPUS == 1 { None } else { Some(mapping_ipi) };
-    const PREEMPT_IPI: Option<fn(usize)> = if CPUS == 1 { None } else { Some(preempt_ipi) };
+    const PREEMPTION: trames_engine::Preemption = trames_engine::Preemption::LocalTimer {
+        kick: if CPUS == 1 { None } else { Some(preempt_ipi) },
+    };
     fn bind_worker_pending(engine: &mut Engine, pending: &Arc<AtomicBool>) {
         engine.timer.pending = Some(pending.clone());
     }
@@ -333,7 +351,7 @@ impl Cpu<Abi> for User {
     ) -> SliceOutcome {
         loop {
             let outcome = self.run_inner(engine, view, precise, control);
-            // A timer yield has already detached the root before renew()
+            // A timer yield has released its mapping permit before renew()
             // consults the scheduler. A syscall instead returns to the
             // regular worker with complete registers and no View borrow.
             if precise
@@ -384,7 +402,7 @@ impl User {
         {
             self.damage_vector();
         }
-        // Only a synchronous syscall may reuse the root. The worker
+        // Only a synchronous syscall may keep its permit. The worker
         // always calls finish_execution before a checkpoint, blocked IO,
         // exit or migration, including failed or interrupted dispatch.
         if !engine.timer.assigned {

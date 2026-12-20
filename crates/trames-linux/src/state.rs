@@ -3,6 +3,7 @@ use super::{errno, io_errno, OutputFd, SyscallOutcome, MAX_WRITE};
 use crate::LinuxMemoryAbi;
 use trames_execution::memory::mapping;
 use trames_execution::{Aarch64Abi, Registers};
+use trames_memory::{parallel::AnonymousEdit, MappingProgress};
 use trames_memory::{
     Access, CpuMemory, Memory, MemoryError, Permissions, UserMemoryAccess, ADDRESS_LIMIT, PAGE_SIZE,
 };
@@ -44,6 +45,17 @@ struct PendingMmap {
     )>,
 }
 impl MmapPlan {
+    fn anonymous_edit(&self) -> AnonymousEdit {
+        let replace = self.flags & 0x10 != 0;
+        if self.reservation {
+            AnonymousEdit::Reserve { replace }
+        } else {
+            AnonymousEdit::Map {
+                permissions: self.permissions,
+                replace,
+            }
+        }
+    }
     pub fn layout(&self) -> Option<&alloc::sync::Arc<trames_memory::layout::Layout>> {
         self.layout.as_ref()
     }
@@ -1090,48 +1102,81 @@ impl Linux {
         self.brk_for::<Aarch64Abi>(address, memory)
     }
     pub(crate) fn brk_for<A: LinuxMemoryAbi>(&mut self, address: u64, memory: &mut Memory) -> u64 {
+        match self.change_brk::<A>(address, memory, false) {
+            Some(MappingProgress::Committed {
+                value,
+                completion: None,
+            }) => value,
+            _ => unreachable!("joined program break has exclusive custody"),
+        }
+    }
+    pub(crate) fn change_brk<A: LinuxMemoryAbi>(
+        &mut self,
+        address: u64,
+        memory: &mut Memory,
+        live: bool,
+    ) -> Option<MappingProgress<u64>> {
         let current = self.heap.current();
+        let unchanged = || Some(MappingProgress::ready(current));
         if address == 0 || address < self.heap.base() || address >= A::ADDRESS_LIMIT {
-            return current;
+            return unchanged();
         }
         let Some(new_end) = address
             .checked_add(PAGE_SIZE - 1)
             .map(|n| n & !(PAGE_SIZE - 1))
         else {
-            return current;
+            return unchanged();
         };
         if address > current
             && address.saturating_sub(self.heap.base()) > self.vfs.memory_resource_limits().data()
         {
-            return current;
+            return unchanged();
         }
         let old_end = (current + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-        if new_end > old_end
-            && !memory.admits_growth(
-                self.vfs.memory_resource_limits().address_space(),
-                new_end - old_end,
-                None,
-            )
-        {
-            return current;
+        if old_end == new_end {
+            self.heap.set_current(address);
+            return Some(MappingProgress::ready(address));
         }
-        if new_end > old_end {
+        let (start, len, edit, lock) = if new_end > old_end {
             let len = new_end - old_end;
+            if !memory.admits_growth(self.vfs.memory_resource_limits().address_space(), len, None) {
+                return unchanged();
+            }
             let Ok(lock) = self.admit_locked_mapping(memory, old_end, len, false) else {
-                return current;
+                return unchanged();
             };
-            if memory.map(old_end, len, Permissions::RW).is_err() {
-                return current;
+            (
+                old_end,
+                len,
+                AnonymousEdit::Map {
+                    permissions: Permissions::RW,
+                    replace: false,
+                },
+                lock,
+            )
+        } else {
+            (new_end, old_end - new_end, AnonymousEdit::Unmap, None)
+        };
+        let progress = if live {
+            if lock.is_some() {
+                return None;
             }
-            if let Some(on_fault) = lock {
-                let _ = memory.set_range_lock(old_end, len, Some(on_fault));
-            }
+            memory.edit_anonymous_live(start, len, edit)?
+        } else {
+            memory
+                .apply_anonymous_edit(start, len, edit)
+                .map(MappingProgress::ready)
+        };
+        match progress {
+            Err(_) => unchanged(),
+            Ok(progress) => Some(progress.map(|()| {
+                if let Some(on_fault) = lock {
+                    let _ = memory.set_range_lock(start, len, Some(on_fault));
+                }
+                self.heap.set_current(address);
+                address
+            })),
         }
-        if new_end < old_end && memory.unmap(new_end, old_end - new_end).is_err() {
-            return current;
-        }
-        self.heap.set_current(address);
-        address
     }
     pub(crate) fn memory_errno(e: MemoryError) -> Errno {
         Errno(match e {
@@ -1174,23 +1219,46 @@ impl Linux {
             Err(error) => Some(Err(Self::memory_errno(error))),
         }
     }
-    /// Pure new private-anonymous ownership; reuse the ordinary mmap ABI
-    /// validation/address allocator, publishing only after the full preflight.
-    pub fn mmap_additive(&mut self, a: [u64; 6], memory: &mut Memory) -> Option<Result<u64>> {
-        self.mmap_additive_for::<Aarch64Abi>(a, memory)
-    }
-    #[inline]
-    pub fn mmap_additive_for<A: LinuxMemoryAbi>(
+    /// Reuse mmap validation, selection, accounting and the final cursor
+    /// update. A retained file plan must stay with its admitted caller.
+    pub(crate) fn mmap_live_for<A: LinuxMemoryAbi>(
         &mut self,
         a: [u64; 6],
         memory: &mut Memory,
-    ) -> Option<Result<u64>> {
-        (Self::mmap_is_additive(a) && memory.future_lock().is_none())
-            .then(|| self.mmap_impl_for::<A>(a, memory, true))
+    ) -> Option<Result<MappingProgress<u64>>> {
+        if self.mmap_pending.is_some()
+            || a[3] & 0x23 != 0x22
+            || a[2] & 4 != 0
+            || a[3] & 0x2000 != 0
+            || memory.future_lock().is_some()
+        {
+            return None;
+        }
+        let additive = Self::mmap_is_additive(a);
+        if !additive && a[3] & (0x8000 | 0x10000) == 0x8000 {
+            // Population can block. Do not begin a replacement in that case.
+            return None;
+        }
+        let plan = match self.prepare_mmap_for::<A>(a, memory) {
+            Ok(plan) => plan,
+            Err(error) => return Some(Err(error)),
+        };
+        let progress = if additive {
+            memory
+                .map_anonymous_live(plan.address, plan.length)
+                .map(MappingProgress::ready)
+        } else {
+            memory.edit_anonymous_live(plan.address, plan.length, plan.anonymous_edit())?
+        };
+        Some(
+            progress
+                .map_err(Self::memory_errno)
+                .map(|progress| progress.map(|()| self.finish_mmap(plan, memory, None))),
+        )
     }
     #[cfg(test)]
     fn mmap(&mut self, a: [u64; 6], memory: &mut Memory) -> Result<u64> {
-        self.mmap_impl(a, memory, false)
+        self.mmap_impl_for::<Aarch64Abi>(a, memory)
     }
     fn attach_shm<A: crate::LinuxMemoryAbi>(
         &mut self,
@@ -1261,16 +1329,10 @@ impl Linux {
         }
         Ok(address)
     }
-    #[cfg(test)]
-    #[inline(always)]
-    fn mmap_impl(&mut self, a: [u64; 6], memory: &mut Memory, live: bool) -> Result<u64> {
-        self.mmap_impl_for::<Aarch64Abi>(a, memory, live)
-    }
     pub(crate) fn mmap_impl_for<A: LinuxMemoryAbi>(
         &mut self,
         a: [u64; 6],
         memory: &mut Memory,
-        live: bool,
     ) -> Result<u64> {
         let plan = if let Some(pending) = self.mmap_pending.take() {
             assert_eq!(pending.args, a, "original accepted mmap");
@@ -1285,7 +1347,7 @@ impl Linux {
         } else {
             self.prepare_mmap_for::<A>(a, memory)?
         };
-        self.apply_mmap_inner(plan, memory, live)
+        self.apply_mmap(plan, memory)
     }
     /// Retain the accepted file and validation result before yielding a source
     /// slot. The eventual dispatch consumes them exactly once, also after an
@@ -1454,22 +1516,15 @@ impl Linux {
     }
     /// Source callers first admit the retained plan. The joined serial caller
     /// already owns file-layout exclusion and uses this same implementation.
-    pub fn apply_mmap(&mut self, plan: MmapPlan, memory: &mut Memory) -> Result<u64> {
-        self.apply_mmap_inner(plan, memory, false)
-    }
-    fn apply_mmap_inner(&mut self, plan: MmapPlan, memory: &mut Memory, live: bool) -> Result<u64> {
+    pub fn apply_mmap(&mut self, mut plan: MmapPlan, memory: &mut Memory) -> Result<u64> {
+        let file = plan.file.take();
         let MmapPlan {
             address,
             length: len,
-            write_only,
             offset,
             flags,
             permissions,
-            reservation,
-            advance_cursor,
-            file,
-            layout: _,
-            lease: _lease,
+            ..
         } = plan;
         let lock = self.admit_locked_mapping(memory, address, len, flags & 0x2000 != 0)?;
         let shared = flags & 3 != 2;
@@ -1492,10 +1547,6 @@ impl Linux {
                 memory.map_backed(address, pages, shared, permissions, fixed)
             }
             .map_err(Self::memory_errno)?;
-        } else if reservation {
-            memory
-                .reserve(address, len, flags & 0x10 != 0)
-                .map_err(Self::memory_errno)?;
         } else if shared {
             memory
                 .map_shared_anonymous_with_access(
@@ -1506,21 +1557,23 @@ impl Linux {
                     zero_access.unwrap_or(true),
                 )
                 .map_err(Self::memory_errno)?;
-        } else if flags & 0x10 != 0 {
-            memory
-                .map_fixed(address, len, permissions)
-                .map_err(Self::memory_errno)?;
         } else {
-            if live {
-                memory
-                    .map_anonymous_live(address, len)
-                    .map_err(Self::memory_errno)?;
-            } else {
-                memory
-                    .map(address, len, permissions)
-                    .map_err(Self::memory_errno)?;
-            }
+            memory
+                .apply_anonymous_edit(address, len, plan.anonymous_edit())
+                .map_err(Self::memory_errno)?;
         }
+        Ok(self.finish_mmap(plan, memory, lock))
+    }
+    fn finish_mmap(&mut self, plan: MmapPlan, memory: &mut Memory, lock: Option<bool>) -> u64 {
+        let MmapPlan {
+            address,
+            length: len,
+            write_only,
+            flags,
+            reservation,
+            advance_cursor,
+            ..
+        } = plan;
         if write_only {
             memory.report_write_only(address, len, true);
         }
@@ -1537,7 +1590,7 @@ impl Linux {
         if advance_cursor {
             self.heap.set_cursor(address + len);
         }
-        Ok(address)
+        address
     }
     fn set_vma_name(memory: &mut Memory, a: [u64; 6]) -> Result<u64> {
         if a[1] != 0 {
@@ -1582,8 +1635,24 @@ impl Linux {
         a: [u64; 6],
         memory: &mut Memory,
     ) -> Result<u64> {
+        match self.remap_progress::<A>(a, memory, false)? {
+            Some(MappingProgress::Committed {
+                value,
+                completion: None,
+            }) => value,
+            _ => unreachable!("joined remap has exclusive custody"),
+        }
+    }
+    // Failure after MREMAP_FIXED teardown has a return value *and* a
+    // withdrawal obligation. Keep both until the last CPU has acknowledged.
+    pub(crate) fn remap_progress<A: LinuxMemoryAbi>(
+        &mut self,
+        a: [u64; 6],
+        memory: &mut Memory,
+        live: bool,
+    ) -> Result<Option<MappingProgress<Result<u64>>>> {
         let old = A::mapping_address(a[0]);
-        let mut old_len = if a[1] == 0 {
+        let old_len = if a[1] == 0 {
             0
         } else {
             Self::page_length(a[1])?
@@ -1611,40 +1680,35 @@ impl Linux {
             {
                 return Err(Errno(22));
             }
-            // Linux 6.12 removes the destination before validating the surviving VMA.
-            memory.unmap(dest, new_len).map_err(Self::memory_errno)?;
         }
-        if old_len == 0 {
-            memory
-                .validate_alias_source(old)
-                .map_err(|error| match error {
-                    MemoryError::Unmapped(_) => Errno(14),
-                    other => Self::memory_errno(other),
-                })?;
+        if !fixed && old_len == new_len {
+            return Ok(Some(MappingProgress::ready(Ok(old))));
         }
-        if new_len > old_len && !memory.mapping_expandable(old) {
-            return Err(Errno(14));
-        }
-        if old_len >= new_len {
-            if old_len > new_len {
-                memory
-                    .unmap(old + new_len, old_len - new_len)
-                    .map_err(Self::memory_errno)?;
+        let remap_error = |error| match error {
+            MemoryError::Unmapped(_) => Errno(14),
+            other => Self::memory_errno(other),
+        };
+        let check_growth = |linux: &Self, memory: &Memory| {
+            if old_len == 0 {
+                memory.validate_alias_source(old).map_err(remap_error)?;
             }
-            if !fixed {
-                return Ok(old);
+            if new_len > old_len && !memory.mapping_expandable(old) {
+                return Err(Errno(14));
             }
-            old_len = new_len;
+            linux.admit_virtual_growth(memory, new_len.saturating_sub(old_len), None)
+        };
+        // Non-fixed growth has no prior effects. Select the destination
+        // under the same mm custody, before admitting either range.
+        if !fixed && new_len > old_len {
+            check_growth(self, memory)?;
         }
-        // MREMAP_FIXED has already removed the destination. A zero-length
-        // source duplicates the entire new range, a move charges only growth.
-        self.admit_virtual_growth(memory, new_len - old_len, None)?;
-        let reservation = memory.is_reserved(old, old_len);
+        let reservation = !fixed && new_len > old_len && memory.is_reserved(old, old_len);
         let address = if fixed {
             a[4]
-        } else if old_len != 0
-            && A::mapping_fits(old, new_len)
-            && memory.is_free(old_end, new_len - old_len)
+        } else if old_len >= new_len
+            || (old_len != 0
+                && A::mapping_fits(old, new_len)
+                && memory.is_free(old_end, new_len - old_len))
         {
             old
         } else if may_move {
@@ -1660,30 +1724,41 @@ impl Linux {
         } else {
             return Err(Errno(12));
         };
-        let tail_lock = if new_len > old_len {
-            memory.lock_mode_at(if old_len == 0 { old } else { old_end - 1 })
-        } else {
-            None
-        };
-        if tail_lock.is_some() {
-            self.admit_lock_growth(memory, new_len - old_len)?;
-        }
-        if old_len == 0 {
-            memory.alias_shared_mapping(old, address, new_len)
-        } else {
-            memory.remap(old, old_len, address, new_len, false)
-        }
-        .map_err(|error| match error {
-            MemoryError::Unmapped(_) => Errno(14),
-            other => Self::memory_errno(other),
-        })?;
-        if tail_lock == Some(false) {
-            let _ = memory.set_range_lock(address + old_len, new_len - old_len, tail_lock);
-        }
-        if address != old && !fixed && !reservation {
-            self.heap.set_cursor(address + new_len);
-        }
-        Ok(address)
+        let end = address.checked_add(new_len).ok_or(Errno(22))?;
+        memory
+            .with_remap(old..old_end, address..end, live, |mut operation| {
+                if fixed {
+                    // Linux 6.12 removes the destination before validating the
+                    // surviving VMA. Shrinking also discards the tail on error.
+                    operation.remove_target().map_err(Self::memory_errno)?;
+                }
+                if old_len > new_len {
+                    operation.shrink_source().map_err(Self::memory_errno)?;
+                    if !fixed {
+                        return Ok(old);
+                    }
+                }
+                if fixed {
+                    check_growth(self, operation.memory())?;
+                }
+                let tail_lock = if new_len > old_len {
+                    operation
+                        .memory()
+                        .lock_mode_at(if old_len == 0 { old } else { old_end - 1 })
+                } else {
+                    None
+                };
+                if tail_lock.is_some() {
+                    self.admit_lock_growth(operation.memory(), new_len - old_len)?;
+                }
+                operation.commit(tail_lock).map_err(remap_error)?;
+                if address != old && !fixed && !reservation {
+                    self.heap.set_cursor(end);
+                }
+                Ok(address)
+            })
+            .transpose()
+            .map_err(Self::memory_errno)
     }
     pub fn dispatch(
         &mut self,
@@ -2215,7 +2290,7 @@ impl Linux {
                 if flags & !(1 | trames_vfs::O_NONBLOCK | trames_vfs::O_CLOEXEC) != 0 { return Err(Errno(22)); }
                 self.vfs.descriptor_factory().userfaultfd(memory.owner_mut().userfaultfd(flags & 1 != 0), flags).map(u64::from)
             },
-            222 => self.mmap_impl_for::<A>(a, memory.owner_mut(), false),
+            222 => self.mmap_impl_for::<A>(a, memory.owner_mut()),
             215 | 226 => self.mapping_control::<A>(number as u32, a, memory.owner_mut()),
             228..=231 | 284 => self.memory_lock::<A>(number, a, memory.owner_mut()),
             @fallback => Err(Errno(38)),

@@ -30,7 +30,7 @@ unsafe impl NativeHandler<View> for Handler {
         })
     }
 }
-pub fn check<C: Cpu>() {
+pub fn check<C: Cpu<Options = trames_engine::ExecutionOptions>>() {
     for readonly in [false, true] {
         for credit in (0..=16).chain([1024, 65536]) {
             let mut memory = Memory::default();

@@ -41,7 +41,16 @@ impl<C: Cpu> Prepared<'_, C> {
         })?;
         let mut command = Some(Command::Epoch(epoch));
         let turn = starter.runner(index, move || command.take());
-        if let Err(error) = driver.dispatch(index, Box::new(turn)) {
+        let done = starter.send.clone();
+        // Receiving EpochStopped releases this CPU slot and can let the
+        // session finish. A resident turn still owns its hardware root,
+        // retired tables and the worker's final epoch reference until the
+        // closure and its locals have been destroyed on this CPU.
+        let retire = move || {
+            turn();
+            let _ = done.send(Event::<C>::EpochStopped(index));
+        };
+        if let Err(error) = driver.dispatch(index, Box::new(retire)) {
             drop(slot.take());
             return Err(error);
         }

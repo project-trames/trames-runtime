@@ -159,6 +159,7 @@ impl Registers for Cpu {
 
 impl Backend for Cpu {
     type Engine = Engine;
+    type Options = trames_engine::ExecutionOptions;
     // Constants retain the reference ceiling; native runtime hooks use host caps.
     const FEATURES: Features = <trames_interpreter::Cpu as Backend>::FEATURES;
     const FEATURE_NAMES: &'static str = <trames_interpreter::Cpu as Backend>::FEATURE_NAMES;
@@ -335,31 +336,28 @@ impl Backend for Cpu {
             },
         )
     }
-    fn run_parallel(
-        &mut self,
-        engine: &mut Engine,
-        memory: &mut View,
-        budget: u64,
-    ) -> SliceOutcome {
-        self.exact(
-            engine,
-            memory,
-            if self.single_step {
-                budget.min(1)
-            } else {
-                budget
-            },
-        )
-    }
     fn run_scheduled(
         &mut self,
         engine: &mut Engine,
         memory: &mut View,
-        budget: u64,
+        instructions: Option<u64>,
         precise: bool,
     ) -> SliceOutcome {
         if precise || self.single_step {
-            self.run_parallel(engine, memory, budget)
+            // Debugging and perf need a bounded return from the precise
+            // engine even in an unlimited session. Never charge this as a
+            // session instruction limit.
+            const OBSERVATION_POLL: u64 = 65_536;
+            let budget = instructions.unwrap_or(OBSERVATION_POLL);
+            self.exact(
+                engine,
+                memory,
+                if self.single_step {
+                    budget.min(1)
+                } else {
+                    budget
+                },
+            )
         } else {
             self.run_cooperative(engine, memory, u64::MAX)
         }

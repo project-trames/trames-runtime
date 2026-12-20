@@ -61,6 +61,7 @@ impl Traps {
 }
 impl Cpu<Abi> for Traps {
     type Engine = ();
+    type Options = ();
     #[cfg(target_arch = "aarch64")]
     const FEATURES: trames_execution::Features = trames_execution::Features {
         hwcap: 0,

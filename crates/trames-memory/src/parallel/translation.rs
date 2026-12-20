@@ -118,6 +118,34 @@ pub(super) struct Loans {
     pub(super) read_leases: core::cell::RefCell<BTreeMap<(u64, usize), Box<ReadLease>>>,
     pub(super) scope: Option<crate::InterpreterScope>,
 }
+/// Only a live software operand table can leave raw translations outstanding.
+/// The actor begins before rows are borrowed and retires after the last loan.
+/// A spare table or a hardware-only View has no software publication slot.
+pub(super) struct ActiveOperands {
+    pub(super) actor: mapping::Actor,
+    rows: Operands,
+}
+
+impl ActiveOperands {
+    pub(super) fn acquire(snapshot: &Snapshot) -> Self {
+        let actor = snapshot.mapping.register(&snapshot.tlb_epoch);
+        let rows = snapshot.take_operands(actor.epoch());
+        Self { actor, rows }
+    }
+}
+
+impl core::ops::Deref for ActiveOperands {
+    type Target = Operands;
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+impl core::ops::DerefMut for ActiveOperands {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.rows
+    }
+}
+
 impl Operands {
     fn new(slots: usize) -> Self {
         assert!(slots.is_power_of_two() && (64..=4096).contains(&slots));
@@ -311,7 +339,11 @@ impl View {
         row.set(entry);
     }
     pub(super) fn retire_tlb(&mut self) {
-        let Some(mut operands) = self.operands.take() else {
+        let Some(ActiveOperands {
+            actor,
+            rows: mut operands,
+        }) = self.operands.take()
+        else {
             return;
         };
         debug_assert!(operands.loans.raw_writes.get_mut().is_empty());
@@ -320,6 +352,7 @@ impl View {
         if self.hardware_mode {
             operands.clear();
         }
+        self.snapshot.mapping.unregister(&actor);
         // Cache retention only. Active views are never limited by this size.
         // Grow outside the gate, swap an empty buffer on first use, and let
         // overflow rows (including physical owners) drop after publication.

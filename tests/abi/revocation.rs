@@ -576,7 +576,7 @@ fn scheduled<A: ExecutionArchitecture, C: Cpu<A>>(
         configure(&mut cpu, address);
         let mut yields = 0;
         loop {
-            match cpu.run_scheduled(engine, view, u64::MAX, false) {
+            match cpu.run_scheduled(engine, view, None, false) {
                 SliceOutcome::Yield { .. } if yields < 64 => yields += 1,
                 SliceOutcome::Syscall { .. } => break Ok(value(&cpu)),
                 SliceOutcome::Fault(CpuFault::Memory {

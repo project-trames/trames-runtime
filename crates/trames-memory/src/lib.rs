@@ -38,8 +38,10 @@ pub use hardware_tlb::{TlbDomain, TlbLease};
 pub use trames_execution::memory::tlb::{
     Pending as TlbPending, Registry as TlbRegistry, TlbInterrupt,
 };
+mod hardware_users;
+pub use hardware_users::HardwareUsers;
 mod hardware_writes;
-pub use hardware_writes::HardwareWrites;
+pub use hardware_writes::{HardwareWriteEntry, HardwareWrites};
 mod hardware_shared;
 mod imported;
 pub mod layout;
@@ -306,6 +308,53 @@ impl Translation {
     }
 }
 
+/// The original mapping is already changed. Complete the backend request
+/// outside the writer and, if necessary, suspend only the issuing task.
+/// The hardware, not the task or its subscription, retains revoked pages.
+pub struct MappingWithdrawal {
+    pub generation: u64,
+    pub wait: MappingCompletion,
+}
+pub type MappingCompletion = Option<Arc<PageWait>>;
+
+/// Whether the original syscall can still be retried. A committed edit
+/// must only wait for its acknowledgement, even if the task is cancelled.
+pub enum MappingProgress<T = ()> {
+    Retry(Arc<PageWait>),
+    Committed {
+        value: T,
+        completion: MappingCompletion,
+    },
+}
+impl<T> MappingProgress<T> {
+    pub fn ready(value: T) -> Self {
+        Self::Committed {
+            value,
+            completion: None,
+        }
+    }
+
+    /// Transform only an accepted result. Side effects such as advancing
+    /// the program break or the mmap cursor cannot run on a retry.
+    pub fn map<U>(self, apply: impl FnOnce(T) -> U) -> MappingProgress<U> {
+        match self {
+            Self::Retry(wait) => MappingProgress::Retry(wait),
+            Self::Committed { value, completion } => MappingProgress::Committed {
+                value: apply(value),
+                completion,
+            },
+        }
+    }
+}
+impl From<u64> for MappingWithdrawal {
+    fn from(generation: u64) -> Self {
+        Self {
+            generation,
+            wait: None,
+        }
+    }
+}
+
 /// Address-space backend ownership and architectural instruction-cache publication.
 /// The state must not own Memory or its execution snapshots.
 pub trait ExecutionState: core::any::Any + Send + Sync {
@@ -333,9 +382,17 @@ pub trait ExecutionState: core::any::Any + Send + Sync {
     fn software_mappings(&self) -> bool {
         false
     }
-    /// Called with the original mm's mapping writer held. Withdraw mappings;
-    /// retain their hardware owners until complete_mapping_edit proves a flush.
-    fn invalidate_mappings(&self, _: core::ops::Range<u64>) -> Result<u64, MemoryError> {
+    /// Under exclusive installer admission. A backend that admits separate
+    /// hardware readers must additionally rule out any other active user.
+    fn sole_hardware_user(&self) -> bool {
+        true
+    }
+    /// Called under the original mm writer. Keep old owners until either
+    /// synchronous confirmation or the final deferred acknowledgement.
+    fn invalidate_mappings(
+        &self,
+        _: &[core::ops::Range<u64>],
+    ) -> Result<MappingWithdrawal, MemoryError> {
         unreachable!("backend did not opt into concurrent mappings")
     }
     /// Called after releasing the mapping writer, so peers can finish faults.
@@ -891,15 +948,21 @@ impl Memory {
                     .map_or(0, |(_, &end)| end),
             )
     }
+    // Original Memory, after resolving CLONE_VM. No file can affect a
+    // purely anonymous mm. Keep externally invalidatable providers on the
+    // conservative epoch until their own layout protocol supplies a stamp.
+    fn backing_epoch(&self) -> u64 {
+        if self.has_backings {
+            backing::backing_revision()
+        } else {
+            0
+        }
+    }
     pub fn revision(&self) -> u64 {
         if let Some(shared) = &self.shared {
             return shared.borrow().revision();
         }
-        self.revision.wrapping_add(if self.has_backings {
-            backing::backing_revision()
-        } else {
-            0
-        })
+        self.revision.wrapping_add(self.backing_epoch())
     }
     /// Decode-cache epoch: data stores preserve checked executable blocks.
     /// Mapping/protection changes and writes into executable pages invalidate.
@@ -917,18 +980,14 @@ impl Memory {
         (
             self.identity,
             self.code_revision,
-            (if self.has_backings {
-                backing::backing_revision()
-            } else {
-                0u64
-            })
-            .wrapping_add(self.ic_epoch.load(Ordering::Acquire))
-            .wrapping_add(self.parallel_cache.as_ref().map_or(0, |c| c.code_epoch()))
-            .wrapping_add(if self.has_external_code {
-                backing::external_revision()
-            } else {
-                0
-            }),
+            self.backing_epoch()
+                .wrapping_add(self.ic_epoch.load(Ordering::Acquire))
+                .wrapping_add(self.parallel_cache.as_ref().map_or(0, |c| c.code_epoch()))
+                .wrapping_add(if self.has_external_code {
+                    backing::external_revision()
+                } else {
+                    0
+                }),
         )
     }
 
@@ -1215,9 +1274,16 @@ impl Memory {
             &self.account,
         );
         self.note_anonymous_change(address, end);
-        // Small mappings retain compact direct frame indexing and immediately
-        // usable software CPU aliases. Large VMAs remain range-only until used.
-        if len <= DIRECT_MAPPING_BYTES {
+        // A hardware mm installs even a one-page VMA on demand. Creating
+        // software descriptors here would also force its next permission
+        // change through the explicit-frame join. Initial loader mappings and
+        // software CPUs retain their original compact direct indexing.
+        if len <= DIRECT_MAPPING_BYTES
+            && !self
+                .parallel_cache
+                .as_ref()
+                .is_some_and(parallel::SnapshotCache::hardware)
+        {
             self.materialize_descriptors(address, len as usize);
             self.refresh_mapping_mmu(address, len);
         }

@@ -77,6 +77,27 @@ static int report_cpus(const unsigned char *ram) {
         printf("CPU %u entries=%llu faults=%llu preempt=%llu idle=%llu\n", i,
                (unsigned long long)r[1], (unsigned long long)r[2],
                (unsigned long long)r[3], (unsigned long long)r[4]);
+        if (r[40] == UINT64_C(0x5452414d484f4631)) {
+            static const char *const phases[] = {
+                "mismatch", "inline", "running", "retiring", "returned",
+                "locked", "selecting", "unlocking", "published"
+            };
+            printf("HANDOFF %u", i);
+            for (unsigned j = 0; j < sizeof(phases) / sizeof(phases[0]); ++j)
+                printf(" %s=%llu", phases[j], (unsigned long long)r[41+j]);
+            printf("\n");
+        }
+        if (r[20] == UINT64_C(0x5452414d49445031)) {
+            static const char *const fields[] = {
+                "hz", "executor", "control", "resource", "queue", "executor_ticks",
+                "control_ticks", "resource_ticks", "queue_ticks", "ready", "polls",
+                "poll_ticks", "ipi", "merged"
+            };
+            printf("IDLE %u", i);
+            for (unsigned j = 0; j < sizeof(fields) / sizeof(fields[0]); ++j)
+                printf(" %s=%llu", fields[j], (unsigned long long)r[21+j]);
+            printf("\n");
+        }
     }
     return 1;
 }
@@ -145,6 +166,20 @@ static void report_memory(const uint64_t *h, size_t size) {
     if (h[112] == UINT64_C(0x5452414d44494f31))
         printf("DISK_PHASE startup=%llu running=%llu shutdown=%llu\n",
                (unsigned long long)h[113], (unsigned long long)h[114], (unsigned long long)h[115]);
+    if (h[112] == UINT64_C(0x5452414d50554231)) {
+        printf("PUBLICATION explicit=%llu\n", (unsigned long long)h[113]);
+        printf("ADMISSION indexes=%llu drains=%llu\n",
+               (unsigned long long)h[114], (unsigned long long)h[115]);
+    }
+    if (h[116] == UINT64_C(0x5452414d544c4231))
+        printf("TLB first=%llu switches=%llu revoked=%llu hits=%llu detach=%llu "
+               "asid=%llu aliases=%llu retired=%llu freed=%llu words=%llu epochs=%llu\n",
+               (unsigned long long)h[117], (unsigned long long)h[118],
+               (unsigned long long)h[119], (unsigned long long)h[120],
+               (unsigned long long)h[121], (unsigned long long)h[122],
+               (unsigned long long)h[123], (unsigned long long)h[124],
+               (unsigned long long)h[125], (unsigned long long)h[126],
+               (unsigned long long)h[127]);
     if (h[116] == UINT64_C(0x5452414d45585431))
         printf("EXITS timer_write=%llu timer_cancel=%llu timer_fire=%llu timer_stale=%llu "
                "ipi_wake=%llu ipi_map=%llu ipi_recv=%llu idle_ns=%llu eoi=%llu msr_rd=%llu msr_wr=%llu\n",

@@ -807,20 +807,31 @@ mod tests {
         assert_eq!(view.hardware_mapping_chunk_version(b), None);
         assert_eq!(view.snapshot.hardware_chunks.len(), 1);
         drop(view);
-        // Sparse addresses must not accumulate permanent invalidation tombstones.
-        for i in 2..82 {
-            let address = i * crate::HARDWARE_MAPPING_CHUNK_SIZE;
-            memory.map(address, PAGE_SIZE, Permissions::RW).unwrap();
-            let view = memory.parallel_view(&mut registry).unwrap();
-            let version = view.hardware_mapping_chunk_version(address).unwrap();
-            assert_ne!(version, changed);
-            assert_eq!(view.snapshot.hardware_chunks.len(), 2);
-            drop(view);
-            memory.unmap(address, PAGE_SIZE).unwrap();
-            let view = memory.parallel_view(&mut registry).unwrap();
-            assert_eq!(view.snapshot.hardware_chunks.len(), 1);
-            assert_eq!(view.hardware_mapping_chunk_version(address), None);
-            drop(view);
+        // Check both lazy hardware VMAs and explicit descriptors. Neither
+        // leaves a tombstone after unmap, even beyond journal capacity.
+        for explicit in [false, true] {
+            for i in 2..82 {
+                let address = i * crate::HARDWARE_MAPPING_CHUNK_SIZE;
+                memory.map(address, PAGE_SIZE, Permissions::RW).unwrap();
+                if explicit {
+                    memory.materialize_descriptors(address, PAGE_SIZE as usize);
+                }
+                let view = memory.parallel_view(&mut registry).unwrap();
+                let version = view.hardware_mapping_chunk_version(address).unwrap();
+                assert_ne!(version, changed);
+                assert_eq!(
+                    view.snapshot.hardware_chunks.len(),
+                    1 + usize::from(explicit)
+                );
+                assert_eq!(view.snapshot.pages.contains_key(&address), explicit);
+                assert_eq!(view.hardware_mapping_chunk_version(a), Some(unchanged));
+                drop(view);
+                memory.unmap(address, PAGE_SIZE).unwrap();
+                let view = memory.parallel_view(&mut registry).unwrap();
+                assert_eq!(view.snapshot.hardware_chunks.len(), 1);
+                assert_eq!(view.hardware_mapping_chunk_version(address), None);
+                drop(view);
+            }
         }
         // A replacement snapshot has no shared history; even steady chunks get
         // fresh stamps, so an executor cannot mistake it for its previous schema.

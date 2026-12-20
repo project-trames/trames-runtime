@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from session_execution import decode
+from session_handoff import handoff_counters, idle_counters, verify as verify_handoff
 from session_writes import verify_internal, verify_mm
 from session_returns import verify as verify_returns
 from session_firefox_compare import observed
@@ -19,6 +20,56 @@ from arm_session_smp import verify_cpus
 
 
 class Measurements(unittest.TestCase):
+    def test_handoff_distinguishes_setup_revocation_from_repeated_publication(self):
+        body = struct.pack('<8Q', 512, 1234000, 562000, 510000, 256, 256, 256, 256)
+        record = (b'KVM_RUN=1 exit=OUT\n'
+                  b'ROOTS installs=516 returns=524\nMAPPINGS edits=0 kicks=0\n'
+                  b'COW local_splits=0\nWRITES candidates=1024 marked=512\n'
+                  b'PUBLICATION explicit=0\nADMISSION indexes=2 drains=0\n'
+                  b'TLB first=1 switches=0 revoked=1 hits=514 detach=1 asid=0 '
+                  b'aliases=0 retired=0 freed=0 words=0 epochs=0\nCAPTURE 0 64 0\n' + body)
+        verify_handoff(record, 'shared', 1, 256)
+        for old, new in [(b'indexes=2', b'indexes=516'), (b'indexes=2', b'indexes=0'),
+                         (b'drains=0', b'drains=1'),
+                         (b'explicit=0', b'explicit=1'), (b'words=0', b'words=9'),
+                         (b'1024', b'1536'), (b'marked=512', b'marked=511'),
+                         (b'revoked=1 hits=514', b'revoked=2 hits=513'),
+                         (b'detach=1', b'detach=2'), (b'freed=0', b'freed=1')]:
+            with self.assertRaises(ValueError):
+                verify_handoff(record.replace(old, new), 'shared', 1, 256)
+        with self.assertRaises(ValueError):
+            verify_handoff(record, 'shared', 1, 256, product=True)
+        records = (b'HVF reason=1\nCPU 0 entries=55 faults=4 preempt=0 idle=0\n'
+                   b'CPU 1 entries=0 faults=0 preempt=0 idle=1\nCAPTURE 0 64 0\n' + body)
+        verify_handoff(records, 'shared', 2, 256, product=True)
+        with self.assertRaises(ValueError):
+            verify_handoff(records, 'shared', 4, 256, product=True)
+
+    def test_handoff_owners_are_disjoint_and_observation_is_monotonic(self):
+        row = (b' mismatch=9 inline=1 running=1 retiring=2 returned=3 locked=2 '
+               b'selecting=2 unlocking=1 published=4\n')
+        header = b''.join(b'HANDOFF %d' % n + row for n in range(2))
+        self.assertEqual(handoff_counters(header, 2, 26)[1]['published'], 4)
+        handoff_counters(header, 2, 25)
+        for before, after in [(b'HANDOFF 1', b'HANDOFF 0'), (b'running=1', b'running=3'),
+                              (b'returned=3', b'returned=1'), (b'mismatch', b'other'),
+                              (b'inline=1', b'inline=0'), (b'published=4', b'published=6')]:
+            with self.assertRaises(ValueError):
+                handoff_counters(header.replace(before, after), 2, 26)
+
+    def test_idle_breakdown_covers_all_sleep_calls_and_all_cpus(self):
+        row = (b' hz=1000 executor=1 control=2 resource=0 queue=1 executor_ticks=8 '
+               b'control_ticks=4 resource_ticks=0 queue_ticks=1 ready=1 polls=3 '
+               b'poll_ticks=3 ipi=2 merged=0\n')
+        header = b''.join(b'CPU %d entries=9 faults=2 preempt=0 idle=4\nIDLE %d' % (n, n) + row
+                          for n in range(2))
+        self.assertEqual(idle_counters(header, 2)[1]['control'], 2)
+        for before, after in [(b'IDLE 1', b'IDLE 0'), (b'control=2', b'control=3'),
+                              (b'ready=1', b'ready=2'), (b'hz=1000', b'hz=0'),
+                              (b'polls=3 ', b''), (b'CPU 1', b'CPU 3')]:
+            with self.assertRaises(ValueError):
+                idle_counters(header.replace(before, after), 2)
+
     def test_session_io_rejects_undeclared_ports_and_hypercalls(self):
         from check import check_session_io
         for port in ('0xf4', '0xf7', '0xf8', '0xf9', '0xfa'):

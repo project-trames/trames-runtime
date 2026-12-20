@@ -174,7 +174,6 @@ pub(super) struct Done<C: Cpu> {
     pub futex_woken: u64,
     pub futex_requeues: u64,
     pub serviced_syscalls: u64,
-    pub additive_mmaps: u64,
     pub live_mapping_edits: u64,
     pub live_mapping_time: Duration,
     pub service_wait: Duration,
@@ -647,6 +646,7 @@ impl<C: Cpu> Starter<C> {
                 let mut registry = trames_accel::native::Registry::with_stream_cache(streams);
                 let mut direct_scratch = Vec::new();
                 let mut file_cache = trames_vfs::DiskReadCache::default();
+                let mut cpu_binding = crate::run_queue::CpuBinding::default();
                 let barrier_pending = Arc::new(AtomicBool::new(false));
                 C::bind_worker_pending(&mut engine, &barrier_pending);
                 while let Some(command) = next() {
@@ -660,8 +660,13 @@ impl<C: Cpu> Starter<C> {
                             continue;
                         }
                     };
+                let mut returned = None;
                 loop {
-                    let Some(mut job) = (if let Some(epoch) = &epoch { epoch.take_with_engine(index, &mut engine) } else { single.take() }) else { break };
+                    let Some(mut job) = (if let Some(epoch) = &epoch {
+                        epoch.take_turn(index, &mut engine, returned.take())
+                    } else {
+                        single.take()
+                    }) else { break };
                     let domain = job.domain.clone();
                     let work = &mut job.work;
                     if let Some(memory) = work.memory.as_deref_mut() { memory.refresh_mappings(); }
@@ -680,6 +685,7 @@ impl<C: Cpu> Starter<C> {
                     let mut interrupt_prepared = resident_interrupt.is_some();
                     let execution_guard = domain.as_ref().and_then(|domain| {
                         domain.enter_with_interrupt(
+                            &mut cpu_binding,
                             index,
                             barrier_pending.clone(),
                             resident_interrupt.clone(),
@@ -1228,12 +1234,8 @@ impl<C: Cpu> Starter<C> {
                                 C::set_execution_deadline(&mut engine,perf_budget.and_then(|budget|Instant::now().checked_add(budget)));
                                 let precise = stepping || work.control.precise_budget() || perf_budget.is_some();
                                 #[cfg(not(target_os="none"))]
-                                let budget = if C::EXACT_INSTRUCTIONS {
-                                    perf_budget.map_or(budget, |left| perf_pacing.limit(budget, left))
-                                } else {
-                                    // The JIT uses this local poll interval only in precise mode.
-                                    POLL_INSTRUCTIONS
-                                };
+                                let budget = perf_budget.filter(|_| C::EXACT_INSTRUCTIONS)
+                                    .map_or(budget, |left| perf_pacing.limit(budget, left));
                                 if let Some(perf)=&perf_execution {perf.kernel(false);}
                                 let _guest_access = trames_memory::userfault::UserAccessScope::for_memory(work.memory.as_deref().expect("worker view"));
                                 let snapshot = work.syscalls.as_ref();
@@ -1298,8 +1300,8 @@ impl<C: Cpu> Starter<C> {
                                     };
                                     enter(&mut *work.cpu, &mut engine, &mut work.memory, &mut pause)
                                 } else {
-                                    work.cpu.run_scheduled_deferred(&mut engine,
-                                        work.memory.as_deref_mut().expect("worker view"), budget, precise)
+                                    work.cpu.run_scheduled(&mut engine,
+                                        work.memory.as_deref_mut().expect("worker view"), C::EXACT_INSTRUCTIONS.then_some(budget), precise)
                                 };
                                 #[cfg(not(target_os="none"))]
                                 if let (Some(at),SliceOutcome::Yield {instructions})=(perf_run_at,&result) {
@@ -1514,6 +1516,10 @@ impl<C: Cpu> Starter<C> {
                         }
                     }))
                     .ok();
+                    #[cfg(all(target_os = "none", feature = "handoff-probe"))]
+                    if parked.as_ref().is_some_and(crate::run_queue::WaitState::woken) {
+                        crate::handoff::Event::Running.record();
+                    }
                     // Complete on the original engine even after a caught panic;
                     // no parked/migrated task may carry an unobserved FP bank.
                     if let Err(error) = job.work.cpu.materialize_execution_state(&mut engine) {
@@ -1613,6 +1619,10 @@ impl<C: Cpu> Starter<C> {
                     registry.metrics.worker_calls = registry.metrics.calls;
                     stats.native.merge(core::mem::take(&mut registry.metrics));
                     stats.rejected_native = rejected_native.or(stats.rejected_native);
+                    #[cfg(all(target_os = "none", feature = "handoff-probe"))]
+                    if parked.as_ref().is_some_and(crate::run_queue::WaitState::woken) {
+                        crate::handoff::Event::Retiring.record();
+                    }
                     if let Some(lease)=control_lease {
                         let held=job.stop_hold().map(|held|held || vm_checkpoint || (!maintenance && !yielded && parked.is_none() && parked_hardware.is_none() && parked_io.is_none() && parked_gpu.is_none() && matches!(outcome,Some(SliceOutcome::Syscall{..}|SliceOutcome::NativeCall{..}|SliceOutcome::Fault(_)))));
                         lease.finish(held);
@@ -1639,7 +1649,10 @@ impl<C: Cpu> Starter<C> {
                         if let Some(wait) = parked_hardware { epoch.park_hardware(job, wait); continue; }
                         if let Some(pending) = parked_io { epoch.park_io(job, pending); continue; }
                         if let Some(pending) = parked_gpu { epoch.park_gpu(job, pending); continue; }
-                        if parked.is_some() || yielded { epoch.park(job, parked); continue; }
+                        if parked.is_some() || yielded {
+                            returned = Some((job, parked));
+                            continue;
+                        }
                         let mut completed = if let Some(status)=thread_exit {
                             job.finish_retired(outcome, epoch.progress.load(Ordering::Relaxed),status)
                         } else {job.finish(outcome, epoch.progress.load(Ordering::Relaxed))};
@@ -1656,6 +1669,9 @@ impl<C: Cpu> Starter<C> {
                     // Bound descriptors by host workers, not queued guest
                     // tasks, and release orphan handles at the cohort boundary.
                     file_cache = trames_vfs::DiskReadCache::default();
+                    // Hosted reuses this worker's engine between commands.
+                    // A resident turn owns its engine until runner returns.
+                    #[cfg(not(target_os="none"))]
                     if epoch.is_some() && done.send(Event::<C>::EpochStopped(index)).is_err() { return; }
                 }
             }

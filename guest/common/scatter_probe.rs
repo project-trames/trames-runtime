@@ -133,3 +133,19 @@ pub(crate) fn run(cpu: usize) {
     }
     rendezvous(cpu, 35);
 }
+
+/// Remove a real, accessed supervisor alias while a user root is retained.
+/// This uses the normal allocator and normal invalidation, no fake epoch.
+#[cfg(session_write_probe)]
+pub(crate) fn withdraw_alias() {
+    let start = HEAP.scatter(PAGE, PAGE).expect("diagnostic alias");
+    let ptr = start as *mut usize;
+    let direct = direct_page(start) as *const usize;
+    // SAFETY: this probe is the only owner. The last access is before unmap.
+    unsafe {
+        ptr.write_volatile(start);
+        assert_eq!(direct.read_volatile(), start);
+    }
+    HEAP.unmap(start, PAGE);
+    assert!(scatter::backing(start).is_none());
+}

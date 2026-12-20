@@ -1,0 +1,285 @@
+{
+  "sha256": {
+    "monitor": "28c24d159807988d7758d852bd15c5db0e422f736187a1fbedec5def9689a63c",
+    "ram": "ca16dbb7c83de8d436b54d5c4b638f68c620ae45b85764795530490a59e597d4",
+    "desktop": "89124151b8a8a7156eaea05a8bb55372d3ddc69090ea5064cf9b69cbe7f32a18"
+  },
+  "env_start_s": 23.24,
+  "counters": {},
+  "page_origin_unix_ns": 60000000000,
+  "passes": [
+    {
+      "pass_ns": [
+        970000000,
+        13825000000
+      ],
+      "longest_gap_ns": [
+        2866000000,
+        5660000000
+      ],
+      "presentation": {
+        "window": 4,
+        "queued": 44,
+        "acks": 45,
+        "max_silence_ns": 2655470000,
+        "in_flight_ns": 986757000,
+        "applying_ns": 930019000,
+        "submissions": 43,
+        "before_queue_ns": 120942000,
+        "submit_to_ready_ns": 99497000,
+        "ready_to_publish_ns": 1911000,
+        "publish_to_pickup_ns": 14840000,
+        "pickup_to_queue_ns": 4694000,
+        "software": 0,
+        "ack_hz": 3.500583430571762,
+        "in_longest_gap": {
+          "queued": 3,
+          "acks": 2,
+          "max_silence_ns": 2633980000,
+          "in_flight_ns": 44839000,
+          "applying_ns": 41667000,
+          "submissions": 3,
+          "before_queue_ns": 6805000,
+          "submit_to_ready_ns": 5213000,
+          "ready_to_publish_ns": 119000,
+          "publish_to_pickup_ns": 1146000,
+          "pickup_to_queue_ns": 327000
+        },
+        "ack_interval_p95_ns": 1161077000,
+        "ack_gaps_over_500ms": 7,
+        "queue_to_apply_p95_ns": 2606000,
+        "apply_to_ack_p95_ns": 25628000,
+        "ack_to_delivery_p95_ns": 753000,
+        "timed_scenes": 45,
+        "gpu_submissions": 45,
+        "submit_to_ready_p95_ns": 3382000,
+        "ready_to_publish_p95_ns": 169000,
+        "publish_to_pickup_p95_ns": 833000,
+        "pickup_to_queue_p95_ns": 188000,
+        "gaps_over_500ms": [
+          {
+            "gap_ns": [
+              1944000000,
+              2856000000
+            ],
+            "queued": 4,
+            "acks": 4,
+            "max_silence_ns": 726721000,
+            "in_flight_ns": 100222000,
+            "applying_ns": 94044000,
+            "submissions": 4,
+            "before_queue_ns": 11890000,
+            "submit_to_ready_ns": 8721000,
+            "ready_to_publish_ns": 672000,
+            "publish_to_pickup_ns": 1965000,
+            "pickup_to_queue_ns": 532000,
+            "response_to_decode_ns": 454000000
+          },
+          {
+            "gap_ns": [
+              2866000000,
+              5660000000
+            ],
+            "queued": 3,
+            "acks": 2,
+            "max_silence_ns": 2633980000,
+            "in_flight_ns": 44839000,
+            "applying_ns": 41667000,
+            "submissions": 3,
+            "before_queue_ns": 6805000,
+            "submit_to_ready_ns": 5213000,
+            "ready_to_publish_ns": 119000,
+            "publish_to_pickup_ns": 1146000,
+            "pickup_to_queue_ns": 327000,
+            "response_to_decode_ns": 933000000
+          },
+          {
+            "gap_ns": [
+              5679000000,
+              6677000000
+            ],
+            "queued": 2,
+            "acks": 3,
+            "max_silence_ns": 887048000,
+            "in_flight_ns": 46265000,
+            "applying_ns": 43057000,
+            "submissions": 2,
+            "before_queue_ns": 4450000,
+            "submit_to_ready_ns": 3682000,
+            "ready_to_publish_ns": 35000,
+            "publish_to_pickup_ns": 531000,
+            "pickup_to_queue_ns": 202000,
+            "response_to_decode_ns": 532000000
+          },
+          {
+            "gap_ns": [
+              7176000000,
+              9486000000
+            ],
+            "queued": 1,
+            "acks": 1,
+            "max_silence_ns": 2248387000,
+            "in_flight_ns": 19715000,
+            "applying_ns": 18796000,
+            "submissions": 1,
+            "before_queue_ns": 3588000,
+            "submit_to_ready_ns": 3253000,
+            "ready_to_publish_ns": 14000,
+            "publish_to_pickup_ns": 227000,
+            "pickup_to_queue_ns": 94000,
+            "response_to_decode_ns": 239000000
+          },
+          {
+            "gap_ns": [
+              9498000000,
+              10343000000
+            ],
+            "queued": 0,
+            "acks": 1,
+            "max_silence_ns": 832963000,
+            "in_flight_ns": 12279000,
+            "applying_ns": 12037000,
+            "submissions": 1,
+            "before_queue_ns": 1713000,
+            "submit_to_ready_ns": 1713000,
+            "ready_to_publish_ns": 0,
+            "publish_to_pickup_ns": 0,
+            "pickup_to_queue_ns": 0,
+            "response_to_decode_ns": 727000000
+          },
+          {
+            "gap_ns": [
+              10382000000,
+              11229000000
+            ],
+            "queued": 0,
+            "acks": 1,
+            "max_silence_ns": 846110000,
+            "in_flight_ns": 1114000,
+            "applying_ns": 890000,
+            "submissions": 0,
+            "before_queue_ns": 0,
+            "submit_to_ready_ns": 0,
+            "ready_to_publish_ns": 0,
+            "publish_to_pickup_ns": 0,
+            "pickup_to_queue_ns": 0,
+            "response_to_decode_ns": 427000000
+          },
+          {
+            "gap_ns": [
+              11261000000,
+              12419000000
+            ],
+            "queued": 1,
+            "acks": 1,
+            "max_silence_ns": 1136070000,
+            "in_flight_ns": 17975000,
+            "applying_ns": 17134000,
+            "submissions": 1,
+            "before_queue_ns": 3505000,
+            "submit_to_ready_ns": 3164000,
+            "ready_to_publish_ns": 27000,
+            "publish_to_pickup_ns": 244000,
+            "pickup_to_queue_ns": 70000,
+            "response_to_decode_ns": 634000000
+          },
+          {
+            "gap_ns": [
+              12427000000,
+              13825000000
+            ],
+            "queued": 0,
+            "acks": 1,
+            "max_silence_ns": 1380993000,
+            "in_flight_ns": 17222000,
+            "applying_ns": 17007000,
+            "submissions": 0,
+            "before_queue_ns": 0,
+            "submit_to_ready_ns": 0,
+            "ready_to_publish_ns": 0,
+            "publish_to_pickup_ns": 0,
+            "pickup_to_queue_ns": 0,
+            "response_to_decode_ns": 396000000
+          }
+        ]
+      }
+    },
+    {
+      "pass_ns": [
+        15067000000,
+        27073000000
+      ],
+      "longest_gap_ns": [
+        15113000000,
+        16055000000
+      ],
+      "presentation": {
+        "window": 4,
+        "queued": 506,
+        "acks": 506,
+        "max_silence_ns": 956595000,
+        "in_flight_ns": 10449287000,
+        "applying_ns": 10000312000,
+        "submissions": 506,
+        "before_queue_ns": 1569280000,
+        "submit_to_ready_ns": 1415534000,
+        "ready_to_publish_ns": 12048000,
+        "publish_to_pickup_ns": 88677000,
+        "pickup_to_queue_ns": 53021000,
+        "software": 0,
+        "ack_hz": 42.1455938697318,
+        "in_longest_gap": {
+          "queued": 0,
+          "acks": 1,
+          "max_silence_ns": 925552000,
+          "in_flight_ns": 16853000,
+          "applying_ns": 16448000,
+          "submissions": 1,
+          "before_queue_ns": 1109000,
+          "submit_to_ready_ns": 1109000,
+          "ready_to_publish_ns": 0,
+          "publish_to_pickup_ns": 0,
+          "pickup_to_queue_ns": 0
+        },
+        "ack_interval_p95_ns": 29343000,
+        "ack_gaps_over_500ms": 1,
+        "queue_to_apply_p95_ns": 10111000,
+        "apply_to_ack_p95_ns": 24230000,
+        "ack_to_delivery_p95_ns": 719000,
+        "timed_scenes": 506,
+        "gpu_submissions": 506,
+        "submit_to_ready_p95_ns": 4550000,
+        "ready_to_publish_p95_ns": 43000,
+        "publish_to_pickup_p95_ns": 436000,
+        "pickup_to_queue_p95_ns": 167000,
+        "gaps_over_500ms": [
+          {
+            "gap_ns": [
+              15113000000,
+              16055000000
+            ],
+            "queued": 0,
+            "acks": 1,
+            "max_silence_ns": 925552000,
+            "in_flight_ns": 16853000,
+            "applying_ns": 16448000,
+            "submissions": 1,
+            "before_queue_ns": 1109000,
+            "submit_to_ready_ns": 1109000,
+            "ready_to_publish_ns": 0,
+            "publish_to_pickup_ns": 0,
+            "pickup_to_queue_ns": 0,
+            "response_to_decode_ns": 0
+          }
+        ]
+      }
+    }
+  ],
+  "images": {
+    "first_decode_ms": 1804,
+    "first_decoded": 100,
+    "first_per_second": 7.779074290159471,
+    "response_to_decode_median_ms": 356.5,
+    "response_to_decode_p95_ms": 746
+  }
+}

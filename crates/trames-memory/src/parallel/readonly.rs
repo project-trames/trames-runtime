@@ -150,9 +150,15 @@ fn admission_rejects_missing_external_or_mismatched_snapshot_views() {
     drop(readers);
     // Two live generations of one VM have the same total user count, but only
     // identical frozen mappings can establish the no-writer permission proof.
+    // File invalidation changes the admission generation only when this
+    // mm actually has external storage. Keep the private code pages too.
+    source
+        .map_shared_anonymous(0x50000, PAGE_SIZE, Permissions::R, false)
+        .unwrap();
     let old = source.parallel_view(&mut registry).unwrap();
     backing::backing_changed();
     let next = source.parallel_view(&mut registry).unwrap();
+    assert!(!Arc::ptr_eq(&old.snapshot, &next.snapshot));
     let mut mixed = [old, next];
     assert!(!admit(&mut mixed));
     assert!(mixed

@@ -7,9 +7,7 @@ pub(super) mod anonymous;
 mod commit;
 mod edit;
 use commit::prepare_frame;
-#[cfg(target_os = "none")]
-pub use edit::MappingLease;
-pub use edit::MappingRead;
+pub use edit::{MappingRead, Remap};
 pub use trames_execution::memory::mapping::AnonymousEdit;
 #[cfg(test)]
 mod exclusive;
@@ -563,7 +561,6 @@ pub(super) struct Snapshot {
     dirty_pages: Arc<DirtyPages>,
     reservations: trames_shared::state::SingleWriter<vma_policy::Ranges>,
     code_epoch: Arc<AtomicU64>,
-    users: Arc<Users>,
     tlb_epoch: AtomicU64,
     mapping: mapping::Publication,
     tlbs: trames_shared::state::Slot<Vec<translation::Retired>>,
@@ -571,6 +568,8 @@ pub(super) struct Snapshot {
     striped_tlb_epoch: AtomicU64,
     striped_anonymous_epoch: AtomicU64,
     prepared_raw: core::sync::atomic::AtomicBool,
+    // Last field: retire the generation after all its cached capabilities.
+    users: Generation,
 }
 pub(super) struct SnapshotCache {
     pub(super) snapshot: Arc<Snapshot>,
@@ -579,6 +578,9 @@ pub(super) struct SnapshotCache {
     source_backing_revision: u64,
 }
 impl SnapshotCache {
+    pub(super) fn hardware(&self) -> bool {
+        self.snapshot.hardware
+    }
     pub(super) fn instruction_epoch(&self) -> Option<&AtomicU64> {
         self.snapshot
             .dynamic_code
@@ -642,8 +644,38 @@ impl ReadLease {
 /// The readiness object is allocated only when a real retirement must wait.
 #[derive(Default)]
 pub(super) struct Users {
+    // Exclusive VMA edits, hardware COW and root replacement cover all
+    // generations of this mm. Fork creates a new Users, CLONE_VM shares it.
+    admission: Arc<mapping::Gate>,
+    generations: core::sync::atomic::AtomicUsize,
     count: core::sync::atomic::AtomicUsize,
     idle: trames_shared::Published<Arc<trames_shared::Readiness>>,
+}
+/// One token per immutable execution generation, not per task. A live
+/// edit holds the current snapshot and the original Memory exclusively.
+/// Older snapshots can disappear concurrently, but a new one cannot
+/// appear until the original Memory is released. Two independent View
+/// counters could spuriously compare equal during a concurrent drop.
+struct Generation(Arc<Users>);
+impl Generation {
+    fn new(users: &Arc<Users>) -> Self {
+        users.generations.fetch_add(1, Ordering::Relaxed);
+        Self(users.clone())
+    }
+    fn sole(&self) -> bool {
+        self.0.generations.load(Ordering::Acquire) == 1
+    }
+}
+impl core::ops::Deref for Generation {
+    type Target = Users;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl Drop for Generation {
+    fn drop(&mut self) {
+        self.0.generations.fetch_sub(1, Ordering::Release);
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HardwareActors {
@@ -668,7 +700,7 @@ enum Pin {
 #[repr(C)]
 pub struct View {
     snapshot: Arc<Snapshot>,
-    operands: Option<translation::Operands>,
+    operands: Option<translation::ActiveOperands>,
     private_mode: PrivateMode,
     hardware_mode: bool,
     hardware_actors: HardwareActors,
@@ -677,7 +709,6 @@ pub struct View {
     nodes: vma_policy::NodePolicies,
     publication: Option<Arc<layout::Publication>>,
     cached_tlb_epoch: u64,
-    mapping_actor: mapping::Actor,
     hardware_chunks: [Cell<(u64, u64)>; 16],
     // Cold borrowed metadata survives row collisions until the mutable scope
     // boundary. Hot rows own their exact anonymous Frames, not the whole mm.
@@ -703,7 +734,6 @@ impl Drop for View {
         self.retire_raw_writes();
         self.scoped_frames.get_mut().clear();
         self.retire_tlb();
-        self.snapshot.mapping.unregister(&self.mapping_actor);
         if self.snapshot.users.count.fetch_sub(1, Ordering::Release) == 1 {
             if let Some(idle) = self.snapshot.users.idle.get() {
                 idle.notify_atomic();
@@ -737,18 +767,17 @@ impl View {
         software: bool,
     ) -> Self {
         snapshot.users.count.fetch_add(1, Ordering::Relaxed);
-        let mapping_actor = snapshot.mapping.register(&snapshot.tlb_epoch);
-        let cached_tlb_epoch = mapping_actor.epoch();
-        // Join the revocation domain before borrowing any cached rows. An
-        // edit racing registration must not stamp older rows with its epoch.
-        let operands = software.then(|| snapshot.take_operands(cached_tlb_epoch));
+        let operands = software.then(|| translation::ActiveOperands::acquire(&snapshot));
+        let cached_tlb_epoch = operands.as_ref().map_or_else(
+            || snapshot.tlb_epoch.load(Ordering::Acquire),
+            |active| active.actor.epoch(),
+        );
         Self {
             stack_limits: None,
             snapshot,
             nodes,
             publication,
             cached_tlb_epoch,
-            mapping_actor,
             hardware_chunks: core::array::from_fn(|_| Cell::new((u64::MAX, 0))),
             private_mode: PrivateMode::Guarded,
             hardware_mode: false,
@@ -929,7 +958,9 @@ impl View {
         if let Some(epoch) = reset_epoch {
             for view in views.iter_mut() {
                 view.cached_tlb_epoch = epoch;
-                view.mapping_actor.acknowledge(epoch);
+                if let Some(active) = &view.operands {
+                    active.actor.acknowledge(epoch);
+                }
             }
         }
         let mode = if views.len() == 1 {

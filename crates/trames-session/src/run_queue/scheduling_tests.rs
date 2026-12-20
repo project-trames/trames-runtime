@@ -36,6 +36,7 @@ impl<const E: bool, const LOCAL: bool> trames_execution::X86_64RegisterFile for 
 }
 impl<const E: bool, const LOCAL: bool> trames_engine::Cpu<Abi> for Fixture<E, LOCAL> {
     type Engine = ();
+    type Options = ();
     #[cfg(not(feature = "guest-amd64"))]
     const FEATURES: trames_execution::Features = trames_execution::Features {
         hwcap: 0,
@@ -46,6 +47,11 @@ impl<const E: bool, const LOCAL: bool> trames_engine::Cpu<Abi> for Fixture<E, LO
     const FEATURE_NAMES: &'static str = "scheduler contract";
     const EXACT_INSTRUCTIONS: bool = E;
     const MAPPING_IPI: Option<fn(usize)> = if LOCAL { Some(record_ipi) } else { None };
+    const PREEMPTION: Preemption = if LOCAL {
+        Preemption::LocalTimer { kick: None }
+    } else {
+        Preemption::for_engine(E)
+    };
     fn new(pc: u64, sp: u64) -> Self {
         Self(Abi::initial_state(pc, sp))
     }
@@ -79,12 +85,14 @@ impl<const E: bool, const LOCAL: bool> trames_engine::Cpu<Abi> for Fixture<E, LO
     fn run(&mut self, _: &mut (), _: &mut Memory, _: u64) -> SliceOutcome {
         panic!("not an execution backend")
     }
-    fn run_parallel(
+    fn run_scheduled(
         &mut self,
         _: &mut (),
         _: &mut trames_memory::parallel::View,
-        _: u64,
+        instructions: Option<u64>,
+        _: bool,
     ) -> SliceOutcome {
+        assert_eq!(instructions.is_some(), E);
         SliceOutcome::Yield { instructions: 0 }
     }
 }
@@ -350,6 +358,42 @@ fn record_ipi(slot: usize) {
 }
 
 #[test]
+fn only_external_timers_hold_interrupt_handles_and_enter_the_host_deadline_loop() {
+    let software = epoch::<true>(1);
+    assert!(software.preemption_slots.is_none());
+    assert!(software.preemption_deadline().is_none());
+    assert!(epoch::<false>(1).preemption_slots.is_some());
+    for active in [1, 3] {
+        let local = Epoch::<Fixture<false, true>>::configured(
+            Arc::new(Control::with_budget(u64::MAX, false)),
+            None,
+            true,
+        );
+        local.active_slots.store(active, Ordering::Relaxed);
+        assert!(local.preemption_slots.is_none());
+        let interrupt = Arc::new(Interrupt::default());
+        let observer = Arc::downgrade(&interrupt);
+        local.bind_execution(0, Instant::now(), interrupt);
+        assert!(observer.upgrade().is_none());
+        local.unbind_execution(0);
+        let mut m = memory();
+        local.add(job(1, &local, &mut m));
+        let first = local.take_with_engine(0, &mut ()).unwrap();
+        let mut next = job(2, &local, &mut m);
+        next.affinity = 1;
+        local.add(next);
+        assert!(local.has_ready_for(0));
+        // The already locked queue cannot be part of the external wait.
+        let guard = local.queues.lock();
+        assert!(local.preemption_deadline().is_none());
+        drop(guard);
+        let second = local.take_turn(0, &mut (), Some((first, None))).unwrap();
+        assert_eq!(second.work.pid, 2);
+        local.park_hardware(second, Arc::new(trames_memory::HardwareWait::default()));
+    }
+}
+
+#[test]
 fn resident_mapping_kick_uses_the_original_lease_and_cannot_cancel_a_successor() {
     let e = Epoch::<Fixture<false, true>>::configured(
         Arc::new(Control::with_budget(u64::MAX, false)),
@@ -477,7 +521,12 @@ fn physical_mapping_and_control_cancels_run_after_queue_and_preemption_unlock() 
                 "native cancel holds no queue mutex"
             );
             assert!(
-                epoch.preemption_slots.try_lock().is_some(),
+                epoch
+                    .preemption_slots
+                    .as_ref()
+                    .unwrap()
+                    .try_lock()
+                    .is_some(),
                 "native cancel holds no slot mutex"
             );
             self.calls.fetch_add(1, Ordering::Relaxed);
@@ -527,7 +576,12 @@ fn last_preemption_handle_is_released_after_the_slot_guard() {
     impl Drop for Target {
         fn drop(&mut self) {
             let epoch = self.0.upgrade().unwrap();
-            assert!(epoch.preemption_slots.try_lock().is_some());
+            assert!(epoch
+                .preemption_slots
+                .as_ref()
+                .unwrap()
+                .try_lock()
+                .is_some());
         }
     }
     let epoch = epoch::<false>(1);

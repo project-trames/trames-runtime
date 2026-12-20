@@ -25,6 +25,7 @@ struct Range {
     mutable_cohort: bool,
 }
 pub(crate) struct Anonymous {
+    pub(super) gate: Arc<mapping::Gate>,
     live: Option<Arc<Index>>,
     code_epoch: Arc<AtomicU64>,
     hardware: bool,
@@ -42,14 +43,12 @@ pub(crate) struct Anonymous {
     cpu: mmu::Lazy,
 }
 /// One execution index for frozen and subsequently published anonymous VMAs.
-/// Destructive live edits use gate.write(); failed translations/export/install
-/// use gate.read(). Published Range/Frame addresses retire through the Snapshot
-/// mapping epochs, independently of hardware TLB retirement.
+/// This index can be replaced. Admission belongs to the mm, independent
+/// of Range/Frame publication epochs and hardware TLB retirement.
 #[derive(Default)]
 pub(crate) struct Index {
     ranges: SingleWriter<Table<Arc<Range>>>,
     non_empty: AtomicBool,
-    pub(super) gate: Arc<mapping::Gate>,
 }
 impl Index {
     pub(crate) fn publish(&self, base: u64, source: &crate::anonymous::Range) {
@@ -388,9 +387,9 @@ impl Anonymous {
         memory.anonymous.live = Arc::new(Index {
             non_empty: AtomicBool::new(!ranges.is_empty()),
             ranges: SingleWriter::new(ranges),
-            gate: Arc::default(),
         });
         Self {
+            gate: memory.parallel_users.admission.clone(),
             mmu: _mmu.clone(),
             space: memory.identity,
             report: memory.memory_report(),
@@ -749,7 +748,7 @@ impl Anonymous {
         if !resident.charge.resident() || resident.bytes.retained_hardware().is_none() {
             return None;
         }
-        let _scope = self.live().gate.enter()?;
+        let _scope = self.gate.enter()?;
         let current = self.range(address)?;
         if !Arc::ptr_eq(&range.store, &current.store)
             || range.permissions != current.permissions
@@ -822,10 +821,9 @@ impl Anonymous {
     ) -> Result<Option<Arc<Frame>>, MemoryError> {
         let base = address & !(PAGE_SIZE - 1);
         let _scope = self
-            .live()
             .gate
             .enter()
-            .ok_or_else(|| PageWait::resource(self.live().gate.clone()).fault(address))?;
+            .ok_or_else(|| PageWait::resource(self.gate.clone()).fault(address))?;
         // Retain the stable range under admission, but release the index
         // read guard before a cold provider, allocation or callback.
         let Some(range) = self.range(base) else {

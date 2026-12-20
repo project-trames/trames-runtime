@@ -804,7 +804,7 @@ type EpochObserver<C> = Arc<std::sync::OnceLock<alloc::sync::Weak<crate::run_que
 
 pub(crate) struct Kernel<C: Cpu> {
     host_launches: Arc<host::Launches<C>>,
-    launch_options: trames_engine::ExecutionOptions,
+    launch_options: C::Options,
     #[cfg(all(test, trames_interpreter_conformance))]
     byte_target: Arc<dyn trames_vfs::IoWake>,
     exits: exit::Retirements,
@@ -4948,7 +4948,7 @@ impl<C: Cpu> Kernel<C> {
         self.worker_futex_woken += stats.futex_woken;
         self.worker_futex_requeues += stats.futex_requeues;
         self.serviced_syscalls += stats.serviced_syscalls;
-        self.vm_local_syscalls += stats.additive_mmaps + stats.live_mapping_edits;
+        self.vm_local_syscalls += stats.live_mapping_edits;
         self.parallel_memory_time += stats.live_mapping_time;
         self.service_wait += stats.service_wait;
         self.syscalls += stats.syscalls + stats.serviced_syscalls;

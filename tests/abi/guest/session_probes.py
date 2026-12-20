@@ -6,7 +6,7 @@ import subprocess
 from arm_session import HERE
 
 
-def build_probes(folder, amd64, names, *, assembly=()):
+def build_probes(folder, amd64, names, *, assembly=(), strip=False):
     target, emulation = ('x86_64', 'elf_x86_64') if amd64 else ('aarch64', 'aarch64elf')
     tools = Path(subprocess.check_output(['rustc', '--print', 'target-libdir'],
                                          text=True).strip()).parent / 'bin'
@@ -21,6 +21,6 @@ def build_probes(folder, amd64, names, *, assembly=()):
                         f'-ffile-prefix-map={HERE}=.', '-fno-stack-protector',
                         '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
                         f'--ld-path={linker}', f'-Wl,-m,{emulation}', '-nostdlib', '-static',
-                        *sources, '-o', image],
+                        *(['-Wl,-s'] if strip else []), *sources, '-o', image],
                        check=True)
     return images

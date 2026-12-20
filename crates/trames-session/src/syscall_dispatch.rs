@@ -277,8 +277,18 @@ fn execute_user<C: Cpu>(
                 ) {
                     Ok(crate::futex_entry::Ready::Wait(wait)) => {
                         syscalls += 1;
-                        parked = Some(wait);
-                        break 'entry Some(SliceOutcome::Yield { instructions: 0 });
+                        match wait.finish_if_woken() {
+                            Ok(value) => {
+                                #[cfg(all(target_os = "none", feature = "handoff-probe"))]
+                                crate::handoff::Event::Inline.record();
+                                work.trace.finish(cpu, value);
+                                break 'entry None;
+                            }
+                            Err(wait) => {
+                                parked = Some(wait);
+                                break 'entry Some(SliceOutcome::Yield { instructions: 0 });
+                            }
+                        }
                     }
                     Ok(crate::futex_entry::Ready::Queue(effect)) => {
                         snapshot.futex.record(&effect, call.requeues());
@@ -287,6 +297,10 @@ fn execute_user<C: Cpu>(
                         break 'entry None;
                     }
                     Err(crate::futex_entry::Error::Errno(error)) => {
+                        #[cfg(all(target_os = "none", feature = "handoff-probe"))]
+                        if call.is_wait() && error.0 == 11 {
+                            crate::handoff::Event::Mismatch.record();
+                        }
                         work.trace.finish(cpu, 0u64.wrapping_sub(error.0 as u64));
                         syscalls += 1;
                         break 'entry None;
@@ -1846,24 +1860,22 @@ fn execute_user<C: Cpu>(
                     }
                 }
             }
-            // Both concurrent edits and additive updates can mutate the
-            // original mm before returning to this worker. Release the
-            // installer's read permit before attempting either operation.
+            // Release this CPU's old translation rights before requesting
+            // a change to its own mm. Only the issuer can wait for the
+            // resulting acknowledgement. The syscall is accepted once.
             if epoch.as_ref().is_some_and(|epoch| epoch.local_vm)
                 && snapshot.seccomp.mode() == 0
-                && matches!(crate::profile::number(cpu), 215 | 222 | 226 | 233)
-            {
-                if let Some(engine) = engine {
-                    C::detach_user_mappings(engine);
-                }
-            }
-            if epoch.as_ref().is_some_and(|epoch| epoch.local_vm)
-                && snapshot.seccomp.mode() == 0
-                && matches!(crate::profile::number(cpu), 215 | 226 | 233)
+                && matches!(
+                    crate::profile::number(cpu),
+                    214 | 215 | 216 | 222 | 226 | 233
+                )
             {
                 let number = crate::profile::number(cpu);
                 let args = core::array::from_fn(|i| crate::profile::argument(cpu, i));
                 if number != 233 || args[2] as u32 == 4 {
+                    if let Some(engine) = engine {
+                        C::detach_user_mappings(engine);
+                    }
                     let task = work.task.as_ref().expect("original local mapping task");
                     let began = Instant::now();
                     match crate::process::lifecycle::mapping::concurrent(
@@ -1874,10 +1886,14 @@ fn execute_user<C: Cpu>(
                         &epoch.as_ref().unwrap().io_target,
                     ) {
                         Ok(None) => {}
-                        Ok(Some(value)) => {
-                            // The mutation already committed. End this issuer's
-                            // scope before waiting for older mapping users.
-                            let completion = memory.request_mapping_completion();
+                        Ok(Some(committed)) => {
+                            // An accepted operation has exactly one result. Hardware
+                            // retains the pins, software retires its operand rows.
+                            // Neither wait is permission to replay the call.
+                            let value = committed.value;
+                            let completion = committed
+                                .completion
+                                .or_else(|| memory.request_mapping_completion());
                             let elapsed = began.elapsed();
                             job.stats.live_mapping_edits += 1;
                             job.stats.live_mapping_time += elapsed;
@@ -1899,62 +1915,6 @@ fn execute_user<C: Cpu>(
                             parked = Some(crate::run_queue::WaitState::Custody(Arc::new(wait)));
                             break 'entry Some(SliceOutcome::Yield { instructions: 0 });
                         }
-                    }
-                }
-            }
-            if epoch.as_ref().is_some_and(|epoch| epoch.local_vm)
-                && snapshot.seccomp.mode() == 0
-                && matches!(crate::profile::number(cpu), 222 | 226)
-            {
-                let number = crate::profile::number(cpu);
-                let args = core::array::from_fn(|i| crate::profile::argument(cpu, i));
-                let additive = if number == 222 {
-                    trames_linux::Linux::mmap_is_additive(args)
-                } else {
-                    trames_linux::Linux::mprotect_is_additive(args)
-                };
-                if additive {
-                    if let Some(task) = &work.task {
-                        let began = Instant::now();
-                        let attempt = if number == 222 {
-                            crate::process::lifecycle::mapping::additive(
-                                task,
-                                work.pid,
-                                args,
-                                &epoch.as_ref().unwrap().io_target,
-                            )
-                        } else {
-                            crate::process::lifecycle::mapping::additive_protect(
-                                task,
-                                work.pid,
-                                args,
-                                &epoch.as_ref().unwrap().io_target,
-                            )
-                        };
-                        match attempt {
-                            Ok(None) => {}
-                            Ok(Some(value)) => {
-                                let elapsed = began.elapsed();
-                                if number == 222 {
-                                    job.stats.additive_mmaps += 1;
-                                }
-                                job.stats.live_mapping_time += elapsed;
-                                if snapshot.profile {
-                                    syscall_time += elapsed;
-                                }
-                                work.trace.finish(cpu, value);
-                                syscalls += 1;
-                                break 'entry None;
-                            }
-                            Err(wait) => {
-                                job.entry.outcome = Some(result);
-                                parked = Some(crate::run_queue::WaitState::Custody(Arc::new(wait)));
-                                break 'entry Some(SliceOutcome::Yield { instructions: 0 });
-                            }
-                        }
-                    }
-                    if work.task.is_none() {
-                        unreachable!("local VM execution requires original task custody");
                     }
                 }
             }

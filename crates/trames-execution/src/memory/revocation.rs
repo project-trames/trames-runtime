@@ -38,6 +38,26 @@ impl Actor {
     pub fn park(&self) {
         self.0.store(PARKED, Ordering::Release);
     }
+    /// Close an access scope without taking the publication lock. Only a
+    /// scope that could hold an older translation needs to drive retirement.
+    /// The owner is the only writer of a different value to this word.
+    pub fn park_before(&self, epoch: &AtomicU64) -> bool {
+        let previous = self.0.swap(PARKED, Ordering::AcqRel);
+        previous < epoch.load(Ordering::Relaxed)
+    }
+    /// Observe a possible dependency under the publisher's lock. Pair the
+    /// slow case with park_before on the *same word*. Either the observer
+    /// sees PARKED, or the later swap acquires the publication of the epoch
+    /// and will request reclamation. Two independent loads could miss both
+    /// sides of a concurrent park and strand a waiter.
+    pub fn observed_epoch(actor: &AtomicU64, target: u64) -> u64 {
+        let current = actor.load(Ordering::Acquire);
+        if current < target {
+            actor.fetch_or(0, Ordering::AcqRel)
+        } else {
+            current
+        }
+    }
     pub fn acknowledge(&self, epoch: u64) {
         debug_assert_ne!(epoch, PARKED);
         self.0.store(epoch, Ordering::Release);

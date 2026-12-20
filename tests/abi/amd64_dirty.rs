@@ -75,7 +75,7 @@ pub fn run<C: Cpu<X86_64Abi> + X86_64RegisterFile>() {
         cpu.general_registers_mut().rax = 39;
         let mut yields = 0;
         loop {
-            match cpu.run_scheduled(&mut engines[i % 2], &mut view, u64::MAX, false) {
+            match cpu.run_scheduled(&mut engines[i % 2], &mut view, None, false) {
                 SliceOutcome::Syscall { .. } => break,
                 SliceOutcome::Yield { .. } if yields < 64 => yields += 1,
                 result => panic!("round {i}: {result:?}"),

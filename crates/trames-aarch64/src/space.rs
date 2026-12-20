@@ -213,21 +213,31 @@ impl<V: Transport> ExecutionState for SharedSpace<V> {
     fn concurrent_mappings(&self) -> bool {
         true
     }
-    fn invalidate_mappings(&self, range: std::ops::Range<u64>) -> Result<u64, MemoryError> {
+    fn invalidate_mappings(
+        &self,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<trames_memory::MappingWithdrawal, MemoryError> {
         self.check().map_err(|_| MemoryError::BackingIo(5))?;
-        let generation = self
-            .tables
-            .invalidate(range.clone(), || self.vm.allocate_table())
-            .map_err(|_| {
-                self.poison();
-                MemoryError::BackingIo(5)
-            })?;
+        // The highest generation covers every earlier withdrawal on this root.
+        let mut generation = 0;
+        for range in ranges {
+            let changed = self
+                .tables
+                .invalidate(range.clone(), || self.vm.allocate_table())
+                .map_err(|_| {
+                    self.poison();
+                    MemoryError::BackingIo(5)
+                })?;
+            generation = generation.max(changed);
+        }
         if self.has_writes.load(Relaxed) {
             let mut writes = self.writes.write();
-            writes.remove_range(range);
+            for range in ranges {
+                writes.remove_range(range.clone());
+            }
             self.has_writes.store(!writes.is_empty(), Relaxed);
         }
-        Ok(generation)
+        Ok(generation.into())
     }
     fn complete_mapping_edit(&self, generation: u64) -> Result<(), MemoryError> {
         self.complete(generation).map_err(|_| {

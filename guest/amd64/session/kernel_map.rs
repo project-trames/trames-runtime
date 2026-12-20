@@ -34,6 +34,19 @@ pub(super) fn switch(pa: u64) {
     }
 }
 
+// A retained user CR3 also covers the shared supervisor half. A genuine
+// alias withdrawal still needs acknowledgement before that VA is reusable.
+pub(super) fn synchronize() {
+    let seen = SEEN[trames_guest_cpu()].load(Acquire);
+    if seen != EPOCH.load(Acquire) {
+        refresh(seen);
+        #[cfg(session_write_probe)]
+        crate::session::local().translations.aliases.fetch_add(
+            1, core::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
+
 fn refresh(previous: u64) {
     let epoch = EPOCH.load(SeqCst);
     if previous != epoch {

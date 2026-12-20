@@ -34,7 +34,24 @@ for path in session.glob('process*.rs'):
     if not path.name.startswith('process_lifecycle'):
         assert not re.search(r'\.cpu\s*\.run\w*\(|kernel\.engine|self\.engine', text), path
 engine = (root / 'crates/trames-engine/src/lib.rs').read_text()
-assert not re.search(r'\bPARALLEL\b|run_coordinated|run_scheduled_memory_pause|fn run_quiesced', engine)
+assert not re.search(r'\bPARALLEL\b|run_coordinated|run_scheduled_(?:memory_pause|deferred)|fn run_(?:quiesced|parallel)', engine)
+
+# Linux tasks carry the selected CPU's opaque image settings. Software
+# optimization flags and the JIT observation interval belong to the backend.
+def check_settings(source):
+    forbidden = re.search(
+        r'\b(?:ExecutionOptions|interpreter_(?:data_tlb|cooperative|cached_extensions|fusion)|'
+        r'native_stub_fusion|OBSERVATION_POLL)\b', production(source))
+    assert not forbidden, ('executor-specific settings in session', forbidden[0])
+
+for name in ('registers', 'process', 'process_birth', 'process_exec', 'process_lifecycle_host', 'workers'):
+    check_settings((session / (name + '.rs')).read_text())
+for setting in ['options: ExecutionOptions', 'options.interpreter_fusion', 'budget = OBSERVATION_POLL']:
+    try:
+        check_settings(setting)
+    except AssertionError:
+        continue
+    raise AssertionError(('missed backend-specific setting', setting))
 
 # A resident user entry borrows its current mm. Reconstructing a standalone
 # execution, borrowing an interpreter poll or parking a host thread is invalid.

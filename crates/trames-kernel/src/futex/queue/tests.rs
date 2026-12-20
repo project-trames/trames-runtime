@@ -16,6 +16,83 @@ const B: Key = (0, 1, 0x1004);
 const C: Key = (0, 1, 0x1100);
 
 #[test]
+fn empty_wake_does_not_acquire_bucket_after_every_removal_path() {
+    let table: Arc<Table<Local>> = Arc::default();
+    let empty = |key| {
+        let _held = table.queues[shard(key)].guard();
+        // A second borrow of this RefCell would panic.
+        let effect = table.wake_regular(key, 1, 1).unwrap();
+        assert!(effect.tickets.is_empty());
+        assert!(table.wake_local(key, 1, 1).tickets.is_empty());
+    };
+    empty(A);
+    assert!(table.wait_target(A, 1, 1, None, || Err(11)).is_err());
+    empty(A);
+    assert!(table.wait_vector(&[A, B], 1, None, || Err(11)).is_err());
+    empty(A);
+    empty(B);
+    let wait = table
+        .wait_target(A, 1, 1, None, || Ok::<_, u32>(()))
+        .unwrap();
+    let moved = table.requeue(A, B, 0, 1, || Ok(()), |e| e).unwrap();
+    assert_eq!(moved.moved, 1);
+    empty(A);
+    assert_eq!(table.wake_regular(B, 1, 1).unwrap().tickets.len(), 1);
+    assert!(wait.woken());
+    empty(B);
+    let wait = table
+        .wait_vector(&[A, B, C], 1, None, || Ok::<_, u32>(()))
+        .unwrap();
+    assert_eq!(table.wake_local(C, 1, 1).tickets.len(), 1);
+    assert_eq!(wait.value(), 2);
+    drop(wait);
+    empty(A);
+    empty(B);
+    let wait = table
+        .wait_target(A, 1, 1, None, || Ok::<_, u32>(()))
+        .unwrap();
+    assert!(wait.timeout());
+    wait.cancel();
+    empty(A);
+}
+
+#[test]
+fn concurrent_compare_and_wake_cannot_both_miss() {
+    extern crate std;
+    use std::sync::Barrier;
+    let gate = Barrier::new(2);
+    let word = AtomicU32::new(0);
+    let table: Arc<Table<Hosted<u32>>> = Arc::default();
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            for _ in 0..2048 {
+                gate.wait();
+                word.store(1, Ordering::Relaxed);
+                drop(table.wake_regular(A, 1, 1).unwrap());
+                gate.wait();
+            }
+        });
+        let mut missed = false;
+        for i in 0..2048 {
+            word.store(0, Ordering::Relaxed);
+            gate.wait();
+            let compare = || (word.load(Ordering::Relaxed) == 0).then_some(()).ok_or(11);
+            let result = if i % 2 == 0 {
+                table.wait_target(A, 1, 1, None, compare)
+            } else {
+                table.wait_vector(&[B, A], 1, None, compare)
+            };
+            gate.wait();
+            if let Ok(wait) = result {
+                missed |= !wait.woken() || wait.value() != i % 2;
+            }
+        }
+        assert!(!missed);
+    });
+    assert!(table.is_empty());
+}
+
+#[test]
 fn keys_preserve_private_scope_shared_aliases_and_pending_faults() {
     let tagged = if cfg!(feature = "guest-amd64") {
         0x1000u64
@@ -694,4 +771,97 @@ fn absolute_bitset_deadline_does_not_move_when_preempted_during_conversion() {
         panic!("missing deadline")
     };
     assert_eq!(deadline, expected);
+}
+
+#[test]
+fn returning_owner_and_remote_dispatch_partition_all_committed_wakes() {
+    let table: Arc<Table<Local>> = Arc::default();
+    let target = Arc::new(1);
+    let local = table
+        .wait_vector(
+            &[A, B],
+            7,
+            Some(Arc::downgrade(&target)),
+            || Ok::<_, ()>(()),
+        )
+        .unwrap();
+    let normal = table
+        .wait_target(B, 8, 1, Some(Arc::downgrade(&target)), || Ok::<_, ()>(()))
+        .unwrap();
+    assert!(local.ticket.begin_return());
+    assert_eq!(local.ticket.state(), State::Waiting);
+    assert!(!local.ticket.begin_return());
+    assert!(normal.ticket.begin_return());
+    assert!(!normal.ticket.end_return());
+    let selected = table.requeue(B, C, 0, 2, || Ok(()), |n| n).unwrap();
+    assert_eq!(selected.moved, 2);
+    let selected = table.wake_regular(C, 2, 1).unwrap();
+    assert!(local.ticket.end_return());
+    assert_eq!(local.interrupt(), Ok(1));
+    assert!(!local.timeout());
+    // Even if the old selector runs after a new wait at this PID/key, it
+    // must not wake that new registration or ask its scheduler to do so.
+    let replacement = table
+        .wait_target(C, 7, 1, None, || Ok::<_, ()>(()))
+        .unwrap();
+    let mut notified = Vec::new();
+    let (effect, rejected) = selected.dispatch(
+        |_, _| unreachable!(),
+        |_, winners| {
+            notified.extend(winners.iter().map(|t| t.pid));
+            Vec::new()
+        },
+    );
+    assert_eq!(effect.woken, 2);
+    assert_eq!(notified, [8]);
+    assert!(rejected.is_empty());
+    assert!(!replacement.woken());
+    assert_eq!(normal.interrupt(), Ok(0));
+    assert!(!normal.ticket.begin_return());
+    assert!(replacement.ticket.begin_return());
+    assert!(replacement.timeout());
+    assert!(!replacement.ticket.end_return());
+    assert_eq!(replacement.interrupt(), Err(110));
+    assert!(table.is_empty());
+}
+
+#[test]
+fn a_selector_racing_the_final_return_has_exactly_one_delivery_owner() {
+    extern crate std;
+    use std::sync::Barrier;
+    let table: Arc<Table<Hosted<u32>>> = Arc::default();
+    let gate = Barrier::new(2);
+    let target = Arc::new(4);
+    let mut dispatched = [false; 2048];
+    let mut received = [false; 2048];
+    std::thread::scope(|workers| {
+        workers.spawn(|| {
+            for delivery in &mut dispatched {
+                gate.wait();
+                let selected = table.wake_regular(A, 1, 1).unwrap();
+                let _ = selected.dispatch(
+                    |_, _| {
+                        *delivery = true;
+                        true
+                    },
+                    |_, _| unreachable!(),
+                );
+                gate.wait();
+            }
+        });
+        for delivery in &mut received {
+            let wait = table
+                .wait_target(A, 1, 1, Some(Arc::downgrade(&target)), || Ok::<_, ()>(()))
+                .unwrap();
+            assert!(wait.ticket.begin_return());
+            gate.wait();
+            *delivery = wait.ticket.end_return();
+            gate.wait();
+        }
+    });
+    assert!(received
+        .into_iter()
+        .zip(dispatched)
+        .all(|(local, remote)| local != remote));
+    assert!(table.is_empty());
 }

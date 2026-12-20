@@ -2,10 +2,12 @@
 //! Original mapping membership, publication and retirement. A completion
 //! pins only this journal, never a View or a worker's stack.
 use alloc::{collections::VecDeque, sync::Arc};
+#[cfg(test)]
+use core::sync::atomic::AtomicUsize;
 use core::{
     any::Any,
     ops::Range,
-    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicU64, Ordering},
 };
 pub(crate) use trames_execution::memory::revocation::Actor;
 use trames_shared::{prelude::*, state::Slot, IoSignal, IoSubscription, Readiness, ResourceWait};
@@ -23,15 +25,16 @@ struct Journal {
 
 impl Journal {
     fn pending(&self, target: u64) -> bool {
-        self.actors
-            .iter()
-            .any(|actor| Arc::strong_count(actor) > 1 && actor.load(Ordering::Acquire) < target)
+        self.actors.iter().any(|actor| {
+            Arc::strong_count(actor) > 1 && Actor::observed_epoch(actor, target) < target
+        })
     }
     fn oldest(&self) -> u64 {
+        let target = self.retired.back().expect("pending retirements").0;
         let mut oldest = u64::MAX;
         for actor in &self.actors {
             if Arc::strong_count(actor) > 1 {
-                oldest = oldest.min(actor.load(Ordering::Acquire));
+                oldest = oldest.min(Actor::observed_epoch(actor, target));
             }
         }
         oldest
@@ -64,8 +67,8 @@ impl Journal {
 
 struct Domain {
     journal: Slot<Journal>,
-    members: AtomicUsize,
-    has_published: AtomicBool,
+    #[cfg(test)]
+    reclaims: AtomicUsize,
     changes: Arc<Readiness>,
     #[cfg(not(target_os = "none"))]
     blocking: (parking_lot::Mutex<()>, parking_lot::Condvar),
@@ -74,8 +77,8 @@ impl Default for Domain {
     fn default() -> Self {
         Self {
             journal: Slot::default(),
-            members: AtomicUsize::new(0),
-            has_published: AtomicBool::new(false),
+            #[cfg(test)]
+            reclaims: AtomicUsize::new(0),
             changes: Arc::default(),
             #[cfg(not(target_os = "none"))]
             blocking: Default::default(),
@@ -105,20 +108,19 @@ impl Publication {
             actor.acknowledge(epoch.load(Ordering::Acquire));
         }
     }
-    pub(crate) fn covers(&self, users: &AtomicUsize) -> bool {
-        // Registration counts the user first. Drop removes membership
-        // first. An in-flight clone/drop can only cause a decline.
-        self.0.members.load(Ordering::Acquire) == users.load(Ordering::Acquire)
-    }
     pub(crate) fn unregister(&self, actor: &Actor) {
         let mut released: [Option<Owner>; 8] = [const { None }; 8];
         let mut released_len = 0usize;
         let mut more = false;
         let mut removed = None;
+        let mut outstanding = false;
         self.0.journal.with(|j| {
             if let Some(pos) = j.actors.iter().position(|a| actor.ptr_eq(a)) {
+                outstanding = j
+                    .changes
+                    .back()
+                    .is_some_and(|(last, _)| actor.epoch() < *last);
                 removed = Some(j.actors.swap_remove(pos));
-                self.0.members.fetch_sub(1, Ordering::Release);
             }
             if !j.retired.is_empty() {
                 let oldest = j.oldest();
@@ -138,7 +140,7 @@ impl Publication {
         }
         if more {
             self.reclaim();
-        } else if released_len != 0 || self.0.has_published.load(Ordering::Acquire) {
+        } else if released_len != 0 || outstanding {
             self.notify();
         }
     }
@@ -150,7 +152,6 @@ impl Publication {
                 if j.actors.len() < j.actors.capacity() {
                     actor.acknowledge(epoch.load(Ordering::Acquire));
                     j.actors.push(shared.take().unwrap());
-                    self.0.members.fetch_add(1, Ordering::Release);
                     None
                 } else {
                     Some((j.actors.capacity() * 2).max(16))
@@ -171,6 +172,31 @@ impl Publication {
             drop(old);
         }
     }
+    /// No software reader can race this check and then admit old spare
+    /// rows: registration uses the same guard and loads the published epoch.
+    /// The caller holds the mm writer and retires frames after hardware ack.
+    pub(crate) fn advance_unobserved(&self, epoch: &AtomicU64) -> bool {
+        self.0.journal.with(|j| {
+            if !j.actors.is_empty() {
+                return false;
+            }
+            epoch.store(Self::next(epoch), Ordering::Release);
+            true
+        })
+    }
+    fn next(epoch: &AtomicU64) -> u64 {
+        epoch
+            .load(Ordering::Relaxed)
+            .checked_add(1)
+            .filter(|v| *v != u64::MAX)
+            .expect("mapping epochs exhausted")
+    }
+    #[cfg(test)]
+    pub(crate) fn software_work(&self) -> (usize, usize, usize) {
+        self.0
+            .journal
+            .with(|j| (j.actors.len(), j.changes.len(), j.retired.len()))
+    }
     pub(crate) fn publish(&self, epoch: &AtomicU64, range: Range<u64>, owners: Vec<Owner>) -> u64 {
         // A whole revoked VMA may own many frames. Retaining one batch per edit
         // keeps retirement queues bounded and O(1) to move outside the gate.
@@ -184,11 +210,7 @@ impl Publication {
                 if batch.is_some() && j.retired.len() == j.retired.capacity() {
                     return Some((false, (j.retired.capacity() * 2).max(16)));
                 }
-                let next = epoch
-                    .load(Ordering::Relaxed)
-                    .checked_add(1)
-                    .filter(|v| *v != u64::MAX)
-                    .expect("mapping epochs exhausted");
+                let next = Self::next(epoch);
                 if j.changes.len() == HISTORY {
                     let _ = j.changes.pop_front();
                 }
@@ -196,7 +218,6 @@ impl Publication {
                 if let Some(owner) = batch.take() {
                     j.retired.push_back((next, owner));
                 }
-                self.0.has_published.store(true, Ordering::Release);
                 epoch.store(next, Ordering::Release);
                 None
             });
@@ -236,7 +257,18 @@ impl Publication {
         }
         Some(out)
     }
+    pub(crate) fn park(&self, actor: &Actor, epoch: &AtomicU64) {
+        if !actor.parked() && actor.park_before(epoch) {
+            self.reclaim();
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn reclaims(&self) -> usize {
+        self.0.reclaims.load(Ordering::Relaxed)
+    }
     pub(crate) fn reclaim(&self) {
+        #[cfg(test)]
+        self.0.reclaims.fetch_add(1, Ordering::Relaxed);
         loop {
             let mut released: [Option<Owner>; 8] = [const { None }; 8];
             let mut len = 0usize;
@@ -253,7 +285,6 @@ impl Publication {
                         }
                         dead[dead_len] = Some(j.actors.swap_remove(i));
                         dead_len += 1;
-                        self.0.members.fetch_sub(1, Ordering::Release);
                     } else {
                         i += 1;
                     }

@@ -124,6 +124,7 @@ impl Cpu {
 }
 impl trames_engine::Cpu<X86_64Abi> for Cpu {
     type Engine = Engine;
+    type Options = ();
     const NATIVE_POINTER_IMPORTS: bool = false;
     const FEATURES: X86_64Features = X86_64Features;
     const FEATURE_NAMES: &'static str = "fpu tsc msr pae cx8 cmov mmx fxsr sse sse2 syscall nx lm";
@@ -273,10 +274,20 @@ impl trames_engine::Cpu<X86_64Abi> for Cpu {
         result
     }
     const QUIESCED: Option<trames_engine::Quiesced<Self, X86_64Abi>> = Some(Self::coordinated);
-    fn run_parallel(&mut self, engine: &mut Engine, memory: &mut View, _: u64) -> Outcome {
+    fn run_scheduled(
+        &mut self,
+        engine: &mut Engine,
+        memory: &mut View,
+        _: Option<u64>,
+        _: bool,
+    ) -> Outcome {
         self.parallel(engine, memory, std::time::Duration::from_millis(2))
     }
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod tests;
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[path = "../../../trames-engine/test-support/hardware_remap.rs"]
+mod hardware_remap;

@@ -18,7 +18,7 @@ use trames_execution::{
     X86_64UserState,
 };
 use trames_kernel::signal::x86_64::{classify_exception, Exception};
-use trames_memory::{parallel::MappingRead, HardwareStorage, MemoryError};
+use trames_memory::{parallel::{MappingRead, View}, HardwareStorage, MemoryError};
 pub const FEATURES: X86_64Features = X86_64Features;
 pub const NAMES: &str = "fpu tsc msr pae cx8 cmov mmx fxsr sse sse2 syscall nx lm";
 // Set once by the monitor, before any vCPU is started. Older monitors
@@ -51,7 +51,11 @@ pub(super) fn names() -> &'static str {
 }
 
 pub const POINTER_IMPORTS: bool = false;
-pub const BRANCH: u64 = 7;
+// Preset A. A dormant kernel CPU must never write a paging-structure
+// accessed bit into storage that is being retired. D is set on real stores.
+const ACCESSED: u64 = 1 << 5;
+pub const BRANCH: u64 = 7 | ACCESSED;
+pub const BROADCAST_REVOKE: bool = false;
 pub const HARDWARE_DIRTY: bool = true;
 pub(crate) use trames_execution::memory::dirty::take_x86_dirty as take_dirty;
 const BOOT: u64 = 0x2000;
@@ -74,22 +78,23 @@ pub fn init_root(page: &Page) {
             .copy_to_nonoverlapping(page.pointer().cast::<u64>().add(256), 256);
     }
 }
-fn activate(pa: u64) {
-    // SAFETY: PCID disabled, no global user entries. CR3 switching
-    // invalidates all user translations before we can release leases.
+pub fn activate(pa: u64, _initial: bool) {
+    // PCID disabled. No global user entries. A CR3 reload also invalidates
+    // cached non-leaf entries and acknowledges the supervisor alias epoch.
     kernel_map::switch(pa)
 }
+pub fn retain() {
+    kernel_map::synchronize();
+}
 pub fn detach() {
-    activate(BOOT)
+    kernel_map::switch(BOOT)
+}
+pub fn revoke() {
+    // The common generation protocol makes every affected CPU reload CR3.
 }
 impl Tables {
-    // detach already flushed this CPU via CR3.
-    pub(crate) fn quiesce(&self) {}
-    pub(crate) fn activate(&self) {
-        activate(self.root_address())
-    }
     pub(crate) fn leaf(pa: u64, _read: bool, writable: bool, execute: bool) -> u64 {
-        pa | 5 | ((writable as u64) << 1) | ((!execute as u64) << 63)
+        pa | 5 | ACCESSED | ((writable as u64) << 1) | ((!execute as u64) << 63)
     }
     pub(crate) unsafe fn writable(slot: *mut u64) -> bool {
         // SAFETY: the mapping reader pins this aligned descriptor.
@@ -206,7 +211,7 @@ fn canonical(address: u64) -> bool {
 impl User {
     pub(crate) fn execute(
         &mut self,
-        view: &MappingRead<'_>,
+        view: &mut View,
         space: &Space,
         timer: &mut Timer,
     ) -> Result<SliceOutcome<X86_64Abi>, MemoryError> {
@@ -253,7 +258,7 @@ impl User {
     }
     fn resume(
         &mut self,
-        view: &MappingRead<'_>,
+        view: &mut View,
         space: &Space,
         timer: &mut Timer,
         saved: (u64, u64, u64, u64),

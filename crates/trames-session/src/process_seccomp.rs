@@ -2829,7 +2829,14 @@ mod tests {
             p.memory.write_array(0x1800, 1u32.to_le_bytes()).unwrap();
             p.memory.write_array(0x1808, 42u64.to_le_bytes()).unwrap();
             let fd = if number == 21 { ep } else { notify };
-            let words = [0xd2800000u32 | (fd << 5), 0xd4000001, 0x17fffffe];
+            // MOV x0, fd | SVC | BR x9 | B .  Switch x9 at the epoch
+            // boundary to drain outstanding calls without issuing more.
+            let words = [
+                0xd2800000u32 | (fd << 5),
+                0xd4000001,
+                0xd61f0120,
+                0x14000000,
+            ];
             for (index, word) in words.into_iter().enumerate() {
                 p.memory
                     .write_array(0x4000 + index as u64 * 4, word.to_le_bytes())
@@ -2844,6 +2851,7 @@ mod tests {
                 .unwrap();
             *p.cpu = Cpu::new(0x4000, 0);
             p.cpu.set_x(8, number);
+            p.cpu.set_x(9, 0x4000);
             if number == 21 {
                 p.cpu.set_x(1, 3);
                 p.cpu.set_x(2, watched as u64);
@@ -2867,6 +2875,62 @@ mod tests {
             assert!(kernel
                 .parallel_epoch(&mut trames_linux::CapturedOutput::default(), 100_000, true)
                 .unwrap());
+            // Each loop retires MOV, SVC and BR. The bounded epoch can stop
+            // after admission while the original operation is still waiting
+            // for a nested epoll or an inotify resource. Count SVCs directly
+            // from the retired instructions and the two partial iterations.
+            let mut issued = kernel.instructions;
+            let mut pending = 0;
+            for pid in [1, 2] {
+                let p = kernel.processes.read(&pid);
+                match p.cpu.pc {
+                    0x4000 => {}
+                    0x4004 => issued -= 1,
+                    0x4008 => issued += 1,
+                    pc => panic!("unexpected control loop PC {pc:#x}"),
+                }
+                if let State::Blocked(n, args) = p.state {
+                    assert_eq!(n as u64, number);
+                    assert_eq!(p.cpu.pc, 0x4008);
+                    assert!(
+                        p.byte_wait.is_some()
+                            || (p.file_entry == Some((p.cpu.pc, n, args))
+                                && (p.held_io.file.is_some()
+                                    || p.held_io.file_checkpoint.is_some()))
+                    );
+                    pending += 1;
+                }
+            }
+            assert_eq!(issued % 3, 0);
+            let issued = issued / 3;
+            assert_eq!(kernel.processes.read(&1).seccomp.evaluations(), issued);
+            assert_eq!(kernel.syscalls + pending, issued);
+
+            // Stop new entries without changing any accepted call's PC,
+            // arguments or number. A task between calls can go straight to
+            // the terminal branch. Let both finish via ordinary dispatch.
+            for pid in [1, 2] {
+                let p = &mut *kernel.processes.get_mut(&pid).unwrap();
+                p.cpu.set_x(9, 0x400c);
+                if p.cpu.pc != 0x4008 {
+                    p.cpu.pc = 0x400c;
+                }
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while kernel.processes.values().any(|p| p.cpu.pc != 0x400c) {
+                assert!(Instant::now() < deadline, "retained control did not finish");
+                let limit = kernel.instructions + 20_000;
+                assert!(kernel
+                    .parallel_epoch(&mut trames_linux::CapturedOutput::default(), limit, true)
+                    .unwrap());
+            }
+            assert_eq!(kernel.syscalls, issued);
+            assert!(kernel.processes.values().all(|p| {
+                matches!(p.state, State::Ready)
+                    && p.byte_wait.is_none()
+                    && p.file_entry.is_none()
+                    && p.entry.decision.is_none()
+            }));
             assert_eq!(
                 kernel.processes.read(&1).seccomp.evaluations(),
                 kernel.syscalls

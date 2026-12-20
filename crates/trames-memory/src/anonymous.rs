@@ -109,12 +109,24 @@ struct NativeRange {
     storage: Arc<dyn crate::HardwareRange>,
     charge: Arc<crate::cgroup_memory::NativeCharge>,
     cow_epoch: u64,
+    // A partial move retains the original provider and native charge.
+    // This interval is relative to the allocation, never to the old VA.
+    offset: usize,
     len: usize,
 }
-impl core::ops::Deref for NativeRange {
-    type Target = dyn crate::HardwareRange;
-    fn deref(&self) -> &Self::Target {
-        self.storage.as_ref()
+impl NativeRange {
+    fn whole(&self, len: usize, epoch: u64) -> bool {
+        self.offset == 0 && self.len == len && self.storage.len() == len && self.cow_epoch == epoch
+    }
+    fn residency(&self, offset: usize, pages: &mut [u8]) -> Result<(), MemoryError> {
+        debug_assert!(offset + pages.len() * PAGE_SIZE as usize <= self.len);
+        self.storage.residency(self.offset + offset, pages)
+    }
+    fn populated_pages(&self) -> impl Iterator<Item = usize> + '_ {
+        self.storage.populated_pages().into_iter().filter_map(|at| {
+            let local = at.checked_sub(self.offset)?;
+            (local < self.len && local.is_multiple_of(PAGE_SIZE as usize)).then_some(local)
+        })
     }
 }
 impl Shard {
@@ -167,9 +179,13 @@ impl Store {
         Self::try_new(account).expect("anonymous store exhausted")
     }
     pub(super) fn try_new(account: Arc<Account>) -> Result<Arc<Self>, MemoryError> {
+        let native = account.native_allowed();
+        Self::try_store(account, native)
+    }
+    fn try_store(account: Arc<Account>, native: bool) -> Result<Arc<Self>, MemoryError> {
         crate::fork::try_arc(Self {
             shards: core::array::from_fn(|_| ShardSlot::default()),
-            native: account.native_allowed(),
+            native,
             account,
         })
     }
@@ -190,6 +206,8 @@ impl Store {
         self.get_with_slot(base, || None)
     }
     fn subpage(&self, r: &NativeRange, offset: usize) -> Arc<Resident> {
+        debug_assert!(offset + PAGE_SIZE as usize <= r.len);
+        let offset = r.offset + offset;
         let storage = Arc::new(RangePage {
             range: r.storage.clone(),
             offset,
@@ -289,10 +307,8 @@ impl Store {
             }
             for (&base, r) in shard.ranges.range(0..ADDRESS_LIMIT) {
                 for offset in r.populated_pages() {
-                    if offset < r.len && offset.is_multiple_of(PAGE_SIZE as usize) {
-                        out.try_reserve(1).map_err(|_| MemoryError::Limit)?;
-                        out.push(base + offset as u64);
-                    }
+                    out.try_reserve(1).map_err(|_| MemoryError::Limit)?;
+                    out.push(base + offset as u64);
                 }
             }
         }
@@ -384,7 +400,7 @@ impl Store {
             .stripe(base)
             .get()?
             .inspect(|s| s.ranges.get(&base).cloned())?;
-        (range.cow_epoch == self.account.cow_epoch() && range.len == len && range.is_live())
+        (range.whole(len, self.account.cow_epoch()) && range.storage.is_live())
             .then_some(range.storage)
     }
     pub fn export_range(
@@ -399,16 +415,15 @@ impl Store {
         let shard = self.shard(base);
         let state = shard.inspect(Clone::clone);
         if let Some(r) = state.ranges.get(&base) {
-            if r.is_live() {
-                return Ok((r.len == len && r.cow_epoch == self.account.cow_epoch())
+            if r.storage.is_live() {
+                return Ok(r
+                    .whole(len, self.account.cow_epoch())
                     .then(|| r.storage.clone()));
             }
             // Preserve reached subpages of a departed VM before retiring its
             // range. Revalidate the owner after calling the provider.
             let pages: Vec<_> = r
                 .populated_pages()
-                .into_iter()
-                .filter(|&a| a < r.len && a.is_multiple_of(PAGE_SIZE as usize))
                 .map(|offset| (base + offset as u64, self.subpage(r, offset)))
                 .collect();
             let removed = shard.edit(|s| {
@@ -475,6 +490,7 @@ impl Store {
             storage: range.clone(),
             charge: self.account.register_native(&range),
             cow_epoch: self.account.cow_epoch(),
+            offset: 0,
             len,
         };
         let installed = shard.edit(|s| {
@@ -764,6 +780,61 @@ impl Anonymous {
                 drop(page);
             }
         }
+    }
+    /// Prepare a private, relocated index before removing either VMA. Move
+    /// ownership of the same byte and charge objects. A CPU completing an
+    /// access through the old PTE therefore writes the actual moved page.
+    /// Holes and untouched ranges require no iteration or resident charge.
+    pub(super) fn relocated_store(
+        &self,
+        old: u64,
+        end: u64,
+        new: u64,
+        account: &Arc<Account>,
+    ) -> Result<Arc<Store>, MemoryError> {
+        let sources = self.overlapping(old, end);
+        let native = account.native_allowed() || sources.iter().any(|(_, r)| r.store.native);
+        let target = Store::try_store(account.clone(), native)?;
+        let insert = |address: u64, owner: &Arc<Resident>| {
+            let moved = new + (address - old);
+            let prior = target
+                .shard(moved)
+                .edit(|s| s.pages.insert(moved, owner.clone()));
+            debug_assert!(prior.is_none());
+        };
+        for (base, range) in sources {
+            let lo = base.max(old);
+            let hi = range.end.min(end);
+            for shard in range.store.snapshots(lo, hi) {
+                for (&address, owner) in shard.pages.range(lo..hi) {
+                    insert(address, owner);
+                }
+                // Even a cold subpage can still be written through an old
+                // translation. Keep the extent sparse and split it only at
+                // the destination's hardware stripe boundaries. Partial
+                // windows can serve faults but cannot export the whole block.
+                let first = shard.covering(lo).map_or(lo, |(start, _)| start);
+                for (&start, extent) in shard.ranges.range(first..hi) {
+                    let stop = hi.min(start + extent.len as u64);
+                    let mut address = lo.max(start);
+                    while address < stop {
+                        let at = new + (address - old);
+                        let room = HARDWARE_MAPPING_CHUNK_SIZE - at % HARDWARE_MAPPING_CHUNK_SIZE;
+                        let len = room.min(stop - address) as usize;
+                        let part = NativeRange {
+                            offset: extent.offset + (address - start) as usize,
+                            len,
+                            ..extent.clone()
+                        };
+                        let prior = target.shard(at).edit(|s| s.ranges.insert(at, part.clone()));
+                        debug_assert!(prior.is_none());
+                        account.retain_native_index(len);
+                        address += len as u64;
+                    }
+                }
+            }
+        }
+        Ok(target)
     }
     pub fn overlapping(&self, start: u64, end: u64) -> Vec<(u64, &Range)> {
         let mut out = Vec::new();
@@ -2315,6 +2386,120 @@ mod native_tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn moving_a_cold_subpage_keeps_native_writes_residency_and_neighbors() {
+        const BASE: u64 = 0x200000;
+        const P: u64 = PAGE_SIZE;
+        const OLD: u64 = BASE + 2 * P;
+        const NEW: u64 = (1 << 34) - P;
+        let (mut m, mut r) = setup(ADDRESS_LIMIT as usize);
+        let native = Native::new();
+        let weak = Arc::downgrade(&native);
+        let mut v = m.parallel_view(&mut r).unwrap();
+        v.enable_hardware();
+        unsafe {
+            v.export_hardware_range(BASE, || Ok(native.clone()))
+                .unwrap()
+                .unwrap();
+        }
+        assert!(m
+            .anonymous
+            .containing(OLD)
+            .unwrap()
+            .1
+            .store
+            .lookup(OLD + P)
+            .is_none());
+        // Drop the executing view but retain the physical PTE owner. Both
+        // subpages move before the first write observed at the old address.
+        drop(v);
+        m.remap(OLD, 2 * P, NEW, 2 * P, false).unwrap();
+        unsafe {
+            native
+                .pointer()
+                .add(3 * P as usize)
+                .cast::<u64>()
+                .write(713);
+        }
+        native.resident.store(P as usize, Ordering::Relaxed);
+        let mut moved = m.parallel_view(&mut r).unwrap();
+        moved.enable_hardware();
+        assert_eq!(
+            CpuMemory::resident(&moved, NEW, 2 * P),
+            Some(Ok(vec![0, 1]))
+        );
+        assert_eq!(moved.read_u64(NEW + P), Ok(713));
+        assert_eq!(moved.read_u64(OLD), Err(MemoryError::Unmapped(OLD)));
+        assert_eq!(moved.read_u64(OLD - P), Ok(0));
+        assert_eq!(moved.read_u64(OLD + 2 * P), Ok(0));
+        assert_eq!(m.resident_bytes(), P as usize);
+        drop((native, moved));
+        m.commit_parallel().unwrap();
+        m.unmap(BASE, HARDWARE_MAPPING_CHUNK_SIZE).unwrap();
+        assert!(weak.upgrade().is_some());
+        assert_eq!(m.read_array::<8>(NEW + P).unwrap(), 713u64.to_le_bytes());
+        m.unmap(NEW, 2 * P).unwrap();
+        m.reclaim_unused();
+        assert!(weak.upgrade().is_none());
+        assert_eq!(m.resident_bytes(), 0);
+    }
+
+    #[test]
+    fn whole_moves_keep_block_export_but_slices_use_the_original_offsets() {
+        const BASE: u64 = 0x200000;
+        const P: u64 = PAGE_SIZE;
+        const SIZE: u64 = HARDWARE_MAPPING_CHUNK_SIZE;
+        const FULL: u64 = 1 << 34;
+        const PART: u64 = 1 << 35;
+        let (mut m, mut r) = setup(ADDRESS_LIMIT as usize);
+        let native = Native::new();
+        let original: Arc<dyn HardwareRange> = native.clone();
+        let mut v = m.parallel_view(&mut r).unwrap();
+        v.enable_hardware();
+        unsafe {
+            v.export_hardware_range(BASE, || Ok(original.clone()))
+                .unwrap()
+                .unwrap();
+            native.pointer().add(3 * P as usize).cast::<u64>().write(83);
+        }
+        native.resident.store(P as usize, Ordering::Relaxed);
+        drop(v);
+        m.remap(BASE, SIZE, FULL, SIZE, false).unwrap();
+        let mut v = m.parallel_view(&mut r).unwrap();
+        v.enable_hardware();
+        assert!(Arc::ptr_eq(
+            &original,
+            &v.hardware_block_range(FULL).unwrap()
+        ));
+        assert_eq!(m.resident_bytes(), P as usize);
+        drop(v);
+        m.remap(FULL + 2 * P, 2 * P, PART, 2 * P, false).unwrap();
+        let mut v = m.parallel_view(&mut r).unwrap();
+        v.enable_hardware();
+        assert!(
+            unsafe { v.export_hardware_extent(PART, 2 * P, || panic!("overlapping extent")) }
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(CpuMemory::resident(&v, PART, 2 * P), Some(Ok(vec![0, 1])));
+        assert!(m
+            .anonymous
+            .containing(PART)
+            .unwrap()
+            .1
+            .store
+            .lookup(PART + P)
+            .is_none());
+        assert_eq!(v.read_u64(PART + P), Ok(83));
+        drop(v);
+        m.commit_parallel().unwrap();
+        m.unmap(FULL, SIZE).unwrap();
+        let mut child = m.clone();
+        child.write_array(PART + P, 97u64.to_le_bytes()).unwrap();
+        assert_eq!(m.read_u64(PART + P), Ok(83));
+        assert_eq!(child.read_u64(PART + P), Ok(97));
     }
 
     #[test]

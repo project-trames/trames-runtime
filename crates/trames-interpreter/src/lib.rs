@@ -1287,6 +1287,7 @@ impl trames_engine::Cpu for Cpu {
     }
 
     type Engine = Engine;
+    type Options = trames_engine::ExecutionOptions;
     const FEATURES: trames_execution::Features = trames_execution::Features {
         hwcap: HWCAP,
         hwcap2: HWCAP2,
@@ -1386,23 +1387,15 @@ impl trames_engine::Cpu for Cpu {
         &mut self,
         engine: &mut Engine,
         memory: &mut trames_memory::parallel::View,
-        budget: u64,
+        instructions: Option<u64>,
         precise: bool,
     ) -> SliceOutcome {
         self.run_slice_with_engine(
             memory,
-            budget,
+            instructions.unwrap_or(u64::MAX),
             Some(engine),
             !precise && self.execution.interpreter_cooperative,
         )
-    }
-    fn run_parallel(
-        &mut self,
-        engine: &mut Engine,
-        memory: &mut trames_memory::parallel::View,
-        budget: u64,
-    ) -> SliceOutcome {
-        self.run_with_engine(engine, memory, budget)
     }
 }
 

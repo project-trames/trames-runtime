@@ -2201,25 +2201,25 @@ mod tests {
             let mut cpu = Cpu::new(0x1000, 0);
             let mut engine = super::super::Engine::default();
             assert!(matches!(
-                cpu.run_scheduled(&mut engine, &mut view, 0, false),
+                cpu.run_scheduled(&mut engine, &mut view, Some(0), false),
                 SliceOutcome::Yield { instructions: 0 }
             ));
             assert_eq!(cpu.pc, 0x1000);
             let retired = if forward_hole { 2 } else { 1024 };
             assert!(
-                matches!(cpu.run_scheduled(&mut engine, &mut view, 1, false), SliceOutcome::Yield { instructions } if instructions == retired)
+                matches!(cpu.run_scheduled(&mut engine, &mut view, Some(1), false), SliceOutcome::Yield { instructions } if instructions == retired)
             );
             assert_eq!(cpu.pc, 0x2000);
             cpu.pc = 0x1000;
             assert!(matches!(
-                cpu.run_scheduled(&mut engine, &mut view, 1, true),
+                cpu.run_scheduled(&mut engine, &mut view, Some(1), true),
                 SliceOutcome::Yield { instructions: 1 }
             ));
             assert_eq!(cpu.pc, if forward_hole { 0x1ffc } else { 0x1004 });
             cpu.pc = 0x1000;
             cpu.execution.interpreter_cooperative = false;
             assert!(matches!(
-                cpu.run_scheduled(&mut engine, &mut view, 1, false),
+                cpu.run_scheduled(&mut engine, &mut view, Some(1), false),
                 SliceOutcome::Yield { instructions: 1 }
             ));
         }
@@ -2978,7 +2978,7 @@ mod tests {
         let before = view.instruction_page_identity(0x1000).unwrap();
         let mut cpu = Cpu::new(0x1000, 0);
         assert!(matches!(
-            cpu.run_scheduled(&mut engine, &mut view, 4096, false),
+            cpu.run_scheduled(&mut engine, &mut view, Some(4096), false),
             SliceOutcome::Syscall { instructions: 2 }
         ));
         assert_eq!(cpu.x(0), 1);
@@ -2996,7 +2996,7 @@ mod tests {
         assert_ne!(view.instruction_page_identity(0x1000).unwrap(), before);
         cpu.pc = 0x1000;
         assert!(matches!(
-            cpu.run_scheduled(&mut engine, &mut view, 4096, false),
+            cpu.run_scheduled(&mut engine, &mut view, Some(4096), false),
             SliceOutcome::Syscall { instructions: 2 }
         ));
         assert_eq!(cpu.x(0), 9);

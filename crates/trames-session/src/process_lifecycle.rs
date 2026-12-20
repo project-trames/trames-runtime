@@ -27,7 +27,7 @@ mod retirement;
 type Groups<C> = BTreeMap<usize, Vec<(u32, tasks::Handle<C>)>>;
 
 pub(crate) struct Lifecycle<C: Cpu> {
-    birth: birth::Birth,
+    birth: birth::Birth<C>,
     host_launches: Arc<host::Launches<C>>,
     host_driver: trames_shared::Published<host::Driver<C>>,
     dispatch: dispatch::Dispatch,

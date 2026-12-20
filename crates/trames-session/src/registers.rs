@@ -2,23 +2,23 @@
 //! A single register bank follows a task. A running job can lend it back to
 //! the original task for structural operations and relinquishes it on return.
 //! An independent program has no parent execution state to clone.
+use crate::profile::Cpu;
 use alloc::boxed::Box;
 use core::ops::{Deref, DerefMut};
-use trames_engine::ExecutionOptions;
 
-pub(crate) enum Registers<C> {
+pub(crate) enum Registers<C: Cpu> {
     Local(Box<C>),
     Away,
-    AwaitingImage(ExecutionOptions),
+    AwaitingImage(C::Options),
 }
 
-impl<C> From<C> for Registers<C> {
+impl<C: Cpu> From<C> for Registers<C> {
     fn from(cpu: C) -> Self {
         Self::Local(Box::new(cpu))
     }
 }
 
-impl<C> Registers<C> {
+impl<C: Cpu> Registers<C> {
     pub(crate) fn take(&mut self) -> Self {
         assert!(matches!(self, Self::Local(_)), "registers already in use");
         core::mem::replace(self, Self::Away)
@@ -45,9 +45,7 @@ impl<C> Registers<C> {
             _ => None,
         }
     }
-}
 
-impl<C: crate::profile::Cpu> Registers<C> {
     /// Exec observes architecture-specific inheritance only when replacing
     /// this task's own image. A fresh program uses the session's options.
     pub(crate) fn install_image(&mut self, mut image: C) {
@@ -73,7 +71,7 @@ impl<C: crate::profile::Cpu> Registers<C> {
     }
 }
 
-impl<C> Deref for Registers<C> {
+impl<C: Cpu> Deref for Registers<C> {
     type Target = C;
 
     #[inline]
@@ -82,7 +80,7 @@ impl<C> Deref for Registers<C> {
     }
 }
 
-impl<C> DerefMut for Registers<C> {
+impl<C: Cpu> DerefMut for Registers<C> {
     #[inline]
     fn deref_mut(&mut self) -> &mut C {
         let Self::Local(cpu) = self else {

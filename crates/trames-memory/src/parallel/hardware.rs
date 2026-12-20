@@ -19,6 +19,19 @@ impl View {
             self.snapshot.execution_state.as_ref()?.clone();
         state.downcast().ok()
     }
+    /// The installed root owns the execution domain, never a View or a task.
+    #[cfg(target_os = "none")]
+    pub fn uses_execution_state<T: core::any::Any + Send + Sync>(&self, state: &Arc<T>) -> bool {
+        self.snapshot
+            .execution_state
+            .as_deref()
+            .is_some_and(|current| {
+                let current: &dyn core::any::Any = current;
+                current
+                    .downcast_ref::<T>()
+                    .is_some_and(|domain| core::ptr::eq(domain, &**state))
+            })
+    }
     /// Backing format and execution are independent. Only an actor
     /// explicitly admitted here can participate in hardware COW.
     pub fn enable_hardware(&mut self) {
@@ -40,10 +53,13 @@ impl View {
         self.private_mode = PrivateMode::Guarded;
         self.hardware_mode = true;
         if software {
+            // No software translation survived clear_tlb. Acquire the new
+            // reader before accepting any spare fastmem translations.
             self.operands
-                .get_or_insert_with(|| self.snapshot.take_operands(self.cached_tlb_epoch));
-        } else {
-            self.operands = None;
+                .get_or_insert_with(|| translation::ActiveOperands::acquire(&self.snapshot));
+            self.refresh_mappings();
+        } else if let Some(active) = self.operands.take() {
+            self.snapshot.mapping.unregister(&active.actor);
         }
     }
     /// Mapping identity is independent of ordinary data writes. The second
@@ -670,7 +686,8 @@ impl MappingRead<'_> {
     /// Same-storage upgrades go through ordinary write admission instead.
     ///
     /// # Safety
-    /// Every CPU must hold a mapping reader until it has detached its root.
+    /// Hold a mapping reader through installation. Concurrent hardware users
+    /// outside the gate must be covered by ExecutionState::sole_hardware_user.
     /// The caller owns the faulting CPU's tables. The callback must revoke
     /// dormant aliases synchronously. Replace the faulting leaf before
     /// resuming user code.
@@ -743,7 +760,19 @@ impl MappingRead<'_> {
         // No other CPU can install an old leaf or reenter a dormant root
         // between publication and withdrawal. A busy reader falls back to
         // the normal mm request before either accounting or allocation.
-        self.permit.try_exclusive(copy).unwrap_or(Ok(None))
+        self.permit
+            .try_exclusive(|| {
+                if self
+                    .snapshot
+                    .execution_state
+                    .as_ref()
+                    .is_some_and(|state| !state.sole_hardware_user())
+                {
+                    return Ok(None);
+                }
+                copy()
+            })
+            .unwrap_or(Ok(None))
     }
 }
 

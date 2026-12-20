@@ -323,7 +323,14 @@ mod tests {
     fn host_launch_uses_configured_execution_without_borrowing_the_running_parent() {
         use trames_engine::Cpu as _;
         let (mut k, mut output, _process) = setup(false);
-        k.launch_options.interpreter_data_tlb = false;
+        k.launch_options = trames_engine::ExecutionOptions {
+            statistics: true,
+            interpreter_data_tlb: false,
+            interpreter_cooperative: false,
+            interpreter_cached_extensions: false,
+            interpreter_fusion: false,
+            native_stub_fusion: false,
+        };
         let mut parent = k.processes.get_mut(&1).unwrap();
         parent.cpu.set_x(19, 0x1234);
         let mut busy = parent.cpu.take();
@@ -340,6 +347,29 @@ mod tests {
         assert!(!child.process.cpu.shared_raw_memory());
         assert_eq!(child.process.cpu.x(19), 0);
         assert_eq!(busy.x(19), 0x1234);
+        assert_ne!(busy.execution_options(), k.launch_options);
+        let mut fork = child.process.fork();
+        assert_eq!(fork.cpu.execution_options(), k.launch_options);
+        fork.cpu.set_x(19, 0x5678);
+        let exec = |p: &mut Process<Cpu>, file: &[u8]| {
+            Kernel::exec_strings(
+                p,
+                AT_FDCWD,
+                file.to_vec(),
+                vec![file.to_vec()],
+                vec![],
+                0,
+                32 << 20,
+                k.started,
+            )
+        };
+        assert_eq!(exec(&mut fork, b"/absent"), Err(Errno(2)));
+        assert_eq!(fork.cpu.x(19), 0x5678);
+        assert_eq!(fork.cpu.execution_options(), k.launch_options);
+        exec(&mut fork, b"/program").unwrap();
+        assert_eq!(fork.cpu.x(19), 0);
+        assert_eq!(fork.cpu.execution_options(), k.launch_options);
+        assert_eq!(child.process.cpu.x(19), 0);
         busy.transfer_to(&mut k.processes.get_mut(&1).unwrap().cpu);
     }
     #[test]

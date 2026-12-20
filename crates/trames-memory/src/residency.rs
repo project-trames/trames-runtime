@@ -178,6 +178,15 @@ impl Account {
                 .as_ref()
                 .is_none_or(|b| b.limit.load(Ordering::Relaxed) >= ADDRESS_LIMIT as usize)
     }
+    // Moving all or part of an extent retains the physical registration.
+    // Only balance the index lifetime hint consumed by prune and Store::drop.
+    pub(super) fn retain_native_index(&self, len: usize) {
+        self.native
+            .get()
+            .expect("registered native extent")
+            .live_bytes
+            .fetch_add(len, Ordering::Relaxed);
+    }
     pub(super) fn register_native(
         &self,
         range: &Arc<dyn crate::HardwareRange>,

@@ -1426,7 +1426,22 @@ impl Memory {
         if new_len > old_len && !self.mapping_expandable(old) {
             return Err(MemoryError::BackingIo(14));
         }
-        self.adopt_anonymous();
+        // A hardware VMA can move its sparse residents without promoting
+        // every touched page of this process to a software frame descriptor.
+        // The live writer (or the joined owner) excludes new fault installs.
+        let sparse_private = self
+            .parallel_cache
+            .as_ref()
+            .is_some_and(parallel::SnapshotCache::hardware)
+            && self.pages.range(old..old_end).next().is_none()
+            && self
+                .anonymous
+                .overlapping(old, old_end)
+                .iter()
+                .all(|(_, r)| r.page.backing.is_none() && !r.page.permissions.execute);
+        if !sparse_private {
+            self.adopt_anonymous();
+        }
         let first = self
             .page_for_access_unchecked(old)
             .ok_or(MemoryError::Unmapped(old))?
@@ -1462,6 +1477,16 @@ impl Memory {
                 return Err(MemoryError::Overlap(new));
             }
             self.admit_move(old, old_end, new, new_end, first.permissions)?;
+            let relocated = sparse_private
+                .then(|| {
+                    self.anonymous.relocated_store(
+                        old,
+                        old_end.min(old + new_len),
+                        new,
+                        &self.account,
+                    )
+                })
+                .transpose()?;
             let pages: Vec<_> = self
                 .pages
                 .range(old..old_end.min(old + new_len))
@@ -1483,6 +1508,10 @@ impl Memory {
                 );
             } else {
                 for (_, r) in self.anonymous.ranges.range_mut(new..new_end) {
+                    if let Some(store) = &relocated {
+                        debug_assert_eq!(r.end, new_end);
+                        r.store = store.clone();
+                    }
                     Arc::make_mut(&mut r.page).mapping = first.mapping;
                 }
             }
@@ -1765,6 +1794,13 @@ impl PageSource for RetainedPageSource {
     }
 }
 impl PageBacking for AnonymousPage {
+    fn hardware_writer_versions(&self) -> bool {
+        // Shared anonymous mappings, SysV attachments and fixed queues use
+        // the same canonical SharedPage. Version observers include its live
+        // and retired writers. The normal joined hook handles dirty pages.
+        // Admission separately excludes executable and non-direct mappings.
+        true
+    }
     fn parallel_commit_isolated(&self) -> bool {
         // A local VMA edit cannot replace a peer's retained allocation.
         // Coordinator access and workers use the same SharedPage guards.
@@ -1855,7 +1891,7 @@ impl PageBacking for AnonymousPage {
     fn version(&self) -> u64 {
         self.revision
             .load(Ordering::Relaxed)
-            .wrapping_add(self.bytes.version.load(Ordering::Acquire))
+            .wrapping_add(self.bytes.revision())
     }
     fn writable(&self) -> bool {
         self.may_write

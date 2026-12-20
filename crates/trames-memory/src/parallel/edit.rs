@@ -2,7 +2,7 @@
 //! Original-mm anonymous edits; complex mappings keep joined custody.
 use super::*;
 
-/// An installed root remains covered from acquisition through TLB retirement.
+/// A short loan covers index lookup and PTE installation, never user code.
 /// Only this mapping reader can request a nonblocking upgrade on a fault.
 pub struct MappingRead<'a> {
     view: &'a View,
@@ -15,39 +15,19 @@ impl core::ops::Deref for MappingRead<'_> {
     }
 }
 
-/// A worker owns this admission only until it detaches the hardware root.
-/// Each entry borrows the actual View afresh. Pinning the snapshot prevents
-/// identity reuse even when the original task leaves through an error.
 #[cfg(target_os = "none")]
-pub struct MappingLease {
-    snapshot: Arc<Snapshot>,
-    permit: trames_shared::access::Reader<'static, false>,
-}
-
-#[cfg(target_os = "none")]
-impl MappingLease {
-    pub fn acquire(view: &View) -> Result<Self, Arc<PageWait>> {
-        let gate = &view.snapshot.anonymous.index().gate;
-        let permit = gate
-            .try_read_owned()
-            .ok_or_else(|| PageWait::resource(gate.clone()))?;
-        Ok(Self {
-            snapshot: view.snapshot.clone(),
-            permit,
-        })
+impl MappingRead<'_> {
+    /// Retain the stable gate for joined diagnostics, never a borrowed View.
+    pub fn admission(&self) -> Arc<trames_shared::access::Gate<false>> {
+        self.snapshot.anonymous.gate.clone()
     }
 
-    pub fn covers(&self, view: &View) -> bool {
-        Arc::ptr_eq(&self.snapshot, &view.snapshot)
-    }
-
-    pub fn read<'a>(&'a self, view: &'a mut View) -> MappingRead<'a> {
-        assert!(self.covers(view));
-        view.refresh_mappings();
-        MappingRead {
-            view,
-            permit: &self.permit,
-        }
+    /// Exclude all other installers while rebinding the physical root.
+    /// The backend must also exclude any CPU still using that root.
+    pub fn replace_root<R>(&self, replace: impl FnOnce() -> R) -> Result<R, Arc<PageWait>> {
+        self.permit
+            .try_exclusive(replace)
+            .ok_or_else(|| PageWait::resource(self.snapshot.anonymous.gate.drain()))
     }
 }
 
@@ -57,7 +37,7 @@ impl View {
     #[cfg(not(target_os = "none"))]
     pub fn with_mapping_read<R>(&mut self, run: impl FnOnce(&Self) -> R) -> R {
         let snapshot = self.snapshot.clone();
-        let _guard = snapshot.anonymous.index().gate.read();
+        let _guard = snapshot.anonymous.gate.read();
         self.refresh_mappings();
         run(self)
     }
@@ -68,10 +48,8 @@ impl View {
         run: impl FnOnce(&MappingRead<'_>) -> R,
     ) -> Result<R, Arc<PageWait>> {
         let snapshot = self.snapshot.clone();
-        let gate = &snapshot.anonymous.index().gate;
-        let Some(permit) = gate.try_read() else {
-            return Err(PageWait::resource(gate.clone()));
-        };
+        let gate = &snapshot.anonymous.gate;
+        let permit = gate.install().map_err(PageWait::resource)?;
         self.refresh_mappings();
         let read = MappingRead {
             view: self,
@@ -81,7 +59,78 @@ impl View {
     }
 }
 
+/// An admitted move can touch only its two declared intervals. Keep
+/// Linux's address selection, limit checks and errno ordering at the caller.
+/// In particular, a failed fixed move may already have cleared its target.
+pub struct Remap<'a> {
+    memory: &'a mut Memory,
+    source: core::ops::Range<u64>,
+    target: core::ops::Range<u64>,
+}
+
+impl Remap<'_> {
+    pub fn memory(&self) -> &Memory {
+        self.memory
+    }
+    pub fn remove_target(&mut self) -> Result<(), MemoryError> {
+        self.memory
+            .unmap(self.target.start, self.target.end - self.target.start)
+    }
+    pub fn shrink_source(&mut self) -> Result<(), MemoryError> {
+        let end = self.source.start + (self.target.end - self.target.start);
+        if end < self.source.end {
+            self.memory.unmap(end, self.source.end - end)?;
+            self.source.end = end;
+        }
+        Ok(())
+    }
+    pub fn commit(self, tail_lock: Option<bool>) -> Result<(), MemoryError> {
+        let old = self.source.start;
+        let len = self.source.end - old;
+        let at = self.target.start;
+        let new_len = self.target.end - at;
+        if len == 0 {
+            self.memory.alias_shared_mapping(old, at, new_len)?;
+        } else {
+            // A fixed destination was cleared by remove_target, before
+            // validating growth. Never run its teardown twice.
+            self.memory.remap(old, len, at, new_len, false)?;
+        }
+        if tail_lock == Some(false) && new_len > len {
+            let _ = self
+                .memory
+                .set_range_lock(at + len, new_len - len, tail_lock);
+        }
+        Ok(())
+    }
+}
+
 impl Memory {
+    /// The joined and live paths commit the same checked VMA operation.
+    pub fn apply_anonymous_edit(
+        &mut self,
+        address: u64,
+        len: u64,
+        edit: AnonymousEdit,
+    ) -> Result<(), MemoryError> {
+        match edit {
+            AnonymousEdit::Map {
+                permissions,
+                replace,
+            } => {
+                if replace {
+                    self.map_fixed(address, len, permissions)
+                } else {
+                    self.map(address, len, permissions)
+                }
+            }
+            AnonymousEdit::Reserve { replace } => self.reserve(address, len, replace),
+            AnonymousEdit::Unmap => self.unmap(address, len),
+            AnonymousEdit::Protect(permissions) => self.protect(address, len, permissions),
+            AnonymousEdit::Discard => self.discard(address, len),
+        }
+    }
+
     /// None declines before effects. File/custom mappings, pins materialized
     /// into explicit descriptors, userfaults and older retained generations
     /// continue through the original complete checkpoint.
@@ -90,11 +139,69 @@ impl Memory {
         address: u64,
         len: u64,
         edit: AnonymousEdit,
-    ) -> Option<Result<(), MemoryError>> {
+    ) -> Option<Result<MappingProgress, MemoryError>> {
         if let Some(root) = &self.shared {
             return root.borrow_mut().edit_anonymous_live(address, len, edit);
         }
         let end = Self::mapping_end(address, len).ok()?;
+        self.edit_private_ranges(&[address..end], Some(edit), |m| {
+            m.apply_anonymous_edit(address, len, edit)
+        })
+    }
+
+    /// Retain one result across both sides of a move. The closure cannot
+    /// start before admission or gain write access outside those ranges.
+    pub fn with_remap<T>(
+        &mut self,
+        source: core::ops::Range<u64>,
+        target: core::ops::Range<u64>,
+        live: bool,
+        run: impl FnOnce(Remap<'_>) -> T,
+    ) -> Option<Result<MappingProgress<T>, MemoryError>> {
+        if let Some(root) = &self.shared {
+            return root.borrow_mut().with_remap(source, target, live, run);
+        }
+        if !live {
+            return Some(Ok(MappingProgress::ready(run(Remap {
+                memory: self,
+                source,
+                target,
+            }))));
+        }
+        // A zero-size source creates a shared alias. File/provider aliases
+        // remain with their original layout admission and callbacks.
+        if source.is_empty()
+            || target.is_empty()
+            || Self::mapping_end(source.start, source.end - source.start).is_err()
+            || Self::mapping_end(target.start, target.end - target.start).is_err()
+        {
+            return None;
+        }
+        let mut ranges = [source.clone(), target.clone()];
+        let count = if source.start == target.start {
+            ranges[0].end = source.end.max(target.end);
+            1
+        } else {
+            if source.start < target.end && target.start < source.end {
+                return None;
+            }
+            2
+        };
+        self.edit_private_ranges(&ranges[..count], None, |memory| {
+            Ok(run(Remap {
+                memory,
+                source,
+                target,
+            }))
+        })
+    }
+
+    fn edit_private_ranges<T>(
+        &mut self,
+        ranges: &[core::ops::Range<u64>],
+        edit: Option<AnonymousEdit>,
+        apply: impl FnOnce(&mut Memory) -> Result<T, MemoryError>,
+    ) -> Option<Result<MappingProgress<T>, MemoryError>> {
         let state = self
             .execution_state
             .clone()
@@ -103,7 +210,7 @@ impl Memory {
         let cache = self.parallel_cache.as_ref()?;
         if (!snapshot.hardware && !state.software_mappings())
             || !Arc::ptr_eq(snapshot.anonymous.index(), &self.anonymous.live)
-            || !snapshot.mapping.covers(&self.parallel_users.count)
+            || !snapshot.users.sole()
             || self.userfaults.is_some()
             || self.mapping_cleanup_pending()
             || !self.parallel_mappings.is_empty()
@@ -114,53 +221,85 @@ impl Memory {
             || !snapshot
                 .anonymous
                 .published_changes(&self.anonymous, &self.parallel_anonymous_changes)
-            || self.pages.range(address..end).next().is_some()
-            || self.locks.overlaps(address, end)
-            || self
-                .anonymous
-                .overlapping(address, end)
-                .iter()
-                .any(|(_, r)| r.page.permissions.execute || r.page.backing.is_some())
-            || matches!(edit, AnonymousEdit::Protect(p) if p.execute)
+            || matches!(edit, Some(AnonymousEdit::Protect(p)) if p.execute)
+            || matches!(edit, Some(AnonymousEdit::Map { permissions, .. }) if permissions.execute)
+            || (!snapshot.hardware
+                && matches!(
+                    edit,
+                    None | Some(AnonymousEdit::Map { .. } | AnonymousEdit::Reserve { .. })
+                ))
         {
             return None;
         }
-        // Unmapping a placement-bound VMA changes the old View's immutable
-        // NUMA policy too. Other cold fork/dump flags remain original-mm owned.
-        if matches!(edit, AnonymousEdit::Unmap) && self.vma_policy.nodes.overlaps(address, end) {
-            return None;
-        }
-        if state.software_mappings()
-            && matches!(edit, AnonymousEdit::Protect(p) if !snapshot.anonymous.permits_software_protect(address, end, p))
-        {
-            // Immutable private read borrows were admitted before this cohort.
-            // A permission upgrade needs the original complete idle admission.
-            return None;
+        for region in ranges {
+            let (address, end) = (region.start, region.end);
+            if self.pages.range(address..end).next().is_some()
+                || self.locks.overlaps(address, end)
+                || self
+                    .anonymous
+                    .overlapping(address, end)
+                    .iter()
+                    .any(|(_, r)| r.page.permissions.execute || r.page.backing.is_some())
+            {
+                return None;
+            }
+            // Unmapping a placement-bound VMA changes the old View's immutable
+            // NUMA policy too. Other cold fork/dump flags remain original-mm owned.
+            if matches!(
+                edit,
+                None | Some(
+                    AnonymousEdit::Unmap
+                        | AnonymousEdit::Map { replace: true, .. }
+                        | AnonymousEdit::Reserve { replace: true }
+                )
+            ) && self.vma_policy.nodes.overlaps(address, end)
+            {
+                return None;
+            }
+            if state.software_mappings()
+                && matches!(edit, Some(AnonymousEdit::Protect(p)) if !snapshot.anonymous.permits_software_protect(address, end, p))
+            {
+                // A permission upgrade over an immutable private read borrow
+                // needs the original complete idle admission.
+                return None;
+            }
         }
 
         let index = self.anonymous.live.clone();
-        let writer = index.gate.write()?;
+        let writer = match snapshot.anonymous.gate.edit() {
+            Ok(writer) => writer,
+            Err(wait) => return Some(Ok(MappingProgress::Retry(PageWait::resource(wait)))),
+        };
         // Reuse the complete original VMA validation and mutation, including
         // split budgets, proc layout, origins and Linux errno. Its normal
         // retire_sparse detaches the publication for joined edits. This scope
         // alone restores the same live index and publishes its replacement
         // before releasing the writer; no new View can be constructed through
         // this exclusively owned original Memory in between.
-        let result = match edit {
-            AnonymousEdit::Unmap => self.unmap(address, len),
-            AnonymousEdit::Protect(permissions) => self.protect(address, len, permissions),
-            AnonymousEdit::Discard => self.discard(address, len),
+        let before = self.revision;
+        let result = apply(self);
+        self.anonymous.live = index;
+        let value = match result {
+            Ok(value) => value,
+            Err(error) => return Some(Err(error)),
         };
-        self.anonymous.live = index.clone();
-        if let Err(error) = result {
-            return Some(Err(error));
+        if edit.is_none() && self.revision == before {
+            return Some(Ok(MappingProgress::ready(value)));
         }
-        let retired = snapshot.anonymous.replace_live(
-            &self.anonymous,
-            address,
-            end,
-            state.software_mappings() && matches!(edit, AnonymousEdit::Protect(_)),
-        );
+        let mut retired = Vec::new();
+        for change in ranges {
+            let mut pages = snapshot.anonymous.replace_live(
+                &self.anonymous,
+                change.start,
+                change.end,
+                state.software_mappings() && matches!(edit, Some(AnonymousEdit::Protect(_))),
+            );
+            if retired.is_empty() {
+                retired = pages;
+            } else {
+                retired.append(&mut pages);
+            }
+        }
         if !self.reservation_changes.is_empty() {
             snapshot
                 .reservations
@@ -168,14 +307,29 @@ impl Memory {
         }
         // Withdraw the old hardware mappings while export/install is excluded.
         // Their independent strong owners stay in the backend retirement queue.
-        let generation = state.invalidate_mappings(address..end);
-        let change = address..end;
+        let withdrawal = state.invalidate_mappings(ranges);
         snapshot
             .anonymous
-            .note_changes(core::slice::from_ref(&change), new_backing_identity());
-        snapshot
-            .mapping
-            .publish(&snapshot.tlb_epoch, change, retired);
+            .note_changes(ranges, new_backing_identity());
+        // Actual kernel accesses hold their own Arc<Frame>. Hardware
+        // translations have an independent withdrawal/acknowledgement.
+        // Only software operand rows need a range and retirement journal.
+        let physical = if snapshot.mapping.advance_unobserved(&snapshot.tlb_epoch) {
+            Some(retired)
+        } else {
+            // A software actor must acknowledge the last range before
+            // any of this edit's frames are reclaimed. Keep the gap intact.
+            let (last, preceding) = ranges.split_last().expect("mapping edit");
+            for change in preceding {
+                snapshot
+                    .mapping
+                    .publish(&snapshot.tlb_epoch, change.clone(), Vec::new());
+            }
+            snapshot
+                .mapping
+                .publish(&snapshot.tlb_epoch, last.clone(), retired);
+            None
+        };
         // Canonical residents may now leave the source index. Old software
         // Frames and hardware PTE owners still pin their physical allocations.
         self.anonymous.prune(&self.anonymous_retired);
@@ -186,8 +340,18 @@ impl Memory {
         drop(writer);
         // Never wait with the writer held: an interrupted peer can be in its
         // original page-fault path and must acquire the read side to finish.
-        let result = generation.and_then(|generation| state.complete_mapping_edit(generation));
-        snapshot.mapping.reclaim();
+        let result = withdrawal.and_then(|change| {
+            state.complete_mapping_edit(change.generation)?;
+            Ok(MappingProgress::Committed {
+                value,
+                completion: change.wait.filter(|wait| !wait.ready()),
+            })
+        });
+        if let Some(owners) = physical {
+            drop(owners);
+        } else {
+            snapshot.mapping.reclaim();
+        }
         Some(result)
     }
 }
@@ -199,14 +363,23 @@ mod tests {
     struct Backend {
         edits: AtomicU64,
         completions: AtomicU64,
+        deferred: Option<Arc<PageWait>>,
+        withdrawn: std::sync::Mutex<Vec<core::ops::Range<u64>>>,
     }
     impl ExecutionState for Backend {
         fn invalidate_instructions(&self) {}
         fn concurrent_mappings(&self) -> bool {
             true
         }
-        fn invalidate_mappings(&self, _: core::ops::Range<u64>) -> Result<u64, MemoryError> {
-            Ok(self.edits.fetch_add(1, Ordering::Relaxed) + 1)
+        fn invalidate_mappings(
+            &self,
+            ranges: &[core::ops::Range<u64>],
+        ) -> Result<MappingWithdrawal, MemoryError> {
+            *self.withdrawn.lock().unwrap() = ranges.to_vec();
+            Ok(MappingWithdrawal {
+                generation: self.edits.fetch_add(1, Ordering::Relaxed) + 1,
+                wait: self.deferred.clone(),
+            })
         }
         fn complete_mapping_edit(&self, _: u64) -> Result<(), MemoryError> {
             self.completions.fetch_add(1, Ordering::Relaxed);
@@ -223,6 +396,205 @@ mod tests {
         registry.use_hardware();
         (memory, registry, backend)
     }
+    #[test]
+    fn private_replacement_publishes_the_same_mm_without_software_descriptors() {
+        let (mut memory, mut registry, backend) = source();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        let same = view.snapshot.clone();
+        let range = BASE + 4 * PAGE_SIZE;
+        view.write_array(BASE, 77u64.to_le_bytes()).unwrap();
+        let mut old = None;
+        for i in 1..=40u64 {
+            for edit in [
+                AnonymousEdit::Map {
+                    permissions: Permissions::RW,
+                    replace: true,
+                },
+                AnonymousEdit::Protect(Permissions::R),
+                AnonymousEdit::Unmap,
+                AnonymousEdit::Reserve { replace: true },
+                AnonymousEdit::Protect(Permissions::RW),
+            ] {
+                assert!(
+                    matches!(
+                        memory.edit_anonymous_live(range, 2 * PAGE_SIZE, edit),
+                        Some(Ok(MappingProgress::Committed {
+                            completion: None,
+                            ..
+                        }))
+                    ),
+                    "{edit:?}"
+                );
+                view.refresh_mappings();
+                assert_eq!(view.read_u64(BASE), Ok(77));
+                assert!(memory
+                    .pages
+                    .range(range..range + 2 * PAGE_SIZE)
+                    .next()
+                    .is_none());
+                match edit {
+                    AnonymousEdit::Map { .. } | AnonymousEdit::Protect(Permissions::RW) => {
+                        assert_eq!(view.read_u64(range), Ok(0));
+                        view.write_array(range, i.to_le_bytes()).unwrap();
+                        old = Some(view.frame(range, Access::Read).unwrap().bytes.clone());
+                    }
+                    AnonymousEdit::Protect(_) => {
+                        assert_eq!(view.read_u64(range), Ok(i));
+                        assert!(view.write_array(range, [1; 8]).is_err());
+                    }
+                    AnonymousEdit::Unmap | AnonymousEdit::Reserve { .. } => {
+                        assert!(view.read_u64(range).is_err());
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        // External file changes must not rebuild a purely anonymous mm
+        // or hide the existing physical generation from later editors.
+        backing::backing_changed();
+        let next = memory.parallel_view(&mut registry).unwrap();
+        assert!(Arc::ptr_eq(&same, &next.snapshot));
+        assert_eq!(backend.completions.load(Ordering::Relaxed), 200);
+        drop((view, next, same, old));
+        memory.commit_parallel().unwrap();
+        let software = memory.parallel_view(&mut Registry::default()).unwrap();
+        assert_eq!(software.read_u64(range), Ok(40));
+        assert_eq!(software.read_u64(BASE), Ok(77));
+    }
+
+    #[test]
+    fn moving_part_of_a_sparse_vma_preserves_the_old_cpu_last_write_and_charge() {
+        const P: u64 = PAGE_SIZE;
+        let (mut memory, mut registry, _) = source();
+        let wait = Arc::new(PageWait::default());
+        let backend = Arc::new(Backend {
+            deferred: Some(wait.clone()),
+            ..Backend::default()
+        });
+        memory.set_execution_state(backend.clone());
+        let old = BASE + 2 * P;
+        let new = (1u64 << 34) - P;
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        for i in 0..4u64 {
+            view.write_array(old - P + i * P, (i + 10).to_le_bytes())
+                .unwrap();
+        }
+        let original = view.frame(old, Access::Read).unwrap().bytes.clone();
+        let resident = memory.resident_bytes();
+        let source = old..old + 2 * P;
+        let destination = new..new + (1 << 30);
+        let progress = memory.with_remap(source.clone(), destination.clone(), true, |op| {
+            op.commit(None)
+        });
+        let Some(Ok(MappingProgress::Committed {
+            value: Ok(()),
+            completion: Some(ack),
+        })) = progress
+        else {
+            panic!("the move must own its revocation")
+        };
+        assert!(Arc::ptr_eq(&wait, &ack) && !ack.ready());
+        assert_eq!(backend.edits.load(Ordering::Relaxed), 1);
+        assert_eq!(*backend.withdrawn.lock().unwrap(), [source, destination]);
+        assert_eq!(memory.resident_bytes(), resident);
+        assert!(memory.pages.is_empty());
+        original
+            .mutable()
+            .unwrap()
+            .copy_write(0, &91u64.to_le_bytes());
+        wait.finish();
+        view.refresh_mappings();
+        assert_eq!(view.read_u64(old), Err(MemoryError::Unmapped(old)));
+        assert_eq!(view.read_u64(old + P), Err(MemoryError::Unmapped(old + P)));
+        assert_eq!(view.read_u64(old - P), Ok(10));
+        assert_eq!(view.read_u64(old + 2 * P), Ok(13));
+        assert_eq!(view.read_u64(new), Ok(91));
+        assert_eq!(view.read_u64(new + P), Ok(12));
+        assert_eq!(memory.resident_bytes(), resident);
+        assert_eq!(view.read_u64(new + 2 * P), Ok(0));
+        assert_eq!(view.read_u64(new + (1 << 30) - P), Ok(0));
+        drop((view, original));
+        memory.commit_parallel().unwrap();
+        let software = memory.parallel_view(&mut Registry::default()).unwrap();
+        assert_eq!(software.read_u64(new), Ok(91));
+        assert_eq!(software.read_u64(new + P), Ok(12));
+        assert_eq!(software.read_u64(old + 2 * P), Ok(13));
+    }
+
+    #[test]
+    fn failed_and_unsupported_replacements_keep_the_current_mapping() {
+        let (mut memory, mut registry, backend) = source();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        view.write_array(BASE, 17u64.to_le_bytes()).unwrap();
+        assert!(matches!(
+            memory.edit_anonymous_live(
+                BASE,
+                PAGE_SIZE,
+                AnonymousEdit::Map {
+                    permissions: Permissions::RW,
+                    replace: false
+                }
+            ),
+            Some(Err(MemoryError::Overlap(BASE)))
+        ));
+        assert!(memory
+            .edit_anonymous_live(
+                BASE,
+                PAGE_SIZE,
+                AnonymousEdit::Map {
+                    permissions: Permissions::RX,
+                    replace: true
+                }
+            )
+            .is_none());
+        assert_eq!(view.read_u64(BASE), Ok(17));
+        assert_eq!(backend.edits.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn committed_edit_can_wait_without_replaying_or_holding_the_installer() {
+        let (mut memory, mut registry, _) = source();
+        let wait = Arc::new(PageWait::default());
+        let backend = Arc::new(Backend {
+            deferred: Some(wait.clone()),
+            ..Backend::default()
+        });
+        memory.set_execution_state(backend.clone());
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        view.write_array(BASE, 42u64.to_le_bytes()).unwrap();
+        let MappingProgress::Committed {
+            completion: Some(ack),
+            ..
+        } = memory
+            .edit_anonymous_live(BASE, PAGE_SIZE, AnonymousEdit::Discard)
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("published discard must wait for its own acknowledgement")
+        };
+        assert!(Arc::ptr_eq(&wait, &ack) && !ack.ready());
+        assert!(view.snapshot.anonymous.gate.edit().is_ok());
+        view.refresh_mappings();
+        assert_eq!(view.read_u64(BASE), Ok(0));
+        view.write_array(BASE, 19u64.to_le_bytes()).unwrap();
+        drop(ack);
+        wait.finish();
+        assert_eq!(view.read_u64(BASE), Ok(19));
+        assert!(matches!(
+            memory.edit_anonymous_live(BASE, PAGE_SIZE, AnonymousEdit::Protect(Permissions::R)),
+            Some(Ok(MappingProgress::Committed {
+                completion: None,
+                ..
+            }))
+        ));
+        assert_eq!(backend.edits.load(Ordering::Relaxed), 2);
+        assert_eq!(backend.completions.load(Ordering::Relaxed), 2);
+    }
+
     #[test]
     fn destructive_edits_reuse_the_same_index_and_view_and_revoke_cached_frames() {
         let (mut memory, mut registry, backend) = source();
@@ -296,11 +668,39 @@ mod tests {
         memory.unmap(BASE, PAGE_SIZE).unwrap();
         let next = memory.parallel_view(&mut registry).unwrap();
         assert!(!Arc::ptr_eq(&view.snapshot, &next.snapshot));
+        assert!(!Arc::ptr_eq(
+            view.snapshot.anonymous.index(),
+            next.snapshot.anonymous.index()
+        ));
+        assert!(Arc::ptr_eq(
+            &view.snapshot.anonymous.gate,
+            &next.snapshot.anonymous.gate
+        ));
+        let prior = view.snapshot.anonymous.gate.try_read().unwrap();
+        assert!(next.snapshot.anonymous.gate.try_write().is_none());
+        drop(prior);
+        assert!(next.snapshot.anonymous.gate.try_write().is_some());
         assert!(memory
             .edit_anonymous_live(BASE + PAGE_SIZE, PAGE_SIZE, AnonymousEdit::Unmap)
             .is_none());
         assert!(memory.check(BASE + PAGE_SIZE, 1, Access::Read).is_ok());
     }
+    #[test]
+    fn mapping_admission_is_shared_by_clone_vm_and_independent_after_fork() {
+        let (mut memory, mut registry, _) = source();
+        let mut shared = memory.share();
+        let mut child = shared.try_fork().unwrap();
+        let first = memory.parallel_view(&mut registry).unwrap();
+        let peer = shared.parallel_view(&mut registry).unwrap();
+        let separate = child.parallel_view(&mut registry).unwrap();
+        let gate = &first.snapshot.anonymous.gate;
+        assert!(Arc::ptr_eq(gate, &peer.snapshot.anonymous.gate));
+        assert!(!Arc::ptr_eq(gate, &separate.snapshot.anonymous.gate));
+        let _parent = gate.try_read().unwrap();
+        assert!(peer.snapshot.anonymous.gate.try_write().is_none());
+        assert!(separate.snapshot.anonymous.gate.try_write().is_some());
+    }
+
     #[test]
     fn unpublished_source_changes_cannot_be_mistaken_for_live_additions() {
         let (mut memory, mut registry, _) = source();
@@ -338,6 +738,130 @@ mod tests {
             }
         });
     }
+    #[test]
+    fn old_generation_cannot_be_hidden_by_concurrent_current_view_churn() {
+        let (mut memory, mut registry, backend) = source();
+        let old = memory.parallel_view(&mut registry).unwrap();
+        memory.unmap(BASE, PAGE_SIZE).unwrap();
+        let current = memory.parallel_view(&mut registry).unwrap();
+        let snapshot = &current.snapshot;
+        assert!(!Arc::ptr_eq(&old.snapshot, snapshot));
+        let edit = || AnonymousEdit::Protect(Permissions::R);
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let worker = current.clone();
+            scope.spawn(|| {
+                let local = worker;
+                barrier.wait();
+                for _ in 0..8192 {
+                    drop(local.clone());
+                }
+            });
+            barrier.wait();
+            for _ in 0..2048 {
+                assert!(!snapshot.users.sole());
+                assert!(memory
+                    .edit_anonymous_live(BASE + PAGE_SIZE, PAGE_SIZE, edit())
+                    .is_none());
+            }
+        });
+        assert_eq!(backend.edits.load(Ordering::Relaxed), 0);
+        // A hardware lease may outlive its task but still owns the generation.
+        let pin = old.snapshot.clone();
+        drop(old);
+        assert!(!snapshot.users.sole());
+        drop(pin);
+        assert!(snapshot.users.sole());
+        memory
+            .edit_anonymous_live(BASE + PAGE_SIZE, PAGE_SIZE, edit())
+            .unwrap()
+            .unwrap();
+        assert_eq!(backend.completions.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn physical_views_pin_only_the_pages_they_borrow_and_skip_software_retirement() {
+        let (mut memory, mut registry, backend) = source();
+        let mut owner = memory.parallel_view(&mut registry).unwrap();
+        owner.enable_hardware();
+        let mut readers: Vec<_> = (0..96).map(|_| owner.clone()).collect();
+        let snapshot = owner.snapshot.clone();
+        assert_eq!(snapshot.mapping.software_work(), (0, 0, 0));
+        assert!(snapshot.users.sole());
+        for (i, reader) in readers.iter_mut().enumerate() {
+            reader
+                .write_array(BASE + i as u64 * PAGE_SIZE, [42])
+                .unwrap();
+        }
+        let pinned = Arc::downgrade(&readers[0].frame(BASE, Access::Read).unwrap().bytes);
+        let before = snapshot.mapping.reclaims();
+        for i in 0..readers.len() {
+            let at = BASE + i as u64 * PAGE_SIZE;
+            memory
+                .edit_anonymous_live(at, PAGE_SIZE, AnonymousEdit::Discard)
+                .unwrap()
+                .unwrap();
+            assert_eq!(snapshot.mapping.software_work(), (0, 0, 0));
+            assert_eq!(owner.read_array::<1>(at).unwrap(), [0]);
+            owner.park_mappings();
+            owner.refresh_mappings();
+        }
+        assert_eq!(backend.completions.load(Ordering::Relaxed), 96);
+        assert!(pinned.upgrade().is_some());
+        assert_eq!(readers[0].read_array::<1>(BASE).unwrap(), [42]);
+        readers[0].park_mappings();
+        // The 95 other live users refer to different pages. None may
+        // delay the release of this frame or the next hardware admission.
+        assert!(pinned.upgrade().is_none());
+        readers[0].refresh_mappings();
+        assert_eq!(readers[0].read_array::<1>(BASE).unwrap(), [0]);
+        drop(readers);
+        assert!(snapshot.users.sole());
+        assert_eq!(snapshot.mapping.reclaims(), before);
+    }
+
+    #[test]
+    fn fastmem_registers_before_reusing_rows_and_retires_on_hardware_transition() {
+        let (mut memory, mut registry, _) = source();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        let snapshot = view.snapshot.clone();
+        for i in 1..=32 {
+            view.enable_fastmem();
+            view.write_array(BASE, [i]).unwrap();
+            let mut sibling = view.clone();
+            assert_eq!(sibling.read_array::<1>(BASE).unwrap(), [i]);
+            assert_eq!(snapshot.mapping.software_work().0, 2);
+            sibling.park_mappings();
+            sibling.enable_hardware();
+            assert_eq!(snapshot.mapping.software_work().0, 1);
+            memory
+                .edit_anonymous_live(BASE, PAGE_SIZE, AnonymousEdit::Discard)
+                .unwrap()
+                .unwrap();
+            assert_eq!(snapshot.mapping.software_work().2, 1);
+            view.enable_hardware();
+            assert_eq!(snapshot.mapping.software_work().0, 0);
+            assert_eq!(snapshot.mapping.software_work().2, 0);
+            assert!(snapshot.users.sole());
+            memory
+                .edit_anonymous_live(BASE, PAGE_SIZE, AnonymousEdit::Protect(Permissions::R))
+                .unwrap()
+                .unwrap();
+            view.enable_fastmem();
+            assert_eq!(view.read_array::<1>(BASE).unwrap(), [0]);
+            assert!(matches!(
+                view.write_array(BASE, [i]),
+                Err(MemoryError::Permission { .. })
+            ));
+            view.enable_hardware();
+            memory
+                .edit_anonymous_live(BASE, PAGE_SIZE, AnonymousEdit::Protect(Permissions::RW))
+                .unwrap()
+                .unwrap();
+        }
+    }
+
     #[test]
     fn parked_hardware_actor_releases_the_last_access_pin() {
         let (mut memory, mut registry, _) = source();

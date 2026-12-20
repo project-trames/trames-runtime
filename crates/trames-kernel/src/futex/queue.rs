@@ -9,7 +9,8 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 mod dispatch;
 pub use dispatch::Effect;
@@ -53,9 +54,9 @@ mod hosted {
         pub fn buckets_available(&self) -> bool {
             self.queues.iter().all(|q| {
                 #[cfg(target_vendor = "apple")]
-                let result = q.try_write();
+                let result = q.queues.try_write();
                 #[cfg(not(target_vendor = "apple"))]
-                let result = q.try_lock();
+                let result = q.queues.try_lock();
                 result.is_ok()
             })
         }
@@ -92,26 +93,81 @@ enum PiRelease<'a> {
 }
 type Queues<P> = BTreeMap<Key, VecDeque<Arc<Ticket<P>>>>;
 
-// On Apple the lock word now lives in the bucket itself. Keep hot words
-// of adjacent shards off the same cache line. Do not pad individual tickets.
+// Keep the lock and waiter hint of adjacent shards off the same cache
+// line. Individual tickets need no padding.
 #[cfg_attr(all(feature = "hosted", target_vendor = "apple"), repr(align(128)))]
-struct Bucket<T>(T);
-impl<T> core::ops::Deref for Bucket<T> {
-    type Target = T;
-    fn deref(&self) -> &T {
-        &self.0
+#[repr(align(64))]
+struct Bucket<P: Platform> {
+    queues: P::Mutex<Queues<P>>,
+    pending: AtomicBool,
+}
+
+struct Guard<'a, P: Platform, G: DerefMut<Target = Queues<P>>> {
+    bucket: &'a Bucket<P>,
+    held: G,
+}
+impl<P: Platform, G: DerefMut<Target = Queues<P>>> Deref for Guard<'_, P, G> {
+    type Target = Queues<P>;
+    fn deref(&self) -> &Self::Target {
+        &self.held
+    }
+}
+impl<P: Platform, G: DerefMut<Target = Queues<P>>> DerefMut for Guard<'_, P, G> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.held
+    }
+}
+impl<P: Platform, G: DerefMut<Target = Queues<P>>> Drop for Guard<'_, P, G> {
+    fn drop(&mut self) {
+        // Includes failed comparisons, cancellation, transfer and PI exit.
+        // Only the lock holder clears the hint, before releasing the bucket.
+        if self.held.is_empty() {
+            self.bucket.pending.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+impl<P: Platform> Bucket<P> {
+    fn guard(&self) -> impl DerefMut<Target = Queues<P>> + '_ {
+        Guard {
+            bucket: self,
+            held: self.queues.guard(),
+        }
+    }
+
+    fn register(&self) -> impl DerefMut<Target = Queues<P>> + '_ {
+        let held = self.guard();
+        self.announce();
+        held
+    }
+
+    // Called under the bucket lock, before the user-word comparison or
+    // requeue. The paired store/load barriers rule out observing both the
+    // old futex value here and an empty bucket in wake. No scheduler or
+    // memory-backend lock substitutes for this ordering.
+    fn announce(&self) {
+        self.pending.store(true, Ordering::Relaxed);
+        fence(Ordering::SeqCst);
+    }
+
+    fn may_have_waiters(&self) -> bool {
+        fence(Ordering::SeqCst);
+        self.pending.load(Ordering::Relaxed)
     }
 }
 
 pub struct Table<P: Platform> {
     pi_shards: AtomicU64,
-    queues: [Bucket<P::Mutex<Queues<P>>>; SHARDS],
+    queues: [Bucket<P>; SHARDS],
 }
 impl<P: Platform> Default for Table<P> {
     fn default() -> Self {
         Self {
             pi_shards: AtomicU64::new(0),
-            queues: core::array::from_fn(|_| Bucket(P::Mutex::from(Queues::new()))),
+            queues: core::array::from_fn(|_| Bucket {
+                queues: P::Mutex::from(Queues::new()),
+                pending: AtomicBool::new(false),
+            }),
         }
     }
 }
@@ -156,6 +212,20 @@ impl<P: Platform> core::ops::Deref for Registration<P> {
 pub type Delivery<P> = (Arc<Ticket<P>>, Option<Arc<<P as Platform>::Target>>);
 
 impl<P: Platform> Ticket<P> {
+    /// The returning task owns delivery until its queue transaction
+    /// publishes the wait. Call end_return exactly once on success.
+    #[must_use]
+    pub fn begin_return(&self) -> bool {
+        self.registration.result.begin_return()
+    }
+
+    /// True means selection is already committed, and the returning
+    /// owner must process it before releasing the queue.
+    #[must_use]
+    pub fn end_return(&self) -> bool {
+        self.registration.result.end_return()
+    }
+
     pub fn bind(&self, target: Weak<P::Target>) {
         // The last weak reference can free the old executor's allocation.
         let retired = self.registration.target.guard().replace(target);
@@ -174,6 +244,11 @@ impl<P: Platform> Ticket<P> {
         self.registration.result.wake(self.index)
     }
     fn resolve(ticket: &mut Arc<Self>) -> bool {
+        // Single wake, vector, requeue and broadcast all pass this point.
+        // Selection already counted the winner and published its value.
+        if ticket.registration.result.selected_locally() {
+            return false;
+        }
         if let Some(original) = &ticket.registration.original {
             let Some(original) = original.upgrade() else {
                 return false;
@@ -316,10 +391,8 @@ impl<P: Platform> Table<P> {
         target: Option<Weak<P::Target>>,
         compare: impl FnOnce() -> Result<(), E>,
     ) -> Result<Arc<Wait<P>>, E> {
-        let mut queues = self.queues[shard(key)].guard();
-        // Compare and registration share the wake lock, so a concurrent wake
-        // cannot fall between them. Mapping edits still require joined views.
-        compare()?;
+        // Construct the ticket before taking the bucket. On a mismatch
+        // or a page wait the guard drops before the unpublished ticket.
         let ticket = Arc::new(Ticket {
             pid,
             pi_tid: 0,
@@ -329,7 +402,12 @@ impl<P: Platform> Table<P> {
             index: None,
             key: P::TicketLock::from(key),
         });
+        let mut queues = self.queues[shard(key)].register();
+        // Compare and registration share the wake lock, so a concurrent wake
+        // cannot fall between them. Mapping edits still require joined views.
+        compare()?;
         queues.entry(key).or_default().push_back(ticket.clone());
+        drop(queues);
         Ok(Arc::new(Wait {
             ticket,
             members: Vec::new(),
@@ -347,13 +425,6 @@ impl<P: Platform> Table<P> {
         let mut shards: Vec<_> = keys.iter().map(|&key| shard(key)).collect();
         shards.sort_unstable();
         shards.dedup();
-        // Same ascending bucket order as requeue/wake-op. Only the actual
-        // address buckets are held, and no callback runs while they are held.
-        let mut queues: BTreeMap<_, _> = shards
-            .into_iter()
-            .map(|index| (index, self.queues[index].guard()))
-            .collect();
-        compare()?;
         // Initialize the weak backlink before exposing any vector member.
         // No extra synchronization or strong cycle is needed.
         let mut tickets = Vec::with_capacity(keys.len());
@@ -374,14 +445,21 @@ impl<P: Platform> Table<P> {
         };
         tickets.push(ticket.clone());
         tickets.extend((1..keys.len()).map(|i| Arc::new(member(i, outcome.clone()))));
+        // Allocate before acquiring any bucket. Ascending unique shard
+        // order matches requeue and WAKE_OP, including duplicate keys.
+        let mut queues = Vec::with_capacity(shards.len());
+        for &index in &shards {
+            queues.push(self.queues[index].register());
+        }
+        compare()?;
         for (&key, ticket) in keys.iter().zip(&tickets) {
-            queues
-                .get_mut(&shard(key))
-                .unwrap()
+            let index = shards.binary_search(&shard(key)).unwrap();
+            queues[index]
                 .entry(key)
                 .or_default()
                 .push_back(ticket.clone());
         }
+        drop(queues);
         Ok(Arc::new(Wait {
             ticket,
             members: tickets.into_iter().skip(1).collect(),
@@ -447,8 +525,9 @@ impl<P: Platform> Table<P> {
 
     fn wake(&self, key: Key, count: u32, bits: u32, ordinary: bool) -> Result<Selection<P>, u32> {
         let mut result = Selection::default();
-        if count != 0 {
-            let mut queues = self.queues[shard(key)].guard();
+        let bucket = &self.queues[shard(key)];
+        if count != 0 && bucket.may_have_waiters() {
+            let mut queues = bucket.guard();
             if ordinary && self.has_pi(&queues, key) {
                 return Err(22);
             }
@@ -470,7 +549,7 @@ impl<P: Platform> Table<P> {
         target: Option<Weak<P::Target>>,
         try_only: bool,
     ) -> Result<Option<Arc<Wait<P>>>, M::Error> {
-        let mut queues = self.queues[shard(key)].guard();
+        let mut queues = self.queues[shard(key)].register();
         // Do not allocate an empty queue on an uncontended lock or a
         // guest-word fault. A retry will check the same bucket again.
         if let Some(queue) = queues.get_mut(&key) {
@@ -517,6 +596,7 @@ impl<P: Platform> Table<P> {
         });
         queues.entry(key).or_default().push_back(ticket.clone());
         self.pi_shards.fetch_or(1 << shard(key), Ordering::Relaxed);
+        drop(queues);
         Ok(Some(Arc::new(Wait {
             ticket,
             members: Vec::new(),
@@ -684,6 +764,9 @@ impl<P: Platform> Table<P> {
         errno: impl FnOnce(u32) -> E,
     ) -> Result<Selection<P>, E> {
         self.with_pair(old, new, |from, to| {
+            if count != 0 && shard(old) != shard(new) {
+                self.queues[shard(new)].announce();
+            }
             if self.has_pi(from, old) || self.has_pi(to.as_deref().unwrap_or(from), new) {
                 return Err(errno(22));
             }

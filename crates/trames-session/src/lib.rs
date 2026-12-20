@@ -37,6 +37,8 @@ mod exit_groups;
 mod futex;
 mod futex_entry;
 mod gpu;
+#[cfg(all(target_os = "none", feature = "handoff-probe"))]
+pub mod handoff;
 mod proc_views;
 mod process;
 mod profile;

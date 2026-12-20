@@ -757,6 +757,132 @@ mod tests {
     }
 
     #[test]
+    fn anonymous_hardware_publication_tracks_only_joined_writes_across_aliases() {
+        use crate::{HardwareWrites, Memory, Permissions, SharedAnonymousPages};
+        struct Dirty(parking_lot::Mutex<Vec<u64>>);
+        impl crate::ExecutionState for Dirty {
+            fn invalidate_instructions(&self) {}
+            fn harvest_hardware_writes(&self, mark: &mut dyn FnMut(u64)) {
+                for va in self.0.lock().drain(..) {
+                    mark(va);
+                }
+            }
+        }
+
+        let pages = SharedAnonymousPages::default().mapping(2);
+        let mut memory = Memory::default();
+        let dirty = Arc::new(Dirty(Default::default()));
+        memory.set_execution_state(dirty.clone());
+        for base in [0x1000, 0x200000] {
+            memory
+                .map_backed(base, pages.clone(), true, Permissions::RW, false)
+                .unwrap();
+            memory.write_array(base, [7]).unwrap();
+            memory.write_array(base + PAGE_SIZE, [9]).unwrap();
+        }
+        let mut registry = Default::default();
+        let view = writer_view(&mut memory, &mut registry);
+        let mut writes = HardwareWrites::with_dirty_tracking();
+        let entry = writes.tracked_entry();
+        assert!(entry.try_publish());
+        for va in [0x1000, 0x2000, 0x200000, 0x201000] {
+            writes.replace(va, Some(view.hardware_write_frame(va).unwrap()));
+        }
+        assert_eq!(writes.publication_sizes(), (0, 0));
+        assert_eq!(writes.tracked_chunks().count(), 2);
+        let versions = || [pages[0].version(), pages[1].version()];
+        let before = versions();
+        for _ in 0..100 {
+            assert!(entry.try_publish());
+        }
+        // The shared clock advances once per entry, including through two
+        // aliases. No provider is charged for writes until the PTE harvest.
+        let entered = before.map(|v| v + 100);
+        assert_eq!(versions(), entered);
+        drop(view);
+        memory.commit_parallel().unwrap();
+        assert_eq!(versions(), entered);
+        let view = writer_view(&mut memory, &mut registry);
+        writes.publish(&view).unwrap();
+        drop(view);
+        dirty.0.lock().extend([0x1000, 0x200000]);
+        memory.commit_parallel().unwrap();
+        assert_eq!(versions(), [entered[0] + 2, entered[1] + 1]);
+        let current = versions();
+        writes.remove_range(0x1000..0x3000);
+        assert_eq!(writes.tracked_chunks().count(), 1);
+        drop(writes);
+        assert_eq!(
+            versions(),
+            current,
+            "unbinding must retain the observed version"
+        );
+    }
+
+    #[test]
+    fn anonymous_hardware_writers_share_versions_until_retirement_and_preserve_code() {
+        use crate::{HardwareWrites, Memory, Permissions, SharedAnonymousPages};
+        let page = SharedAnonymousPages::fixed_mapping(1).pop().unwrap();
+        let mut registry = Default::default();
+        let mut create = || {
+            let mut mm = Memory::default();
+            mm.map_backed(0x1000, vec![page.clone()], true, Permissions::RW, false)
+                .unwrap();
+            mm.write_array(0x1000, [13]).unwrap();
+            let view = writer_view(&mut mm, &mut registry);
+            let mut writes = HardwareWrites::default();
+            writes.replace(0x1000, Some(view.hardware_write_frame(0x1000).unwrap()));
+            assert_eq!(writes.publication_sizes(), (0, 0));
+            (mm, view, writes)
+        };
+        let (mut a, va, wa) = create();
+        let (mut b, vb, wb) = create();
+        let start = page.version();
+        wa.publish(&va).unwrap();
+        wb.publish(&vb).unwrap();
+        assert_eq!(page.version(), start + 2);
+        drop(va);
+        drop(wa);
+        a.commit_parallel().unwrap();
+        let v = page.version();
+        wb.publish(&vb).unwrap();
+        assert_eq!(page.version(), v + 1);
+        drop(vb);
+        drop(wb);
+        b.commit_parallel().unwrap();
+        a.protect(
+            0x1000,
+            PAGE_SIZE,
+            Permissions {
+                execute: true,
+                ..Permissions::RW
+            },
+        )
+        .unwrap();
+        let view = writer_view(&mut a, &mut registry);
+        let token = view.hardware_write_frame(0x1000).unwrap();
+        assert!(token.writers.is_none());
+        let mut code = HardwareWrites::with_dirty_tracking();
+        let entry = code.tracked_entry();
+        code.replace(0x1000, Some(token));
+        assert_eq!(code.publication_sizes(), (1, 0));
+        assert!(!entry.try_publish());
+        let old = view
+            .hardware_page_info(0x1000)
+            .unwrap()
+            .instruction_revision;
+        code.publish(&view).unwrap();
+        assert_ne!(
+            view.hardware_page_info(0x1000)
+                .unwrap()
+                .instruction_revision,
+            old
+        );
+        drop(view);
+        a.commit_parallel().unwrap();
+    }
+
+    #[test]
     fn tracked_writers_only_publish_harvested_pages_and_preserve_failed_suffix() {
         use crate::{HardwareWrites, Memory, Permissions};
         struct Backend(parking_lot::Mutex<Vec<u64>>);

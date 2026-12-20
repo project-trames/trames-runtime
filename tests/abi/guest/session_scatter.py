@@ -12,7 +12,7 @@ from arm_session_check import capture
 from session_probes import build_probes
 
 
-def verify(data):
+def verify(data, *, amd64=None):
     header, code, out, err = capture(data)
     if (code, out, err) != (0, b'', b''):
         raise ValueError(('user recovery', code, out[:160], err[:160]))
@@ -28,22 +28,29 @@ def verify(data):
     # gigabytes of empty tables for this small workload.
     if tables > 2 * (mapped // 513) + 128 // 2 + 2:
         raise ValueError(('excessive page-table growth', row.groups()))
+    if amd64 is not None:
+        hits, aliases = re.findall(rb'^TLB .* hits=(\d+) .* aliases=(\d+) ', header, re.M)[0]
+        if not int(hits) or bool(int(aliases)) != amd64:
+            raise ValueError(('missing retained alias synchronization', hits, aliases))
     print(header.decode().strip())
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--amd64', action='store_true')
+    parser.add_argument('--retained', action='store_true',
+                        help='withdraw a live supervisor alias on the first same-mm reuse')
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument('--image', type=Path)
     action.add_argument('--monitor', type=Path)
     action.add_argument('--verify', type=Path)
     args = parser.parse_args()
+    alias_check = args.amd64 if args.retained else None
     if args.verify:
-        return verify(args.verify.read_bytes())
+        return verify(args.verify.read_bytes(), amd64=alias_check)
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
-        kernel = build(folder, args.amd64, 4, scatter_probe=True)
+        kernel = build(folder, args.amd64, 4, scatter_probe=True, write_probe=args.retained)
         probe, = build_probes(folder, args.amd64, ('session_pressure',))
         image = args.image or folder / 'scatter.ram'
         image.write_bytes(pack(kernel, probe.read_bytes(), 128 << 20))
@@ -52,7 +59,7 @@ def main():
                                  capture_output=True, timeout=35)
             if run.returncode:
                 raise ValueError((run.returncode, run.stdout[:600], run.stderr[:600]))
-            verify(run.stdout)
+            verify(run.stdout, amd64=alias_check)
 
 
 if __name__ == '__main__':

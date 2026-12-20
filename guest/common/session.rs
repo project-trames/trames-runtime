@@ -21,6 +21,9 @@ mod disk;
 mod exit_bench;
 #[path = "gpu.rs"]
 mod gpu;
+#[cfg(session_write_probe)]
+#[path = "idle_probe.rs"]
+mod idle_probe;
 #[path = "init.rs"]
 mod init;
 #[path = "launch.rs"]
@@ -44,6 +47,10 @@ use trames_shared::{spin::Preemption, time::Instant, CpuEvents, IdleReason, Resi
 #[path = "arena.rs"]
 #[allow(dead_code)]
 mod arena;
+#[cfg(all(session_write_probe, session_scatter_probe))]
+pub(super) fn withdraw_test_alias() {
+    arena::scatter_probe::withdraw_alias();
+}
 #[path = "counter.rs"]
 mod counter;
 
@@ -86,8 +93,34 @@ pub(crate) const EXEC_USER_ARMED: u8 = 1;
 pub(crate) const EXEC_USER_TICKLESS: u8 = 2;
 pub(crate) const EXEC_USER_KICKED: u8 = 3;
 
+/// Logical admissions and physical translation events are distinct.
+/// The terminal header exports totals only when the exit audit is disabled.
+#[cfg(session_write_probe)]
+pub(super) struct TranslationProbe {
+    pub(super) first: AtomicUsize,
+    pub(super) switches: AtomicUsize,
+    pub(super) revoked: AtomicUsize,
+    pub(super) hits: AtomicUsize,
+    pub(super) detach: AtomicUsize,
+    pub(super) asid: AtomicUsize,
+    pub(super) aliases: AtomicUsize,
+    pub(super) retired: AtomicUsize,
+    pub(super) freed: AtomicUsize,
+    pub(super) words: AtomicUsize,
+    pub(super) epochs: AtomicUsize,
+    pub(super) explicit: AtomicUsize,
+    pub(super) indexes: AtomicUsize,
+    pub(super) drains: AtomicUsize,
+}
+
 #[repr(align(128))]
 pub(super) struct Local {
+    #[cfg(session_write_probe)]
+    idle: idle_probe::Idle,
+    #[cfg(session_handoff_probe)]
+    handoff: [AtomicUsize; trames_session::handoff::Event::COUNT],
+    #[cfg(session_write_probe)]
+    pub(super) translations: TranslationProbe,
     pin: Preemption,
     pub(super) timer: core::sync::atomic::AtomicU64,
     pub(super) poll_ticks: core::sync::atomic::AtomicU64,
@@ -146,6 +179,10 @@ pub(super) struct Local {
 }
 static LOCAL: [Local; CPUS] = [const {
     Local {
+        #[cfg(session_write_probe)]
+        idle: idle_probe::Idle::new(),
+        #[cfg(session_handoff_probe)]
+        handoff: [const { AtomicUsize::new(0) }; trames_session::handoff::Event::COUNT],
         pin: Preemption::new(),
         timer: core::sync::atomic::AtomicU64::new(0),
         poll_ticks: core::sync::atomic::AtomicU64::new(0),
@@ -177,6 +214,23 @@ static LOCAL: [Local; CPUS] = [const {
         installs: AtomicUsize::new(0),
         #[cfg(session_write_probe)]
         shared_roots: AtomicUsize::new(0),
+        #[cfg(session_write_probe)]
+        translations: TranslationProbe {
+            first: AtomicUsize::new(0),
+            switches: AtomicUsize::new(0),
+            revoked: AtomicUsize::new(0),
+            hits: AtomicUsize::new(0),
+            detach: AtomicUsize::new(0),
+            asid: AtomicUsize::new(0),
+            aliases: AtomicUsize::new(0),
+            retired: AtomicUsize::new(0),
+            freed: AtomicUsize::new(0),
+            words: AtomicUsize::new(0),
+            epochs: AtomicUsize::new(0),
+            explicit: AtomicUsize::new(0),
+            indexes: AtomicUsize::new(0),
+            drains: AtomicUsize::new(0),
+        },
         #[cfg(session_write_probe)]
         disk_calls: AtomicUsize::new(0),
         #[cfg(session_exit_probe)]
@@ -281,7 +335,14 @@ pub(crate) fn kick_user(cpu: usize, mapping: bool) {
         return;
     }
     let slot = &LOCAL[cpu].exec_state;
-    let mut cur = slot.load(core::sync::atomic::Ordering::Acquire);
+    // Pair the mapping request with user publication followed by the CPU's
+    // stale check. Seeing kernel mode here must exclude a missed reentry.
+    let order = if mapping {
+        core::sync::atomic::Ordering::SeqCst
+    } else {
+        core::sync::atomic::Ordering::Acquire
+    };
+    let mut cur = slot.load(order);
     loop {
         if cur != EXEC_USER_ARMED && cur != EXEC_USER_TICKLESS {
             return;
@@ -290,7 +351,7 @@ pub(crate) fn kick_user(cpu: usize, mapping: bool) {
             cur,
             EXEC_USER_KICKED,
             core::sync::atomic::Ordering::SeqCst,
-            core::sync::atomic::Ordering::Acquire,
+            order,
         ) {
             Ok(_) => {
                 if mapping {
@@ -496,7 +557,7 @@ fn idle_report(cpu: usize) -> Option<&'static [core::sync::atomic::AtomicU64; 12
         word(0) as usize + cpu * word(17) as usize + 8192 + 64
     };
     // SAFETY: online indices have disjoint, permanently mapped aligned
-    // pages. The end-of-run report uses only the first five words.
+    // pages. The final totals and optional idle counters flank this range.
     Some(unsafe { &*(base as *const _) })
 }
 
@@ -531,8 +592,12 @@ impl CpuEvents for Events {
             .polling
             .load(core::sync::atomic::Ordering::SeqCst)
         {
+            #[cfg(session_write_probe)]
+            local().idle.interrupt(true);
             return;
         }
+        #[cfg(session_write_probe)]
+        local().idle.interrupt(false);
         exit_ipi_wake();
         interrupt(cpu)
     }
@@ -563,6 +628,8 @@ impl CpuEvents for Events {
         let min_ticks = ns_to_ticks(IDLE_POLL_MIN_NS);
         let max_ticks = ns_to_ticks(IDLE_POLL_MAX_NS);
         let me = local();
+        #[cfg(session_write_probe)]
+        let _poll = me.idle.poll(start);
         me.poll_wake.store(false, Relaxed);
         me.polling
             .store(true, core::sync::atomic::Ordering::SeqCst);
@@ -595,6 +662,8 @@ impl CpuEvents for Events {
         // An untimed idle is valid even on a single execution slot.
         // Hardware interrupts wake it. Only the monitor owns test deadlines.
         let sequence = local().waits.fetch_add(1, Relaxed) + 1;
+        #[cfg(session_write_probe)]
+        let before = time::counter();
         let until = deadline.map_or(0, deadline_ticks);
         let sleep_start = if poll_eligible(reason) {
             time::counter()
@@ -648,6 +717,8 @@ impl CpuEvents for Events {
             };
             local().poll_ticks.store(next, Relaxed);
         }
+        #[cfg(session_write_probe)]
+        local().idle.slept(reason, before);
     }
 }
 use time::interrupt;
@@ -659,8 +730,27 @@ static BOARD: trames_shared::Published<Arc<Resident>> = trames_shared::Published
 static ONLINE: AtomicUsize = AtomicUsize::new(1);
 static ARRIVAL: trames_shared::spin::Idle = trames_shared::spin::Idle::new();
 
+#[cfg(session_handoff_probe)]
+#[unsafe(no_mangle)]
+pub fn trames_guest_handoff(event: trames_session::handoff::Event) {
+    local().handoff[event as usize].fetch_add(1, Relaxed);
+}
+
 fn report_cpu() {
     let cpu = local();
+    #[cfg(session_handoff_probe)]
+    {
+        let values = cpu.handoff.each_ref().map(|count| count.load(Relaxed) as u64);
+        // SAFETY: this CPU alone publishes the private report at retirement.
+        // Words 20..35 belong to the independent idle probe.
+        let base = (stack_top() + 8192 + 40 * 8) as *mut u64;
+        unsafe {
+            base.write_volatile(0x5452414d484f4631);
+            base.add(1).cast::<[u64; 9]>().write_volatile(values);
+        }
+    }
+    #[cfg(session_write_probe)]
+    cpu.idle.report();
     // SAFETY: one private report page above this stack's upper guard
     // and private RNG key page. The monitor only reads it after join.
     unsafe {
@@ -992,7 +1082,29 @@ extern "C" fn start_session() -> ! {
                 disk_end - disk_start,
                 total(|cpu| &cpu.disk_calls) - disk_end,
             ]);
+        } else {
+            (HEADER as *mut u64).add(112).cast::<[u64; 4]>().write([
+                0x5452414d50554231,
+                total(|cpu| &cpu.translations.explicit),
+                total(|cpu| &cpu.translations.indexes),
+                total(|cpu| &cpu.translations.drains),
+            ]);
         }
+        #[cfg(all(session_write_probe, not(session_exit_probe)))]
+        (HEADER as *mut u64).add(116).cast::<[u64; 12]>().write([
+            0x5452414d544c4231,
+            total(|cpu| &cpu.translations.first),
+            total(|cpu| &cpu.translations.switches),
+            total(|cpu| &cpu.translations.revoked),
+            total(|cpu| &cpu.translations.hits),
+            total(|cpu| &cpu.translations.detach),
+            total(|cpu| &cpu.translations.asid),
+            total(|cpu| &cpu.translations.aliases),
+            total(|cpu| &cpu.translations.retired),
+            total(|cpu| &cpu.translations.freed),
+            total(|cpu| &cpu.translations.words),
+            total(|cpu| &cpu.translations.epochs),
+        ]);
         #[cfg(session_exit_probe)]
         {
             let idle_ticks: u64 = LOCAL.iter().map(|cpu| cpu.idle_ticks.load(Relaxed)).sum();

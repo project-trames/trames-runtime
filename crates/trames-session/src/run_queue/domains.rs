@@ -18,7 +18,9 @@ pub(crate) struct Domain {
     paused: AtomicBool,
     memory_pause: AtomicBool,
     host_pause: Arc<AtomicBool>,
-    interrupts: ControlLock<BTreeMap<usize, Active>>,
+    // The directory changes only when a CPU first executes this mm. Control
+    // operations walk it in slot order. No active slot may take the directory.
+    interrupts: ControlLock<BTreeMap<usize, Arc<ExecutionSlot>>>,
     membarrier_registered: Option<Arc<core::sync::atomic::AtomicU32>>,
 }
 type Active = trames_kernel::execution::Lease<
@@ -27,22 +29,37 @@ type Active = trames_kernel::execution::Lease<
     Arc<trames_vfs::Readiness>,
 >;
 
-/// Bound once per running job, not per instruction, syscall or CPU slice.
-/// Publication and pause share this object lock, closing the pre-entry race.
-/// No guest data or execution is covered by the lock.
+type ExecutionSlot = ControlLock<Option<Active>>;
+
+/// The worker owns one cache entry. An empty execution slot has no target,
+/// task, mapping or pending flag. A Weak pins the identity, not the mm.
+#[derive(Default)]
+pub(crate) struct CpuBinding(Option<(Weak<Domain>, usize, Arc<ExecutionSlot>)>);
+
+impl CpuBinding {
+    fn resolve(&mut self, domain: &Arc<Domain>, slot: usize) -> Arc<ExecutionSlot> {
+        if let Some((mm, cpu, current)) = &self.0 {
+            if *cpu == slot && core::ptr::eq(mm.as_ptr(), Arc::as_ptr(domain)) {
+                return current.clone();
+            }
+        }
+        let current = domain.slot(slot);
+        self.0 = Some((Arc::downgrade(domain), slot, current.clone()));
+        current
+    }
+}
+
+/// Only this CPU and a real observer of the mm can change the lease. No
+/// slot guard crosses execution or a task transition. Retirement, including
+/// the final barrier completion, is outside both slot and directory locks.
 pub(crate) struct ExecutionGuard {
     domain: Arc<Domain>,
-    slot: usize,
+    slot: Arc<ExecutionSlot>,
     pending: Arc<AtomicBool>,
 }
 impl Drop for ExecutionGuard {
     fn drop(&mut self) {
-        let active = self
-            .domain
-            .interrupts
-            .lock()
-            .remove(&self.slot)
-            .expect("original execution lease");
+        let active = self.slot.lock().take().expect("original execution lease");
         active.retire();
     }
 }
@@ -51,10 +68,8 @@ impl ExecutionGuard {
         self.pending.load(Ordering::Relaxed)
     }
     pub fn bind_interrupt(&self, interrupt: Arc<dyn trames_engine::ExecutionInterrupt>) -> bool {
-        let mut active = self.domain.interrupts.lock();
-        let running = active
-            .get_mut(&self.slot)
-            .expect("original execution lease");
+        let mut active = self.slot.lock();
+        let running = active.as_mut().expect("original execution lease");
         let (previous, ready) = running.bind(interrupt, self.domain.paused());
         drop(active);
         drop(previous);
@@ -62,6 +77,18 @@ impl ExecutionGuard {
     }
 }
 impl Domain {
+    fn slot(&self, cpu: usize) -> Arc<ExecutionSlot> {
+        if let Some(slot) = self.interrupts.lock().get(&cpu) {
+            return slot.clone();
+        }
+        let candidate = Arc::new(ExecutionSlot::new(None));
+        let mut directory = self.interrupts.lock();
+        directory
+            .entry(cpu)
+            .or_insert_with(|| candidate.clone())
+            .clone()
+    }
+
     #[cfg(all(test, trames_interpreter_conformance))]
     fn bind_interrupt(
         self: &Arc<Self>,
@@ -77,41 +104,50 @@ impl Domain {
         slot: usize,
         pending: Arc<AtomicBool>,
     ) -> Option<ExecutionGuard> {
-        self.enter_inner(slot, pending, false, None)
+        self.enter_inner(self.slot(slot), pending, false, None)
     }
     pub fn enter_with_interrupt(
         self: &Arc<Self>,
+        cache: &mut CpuBinding,
         slot: usize,
         pending: Arc<AtomicBool>,
         interrupt: Option<Arc<dyn trames_engine::ExecutionInterrupt>>,
     ) -> Option<ExecutionGuard> {
-        self.enter_inner(slot, pending, false, interrupt)
+        self.enter_inner(cache.resolve(self, slot), pending, false, interrupt)
     }
     pub fn enter_scoped(self: &Arc<Self>, slot: usize) -> ExecutionGuard {
-        self.enter_inner(slot, Arc::new(AtomicBool::new(false)), true, None)
-            .expect("owned mapping execution")
+        self.enter_inner(
+            self.slot(slot),
+            Arc::new(AtomicBool::new(false)),
+            true,
+            None,
+        )
+        .expect("owned mapping execution")
     }
     fn enter_inner(
         self: &Arc<Self>,
-        slot: usize,
+        slot: Arc<ExecutionSlot>,
         pending: Arc<AtomicBool>,
         scoped: bool,
         interrupt: Option<Arc<dyn trames_engine::ExecutionInterrupt>>,
     ) -> Option<ExecutionGuard> {
-        let mut active = self.interrupts.lock();
+        // The pause bit is set before visiting slots. The visitor will
+        // either see this lease or release this lock before we check it.
+        // On first use the directory lock orders publication with that scan.
+        let mut active = slot.lock();
         let host_paused = self.host_pause.load(Ordering::Relaxed);
         let mut lease = Active::enter(&pending, scoped, self.paused(), host_paused)?;
         if let Some(interrupt) = interrupt {
             let (previous, ready) = lease.bind(interrupt, self.paused());
-            drop(previous);
+            debug_assert!(previous.is_none());
             if !ready {
+                drop(active);
                 return None;
             }
         }
-        assert!(
-            active.insert(slot, lease).is_none(),
-            "one running job per worker"
-        );
+        assert!(active.is_none(), "one running job per worker");
+        *active = Some(lease);
+        drop(active);
         Some(ExecutionGuard {
             domain: self.clone(),
             slot,
@@ -120,13 +156,15 @@ impl Domain {
     }
     pub fn barrier(&self, request: &crate::barrier::Dispatch, caller: usize) {
         let mut exits = ExitRequests::default();
-        let mut active = self.interrupts.lock();
-        for (&slot, running) in active.iter_mut() {
-            if let Some(interrupt) = running.barrier(request, slot, caller) {
-                exits.append(ExecutionRequest::Control(interrupt.clone()));
+        for (&slot, cell) in self.interrupts.lock().iter() {
+            let target = cell
+                .lock()
+                .as_mut()
+                .and_then(|running| running.barrier(request, slot, caller).cloned());
+            if let Some(interrupt) = target {
+                exits.append(ExecutionRequest::Control(interrupt));
             }
         }
-        drop(active);
         dispatch_exits(exits);
     }
     fn pause(&self, exits: &mut ExitRequests) {
@@ -140,13 +178,20 @@ impl Domain {
         self.memory_pause.store(false, Ordering::Relaxed);
         // A CPU published before pause is kicked, including a not-yet-entered
         // CPU (the backend must latch the request). A later binder cannot enter.
-        for active in self.interrupts.lock().values() {
-            let (target, parked) = active.interrupt();
-            if let Some(parked) = parked {
-                parked.abort();
-            }
+        for cell in self.interrupts.lock().values() {
+            let target = {
+                let guard = cell.lock();
+                let Some(active) = guard.as_ref() else {
+                    continue;
+                };
+                let (target, parked) = active.interrupt();
+                if let Some(parked) = parked {
+                    parked.abort();
+                }
+                target.cloned()
+            };
             if let Some(interrupt) = target {
-                exits.append(ExecutionRequest::Control(interrupt.clone()));
+                exits.append(ExecutionRequest::Control(interrupt));
             }
         }
     }
@@ -159,12 +204,18 @@ impl Domain {
     fn pause_mappings<C: Cpu>(&self, exits: &mut ExitRequests) {
         self.memory_pause.store(true, Ordering::Relaxed);
         self.paused.store(true, Ordering::Relaxed);
-        for (&slot, active) in self.interrupts.lock().iter() {
-            // Publish pending under the original admission lock. A
-            // resident slot needs only a wake after unlocking. The IPI
-            // carries no authority over a later assignment on this CPU.
-            if let (Some(interrupt), _) = active.interrupt() {
-                exits.append(ExecutionRequest::Memory(interrupt.clone()));
+        for (&slot, cell) in self.interrupts.lock().iter() {
+            // An allocated but currently empty slot needs neither an IPI
+            // nor a deferred interrupt on the next assignment.
+            let target = {
+                let guard = cell.lock();
+                let Some(active) = guard.as_ref() else {
+                    continue;
+                };
+                active.interrupt().0.cloned()
+            };
+            if let Some(interrupt) = target {
+                exits.append(ExecutionRequest::Memory(interrupt));
             } else if let Some(send) = C::MAPPING_IPI {
                 exits.append(ExecutionRequest::MappingIpi(send, slot));
             }
@@ -524,11 +575,10 @@ impl<C: Cpu> Domains<C> {
         {
             return None;
         }
-        let paused = entry
-            .domain
-            .interrupts
+        let cell = entry.domain.interrupts.lock().get(&slot)?.clone();
+        let paused = cell
             .lock()
-            .get_mut(&slot)?
+            .as_mut()?
             .park(|| Paused::new(pid, slot, shared_raw, view.take().expect("running View")))?;
         assert!(entry.parked.insert(pid, paused.clone()).is_none());
         Some(paused)
@@ -845,8 +895,11 @@ impl<C: Cpu> Domains<C> {
                 // Cancellation and a control upgrade require a cold return.
                 let entry = self.entry(peer.pid);
                 entry.parked.remove(&peer.pid);
-                if let Some(active) = entry.domain.interrupts.lock().get_mut(&peer.slot) {
-                    active.resume(peer, entry.domain.host_pause.load(Ordering::Relaxed));
+                let cell = entry.domain.interrupts.lock().get(&peer.slot).cloned();
+                if let Some(cell) = cell {
+                    if let Some(active) = cell.lock().as_mut() {
+                        active.resume(peer, entry.domain.host_pause.load(Ordering::Relaxed));
+                    }
                 }
             }
         }
@@ -918,6 +971,103 @@ mod tests {
             interrupts: ControlLock::default(),
         })
     }
+    #[test]
+    fn warm_cpu_can_enter_and_retire_while_the_directory_and_another_cpu_are_occupied() {
+        let mm = domain(11);
+        let mut cache = CpuBinding::default();
+        let pending = Arc::new(AtomicBool::new(false));
+        let first = mm
+            .enter_with_interrupt(&mut cache, 65, pending.clone(), None)
+            .unwrap();
+        let slot = first.slot.clone();
+        drop(first);
+        let peer = mm.slot(1);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let directory = mm.interrupts.lock();
+        let other = peer.lock();
+        let owner = mm.clone();
+        let actor = std::thread::spawn(move || {
+            for _ in 0..1024 {
+                let active = owner
+                    .enter_with_interrupt(&mut cache, 65, pending.clone(), None)
+                    .unwrap();
+                assert!(Arc::ptr_eq(&slot, &active.slot));
+            }
+            let _ = tx.send(());
+        });
+        let arrived = rx.recv_timeout(Duration::from_secs(5));
+        drop(other);
+        drop(directory);
+        actor.join().unwrap();
+        arrived.expect("warm CPU used another CPU's lock or the domain directory");
+        assert_eq!(mm.interrupts.lock().len(), 2);
+    }
+
+    #[test]
+    fn cached_cpu_identity_cannot_cross_migration_replacement_or_pause() {
+        let mut cache = CpuBinding::default();
+        let old = domain(12);
+        let pending = Arc::new(AtomicBool::new(false));
+        let interrupt = Arc::new(Interrupt(0.into()));
+        let first = old
+            .enter_with_interrupt(&mut cache, 0, pending.clone(), Some(interrupt.clone()))
+            .unwrap();
+        let original = first.slot.clone();
+        drop(first);
+        let other = old
+            .enter_with_interrupt(&mut cache, 1, pending.clone(), Some(interrupt.clone()))
+            .unwrap();
+        assert!(!Arc::ptr_eq(&other.slot, &original));
+        send(|exits| old.pause_mappings::<Cpu>(exits));
+        assert!(other.pending());
+        assert_eq!(interrupt.0.load(Ordering::Relaxed), 1);
+        drop(other);
+        assert!(old
+            .enter_with_interrupt(&mut cache, 1, pending.clone(), None)
+            .is_none());
+        let retired = Arc::downgrade(&old);
+        drop(old);
+        assert!(retired.upgrade().is_none());
+        let replacement = domain(12);
+        let current = replacement
+            .enter_with_interrupt(&mut cache, 1, pending, None)
+            .unwrap();
+        assert!(!current.pending());
+        assert!(Arc::ptr_eq(&replacement.slot(1), &current.slot));
+        assert_eq!(Arc::strong_count(&interrupt), 1);
+    }
+
+    #[test]
+    fn first_or_repeated_cpu_admission_racing_a_pause_is_rejected_or_interrupted() {
+        use std::sync::Barrier;
+        let gate = Barrier::new(2);
+        let mm = domain(13);
+        let mut missed = 0;
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                for _ in 0..1024 {
+                    gate.wait();
+                    send(|exits| mm.pause(exits));
+                    gate.wait();
+                    gate.wait();
+                    mm.paused.store(false, Ordering::Relaxed);
+                }
+            });
+            let mut cache = CpuBinding::default();
+            let pending = Arc::new(AtomicBool::new(false));
+            for n in 0..1024 {
+                gate.wait();
+                let guard = mm.enter_with_interrupt(&mut cache, n / 4, pending.clone(), None);
+                gate.wait();
+                missed += usize::from(guard.as_ref().is_some_and(|task| !task.pending()));
+                drop(guard);
+                gate.wait();
+            }
+        });
+        assert_eq!(missed, 0);
+        assert_eq!(mm.interrupts.lock().len(), 256);
+    }
+
     #[test]
     fn a_pending_barrier_returns_the_only_slot_and_keeps_its_original_view() {
         let epoch = Epoch::new(Arc::new(Control::new(10000)));

@@ -16,7 +16,7 @@ use core::{
 use parking_lot::{Condvar as IdleSlot, Mutex as ControlLock, MutexGuard as Guard};
 #[cfg(not(target_os = "none"))]
 use std::sync::{Condvar, OnceLock};
-use trames_engine::DecodeStats;
+use trames_engine::{DecodeStats, Preemption};
 use trames_kernel::parked::Review;
 use trames_kernel::placement::{Claim, Reservations};
 use trames_kernel::sync::binding::Binding;
@@ -28,7 +28,11 @@ use trames_shared::sync::Mutex;
 #[cfg(target_os = "none")]
 mod resident;
 #[cfg(target_os = "none")]
-use resident::{ControlLock, Guard, IdleSlot};
+use resident::{ControlLock, QueueGuard, QueueLock};
+#[cfg(not(target_os = "none"))]
+type QueueLock<C> = ControlLock<Queues<C>>;
+#[cfg(not(target_os = "none"))]
+type QueueGuard<'a, C> = Guard<'a, Queues<C>>;
 use trames_shared::time::Instant;
 use trames_shared::{queue::Gate, Published};
 mod accepted;
@@ -46,7 +50,7 @@ mod preemption;
 #[cfg(test)]
 mod scheduling_tests;
 pub(super) use delivery::{Delivered, Delivery};
-pub(super) use domains::{Checkpoint, Domain};
+pub(super) use domains::{Checkpoint, CpuBinding, Domain};
 
 trait Activate: Send + Sync {
     fn cover(&self, mask: u64);
@@ -288,8 +292,17 @@ impl WaitState {
             | Self::Barrier(_) => return None,
         })
     }
-    fn woken(&self) -> bool {
+    pub(super) fn woken(&self) -> bool {
         matches!(self, Self::Futex { wait, .. } if wait.woken())
+    }
+    /// Selection can commit between registration and giving up this CPU.
+    /// The running task still owns its syscall and has no scheduler guard.
+    /// A later notification must match the original ticket, never a new wait.
+    pub(super) fn finish_if_woken(self) -> Result<u64, Self> {
+        match self {
+            Self::Futex { wait, .. } if wait.woken() => Ok(wait.complete(FutexResume::Wake, drop)),
+            pending => Err(pending),
+        }
     }
     fn bind<C: Cpu>(&self, epoch: &Arc<Epoch<C>>) {
         if let Self::Futex { wait, .. } = self {
@@ -323,7 +336,6 @@ pub(super) struct Stats {
     pub futex_woken: u64,
     pub futex_requeues: u64,
     pub serviced_syscalls: u64,
-    pub additive_mmaps: u64,
     pub live_mapping_edits: u64,
     pub live_mapping_time: Duration,
     pub service_wait: Duration,
@@ -360,7 +372,6 @@ impl<C: Cpu> Done<C> {
             futex_woken: core::mem::take(&mut self.futex_woken),
             futex_requeues: core::mem::take(&mut self.futex_requeues),
             serviced_syscalls: core::mem::take(&mut self.serviced_syscalls),
-            additive_mmaps: core::mem::take(&mut self.additive_mmaps),
             live_mapping_edits: core::mem::take(&mut self.live_mapping_edits),
             live_mapping_time: core::mem::take(&mut self.live_mapping_time),
             service_wait: core::mem::take(&mut self.service_wait),
@@ -404,7 +415,6 @@ impl Stats {
         self.futex_woken += other.futex_woken;
         self.futex_requeues += other.futex_requeues;
         self.serviced_syscalls += other.serviced_syscalls;
-        self.additive_mmaps += other.additive_mmaps;
         self.live_mapping_edits += other.live_mapping_edits;
         self.live_mapping_time += other.live_mapping_time;
         self.service_wait += other.service_wait;
@@ -903,7 +913,6 @@ impl Stats {
             futex_woken: self.futex_woken,
             futex_requeues: self.futex_requeues,
             serviced_syscalls: self.serviced_syscalls,
-            additive_mmaps: self.additive_mmaps,
             live_mapping_edits: self.live_mapping_edits,
             live_mapping_time: self.live_mapping_time,
             service_wait: self.service_wait,
@@ -931,6 +940,8 @@ impl Stats {
 
 #[derive(Default)]
 struct Queues<C: Cpu> {
+    #[cfg(target_os = "none")]
+    sleepers: resident::Sleepers,
     ready: VecDeque<Box<Job<C>>>,
     cpu_service_floor: u64,
     parked: parked::Parked<C>,
@@ -1001,11 +1012,13 @@ impl<C: Cpu> CustodyWait<C> {
 pub(super) struct Epoch<C: Cpu> {
     pub control: Arc<Control>,
     host_pause: Arc<core::sync::atomic::AtomicBool>,
-    queues: ControlLock<Queues<C>>,
+    queues: QueueLock<C>,
     #[cfg(all(test, trames_interpreter_conformance))]
     changed: parking_lot::Condvar,
+    #[cfg(not(target_os = "none"))]
     slot_changed: [IdleSlot; 32],
-    preemption_slots: ControlLock<preemption::Slots>,
+    // Only an external timer owner needs per-assignment exit handles.
+    preemption_slots: Option<Box<ControlLock<preemption::Slots>>>,
     #[cfg(test)]
     wake_traffic: [AtomicU64; 2],
     #[cfg(all(test, trames_interpreter_conformance))]
@@ -1065,14 +1078,16 @@ impl<C: Cpu> Epoch<C> {
         Arc::new_cyclic(|me: &Weak<Self>| Self {
             control,
             host_pause,
-            queues: ControlLock::new(Queues::<C> {
+            queues: QueueLock::new(Queues::<C> {
                 domains,
                 ..Default::default()
             }),
             #[cfg(all(test, trames_interpreter_conformance))]
             changed: parking_lot::Condvar::new(),
+            #[cfg(not(target_os = "none"))]
             slot_changed: core::array::from_fn(|_| IdleSlot::default()),
-            preemption_slots: ControlLock::new(preemption::Slots::default()),
+            preemption_slots: matches!(C::PREEMPTION, Preemption::ExternalInterrupt)
+                .then(|| Box::new(ControlLock::new(preemption::Slots::default()))),
             #[cfg(test)]
             wake_traffic: core::array::from_fn(|_| AtomicU64::new(0)),
             #[cfg(all(test, trames_interpreter_conformance))]
@@ -1299,6 +1314,17 @@ impl<C: Cpu> Epoch<C> {
             .as_nanos()
             .min((u64::MAX - 1) as u128) as u64
     }
+    fn notify_slot(&self, q: &mut Queues<C>, slot: usize) {
+        #[cfg(test)]
+        self.wake_traffic[0].fetch_add(1, Ordering::Relaxed);
+        #[cfg(target_os = "none")]
+        q.sleepers.select(slot);
+        #[cfg(not(target_os = "none"))]
+        {
+            let _ = q;
+            self.slot_changed[slot].notify_one();
+        }
+    }
     // Called under the existing queue mutex. A sleeper registers before the
     // atomic mutex-release/wait, so targeted notifications cannot be lost.
     fn notify(&self, q: &mut Queues<C>) {
@@ -1343,9 +1369,7 @@ impl<C: Cpu> Epoch<C> {
         while wake != 0 {
             let slot = wake.trailing_zeros() as usize;
             wake &= wake - 1;
-            #[cfg(test)]
-            self.wake_traffic[0].fetch_add(1, Ordering::Relaxed);
-            self.slot_changed[slot].notify_one();
+            self.notify_slot(q, slot);
         }
         self.wake_preemption(q);
         #[cfg(all(test, trames_interpreter_conformance))]
@@ -1382,7 +1406,7 @@ impl<C: Cpu> Epoch<C> {
             trames_kernel::placement::cover(q.targets(), free, q.running_slots).contended
         };
         let prev = self.ready_slots.swap(contended, Ordering::AcqRel);
-        if let Some(kick) = C::PREEMPT_IPI {
+        if let Preemption::LocalTimer { kick: Some(kick) } = C::PREEMPTION {
             let mut newly = contended & !prev;
             while newly != 0 {
                 let slot = newly.trailing_zeros() as usize;
@@ -1431,9 +1455,7 @@ impl<C: Cpu> Epoch<C> {
             // Reserve the first claim on an idle original executor, retaining
             // its MMU/native caches. Never wait for a busy CPU.
             q.sleeping_slots &= !(1 << slot);
-            #[cfg(test)]
-            self.wake_traffic[0].fetch_add(1, Ordering::Relaxed);
-            self.slot_changed[slot].notify_one();
+            self.notify_slot(q, slot);
         }
         self.activate_for(exits, affinity);
         q.ready.push_back(job);
@@ -1446,10 +1468,10 @@ impl<C: Cpu> Epoch<C> {
         began: Instant,
         interrupt: Arc<dyn trames_engine::ExecutionInterrupt>,
     ) {
-        if C::EXACT_INSTRUCTIONS || C::PREEMPT_IPI.is_some() {
+        let Some(slots) = &self.preemption_slots else {
             return;
-        }
-        self.preemption_slots.lock().bind(slot, began, interrupt);
+        };
+        slots.lock().bind(slot, began, interrupt);
         if self.ready_slots.load(Ordering::Relaxed) != 0
             || self.next_deadline.load(Ordering::Relaxed) != u64::MAX
         {
@@ -1458,8 +1480,8 @@ impl<C: Cpu> Epoch<C> {
         }
     }
     pub fn unbind_execution(&self, slot: usize) {
-        if !C::EXACT_INSTRUCTIONS && C::PREEMPT_IPI.is_none() {
-            let previous = self.preemption_slots.lock().unbind(slot);
+        if let Some(slots) = &self.preemption_slots {
+            let previous = slots.lock().unbind(slot);
             drop(previous);
         }
     }
@@ -1477,11 +1499,11 @@ impl<C: Cpu> Epoch<C> {
             .min()
     }
     fn wake_preemption(&self, q: &Queues<C>) {
-        if C::EXACT_INSTRUCTIONS {
+        let Some(slots) = &self.preemption_slots else {
             return;
-        }
+        };
         let active = self.active_slots();
-        let mut preemption = self.preemption_slots.lock();
+        let mut preemption = slots.lock();
         if q.ready.is_empty() && preemption.live() & active != active {
             return; // An idle executor services deadlines without waking the owner.
         }
@@ -1497,12 +1519,10 @@ impl<C: Cpu> Epoch<C> {
     /// Existing embedding wait requests physical CPU return only. Reading the
     /// hints and replacing the armed deadline share publication's queue lock.
     pub fn preemption_deadline(&self) -> Option<Instant> {
-        if C::EXACT_INSTRUCTIONS {
-            return None;
-        }
+        let slots = self.preemption_slots.as_ref()?;
         let mut exits = ExitRequests::default();
         let q = self.queues.lock();
-        let mut preemption = self.preemption_slots.lock();
+        let mut preemption = slots.lock();
         let deadline = self.preemption_hint();
         let now = Instant::now();
         let due = deadline.is_some_and(|at| at <= now);
@@ -1974,7 +1994,7 @@ impl<C: Cpu> Epoch<C> {
     /// Dynamic resources can acquire their own locks and notify this
     /// queue. Copy only probe handles while locked. Registrations stay
     /// with the checkpoint and can still be claimed by a concurrent wake.
-    fn refresh_custody<'a>(&'a self, mut q: Guard<'a, Queues<C>>) -> Guard<'a, Queues<C>> {
+    fn refresh_custody<'a>(&'a self, mut q: QueueGuard<'a, C>) -> QueueGuard<'a, C> {
         let mut probes = Batch::Empty;
         for wait in &q.custody_waits {
             if let Some((_, clock)) = &wait.registration.clock {
@@ -2260,6 +2280,151 @@ impl<C: Cpu> Epoch<C> {
             peer.resume();
         }
     }
+    fn take_woken(
+        &self,
+        q: &mut Queues<C>,
+        ticket: &Arc<Ticket>,
+        exits: &mut ExitRequests,
+    ) -> Option<Box<Job<C>>> {
+        if !q.parked.get(&ticket.pid).is_some_and(|job| {
+            job.waiting
+                .as_ref()
+                .is_some_and(|w| w.matches_ticket(ticket))
+        }) {
+            return None;
+        }
+        let mut job = q.parked.remove(&ticket.pid).unwrap();
+        job.finish_wake(exits);
+        job.stats.resumes += 1;
+        Some(job)
+    }
+
+    fn wake_parked(
+        &self,
+        q: &mut Queues<C>,
+        ticket: &Arc<Ticket>,
+        exits: &mut ExitRequests,
+    ) -> bool {
+        let Some(job) = self.take_woken(q, ticket, exits) else {
+            return false;
+        };
+        self.ready(q, job, exits);
+        true
+    }
+
+    /// Apply the ordinary scheduling policy to a queue with a single
+    /// candidate. The owner is still on this CPU and no other consumer
+    /// can observe the task between withdrawal and dispatch.
+    fn local_winner(&self, q: &Queues<C>, job: &Job<C>, slot: usize) -> bool {
+        q.ready.is_empty()
+            && job.stats.worker == slot
+            && job.work.memory.is_some()
+            && !self.control.stopped()
+            && self.control.budget_ready()
+            && !self.host_pause.load(Ordering::Relaxed)
+            && !q.domains.paused(job.work.pid)
+            && !job.stopped()
+            && job.affinity() & (1 << slot) != 0
+    }
+
+    /// Only the CPU holding the exact return ticket can take this path.
+    /// A deadline, cancellation or old wake may already have removed it.
+    fn select_return(
+        &self,
+        q: &mut Queues<C>,
+        slot: usize,
+        ticket: &Arc<Ticket>,
+        exits: &mut ExitRequests,
+    ) -> Option<Box<Job<C>>> {
+        let job = self.take_woken(q, ticket, exits)?;
+        #[cfg(all(target_os = "none", feature = "handoff-probe"))]
+        crate::handoff::Event::Selecting.record();
+        if self.local_winner(q, &job, slot) {
+            if let Some(snapshot) = &job.work.syscalls {
+                snapshot.io_signals.proc_view.waiting(false);
+            }
+            q.idle.invalidate();
+            let deadline = self.refresh_deadline(q);
+            return Some(self.dispatch_selected(q, slot, job, deadline));
+        }
+        self.ready(q, job, exits);
+        self.notify(q);
+        None
+    }
+
+    /// Common admission after selecting either a local waiter or queued work.
+    /// Fair-share accounting, CPU migration and domain admission are identical.
+    fn dispatch_selected(
+        &self,
+        q: &mut Queues<C>,
+        slot: usize,
+        mut job: Box<Job<C>>,
+        deadline: Option<Instant>,
+    ) -> Box<Job<C>> {
+        if let Some(share) = job.cpu_share() {
+            q.cpu_service_floor = q.cpu_service_floor.max(share.service());
+            share.start(q.cpu_service_floor);
+        }
+        let work = &mut job.work;
+        q.initial_slots.release(&mut job.claim);
+        if job.stats.worker != slot {
+            work.cpu.clear_exclusive();
+        }
+        job.stats.worker = slot;
+        if let Some(snapshot) = &mut work.syscalls {
+            snapshot.processor = slot as u32;
+            snapshot.io_signals.proc_view.dispatched(slot);
+        }
+        q.running += 1;
+        q.running_slots |= 1 << slot;
+        self.refresh_ready(q);
+        q.domains.running(work.pid);
+        // A woken worker may have taken a pinned task ahead of the
+        // flexible task that selected it. Pass remaining ready work on.
+        // Also hand off a newly published deadline if this worker
+        // takes the last job while peers are asleep with older timers.
+        if !q.ready.is_empty()
+            || ((q.sleeping_slots != 0 || q.host_waiting)
+                && (deadline.is_some() || self.protocols.due()))
+        {
+            self.notify(q);
+        }
+        job
+    }
+
+    fn refresh_deadline(&self, q: &Queues<C>) -> Option<Instant> {
+        let deadline = q
+            .parked
+            .next_deadline()
+            .into_iter()
+            .chain(self.timers.get().and_then(|t| t.next_deadline()))
+            // The active owner is responsible for publishing the next
+            // deadline. A peer must not spin on the expired previous one.
+            .chain(
+                (!q.protocol_active)
+                    .then(|| self.protocols.deadline())
+                    .flatten(),
+            )
+            .chain(q.custody_waits.iter().filter_map(CustodyWait::deadline))
+            .chain(
+                self.lifecycle
+                    .get()
+                    .and_then(|lifecycle| lifecycle.host_deadline()),
+            )
+            .chain(
+                self.lifecycle
+                    .get()
+                    .and_then(|lifecycle| lifecycle.layouts_deadline()),
+            )
+            .min();
+        self.next_deadline.store(
+            deadline.map_or(u64::MAX, |d| self.deadline_ticks(d)),
+            Ordering::Relaxed,
+        );
+        self.maintenance_slot.clear();
+        deadline
+    }
+
     pub fn wake(&self, ticket: &Arc<Ticket>) -> bool {
         self.wake_many(core::slice::from_ref(ticket)).is_empty()
     }
@@ -2278,15 +2443,9 @@ impl<C: Cpu> Epoch<C> {
                 unbound.push(ticket.clone());
                 continue;
             }
-            if q.parked.get(&ticket.pid).is_some_and(|job| {
-                job.waiting
-                    .as_ref()
-                    .is_some_and(|w| w.matches_ticket(ticket))
-            }) {
-                let mut job = q.parked.remove(&ticket.pid).unwrap();
-                job.finish_wake(&mut exits);
-                job.stats.resumes += 1;
-                self.ready(&mut q, job, &mut exits);
+            if self.wake_parked(&mut q, ticket, &mut exits) {
+                #[cfg(all(target_os = "none", feature = "handoff-probe"))]
+                crate::handoff::Event::Published.record();
                 changed = true;
             }
         }
@@ -2315,16 +2474,48 @@ impl<C: Cpu> Epoch<C> {
         }
         false
     }
+    #[cfg(all(test, trames_interpreter_conformance))]
     pub fn take_with_engine(&self, slot: usize, engine: &mut C::Engine) -> Option<Box<Job<C>>> {
-        #[cfg(target_os = "none")]
-        if let Err(error) = trames_shared::service_io() {
-            let _ = self.host_error.set(Arc::new(error));
-            self.control.close(crate::execution_control::End::Failed);
-            self.notify(&mut self.queues.lock());
-            return None;
-        }
+        self.take_turn(slot, engine, None)
+    }
+
+    /// A worker that gives up its CPU selects the next owner in the same
+    /// scheduler transaction. Device work and out-of-lock completions still
+    /// require an explicit boundary before we may claim another task.
+    pub(super) fn take_turn(
+        &self,
+        slot: usize,
+        engine: &mut C::Engine,
+        returned: Option<(Box<Job<C>>, Option<WaitState>)>,
+    ) -> Option<Box<Job<C>>> {
         let mut exits = ExitRequests::default();
-        let mut q = self.queues.lock();
+        #[cfg(not(target_os = "none"))]
+        let mut returning = None;
+        let mut held = returned.map(|(job, waiting)| {
+            debug_assert_eq!(job.stats.worker, slot);
+            self.return_task(
+                job,
+                waiting,
+                &mut exits,
+                #[cfg(not(target_os = "none"))]
+                &mut returning,
+            )
+        });
+        if !exits.is_empty() {
+            drop(held.take());
+            dispatch_exits(core::mem::take(&mut exits));
+        }
+        #[cfg(target_os = "none")]
+        if held.is_none() || trames_shared::io_pending() {
+            drop(held.take());
+            if let Err(error) = trames_shared::service_io() {
+                let _ = self.host_error.set(Arc::new(error));
+                self.control.close(crate::execution_control::End::Failed);
+                self.notify(&mut self.queues.lock());
+                return None;
+            }
+        }
+        let mut q = held.unwrap_or_else(|| self.queues.lock());
         #[cfg(not(target_os = "none"))]
         let mut dispatched = false;
         loop {
@@ -2442,35 +2633,29 @@ impl<C: Cpu> Epoch<C> {
                     continue;
                 }
             }
-            let deadline = q
-                .parked
-                .next_deadline()
-                .into_iter()
-                .chain(self.timers.get().and_then(|t| t.next_deadline()))
-                // The active owner is responsible for publishing the next
-                // deadline. A peer must not spin on the expired previous one.
-                .chain(
-                    (!q.protocol_active)
-                        .then(|| self.protocols.deadline())
-                        .flatten(),
-                )
-                .chain(q.custody_waits.iter().filter_map(CustodyWait::deadline))
-                .chain(
-                    self.lifecycle
-                        .get()
-                        .and_then(|lifecycle| lifecycle.host_deadline()),
-                )
-                .chain(
-                    self.lifecycle
-                        .get()
-                        .and_then(|lifecycle| lifecycle.layouts_deadline()),
-                )
-                .min();
-            self.next_deadline.store(
-                deadline.map_or(u64::MAX, |d| self.deadline_ticks(d)),
-                Ordering::Relaxed,
-            );
-            self.maintenance_slot.clear();
+            // A selection can arrive during transfer to the scheduler.
+            // An uncontended winner belongs to this CPU without a second
+            // enqueue, activation, service comparison or wake notification.
+            #[cfg(target_os = "none")]
+            let selected = q.selected_return();
+            #[cfg(not(target_os = "none"))]
+            let selected = returning
+                .take()
+                .filter(|t| t.state() == trames_kernel::futex::State::Woken);
+            if let Some(ticket) = selected {
+                if let Some(job) = self.select_return(&mut q, slot, &ticket, &mut exits) {
+                    drop(q);
+                    dispatch_exits(exits);
+                    return Some(job);
+                }
+                if !exits.is_empty() {
+                    drop(q);
+                    dispatch_exits(core::mem::take(&mut exits));
+                    q = self.queues.lock();
+                    continue;
+                }
+            }
+            let deadline = self.refresh_deadline(&q);
             let available =
                 if self.host_pause.load(Ordering::Relaxed) || !self.control.budget_ready() {
                     None
@@ -2552,36 +2737,8 @@ impl<C: Cpu> Epoch<C> {
                 continue;
             }
             if let Some(i) = available {
-                let mut job = q.ready.remove(i).unwrap();
-                if let Some(share) = job.cpu_share() {
-                    q.cpu_service_floor = q.cpu_service_floor.max(share.service());
-                    share.start(q.cpu_service_floor);
-                }
-                let work = &mut job.work;
-                q.initial_slots.release(&mut job.claim);
-                if job.stats.worker != slot {
-                    work.cpu.clear_exclusive();
-                }
-                job.stats.worker = slot;
-                if let Some(snapshot) = &mut work.syscalls {
-                    snapshot.processor = slot as u32;
-                    snapshot.io_signals.proc_view.dispatched(slot);
-                }
-                q.running += 1;
-                q.running_slots |= 1 << slot;
-                self.refresh_ready(&q);
-                q.domains.running(work.pid);
-                // A woken worker may have taken a pinned task ahead of the
-                // flexible task that selected it. Pass remaining ready work on.
-                // Also hand off a newly published deadline if this worker
-                // takes the last job while peers are asleep with older timers.
-                if !q.ready.is_empty()
-                    || ((q.sleeping_slots != 0 || q.host_waiting)
-                        && (deadline.is_some() || self.protocols.due()))
-                {
-                    self.notify(&mut q);
-                }
-                return Some(job);
+                let job = q.ready.remove(i).unwrap();
+                return Some(self.dispatch_selected(&mut q, slot, job, deadline));
             }
             if q.running == 0
                 && q.completing == 0
@@ -2651,7 +2808,7 @@ impl<C: Cpu> Epoch<C> {
                     if let Some(at) = deadline {
                         wait.until(at);
                     }
-                    self.slot_changed[slot].arm(wait.signal().clone());
+                    q.sleepers.arm(slot, wait.signal().clone());
                     let reason = trames_shared::IdleReason::Queue {
                         running: q.running_slots,
                         sleeping: q.sleeping_slots,
@@ -2663,7 +2820,7 @@ impl<C: Cpu> Epoch<C> {
                     wait.wait_for(reason)
                 });
                 q = self.queues.lock();
-                self.slot_changed[slot].disarm();
+                q.sleepers.disarm(slot);
                 if let Err(error) = result {
                     let _ = self.host_error.set(Arc::new(error));
                     self.control.close(crate::execution_control::End::Failed);
@@ -2676,8 +2833,29 @@ impl<C: Cpu> Epoch<C> {
             q.sleeping_slots &= !(1 << slot);
         }
     }
-    pub fn park(&self, mut job: Box<Job<C>>, mut waiting: Option<WaitState>) {
+    #[cfg(all(test, trames_interpreter_conformance))]
+    pub fn park(&self, job: Box<Job<C>>, waiting: Option<WaitState>) {
         let mut exits = ExitRequests::default();
+        drop(self.return_task(job, waiting, &mut exits, &mut None));
+        dispatch_exits(exits);
+    }
+
+    fn return_task(
+        &self,
+        mut job: Box<Job<C>>,
+        mut waiting: Option<WaitState>,
+        exits: &mut ExitRequests,
+        #[cfg(not(target_os = "none"))] candidate: &mut Option<Arc<Ticket>>,
+    ) -> QueueGuard<'_, C> {
+        // Retain delivery on the exact wait, not a slot shared by every
+        // processor in this Epoch. The action is closed under the lock
+        // before its next owner can claim the task.
+        let returning = match &waiting {
+            Some(WaitState::Futex { wait, .. }) if wait.ticket.begin_return() => {
+                Some(wait.ticket.clone())
+            }
+            _ => None,
+        };
         if let Some(snapshot) = &job.work.syscalls {
             snapshot.io_signals.proc_view.waiting(waiting.is_some());
         }
@@ -2687,6 +2865,22 @@ impl<C: Cpu> Epoch<C> {
             true,
         );
         let mut q = self.queues.lock();
+        #[cfg(all(target_os = "none", feature = "handoff-probe"))]
+        let claimed = returning.is_some();
+        if let Some(ticket) = returning {
+            #[cfg(target_os = "none")]
+            q.returning(self, ticket);
+            // Hosted condition variables may release the lock directly.
+            // The normal state check below consumes a prior winner.
+            #[cfg(not(target_os = "none"))]
+            {
+                // Once ordinary delivery is armed the worker can still
+                // win the race to consume the exact, already selected wait.
+                if !ticket.end_return() {
+                    *candidate = Some(ticket);
+                }
+            }
+        }
         job.rearm_signals(waiting.as_ref());
         self.returned_slot(&mut q, job.stats.worker);
         if let Some(view) = q.domains.returned(job.work.pid) {
@@ -2703,31 +2897,40 @@ impl<C: Cpu> Epoch<C> {
             if q.domains.notify_ready() {
                 self.notify(&mut q);
             }
-            return;
+            return q;
         }
         if let Some(waiting) = waiting {
             job.stats.waits += 1;
             let woken = waiting.woken();
             job.waiting = Some(waiting);
             if woken {
-                job.finish_wake(&mut exits);
+                #[cfg(all(target_os = "none", feature = "handoff-probe"))]
+                {
+                    use crate::handoff::Event;
+                    (if claimed {
+                        Event::Locked
+                    } else {
+                        Event::Returned
+                    })
+                    .record();
+                }
+                job.finish_wake(exits);
                 job.stats.resumes += 1;
-                self.ready(&mut q, job, &mut exits);
+                self.ready(&mut q, job, exits);
             } else {
                 self.publish_deadline(job.wake_deadline());
                 if job.ring_ready() {
-                    self.ready(&mut q, job, &mut exits);
+                    self.ready(&mut q, job, exits);
                 } else {
                     assert!(q.parked.insert(pid, job).is_none());
                 }
             }
         } else {
             job.stats.yields += 1;
-            self.ready(&mut q, job, &mut exits);
+            self.ready(&mut q, job, exits);
         }
         self.notify(&mut q);
-        drop(q);
-        dispatch_exits(exits);
+        q
     }
     /// Source-task maintenance reuses the task's existing wait subscriptions.
     /// It cannot complete an unrelated syscall or rearm a hardware/GPU wait.
@@ -4553,6 +4756,208 @@ mod tests {
             );
             assert!(foreign.woken());
             assert_eq!(table.wake(key, u32::MAX, u32::MAX), 0);
+            epoch.stop();
+            assert_eq!(epoch.drain().len(), 1);
+        }
+    }
+    #[test]
+    fn local_winner_reuses_the_owner_and_a_late_callback_cannot_wake_the_next_wait() {
+        let table = crate::futex::Futexes::default();
+        let epoch = Epoch::new(Arc::new(Control::new(1000)));
+        let key = (0, 1, 0x1000);
+        let initial = job(1, &epoch);
+        let ptr = core::ptr::from_ref(&*initial);
+        epoch.add(initial);
+        let mut running = epoch.take(0).unwrap();
+        for count in 1..=128 {
+            let wait = table
+                .wait_target(key, 1, 1, Some(epoch.futex_target()), || Ok::<_, ()>(()))
+                .unwrap();
+            let ticket = wait.ticket.clone();
+            let mut exits = ExitRequests::default();
+            let mut candidate = None;
+            let mut q = epoch.return_task(
+                running,
+                Some(WaitState::Futex {
+                    wait,
+                    deadline: None,
+                }),
+                &mut exits,
+                &mut candidate,
+            );
+            assert!(Arc::ptr_eq(&candidate.unwrap(), &ticket));
+            let delayed = table.kernel().wake_regular(key, 1, 1).unwrap();
+            running = epoch.select_return(&mut q, 0, &ticket, &mut exits).unwrap();
+            assert_eq!(core::ptr::from_ref(&*running), ptr);
+            assert!(running.waiting.is_none());
+            assert_eq!((running.stats.waits, running.stats.resumes), (count, count));
+            assert_eq!((q.running_slots, q.running), (1, 1));
+            assert!(q.ready.is_empty() && q.parked.get(&1).is_none());
+            assert!(epoch
+                .select_return(&mut q, 0, &ticket, &mut exits)
+                .is_none());
+            drop(q);
+            dispatch_exits(exits);
+            let next = table
+                .wait_target(key, 1, 1, Some(epoch.futex_target()), || Ok::<_, ()>(()))
+                .unwrap();
+            assert_eq!(table.publish(delayed).woken, 1);
+            assert!(!next.woken());
+            next.cancel();
+        }
+        epoch.park(running, None);
+        epoch.stop();
+        assert_eq!(epoch.drain().len(), 1);
+        assert!(table.kernel().is_empty());
+    }
+
+    #[test]
+    fn local_winner_respects_competition_affinity_pause_and_shutdown() {
+        for condition in ["competitor", "migrate", "pause", "stop"] {
+            let table = crate::futex::Futexes::default();
+            let epoch = Epoch::new(Arc::new(Control::new(1000)));
+            let key = (0, 1, 0x1000);
+            epoch.add(job(1, &epoch));
+            let mut current = epoch.take(0).unwrap();
+            match condition {
+                "competitor" => epoch.add(job(2, &epoch)),
+                "migrate" => current.affinity = 2,
+                "pause" => epoch.pause_host(true),
+                _ => epoch.stop(),
+            }
+            let wait = table
+                .wait_target(key, 1, 1, Some(epoch.futex_target()), || Ok::<_, ()>(()))
+                .unwrap();
+            let ticket = wait.ticket.clone();
+            epoch.park(
+                current,
+                Some(WaitState::Futex {
+                    wait,
+                    deadline: None,
+                }),
+            );
+            let delayed = table.kernel().wake_regular(key, 1, 1).unwrap();
+            let mut exits = ExitRequests::default();
+            let mut q = epoch.queues.lock();
+            assert!(epoch
+                .select_return(&mut q, 0, &ticket, &mut exits)
+                .is_none());
+            assert_eq!(q.running, 0);
+            assert_eq!(q.ready.len(), if condition == "competitor" { 2 } else { 1 });
+            drop(q);
+            dispatch_exits(exits);
+            assert_eq!(table.publish(delayed).woken, 1);
+            if condition == "pause" {
+                epoch.pause_host(false);
+            }
+            if condition != "stop" {
+                let slot = usize::from(condition == "migrate");
+                let next = epoch.take(slot).unwrap();
+                assert_eq!(next.work.pid, if condition == "competitor" { 2 } else { 1 });
+                assert_eq!(next.stats.worker, slot);
+                epoch.park(next, None);
+                epoch.stop();
+            }
+            assert_eq!(
+                epoch.drain().len(),
+                if condition == "competitor" { 2 } else { 1 }
+            );
+            assert!(table.kernel().is_empty());
+        }
+    }
+
+    #[test]
+    fn returning_worker_claims_the_next_owner_without_losing_waits_or_shutdown() {
+        let table = crate::futex::Futexes::default();
+        let epoch = Epoch::new(Arc::new(Control::new(1000)));
+        let key = (0, 1, 0x1000);
+        let mut engine = Default::default();
+        let first = job(1, &epoch);
+        let original = core::ptr::from_ref(&*first);
+        epoch.add(first);
+        epoch.add(job(2, &epoch));
+        let mut running = epoch.take_turn(0, &mut engine, None).unwrap();
+        for i in 0..128 {
+            assert_eq!(running.work.pid, 1);
+            assert_eq!(core::ptr::from_ref(&*running), original);
+            let wait = table
+                .wait_target(key, 1, 1, Some(epoch.futex_target()), || Ok::<_, ()>(()))
+                .unwrap();
+            let waiting = WaitState::Futex {
+                wait,
+                deadline: None,
+            };
+            let peer = epoch
+                .take_turn(0, &mut engine, Some((running, Some(waiting))))
+                .unwrap();
+            assert_eq!(peer.work.pid, 2);
+            assert_eq!(table.wake(key, 1, 1), 1);
+            running = epoch.take_turn(0, &mut engine, Some((peer, None))).unwrap();
+            assert!(running.waiting.is_none());
+            assert_eq!(running.stats.resumes, i + 1);
+            let q = epoch.queues.lock();
+            assert_eq!((q.running_slots, q.running, q.ready.len()), (1, 1, 1));
+        }
+        epoch.stop();
+        assert!(epoch
+            .take_turn(0, &mut engine, Some((running, None)))
+            .is_none());
+        assert_eq!(epoch.drain().len(), 2);
+        assert!(table.kernel().is_empty());
+    }
+    #[test]
+    fn futex_selection_before_yield_finishes_inline_and_late_delivery_is_harmless() {
+        for vector in [false, true] {
+            let table = crate::futex::Futexes::default();
+            let epoch = Epoch::new(Arc::new(Control::new(100)));
+            epoch.add(job(1, &epoch));
+            let running = epoch.take(0).unwrap();
+            let keys = [(0, 1, 0x1000), (0, 1, 0x2004)];
+            let target = Some(epoch.futex_target());
+            let wait = if vector {
+                table.wait_vector(&keys, 1, target, || Ok::<_, ()>(()))
+            } else {
+                table.wait_target(keys[0], 1, 1, target, || Ok::<_, ()>(()))
+            }
+            .unwrap();
+            let original = Arc::downgrade(&wait);
+            let first = WaitState::Futex {
+                wait,
+                deadline: Some(Instant::now().into()),
+            };
+            let pending = first.finish_if_woken().expect_err("not selected");
+            let index = usize::from(vector);
+            let delivery = table.kernel().wake_regular(keys[index], 1, 1).unwrap();
+            // No scheduler callback yet. Even an expired deadline cannot
+            // replace this winner. The running CPU has no reason to yield.
+            assert_eq!(pending.finish_if_woken().ok(), Some(index as u64));
+            assert!(original.upgrade().is_none());
+            assert!(table.kernel().is_empty());
+            assert!(epoch.queues.lock().ready.is_empty());
+            let wait = table
+                .wait_target(
+                    keys[0],
+                    1,
+                    1,
+                    Some(epoch.futex_target()),
+                    || Ok::<_, ()>(()),
+                )
+                .unwrap();
+            epoch.park(
+                running,
+                Some(WaitState::Futex {
+                    wait,
+                    deadline: None,
+                }),
+            );
+            assert_eq!(table.publish(delivery).woken, 1);
+            assert!(epoch.queues.lock().ready.is_empty());
+            assert_eq!(table.wake(keys[0], 1, 1), 1);
+            let resumed = epoch.take(0).unwrap();
+            assert_eq!((resumed.stats.waits, resumed.stats.resumes), (1, 1));
+            assert!(resumed.waiting.is_none());
+            assert!(table.kernel().is_empty());
+            epoch.park(resumed, None);
             epoch.stop();
             assert_eq!(epoch.drain().len(), 1);
         }

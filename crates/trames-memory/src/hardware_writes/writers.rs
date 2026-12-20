@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use alloc::sync::{Arc, Weak};
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
 use trames_execution::memory::dirty::DirtyPages;
 use trames_shared::{
     prelude::*,
@@ -28,6 +28,7 @@ pub(super) struct Replay {
 #[derive(Default)]
 pub(super) struct Clock {
     pub(super) sequence: AtomicU64,
+    pub(super) entry: AtomicU8,
     pub(super) replay: Slot<Option<Arc<Replay>>>,
 }
 

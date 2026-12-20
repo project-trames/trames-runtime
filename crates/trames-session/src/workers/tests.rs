@@ -3147,7 +3147,7 @@ fn phase5_native_slice_costs_manual() {
     std::println!(
         "PHASE5_LAYOUT cpu={} execution_options={}",
         core::mem::size_of::<Cpu>(),
-        core::mem::size_of::<trames_engine::ExecutionOptions>()
+        core::mem::size_of::<<Cpu as trames_engine::Cpu>::Options>()
     );
     for cycle in 0..5 {
         for enabled in [false, true] {

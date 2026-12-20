@@ -2,48 +2,11 @@
 //! Mapping/lifecycle scopes share original custody and the existing CPU engine.
 use super::*;
 
-/// Pure additive anonymous mmap publishes through the original live mm while
-/// peer Views continue. No queue checkpoint or owner service is involved.
-pub(crate) fn additive<C: Cpu>(
-    task: &tasks::Handle<C>,
-    pid: u32,
-    args: [u64; 6],
-    target: &alloc::sync::Weak<dyn trames_shared::IoWake>,
-) -> Result<Option<u64>, tasks::AdmissionWait> {
-    let _permit = tasks::admit_one(task, pid, target)?.expect("original additive task");
-    let p = &mut *task.write();
-    p.linux.vfs.sync_task_namespaces();
-    p.linux.vfs.set_process_context(pid);
-    p.linux.vfs.set_lock_owner(p.tgid);
-    let Some(result) = p
-        .linux
-        .mmap_additive_for::<crate::profile::GuestAbi>(args, &mut p.memory)
-    else {
-        return Ok(None);
-    };
-    p.memory.memory_report();
-    Ok(Some(result.unwrap_or_else(super::super::error)))
-}
-
-pub(crate) fn additive_protect<C: Cpu>(
-    task: &tasks::Handle<C>,
-    pid: u32,
-    args: [u64; 6],
-    target: &alloc::sync::Weak<dyn trames_shared::IoWake>,
-) -> Result<Option<u64>, tasks::AdmissionWait> {
-    let _permit = tasks::admit_one(task, pid, target)?.expect("original additive task");
-    let p = &mut *task.write();
-    p.linux.vfs.sync_task_namespaces();
-    p.linux.vfs.set_process_context(pid);
-    p.linux.vfs.set_lock_owner(p.tgid);
-    let Some(result) = p
-        .linux
-        .mprotect_additive_for::<crate::profile::GuestAbi>(args, &mut p.memory)
-    else {
-        return Ok(None);
-    };
-    p.memory.memory_report();
-    Ok(Some(result.unwrap_or_else(super::super::error)))
+/// One custody transaction for all locally publishable changes. Errors
+/// and completed calls own the final return value. A retry has no effects.
+pub(crate) struct Committed {
+    pub value: u64,
+    pub completion: trames_memory::MappingCompletion,
 }
 
 pub(crate) fn concurrent<C: Cpu>(
@@ -52,20 +15,45 @@ pub(crate) fn concurrent<C: Cpu>(
     number: u32,
     args: [u64; 6],
     target: &alloc::sync::Weak<dyn trames_shared::IoWake>,
-) -> Result<Option<u64>, tasks::AdmissionWait> {
-    let _permit = tasks::admit_one(task, pid, target)?.expect("original concurrent mapping task");
-    let p = &mut *task.write();
-    p.linux.vfs.sync_task_namespaces();
-    p.linux.vfs.set_process_context(pid);
-    p.linux.vfs.set_lock_owner(p.tgid);
-    let Some(result) =
-        p.linux
-            .mapping_live_for::<crate::profile::GuestAbi>(number, args, &mut p.memory)
-    else {
-        return Ok(None);
+) -> Result<Option<Committed>, tasks::AdmissionWait> {
+    use trames_memory::MappingProgress;
+    let result = {
+        let _permit =
+            tasks::admit_one(task, pid, target)?.expect("original concurrent mapping task");
+        let p = &mut *task.write();
+        p.linux.vfs.sync_task_namespaces();
+        p.linux.vfs.set_process_context(pid);
+        p.linux.vfs.set_lock_owner(p.tgid);
+        let Some(result) =
+            p.linux
+                .mapping_live_for::<crate::profile::GuestAbi>(number, args, &mut p.memory)
+        else {
+            return Ok(None);
+        };
+        if !matches!(&result, MappingProgress::Retry(_)) {
+            p.memory.memory_report();
+        }
+        result
     };
-    p.memory.memory_report();
-    Ok(Some(result.unwrap_or_else(super::super::error)))
+    Ok(Some(match result {
+        MappingProgress::Retry(wait) => {
+            // Subscribe after releasing the original task and mm. A drain
+            // between the conflict and subscription is covered by recheck.
+            let signal = trames_shared::IoSignal::new(pid, target.clone());
+            let subscriptions = wait.subscribe(&signal);
+            if wait.ready() {
+                signal.notify();
+            }
+            return Err(tasks::AdmissionWait {
+                signal,
+                subscriptions,
+            });
+        }
+        MappingProgress::Committed { value, completion } => Committed {
+            value: value.unwrap_or_else(super::super::error),
+            completion,
+        },
+    }))
 }
 
 impl<C: Cpu> Lifecycle<C> {

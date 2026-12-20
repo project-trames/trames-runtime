@@ -10,6 +10,34 @@ mod writers;
 pub(crate) use writers::PageWriters;
 use writers::{Clock, Replay};
 
+/// Entry to a live hardware root. A guest PTE records the actual stores.
+/// This handle owns no translation, backing or execution permit. Its clock
+/// is shared with the version observers of that root's writable pages.
+pub struct HardwareWriteEntry(Arc<Clock>);
+
+const PRIVATE: u8 = 0;
+const VERSIONED: u8 = 1;
+const EXPLICIT: u8 = 2;
+
+impl HardwareWriteEntry {
+    /// The caller marks private RAM once per admitted mapping lease. When
+    /// this returns false, publish under the root's binding lock instead.
+    /// Do not advance a clock twice if an explicit binding is also present.
+    pub fn try_publish(&self) -> bool {
+        // Existing permissions are ordered by mapping admission. A racing
+        // promotion records the first write before granting permission.
+        // Revocation and removal require the exclusive mapping gate.
+        match self.0.entry.load(Relaxed) {
+            PRIVATE => true,
+            VERSIONED => {
+                self.0.sequence.fetch_add(1, Relaxed);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Publication is serialized against edits by the backend's binding lock.
 /// Remember additions since the last published set so faulting in N pages
 /// one at a time doesn't rescan the growing set N times. Removals leave
@@ -70,6 +98,12 @@ impl HardwareWrites {
         let mut writes = Self::default();
         writes.tracked = Some(BTreeMap::new());
         writes
+    }
+    /// Only valid for backends that harvest PTE dirty state before every
+    /// joined commit. Conservative backends must still arm the journal.
+    pub fn tracked_entry(&self) -> HardwareWriteEntry {
+        assert!(self.tracked.is_some());
+        HardwareWriteEntry(self.batch.clock.clone())
     }
     pub fn tracked_chunks(&self) -> impl Iterator<Item = (u64, &[u64; 8])> {
         self.tracked
@@ -190,6 +224,22 @@ impl HardwareWrites {
         if let Some(write) = write {
             self.bindings.insert(va, write);
         }
+        if self.tracked.is_some() {
+            // The serialized binding editor publishes this before exposing
+            // a new writable leaf. Keep the common entry read-only when
+            // neither a version observer nor a provider needs an update.
+            let entry = if !self.words.is_empty() || !self.epochs.is_empty() {
+                EXPLICIT
+            } else if self.batch.count != 0 {
+                VERSIONED
+            } else {
+                PRIVATE
+            };
+            let mode = &self.batch.clock.entry;
+            if mode.load(Relaxed) != entry {
+                mode.store(entry, Relaxed);
+            }
+        }
     }
     fn track(&mut self, old: Option<&HardwareWriteFrame>, new: Option<&HardwareWriteFrame>) {
         #[cfg(test)]
@@ -266,6 +316,12 @@ impl HardwareWrites {
         }
         Ok(())
     }
+    /// Work done on entry, in bitmap words and allocation epochs. No scan.
+    #[doc(hidden)]
+    pub fn publication_sizes(&self) -> (usize, usize) {
+        (self.words.len(), self.epochs.len())
+    }
+
     pub fn publish(&self, memory: &View) -> core::result::Result<(), MemoryError> {
         memory.mark_hardware_private_writes();
         let batch = &self.batch;
@@ -310,6 +366,57 @@ mod tests {
     use super::*;
     use crate::{parallel::Registry, Memory};
     use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    #[test]
+    fn live_entries_observe_binding_changes_without_double_publishing() {
+        let mut memory = Memory::default();
+        let mut registry = Registry::default();
+        registry.use_hardware();
+        let view = memory.parallel_view(&mut registry).unwrap();
+        let writers = Arc::new(PageWriters::default());
+        let device = Arc::new(AtomicU64::new(0));
+        let mut root = HardwareWrites::with_dirty_tracking();
+        let cpu = root.tracked_entry();
+        let other = root.tracked_entry();
+        assert!(cpu.try_publish());
+        let shared = HardwareWriteFrame {
+            vm: 1,
+            base: 4096,
+            root: 0,
+            storage: 7,
+            publication: true,
+            writers: Some(writers.clone()),
+            epoch: None,
+        };
+        root.replace(4096, Some(shared.clone()));
+        assert!(other.try_publish());
+        assert_eq!(writers.revision(), 1);
+        root.replace(
+            8192,
+            Some(HardwareWriteFrame {
+                base: 8192,
+                root: 1,
+                storage: 8,
+                publication: false,
+                writers: None,
+                epoch: Some(device.clone()),
+                ..shared
+            }),
+        );
+        assert!(!cpu.try_publish());
+        assert_eq!(writers.revision(), 1);
+        root.publish(&view).unwrap();
+        assert_eq!(writers.revision(), 2);
+        assert_eq!(device.load(Relaxed), 1);
+        root.remove_range(8192..12288);
+        assert!(other.try_publish());
+        assert_eq!(writers.revision(), 3);
+        root.replace(4096, None);
+        assert!(cpu.try_publish());
+        assert_eq!(writers.revision(), 3);
+        assert_eq!(device.load(Relaxed), 1);
+    }
+
     #[test]
     fn sparse_refresh_and_withdraw_preserve_unrelated_membership() {
         let mut writes = HardwareWrites::default();

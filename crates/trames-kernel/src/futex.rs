@@ -166,11 +166,15 @@ pub struct Decision(AtomicU32);
 const CANCELLED: u32 = 1;
 const TIMED_OUT: u32 = 2;
 const WOKEN: u32 = 3;
+// A scheduler that still owns the task may receive selection itself.
+// Keep this bit in the decision word: an unrelated task, a later wait by
+// the same thread and another member of a vector cannot steal delivery.
+const RETURNING: u32 = 1 << 31;
 
 impl Decision {
     #[inline]
     pub fn state(&self) -> State {
-        match self.0.load(Ordering::Relaxed) {
+        match self.0.load(Ordering::Relaxed) & !RETURNING {
             0 => State::Waiting,
             CANCELLED => State::Cancelled,
             TIMED_OUT => State::TimedOut,
@@ -179,26 +183,56 @@ impl Decision {
     }
     #[inline]
     pub fn value(&self) -> u64 {
-        self.0.load(Ordering::Relaxed).saturating_sub(WOKEN) as u64
+        (self.0.load(Ordering::Relaxed) & !RETURNING).saturating_sub(WOKEN) as u64
     }
     /// Read the immutable winner after selection, expiry or interruption.
     /// A wake can win before its scheduler callback reaches the task.
     #[inline]
     fn settled(&self) -> Result<u64, u32> {
-        match self.0.load(Ordering::Relaxed) {
+        // A running waiter can finish before the scheduler is notified.
+        // Pair with the winning claim, including the PI word transfer.
+        match self.0.load(Ordering::Acquire) & !RETURNING {
             0 => unreachable!("unsettled futex registration"),
             CANCELLED => Err(4),
             TIMED_OUT => Err(110),
             value => Ok((value - WOKEN) as u64),
         }
     }
-    // Only arbitrate the winner. The queue locks publish task state and
-    // ordinary guest memory accesses keep their original ordering.
+    // Publish the immutable result even when no scheduler lock is taken.
     #[inline]
     fn claim(&self, value: u32) -> bool {
+        // Only the owner can open/close a single return. A competing
+        // wake/timeout/cancel only ever commits one immutable terminal value.
         self.0
-            .compare_exchange(0, value, Ordering::Relaxed, Ordering::Relaxed)
+            .try_update(Ordering::Release, Ordering::Relaxed, |state| {
+                (state & !RETURNING == 0).then_some(state | value)
+            })
             .is_ok()
+    }
+
+    fn begin_return(&self) -> bool {
+        self.0
+            .compare_exchange(0, RETURNING, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    fn selected_locally(&self) -> bool {
+        self.0.load(Ordering::Relaxed) & RETURNING != 0
+    }
+
+    fn end_return(&self) -> bool {
+        // A successful CAS arms normal scheduler delivery. A winner that
+        // beat it keeps the bit and never also notifies the scheduler.
+        match self
+            .0
+            .compare_exchange(RETURNING, 0, Ordering::Release, Ordering::Acquire)
+        {
+            Ok(_) => false,
+            Err(value) => {
+                debug_assert_ne!(value & RETURNING, 0);
+                value & !RETURNING >= WOKEN
+            }
+        }
     }
     #[inline]
     pub fn wake(&self, index: Option<u8>) -> bool {

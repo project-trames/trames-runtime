@@ -14,7 +14,7 @@ use core::{
 };
 use trames_engine::{CpuFault, SliceOutcome};
 use trames_execution::{Aarch64State as State, Features, Registers};
-use trames_memory::{parallel::MappingRead, Access, MemoryError};
+use trames_memory::{parallel::{MappingRead, View}, Access, MemoryError};
 pub const FEATURES: Features = Features {
     hwcap: 3,
     hwcap2: 0,
@@ -54,15 +54,14 @@ pub(crate) fn take_dirty(pte: &AtomicU64) -> Option<bool> {
     Some(true)
 }
 pub fn init_root(_: &super::session::Page) {}
+pub const BROADCAST_REVOKE: bool = true;
 pub fn detach() {
-    // SAFETY: detach user translations before returning the mm to Session.
+    // SAFETY: no further EL0 access before activation. Stop walks before
+    // releasing the old root or allowing local reuse of the user ASID.
     unsafe { asm!("msr ttbr0_el1, xzr", "isb", options(nostack)) }
-    // A peer may drop or reuse the root after the mm join. Quiesce this
-    // ASID before releasing the mapping read scope, even on faults.
-    if CPUS > 1 {
-        invalidate_user();
-    }
+    invalidate_user();
 }
+
 impl Registers for User {
     fn pc(&self) -> u64 {
         self.0.pc
@@ -107,28 +106,44 @@ pub fn sync_code() {
 // Each CPU reserves ASID 0 for the empty root and 1 for the
 // current user mm. Flush that ASID before reuse, never the kernel TLB.
 const USER_ASID: u64 = 1 << 48;
-static CURRENT: AtomicU64 = AtomicU64::new(0);
 fn invalidate_user() {
-    // SAFETY: TTBR0 is detached. All EL0 entries are non-global.
+    #[cfg(session_write_probe)]
+    super::session::local().translations.asid.fetch_add(1, Relaxed);
+    // SAFETY: user accesses are excluded. All EL0 entries are non-global.
     unsafe {
         asm!("dsb ishst", "tlbi aside1, {}", "dsb ish", "isb", in(reg)USER_ASID, options(nostack))
     }
 }
 
-impl Tables {
-    pub(crate) fn activate(&self) {
-        let ipa = self.root_address();
-        if CPUS == 1 && CURRENT.load(Relaxed) != ipa {
-            invalidate_user();
-            CURRENT.store(ipa, Relaxed);
-        }
-        // SAFETY: interrupts masked, TTBR0 was empty. All retained leaves
-        // have just been checked under the current mapping read scope.
-        unsafe {
-            asm!("dsb ishst","msr ttbr0_el1, {}","isb",in(reg) (ipa | USER_ASID),options(nostack))
-        }
+pub fn activate(ipa: u64, initial: bool) {
+    if !initial {
+        detach();
     }
+    // SAFETY: TTBR0 is empty, interrupts masked. ASID 1 is clean on first
+    // admission and after a real switch. All EL0 leaves are non-global.
+    unsafe {
+        asm!("dsb ishst","msr ttbr0_el1, {}","isb",in(reg) (ipa | USER_ASID),options(nostack))
+    }
+}
+pub fn retain() {
+    // Kernel aliases are independent of TTBR0 and use their own TLBIs.
+}
+pub fn revoke() {
+    if CPUS == 1 {
+        invalidate_user();
+        return;
+    }
+    #[cfg(session_write_probe)]
+    super::session::local().translations.asid.fetch_add(1, Relaxed);
+    // SAFETY: the mm writer excludes PTE installers. Complete
+    // break-before-make on every PE before repurposing any subordinate
+    // table or changing the output address. ASID 0 remains untouched.
+    unsafe {
+        asm!("dsb ishst", "tlbi aside1is, {}", "dsb ish", "isb", in(reg) USER_ASID, options(nostack))
+    }
+}
 
+impl Tables {
     pub(crate) fn leaf(pa: u64, read: bool, writable: bool, execute: bool) -> u64 {
         // Valid 4 KiB page, normal memory, inner shareable, AF, nG, PXN.
         let mut leaf = pa | 0xf03 | (1 << 53);
@@ -166,8 +181,8 @@ impl Tables {
 pub(super) fn refresh(va: u64) {
     // SAFETY: ASID 1 is used for the active user mm. On SMP, broadcasting a
     // live permission upgrade clears stale read-only entries on peer CPUs at
-    // ~4 ns overhead, avoiding redundant sibling write faults. Removal still
-    // requires local retirement on every attached CPU before storage reuse.
+    // once, avoiding sibling write faults. A COW break also uses this
+    // barrier to retire a dormant CPU's translations before replacement.
     unsafe {
         if CPUS == 1 {
             asm!("dsb ishst", "tlbi vae1, {}", "dsb ish", "isb",
@@ -178,25 +193,10 @@ pub(super) fn refresh(va: u64) {
         }
     }
 }
-impl Tables {
-    pub(crate) fn quiesce(&self) {
-        if CPUS == 1 && CURRENT.load(Relaxed) == self.root_address() {
-            invalidate_user();
-            CURRENT.store(0, Relaxed);
-        }
-    }
-}
-
-impl Drop for Tables {
-    fn drop(&mut self) {
-        self.quiesce()
-    }
-}
-
 impl User {
     pub(crate) fn execute(
         &mut self,
-        view: &MappingRead<'_>,
+        view: &mut View,
         space: &Space,
         timer: &mut Timer,
     ) -> Result<SliceOutcome, MemoryError> {

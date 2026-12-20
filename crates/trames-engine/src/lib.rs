@@ -14,6 +14,26 @@ pub use native::{
     x86_64_media_slot, x86_64_media_trap, DeferredNative, NativeCall, NativeHandler, NativeReturn,
 };
 
+/// Who returns a running CPU to the scheduler when a slice expires.
+/// A CPU with its own timer does not need a host interrupt table. A
+/// uniprocessor has no remote kick but still owns its hardware timer.
+#[derive(Clone, Copy)]
+pub enum Preemption {
+    Cooperative,
+    LocalTimer { kick: Option<fn(usize)> },
+    ExternalInterrupt,
+}
+
+impl Preemption {
+    pub const fn for_engine(exact_instructions: bool) -> Self {
+        if exact_instructions {
+            Self::Cooperative
+        } else {
+            Self::ExternalInterrupt
+        }
+    }
+}
+
 /// Read-only scheduler policy at a timer or user-entry boundary. It never
 /// transfers memory ownership. Check again after publishing a tickless run.
 pub trait SliceControl {
@@ -160,8 +180,8 @@ pub struct ClockSample {
 
 pub use trames_execution::ExecutionInterrupt;
 
-/// Cold embedding choices. Backends that do not use these optimizations ignore
-/// them at compile time; neither flag adds an ordinary instruction/access check.
+/// Software execution choices shared by the interpreter and JIT.
+#[cfg(not(target_os = "none"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExecutionOptions {
     pub statistics: bool,
@@ -171,6 +191,7 @@ pub struct ExecutionOptions {
     pub interpreter_fusion: bool,
     pub native_stub_fusion: bool,
 }
+#[cfg(not(target_os = "none"))]
 impl Default for ExecutionOptions {
     fn default() -> Self {
         Self {
@@ -199,14 +220,14 @@ impl Default for ExecutionOptions {
 /// ```
 pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + 'static {
     type Engine: Default;
+    /// Cold settings inherited by independent images. Hardware has no
+    /// software execution settings and uses the zero-sized unit type.
+    type Options: Copy + Default + Send + Sync;
     /// Stable resident slots can deliver an mm interrupt directly. The
     /// worker's existing pending bit is authoritative, including requests
     /// before CPU entry. Hosted engines bind per-assignment handles instead.
     const MAPPING_IPI: Option<fn(usize)> = None;
-    /// Optional lightweight kick when a running slot transitions from
-    /// uncontended to contended, allowing tickless-alone Guest CPUs to
-    /// omit the periodic quantum timer until another task needs the slot.
-    const PREEMPT_IPI: Option<fn(usize)> = None;
+    const PREEMPTION: Preemption = Preemption::for_engine(Self::EXACT_INSTRUCTIONS);
     fn bind_worker_pending(
         _engine: &mut Self::Engine,
         _pending: &alloc::sync::Arc<core::sync::atomic::AtomicBool>,
@@ -327,10 +348,10 @@ pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + '
     }
     /// Configuration for an independent program in this session. Never
     /// inspect another running thread's registers to start an image.
-    fn execution_options(&self) -> ExecutionOptions {
-        ExecutionOptions::default()
+    fn execution_options(&self) -> Self::Options {
+        Self::Options::default()
     }
-    fn set_execution_options(&mut self, _: ExecutionOptions) {}
+    fn set_execution_options(&mut self, _: Self::Options) {}
     /// Software backends can retire a reached RET without entering a new CPU
     /// slice. The caller has committed HLT and supplies remaining exact credit.
     /// Hardware keeps its architectural exception/BTI return path.
@@ -386,41 +407,19 @@ pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + '
     ) -> Option<alloc::sync::Arc<trames_memory::HardwareWait>> {
         None
     }
-    #[cfg(not(target_os = "none"))]
-    fn run_parallel(
-        &mut self,
-        engine: &mut Self::Engine,
-        memory: &mut View,
-        budget: u64,
-    ) -> SliceOutcome<A>;
-    /// Scheduling credit in an unbounded session may end at a whole-block
-    /// boundary. Finite limits and debugger stepping always request precision.
+    /// The ordinary Hosted entry. Only instruction-counting engines receive
+    /// credit. A precise observation (perf, debugger, finite limit) still
+    /// requires a precise boundary on a CPU with its own timer. A backend
+    /// that defers FP/TLS across a syscall must materialize before observation
+    /// and on every assignment exit before finish_execution.
     #[cfg(not(target_os = "none"))]
     fn run_scheduled(
         &mut self,
         engine: &mut Self::Engine,
         memory: &mut View,
-        budget: u64,
-        _precise: bool,
-    ) -> SliceOutcome<A> {
-        self.run_parallel(engine, memory, budget)
-    }
-    /// Explicit bounded worker contract: an ordinary syscall may keep FP/TLS
-    /// live in this same engine while the caller handles GPR-only operations.
-    /// The caller must materialize before any whole-state access and on every
-    /// assignment exit, before finish_execution. Never transfer an incomplete
-    /// task to another worker. Other outcomes and ordinary run APIs stay full.
-    /// Backends that do not defer state use their existing scheduled entry.
-    #[cfg(not(target_os = "none"))]
-    fn run_scheduled_deferred(
-        &mut self,
-        engine: &mut Self::Engine,
-        memory: &mut View,
-        budget: u64,
+        instructions: Option<u64>,
         precise: bool,
-    ) -> SliceOutcome<A> {
-        self.run_scheduled(engine, memory, budget, precise)
-    }
+    ) -> SliceOutcome<A>;
     /// Execute synchronous native calls inside the existing CPU entry. A
     /// deferred call returns the original pending HLT without retiring it.
     #[cfg(not(target_os = "none"))]
@@ -432,7 +431,7 @@ pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + '
         precise: bool,
         _handler: &mut H,
     ) -> SliceOutcome<A> {
-        self.run_scheduled(engine, memory, budget, precise)
+        self.run_scheduled(engine, memory, Some(budget), precise)
     }
 }
 

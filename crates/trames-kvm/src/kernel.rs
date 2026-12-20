@@ -217,6 +217,7 @@ impl Cpu {
 impl trames_engine::Cpu for Cpu {
     const NATIVE_POINTER_IMPORTS: bool = false;
     type Engine = Engine;
+    type Options = ();
     fn clock_sample() -> Option<trames_engine::ClockSample> {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
@@ -379,10 +380,20 @@ impl trames_engine::Cpu for Cpu {
         result
     }
     const QUIESCED: Option<trames_engine::Quiesced<Self>> = Some(Self::coordinated);
-    fn run_parallel(&mut self, engine: &mut Engine, memory: &mut View, _: u64) -> SliceOutcome {
+    fn run_scheduled(
+        &mut self,
+        engine: &mut Engine,
+        memory: &mut View,
+        _: Option<u64>,
+        _: bool,
+    ) -> SliceOutcome {
         self.parallel(engine, memory, std::time::Duration::from_millis(2))
     }
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
 mod native_budget_tests;
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[path = "../../trames-engine/test-support/hardware_remap.rs"]
+mod hardware_remap;

@@ -24,6 +24,7 @@ macro_rules! contract_cpu {
     ($abi:ty, $features:expr) => {
         impl Cpu<$abi> for ContextCpu<$abi> {
             type Engine = LocalEngine;
+            type Options = ();
             const FEATURES: <$abi as ExecutionArchitecture>::Features = $features;
             const FEATURE_NAMES: &'static str = "contract fixture";
             const EXACT_INSTRUCTIONS: bool = false;
@@ -65,11 +66,12 @@ macro_rules! contract_cpu {
             fn run(&mut self, _: &mut Self::Engine, _: &mut Memory, _: u64) -> SliceOutcome<$abi> {
                 SliceOutcome::Yield { instructions: 0 }
             }
-            fn run_parallel(
+            fn run_scheduled(
                 &mut self,
                 _: &mut Self::Engine,
                 _: &mut View,
-                _: u64,
+                _: Option<u64>,
+                _: bool,
             ) -> SliceOutcome<$abi> {
                 SliceOutcome::Yield { instructions: 0 }
             }

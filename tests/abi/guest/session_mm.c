@@ -8,13 +8,7 @@ static unsigned char stacks[LANES][16384] __attribute__((aligned(16)));
 static int joined[LANES], phase, finished;
 static volatile unsigned char *shared, *private;
 
-extern long spawn(word, void *, word, word, int *, word);
-#ifdef __x86_64__
-asm(".global spawn\nspawn:\n mov %r8,%r10\n mov %rcx,%r8\n mov $56,%eax\n syscall\n"
-    "test %rax,%rax\n jnz 1f\n mov %r9,%rdi\n call peer\n ud2\n1: ret\n");
-#else
-asm(".global spawn\nspawn:\n mov x8,#220\n svc 0\n cbnz x0,1f\n mov x0,x5\n b peer\n1: ret\n");
-#endif
+#include "session_spawn.h"
 
 static void require(int ok, int line) {
     if (!ok) {

@@ -564,7 +564,7 @@ impl Memory {
         }) {
             self.parallel_cache = None;
         }
-        let backing_revision = backing::backing_revision();
+        let backing_revision = self.backing_epoch();
         if let Some(c) = &self.parallel_cache {
             if c.source_revision == self.revision
                 && c.source_backing_revision == backing_revision
@@ -779,7 +779,7 @@ impl Memory {
             frames,
             reservations: trames_shared::state::SingleWriter::new(self.reservations.clone()),
             code_epoch: registry.code_epoch.clone(),
-            users: self.parallel_users.clone(),
+            users: Generation::new(&self.parallel_users),
         };
         snapshot.refresh_mmu_all();
         let snapshot = Arc::new(snapshot);
