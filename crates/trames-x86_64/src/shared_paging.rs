@@ -1132,11 +1132,33 @@ mod tests {
             .lock(va)
             .map_4k(va, admission, || pool.page())
             .unwrap();
-        assert_eq!(tables.writer_counts(), (1, 0));
+        // A direct writable MAP_SHARED anonymous page has a versioned
+        // SharedPage. Installing the grant starts tracking its chunk, but
+        // nothing should be published until a CPU actually sets PTE.D.
+        assert_eq!(tables.writer_counts(), (1, 1));
+        let harvest = || {
+            let mut dirty = Vec::new();
+            tables.harvest_writes(&mut |address| dirty.push(address));
+            dirty
+        };
+        let before = tables.tlb_generation();
+        assert!(harvest().is_empty());
+        assert_eq!(tables.tlb_generation(), before);
+        {
+            let guard = tables.lock(va);
+            let Some(Mapping::Small { pt, .. }) = &guard.shard.chunks[&guard.key].mapping else {
+                panic!("missing installed leaf");
+            };
+            entry(pt.as_ref(), 0).fetch_or(0x60, Ordering::Relaxed);
+        }
+        assert_eq!(harvest(), [va]);
+        assert_eq!(tables.tlb_generation(), before + 1);
+        assert!(harvest().is_empty());
         tables
             .invalidate_range(va..va + PAGE_SIZE, || pool.page())
             .unwrap();
         assert_eq!(tables.writer_counts(), (0, 0));
+        assert!(harvest().is_empty());
     }
 
     #[test]

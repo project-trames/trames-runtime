@@ -1,6 +1,100 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Cross-model source, sharing, reservation and epoch regressions.
 #[test]
+fn active_users_pin_the_original_mm_but_retained_generation_does_not() {
+    use super::*;
+    struct Root(AtomicU64);
+    impl ExecutionState for Root {
+        fn invalidate_instructions(&self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let mut original = Memory::default();
+    let root = original
+        .get_or_init_execution_state(|| Ok(Arc::new(Root(AtomicU64::new(0)))))
+        .unwrap();
+    let weak = Arc::downgrade(&root);
+    let mut registry = Registry::default();
+    let mut peer = original.share();
+    let mut first = original.parallel_view(&mut registry).unwrap();
+    let second = peer.parallel_view(&mut registry).unwrap();
+    assert!(core::ptr::eq(first.mm(), second.mm()));
+    let cache = first.snapshot.clone();
+    let identity = first.mm().identity;
+    let mut child = peer.try_fork().unwrap();
+    let private = child.parallel_view(&mut registry).unwrap();
+    assert_ne!(identity, private.mm().identity);
+    assert!(private.mm().execution_state::<Root>().is_none());
+    assert!(Arc::ptr_eq(
+        &root,
+        &peer
+            .get_or_init_execution_state::<Root>(|| unreachable!())
+            .unwrap()
+    ));
+    original.invalidate_instruction_cache();
+    first.invalidate_instruction_cache();
+    assert_eq!(root.0.load(Ordering::Relaxed), 2);
+    assert_eq!(second.mm().ic_epoch.load(Ordering::Acquire), 2);
+    assert_eq!(private.mm().ic_epoch.load(Ordering::Acquire), 0);
+    drop((root, peer, original, first));
+    assert!(weak.upgrade().is_some());
+    drop(second);
+    assert!(weak.upgrade().is_none());
+    assert!(cache.users.sole());
+}
+
+#[test]
+fn binding_failure_preserves_the_old_mm_and_its_pending_bytes() {
+    use super::*;
+    struct Old;
+    struct Next;
+    impl ExecutionState for Old {
+        fn invalidate_instructions(&self) {}
+    }
+    impl ExecutionState for Next {
+        fn invalidate_instructions(&self) {}
+    }
+    let mut owner = Memory::default();
+    owner.map(0x4000, PAGE_SIZE, Permissions::RW).unwrap();
+    let before = owner
+        .get_or_init_execution_state(|| Ok(Arc::new(Old)))
+        .unwrap();
+    let mut actor = owner.parallel_view(&mut Registry::default()).unwrap();
+    actor.write_array(0x4000, [9; 8]).unwrap();
+    let cache = actor.snapshot.clone();
+    assert!(matches!(
+        owner.get_or_init_execution_state::<Next>(|| unreachable!()),
+        Err(MemoryError::BackingIo(95))
+    ));
+    assert!(Arc::ptr_eq(
+        &before,
+        &actor.mm().execution_state::<Old>().unwrap()
+    ));
+    drop(actor);
+    assert!(matches!(
+        owner.get_or_init_execution_state::<Next>(|| Err(MemoryError::Limit)),
+        Err(MemoryError::Limit)
+    ));
+    assert!(Arc::ptr_eq(
+        &before,
+        &owner.execution_state::<Old>().unwrap()
+    ));
+    let weak = Arc::downgrade(&before);
+    drop(before);
+    let after = owner
+        .get_or_init_execution_state(|| Ok(Arc::new(Next)))
+        .unwrap();
+    assert!(weak.upgrade().is_none());
+    assert_eq!(owner.read_array::<8>(0x4000), Ok([9; 8]));
+    let next = owner.parallel_view(&mut Registry::default()).unwrap();
+    assert!(Arc::ptr_eq(
+        &after,
+        &next.mm().execution_state::<Next>().unwrap()
+    ));
+    assert!(!Arc::ptr_eq(&cache, &next.snapshot));
+}
+
+#[test]
 fn refreshing_unreached_deferred_pages_preserves_shared_and_private_sources() {
     use super::*;
     struct Source(Arc<SharedPage>);

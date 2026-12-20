@@ -3,7 +3,6 @@
 use super::*;
 use core::ops::Range;
 mod domain;
-pub(super) type Gate = trames_shared::access::Gate<false>;
 pub(super) use domain::{Actor, Owner, Publication};
 
 /// Software engines share the publication protocol, not hardware page tables.
@@ -30,31 +29,28 @@ impl Memory {
         if let Some(shared) = self.shared.clone() {
             return shared.borrow_mut().prepare_interpreter_mappings();
         }
-        if self.execution_state.is_some() {
+        if self.mm.state.is_some()
+            || self
+                .parallel_cache
+                .as_ref()
+                .is_some_and(|cache| cache.hardware())
+        {
             return Ok(());
         }
-        let state: Arc<dyn ExecutionState> = Arc::new(Software);
-        if let Some(cache) = self.parallel_cache.as_mut() {
-            // External/service Views can predate the first executor entry.
-            // Retain their original Snapshot and pending writeback custody;
-            // they keep legacy joined edits until a later idle admission.
-            if cache.snapshot.hardware {
-                return Ok(());
-            }
-            let Some(snapshot) = Arc::get_mut(&mut cache.snapshot) else {
-                return Ok(());
-            };
-            snapshot.execution_state = Some(state.clone());
+        // Service users may predate first execution. Preserve their admission
+        // and the journal until every active user has returned. A retained
+        // cache alone never prevents attaching the software backend.
+        if let Some(mm) = Arc::get_mut(&mut self.mm) {
+            mm.state = Some(Arc::new(Software));
         }
-        self.execution_state = Some(state);
         Ok(())
     }
 }
 
 impl View {
     pub(super) fn software_mapping_edits(&self) -> bool {
-        self.snapshot
-            .execution_state
+        self.mm()
+            .state
             .as_ref()
             .is_some_and(|state| state.software_mappings())
     }
@@ -93,8 +89,8 @@ impl View {
     /// queue while waiting on futex/I/O. Resume through refresh_mappings.
     pub fn park_mappings(&mut self) {
         if !self
-            .snapshot
-            .execution_state
+            .mm()
+            .state
             .as_ref()
             .is_some_and(|state| state.concurrent_mappings())
         {
@@ -343,7 +339,7 @@ mod tests {
     fn installer_wait_holds_no_view_guard_and_invokes_the_callback_only_after_retry() {
         let mut memory = Memory::default();
         let mut view = memory.parallel_view(&mut Registry::default()).unwrap();
-        let gate = view.snapshot.anonymous.gate.clone();
+        let gate = view.mm().admission.clone();
         let writer = gate.write().unwrap();
         let wait = view
             .try_with_mapping_read(|_| panic!("premature installer"))
@@ -364,7 +360,7 @@ mod tests {
         old.write_array(base, [37; 8]).unwrap();
         memory.prepare_interpreter_mappings().unwrap();
         assert!(
-            memory.execution_state.is_none(),
+            memory.mm.state.is_none(),
             "retained actor must keep old admission"
         );
         assert_eq!(
@@ -373,7 +369,7 @@ mod tests {
         );
         drop(old);
         memory.prepare_interpreter_mappings().unwrap();
-        assert!(memory.execution_state.as_ref().unwrap().software_mappings());
+        assert!(memory.mm.state.as_ref().unwrap().software_mappings());
         assert_eq!(
             Arc::as_ptr(&memory.parallel_cache.as_ref().unwrap().snapshot),
             identity

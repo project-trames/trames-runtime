@@ -188,6 +188,15 @@ fn state_fields(source: &str) -> Edges {
             let Some(id) = field.ident else { continue };
             let name = id.to_string();
             let legacy = match s.ident.to_string().as_str() {
+                "Snapshot"
+                    if matches!(
+                        name.as_str(),
+                        "mm" | "ic_epoch" | "original_identity" | "admission"
+                    ) =>
+                {
+                    true
+                }
+                "Anonymous" | "Users" if matches!(name.as_str(), "gate" | "admission") => true,
                 "View" | "Snapshot" | "Registry" | "Frame" => {
                     name.starts_with("hardware") || name == "execution_state"
                 }
@@ -374,5 +383,10 @@ mod tests {
             Edges::from([("Snapshot\thardware_generation".into(), 1)])
         );
         assert!(state_fields("#[cfg(test)] struct View { hardware: bool }").is_empty());
+        let duplicate = state_fields(
+            "struct Snapshot { mm: Arc<Mm>, original_identity: u64, ic_epoch: Arc<AtomicU64> }
+             struct Anonymous { gate: Arc<Gate> } struct Users { admission: Arc<Gate> }",
+        );
+        assert_eq!(duplicate.len(), 5);
     }
 }

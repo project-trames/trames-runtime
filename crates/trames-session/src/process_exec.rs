@@ -550,6 +550,61 @@ mod tests {
         assert_eq!(p.signals.io.lifecycle().exit_status(), None);
     }
     #[test]
+    fn exec_changes_the_mm_only_at_install_and_preserves_unrelated_clone_vm_users() {
+        struct Domain;
+        impl trames_memory::ExecutionState for Domain {
+            fn invalidate_instructions(&self) {}
+        }
+
+        let mut p = super::super::tests::process();
+        let now = Instant::now();
+        let start = p
+            .memory
+            .get_or_init_execution_state(|| Ok(Arc::new(Domain)))
+            .unwrap();
+        let old = Arc::downgrade(&start);
+        drop(start);
+        let peer = p.memory.share();
+        let exec = |p: &mut _| {
+            Kernel::exec_strings(
+                p,
+                AT_FDCWD,
+                b"/image".to_vec(),
+                vec![b"/image".to_vec()],
+                vec![],
+                0,
+                32 * 1024 * 1024,
+                now,
+            )
+        };
+        assert_eq!(exec(&mut p), Err(Errno(2)));
+        assert!(Arc::ptr_eq(
+            &old.upgrade().unwrap(),
+            &p.memory.execution_state::<Domain>().unwrap()
+        ));
+        p.linux
+            .vfs
+            .import_executable(b"/image", elf(&[0x14000000]))
+            .unwrap();
+        exec(&mut p).unwrap();
+        assert!(p.memory.execution_state::<Domain>().is_none());
+        assert!(Arc::ptr_eq(
+            &old.upgrade().unwrap(),
+            &peer.execution_state::<Domain>().unwrap()
+        ));
+        let new = p
+            .memory
+            .get_or_init_execution_state(|| Ok(Arc::new(Domain)))
+            .unwrap();
+        drop(peer);
+        assert!(old.upgrade().is_none());
+        assert!(Arc::ptr_eq(
+            &new,
+            &p.memory.execution_state::<Domain>().unwrap()
+        ));
+    }
+
+    #[test]
     fn prepared_exec_rechecks_late_tsync_privileges_and_initial_auxv_without_file_relookup() {
         let mut k = super::super::tests::kernel();
         let mut p = super::super::tests::process();

@@ -352,7 +352,7 @@ impl Memory {
         let mut run: Option<core::ops::Range<u64>> = None;
         let mut cold = Slots::new();
         let compact = self.shares_physical_heap();
-        let mut retained = self.execution_state.as_ref();
+        let mut retained = self.mm.state.as_ref();
         if !self.has_parallel_users()
             && self.below_physical_low()
             && retained.is_some_and(|state| state.reclaim_joined_translations())

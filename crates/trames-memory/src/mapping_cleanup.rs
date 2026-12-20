@@ -52,7 +52,7 @@ impl MappingLease {
         if let Some(root) = &memory.shared {
             return self.cancel(&mut root.borrow_mut());
         }
-        if memory.original_identity != self.identity {
+        if memory.mm.identity != self.identity {
             return Err(MemoryError::InvalidRange);
         }
         if !memory.parallel_views_quiescent() {
@@ -88,7 +88,7 @@ impl Memory {
         }
         let cleanup = self.mapping_cleanup.get_or_insert_with(Default::default);
         MappingLease {
-            identity: self.original_identity,
+            identity: self.mm.identity,
             cleanup: Arc::downgrade(cleanup),
             objects: Some(Target::Objects(objects)),
         }
@@ -99,7 +99,7 @@ impl Memory {
         }
         let cleanup = self.mapping_cleanup.get_or_insert_with(Default::default);
         MappingLease {
-            identity: self.original_identity,
+            identity: self.mm.identity,
             cleanup: Arc::downgrade(cleanup),
             objects: Some(Target::Resource(resource)),
         }

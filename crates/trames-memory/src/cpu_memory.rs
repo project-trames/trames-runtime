@@ -1296,7 +1296,7 @@ impl CpuMemory for Memory {
     }
     fn proc_address_space(&self) -> Option<u64> {
         self.shared.as_ref().map_or_else(
-            || Some(self.original_identity),
+            || Some(self.mm.identity),
             |m| m.borrow().proc_address_space(),
         )
     }

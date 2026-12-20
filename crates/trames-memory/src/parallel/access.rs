@@ -349,7 +349,7 @@ impl View {
             return Ok(self
                 .snapshot
                 .anonymous
-                .get(address, access)?
+                .get(self.mm(), address, access)?
                 .map(|f| self.pin_frame(f)));
         }
         let key = Pin::Anonymous(address & !(PAGE_SIZE - 1));
@@ -357,7 +357,7 @@ impl View {
         let pointer = if let Some(pointer) = admitted {
             pointer
         } else {
-            let Some(frame) = self.snapshot.anonymous.get(address, access)? else {
+            let Some(frame) = self.snapshot.anonymous.get(self.mm(), address, access)? else {
                 return Ok(None);
             };
             // A provider may have reentered. Always take the pointer from
@@ -1312,7 +1312,7 @@ impl CpuMemory for View {
         Some(self.observe_resident(address, len))
     }
     fn proc_address_space(&self) -> Option<u64> {
-        Some(self.snapshot.original_identity)
+        Some(self.mm().identity)
     }
     fn proc_read_chunk(&self, address: u64, out: &mut [u8]) -> Option<Result<(), MemoryError>> {
         Some((|| {
@@ -1407,10 +1407,7 @@ impl CpuMemory for View {
         Ok(())
     }
     fn invalidate_instruction_cache(&mut self) {
-        self.snapshot.ic_epoch.fetch_add(1, Ordering::Release);
-        if let Some(state) = &self.snapshot.execution_state {
-            state.invalidate_instructions();
-        }
+        self.mm().invalidate_instructions();
     }
     fn check_translation(&self, address: u64) -> Result<(), MemoryError> {
         let address = address & 0x00ffffffffffffff;
@@ -1573,7 +1570,7 @@ impl CpuMemory for View {
             self.snapshot
                 .dynamic_code
                 .then_some(&*self.snapshot.code_epoch),
-            Some(&*self.snapshot.ic_epoch), // address-space-local IC publication
+            Some(&self.mm().ic_epoch), // address-space-local IC publication
             self.snapshot.external_code.then(backing::external_epoch),
         ]))
     }
@@ -1608,7 +1605,7 @@ impl CpuMemory for View {
             frame
                 .bytes
                 .instruction_revision()
-                .wrapping_add(self.snapshot.ic_epoch.load(Ordering::Acquire)),
+                .wrapping_add(self.mm().ic_epoch.load(Ordering::Acquire)),
         ))
     }
     fn instruction_identity(&self) -> (u64, u64, u64) {
@@ -1620,7 +1617,7 @@ impl CpuMemory for View {
             } else {
                 0
             })
-            .wrapping_add(self.snapshot.ic_epoch.load(Ordering::Acquire))
+            .wrapping_add(self.mm().ic_epoch.load(Ordering::Acquire))
             .wrapping_add(self.snapshot.backing_revision)
             .wrapping_add(if self.snapshot.external_code {
                 backing::external_revision()

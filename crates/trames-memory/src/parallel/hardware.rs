@@ -12,26 +12,6 @@ pub struct HardwareAdmission {
 pub use trames_execution::memory::revocation::HardwareMappingReset;
 
 impl View {
-    /// Called before dispatch; frozen CPU aliases are bypassed because physical
-    /// storage can be exported on demand under the original page region lock.
-    pub fn execution_state<T: core::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
-        let state: Arc<dyn core::any::Any + Send + Sync> =
-            self.snapshot.execution_state.as_ref()?.clone();
-        state.downcast().ok()
-    }
-    /// The installed root owns the execution domain, never a View or a task.
-    #[cfg(target_os = "none")]
-    pub fn uses_execution_state<T: core::any::Any + Send + Sync>(&self, state: &Arc<T>) -> bool {
-        self.snapshot
-            .execution_state
-            .as_deref()
-            .is_some_and(|current| {
-                let current: &dyn core::any::Any = current;
-                current
-                    .downcast_ref::<T>()
-                    .is_some_and(|domain| core::ptr::eq(domain, &**state))
-            })
-    }
     /// Backing format and execution are independent. Only an actor
     /// explicitly admitted here can participate in hardware COW.
     pub fn enable_hardware(&mut self) {
@@ -220,7 +200,7 @@ impl View {
         } else if let Some(&i) = self.snapshot.pages.get(&address) {
             &self.snapshot.frames[i]
         } else {
-            self.pin_frame(self.snapshot.anonymous.retained(address)?)
+            self.pin_frame(self.snapshot.anonymous.retained(self.mm(), address)?)
         };
         let retained = Self::retained_frame(frame)?;
         self.remember_hardware_frame(address, frame);
@@ -306,6 +286,7 @@ impl View {
                     (cursor, limit)
                 };
                 if !self.snapshot.anonymous.retained_neighbors(
+                    self.mm(),
                     lo,
                     hi,
                     back,
@@ -406,7 +387,7 @@ impl View {
             self.pin_frame(
                 self.snapshot
                     .anonymous
-                    .metadata(token.base)?
+                    .metadata(self.mm(), token.base)?
                     .ok_or(MemoryError::InvalidRange)?,
             )
         } else {
@@ -492,7 +473,7 @@ impl View {
             self.pin_frame(
                 self.snapshot
                     .anonymous
-                    .metadata(address)?
+                    .metadata(self.mm(), address)?
                     .ok_or(MemoryError::Unmapped(address))?,
             )
         };
@@ -763,8 +744,8 @@ impl MappingRead<'_> {
         self.permit
             .try_exclusive(|| {
                 if self
-                    .snapshot
-                    .execution_state
+                    .mm()
+                    .state
                     .as_ref()
                     .is_some_and(|state| !state.sole_hardware_user())
                 {
@@ -848,7 +829,7 @@ impl View {
             // byte observer. Withdraw the old VM-wide instruction proof once;
             // the JIT then checks this unobserved source without rescanning
             // unrelated proven pages on later returns.
-            self.snapshot.ic_epoch.fetch_add(1, Ordering::Release);
+            self.mm().ic_epoch.fetch_add(1, Ordering::Release);
         }
         // The same pinned frame supplies the dirty mark and the final code
         // revision. Never look the address up again after storage admission.

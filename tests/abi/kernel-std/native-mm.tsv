@@ -100,7 +100,6 @@ crates/trames-memory/src/parallel.rs	Frame	hardware_write_epoch	1
 crates/trames-memory/src/parallel.rs	Frame	hardware_writer_versions	1
 crates/trames-memory/src/parallel.rs	Registry	hardware	1
 crates/trames-memory/src/parallel.rs	Registry	hardware_cow	1
-crates/trames-memory/src/parallel.rs	Snapshot	execution_state	1
 crates/trames-memory/src/parallel.rs	Snapshot	hardware	1
 crates/trames-memory/src/parallel.rs	Snapshot	hardware_changes	1
 crates/trames-memory/src/parallel.rs	Snapshot	hardware_chunks	1

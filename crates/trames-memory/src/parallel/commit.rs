@@ -386,6 +386,7 @@ impl Memory {
             return None;
         }
         Some(View::new(
+            &self.mm,
             cache.snapshot.clone(),
             self.layout_publication.clone(),
             self.vma_policy.nodes.clone(),
@@ -572,6 +573,7 @@ impl Memory {
             {
                 registry.metrics.cache_hits += 1;
                 return Some(View::new(
+                    &self.mm,
                     c.snapshot.clone(),
                     publication,
                     self.vma_policy.nodes.clone(),
@@ -618,6 +620,7 @@ impl Memory {
             }
             cache.source_revision = self.revision;
             let view = View::new(
+                &self.mm,
                 cache.snapshot.clone(),
                 publication,
                 self.vma_policy.nodes.clone(),
@@ -717,8 +720,6 @@ impl Memory {
         let anonymous_executable = anonymous.executable();
         let mut snapshot = Snapshot {
             hardware_publication: (crate::new_backing_identity(), 0),
-            execution_state: self.execution_state.clone(),
-            ic_epoch: self.ic_epoch.clone(),
             va_limit: self.va_limit(),
             tlb_epoch: AtomicU64::new(0),
             mapping: Default::default(),
@@ -757,7 +758,6 @@ impl Memory {
             positions,
             backing_revision,
             identity: self.identity,
-            original_identity: self.original_identity,
             locks: self.locks.clone(),
             code_revision: self.code_revision,
             pages,
@@ -801,6 +801,7 @@ impl Memory {
             }
         }
         Some(View::new(
+            &self.mm,
             snapshot,
             publication,
             self.vma_policy.nodes.clone(),
@@ -840,7 +841,7 @@ impl Memory {
             let journal = &cache.snapshot.dirty_pages;
             // Harvest before draining anything. A provider failure leaves
             // even the unvisited suffix journaled after the CPU bits clear.
-            if let Some(state) = &cache.snapshot.execution_state {
+            if let Some(state) = &self.mm.state {
                 state.harvest_hardware_writes(&mut |va| {
                     let frame = &cache.snapshot.frames[cache.snapshot.pages[&va]];
                     debug_assert!(frame.hardware_writer_versions && frame.permissions.write);

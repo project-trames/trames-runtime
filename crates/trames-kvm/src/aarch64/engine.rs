@@ -653,6 +653,7 @@ impl Executor {
             self.instruction_identity = Some(instructions);
         }
         let space = memory
+            .mm()
             .execution_state::<SharedSpace>()
             .ok_or_else(|| Error("missing prepared ARM KVM SharedSpace".into()))?;
         #[cfg(test)]
@@ -2595,7 +2596,7 @@ mod hardware_checkpoints {
         SharedSpace::prepare(&mut memory, &mut registry).unwrap();
         let mut view = memory.parallel_view(&mut registry).unwrap();
         view.enable_hardware();
-        let space = view.execution_state::<SharedSpace>().unwrap();
+        let space = view.mm().execution_state::<SharedSpace>().unwrap();
         let mut controller = Executor::new().unwrap();
         controller.synchronize(&view).unwrap();
         let barrier = Arc::new(Barrier::new(13));
@@ -2734,7 +2735,7 @@ mod hardware_checkpoints {
         SharedSpace::prepare(&mut memory, &mut registry).unwrap();
         let mut view = memory.parallel_view(&mut registry).unwrap();
         view.enable_hardware();
-        let space = view.execution_state::<SharedSpace>().unwrap();
+        let space = view.mm().execution_state::<SharedSpace>().unwrap();
         let interrupt = crate::deadline::Interrupt::new().unwrap();
         let _probe = space.tlb.register(4096, &interrupt);
         let _running = interrupt.requests.enter().unwrap();

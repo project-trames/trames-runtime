@@ -108,6 +108,7 @@ impl Executor {
     fn synchronize(&mut self, memory: &View) -> std::result::Result<(), Fault> {
         self.machine.check_root().map_err(Self::host)?;
         let space = memory
+            .mm()
             .execution_state::<SharedSpace>()
             .ok_or_else(|| Self::host("missing prepared KVM SharedSpace"))?;
         space.ensure_prepared(memory).map_err(Self::host)?;

@@ -179,8 +179,7 @@ impl Memory {
         }
         let anonymous = self.anonymous.try_fork(&account, view.as_ref())?;
         let mut cloned = Self {
-            execution_state: None,
-            ic_epoch: Arc::default(),
+            mm: try_arc(Mm::new(identity))?,
             va_limit: self.va_limit,
             max_map_count: self.max_map_count.clone(),
             userfaults: None,
@@ -210,7 +209,6 @@ impl Memory {
             code_revision: self.code_revision,
             layout_revision: self.layout_revision,
             identity,
-            original_identity: identity,
             shared: None,
             has_backings: self.has_backings,
             private_invalidation_revision: self.private_invalidation_revision,

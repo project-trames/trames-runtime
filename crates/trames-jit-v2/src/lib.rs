@@ -199,7 +199,8 @@ impl Backend for Cpu {
             any(target_os = "linux", target_os = "android")
         ))]
         if memory.execution_state::<native::shared::Vm>().is_none() {
-            memory.set_execution_state(native::shared::acquire(memory.instruction_identity().0));
+            let identity = memory.instruction_identity().0;
+            memory.get_or_init_execution_state(|| Ok(native::shared::acquire(identity)))?;
         }
         let _ = memory;
         Ok(())

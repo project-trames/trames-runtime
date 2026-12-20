@@ -772,7 +772,9 @@ mod tests {
         let pages = SharedAnonymousPages::default().mapping(2);
         let mut memory = Memory::default();
         let dirty = Arc::new(Dirty(Default::default()));
-        memory.set_execution_state(dirty.clone());
+        memory
+            .get_or_init_execution_state(|| Ok(dirty.clone()))
+            .unwrap();
         for base in [0x1000, 0x200000] {
             memory
                 .map_backed(base, pages.clone(), true, Permissions::RW, false)
@@ -896,7 +898,9 @@ mod tests {
         }
         let backend = Arc::new(Backend(Default::default()));
         let mut memory = Memory::default();
-        memory.set_execution_state(backend.clone());
+        memory
+            .get_or_init_execution_state(|| Ok(backend.clone()))
+            .unwrap();
         let pages = [
             PublishedPage::new(),
             PublishedPage::new(),
@@ -933,7 +937,17 @@ mod tests {
         drop(view);
         backend.0.lock().extend([addresses[0], addresses[2]]);
         pages[0].fail.store(true, Ordering::Relaxed);
-        assert!(memory.commit_parallel().is_err());
+        struct Replacement;
+        impl crate::ExecutionState for Replacement {
+            fn invalidate_instructions(&self) {}
+        }
+        assert!(memory
+            .get_or_init_execution_state::<Replacement>(|| unreachable!())
+            .is_err());
+        assert!(Arc::ptr_eq(
+            &backend,
+            &memory.execution_state::<Backend>().unwrap()
+        ));
         memory.commit_parallel().unwrap();
         assert_eq!(counts(), [initial[0] + 1, initial[1], initial[2] + 1]);
         writes.remove_range(0..0x200000);

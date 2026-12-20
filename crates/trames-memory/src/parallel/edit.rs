@@ -19,7 +19,7 @@ impl core::ops::Deref for MappingRead<'_> {
 impl MappingRead<'_> {
     /// Retain the stable gate for joined diagnostics, never a borrowed View.
     pub fn admission(&self) -> Arc<trames_shared::access::Gate<false>> {
-        self.snapshot.anonymous.gate.clone()
+        self.mm().admission.clone()
     }
 
     /// Exclude all other installers while rebinding the physical root.
@@ -27,7 +27,7 @@ impl MappingRead<'_> {
     pub fn replace_root<R>(&self, replace: impl FnOnce() -> R) -> Result<R, Arc<PageWait>> {
         self.permit
             .try_exclusive(replace)
-            .ok_or_else(|| PageWait::resource(self.snapshot.anonymous.gate.drain()))
+            .ok_or_else(|| PageWait::resource(self.mm().admission.drain()))
     }
 }
 
@@ -36,8 +36,8 @@ impl View {
     /// before waiting for any TLB acknowledgement.
     #[cfg(not(target_os = "none"))]
     pub fn with_mapping_read<R>(&mut self, run: impl FnOnce(&Self) -> R) -> R {
-        let snapshot = self.snapshot.clone();
-        let _guard = snapshot.anonymous.gate.read();
+        let gate = self.mm().admission.clone();
+        let _guard = gate.read();
         self.refresh_mappings();
         run(self)
     }
@@ -47,8 +47,7 @@ impl View {
         &mut self,
         run: impl FnOnce(&MappingRead<'_>) -> R,
     ) -> Result<R, Arc<PageWait>> {
-        let snapshot = self.snapshot.clone();
-        let gate = &snapshot.anonymous.gate;
+        let gate = self.mm().admission.clone();
         let permit = gate.install().map_err(PageWait::resource)?;
         self.refresh_mappings();
         let read = MappingRead {
@@ -203,7 +202,8 @@ impl Memory {
         apply: impl FnOnce(&mut Memory) -> Result<T, MemoryError>,
     ) -> Option<Result<MappingProgress<T>, MemoryError>> {
         let state = self
-            .execution_state
+            .mm
+            .state
             .clone()
             .filter(|state| state.concurrent_mappings())?;
         let snapshot = self.parallel_cache.as_ref()?.snapshot.clone();
@@ -266,7 +266,8 @@ impl Memory {
         }
 
         let index = self.anonymous.live.clone();
-        let writer = match snapshot.anonymous.gate.edit() {
+        let gate = self.mm.admission.clone();
+        let writer = match gate.edit() {
             Ok(writer) => writer,
             Err(wait) => return Some(Ok(MappingProgress::Retry(PageWait::resource(wait)))),
         };
@@ -388,10 +389,19 @@ mod tests {
     }
     const BASE: u64 = 0x1000_0000;
     fn source() -> (Memory, Registry, Arc<Backend>) {
+        source_with_wait(None)
+    }
+    fn source_with_wait(deferred: Option<Arc<PageWait>>) -> (Memory, Registry, Arc<Backend>) {
         let mut memory = Memory::default();
         memory.map(BASE, 2 * 1024 * 1024, Permissions::RW).unwrap();
-        let backend = Arc::new(Backend::default());
-        memory.set_execution_state(backend.clone());
+        let backend = memory
+            .get_or_init_execution_state(|| {
+                Ok(Arc::new(Backend {
+                    deferred,
+                    ..Backend::default()
+                }))
+            })
+            .unwrap();
         let mut registry = Registry::default();
         registry.use_hardware();
         (memory, registry, backend)
@@ -466,13 +476,8 @@ mod tests {
     #[test]
     fn moving_part_of_a_sparse_vma_preserves_the_old_cpu_last_write_and_charge() {
         const P: u64 = PAGE_SIZE;
-        let (mut memory, mut registry, _) = source();
         let wait = Arc::new(PageWait::default());
-        let backend = Arc::new(Backend {
-            deferred: Some(wait.clone()),
-            ..Backend::default()
-        });
-        memory.set_execution_state(backend.clone());
+        let (mut memory, mut registry, backend) = source_with_wait(Some(wait.clone()));
         let old = BASE + 2 * P;
         let new = (1u64 << 34) - P;
         let mut view = memory.parallel_view(&mut registry).unwrap();
@@ -556,13 +561,8 @@ mod tests {
 
     #[test]
     fn committed_edit_can_wait_without_replaying_or_holding_the_installer() {
-        let (mut memory, mut registry, _) = source();
         let wait = Arc::new(PageWait::default());
-        let backend = Arc::new(Backend {
-            deferred: Some(wait.clone()),
-            ..Backend::default()
-        });
-        memory.set_execution_state(backend.clone());
+        let (mut memory, mut registry, backend) = source_with_wait(Some(wait.clone()));
         let mut view = memory.parallel_view(&mut registry).unwrap();
         view.enable_hardware();
         view.write_array(BASE, 42u64.to_le_bytes()).unwrap();
@@ -577,7 +577,7 @@ mod tests {
             panic!("published discard must wait for its own acknowledgement")
         };
         assert!(Arc::ptr_eq(&wait, &ack) && !ack.ready());
-        assert!(view.snapshot.anonymous.gate.edit().is_ok());
+        assert!(view.mm().admission.edit().is_ok());
         view.refresh_mappings();
         assert_eq!(view.read_u64(BASE), Ok(0));
         view.write_array(BASE, 19u64.to_le_bytes()).unwrap();
@@ -672,14 +672,11 @@ mod tests {
             view.snapshot.anonymous.index(),
             next.snapshot.anonymous.index()
         ));
-        assert!(Arc::ptr_eq(
-            &view.snapshot.anonymous.gate,
-            &next.snapshot.anonymous.gate
-        ));
-        let prior = view.snapshot.anonymous.gate.try_read().unwrap();
-        assert!(next.snapshot.anonymous.gate.try_write().is_none());
+        assert!(Arc::ptr_eq(&view.mm().admission, &next.mm().admission));
+        let prior = view.mm().admission.try_read().unwrap();
+        assert!(next.mm().admission.try_write().is_none());
         drop(prior);
-        assert!(next.snapshot.anonymous.gate.try_write().is_some());
+        assert!(next.mm().admission.try_write().is_some());
         assert!(memory
             .edit_anonymous_live(BASE + PAGE_SIZE, PAGE_SIZE, AnonymousEdit::Unmap)
             .is_none());
@@ -693,12 +690,12 @@ mod tests {
         let first = memory.parallel_view(&mut registry).unwrap();
         let peer = shared.parallel_view(&mut registry).unwrap();
         let separate = child.parallel_view(&mut registry).unwrap();
-        let gate = &first.snapshot.anonymous.gate;
-        assert!(Arc::ptr_eq(gate, &peer.snapshot.anonymous.gate));
-        assert!(!Arc::ptr_eq(gate, &separate.snapshot.anonymous.gate));
+        let gate = &first.mm().admission;
+        assert!(Arc::ptr_eq(gate, &peer.mm().admission));
+        assert!(!Arc::ptr_eq(gate, &separate.mm().admission));
         let _parent = gate.try_read().unwrap();
-        assert!(peer.snapshot.anonymous.gate.try_write().is_none());
-        assert!(separate.snapshot.anonymous.gate.try_write().is_some());
+        assert!(peer.mm().admission.try_write().is_none());
+        assert!(separate.mm().admission.try_write().is_some());
     }
 
     #[test]

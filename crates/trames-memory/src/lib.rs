@@ -60,6 +60,8 @@ pub use mapping_cleanup::{MappingCleanup, MappingCleanupStatus, MappingLease};
     any(target_os = "linux", target_os = "android")
 ))]
 mod fastmem;
+mod mm;
+pub use mm::Mm;
 mod mmu;
 #[cfg(feature = "native-code")]
 mod native_code;
@@ -403,8 +405,7 @@ pub trait ExecutionState: core::any::Any + Send + Sync {
 
 pub struct Memory {
     // Backend ownership follows this address space, never a dormant worker.
-    execution_state: Option<Arc<dyn ExecutionState>>,
-    ic_epoch: Arc<AtomicU64>,
+    mm: Arc<Mm>,
     // Placement policy for automatically allocated guest mappings. Fixed guest
     // addresses retain architectural validation and may use a checked backend.
     va_limit: u64,
@@ -440,7 +441,6 @@ pub struct Memory {
     // writes or physical-page materialization. Keep their publication separate.
     layout_revision: u64,
     identity: u64,
-    original_identity: u64,
     shared: Option<Arc<Root<Memory>>>,
     has_backings: bool,
     private_invalidation_revision: u64,
@@ -591,8 +591,7 @@ impl Memory {
     pub fn new(limit: usize) -> Self {
         let identity = NEXT_SPACE.fetch_add(1, Ordering::Relaxed);
         Self {
-            execution_state: None,
-            ic_epoch: Arc::default(),
+            mm: Arc::new(Mm::new(identity)),
             va_limit: ADDRESS_LIMIT,
             max_map_count: None,
             userfaults: None,
@@ -620,7 +619,6 @@ impl Memory {
             code_revision: 0,
             layout_revision: 0,
             identity,
-            original_identity: identity,
             shared: None,
             has_backings: false,
             private_invalidation_revision: backing::private_invalidation_revision(),
@@ -644,46 +642,13 @@ impl Memory {
             reservation_changes: Default::default(),
         }
     }
-    /// Address-space-owned backend metadata. Fork starts a new backend; CLONE_VM
-    /// and live execution snapshots share the original owner.
-    pub fn execution_state<T: core::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
-        if let Some(shared) = &self.shared {
-            return shared.borrow().execution_state();
-        }
-        let state: Arc<dyn core::any::Any + Send + Sync> = self.execution_state.as_ref()?.clone();
-        state.downcast().ok()
-    }
-    pub fn set_execution_state<T: ExecutionState>(&mut self, state: Arc<T>) {
-        if let Some(shared) = &self.shared {
-            shared.borrow_mut().set_execution_state(state);
-            return;
-        }
-        self.execution_state = Some(state);
-        self.parallel_cache = None;
-    }
-    /// Initialize backend ownership once under the original mm custody. Fork
-    /// clears this state; CLONE_VM delegates to the same original Memory.
-    pub fn get_or_init_execution_state<T: ExecutionState, E>(
-        &mut self,
-        init: impl FnOnce() -> Result<Arc<T>, E>,
-    ) -> Result<Arc<T>, E> {
-        if let Some(state) = self.execution_state::<T>() {
-            return Ok(state);
-        }
-        let state = init()?;
-        self.set_execution_state(state.clone());
-        Ok(state)
-    }
     pub fn invalidate_instruction_cache(&mut self) {
         if let Some(shared) = &self.shared {
             shared.borrow_mut().invalidate_instruction_cache();
             return;
         }
         self.advance_code_revision();
-        self.ic_epoch.fetch_add(1, Ordering::Release);
-        if let Some(state) = &self.execution_state {
-            state.invalidate_instructions();
-        }
+        self.mm.invalidate_instructions();
     }
     pub fn mapped_bytes(&self) -> usize {
         if let Some(shared) = &self.shared {
@@ -981,7 +946,7 @@ impl Memory {
             self.identity,
             self.code_revision,
             self.backing_epoch()
-                .wrapping_add(self.ic_epoch.load(Ordering::Acquire))
+                .wrapping_add(self.mm.ic_epoch.load(Ordering::Acquire))
                 .wrapping_add(self.parallel_cache.as_ref().map_or(0, |c| c.code_epoch()))
                 .wrapping_add(if self.has_external_code {
                     backing::external_revision()
@@ -1832,20 +1797,24 @@ mod tests {
         }
         let mut memory = crate::Memory::default();
         let state = memory
-            .get_or_init_execution_state(|| Ok::<_, ()>(alloc::sync::Arc::new(State)))
+            .get_or_init_execution_state(|| Ok(alloc::sync::Arc::new(State)))
             .unwrap();
         let mut same = memory.share();
         let again = same
-            .get_or_init_execution_state(|| -> Result<alloc::sync::Arc<State>, ()> {
-                panic!("CLONE_VM must reuse its original backend")
-            })
+            .get_or_init_execution_state(
+                || -> Result<alloc::sync::Arc<State>, crate::MemoryError> {
+                    panic!("CLONE_VM must reuse its original backend")
+                },
+            )
             .unwrap();
         assert!(alloc::sync::Arc::ptr_eq(&state, &again));
         let child = same.try_fork().unwrap();
         assert!(child.execution_state::<State>().is_none());
         let mut other = crate::Memory::default();
         assert!(other
-            .get_or_init_execution_state(|| Err::<alloc::sync::Arc<State>, _>(()))
+            .get_or_init_execution_state(|| Err::<alloc::sync::Arc<State>, _>(
+                crate::MemoryError::Limit
+            ))
             .is_err());
         assert!(other.execution_state::<State>().is_none());
     }

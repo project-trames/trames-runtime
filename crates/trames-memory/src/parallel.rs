@@ -524,8 +524,6 @@ use trames_execution::memory::dirty::DirtyPages;
 
 pub(super) struct Snapshot {
     hardware_publication: (u64, u64),
-    execution_state: Option<Arc<dyn ExecutionState>>,
-    ic_epoch: Arc<AtomicU64>,
     va_limit: u64,
     userfaults: Option<Arc<userfault::Faults>>,
     account: Arc<Account>,
@@ -552,7 +550,6 @@ pub(super) struct Snapshot {
     positions: Slots<Option<usize>>,
     backing_revision: u64,
     identity: u64,
-    original_identity: u64,
     code_revision: u64,
     pages: BTreeMap<u64, usize>,
     frames: Slots<Frame>,
@@ -644,9 +641,6 @@ impl ReadLease {
 /// The readiness object is allocated only when a real retirement must wait.
 #[derive(Default)]
 pub(super) struct Users {
-    // Exclusive VMA edits, hardware COW and root replacement cover all
-    // generations of this mm. Fork creates a new Users, CLONE_VM shares it.
-    admission: Arc<mapping::Gate>,
     generations: core::sync::atomic::AtomicUsize,
     count: core::sync::atomic::AtomicUsize,
     idle: trames_shared::Published<Arc<trames_shared::Readiness>>,
@@ -701,6 +695,7 @@ enum Pin {
 pub struct View {
     snapshot: Arc<Snapshot>,
     operands: Option<translation::ActiveOperands>,
+    mm: Option<Arc<Mm>>,
     private_mode: PrivateMode,
     hardware_mode: bool,
     hardware_actors: HardwareActors,
@@ -719,6 +714,7 @@ pub struct View {
 impl Clone for View {
     fn clone(&self) -> Self {
         let mut view = Self::from_mapping(
+            self.mm.as_ref().expect("live mm"),
             self.snapshot.clone(),
             self.publication.clone(),
             self.nodes.clone(),
@@ -734,6 +730,9 @@ impl Drop for View {
         self.retire_raw_writes();
         self.scoped_frames.get_mut().clear();
         self.retire_tlb();
+        // A waiter observing the final release must be able to replace the
+        // backend immediately, even if this generation remains cached.
+        drop(self.mm.take());
         if self.snapshot.users.count.fetch_sub(1, Ordering::Release) == 1 {
             if let Some(idle) = self.snapshot.users.idle.get() {
                 idle.notify_atomic();
@@ -742,6 +741,9 @@ impl Drop for View {
     }
 }
 impl View {
+    pub fn mm(&self) -> &Mm {
+        self.mm.as_deref().expect("live mm")
+    }
     pub fn bind_stack_limits(&mut self, limits: Arc<regions::MemoryPolicy>) {
         self.stack_limits = Some(limits);
     }
@@ -752,15 +754,17 @@ impl View {
         self.snapshot.backings.commit_domains()
     }
     fn new(
+        mm: &Arc<Mm>,
         snapshot: Arc<Snapshot>,
         publication: Option<Arc<layout::Publication>>,
         nodes: vma_policy::NodePolicies,
     ) -> Self {
         // The backing format alone does not grant CPU execution rights.
         let software = !snapshot.hardware;
-        Self::from_mapping(snapshot, publication, nodes, software)
+        Self::from_mapping(mm, snapshot, publication, nodes, software)
     }
     fn from_mapping(
+        mm: &Arc<Mm>,
         snapshot: Arc<Snapshot>,
         publication: Option<Arc<layout::Publication>>,
         nodes: vma_policy::NodePolicies,
@@ -774,6 +778,7 @@ impl View {
         );
         Self {
             stack_limits: None,
+            mm: Some(mm.clone()),
             snapshot,
             nodes,
             publication,

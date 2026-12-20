@@ -25,7 +25,6 @@ struct Range {
     mutable_cohort: bool,
 }
 pub(crate) struct Anonymous {
-    pub(super) gate: Arc<mapping::Gate>,
     live: Option<Arc<Index>>,
     code_epoch: Arc<AtomicU64>,
     hardware: bool,
@@ -389,7 +388,6 @@ impl Anonymous {
             ranges: SingleWriter::new(ranges),
         });
         Self {
-            gate: memory.parallel_users.admission.clone(),
             mmu: _mmu.clone(),
             space: memory.identity,
             report: memory.memory_report(),
@@ -736,11 +734,11 @@ impl Anonymous {
     pub(super) fn executable(&self) -> bool {
         self.executable_ranges != 0
     }
-    pub(super) fn retained(&self, address: u64) -> Option<Arc<Frame>> {
+    pub(super) fn retained(&self, mm: &Mm, address: u64) -> Option<Arc<Frame>> {
         let range = self.range(address)?;
-        self.retained_in(&range, address)
+        self.retained_in(mm, &range, address)
     }
-    fn retained_in(&self, range: &Range, address: u64) -> Option<Arc<Frame>> {
+    fn retained_in(&self, mm: &Mm, range: &Range, address: u64) -> Option<Arc<Frame>> {
         if let Some(frame) = Self::cached_in(range, address) {
             return Some(frame);
         }
@@ -748,7 +746,7 @@ impl Anonymous {
         if !resident.charge.resident() || resident.bytes.retained_hardware().is_none() {
             return None;
         }
-        let _scope = self.gate.enter()?;
+        let _scope = mm.admission.enter()?;
         let current = self.range(address)?;
         if !Arc::ptr_eq(&range.store, &current.store)
             || range.permissions != current.permissions
@@ -762,6 +760,7 @@ impl Anonymous {
     /// The retained frame cache releases its shard lock before calling the visitor.
     pub(super) fn retained_neighbors(
         &self,
+        mm: &Mm,
         mut start: u64,
         mut end: u64,
         back: bool,
@@ -781,7 +780,7 @@ impl Anonymous {
             let mut at = if back { hi } else { lo };
             while if back { at > lo } else { at < hi } {
                 let address = if back { at - PAGE_SIZE } else { at };
-                let Some(frame) = self.retained_in(&range, address) else {
+                let Some(frame) = self.retained_in(mm, &range, address) else {
                     return false;
                 };
                 if !visit(address, frame) {
@@ -806,24 +805,30 @@ impl Anonymous {
     }
     pub(super) fn get(
         &self,
+        mm: &Mm,
         address: u64,
         access: Access,
     ) -> Result<Option<Arc<Frame>>, MemoryError> {
-        self.get_inner(address, Some(access))
+        self.get_inner(mm, address, Some(access))
     }
-    pub(crate) fn metadata(&self, address: u64) -> Result<Option<Arc<Frame>>, MemoryError> {
-        self.get_inner(address, None)
+    pub(crate) fn metadata(
+        &self,
+        mm: &Mm,
+        address: u64,
+    ) -> Result<Option<Arc<Frame>>, MemoryError> {
+        self.get_inner(mm, address, None)
     }
     fn get_inner(
         &self,
+        mm: &Mm,
         address: u64,
         access: Option<Access>,
     ) -> Result<Option<Arc<Frame>>, MemoryError> {
         let base = address & !(PAGE_SIZE - 1);
-        let _scope = self
-            .gate
+        let _scope = mm
+            .admission
             .enter()
-            .ok_or_else(|| PageWait::resource(self.gate.clone()).fault(address))?;
+            .ok_or_else(|| PageWait::resource(mm.admission.clone()).fault(address))?;
         // Retain the stable range under admission, but release the index
         // read guard before a cold provider, allocation or callback.
         let Some(range) = self.range(base) else {
@@ -970,6 +975,7 @@ mod tests {
         let base = 0x1000000;
         memory.map(base, 512 * PAGE_SIZE, Permissions::RW).unwrap();
         let view = memory.parallel_view(&mut Default::default()).unwrap();
+        let mm = view.mm();
         let anonymous = &view.snapshot.anonymous;
         // SAFETY: no worker has entered this snapshot yet.
         assert_eq!(
@@ -982,7 +988,7 @@ mod tests {
                 .map(|_| {
                     scope.spawn(|| {
                         start.wait();
-                        anonymous.get(base, Access::Read).unwrap().unwrap()
+                        anonymous.get(mm, base, Access::Read).unwrap().unwrap()
                     })
                 })
                 .collect();

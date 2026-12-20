@@ -106,7 +106,9 @@ fn joined_eviction_releases_all_old_aliases_without_rebuilding_unrelated_frames(
     memory.set_total_limit(1 << 28).unwrap();
     let pressure = memory.memory_pressure(None);
     let backend = Arc::new(Backend::default());
-    memory.set_execution_state(backend.clone());
+    memory
+        .get_or_init_execution_state(|| Ok(backend.clone()))
+        .unwrap();
     let mut registry = crate::parallel::Registry::default();
     registry.use_hardware();
     let report = memory.memory_report();
@@ -654,7 +656,8 @@ fn physical_translation_reclaim_requires_low_watermark_and_complete_join() {
     let anon = BASE * 4;
     mm.map(anon, 128 * PAGE_SIZE, Permissions::RW).unwrap();
     let roots = Arc::new(Roots::default());
-    mm.set_execution_state(roots.clone());
+    mm.get_or_init_execution_state(|| Ok(roots.clone()))
+        .unwrap();
     let mut registry = crate::parallel::Registry::default();
     registry.use_hardware();
     let report = mm.memory_report();

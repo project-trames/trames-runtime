@@ -667,7 +667,7 @@ impl Active {
 
     pub(super) fn matches(&self, view: &View, resident: &Resident) -> bool {
         !self.space.users.stale(self.cpu)
-            && view.uses_execution_state(&self.space)
+            && view.mm().uses_execution_state(&self.space)
             && resident.matches(view)
     }
 
@@ -677,6 +677,7 @@ impl Active {
         resident: &mut Resident,
     ) -> Result<Self, MemoryError> {
         let space = view
+            .mm()
             .execution_state::<Space>()
             .ok_or(MemoryError::InvalidRange)?;
         let cpu = session::trames_guest_cpu();

@@ -125,7 +125,7 @@ pub fn run(
             .filter(|(id, _)| *id == vm)
             .and_then(|(_, vm)| vm.upgrade());
         let shared = previous
-            .or_else(|| memory.fastmem_view()?.execution_state::<shared::Vm>())
+            .or_else(|| memory.fastmem_view()?.mm().execution_state::<shared::Vm>())
             .unwrap_or_else(|| shared::acquire(vm));
         if engine
             .native

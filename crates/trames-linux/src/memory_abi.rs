@@ -242,7 +242,9 @@ fn shared_mapping_commits_match_joined_abi_and_preserve_the_break_on_failure() {
         let mut source = Memory::default();
         let mut reference = Memory::default();
         let ack = alloc::sync::Arc::<trames_memory::PageWait>::default();
-        source.set_execution_state(alloc::sync::Arc::new(Hardware(ack.clone())));
+        source
+            .get_or_init_execution_state(|| Ok(alloc::sync::Arc::new(Hardware(ack.clone()))))
+            .unwrap();
         let mut registry = Registry::default();
         registry.use_hardware();
         let mut view = source.parallel_view(&mut registry).unwrap();

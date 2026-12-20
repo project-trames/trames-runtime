@@ -733,6 +733,7 @@ impl Memory {
             registry.shared.prune();
         }
         let view = View::new(
+            &self.mm,
             cache.snapshot.clone(),
             publication,
             self.vma_policy.nodes.clone(),

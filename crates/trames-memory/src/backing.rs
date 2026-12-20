@@ -1367,7 +1367,7 @@ impl Memory {
             self.userfaults.as_ref().unwrap().restore_in_place(saved);
         }
         if let Some(callback) = callback {
-            if let Err(error) = callback.remapped(self.original_identity, new) {
+            if let Err(error) = callback.remapped(self.mm.identity, new) {
                 // Linux has already discarded a fixed destination and any
                 // truncated tail when a file mremap hook fails. Move back the
                 // surviving source pages, preserving that same failure boundary.

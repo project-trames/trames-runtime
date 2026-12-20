@@ -188,7 +188,7 @@ impl Memory {
             report.clone()
         } else {
             MemoryReport(Arc::new(Report {
-                identity: self.original_identity,
+                identity: self.mm.identity,
                 owner: Arc::downgrade(&owner),
                 retired: core::sync::atomic::AtomicBool::new(false),
                 process_reaped: core::sync::atomic::AtomicBool::new(false),
