@@ -416,7 +416,9 @@ pub struct Memory {
     // Ordered mappings serve mmap and procfs; stable frame indices serve the
     // interpreter. The translation cache owns no bytes, so it cannot trigger
     // false COW or retain an old allocation after a write.
-    pages: BTreeMap<u64, usize>,
+    // One ordered VA -> original slot index. An observer holds only
+    // its immutable root. Hardware PFNs are resolved by the RAM owner.
+    pages: trames_shared::intervals::Index<usize>,
     attachments: attachments::Mappings,
     vma_policy: vma_policy::Policy,
     locks: locking::Locks,
@@ -594,7 +596,7 @@ impl Memory {
             max_map_count: None,
             userfaults: None,
             mmu: mmu::Arena::default(),
-            pages: BTreeMap::new(),
+            pages: Default::default(),
             attachments: Default::default(),
             vma_policy: Default::default(),
             locks: Default::default(),

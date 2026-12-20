@@ -122,15 +122,6 @@ impl<T, const PAGED: bool> Table<T, PAGED> {
         }
         value
     }
-    pub(super) fn swap_remove(&mut self, index: usize) -> T {
-        assert!(index < self.len);
-        let last = self.pop().unwrap();
-        if index == self.len {
-            last
-        } else {
-            core::mem::replace(&mut self[index], last)
-        }
-    }
     pub(super) fn get(&self, index: usize) -> Option<&T> {
         let (g, c, i) = Self::at(index);
         if index >= self.len {
@@ -203,16 +194,6 @@ impl<T: Clone, const PAGED: bool> Clone for Table<T, PAGED> {
     }
 }
 
-impl<T: Clone, const PAGED: bool> Table<T, PAGED> {
-    pub(super) fn resize(&mut self, len: usize, value: T) {
-        while self.len > len {
-            self.pop();
-        }
-        while self.len < len {
-            self.push(value.clone());
-        }
-    }
-}
 impl<T, const PAGED: bool> Index<usize> for Table<T, PAGED> {
     type Output = T;
     #[inline]
@@ -251,9 +232,120 @@ impl<T, const PAGED: bool> IntoIterator for Table<T, PAGED> {
     }
 }
 
+/// Stable, independently revocable slots. The original owner supplies the
+/// index, so retiring a record never renumbers or moves another record.
+/// Only the directory spans holes. A leaf holds at most one page of slots.
+pub(super) struct Sparse<T> {
+    leaves: Slots<Leaf<T>>,
+}
+
+struct Leaf<T> {
+    slots: Vec<Option<T>>,
+    live: usize,
+}
+
+impl<T> Sparse<T> {
+    const PER_LEAF: usize = {
+        let size = core::mem::size_of::<Option<T>>();
+        if size == 0 || size > PAGE {
+            1
+        } else {
+            PAGE / size
+        }
+    };
+
+    pub(super) fn new() -> Self {
+        Self {
+            leaves: Slots::new(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn get(&self, id: usize) -> Option<&T> {
+        self.leaves
+            .get(id / Self::PER_LEAF)?
+            .slots
+            .get(id % Self::PER_LEAF)?
+            .as_ref()
+    }
+
+    pub(super) fn insert(&mut self, id: usize, value: T) -> Result<(), crate::MemoryError> {
+        let index = id / Self::PER_LEAF;
+        while self.leaves.len() <= index {
+            self.leaves.try_push(Leaf {
+                slots: Vec::new(),
+                live: 0,
+            })?;
+        }
+        let leaf = &mut self.leaves[index];
+        if leaf.live == 0 {
+            leaf.slots
+                .try_reserve_exact(Self::PER_LEAF)
+                .map_err(|_| crate::MemoryError::Limit)?;
+            leaf.slots.resize_with(Self::PER_LEAF, || None);
+        }
+        let slot = &mut leaf.slots[id % Self::PER_LEAF];
+        assert!(slot.is_none(), "occupied original slot");
+        *slot = Some(value);
+        leaf.live += 1;
+        Ok(())
+    }
+
+    pub(super) fn remove(&mut self, id: usize) -> Option<T> {
+        let leaf = self.leaves.get_mut(id / Self::PER_LEAF)?;
+        let value = leaf.slots.get_mut(id % Self::PER_LEAF)?.take()?;
+        leaf.live -= 1;
+        if leaf.live == 0 {
+            leaf.slots = Vec::new();
+            while !self.leaves.is_empty() && self.leaves[self.leaves.len() - 1].live == 0 {
+                self.leaves.pop();
+            }
+        }
+        Some(value)
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = &T> {
+        self.leaves
+            .iter()
+            .flat_map(|leaf| leaf.slots.iter().flatten())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_slots_reclaim_holes_without_moving_a_neighbor() {
+        type SparseRecords = Sparse<[usize; 19]>;
+        let width = SparseRecords::PER_LEAF;
+        let high = width * (LEAVES * Slots::<Leaf<[usize; 19]>>::CHUNK + 2);
+        let mut records = SparseRecords::new();
+        records.insert(1, [3; 19]).unwrap();
+        let first = core::ptr::from_ref(records.get(1).unwrap());
+        for i in [high, width, high + 1] {
+            records.insert(i, [i; 19]).unwrap();
+        }
+        assert_eq!(
+            records
+                .leaves
+                .iter()
+                .filter(|l| l.slots.capacity() != 0)
+                .count(),
+            3
+        );
+        assert_eq!(records.remove(width), Some([width; 19]));
+        assert_eq!(records.leaves[1].slots.capacity(), 0);
+        assert_eq!(records.remove(high), Some([high; 19]));
+        assert_eq!(records.remove(high), None);
+        assert_eq!(records.get(high + 1), Some(&[high + 1; 19]));
+        assert_eq!(records.get(usize::MAX), None);
+        assert_eq!(records.remove(high + 1), Some([high + 1; 19]));
+        assert_eq!(records.leaves.len(), 1);
+        assert_eq!(first, core::ptr::from_ref(records.get(1).unwrap()));
+        assert_eq!(records.remove(1), Some([3; 19]));
+        assert!(records.leaves.is_empty());
+    }
 
     #[test]
     fn growth_keeps_existing_slots_in_place_and_pairs_cross_chunks() {
@@ -273,11 +365,12 @@ mod tests {
             core::mem::swap(left, right);
         }
         let mut clone = slots.clone();
-        assert_eq!(clone.swap_remove(CHUNK - 1), CHUNK - 1);
-        assert_eq!(clone[CHUNK - 1], CHUNK * 3 - 1);
-        assert_eq!(clone.swap_remove(CHUNK * 3 - 2), CHUNK * 3 - 2);
-        clone.resize(1, 0);
-        clone.resize(CHUNK + 1, 7);
+        while clone.len() > 1 {
+            assert_eq!(clone.pop().unwrap(), clone.len());
+        }
+        for _ in 1..=CHUNK {
+            clone.push(7);
+        }
         assert_eq!(clone[CHUNK], 7);
         assert_eq!(slots.iter().copied().sum::<usize>(), (0..CHUNK * 3).sum());
     }
@@ -320,10 +413,10 @@ mod tests {
         }
         assert_eq!(fork.get(usize::MAX), None);
         assert!(fork.get_mut(len + 1).is_none());
-        assert_eq!(fork.swap_remove(group), [group; 19]);
-        assert_eq!(fork[group], [len; 19]);
         assert_eq!(table[group], [group; 19]);
-        fork.resize(group, [0; 19]);
+        while fork.len() > group {
+            assert_eq!(fork.pop().unwrap(), [fork.len(); 19]);
+        }
         assert_eq!(fork.more.len(), 0);
         assert!(fork.into_iter().enumerate().all(|(i, r)| r == [i; 19]));
         for (i, v) in table.iter_mut().enumerate() {

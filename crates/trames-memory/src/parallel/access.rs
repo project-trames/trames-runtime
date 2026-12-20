@@ -377,7 +377,7 @@ impl View {
     // access on a physical mapping. Only the former publishes an operand.
     fn resolve_frame(&self, address: u64, access: Access) -> Result<&Frame, MemoryError> {
         let base = address & !(PAGE_SIZE - 1);
-        let Some(&index) = self.snapshot.pages.get(&base) else {
+        let Some(frame) = self.snapshot.explicit(base) else {
             if let Some(frame) = self.anonymous_access(address, access)? {
                 if let Some(faults) = &self.snapshot.userfaults {
                     faults.check(address, access)?;
@@ -410,7 +410,7 @@ impl View {
             }
             return Err(self.missing_access(address));
         };
-        self.explicit_access(index, address, access)
+        self.explicit_access(frame, address, access)
     }
 
     pub(super) fn missing_access(&self, address: u64) -> MemoryError {
@@ -420,14 +420,13 @@ impl View {
         }
     }
 
-    pub(super) fn explicit_access(
-        &self,
-        index: usize,
+    pub(super) fn explicit_access<'a>(
+        &'a self,
+        frame: &'a Frame,
         address: u64,
         access: Access,
-    ) -> Result<&Frame, MemoryError> {
+    ) -> Result<&'a Frame, MemoryError> {
         let base = address & !(PAGE_SIZE - 1);
-        let frame = &self.snapshot.frames[index];
         if !frame.permissions.allows(access) {
             return Err(MemoryError::Permission { address, access });
         }

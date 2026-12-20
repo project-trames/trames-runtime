@@ -2300,7 +2300,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .anonymous_frame_cached(BASE));
-            assert!(memory.pages.get(&BASE).is_none());
+            assert!(!memory.pages.contains_key(&BASE));
             assert!(backing.lookup(cold).is_none());
         };
         unframed(&memory);

@@ -7,8 +7,8 @@ impl Snapshot {
         if self.hardware {
             return;
         }
-        let addresses: Slots<_> = self.pages.keys().copied().collect();
-        self.refresh_mmu(addresses);
+        let source = self.source.clone();
+        self.refresh_mmu(source.keys().copied());
     }
     pub(super) fn refresh_mmu(&mut self, changed: impl IntoIterator<Item = u64>) {
         if self.hardware {
@@ -26,11 +26,10 @@ impl Snapshot {
             let mut permissions = None;
             let mut physical = Vec::new();
             for at in (base..base + granule as u64).step_by(PAGE_SIZE as usize) {
-                let Some(&position) = self.pages.get(&at) else {
+                let Some(frame) = self.source.get(&at).and_then(|&id| self.frames.get(id)) else {
                     break;
                 };
-                let frame = &self.frames[position];
-                if self.backed_pages.contains(&at)
+                if frame.has_backing
                     || frame.error.is_some()
                     || permissions.is_some_and(|p| p != frame.permissions)
                 {

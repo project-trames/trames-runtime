@@ -227,7 +227,7 @@ impl View {
         // Virtual overlap is directional. A repeated backing identity at another
         // virtual address instead needs a source snapshot, preserving alias moves.
         let mut aliased = false;
-        if self.snapshot.has_aliases && !(unique_source && unique_destination) {
+        if self.snapshot.alias_count != 0 && !(unique_source && unique_destination) {
             let mut identities = trames_shared::collections::HashMap::default();
             if identities
                 .try_reserve(len / PAGE_SIZE as usize + 2)

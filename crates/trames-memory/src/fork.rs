@@ -157,22 +157,6 @@ impl Memory {
         if let Some(v) = &mut view {
             v.grow(inherited, frames.len())?;
         }
-        let pages = if view.is_none() && excluded.is_empty() {
-            self.pages.clone()
-        } else {
-            let mut pages = BTreeMap::new();
-            for (i, (&base, &frame)) in self.pages.iter().enumerate() {
-                if i.is_multiple_of(BATCH) {
-                    if let Some(v) = &view {
-                        v.check()?;
-                    }
-                }
-                if !excluded.contains(&frame) {
-                    pages.insert(base, frame);
-                }
-            }
-            pages
-        };
         let mut free_frames = Slots::new();
         for &slot in self.free_frames.iter() {
             free_frames.try_push(slot)?;
@@ -184,7 +168,7 @@ impl Memory {
             max_map_count: self.max_map_count.clone(),
             userfaults: None,
             mmu: self.mmu.empty_like(),
-            pages,
+            pages: self.pages.clone(),
             anonymous,
             sparse_pages: RefCell::new(BTreeMap::new()),
             parallel_anonymous_dirty: false,
@@ -231,8 +215,11 @@ impl Memory {
         };
         if !excluded.is_empty() {
             cloned.region_layout.edit(|layout| {
+                // Exclusions include both MADV_DONTFORK and non-inheritable
+                // providers. Drop the address and its layout together.
                 for (&base, frame) in &self.pages {
                     if excluded.contains(frame) {
+                        cloned.pages.remove(&base);
                         layout.replace(base, base + PAGE_SIZE, None);
                     }
                 }

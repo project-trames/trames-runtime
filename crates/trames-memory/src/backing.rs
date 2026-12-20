@@ -1151,7 +1151,7 @@ impl Memory {
         anonymous::resident(
             &self.anonymous.ranges,
             &layout,
-            &self.pages,
+            self.pages.range(address..end).map(|(&a, &slot)| (a, slot)),
             address,
             end,
             |base, frame| {

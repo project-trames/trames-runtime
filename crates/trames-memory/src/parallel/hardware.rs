@@ -186,8 +186,8 @@ impl View {
             return None;
         }
         let anonymous = self.snapshot.anonymous.next_mapped_range(start, end);
-        let mut pages = self.snapshot.pages.range((start & !(PAGE_SIZE - 1))..end);
-        let Some((&base, _)) = pages.next() else {
+        let mut pages = self.snapshot.entries((start & !(PAGE_SIZE - 1))..end);
+        let Some((base, _)) = pages.next() else {
             return anonymous;
         };
         let lo = base.max(start);
@@ -195,7 +195,7 @@ impl View {
             return anonymous;
         }
         let mut stop = base + PAGE_SIZE;
-        for (&next, _) in pages {
+        for (next, _) in pages {
             if next != stop || stop >= end {
                 break;
             }
@@ -316,8 +316,8 @@ impl View {
         }
         let frame = if let Some(frame) = self.cached_hardware_frame(address) {
             frame
-        } else if let Some(&i) = self.snapshot.pages.get(&address) {
-            &self.snapshot.frames[i]
+        } else if let Some(frame) = self.snapshot.explicit(address) {
+            frame
         } else {
             let page = self.snapshot.anonymous.retained(self.mm(), address)?;
             return HardwarePage::Private(page).retained();
@@ -345,22 +345,20 @@ impl View {
         let mut cursor = if back { end } else { start };
         while if back { cursor > start } else { cursor < end } {
             let address = if back { cursor - PAGE_SIZE } else { cursor };
-            let mut pages =
-                self.snapshot
-                    .pages
-                    .range(if back { start..cursor } else { cursor..end });
+            let mut pages = self
+                .snapshot
+                .entries(if back { start..cursor } else { cursor..end });
             let mut next = if back {
                 pages.next_back()
             } else {
                 pages.next()
             };
-            if next.is_some_and(|(&base, _)| base == address) {
-                while let Some((&base, &index)) = next {
+            if next.is_some_and(|(base, _)| base == address) {
+                while let Some((base, frame)) = next {
                     let expected = if back { cursor - PAGE_SIZE } else { cursor };
                     if base != expected {
                         break;
                     }
-                    let frame = &self.snapshot.frames[index];
                     if frame.permissions != permissions {
                         return;
                     }
@@ -381,7 +379,7 @@ impl View {
             } else {
                 // Explicit frames override anonymous metadata (e.g. original
                 // pins). Stop this anonymous span before the next such frame.
-                let limit = next.map_or(if back { start } else { end }, |(&base, _)| {
+                let limit = next.map_or(if back { start } else { end }, |(base, _)| {
                     if back {
                         base + PAGE_SIZE
                     } else {
@@ -450,20 +448,17 @@ impl View {
         &self.snapshot.dirty_pages
     }
     pub(crate) fn hardware_aliases(&self) -> bool {
-        self.snapshot.has_aliases
+        self.snapshot.alias_count != 0
     }
     pub(crate) fn arm_hardware_write(
         &self,
         token: &crate::HardwareWriteFrame,
     ) -> Result<(), MemoryError> {
-        let position = self
+        let frame = self
             .snapshot
-            .positions
+            .frames
             .get(token.root)
-            .copied()
-            .flatten()
             .ok_or(MemoryError::InvalidRange)?;
-        let frame = &self.snapshot.frames[position];
         if token.vm != self.snapshot.identity
             || token.base != frame.base
             || !frame.permissions.write
@@ -502,14 +497,10 @@ impl View {
         let frame = if let Some(frame) = self.cached_hardware_frame(token.base) {
             frame
         } else {
-            let position = self
-                .snapshot
-                .positions
+            self.snapshot
+                .frames
                 .get(token.root)
-                .copied()
-                .flatten()
-                .ok_or(MemoryError::InvalidRange)?;
-            &self.snapshot.frames[position]
+                .ok_or(MemoryError::InvalidRange)?
         };
         if token.base != frame.base
             || token.storage
@@ -547,14 +538,11 @@ impl View {
         let mut remaining = bits;
         while remaining != 0 {
             let bit = remaining.trailing_zeros() as usize;
-            let position = self
+            let frame = self
                 .snapshot
-                .positions
+                .frames
                 .get(word * 64 + bit)
-                .copied()
-                .flatten()
                 .ok_or(MemoryError::InvalidRange)?;
-            let frame = &self.snapshot.frames[position];
             if !frame.permissions.write || !frame.hardware_track_writes {
                 return Err(MemoryError::InvalidRange);
             }
@@ -582,9 +570,9 @@ impl View {
             return self.frame(address, access).map(HardwarePage::Materialized);
         }
         let base = address & !(PAGE_SIZE - 1);
-        if let Some(&index) = self.snapshot.pages.get(&base) {
+        if let Some(frame) = self.snapshot.explicit(base) {
             return self
-                .explicit_access(index, address, access)
+                .explicit_access(frame, address, access)
                 .map(HardwarePage::Materialized);
         }
         let page = self
@@ -603,8 +591,8 @@ impl View {
         }
         let page = if let Some(frame) = self.cached_hardware_frame(address) {
             HardwarePage::Materialized(frame)
-        } else if let Some(&i) = self.snapshot.pages.get(&address) {
-            HardwarePage::Materialized(&self.snapshot.frames[i])
+        } else if let Some(frame) = self.snapshot.explicit(address) {
+            HardwarePage::Materialized(frame)
         } else {
             HardwarePage::Private(
                 self.snapshot
@@ -810,12 +798,10 @@ impl MappingRead<'_> {
             return Ok(None);
         }
         let base = address & !(PAGE_SIZE - 1);
-        let Some(frame) = self.cached_hardware_frame(base).or_else(|| {
-            self.snapshot
-                .pages
-                .get(&base)
-                .map(|&i| &self.snapshot.frames[i])
-        }) else {
+        let Some(frame) = self
+            .cached_hardware_frame(base)
+            .or_else(|| self.snapshot.explicit(base))
+        else {
             return Ok(None);
         };
         if !frame.pending_fork()
@@ -978,8 +964,7 @@ impl View {
             return None;
         }
         let base = address & !(PAGE_SIZE - 1);
-        let source = if let Some(&index) = self.snapshot.pages.get(&base) {
-            let frame = &self.snapshot.frames[index];
+        let source = if let Some(frame) = self.snapshot.explicit(base) {
             if frame.error.is_some()
                 || !frame.hardware_shared_export
                 || (frame.bytes.source.is_some() && frame.bytes.loaded.get().is_none())

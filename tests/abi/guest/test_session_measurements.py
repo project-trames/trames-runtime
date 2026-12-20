@@ -41,7 +41,14 @@ class Measurements(unittest.TestCase):
             verify_handoff(record, 'shared', 1, 256, product=True)
         records = (b'HVF reason=1\nCPU 0 entries=55 faults=4 preempt=0 idle=0\n'
                    b'CPU 1 entries=0 faults=0 preempt=0 idle=1\nCAPTURE 0 64 0\n' + body)
-        verify_handoff(records, 'shared', 2, 256, product=True)
+        self.assertNotIn('ram', verify_handoff(records, 'shared', 2, 256, product=True))
+        ram = b'RAM bytes=134217728 heap=108003328 reserved=57344 peak=3513152\n'
+        measured = records.replace(b'CAPTURE', ram + b'CAPTURE')
+        stats = verify_handoff(measured, 'shared', 2, 256, product=True)
+        self.assertEqual(stats['ram']['peak'], 3513152)
+        for invalid in [measured.replace(b'peak=', b'missing='), measured.replace(ram, ram * 2)]:
+            with self.assertRaises(ValueError):
+                verify_handoff(invalid, 'shared', 2, 256, product=True)
         with self.assertRaises(ValueError):
             verify_handoff(records, 'shared', 4, 256, product=True)
 

@@ -328,10 +328,9 @@ impl Memory {
         let Some(snapshot) = self.parallel_cache.as_ref().map(|c| &c.snapshot) else {
             return;
         };
-        let Some(&slot) = snapshot.pages.get(&base) else {
+        let Some(old) = snapshot.explicit(base) else {
             return;
         };
-        let old = &snapshot.frames[slot];
         if old.fork_source.is_none() || old.bytes.identity != identity || !old.charge.write_ready()
         {
             return;
@@ -355,7 +354,7 @@ impl Memory {
     /// of the same file page share the physical frame's dirty fragments.
     pub(crate) fn worker_dirty_backing(&self, base: u64) -> Option<bool> {
         let snapshot = &self.parallel_cache.as_ref()?.snapshot;
-        let frame = &snapshot.frames[*snapshot.pages.get(&base)?];
+        let frame = snapshot.explicit(base)?;
 
         (frame.bytes.dirty.load(Ordering::Relaxed) != 0
             || snapshot.dirty_pages.armed(frame.root_frame)
@@ -590,8 +589,7 @@ impl Memory {
                 && self.parallel_mappings.is_empty()
                 && !self.parallel_anonymous_dirty
                 && self.parallel_dirty.iter().all(|&index| {
-                    let frame =
-                        &c.snapshot.frames[c.snapshot.positions[index].expect("dirty frame")];
+                    let frame = c.snapshot.frames.get(index).expect("dirty frame");
                     !frame.direct || direct_matches(self.frames[index].as_ref().unwrap(), frame)
                 })
         }) {
@@ -606,8 +604,7 @@ impl Memory {
             }
             for index in dirty {
                 let page = self.frames[index].as_mut().expect("same mapped frame");
-                let frame = &cache.snapshot.frames
-                    [cache.snapshot.positions[index].expect("same mapped frame")];
+                let frame = cache.snapshot.frames.get(index).expect("same mapped frame");
                 if !frame.direct {
                     let mut data = [0; PAGE_SIZE as usize];
                     registry.metrics.source_page_reads += 1;
@@ -653,24 +650,15 @@ impl Memory {
         }
         let can_refault = registry.hardware_cow && self.memory_report().supports_reads();
         let old = self.parallel_cache.take();
-        let mut frames = Slots::new();
-        let mut positions: Slots<_> = (0..self.frames.len()).map(|_| None).collect();
-        let mut pages = BTreeMap::new();
+        let mut frames = crate::slots::Sparse::new();
+        let source = self.pages.clone();
         let mut identities = BTreeMap::new();
         let mut alias_count = 0usize;
-        let mut backed_pages = BTreeSet::new();
         let mut backings = snapshot::BackingIndex::default();
-        let mapped: Slots<_> = self
-            .pages
-            .iter()
-            .map(|(&base, &frame)| (base, frame))
-            .collect();
-        for (base, root_frame) in mapped {
+        for (&base, &root_frame) in &source {
             self.prepare_shared_storage(base, root_frame, registry);
             let page = self.frames[root_frame].as_mut().expect("mapped frame");
-            let previous = old
-                .as_ref()
-                .and_then(|c| c.snapshot.pages.get(&base).map(|&i| &c.snapshot.frames[i]));
+            let previous = old.as_ref().and_then(|c| c.snapshot.explicit(base));
             let frame = prepare_frame(
                 self.identity,
                 page,
@@ -684,7 +672,6 @@ impl Memory {
             alias_count += usize::from(*count == 1);
             *count += 1;
             if let Some(backing) = &page.backing {
-                backed_pages.insert(base);
                 backings.insert(
                     base,
                     frame.backing_domain,
@@ -693,16 +680,14 @@ impl Memory {
                     shared_futex_page_key(page),
                 );
             }
-            pages.insert(base, frames.len());
-            positions[root_frame] = Some(frames.len());
-            frames.push(frame);
+            frames.insert(root_frame, frame).ok()?;
         }
         let dynamic_code_pages = frames.iter().filter(|frame| frame.dynamic_code).count();
         let hardware_generation = new_backing_identity();
         let mut hardware_chunks = BTreeMap::new();
         if registry.hardware {
             let mut last = None;
-            for &address in pages.keys() {
+            for &address in source.keys() {
                 let chunk = address / crate::HARDWARE_MAPPING_CHUNK_SIZE;
                 if last != Some(chunk) {
                     hardware_chunks.insert(chunk, hardware_generation);
@@ -744,7 +729,6 @@ impl Memory {
                     |cache| cache.snapshot.anonymous_dirty.clone(),
                 ),
             mmu: mmu::Frozen::default(),
-            has_aliases: alias_count != 0,
             dynamic_code: dynamic_code_pages != 0 || anonymous_executable,
             dynamic_code_pages,
             external_code: self.has_external_code,
@@ -752,14 +736,12 @@ impl Memory {
             async_sources: self.has_async_sources,
             identities,
             alias_count,
-            backed_pages,
             backings,
-            positions,
             backing_revision,
             identity: self.identity,
             locks: self.locks.clone(),
             code_revision: self.code_revision,
-            pages,
+            source,
             // Backing-epoch refreshes can retain the same ConcurrentPages in
             // earlier views. Keep their publication tracker in that domain too.
             // Mapping changes require joined workers and get a fresh tracker.
@@ -840,7 +822,7 @@ impl Memory {
             // even the unvisited suffix journaled after the CPU bits clear.
             if let Some(state) = &self.mm.state {
                 state.harvest_hardware_writes(&mut |va| {
-                    let frame = &cache.snapshot.frames[cache.snapshot.pages[&va]];
+                    let frame = cache.snapshot.explicit(va).expect("mapped write");
                     debug_assert!(frame.hardware_writer_versions && frame.permissions.write);
                     if retain_dirty {
                         journal.arm(frame.root_frame);
@@ -850,13 +832,13 @@ impl Memory {
                 });
             }
             journal.commit(retain_dirty, |root, armed| {
-                let index = cache.snapshot.positions[root].expect("dirty mapped frame");
-                let frame = &cache.snapshot.frames[index];
+                let frame = cache.snapshot.frames.get(root).expect("dirty mapped frame");
                 debug_assert!(frame.permissions.write);
                 let mut dirty = frame.bytes.dirty.swap(0, Ordering::Relaxed);
                 // Another mm may already have taken the physical mask.
                 // Keep the original per-allocation alias coalescing here.
-                if armed && (!cache.snapshot.has_aliases || published.insert(frame.bytes.identity))
+                if armed
+                    && (cache.snapshot.alias_count == 0 || published.insert(frame.bytes.identity))
                 {
                     dirty = u64::MAX;
                 }

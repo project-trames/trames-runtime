@@ -687,13 +687,13 @@ pub(super) fn validate(
 
 /// Validate and observe the same immutable root. Neither reservations nor
 /// untouched memory need an allocated page, even for a mixed mincore request.
-pub(super) fn resident(
+pub(super) fn resident<T>(
     ranges: &Index<Range>,
     layout: &Regions<Permissions>,
-    pages: &BTreeMap<u64, usize>,
+    pages: impl Iterator<Item = (u64, T)>,
     start: u64,
     end: u64,
-    mut explicit: impl FnMut(u64, usize) -> Result<u8, MemoryError>,
+    mut explicit: impl FnMut(u64, T) -> Result<u8, MemoryError>,
 ) -> Result<Vec<u8>, MemoryError> {
     validate(layout, start, end)?;
     let index = |at| ((at - start) / PAGE_SIZE) as usize;
@@ -705,7 +705,7 @@ pub(super) fn resident(
             .store
             .residency(lo, &mut result[index(lo)..index(hi)])?;
     }
-    for (&base, &frame) in pages.range(start..end) {
+    for (base, frame) in pages {
         result[index(base)] = explicit(base, frame)?;
     }
     Ok(result)

@@ -416,7 +416,7 @@ mod striped_admission_tests {
         let mut a = m.parallel_view(&mut registry).unwrap();
         let mut b = a.clone();
         assert_eq!(
-            a.snapshot.frames.len(),
+            a.snapshot.frames.iter().count(),
             0,
             "exercise cold sparse Frame publication"
         );

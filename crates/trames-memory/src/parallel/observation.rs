@@ -36,11 +36,10 @@ impl View {
         crate::anonymous::resident(
             &roots.ranges,
             &roots.layout,
-            &self.snapshot.pages,
+            self.snapshot.entries(address..end),
             address,
             end,
-            |_, index| {
-                let frame = &self.snapshot.frames[index];
+            |_, frame| {
                 if frame.error.is_none() {
                     frame.charge.pte_present(
                         frame

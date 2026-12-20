@@ -2,8 +2,8 @@
 //! Ordered index with retained roots. Keys and values live together
 //! in leaves. A branch stores the first key of each child. An edit copies
 //! only shared nodes along its search path and, on underflow, one sibling.
-//! All leaves have equal depth. Every non-root node holds 8..=16 entries,
-//! so a map of up to 2^64 entries needs at most 22 levels.
+//! All leaves have equal depth. Non-root nodes hold MIN..=MAX entries.
+//! Splits and redistribution never need storage for an overfull node.
 use alloc::{sync::Arc, vec, vec::Vec};
 use core::{
     fmt,
@@ -51,30 +51,66 @@ impl<K: Copy + Ord, V> Node<K, V> {
         }
     }
 }
-fn split<T>(items: &mut Vec<T>) -> Vec<T> {
-    let mut right = Vec::with_capacity(MAX + 1);
-    right.extend(items.drain(MIN..));
-    right
+// Cloning a retained path can leave any capacity between MIN and MAX.
+// Ordinary geometric growth past MIN could allocate up to twice MAX.
+fn reserve<T>(items: &mut Vec<T>, needed: usize) {
+    debug_assert!(needed <= MAX);
+    if items.capacity() < needed && items.capacity() > MIN {
+        items.reserve_exact(MAX - items.len());
+    }
 }
+
+fn insert<T>(items: &mut Vec<T>, at: usize, item: T) -> Option<Vec<T>> {
+    if items.len() < MAX {
+        let needed = items.len() + 1;
+        reserve(items, needed);
+        items.insert(at, item);
+        return None;
+    }
+    // Split before inserting. No allocation of a 33rd entry, even briefly.
+    let mut right = Vec::with_capacity(MAX);
+    if at < MIN {
+        right.extend(items.drain(MIN - 1..));
+        items.insert(at, item);
+    } else {
+        right.extend(items.drain(MIN..));
+        right.insert(at - MIN, item);
+    }
+    Some(right)
+}
+
 fn redistribute<T>(left: &mut Vec<T>, right: &mut Vec<T>) {
-    left.append(right);
-    if left.len() > MAX {
-        right.extend(left.drain(left.len() / 2..));
+    let total = left.len() + right.len();
+    if total <= MAX {
+        reserve(left, total);
+        left.append(right);
+    } else {
+        // Move just the imbalance. Never allocate the concatenated siblings.
+        let target = total / 2;
+        if left.len() < target {
+            reserve(left, target);
+            left.extend(right.drain(..target - left.len()));
+        } else {
+            let moved = left.len() - target;
+            reserve(right, total - target);
+            right.extend(left.drain(target..));
+            right.rotate_right(moved);
+        }
     }
 }
 impl<K: Copy + Ord, V: Clone> Node<K, V> {
     fn insert(&mut self, key: K, value: V) -> (Option<V>, Option<Self>) {
         let sibling = match self {
             Self::Leaf(items) => {
-                if key > items.last().unwrap().0 {
-                    items.push((key, value));
+                let at = if key > items.last().unwrap().0 {
+                    items.len()
                 } else {
                     match items.binary_search_by_key(&key, |p| p.0) {
                         Ok(i) => return (Some(core::mem::replace(&mut items[i].1, value)), None),
-                        Err(i) => items.insert(i, (key, value)),
+                        Err(i) => i,
                     }
-                }
-                (items.len() > MAX).then(|| Self::Leaf(split(items)))
+                };
+                insert(items, at, (key, value)).map(Self::Leaf)
             }
             Self::Branch(children) => {
                 let i = Self::child(children, key);
@@ -84,10 +120,9 @@ impl<K: Copy + Ord, V: Clone> Node<K, V> {
                     return (old, None);
                 }
                 children[i].0 = child.first();
-                if let Some(right) = right {
-                    children.insert(i + 1, (right.first(), Arc::new(right)));
-                }
-                (children.len() > MAX).then(|| Self::Branch(split(children)))
+                right.and_then(|right| {
+                    insert(children, i + 1, (right.first(), Arc::new(right))).map(Self::Branch)
+                })
             }
         };
         (None, sibling)
@@ -330,6 +365,13 @@ impl<K: Copy + Ord, V> DoubleEndedIterator for Entries<'_, K, V> {
         Some((key, value))
     }
 }
+impl<K: Copy + Ord, V> core::ops::Index<&K> for Ordered<K, V> {
+    type Output = V;
+
+    fn index(&self, key: &K) -> &Self::Output {
+        self.get(key).expect("missing ordered index entry")
+    }
+}
 impl<'a, K: Copy + Ord, V> IntoIterator for &'a Ordered<K, V> {
     type Item = (&'a K, &'a V);
     type IntoIter = Entries<'a, K, V>;
@@ -356,6 +398,15 @@ mod tests {
     use core::ops::Bound::*;
     fn validate(node: &Node<u64, u64>, root: bool) -> usize {
         assert!(node.len() <= MAX);
+        let capacity = match node {
+            Node::Leaf(items) => items.capacity(),
+            Node::Branch(children) => children.capacity(),
+        };
+        assert!(
+            capacity <= MAX,
+            "node of {} has capacity {capacity}",
+            node.len()
+        );
         assert!(
             node.len()
                 >= if !root {
@@ -382,6 +433,28 @@ mod tests {
                 height.unwrap() + 1
             }
         }
+    }
+    #[test]
+    fn ascending_edits_bound_each_nodes_allocation_even_with_retained_roots() {
+        let mut index = Index::default();
+        for i in 0..4096 {
+            let before = index.clone();
+            index.insert(i, i);
+            assert!(!before.contains_key(&i));
+            if i % 63 == 0 {
+                validate(index.root.as_deref().unwrap(), true);
+            }
+        }
+        let full = index.clone();
+        for i in 0..4096 {
+            let key = if i % 2 == 0 { i / 2 } else { 4095 - i / 2 };
+            assert_eq!(index.remove(&key), Some(key));
+            assert_eq!(full[&key], key);
+            if i % 64 == 0 {
+                validate(index.root.as_deref().unwrap(), true);
+            }
+        }
+        assert!(index.is_empty());
     }
     #[test]
     fn retained_roots_and_mixed_direction_scans_match_ordered_map() {

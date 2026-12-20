@@ -122,6 +122,13 @@ def verify(data, case, cpus, rounds, *, pages=512, baseline=False, product=False
     else:
         verify_monitor_returns(header, cpus)
     result = output(case, code, out, err, rounds)
+    # The monitor accounts for the whole kernel heap, including the
+    # shared set dirtied before the clock starts. Old captures omit RAM.
+    if re.search(rb'^RAM ', header, re.M):
+        ram = counters(header, b'RAM')
+        if not {'bytes', 'heap', 'reserved', 'peak'} <= ram.keys():
+            raise ValueError(('incomplete memory counters', ram))
+        result['ram'] = ram
     if product:
         if re.search(rb'^(WRITES|ROOTS|TLB|PUBLICATION|ADMISSION|IDLE|HANDOFF) ', header, re.M):
             raise ValueError('instrumented kernel in production timing run')
@@ -185,6 +192,7 @@ def main():
     parser.add_argument('--amd64', action='store_true')
     parser.add_argument('--rounds', type=int, default=256)
     parser.add_argument('--pages', type=int, default=512)
+    parser.add_argument('--case', help='run a single probe, e.g. shared for --pages scaling')
     parser.add_argument('--kernel', type=Path, help='Session kernel matching --cpus')
     kind = parser.add_mutually_exclusive_group()
     kind.add_argument('--baseline', action='store_true', help='accept historical root traffic')
@@ -200,8 +208,13 @@ def main():
         parser.error('image generation and monitor runs require --kernel')
     if args.cpus < 1 or not 0 < args.rounds < (1 << 30) or not 0 < args.pages < (1 << 32):
         parser.error('invalid CPU count or probe arguments')
+    selected = cases(args.cpus)
+    if args.case is not None:
+        if args.case not in selected:
+            parser.error('case not available for this CPU count')
+        selected = [args.case]
     if args.verify:
-        for case in cases(args.cpus):
+        for case in selected:
             result = verify((args.verify / (case + '.out')).read_bytes(), case, args.cpus,
                             args.rounds, pages=args.pages, baseline=args.baseline, product=args.product)
             print(json.dumps(dict(case=case, **result)))
@@ -211,6 +224,8 @@ def main():
         folder = args.elf or args.images or work
         folder.mkdir(exist_ok=True, parents=True)
         for case, elf in probes(work, args.amd64, args.cpus, args.rounds, args.pages):
+            if case not in selected:
+                continue
             result = {}
             if args.native or args.elf:
                 binary = folder / case
