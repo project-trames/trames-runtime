@@ -233,7 +233,7 @@ impl Executor {
                         || vm.control_page(),
                     )
                     .map_err(Self::host)?;
-                memory.mark_hardware_private_writes();
+                memory.mm().mark_private_writes();
                 return Ok(());
             }
         }

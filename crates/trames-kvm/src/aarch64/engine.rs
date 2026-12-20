@@ -783,7 +783,7 @@ impl Executor {
                         let mapped = chunk
                             .map_2m(va & !(BLOCK - 1), range, || self.vm.control_page())
                             .map_err(|e| Error::context("ARM block admission", e))?;
-                        memory.mark_hardware_private_writes();
+                        memory.mm().mark_private_writes();
                         return Ok(mapped);
                     }
                 }

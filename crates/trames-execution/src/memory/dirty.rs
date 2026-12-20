@@ -76,9 +76,27 @@ impl DirtyPages {
             aliases: AtomicBool::new(false),
         }
     }
-    /// Conservative backends may detach a packed grant before it drains.
+    /// A conservative grant may outlive its mapping. Software fastmem
+    /// also needs to renew its writable loans after a successful drain.
+    /// Zero denotes a journal without either kind of observer. They opt
+    /// in once, under the same admission that excludes a full join.
     pub fn grant_round(&self) -> u64 {
-        self.round.load(Relaxed)
+        let round = self.round.load(Relaxed);
+        if round != 0 {
+            return round;
+        }
+        self.round
+            .compare_exchange(0, 1, Relaxed, Relaxed)
+            .err()
+            .unwrap_or(1)
+    }
+
+    /// An enlarged, clean bitmap keeps the original observers' round.
+    pub fn resized(&self, pages: usize) -> Self {
+        debug_assert!(!self.pending());
+        let next = Self::new(pages);
+        next.round.store(self.round.load(Relaxed), Relaxed);
+        next
     }
     pub fn still_armed(&self, frame: usize, round: u64) -> bool {
         self.armed(frame) && self.grant_round() == round
@@ -228,9 +246,9 @@ impl DirtyPages {
         if ambiguous {
             self.aliases.store(false, Relaxed);
         }
-        if conservative || ambiguous {
-            self.round
-                .store(self.grant_round().wrapping_add(1), Relaxed);
+        let round = self.round.load(Relaxed);
+        if round != 0 {
+            self.round.store(round.wrapping_add(1).max(1), Relaxed);
         }
         Ok(())
     }
@@ -278,6 +296,30 @@ mod tests {
     use super::*;
     use alloc::vec::Vec;
 
+    #[test]
+    fn observation_is_lazy_and_advances_only_after_a_successful_join() {
+        let journal = DirtyPages::new(65);
+        for _ in 0..8 {
+            journal.arm_joined(64);
+            journal.commit(false, |_, _| Ok::<_, ()>(())).unwrap();
+        }
+        assert_eq!(journal.round.load(Relaxed), 0);
+        let first = journal.grant_round();
+        assert_eq!(first, journal.grant_round());
+        journal.arm(64);
+        assert_eq!(journal.commit(false, |_, _| Err(1)), Err(1));
+        assert_eq!(first, journal.grant_round());
+        journal.commit(false, |_, _| Ok::<_, ()>(())).unwrap();
+        let next = journal.grant_round();
+        assert_ne!(first, next);
+        let larger = journal.resized(129);
+        assert_eq!(larger.grant_round(), next);
+        larger.commit(false, |_, _| Ok::<_, ()>(())).unwrap();
+        assert_ne!(larger.grant_round(), next);
+        larger.round.store(u64::MAX, Relaxed);
+        larger.commit(false, |_, _| Ok::<_, ()>(())).unwrap();
+        assert_eq!(larger.round.load(Relaxed), 1);
+    }
     #[test]
     fn detached_observation_expires_after_retry_even_if_its_slot_is_rearmed() {
         for retain in [false, true] {

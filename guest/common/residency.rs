@@ -244,7 +244,7 @@ struct Attached {
 }
 impl Attached {
     fn matches(&self, view: &View) -> bool {
-        self.version == view.hardware_view_version().0
+        self.version == view.hardware_generation()
             && view.hardware_publication_matches(&self.publication)
     }
     fn resume(&mut self) {

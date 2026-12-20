@@ -84,7 +84,7 @@ impl HardwarePage<'_> {
     fn mark(&self, view: &View) {
         match self {
             Self::Materialized(frame) => view.mark_hardware_frame(frame),
-            Self::Private(_) => view.mark_hardware_private_writes(),
+            Self::Private(_) => view.mm().mark_private_writes(),
         }
     }
     fn admit(
@@ -164,15 +164,16 @@ impl View {
                 .unregister(&active.actor);
         }
     }
-    /// Mapping identity is independent of ordinary data writes. The second
-    /// token changes only at joined dirty publication, not at every CPU slice.
-    pub fn hardware_view_version(&self) -> (u64, u64) {
-        (
-            self.snapshot
-                .hardware_generation
-                .max(self.snapshot.account.cow_epoch()),
-            self.snapshot.hardware_writes.load(Ordering::Relaxed),
-        )
+    /// Hardware translations depend only on mapping and COW identity.
+    pub fn hardware_generation(&self) -> u64 {
+        self.snapshot
+            .hardware_generation
+            .max(self.snapshot.account.cow_epoch())
+    }
+    /// A software fastmem grant must rearm its writable loans after a join.
+    /// The hardware translation path has no use for this counter.
+    pub fn fastmem_write_round(&self) -> u64 {
+        self.snapshot.dirty_pages.grant_round()
     }
     /// Identity of frame publication words/allocation-epoch owners. Joined
     /// data commits retain it; frame membership edits advance its generation.
@@ -508,7 +509,7 @@ impl View {
             self.snapshot
                 .anonymous
                 .validate_write(self.mm(), token.base, token.storage)?;
-            self.mark_hardware_private_writes();
+            self.mm().mark_private_writes();
             return Ok(());
         }
         let frame = if let Some(frame) = self.cached_hardware_frame(token.base) {
@@ -689,32 +690,20 @@ impl View {
         self.hardware_access(address, Access::Write)?.mark(self);
         Ok(())
     }
-    /// An admitted writable private mapping may have stored directly into
-    /// canonical RAM. No per-page byte/monitor counter or copyback is needed.
-    /// Guest code stores retain their architectural IC/DC responsibility.
-    pub fn mark_hardware_private_writes(&self) {
-        // Monotonic while execution Views are live; only their joined commit
-        // clears this bit. Readers need no byte fence, and the common already
-        // dirty case must not bounce the snapshot's cache line between CPUs.
-        let dirty = &self.snapshot.hardware_private_dirty;
-        if !dirty.load(Ordering::Relaxed) {
-            dirty.store(true, Ordering::Relaxed);
-        }
-    }
     pub(super) fn mark_hardware_frame(&self, frame: &Frame) {
         if let Some(epoch) = &frame.hardware_write_epoch {
             epoch.fetch_add(1, Ordering::Relaxed);
-            self.mark_hardware_private_writes();
+            self.mm().mark_private_writes();
             return;
         }
         if !frame.hardware_track_writes {
-            self.mark_hardware_private_writes();
+            self.mm().mark_private_writes();
             return;
         }
         frame.bytes.dirty.store(u64::MAX, Ordering::Relaxed);
         frame.bytes.version().fetch_add(1, Ordering::Relaxed);
         if frame.root_frame == usize::MAX {
-            self.snapshot.anonymous_dirty.store(true, Ordering::Relaxed);
+            self.mm().mark_private_writes();
         } else {
             self.snapshot.dirty_pages.mark(frame.root_frame, false);
         }

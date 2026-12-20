@@ -99,9 +99,7 @@ crates/trames-memory/src/parallel.rs	Registry	hardware_cow	1
 crates/trames-memory/src/parallel.rs	Snapshot	hardware_changes	1
 crates/trames-memory/src/parallel.rs	Snapshot	hardware_cow	1
 crates/trames-memory/src/parallel.rs	Snapshot	hardware_generation	1
-crates/trames-memory/src/parallel.rs	Snapshot	hardware_private_dirty	1
 crates/trames-memory/src/parallel.rs	Snapshot	hardware_publication	1
-crates/trames-memory/src/parallel.rs	Snapshot	hardware_writes	1
 crates/trames-memory/src/parallel.rs	View	hardware_actors	1
 crates/trames-memory/src/parallel.rs	View	hardware_mode	1
 crates/trames-session/src/lib.rs	RuntimeMetrics	parallel::Metrics	1

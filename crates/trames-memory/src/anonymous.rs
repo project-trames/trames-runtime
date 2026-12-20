@@ -3301,7 +3301,7 @@ mod native_tests {
         let native = Native::new();
         let mut view = m.parallel_view(&mut registry).unwrap();
         view.enable_hardware();
-        let old_version = view.hardware_view_version().0;
+        let old_version = view.hardware_generation();
         unsafe {
             view.export_hardware_range(0x200000, || Ok(native.clone()))
                 .unwrap()
@@ -3342,7 +3342,7 @@ mod native_tests {
         assert_eq!(other.current(), PAGE_SIZE as usize);
         let mut view = m.parallel_view(&mut registry).unwrap();
         view.enable_hardware();
-        assert_ne!(view.hardware_view_version().0, old_version);
+        assert_ne!(view.hardware_generation(), old_version);
         assert!(!view.hardware_ranges_enabled());
         assert!(unsafe {
             view.export_hardware_range(0x200000, || panic!("controlled coarse export"))

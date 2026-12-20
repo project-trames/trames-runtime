@@ -161,13 +161,13 @@ fn later_protection_edit_cannot_mask_cow_on_a_retained_writable_translation() {
         increment(&mut view, WORD),
         SliceOutcome::Syscall { .. }
     ));
-    let before = view.hardware_view_version().0;
+    let before = view.hardware_generation();
     let domain = view.hardware_publication().identity().0;
     // A retained parent has no ordinary fork_epoch rebuild. This CPU still
     // has its writable PTE. A later unrelated delta cannot validate that PTE.
     let child = memory.try_fork().unwrap();
     assert_eq!(child.read_u64(WORD), Ok(1));
-    assert_ne!(before, view.hardware_view_version().0);
+    assert_ne!(before, view.hardware_generation());
     drop(view);
     memory.commit_parallel().unwrap();
     memory.protect(OTHER, PAGE, Permissions::R).unwrap();

@@ -452,6 +452,49 @@ fn unchanged_vm_sync_and_active_lookup_do_not_take_mutation_locks() {
 }
 
 #[test]
+fn persistent_writable_fastmem_renews_once_per_join_without_remapping() {
+    let mut memory = memory(&[0xd4000001]);
+    let mut registry = trames_memory::parallel::Registry::default();
+    Cpu::prepare_hardware_memory(&mut memory, &mut registry).unwrap();
+    let vm = memory.execution_state::<shared::Vm>().unwrap();
+    let arena = vm.arena.as_ref().unwrap();
+    let mut previous = None;
+    for i in 1..=4 {
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        Cpu::prepare_hardware_view(&mut view);
+        let before = memory.revision();
+        vm.sync(&mut view);
+        vm.sync(&mut view);
+        let mut loan = arena.lock().unwrap();
+        assert_eq!(loan.sync_calls, i);
+        if i == 1 {
+            assert!(loan.project(&mut view, 0x20000, true));
+        }
+        let address = loan.base().unwrap() + 0x20000;
+        let now = (
+            view.hardware_generation(),
+            view.fastmem_write_round(),
+            address,
+        );
+        if let Some((generation, round, base)) = previous {
+            assert_eq!(generation, now.0);
+            assert_ne!(round, now.1);
+            assert_eq!(base, now.2);
+        }
+        previous = Some(now);
+        // SAFETY: this is the only executor. The initial writable fastmem
+        // projection remains admitted across data-only joins.
+        unsafe {
+            (address as *mut u8).write_volatile(i as u8);
+        }
+        drop(loan);
+        drop(view);
+        memory.commit_parallel().unwrap();
+        assert!(memory.revision() > before);
+        assert_eq!(memory.read_array::<1>(0x20000), Ok([i as u8]));
+    }
+}
+#[test]
 fn concurrent_sync_rechecks_the_published_version_after_the_mutex() {
     let mut memory = memory(&[0xd4000001]);
     let mut registry = trames_memory::parallel::Registry::default();

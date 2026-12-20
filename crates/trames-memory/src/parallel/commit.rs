@@ -709,15 +709,6 @@ impl Memory {
             hardware_cow: registry.hardware_cow,
             hardware_generation,
             hardware_changes: Default::default(),
-            hardware_writes: AtomicU64::new(0),
-            hardware_private_dirty: core::sync::atomic::AtomicBool::new(false),
-            anonymous_dirty: old
-                .as_ref()
-                .filter(|cache| cache.snapshot.identity == self.identity)
-                .map_or_else(
-                    || Arc::new(core::sync::atomic::AtomicBool::new(false)),
-                    |cache| cache.snapshot.anonymous_dirty.clone(),
-                ),
             dynamic_code: dynamic_code_pages != 0 || anonymous_executable,
             dynamic_code_pages,
             external_code: self.has_external_code,
@@ -797,6 +788,7 @@ impl Memory {
         if let Some(shared) = &self.shared {
             return shared.borrow_mut().commit_parallel_state(retain_dirty);
         }
+        self.publish_private_writes();
         let Some(mut cache) = self.parallel_cache.take() else {
             self.release_layout_publication();
             return Ok(());
@@ -941,26 +933,6 @@ impl Memory {
                 Ok(())
             })
         };
-        // Private RAM already is the coordinator's canonical storage. One
-        // conservative VM generation replaces per-page fake dirty writes.
-        // Guest code stores use architectural IC/DC maintenance; actual host
-        // writers publish their affected range, not a joined code generation.
-        if cache
-            .snapshot
-            .hardware_private_dirty
-            .swap(false, Ordering::Relaxed)
-            | cache
-                .snapshot
-                .anonymous_dirty
-                .swap(false, Ordering::Relaxed)
-        {
-            self.revision = self.revision.wrapping_add(1);
-        }
-        // The joined handoff orders this token; no byte fence is needed.
-        cache
-            .snapshot
-            .hardware_writes
-            .fetch_add(1, Ordering::Relaxed);
         // Frame generations are rebuilt after kernel writes. Keep data-only
         // worker rounds cheap when there was no coordinator mutation.
         cache.source_revision = self.revision;

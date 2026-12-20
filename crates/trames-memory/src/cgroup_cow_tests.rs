@@ -113,15 +113,15 @@ fn retained_paid_cpu_and_hardware_mappings_reenter_cow_admission() {
     held.write_array(BASE, [7]).unwrap(); // prime the paid CPU translation
     held.enable_hardware();
     assert!(held.hardware_page_info(BASE).unwrap().writable);
-    let before = held.hardware_view_version();
+    let before = held.hardware_generation();
     let child = parent.try_fork().unwrap();
     assert_eq!(a.current(), PAGE);
-    assert_ne!(held.hardware_view_version().0, before.0);
+    assert_ne!(held.hardware_generation(), before);
     assert!(matches!(
-        held.hardware_mapping_delta(before.0),
+        held.hardware_mapping_delta(before),
         Err(crate::parallel::HardwareMappingReset::Cow)
     ));
-    assert!(held.hardware_mapping_ranges(before.0).is_none());
+    assert!(held.hardware_mapping_ranges(before).is_none());
     assert!(!held.hardware_page_info(BASE).unwrap().writable);
     assert!(held.hardware_write_frame(BASE).is_err());
     target.set(Some(b.clone()));
@@ -151,9 +151,12 @@ fn failed_fork_does_not_revoke_retained_permissions_or_leak_tentative_leases() {
     registry.use_hardware();
     let mut held = parent.parallel_view(&mut registry).unwrap();
     held.enable_hardware();
-    let before = held.hardware_view_version();
+    let before = (held.hardware_generation(), held.fastmem_write_round());
     assert!(matches!(parent.try_fork(), Err(MemoryError::Limit)));
-    assert_eq!(held.hardware_view_version(), before);
+    assert_eq!(
+        (held.hardware_generation(), held.fastmem_write_round()),
+        before
+    );
     assert!(held.hardware_page_info(BASE).unwrap().writable);
     assert_eq!(parent.resident_bytes(), 2 * PAGE);
     assert_eq!(group.current(), 2 * PAGE);

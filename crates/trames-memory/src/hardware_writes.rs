@@ -344,7 +344,7 @@ impl HardwareWrites {
     }
 
     pub fn publish(&self, memory: &View) -> core::result::Result<(), MemoryError> {
-        memory.mark_hardware_private_writes();
+        memory.mm().mark_private_writes();
         let batch = &self.batch;
         if batch.count != 0 {
             // Keep cross-mm version observers conservative even when the

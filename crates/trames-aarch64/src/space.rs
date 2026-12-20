@@ -103,7 +103,7 @@ impl<V: Transport> SharedSpace<V> {
     }
     fn current(&self, memory: &View) -> bool {
         let publication = memory.hardware_publication().identity();
-        self.version.load(Acquire) == memory.hardware_view_version().0
+        self.version.load(Acquire) == memory.hardware_generation()
             && self.publication[0].load(Relaxed) == publication.0
             && self.publication[1].load(Relaxed) == publication.1
             && self.ranges_enabled.load(Relaxed) == memory.hardware_ranges_enabled()
@@ -168,8 +168,7 @@ impl<V: Transport> SharedSpace<V> {
         self.publication[1].store(publication.1, Relaxed);
         self.ranges_enabled
             .store(memory.hardware_ranges_enabled(), Relaxed);
-        self.version
-            .store(memory.hardware_view_version().0, Release);
+        self.version.store(memory.hardware_generation(), Release);
         finish_sample();
         Ok(())
     }
@@ -194,7 +193,7 @@ impl<V: Transport> SharedSpace<V> {
     }
     pub fn publish(&self, memory: &View) -> Result<(), V::Error> {
         if !self.has_writes.load(Relaxed) {
-            memory.mark_hardware_private_writes();
+            memory.mm().mark_private_writes();
             return Ok(());
         }
         self.writes

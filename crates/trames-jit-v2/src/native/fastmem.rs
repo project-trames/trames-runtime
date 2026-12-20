@@ -170,7 +170,8 @@ impl Arena {
             self.sync_calls += 1;
             self.checked_pages = 0;
         }
-        let (generation, writes) = view.hardware_view_version();
+        let generation = view.hardware_generation();
+        let writes = view.fastmem_write_round();
         let now = Version {
             mm: view.instruction_identity().0,
             generation,

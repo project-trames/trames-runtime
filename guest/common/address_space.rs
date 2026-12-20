@@ -279,7 +279,7 @@ impl Tables {
             root: Pin::new()?,
             writes: HardwareWrites::with_dirty_tracking(),
             admission: view.admission(),
-            version: view.hardware_view_version().0,
+            version: view.hardware_generation(),
             publication: view.hardware_publication(),
         })
     }
@@ -337,7 +337,7 @@ impl Tables {
         }
     }
     fn synchronize(&mut self, view: &View) -> bool {
-        let version = view.hardware_view_version().0;
+        let version = view.hardware_generation();
         if self.version == version && view.hardware_publication_matches(&self.publication) {
             return true;
         }
@@ -559,7 +559,7 @@ impl Active {
         if arch::HARDWARE_DIRTY && !pin.pending.load(Relaxed) {
             pin.pending.store(true, Relaxed);
         }
-        view.mark_hardware_private_writes();
+        view.mm().mark_private_writes();
         space.users.enter(cpu);
         Ok(())
     }
@@ -571,7 +571,7 @@ impl Active {
         resident: &mut Resident,
     ) -> Result<(), MemoryError> {
         let current = |tables: &Tables| {
-            tables.version == view.hardware_view_version().0
+            tables.version == view.hardware_generation()
                 && view.hardware_publication_matches(&tables.publication)
         };
         let slot = space.tables.read_or_wait().map_err(busy(pc))?;

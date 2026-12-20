@@ -698,6 +698,38 @@ mod tests {
     }
 
     #[test]
+    fn private_write_survives_retiring_its_last_execution_cache() {
+        use crate::CpuMemory;
+        for software in [false, true] {
+            let mut memory = crate::Memory::unprojected(1 << 25);
+            memory
+                .map(0x1000, PAGE_SIZE * 512, crate::Permissions::RW)
+                .unwrap();
+            let mut registry = crate::parallel::Registry::default();
+            let mut view = if software {
+                memory.parallel_view(&mut registry).unwrap()
+            } else {
+                writer_view(&mut memory, &mut registry)
+            };
+            let before = memory.revision();
+            view.write_array(0x1000, [93]).unwrap();
+            if !software {
+                view.mm().mark_private_writes();
+            }
+            drop(view);
+            // Opening a userfault descriptor discards execution caches.
+            // The ordinary mm, its canonical RAM and the dirty obligation live on.
+            let _file = memory.userfaultfd(true);
+            assert!(memory.parallel_cache.is_none());
+            memory.commit_parallel().unwrap();
+            assert_eq!(memory.revision(), before.wrapping_add(1));
+            assert_eq!(memory.read_array::<1>(0x1000), Ok([93]));
+            memory.commit_parallel().unwrap();
+            assert_eq!(memory.revision(), before.wrapping_add(1));
+        }
+    }
+
+    #[test]
     fn mm_publication_one_private_generation_survives_replacing_the_snapshot() {
         use crate::CpuMemory;
         let mut memory = crate::Memory::unprojected(1 << 25);
@@ -707,7 +739,7 @@ mod tests {
         let mut registry = crate::parallel::Registry::default();
         let mut view = writer_view(&mut memory, &mut registry);
         view.write_array(0x1000, [94]).unwrap();
-        view.mark_hardware_private_writes();
+        view.mm().mark_private_writes();
         let before = memory.revision();
         drop(view);
         memory.set_cgroup_controlled(true).unwrap();
@@ -2089,7 +2121,7 @@ mod tests {
     }
 
     #[test]
-    fn hardware_view_versions_separate_mapping_and_joined_publication() {
+    fn fastmem_renews_writes_independently_of_mapping_and_backing_identity() {
         use crate::{CpuMemory, Memory, Permissions};
         let mut memory = Memory::default();
         memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
@@ -2097,25 +2129,28 @@ mod tests {
         registry.use_hardware();
         let mut view = memory.parallel_view(&mut registry).unwrap();
         view.enable_hardware();
-        let original = view.hardware_view_version();
+        let original = (view.hardware_generation(), view.fastmem_write_round());
         let publication = view.hardware_publication();
         view.write_array(0x1000, 19u64.to_le_bytes()).unwrap();
-        assert_eq!(view.hardware_view_version(), original);
+        assert_eq!(
+            (view.hardware_generation(), view.fastmem_write_round()),
+            original
+        );
         drop(view);
         memory.commit_parallel().unwrap();
         let view = memory.parallel_view(&mut registry).unwrap();
-        let joined = view.hardware_view_version();
+        let joined = (view.hardware_generation(), view.fastmem_write_round());
         assert!(view.hardware_publication_matches(&publication));
         assert_eq!(joined.0, original.0);
         assert_ne!(joined.1, original.1);
         drop(view);
         memory.write_array(0x1000, 23u64.to_le_bytes()).unwrap();
         let view = memory.parallel_view(&mut registry).unwrap();
-        assert_eq!(view.hardware_view_version().0, original.0);
+        assert_eq!(view.hardware_generation(), original.0);
         drop(view);
         memory.protect(0x1000, PAGE_SIZE, Permissions::R).unwrap();
         let view = memory.parallel_view(&mut registry).unwrap();
-        assert_ne!(view.hardware_view_version().0, original.0);
+        assert_ne!(view.hardware_generation(), original.0);
         assert!(!view.hardware_publication_matches(&publication));
     }
 
@@ -2130,7 +2165,7 @@ mod tests {
         view.enable_hardware();
         view.write_array(0x1000, [1]).unwrap();
         let token = view.hardware_write_frame(0x1000).unwrap();
-        let original = view.hardware_view_version().0;
+        let original = view.hardware_generation();
         assert_eq!(view.hardware_mapping_changes(original).unwrap().count(), 0);
         drop(view);
         memory.commit_parallel().unwrap();
@@ -2182,7 +2217,7 @@ mod tests {
         let mut registry = crate::parallel::Registry::default();
         registry.use_hardware();
         let view = memory.parallel_view(&mut registry).unwrap();
-        let original = view.hardware_view_version().0;
+        let original = view.hardware_generation();
         drop(view);
         let length = 8192 * PAGE_SIZE;
         memory.map(0x100000, length, Permissions::RW).unwrap();
@@ -2321,7 +2356,7 @@ mod tests {
                 .unwrap();
         }
         let original = view.hardware_page_info(0x1000).unwrap();
-        let mapping = view.hardware_view_version().0;
+        let mapping = view.hardware_generation();
         for _ in 0..8 {
             let token = view.hardware_write_frame(0x1000).unwrap();
             assert!(!token.needs_publication());
@@ -2331,7 +2366,7 @@ mod tests {
             view = memory.parallel_view(&mut registry).unwrap();
             view.enable_hardware();
             assert_eq!(view.hardware_page_info(0x1000).unwrap(), original);
-            assert_eq!(view.hardware_view_version().0, mapping);
+            assert_eq!(view.hardware_generation(), mapping);
         }
     }
 
@@ -2345,12 +2380,11 @@ mod tests {
         let software = memory
             .parallel_view(&mut registry)
             .unwrap()
-            .hardware_view_version()
-            .0;
+            .hardware_generation();
         registry.use_hardware();
         memory.prepare_hardware().unwrap();
         let view = memory.parallel_view(&mut registry).unwrap();
-        assert_ne!(view.hardware_view_version().0, software);
+        assert_ne!(view.hardware_generation(), software);
         assert!(view.hardware_mapping_changes(software).is_none());
     }
 

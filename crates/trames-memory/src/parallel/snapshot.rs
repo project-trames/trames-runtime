@@ -592,7 +592,7 @@ impl Memory {
             // All worker writes have been committed. A new bitmap changes no
             // page identity or exclusive-monitor generation.
             debug_assert!(!snapshot.dirty_pages.pending());
-            snapshot.dirty_pages = Arc::new(DirtyPages::new(self.frames.len()));
+            snapshot.dirty_pages = Arc::new(snapshot.dirty_pages.resized(self.frames.len()));
         }
         // Remove the whole changed set before adding it: munmap may have reused
         // a stable root-frame slot at a different virtual address.
@@ -725,7 +725,7 @@ mod tests {
         memory.map(a, PAGE_SIZE, Permissions::RW).unwrap();
         memory.map(b, PAGE_SIZE, Permissions::RW).unwrap();
         let view = memory.parallel_view(&mut registry).unwrap();
-        let old = view.hardware_view_version().0;
+        let old = view.hardware_generation();
         let domain = view.hardware_publication().identity().0;
         let enabled = view.hardware_ranges_enabled();
         assert!(view.has_mapping_in(a, a + PAGE_SIZE));
@@ -763,7 +763,7 @@ mod tests {
             view.hardware_mapping_delta(old),
             Err(super::HardwareMappingReset::HistoryExpired)
         ));
-        let current = view.hardware_view_version().0;
+        let current = view.hardware_generation();
         {
             let edit = observer.0.lock().unwrap();
             assert_eq!(edit.0, current);
@@ -857,7 +857,7 @@ mod tests {
         registry.use_hardware();
         memory.prepare_hardware().unwrap();
         let view = memory.parallel_view(&mut registry).unwrap();
-        let old = view.hardware_view_version().0;
+        let old = view.hardware_generation();
         drop(view);
         for page in (1..8195).step_by(2) {
             memory
@@ -878,7 +878,7 @@ mod tests {
         );
         assert_eq!(refresh, TableRefresh::Expired { since: old });
         let edit = observer.0.lock().unwrap();
-        assert_eq!(edit.0, view.hardware_view_version().0);
+        assert_eq!(edit.0, view.hardware_generation());
         assert!(refresh.needs_check(edit.0));
         assert_eq!(edit.1.len(), 4097);
         for (page, range) in (1..8195).step_by(2).zip(&edit.1) {
@@ -1021,7 +1021,7 @@ mod tests {
                 registry.use_hardware();
             }
             let view = memory.parallel_view(&mut registry).unwrap();
-            let before = view.hardware_view_version();
+            let before = (view.hardware_generation(), view.fastmem_write_round());
             drop(view);
             backing_changed(); // An unrelated resource wrote; these pages did not.
             let view = memory.parallel_view(&mut registry).unwrap();
@@ -1030,7 +1030,10 @@ mod tests {
                 "unchanged anonymous storage must not rebuild 64 native frames"
             );
             if hardware {
-                assert_eq!(view.hardware_view_version(), before);
+                assert_eq!(
+                    (view.hardware_generation(), view.fastmem_write_round()),
+                    before
+                );
             }
             drop(view);
             object.write(0, &[7]).unwrap();
@@ -1044,7 +1047,7 @@ mod tests {
             );
             if hardware {
                 assert_eq!(
-                    view.hardware_view_version(),
+                    (view.hardware_generation(), view.fastmem_write_round()),
                     before,
                     "canonical data writes do not change physical mapping schema"
                 );

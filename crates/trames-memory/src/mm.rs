@@ -9,12 +9,15 @@ use super::{ExecutionState, Memory, MemoryError};
 use alloc::sync::Arc;
 use core::{
     any::Any,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 pub struct Mm {
     pub(super) identity: u64,
     pub(super) ic_epoch: AtomicU64,
+    // Private bytes are already canonical. A change in any actor survives
+    // retirement of that actor and replacement of its translation caches.
+    private_dirty: AtomicBool,
     pub(super) admission: Arc<trames_shared::access::Gate<false>>,
     pub(super) state: Option<Arc<dyn ExecutionState>>,
 }
@@ -24,6 +27,7 @@ impl Mm {
         Self {
             identity,
             ic_epoch: AtomicU64::new(0),
+            private_dirty: AtomicBool::new(false),
             admission: Arc::default(),
             state: None,
         }
@@ -43,6 +47,19 @@ impl Mm {
         })
     }
 
+    /// One dirty indication covers all canonical private pages of this mm.
+    /// Byte accesses retain their own ordering. The existing actor handoff
+    /// orders publication, and readers need not take ownership of a hot line.
+    #[inline]
+    pub fn mark_private_writes(&self) {
+        if !self.private_writes_pending() {
+            self.private_dirty.store(true, Ordering::Relaxed);
+        }
+    }
+    #[inline]
+    pub(super) fn private_writes_pending(&self) -> bool {
+        self.private_dirty.load(Ordering::Relaxed)
+    }
     pub(super) fn invalidate_instructions(&self) {
         self.ic_epoch.fetch_add(1, Ordering::Release);
         if let Some(state) = &self.state {
@@ -52,6 +69,12 @@ impl Mm {
 }
 
 impl Memory {
+    pub(super) fn publish_private_writes(&mut self) {
+        if self.mm.private_writes_pending() && self.mm.private_dirty.swap(false, Ordering::Relaxed)
+        {
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
     pub fn execution_state<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
         if let Some(shared) = &self.shared {
             return shared.borrow().execution_state();

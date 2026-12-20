@@ -559,11 +559,8 @@ impl View {
             len,
             frame.has_backing || self.snapshot.hardware() || self.hardware_mode,
         );
-        if len != 0
-            && frame.root_frame == usize::MAX
-            && !self.snapshot.anonymous_dirty.load(Ordering::Relaxed)
-        {
-            self.snapshot.anonymous_dirty.store(true, Ordering::Relaxed);
+        if len != 0 && frame.root_frame == usize::MAX {
+            self.mm().mark_private_writes();
         }
         if len != 0 && frame.root_frame != usize::MAX {
             self.snapshot
@@ -580,7 +577,7 @@ impl View {
                 .mutable()
                 .is_some_and(|page| !page.has_reservations())
             && if frame.root_frame == usize::MAX {
-                self.snapshot.anonymous_dirty.load(Ordering::Relaxed)
+                self.mm().private_writes_pending()
             } else {
                 self.snapshot.dirty_pages.contains(frame.root_frame)
             }

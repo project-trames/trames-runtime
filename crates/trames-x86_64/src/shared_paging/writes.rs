@@ -70,7 +70,7 @@ impl<P: TablePage + Send + Sync> SharedTables<P> {
     /// versioned pages is deferred to the hardware dirty-bit harvest.
     pub fn publish_writes(&self, memory: &View) -> Result<(), MemoryError> {
         if !self.writers.present.load(Relaxed) {
-            memory.mark_hardware_private_writes();
+            memory.mm().mark_private_writes();
             return Ok(());
         }
         self.writers.bindings.read().publish(memory)

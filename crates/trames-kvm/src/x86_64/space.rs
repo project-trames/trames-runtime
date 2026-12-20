@@ -143,7 +143,7 @@ impl SharedSpace {
         Ok(())
     }
     fn current(&self, memory: &View) -> bool {
-        let version = memory.hardware_view_version().0;
+        let version = memory.hardware_generation();
         let publication = memory.hardware_publication().identity();
         self.ranges_enabled.load(Relaxed) == memory.hardware_ranges_enabled()
             && self.version.load(Acquire) == version
@@ -190,8 +190,7 @@ impl SharedSpace {
         self.publication[1].store(publication.1, Relaxed);
         self.ranges_enabled
             .store(memory.hardware_ranges_enabled(), Relaxed);
-        self.version
-            .store(memory.hardware_view_version().0, Release);
+        self.version.store(memory.hardware_generation(), Release);
         Ok(())
     }
     pub fn publish(&self, memory: &View) -> Result<()> {
