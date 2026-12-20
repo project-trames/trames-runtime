@@ -233,7 +233,6 @@ impl Executor {
                         || vm.control_page(),
                     )
                     .map_err(Self::host)?;
-                chunk.set_version(memory.hardware_mapping_chunk_version(va));
                 memory.mark_hardware_private_writes();
                 return Ok(());
             }
@@ -259,7 +258,6 @@ impl Executor {
                 vm.control_page()
             })
             .map_err(Self::host)?;
-        chunk.set_version(memory.hardware_mapping_chunk_version(va));
         Ok(())
     }
     fn immediate(&mut self, value: u8) {

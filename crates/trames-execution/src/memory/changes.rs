@@ -18,6 +18,28 @@ pub fn merge_ranges(ranges: &mut Vec<Range<u64>>) {
     });
 }
 
+/// The joined table owner's refresh obligation. An expired interval log
+/// permits skipping only installed blocks with no edits since validation.
+/// Independent writers always need a full refresh if exact ranges are lost.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TableRefresh {
+    All,
+    Ranges(Vec<Range<u64>>),
+    Expired { since: u64 },
+}
+impl TableRefresh {
+    pub fn ranges(&self) -> Option<&[Range<u64>]> {
+        match self {
+            Self::Ranges(ranges) => Some(ranges),
+            _ => None,
+        }
+    }
+
+    pub fn needs_check(&self, last_edit: u64) -> bool {
+        !matches!(self, Self::Expired { since } if last_edit <= *since)
+    }
+}
+
 /// A normalized journal, borrowed when the owner already merged the changes.
 pub struct MappingChanges<'a>(Option<Cow<'a, [Range<u64>]>>);
 
@@ -52,6 +74,39 @@ impl<'a> MappingChanges<'a> {
             .collect();
         merge_ranges(&mut result);
         result
+    }
+
+    /// Joined edits usually touch one shard. Probe those blocks directly.
+    /// For edits spanning more than a pass over the shards, the caller visits
+    /// installed blocks instead. The two paths have identical coverage.
+    pub fn direct_blocks(
+        &self,
+        block: u64,
+        limit: usize,
+    ) -> Option<impl Iterator<Item = u64> + '_> {
+        let ranges = self.0.as_deref()?;
+        let mut previous = None;
+        let mut left = limit as u64;
+        for range in ranges {
+            let first = range.start / block;
+            let last = (range.end - 1) / block;
+            left = left.checked_sub(last - first + u64::from(Some(first) != previous))?;
+            previous = Some(last);
+        }
+        let mut last = None;
+        Some(
+            ranges
+                .iter()
+                .flat_map(move |r| r.start / block..=(r.end - 1) / block)
+                .filter(move |&key| last.replace(key) != Some(key)),
+        )
+    }
+
+    pub fn intersects(&self, base: u64, block: u64) -> bool {
+        self.0.as_deref().is_none_or(|ranges| {
+            let i = ranges.partition_point(|r| r.end <= base);
+            ranges.get(i).is_some_and(|r| r.start < base + block)
+        })
     }
 
     /// Return each cached block in this interleaved table shard at most
@@ -98,11 +153,7 @@ impl<'a> MappingChanges<'a> {
                 }
                 return keys;
             }
-            keys.extend(cached.filter(|&key| {
-                let start = key * block;
-                let i = ranges.partition_point(|r| r.end <= start);
-                ranges.get(i).is_some_and(|r| r.start < start + block)
-            }));
+            keys.extend(cached.filter(|&key| self.intersects(key * block, block)));
         } else {
             keys.extend(cached);
         }

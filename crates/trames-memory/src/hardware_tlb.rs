@@ -3,7 +3,38 @@
 //! belong to the same no_std walker registry used by the kernel.
 use alloc::sync::Arc;
 use parking_lot::{Condvar, Mutex, RwLock};
+use trames_execution::memory::changes::MappingChanges;
 use trames_execution::memory::tlb::{Pending, Registration, Registry, TlbInterrupt};
+use trames_shared::collections::HashMap;
+
+/// Only installed Hosted translations need a marker after the exact edit
+/// journal expires. Both table formats interleave block keys by low bits.
+/// Never allocate entries for holes or hold two shards together.
+pub fn visit_table_edits<S, C, const N: usize>(
+    shards: &[Mutex<S>; N],
+    block: u64,
+    ranges: &[core::ops::Range<u64>],
+    chunks: fn(&mut S) -> &mut HashMap<u64, C>,
+    mut visit: impl FnMut(&mut C),
+) {
+    debug_assert!(N.is_power_of_two());
+    let changes = MappingChanges::new(Some(ranges));
+    if let Some(keys) = changes.direct_blocks(block, N) {
+        for key in keys {
+            if let Some(chunk) = chunks(&mut shards[key as usize & (N - 1)].lock()).get_mut(&key) {
+                visit(chunk);
+            }
+        }
+        return;
+    }
+    for shard in shards {
+        for (&key, chunk) in chunks(&mut shard.lock()) {
+            if changes.intersects(key * block, block) {
+                visit(chunk);
+            }
+        }
+    }
+}
 
 struct Inner<I> {
     walkers: RwLock<Registry<I>>,
@@ -97,6 +128,35 @@ mod tests {
     use std::sync::mpsc;
     use trames_execution::run_request::Requests;
     use trames_shared::prelude::*;
+    #[test]
+    fn joined_edits_visit_installed_blocks_once_without_materializing_holes() {
+        const BLOCK: u64 = 1 << 21;
+        let shards: [Mutex<HashMap<u64, u64>>; 4] = core::array::from_fn(|_| Mutex::default());
+        let end = 1u64 << 46;
+        let keys = [0, 1, 3, 4, end / BLOCK - 1];
+        for key in keys {
+            shards[key as usize % 4].lock().insert(key, 0);
+        }
+        let apply = |ranges: &[core::ops::Range<u64>]| {
+            visit_table_edits(&shards, BLOCK, ranges, |s| s, |hits| *hits += 1);
+            assert_eq!(
+                shards.iter().map(|s| s.lock().len()).sum::<usize>(),
+                keys.len()
+            );
+            keys.map(|key| shards[key as usize % 4].lock()[&key])
+        };
+        assert_eq!(apply(&[]), [0; 5]);
+        assert_eq!(
+            apply(&[0..1, 3..5, BLOCK - 1..BLOCK + 1, 2 * BLOCK..3 * BLOCK]),
+            [1, 1, 0, 0, 0]
+        );
+        assert_eq!(apply(&[4 * BLOCK..end, 1..BLOCK]), [2, 1, 0, 1, 1]);
+        assert_eq!(
+            apply(&[2 * BLOCK..3 * BLOCK, 3 * BLOCK..4 * BLOCK]),
+            [2, 1, 1, 1, 1]
+        );
+    }
+
     #[derive(Default)]
     struct Cpu(Requests);
     impl TlbInterrupt for Cpu {

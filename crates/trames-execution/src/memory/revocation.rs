@@ -262,6 +262,11 @@ impl HardwareHistory {
         current: u64,
         cow: u64,
     ) -> Result<impl Iterator<Item = Range<u64>> + Clone + '_, HardwareMappingReset> {
+        // Fork write-protects mappings independently of the interval log.
+        // Even a newer ordinary edit cannot supersede that requirement.
+        if since < cow {
+            return Err(HardwareMappingReset::Cow);
+        }
         let changes = &self.changes;
         let start = if cow > current {
             if since != cow {
@@ -360,6 +365,9 @@ mod tests {
             Err(HardwareMappingReset::Cow)
         ));
         assert_eq!(h.delta(20, 12, 20).unwrap().count(), 0);
+        // A later ordinary change must not hide a fork from an older CPU,
+        // even while its pre-fork journal entry still exists.
+        assert!(matches!(h.delta(8, 24, 20), Err(HardwareMappingReset::Cow)));
         h.record(12, spans(HARDWARE_HISTORY_RANGES + 1));
         assert_eq!(h.range_count(), 0);
         assert!(matches!(

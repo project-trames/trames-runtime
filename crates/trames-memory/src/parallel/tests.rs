@@ -161,7 +161,7 @@ fn cached_hardware_metadata_keeps_live_residency_and_fresh_epoch_permissions() {
     ));
 }
 #[test]
-fn hardware_chunk_cache_does_not_hide_live_additions_or_first_touch_stamps() {
+fn hardware_metadata_sees_live_additions_without_populating_the_page() {
     let mut m = Memory::new(ADDRESS_LIMIT as usize);
     m.map(0x1000000, 512 * PAGE_SIZE, Permissions::RW).unwrap();
     m.prepare_hardware().unwrap();
@@ -170,14 +170,16 @@ fn hardware_chunk_cache_does_not_hide_live_additions_or_first_touch_stamps() {
     let mut view = m.parallel_view(&mut registry).unwrap();
     view.enable_hardware();
     let next = 0x1200000;
-    assert_eq!(view.hardware_mapping_chunk_version(next), None);
+    assert!(!view.has_mapping_in(next, next + PAGE_SIZE));
     m.map_anonymous_live(next, 512 * PAGE_SIZE).unwrap();
-    let fallback = view.hardware_mapping_chunk_version(next).unwrap();
-    view.hardware_page_info(next).unwrap();
-    let reached = view.hardware_mapping_chunk_version(next).unwrap();
-    assert_ne!(fallback, reached);
+    assert!(view.has_mapping_in(next, next + PAGE_SIZE));
+    let reached = view.hardware_page_info(next).unwrap();
     for _ in 0..100 {
-        assert_eq!(view.hardware_mapping_chunk_version(next), Some(reached));
+        assert_eq!(
+            view.hardware_page_info(next).unwrap().storage_id,
+            reached.storage_id
+        );
+        assert!(view.retained_hardware_page(next).is_none());
     }
     assert_eq!(m.resident_bytes(), 0);
 }
@@ -219,7 +221,7 @@ fn hardware_metadata_contention_probe() {
                 assert_eq!(info.storage_id, again.storage_id);
                 assert_eq!(info.permissions, Permissions::RW);
                 assert!(!info.writable);
-                assert!(view.hardware_mapping_chunk_version(address).is_some());
+                assert!(view.has_mapping_in(address, address + PAGE_SIZE));
                 sum += u64::from(info.permissions.read) + u64::from(again.permissions.write);
             }
             sum

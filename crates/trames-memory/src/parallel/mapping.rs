@@ -160,9 +160,6 @@ impl View {
         // affected accessors before acknowledgement; unaffected leases and hot
         // translations remain stable. A history gap revokes the whole scope.
         self.scoped_frames.get_mut().clear();
-        for hint in &self.hardware_chunks {
-            hint.set((u64::MAX, 0));
-        }
         self.cached_tlb_epoch = epoch;
         if let Some(active) = &self.operands {
             active.actor.acknowledge(epoch);

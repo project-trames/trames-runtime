@@ -783,7 +783,6 @@ impl Executor {
                         let mapped = chunk
                             .map_2m(va & !(BLOCK - 1), range, || self.vm.control_page())
                             .map_err(|e| Error::context("ARM block admission", e))?;
-                        chunk.set_version(memory.hardware_mapping_chunk_version(va));
                         memory.mark_hardware_private_writes();
                         return Ok(mapped);
                     }
@@ -809,7 +808,6 @@ impl Executor {
                 let mapped = chunk
                     .map_4k(va, owner, info, || self.vm.control_page())
                     .map_err(|e| Error::context("ARM page admission", e))?;
-                chunk.set_version(memory.hardware_mapping_chunk_version(va));
                 Ok::<_, super::EngineError>(mapped)
             })?;
             match mapped {

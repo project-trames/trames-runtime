@@ -300,9 +300,6 @@ impl Memory {
         // Withdraw the old hardware mappings while export/install is excluded.
         // Their independent strong owners stay in the backend retirement queue.
         let withdrawal = state.invalidate_mappings(ranges);
-        snapshot
-            .anonymous
-            .note_changes(ranges, new_backing_identity());
         // Actual kernel accesses hold their own Arc<Frame>. Hardware
         // translations have an independent withdrawal/acknowledgement.
         // Only software operand rows need a range and retirement journal.

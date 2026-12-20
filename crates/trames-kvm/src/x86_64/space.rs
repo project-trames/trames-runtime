@@ -13,7 +13,6 @@ use std::sync::{
     },
     Arc,
 };
-use trames_execution::GuestAbi;
 use trames_memory::{
     parallel::{Registry, View},
     Memory, MemoryError,
@@ -38,6 +37,9 @@ pub(super) struct SharedSpace {
     tlb: trames_memory::TlbDomain<Interrupt>,
 }
 impl trames_memory::ExecutionState for SharedSpace {
+    fn note_joined_mappings(&self, generation: u64, ranges: &[core::ops::Range<u64>]) {
+        self.tables.note_joined_mappings(generation, ranges);
+    }
     fn invalidate_instructions(&self) { /* amd64 coherent instruction fetch */
     }
     fn harvest_hardware_writes(&self, mark: &mut dyn FnMut(u64)) {
@@ -158,14 +160,16 @@ impl SharedSpace {
             return Ok(());
         }
         let since = self.version.load(Relaxed);
-        let mut changes = memory.hardware_sync_ranges(since, self.publication[0].load(Relaxed));
-        if self.ranges_enabled.load(Relaxed) != memory.hardware_ranges_enabled() {
-            changes =
-                Some(std::iter::once(0..trames_execution::X86_64Abi::ADDRESS_LIMIT).collect());
-        }
+        let refresh = memory.hardware_table_refresh(
+            self,
+            since,
+            self.publication[0].load(Relaxed),
+            self.ranges_enabled.load(Relaxed),
+        );
+        let changes = refresh.ranges();
         let _stats = self
             .tables
-            .sync_changes(memory, changes.as_deref(), || self.vm.control_page())
+            .sync_changes(memory, &refresh, || self.vm.control_page())
             .map_err(|e| Error(e.to_string()))?;
         #[cfg(test)]
         {
@@ -173,7 +177,7 @@ impl SharedSpace {
             self.inspections[1].fetch_add(_stats.chunks, Relaxed);
         }
         self.tables
-            .refresh_writes(memory, changes.as_deref())
+            .refresh_writes(memory, changes)
             .map_err(|e| Error(e.to_string()))?;
         // Mapping/cow/schema edits are still behind Runtime's original joined
         // boundary. No old execution View can run. Every CPU compares the new

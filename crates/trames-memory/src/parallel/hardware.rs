@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Hardware aliases retain the same region, atomic and dirty-byte protocol.
 use super::*;
+use trames_execution::memory::changes::TableRefresh;
 
 /// One resolved fault. Publish write membership before exposing the new leaf.
 pub struct HardwareAdmission {
@@ -228,12 +229,46 @@ impl View {
         since: u64,
         publication_domain: u64,
     ) -> Option<Vec<core::ops::Range<u64>>> {
+        self.joined_ranges(since, publication_domain).ok()
+    }
+
+    fn joined_ranges(
+        &self,
+        since: u64,
+        publication_domain: u64,
+    ) -> Result<Vec<core::ops::Range<u64>>, HardwareMappingReset> {
         if since == u64::MAX || publication_domain != self.snapshot.hardware_publication.0 {
-            return None;
+            return Err(HardwareMappingReset::Snapshot);
         }
-        let mut ranges: Vec<_> = self.hardware_mapping_ranges(since)?.collect();
+        let mut ranges: Vec<_> = self.hardware_mapping_delta(since)?.collect();
         super::snapshot::merge_ranges(&mut ranges);
-        Some(ranges)
+        Ok(ranges)
+    }
+
+    /// Only the installed execution state receives joined edits. A replaced
+    /// root, a different observer, COW or a change of block eligibility
+    /// cannot rely on that table's local edit history.
+    pub fn hardware_table_refresh<T: crate::ExecutionState>(
+        &self,
+        owner: &T,
+        since: u64,
+        publication_domain: u64,
+        ranges_enabled: bool,
+    ) -> TableRefresh {
+        if ranges_enabled != self.hardware_ranges_enabled()
+            || !self.mm().uses_execution_state(owner)
+        {
+            return TableRefresh::All;
+        }
+        match self.joined_ranges(since, publication_domain) {
+            Ok(ranges) => TableRefresh::Ranges(ranges),
+            Err(HardwareMappingReset::HistoryExpired | HardwareMappingReset::OversizedChange)
+                if since < self.snapshot.hardware_generation =>
+            {
+                TableRefresh::Expired { since }
+            }
+            Err(_) => TableRefresh::All,
+        }
     }
     /// Same journal lookup with a reason for full revalidation. Backends can
     /// attribute an existing fallback without another scan or guest query.
@@ -248,40 +283,22 @@ impl View {
             self.snapshot.account.cow_epoch(),
         )
     }
-    /// Persistent metadata stamp for the 2MiB chunk containing `address`.
-    /// Unlike the bounded interval journal this survives arbitrarily many joined
-    /// updates. None means no mapped page in the chunk. Full snapshot replacement
-    /// changes every live stamp; removed chunks retain no tombstone or RAM owner.
-    /// This is an invalidation hint only; page permissions/storage still come
-    /// from hardware_page_info. No guest byte is loaded, allocated or charged.
-    pub fn hardware_mapping_chunk_version(&self, address: u64) -> Option<u64> {
-        self.mapping_chunk_version(address)
-            .map(|version| version.max(self.snapshot.account.cow_epoch()))
+    /// Test a table span without constructing the whole first contiguous run.
+    /// No bytes are populated, charged, or exported.
+    pub fn has_mapping_in(&self, start: u64, end: u64) -> bool {
+        start < end
+            && (self
+                .snapshot
+                .anonymous
+                .next_mapped_range(start, end)
+                .is_some()
+                || self
+                    .snapshot
+                    .entries((start & !(PAGE_SIZE - 1))..end)
+                    .next()
+                    .is_some())
     }
-    pub(super) fn mapping_chunk_version(&self, address: u64) -> Option<u64> {
-        let chunk = address / crate::HARDWARE_MAPPING_CHUNK_SIZE;
-        if let Some(&version) = self.snapshot.hardware_chunks.get(&chunk) {
-            return Some(version);
-        }
-        let cache = &self.hardware_chunks[(chunk & 15) as usize];
-        let (key, version) = cache.get();
-        if key == chunk {
-            return Some(version);
-        }
-        if let Some(version) = self.snapshot.anonymous.chunk_version(chunk) {
-            // Existing stamps are immutable while this View lives. First-touch
-            // inserts only other entries; joined changes create fresh Views.
-            // Never cache absence or the pre-materialization fallback stamp.
-            cache.set((chunk, version));
-            return Some(version);
-        }
-        let start = chunk * crate::HARDWARE_MAPPING_CHUNK_SIZE;
-        self.snapshot
-            .anonymous
-            .next_mapped_range(start, start + crate::HARDWARE_MAPPING_CHUNK_SIZE)
-            .is_some()
-            .then_some(self.snapshot.hardware_generation)
-    }
+
     pub(super) fn cached_hardware_frame(&self, address: u64) -> Option<&Frame> {
         if !self.hardware_mode {
             return None;

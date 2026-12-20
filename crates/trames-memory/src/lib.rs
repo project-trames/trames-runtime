@@ -35,7 +35,7 @@ pub use hardware::{HardwarePageInfo, HardwarePublication, HardwareWriteFrame};
 #[cfg(not(target_os = "none"))]
 mod hardware_tlb;
 #[cfg(not(target_os = "none"))]
-pub use hardware_tlb::{TlbDomain, TlbLease};
+pub use hardware_tlb::{visit_table_edits, TlbDomain, TlbLease};
 pub use trames_execution::memory::tlb::{
     Pending as TlbPending, Registry as TlbRegistry, TlbInterrupt,
 };
@@ -156,7 +156,7 @@ pub use trames_shared::memory::MapCount;
 pub use user_copy::{CopiedInput, CopiedOutput};
 
 pub const PAGE_SIZE: u64 = 4096;
-/// Coarse metadata versioning for hardware translation caches, not RAM allocation.
+/// Extent of a contiguous hardware block or large page.
 pub const HARDWARE_MAPPING_CHUNK_SIZE: u64 = 512 * PAGE_SIZE;
 pub const ADDRESS_LIMIT: u64 = 1 << 48;
 /// No lower resident quota unless the embedding explicitly supplies one.
@@ -366,6 +366,10 @@ pub trait ExecutionState: core::any::Any + Send + Sync {
     /// pages for backends using HardwareWrites::with_dirty_tracking. They
     /// must also arrange invalidation before any processor re-enters.
     fn harvest_hardware_writes(&self, _mark: &mut dyn FnMut(u64)) {}
+    /// Notify the owner of a joined mapping edit before journal eviction.
+    /// Only installed translations may need a durable invalidation marker.
+    /// A live edit already goes through invalidate_mappings and acknowledgement.
+    fn note_joined_mappings(&self, _generation: u64, _ranges: &[core::ops::Range<u64>]) {}
     /// Release cached pins of evicted pages after all execution views of
     /// this mm have returned and committed. No live mapping edit or remote
     /// wait is permitted here. Other backends revalidate via the journal.

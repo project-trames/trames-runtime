@@ -21,7 +21,6 @@ pub(crate) struct Anonymous {
     frame_generation: AtomicU64,
     pending_enabled: core::sync::atomic::AtomicBool,
     pending_frames: Catalog<Table<Weak<Frame>>>,
-    chunks: Catalog<Table<u64>>,
     mmu: mmu::Pool,
     space: u64,
     pub(super) report: crate::MemoryReport,
@@ -162,7 +161,6 @@ impl Anonymous {
             frame_generation: AtomicU64::new(0),
             pending_enabled: core::sync::atomic::AtomicBool::new(false),
             pending_frames: Default::default(),
-            chunks: Catalog::default(),
         }
     }
     // Unique joined cache. Surviving users of older generations keep
@@ -212,48 +210,7 @@ impl Anonymous {
         {
             return Ok(None);
         }
-        let result = r.template.store.export_range(base, len, allocate)?;
-        if result.is_some() {
-            self.ensure_chunk(base);
-        }
-        Ok(result)
-    }
-    fn ensure_chunk(&self, base: u64) {
-        let key = base / crate::HARDWARE_MAPPING_CHUNK_SIZE;
-        if self.chunks.inspect(|chunks| chunks.contains_key(&key)) {
-            return;
-        }
-        let version = new_backing_identity();
-        self.chunks.edit(|chunks| {
-            if !chunks.contains_key(&key) {
-                chunks.insert(key, version);
-            }
-        });
-    }
-    pub(super) fn chunk_version(&self, chunk: u64) -> Option<u64> {
-        self.chunks.inspect(|chunks| chunks.get(&chunk).copied())
-    }
-    pub(super) fn note_changes(&self, ranges: &[core::ops::Range<u64>], generation: u64) {
-        if self.chunks.inspect(Table::is_empty) {
-            return;
-        }
-        let live = self.mappings.read().ranges.clone();
-        self.chunks.edit(|chunks| {
-            for range in ranges {
-                let first = range.start / crate::HARDWARE_MAPPING_CHUNK_SIZE;
-                let last = (range.end - 1) / crate::HARDWARE_MAPPING_CHUNK_SIZE;
-                let keys: Vec<_> = chunks.range(first..=last).map(|(&key, _)| key).collect();
-                for key in keys {
-                    let start = key * crate::HARDWARE_MAPPING_CHUNK_SIZE;
-                    let end = start + crate::HARDWARE_MAPPING_CHUNK_SIZE;
-                    if spans(&live, start, end).next().is_some() {
-                        chunks.insert(key, generation);
-                    } else {
-                        chunks.remove(&key);
-                    }
-                }
-            }
-        });
+        r.template.store.export_range(base, len, allocate)
     }
     // The current Snapshot is unique before removing Frames. Cold/full rebuilds
     // create fresh frame caches, so other View generations never hold these
@@ -313,17 +270,10 @@ impl Anonymous {
     }
     pub(super) fn retained(&self, mm: &Mm, address: u64) -> Option<Physical> {
         let _scope = mm.admission.enter()?;
-        let page = Physical::existing(address, &self.range(address)?)?;
-        if self.hardware {
-            self.ensure_chunk(address);
-        }
-        Some(page)
+        Physical::existing(address, &self.range(address)?)
     }
     pub(super) fn existing(&self, mm: &Mm, base: u64) -> Option<Physical> {
         let _scope = mm.admission.try_read()?;
-        if self.hardware {
-            self.chunk_version(base / crate::HARDWARE_MAPPING_CHUNK_SIZE)?;
-        }
         Physical::existing(base, &self.range(base)?)
     }
     pub(super) fn validate_write(&self, mm: &Mm, base: u64, id: u64) -> Result<(), MemoryError> {
@@ -377,9 +327,6 @@ impl Anonymous {
                     let Some(page) = Physical::existing(address, range) else {
                         return false;
                     };
-                    if self.hardware {
-                        self.ensure_chunk(address);
-                    }
                     page
                 };
                 if !visit(address, page) {
@@ -451,9 +398,6 @@ impl Anonymous {
     }
 
     fn resident(&self, r: &Range, base: u64) -> Arc<Resident> {
-        if self.hardware {
-            self.ensure_chunk(base);
-        }
         r.template.store.get_with_slot(base, || {
             let windows = crate::acceleration::fast_paths() || {
                 #[cfg(feature = "native-code")]

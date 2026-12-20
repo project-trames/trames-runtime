@@ -98,14 +98,12 @@ crates/trames-memory/src/parallel.rs	Registry	hardware	1
 crates/trames-memory/src/parallel.rs	Registry	hardware_cow	1
 crates/trames-memory/src/parallel.rs	Snapshot	hardware	1
 crates/trames-memory/src/parallel.rs	Snapshot	hardware_changes	1
-crates/trames-memory/src/parallel.rs	Snapshot	hardware_chunks	1
 crates/trames-memory/src/parallel.rs	Snapshot	hardware_cow	1
 crates/trames-memory/src/parallel.rs	Snapshot	hardware_generation	1
 crates/trames-memory/src/parallel.rs	Snapshot	hardware_private_dirty	1
 crates/trames-memory/src/parallel.rs	Snapshot	hardware_publication	1
 crates/trames-memory/src/parallel.rs	Snapshot	hardware_writes	1
 crates/trames-memory/src/parallel.rs	View	hardware_actors	1
-crates/trames-memory/src/parallel.rs	View	hardware_chunks	1
 crates/trames-memory/src/parallel.rs	View	hardware_mode	1
 crates/trames-session/src/lib.rs	RuntimeMetrics	parallel::Metrics	1
 crates/trames-session/src/process.rs	Kernel	commit_retired_parallel	1
@@ -222,7 +220,6 @@ crates/trames-whpx/src/windows/engine.rs	ExecutionMemory	parallel::View	3
 crates/trames-whpx/src/windows/engine.rs	ExecutionMemory::deref	parallel::View	1
 crates/trames-whpx/src/windows/engine.rs	ExecutionMemory::deref_mut	parallel::View	1
 crates/trames-whpx/src/windows/engine.rs	Executor::bind_page	parallel::HardwareAdmission	1
-crates/trames-whpx/src/windows/engine.rs	Executor::bind_page	parallel::View	1
 crates/trames-whpx/src/windows/engine.rs	Executor::install_page	admit_hardware_page	1
 crates/trames-whpx/src/windows/engine.rs	Executor::install_page	parallel::HardwareAdmission	2
 crates/trames-whpx/src/windows/engine.rs	Executor::install_page	parallel::View	1

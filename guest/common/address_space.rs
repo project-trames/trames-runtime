@@ -511,7 +511,7 @@ impl Active {
 
     pub(super) fn matches(&self, view: &View, resident: &Resident) -> bool {
         !self.space.users.stale(self.cpu)
-            && view.mm().uses_execution_state(&self.space)
+            && view.mm().uses_execution_state(self.space.as_ref())
             && resident.matches(view)
     }
 

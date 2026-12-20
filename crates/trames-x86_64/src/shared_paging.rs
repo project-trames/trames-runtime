@@ -20,6 +20,7 @@ use std::{
         Arc,
     },
 };
+use trames_execution::memory::changes::TableRefresh;
 use trames_execution::{GuestAbi, X86_64Abi};
 use trames_memory::parallel::HardwareAdmission;
 use trames_memory::{parallel::View, Access, HardwarePageInfo, HardwareRange, HardwareStorage};
@@ -94,7 +95,9 @@ enum Mapping<P> {
     },
 }
 struct Chunk<P> {
-    version: Option<u64>,
+    // Last joined edit affecting this installed block. Faults never clear it.
+    // It remains valid even if a later step of reconciliation fails.
+    last_edit: u64,
     directory: Arc<P>,
     mapping: Option<Mapping<P>>,
 }
@@ -220,6 +223,15 @@ impl<P: TablePage + Send + Sync> SharedTables<P> {
         }
         *synced_version = version;
         true
+    }
+    pub fn note_joined_mappings(&self, generation: u64, ranges: &[Range<u64>]) {
+        trames_memory::visit_table_edits(
+            &self.shards,
+            BLOCK_SIZE,
+            ranges,
+            |shard| &mut shard.chunks,
+            |chunk| chunk.last_edit = generation,
+        );
     }
     pub fn lock(&self, va: u64) -> ChunkGuard<'_, P> {
         let key = va >> 21;
@@ -434,9 +446,10 @@ impl<P: TablePage + Send + Sync> SharedTables<P> {
     pub fn sync_changes<E>(
         &self,
         memory: &View,
-        changes: Option<&[Range<u64>]>,
+        refresh: &TableRefresh,
         mut alloc: impl FnMut() -> Result<P, E>,
     ) -> Result<SyncStats, MapError<E>> {
+        let changes = refresh.ranges();
         let delta = trames_execution::memory::changes::MappingChanges::new(changes);
         let mut stats = SyncStats::default();
         for (shard_index, mutex) in self.shards.iter().enumerate() {
@@ -454,8 +467,10 @@ impl<P: TablePage + Send + Sync> SharedTables<P> {
                 if chunk.mapping.is_none() {
                     continue;
                 }
-                let current_version = memory.hardware_mapping_chunk_version(base);
-                if current_version.is_none() {
+                if !refresh.needs_check(chunk.last_edit) {
+                    continue;
+                }
+                if !memory.has_mapping_in(base, base + BLOCK_SIZE) {
                     let count = match chunk.mapping.as_ref().unwrap() {
                         Mapping::Large { .. } => 512,
                         Mapping::Small { count, .. } => usize::from(*count),
@@ -467,9 +482,6 @@ impl<P: TablePage + Send + Sync> SharedTables<P> {
                     shard.chunks.remove(&key);
                     continue;
                 }
-                if changes.is_none() && chunk.version == current_version {
-                    continue;
-                }
                 stats.chunks += 1;
                 if let Some(Mapping::Large { owner, .. }) = &chunk.mapping {
                     if owner.is_live()
@@ -477,7 +489,6 @@ impl<P: TablePage + Send + Sync> SharedTables<P> {
                             .hardware_block_range(base)
                             .is_some_and(|current| Arc::ptr_eq(owner, &current))
                     {
-                        chunk.version = current_version;
                         continue;
                     }
                     let whole = delta.covers(base, BLOCK_SIZE);
@@ -556,8 +567,6 @@ impl<P: TablePage + Send + Sync> SharedTables<P> {
                     self.retire([Retired::Mapping(chunk.mapping.take().unwrap())]);
                     stats.retired += 1;
                     shard.chunks.remove(&key);
-                } else {
-                    chunk.version = current_version;
                 }
             }
         }
@@ -624,12 +633,6 @@ impl<P: TablePage + Send + Sync> ChunkGuard<'_, P> {
             }
         }
     }
-    /// Only after the caller has reconciled this frozen View's other leaves.
-    pub fn set_version(&mut self, version: Option<u64>) {
-        if let Some(chunk) = self.shard.chunks.get_mut(&self.key) {
-            chunk.version = version;
-        }
-    }
     pub fn satisfies(&self, va: u64, access: Access) -> bool {
         assert_eq!(va >> 21, self.key);
         let Some(chunk) = self.shard.chunks.get(&self.key) else {
@@ -658,7 +661,7 @@ impl<P: TablePage + Send + Sync> ChunkGuard<'_, P> {
             self.shard.chunks.insert(
                 self.key,
                 Chunk {
-                    version: None,
+                    last_edit: 0,
                     directory,
                     mapping: None,
                 },
@@ -1534,7 +1537,9 @@ mod tests {
         memory.prepare_hardware().unwrap();
         let mut view = memory.parallel_view(&mut registry).unwrap();
         view.enable_hardware();
-        let stats = tables.sync_changes(&view, None, || pool.page()).unwrap();
+        let stats = tables
+            .sync_changes(&view, &TableRefresh::All, || pool.page())
+            .unwrap();
         assert_eq!(stats.examined, 32);
         assert_eq!(tables.mapped_pages(), 32);
         assert!(tables.lock(BLOCK_SIZE).satisfies(BLOCK_SIZE, Access::Read));

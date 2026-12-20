@@ -684,17 +684,6 @@ impl Memory {
         }
         let dynamic_code_pages = frames.iter().filter(|frame| frame.dynamic_code).count();
         let hardware_generation = new_backing_identity();
-        let mut hardware_chunks = BTreeMap::new();
-        if registry.hardware {
-            let mut last = None;
-            for &address in source.keys() {
-                let chunk = address / crate::HARDWARE_MAPPING_CHUNK_SIZE;
-                if last != Some(chunk) {
-                    hardware_chunks.insert(chunk, hardware_generation);
-                    last = Some(chunk);
-                }
-            }
-        }
         let anonymous = anonymous::Anonymous::freeze(
             self,
             registry.code_epoch.clone(),
@@ -717,7 +706,6 @@ impl Memory {
             hardware: registry.hardware,
             hardware_cow: registry.hardware_cow,
             hardware_generation,
-            hardware_chunks,
             hardware_changes: Default::default(),
             hardware_writes: AtomicU64::new(0),
             hardware_private_dirty: core::sync::atomic::AtomicBool::new(false),

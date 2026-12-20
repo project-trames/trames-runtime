@@ -10,7 +10,6 @@ use std::sync::{
     Arc,
 };
 
-use trames_execution::{Aarch64Abi, GuestAbi};
 use trames_memory::{
     parallel::{Registry, View},
     ExecutionState, HardwareStorage, HardwareWriteFrame, HardwareWrites, Memory, MemoryError,
@@ -120,23 +119,26 @@ impl<V: Transport> SharedSpace<V> {
         }
         let finish_sample = V::begin_sync();
         let since = self.version();
-        let mut changes = memory.hardware_sync_ranges(since, self.publication[0].load(Relaxed));
-        if self.ranges_enabled.load(Relaxed) != memory.hardware_ranges_enabled() {
-            changes = Some(std::iter::once(0..Aarch64Abi::ADDRESS_LIMIT).collect());
-        }
+        let refresh = memory.hardware_table_refresh(
+            self,
+            since,
+            self.publication[0].load(Relaxed),
+            self.ranges_enabled.load(Relaxed),
+        );
+        let changes = refresh.ranges();
         let stats = self
             .tables
-            .synchronize(memory, changes.as_deref(), || self.vm.allocate_table())
+            .synchronize(memory, &refresh, || self.vm.allocate_table())
             .map_err(|_| V::failure("ARM shared table preparation"))?;
         for owner in &stats.code {
             self.vm.publish_executable(owner.as_ref())?;
         }
         // Drop any extra storage owners before TLB retirement. No write
         // lock may span a table shard lookup (faults take the reverse order).
-        let addresses = self.writes.read().refresh_addresses(changes.as_deref());
+        let addresses = self.writes.read().refresh_addresses(changes);
         V::observe(
             &self.metrics,
-            changes.as_ref().map(Vec::len),
+            changes.map(<[_]>::len),
             &stats,
             addresses.len(),
         );
@@ -205,6 +207,9 @@ impl<V: Transport> SharedSpace<V> {
     }
 }
 impl<V: Transport> ExecutionState for SharedSpace<V> {
+    fn note_joined_mappings(&self, generation: u64, ranges: &[core::ops::Range<u64>]) {
+        self.tables.note_joined_mappings(generation, ranges);
+    }
     fn invalidate_instructions(&self) {
         // Actual host code producers publish their bounded range through
         // HardwareStorage::publish_host_write. Guest stores use native IC/DC.

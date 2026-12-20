@@ -114,11 +114,13 @@ fn retained_paid_cpu_and_hardware_mappings_reenter_cow_admission() {
     held.enable_hardware();
     assert!(held.hardware_page_info(BASE).unwrap().writable);
     let before = held.hardware_view_version();
-    let chunk = held.hardware_mapping_chunk_version(BASE).unwrap();
     let child = parent.try_fork().unwrap();
     assert_eq!(a.current(), PAGE);
     assert_ne!(held.hardware_view_version().0, before.0);
-    assert_ne!(held.hardware_mapping_chunk_version(BASE), Some(chunk));
+    assert!(matches!(
+        held.hardware_mapping_delta(before.0),
+        Err(crate::parallel::HardwareMappingReset::Cow)
+    ));
     assert!(held.hardware_mapping_ranges(before.0).is_none());
     assert!(!held.hardware_page_info(BASE).unwrap().writable);
     assert!(held.hardware_write_frame(BASE).is_err());

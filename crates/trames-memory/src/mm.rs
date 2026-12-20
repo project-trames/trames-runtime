@@ -34,13 +34,12 @@ impl Mm {
         state.downcast().ok()
     }
 
-    #[cfg(target_os = "none")]
-    pub fn uses_execution_state<T: Any + Send + Sync>(&self, state: &Arc<T>) -> bool {
+    pub fn uses_execution_state<T: Any + Send + Sync>(&self, state: &T) -> bool {
         self.state.as_deref().is_some_and(|current| {
             let current: &dyn Any = current;
             current
                 .downcast_ref::<T>()
-                .is_some_and(|domain| core::ptr::eq(domain, &**state))
+                .is_some_and(|domain| core::ptr::eq(domain, state))
         })
     }
 

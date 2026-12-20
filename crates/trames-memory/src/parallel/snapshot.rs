@@ -294,52 +294,16 @@ impl Snapshot {
             .range(range)
             .filter_map(|(&base, &root)| self.frames.get(root).map(|frame| (base, frame)))
     }
-    fn note_anonymous_changes(&mut self, mut ranges: Vec<core::ops::Range<u64>>) {
-        if !self.hardware || ranges.is_empty() {
-            return;
-        }
-        merge_ranges(&mut ranges);
-        let merged = ranges;
-        let before = self.hardware_generation;
-        self.hardware_generation = new_backing_identity();
-        // Allocate stamps only for explicit chunks. An unvisited anonymous
-        // chunk uses this range generation on demand. All exported hardware
-        // leaves are adopted into explicit descriptors at joined checkpoints.
-        for range in &merged {
-            let first = range.start / crate::HARDWARE_MAPPING_CHUNK_SIZE;
-            let last = (range.end - 1) / crate::HARDWARE_MAPPING_CHUNK_SIZE;
-            for (_, stamp) in self.hardware_chunks.range_mut(first..=last) {
-                *stamp = self.hardware_generation;
-            }
-        }
-        self.anonymous
-            .note_changes(&merged, self.hardware_generation);
-        self.hardware_changes.record(before, merged);
-    }
     fn note_hardware_changes(
         &mut self,
+        mm: &Mm,
         addresses: impl Iterator<Item = u64>,
         mut ranges: Vec<core::ops::Range<u64>>,
     ) {
         if !self.hardware {
             return;
         }
-        let mut last_chunk = None;
         for address in addresses {
-            let chunk = address / crate::HARDWARE_MAPPING_CHUNK_SIZE;
-            if last_chunk != Some(chunk) {
-                let start = chunk * crate::HARDWARE_MAPPING_CHUNK_SIZE;
-                if self
-                    .entries(start..start + crate::HARDWARE_MAPPING_CHUNK_SIZE)
-                    .next()
-                    .is_some()
-                {
-                    self.hardware_chunks.entry(chunk).or_insert(0);
-                } else {
-                    self.hardware_chunks.remove(&chunk);
-                }
-                last_chunk = Some(chunk);
-            }
             // The page journal is ordered. Coalesce adjacent edits before
             // mixing them with the (potentially unordered) anonymous ranges.
             if let Some(last) = ranges.last_mut().filter(|r| r.end == address) {
@@ -348,7 +312,16 @@ impl Snapshot {
                 ranges.push(address..address + PAGE_SIZE);
             }
         }
-        self.note_anonymous_changes(ranges);
+        if ranges.is_empty() {
+            return;
+        }
+        merge_ranges(&mut ranges);
+        let before = self.hardware_generation;
+        self.hardware_generation = new_backing_identity();
+        if let Some(owner) = &mm.state {
+            owner.note_joined_mappings(self.hardware_generation, &ranges);
+        }
+        self.hardware_changes.record(before, ranges);
     }
     fn publication_membership_changed(&mut self) {
         match self.hardware_publication.1.checked_add(1) {
@@ -481,7 +454,7 @@ impl Memory {
         for base in retired.iter() {
             drop(snapshot.remove_frame(*base));
         }
-        snapshot.note_hardware_changes(retired.iter().copied(), Vec::new());
+        snapshot.note_hardware_changes(&self.mm, retired.iter().copied(), Vec::new());
         snapshot.refresh_mmu(retired.iter().copied());
         snapshot.dynamic_code = snapshot.dynamic_code_pages != 0 || self.anonymous.executable();
         // Keep source_revision/parallel_mappings unchanged. The next normal
@@ -698,6 +671,7 @@ impl Memory {
             self.parallel_anonymous_dirty = false;
         }
         snapshot.note_hardware_changes(
+            &self.mm,
             mmu_changed.iter().copied(),
             core::mem::take(&mut self.parallel_anonymous_changes),
         );
@@ -738,9 +712,25 @@ mod tests {
         assert_eq!(ranges, [4..16, 20..32]);
     }
 
+    use trames_execution::memory::changes::TableRefresh;
+
+    #[derive(Default)]
+    struct Observer(std::sync::Mutex<(u64, Vec<core::ops::Range<u64>>)>);
+    impl crate::ExecutionState for Observer {
+        fn invalidate_instructions(&self) {}
+        fn note_joined_mappings(&self, generation: u64, ranges: &[core::ops::Range<u64>]) {
+            let mut last = self.0.lock().unwrap();
+            assert!(generation > last.0);
+            *last = (generation, ranges.to_vec());
+        }
+    }
+
     #[test]
-    fn hardware_chunk_versions_survive_journal_expiry_without_retaining_holes() {
+    fn only_the_installed_table_receives_joined_edits_and_can_skip_unchanged_blocks() {
         let mut memory = Memory::default();
+        let observer = memory
+            .get_or_init_execution_state(|| Ok(Arc::new(Observer::default())))
+            .unwrap();
         let mut registry = Registry::default();
         registry.use_hardware();
         memory.prepare_hardware().unwrap();
@@ -750,8 +740,11 @@ mod tests {
         memory.map(b, PAGE_SIZE, Permissions::RW).unwrap();
         let view = memory.parallel_view(&mut registry).unwrap();
         let old = view.hardware_view_version().0;
-        let unchanged = view.hardware_mapping_chunk_version(a).unwrap();
-        let changed = view.hardware_mapping_chunk_version(b).unwrap();
+        let domain = view.hardware_publication().identity().0;
+        let enabled = view.hardware_ranges_enabled();
+        assert!(view.has_mapping_in(a, a + PAGE_SIZE));
+        assert!(view.has_mapping_in(b, b + PAGE_SIZE));
+        assert!(!view.has_mapping_in(a + PAGE_SIZE, b));
         drop(view);
         for i in 0..HARDWARE_HISTORY_ENTRIES + 8 {
             memory
@@ -784,13 +777,44 @@ mod tests {
             view.hardware_mapping_delta(old),
             Err(super::HardwareMappingReset::HistoryExpired)
         ));
-        assert_eq!(view.hardware_mapping_chunk_version(a), Some(unchanged));
-        assert_ne!(view.hardware_mapping_chunk_version(b), Some(changed));
+        let current = view.hardware_view_version().0;
+        {
+            let edit = observer.0.lock().unwrap();
+            assert_eq!(edit.0, current);
+            assert_eq!(
+                edit.1.as_slice(),
+                core::slice::from_ref(&(b..b + PAGE_SIZE))
+            );
+        }
+        let refresh = view.hardware_table_refresh(&*observer, old, domain, enabled);
+        assert_eq!(refresh, TableRefresh::Expired { since: old });
+        assert!(refresh.needs_check(current));
+        assert!(!refresh.needs_check(old));
+        assert_eq!(
+            view.hardware_table_refresh(&Observer::default(), old, domain, enabled),
+            TableRefresh::All
+        );
+        assert_eq!(
+            view.hardware_table_refresh(&*observer, old, domain, !enabled),
+            TableRefresh::All
+        );
+        assert_eq!(
+            view.hardware_table_refresh(&*observer, u64::MAX, domain, enabled),
+            TableRefresh::All
+        );
+        assert_eq!(
+            view.hardware_table_refresh(&*observer, current, domain, enabled),
+            TableRefresh::Ranges(Vec::new())
+        );
         drop(view);
         memory.unmap(b, PAGE_SIZE).unwrap();
         let view = memory.parallel_view(&mut registry).unwrap();
-        assert_eq!(view.hardware_mapping_chunk_version(b), None);
-        assert_eq!(view.snapshot.hardware_chunks.len(), 1);
+        assert!(!view.has_mapping_in(b, b + PAGE_SIZE));
+        assert!(view.has_mapping_in(a, a + PAGE_SIZE));
+        assert_eq!(
+            view.hardware_table_refresh(&*observer, current, domain, enabled),
+            TableRefresh::Ranges(core::iter::once(b..b + PAGE_SIZE).collect())
+        );
         drop(view);
         // Check both lazy hardware VMAs and explicit descriptors. Neither
         // leaves a tombstone after unmap, even beyond journal capacity.
@@ -802,41 +826,47 @@ mod tests {
                     memory.materialize_descriptors(address, PAGE_SIZE as usize);
                 }
                 let view = memory.parallel_view(&mut registry).unwrap();
-                let version = view.hardware_mapping_chunk_version(address).unwrap();
-                assert_ne!(version, changed);
-                assert_eq!(
-                    view.snapshot.hardware_chunks.len(),
-                    1 + usize::from(explicit)
-                );
+                assert!(view.has_mapping_in(address, address + PAGE_SIZE));
+                assert!(!view.has_mapping_in(
+                    address + PAGE_SIZE,
+                    address + crate::HARDWARE_MAPPING_CHUNK_SIZE
+                ));
                 assert_eq!(view.snapshot.explicit(address).is_some(), explicit);
-                assert_eq!(view.hardware_mapping_chunk_version(a), Some(unchanged));
+                assert!(view.has_mapping_in(a, a + PAGE_SIZE));
                 drop(view);
                 memory.unmap(address, PAGE_SIZE).unwrap();
                 let view = memory.parallel_view(&mut registry).unwrap();
-                assert_eq!(view.snapshot.hardware_chunks.len(), 1);
-                assert_eq!(view.hardware_mapping_chunk_version(address), None);
+                assert!(!view.has_mapping_in(address, address + PAGE_SIZE));
+                assert!(view.snapshot.explicit(address).is_none());
                 drop(view);
             }
         }
-        // A replacement snapshot has no shared history; even steady chunks get
-        // fresh stamps, so an executor cannot mistake it for its previous schema.
+        // Replacement has no shared history even for unchanged addresses.
         let mut replacement = Registry::default();
         replacement.use_hardware();
         let view = memory.parallel_view(&mut replacement).unwrap();
-        assert_ne!(view.hardware_mapping_chunk_version(a), Some(unchanged));
+        assert_ne!(view.hardware_publication().identity().0, domain);
+        assert_eq!(
+            view.hardware_table_refresh(&*observer, old, domain, enabled),
+            TableRefresh::All
+        );
+        assert!(view.has_mapping_in(a, a + PAGE_SIZE));
         assert_eq!(memory.resident_bytes(), 0);
     }
 
     #[test]
-    fn hardware_chunk_stamps_cover_interval_overflow_and_stay_absent_in_software_views() {
+    fn joined_table_observes_an_oversized_edit_before_history_discards_it() {
         let mut memory = Memory::default();
+        let observer = memory
+            .get_or_init_execution_state(|| Ok(Arc::new(Observer::default())))
+            .unwrap();
         let mut registry = Registry::default();
         memory
             .map(PAGE_SIZE, 8194 * PAGE_SIZE, Permissions::RW)
             .unwrap();
         memory.materialize_descriptors(PAGE_SIZE, 8194 * PAGE_SIZE as usize);
         let view = memory.parallel_view(&mut registry).unwrap();
-        assert!(view.snapshot.hardware_chunks.is_empty());
+        assert_eq!(observer.0.lock().unwrap().0, 0);
         drop(view);
         registry.use_hardware();
         memory.prepare_hardware().unwrap();
@@ -854,13 +884,20 @@ mod tests {
             view.hardware_mapping_delta(old),
             Err(super::HardwareMappingReset::OversizedChange)
         ));
-        for chunk in 0..17 {
-            assert_eq!(
-                view.hardware_mapping_chunk_version(chunk * crate::HARDWARE_MAPPING_CHUNK_SIZE),
-                Some(view.hardware_view_version().0)
-            );
+        let refresh = view.hardware_table_refresh(
+            &*observer,
+            old,
+            view.hardware_publication().identity().0,
+            view.hardware_ranges_enabled(),
+        );
+        assert_eq!(refresh, TableRefresh::Expired { since: old });
+        let edit = observer.0.lock().unwrap();
+        assert_eq!(edit.0, view.hardware_view_version().0);
+        assert!(refresh.needs_check(edit.0));
+        assert_eq!(edit.1.len(), 4097);
+        for (page, range) in (1..8195).step_by(2).zip(&edit.1) {
+            assert_eq!(*range, page * PAGE_SIZE..(page + 1) * PAGE_SIZE);
         }
-        assert_eq!(view.snapshot.hardware_chunks.len(), 17);
         assert_eq!(memory.resident_bytes(), 0);
     }
 

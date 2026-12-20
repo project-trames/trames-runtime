@@ -531,7 +531,6 @@ pub(super) struct Snapshot {
     hardware: bool,
     hardware_cow: bool,
     hardware_generation: u64,
-    hardware_chunks: BTreeMap<u64, u64>,
     hardware_changes: trames_execution::memory::revocation::HardwareHistory,
     hardware_writes: AtomicU64,
     hardware_private_dirty: core::sync::atomic::AtomicBool,
@@ -700,7 +699,6 @@ pub struct View {
     nodes: vma_policy::NodePolicies,
     publication: Option<Arc<layout::Publication>>,
     cached_tlb_epoch: u64,
-    hardware_chunks: [Cell<(u64, u64)>; 16],
     // Cold borrowed metadata survives row collisions until the mutable scope
     // boundary. Hot rows own their exact anonymous Frames, not the whole mm.
     scoped_frames: core::cell::RefCell<trames_shared::collections::HashMap<Pin, Arc<Frame>>>,
@@ -779,7 +777,6 @@ impl View {
             nodes,
             publication,
             cached_tlb_epoch,
-            hardware_chunks: core::array::from_fn(|_| Cell::new((u64::MAX, 0))),
             private_mode: PrivateMode::Guarded,
             hardware_mode: false,
             operands,

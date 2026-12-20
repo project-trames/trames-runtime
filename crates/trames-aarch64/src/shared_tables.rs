@@ -19,6 +19,7 @@ use std::{
         Arc,
     },
 };
+use trames_execution::memory::changes::TableRefresh;
 use trames_execution::{Aarch64Abi, GuestAbi};
 use trames_memory::{parallel::View, Access, HardwarePageInfo, HardwareRange, HardwareStorage};
 pub const PAGE: u64 = 4096;
@@ -155,7 +156,9 @@ impl<P: TablePage> Mapping<P> {
 struct Chunk<P> {
     directory: Arc<P>,
     mapping: Option<Mapping<P>>,
-    version: Option<u64>,
+    // Last joined edit affecting this installed block. Faults never clear it.
+    // It remains valid even if a later step of reconciliation fails.
+    last_edit: u64,
     barrier: u64,
     published: bool,
 }
@@ -245,6 +248,15 @@ impl<P: TablePage> Tables<P> {
     }
     pub fn completed(&self) -> u64 {
         self.completed.load(Ordering::Acquire)
+    }
+    pub fn note_joined_mappings(&self, generation: u64, ranges: &[Range<u64>]) {
+        trames_memory::visit_table_edits(
+            &self.shards,
+            BLOCK,
+            ranges,
+            |shard| &mut shard.chunks,
+            |chunk| chunk.last_edit = generation,
+        );
     }
     pub fn lock(&self, va: u64) -> Guard<'_, P> {
         let key = va >> 21;
@@ -390,9 +402,10 @@ impl<P: TablePage> Tables<P> {
     pub fn synchronize<E>(
         &self,
         memory: &View,
-        changes: Option<&[Range<u64>]>,
+        refresh: &TableRefresh,
         mut alloc: impl FnMut() -> Result<P, E>,
     ) -> Result<SyncStats, Error<E>> {
+        let changes = refresh.ranges();
         let delta = trames_execution::memory::changes::MappingChanges::new(changes);
         let mut stats = SyncStats::default();
         for (index, mutex) in self.shards.iter().enumerate() {
@@ -404,8 +417,7 @@ impl<P: TablePage> Tables<P> {
             for key in keys {
                 let base = key * BLOCK;
                 let chunk = shard.chunks.get_mut(&key).unwrap();
-                let current = memory.hardware_mapping_chunk_version(base);
-                if changes.is_none() && current.is_some() && chunk.version == current {
+                if !refresh.needs_check(chunk.last_edit) {
                     continue;
                 }
                 stats.chunks += 1;
@@ -417,7 +429,6 @@ impl<P: TablePage> Tables<P> {
                                 .hardware_block_range(base)
                                 .is_some_and(|p| Arc::ptr_eq(owner, &p))
                         {
-                            chunk.version = current;
                             continue;
                         }
                         if !owner.is_live() || delta.covers(base, BLOCK) {
@@ -463,9 +474,6 @@ impl<P: TablePage> Tables<P> {
                 };
                 for r in removed {
                     stats.changed += guard.withdraw(r, &mut alloc)?.0;
-                }
-                if let Some(chunk) = guard.shard.chunks.get_mut(&key) {
-                    chunk.version = current;
                 }
                 shard = guard.shard;
             }
@@ -605,18 +613,13 @@ impl<P: TablePage> Guard<'_, P> {
                 Chunk {
                     directory,
                     mapping: None,
-                    version: None,
+                    last_edit: 0,
                     barrier: 0,
                     published: false,
                 },
             );
         }
         Ok(self.shard.chunks.get_mut(&self.key).unwrap())
-    }
-    pub fn set_version(&mut self, version: Option<u64>) {
-        if let Some(c) = self.shard.chunks.get_mut(&self.key) {
-            c.version = version;
-        }
     }
     pub fn map_4k<E>(
         &mut self,
@@ -1271,7 +1274,9 @@ mod tests {
         memory.prepare_hardware().unwrap();
         let mut view = memory.parallel_view(&mut registry).unwrap();
         view.enable_hardware();
-        let stats = t.synchronize(&view, None, || p.page()).unwrap();
+        let stats = t
+            .synchronize(&view, &TableRefresh::All, || p.page())
+            .unwrap();
         assert_eq!(stats.code.len(), 1);
         assert_eq!(stats.code[0].pointer(), pointer);
         let generation = t
