@@ -246,6 +246,7 @@ impl Completion {
 }
 
 pub struct Connection {
+    pub(super) native: Published<Arc<dyn super::NativeFilesystem>>,
     queue: Mutex<Queue>,
     changed: Arc<Readiness>,
     max_write: core::sync::atomic::AtomicUsize,
@@ -430,6 +431,7 @@ impl Connection {
             options: Default::default(),
             minor: Default::default(),
             attr_version: core::sync::atomic::AtomicU64::new(1),
+            native: Published::new(),
             mounted: Published::new(),
         })
     }
@@ -567,6 +569,23 @@ impl Connection {
             .map(|resource| (Arc::downgrade(self), caller, resource)),
             changed: Arc::default(),
         });
+        if let Some(native) = self.native.get() {
+            drop(q);
+            let result = native.request(opcode, node, body).and_then(|reply| {
+                if ReplySize::for_request(opcode, body).accepts(reply.len()) {
+                    Ok(reply)
+                } else {
+                    Err(Errno(5))
+                }
+            });
+            completion.finish(result);
+            return Ok(Request {
+                attr_version,
+                id,
+                connection: self.clone(),
+                completion,
+            });
+        }
         q.requests.insert(
             id,
             Entry {
@@ -618,6 +637,14 @@ impl Connection {
         body: &[u8],
         flushing: Option<Arc<File>>,
     ) {
+        if let Some(native) = self.native.get() {
+            if native.request(opcode, node, body) == Err(Errno(38)) {
+                if let Some(file) = flushing {
+                    file.disable_flush();
+                }
+            }
+            return;
+        }
         let mut q = self.queue.lock().unwrap();
         if q.phase == Phase::Aborted {
             return;

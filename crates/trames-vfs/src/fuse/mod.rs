@@ -11,7 +11,7 @@ pub(crate) use mount::Leaf;
 pub(super) use mount::ParentStep;
 pub(crate) use mount::PathRetry;
 pub(crate) use mount::{
-    option_fd, prepare, AttributeChange, Directory, File, Metadata, Mounted, PathOperation,
+    AttributeChange, Directory, File, Metadata, Mounted, PathOperation, option_fd, prepare,
 };
 pub(crate) use mount::{NamespaceAction, NamespaceTarget, PathPlan, PendingNamespace, XattrCall};
 mod control;
@@ -25,9 +25,50 @@ struct Daemon {
     connection: Arc<Connection>,
     mounted: alloc::sync::Weak<Mounted>,
 }
+/// Trusted, in-process implementation of the Linux FUSE operations. Called on
+/// the submitting thread, without the transport queue locked. No device or
+/// guest file descriptor is handed to the backend.
+pub trait NativeFilesystem: Send + Sync {
+    fn request(&self, opcode: u32, node: u64, body: &[u8]) -> core::result::Result<Vec<u8>, Errno>;
+}
+
+impl Vfs {
+    /// Attach before starting guest tasks. The mount owns its backend until
+    /// the last reference disappears, independent of the temporary device.
+    pub fn mount_native(
+        &mut self,
+        target: &[u8],
+        readonly: bool,
+        backend: Arc<dyn NativeFilesystem>,
+    ) -> Result<()> {
+        let fd = self.open_at(AT_FDCWD, b"/dev/fuse", 2, 0)?;
+        let result = (|| {
+            let device = self.fuse_device(fd)?.ok_or(Errno(19))?;
+            let opts = alloc::format!("fd={fd},rootmode=40755,user_id=0,group_id=0,allow_other");
+            let flags =
+                mounts::MS_NODEV | mounts::MS_NOSUID | if readonly { mounts::MS_RDONLY } else { 0 };
+            self.mount(None, target, Some(b"fuse"), flags, Some(opts.as_bytes()))?;
+            let connection = device.connection()?;
+            let init = connection.read(8192)?;
+            let mut reply = [0u8; 80];
+            reply[..4].copy_from_slice(&80u32.to_le_bytes());
+            reply[8..16].copy_from_slice(&init[8..16]);
+            reply[16..20].copy_from_slice(&7u32.to_le_bytes());
+            reply[20..24].copy_from_slice(&31u32.to_le_bytes());
+            reply[36..40].copy_from_slice(&131072u32.to_le_bytes());
+            connection.write(&reply)?;
+            connection.native.set(backend).map_err(|_| Errno(16))
+        })();
+        self.close(fd)?;
+        result
+    }
+}
+
 impl Drop for Daemon {
     fn drop(&mut self) {
-        self.connection.abort();
+        if self.connection.native.get().is_none() {
+            self.connection.abort();
+        }
     }
 }
 pub struct Device {

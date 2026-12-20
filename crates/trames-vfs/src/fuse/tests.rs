@@ -843,3 +843,34 @@ fn negotiated_large_io_keeps_short_results_and_position() {
     let bytes = finish(read).unwrap().into_bytes().unwrap();
     assert!(bytes.len() == 8193 && bytes.iter().all(|x| *x == 11));
 }
+
+#[test]
+fn native_mount_closes_device_and_dispatches_without_a_daemon() {
+    struct Native;
+    impl NativeFilesystem for Native {
+        fn request(&self, op: u32, node: u64, body: &[u8]) -> Result<Vec<u8>> {
+            assert_eq!(node, 1);
+            match op {
+                1 => {
+                    assert_eq!(body, b"absent\0");
+                    Err(Errno(2))
+                }
+                3 => Ok(vec![0; 103]), // short attribute reply
+                _ => Err(Errno(38)),
+            }
+        }
+    }
+    let mut v = Vfs::default();
+    v.set_runtime_info(1, RuntimeInfo::default());
+    v.mkdir_at(AT_FDCWD, b"/mnt", 0o755).unwrap();
+    v.mount_native(b"/mnt", true, Arc::new(Native)).unwrap();
+    let fd = v.open_at(AT_FDCWD, b"/dev/fuse", 2, 0).unwrap();
+    assert_eq!(fd, 3);
+    v.close(fd).unwrap();
+    let fs = v.mount_location(b"/mnt", true).unwrap().mount.unwrap();
+    let c = &fs.fs.fuse.as_ref().unwrap().connection;
+    let lookup = c.request(1, 1, Caller::default(), b"absent\0").unwrap();
+    assert_eq!(lookup.take(), Some(Err(Errno(2))));
+    let attr = c.request(3, 1, Caller::default(), &[0; 16]).unwrap();
+    assert_eq!(attr.take(), Some(Err(Errno(5))));
+}
