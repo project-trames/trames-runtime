@@ -92,6 +92,38 @@ impl MemoryReport {
     }
 }
 
+/// A short-lived reference to the actual page. No frame row, software
+/// operand entry or per-CPU pin is needed to install a hardware translation.
+pub(super) struct Physical {
+    pub base: u64,
+    pub permissions: Permissions,
+    pub code_revision: u64,
+    pub resident: Arc<Resident>,
+}
+impl Physical {
+    pub(super) fn new(base: u64, range: &Range, resident: Arc<Resident>) -> Self {
+        let page = &range.template.page;
+        Self {
+            base,
+            permissions: page.permissions,
+            code_revision: page.instruction_revision,
+            resident,
+        }
+    }
+    // Only return an already published page. Never instantiate a native
+    // extent, trigger a provider or allocate a descriptor for speculation.
+    pub(super) fn existing(base: u64, range: &Range) -> Option<Self> {
+        if range.template.page.backing.is_some() {
+            return None;
+        }
+        let resident = range.template.store.lookup(base)?;
+        resident
+            .charge
+            .resident()
+            .then(|| Self::new(base, range, resident))
+    }
+}
+
 pub(super) struct Resident {
     pub bytes: Arc<SharedPage>,
     pub charge: Arc<Charge>,
@@ -696,8 +728,8 @@ impl Mappings {
     pub(super) fn read(&self) -> impl core::ops::Deref<Target = Roots> + '_ {
         self.roots.read()
     }
-    pub(super) fn lookup(&self, address: u64) -> Option<(u64, Range)> {
-        covering(&self.read().ranges, address).map(|(a, r)| (a, r.clone()))
+    pub(super) fn lookup(&self, address: u64) -> Option<Range> {
+        covering(&self.read().ranges, address).map(|(_, r)| r.clone())
     }
     pub(super) fn resolve(
         &self,
@@ -717,7 +749,7 @@ impl Mappings {
     }
 }
 
-fn covering(ranges: &Index<Range>, address: u64) -> Option<(u64, &Range)> {
+pub(super) fn covering(ranges: &Index<Range>, address: u64) -> Option<(u64, &Range)> {
     ranges
         .range(..=address)
         .next_back()

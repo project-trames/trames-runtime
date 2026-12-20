@@ -670,32 +670,10 @@ impl Memory {
                 can_refault,
                 registry,
             )?;
-            let adoption = snapshot.hardware
-                && snapshot.anonymous.cached(base).is_some_and(|old| {
-                    old.permissions == frame.permissions
-                        && old.hardware_track_writes == frame.hardware_track_writes
-                        && old.root_frame == frame.root_frame
-                        && match (&old.hardware_write_epoch, &frame.hardware_write_epoch) {
-                            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                            (None, None) => true,
-                            _ => false,
-                        }
-                        && old.code_revision == frame.code_revision
-                        && old.bytes.identity == frame.bytes.identity
-                        && old.error == frame.error
-                        && old.backing_version.load(Ordering::Relaxed)
-                            == frame.backing_version.load(Ordering::Relaxed)
-                });
-            if adoption {
-                let chunk = base / crate::HARDWARE_MAPPING_CHUNK_SIZE;
-                let stamp = snapshot
-                    .anonymous
-                    .chunk_version(chunk)
-                    .unwrap_or(snapshot.hardware_generation);
-                snapshot.hardware_chunks.entry(chunk).or_insert(stamp);
-            } else {
-                mmu_changed.push(base);
-            }
+            // Materialization changes the address's authority to an explicit
+            // slot. An anonymous token has no slot and can never identify it,
+            // even if both mappings refer to the same physical bytes.
+            mmu_changed.push(base);
             snapshot.insert_frame(frame, page.backing.as_ref(), shared_futex_page_key(page));
         }
         if self.parallel_anonymous_dirty || !anonymous_changes.is_empty() {

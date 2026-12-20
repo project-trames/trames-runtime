@@ -408,11 +408,25 @@ impl View {
                 self.install_translation(entry);
                 return Ok(frame);
             }
-            if let Some(policy) = &self.stack_limits {
-                return Err(self.snapshot.anonymous.report.stack_fault(address, policy));
-            }
-            return Err(MemoryError::Unmapped(address));
+            return Err(self.missing_access(address));
         };
+        self.explicit_access(index, address, access)
+    }
+
+    pub(super) fn missing_access(&self, address: u64) -> MemoryError {
+        match &self.stack_limits {
+            Some(policy) => self.snapshot.anonymous.report.stack_fault(address, policy),
+            None => MemoryError::Unmapped(address),
+        }
+    }
+
+    pub(super) fn explicit_access(
+        &self,
+        index: usize,
+        address: u64,
+        access: Access,
+    ) -> Result<&Frame, MemoryError> {
+        let base = address & !(PAGE_SIZE - 1);
         let frame = &self.snapshot.frames[index];
         if !frame.permissions.allows(access) {
             return Err(MemoryError::Permission { address, access });

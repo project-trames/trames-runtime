@@ -41,7 +41,7 @@ python3 tests/abi/guest/session_sparse.py --kernel "$before" --kernel "$after" -
 - Mac 共享组件 111 项通过。内存 542 项通过、6 忽略。首轮新增断言将相邻同权限、不同后备误计成两段权限区间，改为分别核对区间、后备和新旧根的地址权限，单项复验通过。Linux ARM 内存 554 通过、6 忽略。覆盖 3000 次根据成功调用独立推演的布局、1024 次随机预留与清除、额度失败、旧代读取、fork、跨范围保护、回收和重用。
 - Mac 解释器 2+4、Linux ABI 18、Session 5，Linux ARM JIT 1+21，Hosted HVF 11、ARM KVM 27+1、amd64 KVM 10+2、WHPX 14 项通过。远端临时工作目录已清理。沿用 [前批工具和环境](common-kernel-vma-20261221.md#回放与边界)。
 - 独立六份产品特性图与执行边界核对通过，Runtime 226、HVF 25、WHPX 34 处显式旧依赖。无新增，三处 `--native-mm-clean` 仍拒绝。尚需从硬件生产构建移除冻结视图。
-- [双 ABI 正式和诊断入口](common-kernel-native-mm-20261220.md)完成指令检查，HVF、KVM、WHPX 各 17 项正式与 30 项诊断，合计 141/141。覆盖同 mm 和跨 mm、fork、共享写、权限、重用、移动和并发撤销。写入候选分别为 12,423、38,095、38,095，均标记 532。映射探针均为 7 次修改、0 次 kick。
+- [双 ABI 正式和诊断入口](common-kernel-native-mm-20261220.md)完成指令检查，HVF、KVM、WHPX 各 17 项正式与 30 项诊断，合计 141/141。覆盖同 mm 和跨 mm、fork、共享写、权限、重用、移动和并发撤销。写入候选分别为 12,423、38,095、38,095，均标记 532。writes 内部映射计数均为 7 次修改、0 次 kick。独立 mappings 为 131 次修改，依次为 0、31、31 次 kick，见 [R2z 复核](common-kernel-physical-faults-20261221.md#回放和构建)。
 
 | 构建 | SHA-256 |
 |---|---|

@@ -1049,12 +1049,17 @@ fn next_mapped_range_skips_reservations_and_holes_but_sees_live_commits() {
 fn hardware_fault_admission_preserves_fault_byte_before_storage() {
     let mut memory = Memory::default();
     memory.map(0x1000, PAGE_SIZE, Permissions::R).unwrap();
+    memory.reserve(0x3000, PAGE_SIZE, false).unwrap();
+    memory.map(0x4000, PAGE_SIZE * 512, Permissions::R).unwrap();
     memory.prepare_hardware().unwrap();
     let mut registry = Registry::default();
     registry.use_hardware();
     let mut view = memory.parallel_view(&mut registry).unwrap();
     view.enable_hardware();
     for (addr, access) in [
+        (0x3fee, Access::Read),
+        (0x4fff, Access::Execute),
+        (0x5011, Access::Write),
         (0x1fff, Access::Write),
         (0x1fea, Access::Execute),
         (0x2801, Access::Read),

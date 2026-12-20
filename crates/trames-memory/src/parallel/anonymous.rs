@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Per-execution frame cache over the original mm's immutable VMA root.
+//! Anonymous access to the original mm. Only software users need frame rows.
 //! Splits and merges do not duplicate the cache or create another range tree.
 use super::*;
-use crate::anonymous::{spans, Layout, Mappings, Range, Shards};
+use crate::anonymous::{spans, Layout, Mappings, Physical, Range, Resident, Shards};
 use trames_shared::{intervals::Index as Table, state::Catalog};
 
 fn shard(base: u64) -> usize {
@@ -301,11 +301,8 @@ impl Anonymous {
             }
         }
     }
-    fn range_entry(&self, address: u64) -> Option<(u64, Range)> {
-        self.mappings.lookup(address)
-    }
     fn range(&self, address: u64) -> Option<Range> {
-        self.range_entry(address).map(|(_, r)| r)
+        self.mappings.lookup(address)
     }
     pub(super) fn next_mapped_range(&self, start: u64, end: u64) -> Option<core::ops::Range<u64>> {
         let roots = self.mappings.read();
@@ -314,31 +311,39 @@ impl Anonymous {
             .map(|(base, r)| base.max(start)..r.end.min(end));
         next
     }
-    pub(super) fn retained(&self, mm: &Mm, address: u64) -> Option<Arc<Frame>> {
-        let range = self.range(address)?;
-        self.retained_in(mm, &range, address)
-    }
-    fn retained_in(&self, mm: &Mm, range: &Range, address: u64) -> Option<Arc<Frame>> {
-        if let Some(frame) = self.cached(address) {
-            return Some(frame);
-        }
-        let resident = range.template.store.lookup(address)?;
-        if !resident.charge.resident() || resident.bytes.retained_hardware().is_none() {
-            return None;
-        }
+    pub(super) fn retained(&self, mm: &Mm, address: u64) -> Option<Physical> {
         let _scope = mm.admission.enter()?;
-        let current = self.range(address)?;
-        if !Arc::ptr_eq(&range.template.store, &current.template.store)
-            || range.template.page.permissions != current.template.page.permissions
-            || range.template.page.instruction_revision
-                != current.template.page.instruction_revision
-        {
-            return None;
+        let page = Physical::existing(address, &self.range(address)?)?;
+        if self.hardware {
+            self.ensure_chunk(address);
         }
-        self.get_in(&current, address, None).ok().flatten()
+        Some(page)
     }
-    /// Visit one direction with one range lookup per contiguous anonymous span.
-    /// The retained frame cache releases its shard lock before calling the visitor.
+    pub(super) fn existing(&self, mm: &Mm, base: u64) -> Option<Physical> {
+        let _scope = mm.admission.try_read()?;
+        if self.hardware {
+            self.chunk_version(base / crate::HARDWARE_MAPPING_CHUNK_SIZE)?;
+        }
+        Physical::existing(base, &self.range(base)?)
+    }
+    pub(super) fn validate_write(&self, mm: &Mm, base: u64, id: u64) -> Result<(), MemoryError> {
+        let _scope = mm
+            .admission
+            .enter()
+            .ok_or_else(|| PageWait::resource(mm.admission.clone()).fault(base))?;
+        let page = self
+            .range(base)
+            .and_then(|r| Physical::existing(base, &r))
+            .ok_or(MemoryError::InvalidRange)?;
+        if !page.permissions.write || page.resident.bytes.identity != id {
+            return Err(MemoryError::InvalidRange);
+        }
+        Ok(())
+    }
+
+    /// Visit one direction with one lookup per span. Keep the immutable
+    /// source handles across callbacks, never the publication lock. Stop on
+    /// an intervening edit before supplying any further page.
     pub(super) fn retained_neighbors(
         &self,
         mm: &Mm,
@@ -346,11 +351,12 @@ impl Anonymous {
         mut end: u64,
         back: bool,
         permissions: Permissions,
-        visit: &mut impl FnMut(u64, Arc<Frame>) -> bool,
+        visit: &mut impl FnMut(u64, Physical) -> bool,
     ) -> bool {
         while start < end {
             let address = if back { end - PAGE_SIZE } else { start };
-            let Some((base, range)) = self.range_entry(address) else {
+            let ranges = self.mappings.read().ranges.clone();
+            let Some((base, range)) = crate::anonymous::covering(&ranges, address) else {
                 return false;
             };
             if range.template.page.permissions != permissions {
@@ -361,10 +367,22 @@ impl Anonymous {
             let mut at = if back { hi } else { lo };
             while if back { at > lo } else { at < hi } {
                 let address = if back { at - PAGE_SIZE } else { at };
-                let Some(frame) = self.retained_in(mm, &range, address) else {
-                    return false;
+                let page = {
+                    let Some(_scope) = mm.admission.enter() else {
+                        return false;
+                    };
+                    if !self.mappings.read().ranges.shares_root(&ranges) {
+                        return false;
+                    }
+                    let Some(page) = Physical::existing(address, range) else {
+                        return false;
+                    };
+                    if self.hardware {
+                        self.ensure_chunk(address);
+                    }
+                    page
                 };
-                if !visit(address, frame) {
+                if !visit(address, page) {
                     return false;
                 }
                 at = if back { address } else { address + PAGE_SIZE };
@@ -377,6 +395,7 @@ impl Anonymous {
         }
         true
     }
+    #[cfg(test)]
     pub(super) fn cached(&self, address: u64) -> Option<Arc<Frame>> {
         self.pages
             .get(shard(address))?
@@ -388,39 +407,38 @@ impl Anonymous {
         address: u64,
         access: Access,
     ) -> Result<Option<Arc<Frame>>, MemoryError> {
-        self.get_inner(mm, address, Some(access))
+        self.resolve(mm, address, Some(access), |r, base| {
+            self.software_frame(r, base)
+        })
     }
-    pub(crate) fn metadata(
-        &self,
-        mm: &Mm,
-        address: u64,
-    ) -> Result<Option<Arc<Frame>>, MemoryError> {
-        self.get_inner(mm, address, None)
-    }
-    fn get_inner(
+
+    pub(super) fn physical(
         &self,
         mm: &Mm,
         address: u64,
         access: Option<Access>,
-    ) -> Result<Option<Arc<Frame>>, MemoryError> {
+    ) -> Result<Option<Physical>, MemoryError> {
+        self.resolve(mm, address, access, |r, base| {
+            Physical::new(base, r, self.resident(r, base))
+        })
+    }
+
+    fn resolve<T>(
+        &self,
+        mm: &Mm,
+        address: u64,
+        access: Option<Access>,
+        acquire: impl FnOnce(&Range, u64) -> T,
+    ) -> Result<Option<T>, MemoryError> {
         let _scope = mm
             .admission
             .enter()
             .ok_or_else(|| PageWait::resource(mm.admission.clone()).fault(address))?;
         // Retain the stable range under admission, but release the index
         // read guard before a cold provider, allocation or callback.
-        match self.mappings.resolve(address, access)? {
-            Some(range) => self.get_in(&range, address, access),
-            None => Ok(None),
-        }
-    }
-    fn get_in(
-        &self,
-        r: &Range,
-        address: u64,
-        access: Option<Access>,
-    ) -> Result<Option<Arc<Frame>>, MemoryError> {
-        let base = address & !(PAGE_SIZE - 1);
+        let Some(r) = self.mappings.resolve(address, access)? else {
+            return Ok(None);
+        };
         if let Some(access) = access {
             if !r.template.page.permissions.allows(access) {
                 return Err(MemoryError::Permission { address, access });
@@ -429,14 +447,14 @@ impl Anonymous {
         if r.template.page.backing.is_some() {
             return Err(self.report.demand(address, r.template.page.mapping));
         }
-        let pages = self.pages.open(shard(base));
-        if let Some(frame) = pages.inspect(|pages| pages.get(&base).cloned()) {
-            return Ok(Some(frame));
-        }
+        Ok(Some(acquire(&r, address & !(PAGE_SIZE - 1))))
+    }
+
+    fn resident(&self, r: &Range, base: u64) -> Arc<Resident> {
         if self.hardware {
             self.ensure_chunk(base);
         }
-        let resident = r.template.store.get_with_slot(base, || {
+        r.template.store.get_with_slot(base, || {
             let windows = crate::acceleration::fast_paths() || {
                 #[cfg(feature = "native-code")]
                 {
@@ -452,7 +470,15 @@ impl Anonymous {
             (!self.hardware && windows && !r.template.page.permissions.execute)
                 .then(|| self.mmu.slot(self.space, base))
                 .flatten()
-        });
+        })
+    }
+
+    fn software_frame(&self, r: &Range, base: u64) -> Arc<Frame> {
+        let pages = self.pages.open(shard(base));
+        if let Some(frame) = pages.inspect(|pages| pages.get(&base).cloned()) {
+            return frame;
+        }
+        let resident = self.resident(r, base);
         // This store is private to the VM: fork adopts reached pages and
         // gives unreached child ranges a new store. Existing coordinator
         // wrappers/pins retain another Arc and stay guarded. Registering a
@@ -511,7 +537,7 @@ impl Anonymous {
             pages.insert(base, frame.clone());
             None
         }) {
-            return Ok(Some(winner));
+            return winner;
         }
         // Only the installing worker records a candidate. Backend admission
         // requires all workers to be idle, including this publisher.
@@ -523,7 +549,7 @@ impl Anonymous {
                 pending.insert(pending.len() as u64, Arc::downgrade(&frame));
             });
         }
-        Ok(Some(frame))
+        frame
     }
 }
 impl Snapshot {

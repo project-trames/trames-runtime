@@ -2185,6 +2185,197 @@ mod tests {
         }
     }
     #[test]
+    fn competing_sparse_faults_share_storage_and_leave_failed_neighbors_cold() {
+        use crate::{Access, Memory, MemoryError, Permissions};
+        use std::sync::Barrier;
+        const BASE: u64 = 0x8000_0000;
+        let mut mm = Memory::new(PAGE_SIZE as usize);
+        mm.map(BASE, 512 * PAGE_SIZE, Permissions::RX).unwrap();
+        mm.prepare_hardware().unwrap();
+        let mut registry = crate::parallel::Registry::default();
+        registry.use_hardware();
+        let mut main = mm.parallel_view(&mut registry).unwrap();
+        main.enable_hardware();
+        let actors = 4;
+        let enter = Arc::new(Barrier::new(actors));
+        let allocations = Arc::new(AtomicUsize::new(0));
+        let workers: Vec<_> = (0..actors)
+            .map(|i| {
+                let mut peer = main.clone();
+                let enter = enter.clone();
+                let allocations = allocations.clone();
+                std::thread::spawn(move || {
+                    enter.wait();
+                    // SAFETY: actors share the mapping reader and the same
+                    // guarded page exporter. No mapping runs before joining.
+                    peer.with_mapping_read(|view| unsafe {
+                        view.admit_hardware_page(
+                            BASE + i as u64,
+                            Access::Execute,
+                            |_| {
+                                allocations.fetch_add(1, Ordering::Relaxed);
+                                Ok(Arc::new(Storage {
+                                    bytes: Box::new(UnsafeCell::new([0; PAGE_SIZE as usize])),
+                                    borrows: AtomicUsize::new(0),
+                                }))
+                            },
+                            |_| panic!("anonymous import"),
+                        )
+                    })
+                    .unwrap()
+                })
+            })
+            .collect();
+        let leases: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+        assert_eq!(allocations.load(Ordering::Relaxed), 1);
+        let info = main.hardware_page_info(BASE).unwrap();
+        assert_eq!(info.permissions, Permissions::RX);
+        assert_eq!(
+            info.instruction_revision.0,
+            mm.anonymous.page(BASE).unwrap().instruction_revision
+        );
+        for lease in &leases {
+            assert!(Arc::ptr_eq(&leases[0].owner, &lease.owner));
+            assert_eq!(lease.info, info);
+            assert!(lease.write.is_none());
+        }
+        let second = BASE + PAGE_SIZE;
+        // SAFETY: there is no writer and an over-quota page cannot reach storage.
+        let failed = main.with_mapping_read(|view| unsafe {
+            view.admit_hardware_page(
+                second,
+                Access::Read,
+                |_| panic!("quota must precede export"),
+                |_| panic!("anonymous import"),
+            )
+        });
+        assert_eq!(failed.err(), Some(MemoryError::Limit));
+        assert!(main.retained_hardware_page(second).is_none());
+        assert_eq!(mm.resident_bytes(), PAGE_SIZE as usize);
+        for base in [BASE, second] {
+            assert!(!mm
+                .parallel_cache
+                .as_ref()
+                .unwrap()
+                .anonymous_frame_cached(base));
+        }
+        drop((leases, main));
+        mm.commit_parallel().unwrap();
+        mm.unmap(BASE, 512 * PAGE_SIZE).unwrap();
+        assert_eq!(mm.resident_bytes(), 0);
+    }
+    #[test]
+    fn sparse_hardware_uses_the_original_resident_until_the_last_mapping_retires() {
+        use crate::{Access, CpuMemory, Memory, MemoryError, Permissions};
+        const BASE: u64 = 0x4000_0000;
+        let mut memory = Memory::default();
+        memory.prepare_hardware().unwrap();
+        let mut registry = crate::parallel::Registry::default();
+        registry.use_hardware();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        assert!(memory.map_anonymous_live(BASE, 512 * PAGE_SIZE).unwrap());
+        let cold = BASE + PAGE_SIZE;
+        let storage = Arc::new(Storage {
+            bytes: Box::new(UnsafeCell::new([0; PAGE_SIZE as usize])),
+            borrows: AtomicUsize::new(0),
+        });
+        let weak = Arc::downgrade(&storage);
+        let before = view.hardware_page_info(BASE).unwrap();
+        assert!(!before.writable);
+        assert_eq!(memory.resident_bytes(), 0);
+        let backing = memory
+            .anonymous
+            .containing(BASE)
+            .unwrap()
+            .1
+            .template
+            .store
+            .clone();
+        let original = backing.lookup(BASE).unwrap();
+        assert_eq!(original.bytes.identity, before.storage_id);
+        let unframed = |memory: &Memory| {
+            assert!(!memory
+                .parallel_cache
+                .as_ref()
+                .unwrap()
+                .anonymous_frame_cached(BASE));
+            assert!(memory.pages.get(&BASE).is_none());
+            assert!(backing.lookup(cold).is_none());
+        };
+        unframed(&memory);
+        let (admitted, around) = view.with_mapping_read(|v| {
+            // SAFETY: one actor, no outstanding byte borrows. The read scope
+            // covers the actual admission and both speculative probes.
+            unsafe {
+                let admitted = v
+                    .admit_hardware_page(
+                        BASE + 41,
+                        Access::Write,
+                        |_| Ok(storage.clone()),
+                        |_| panic!("private import"),
+                    )
+                    .unwrap();
+                assert!(v
+                    .try_admit_existing_hardware_page(cold + 19, Access::Read)
+                    .is_none());
+                let around = v
+                    .try_admit_existing_hardware_page(BASE + 11, Access::Read)
+                    .unwrap();
+                (admitted, around)
+            }
+        });
+        assert_eq!(admitted.info, around.info);
+        assert!(Arc::ptr_eq(&admitted.owner, &around.owner));
+        assert_eq!(admitted.info.storage_id, before.storage_id);
+        assert_eq!(admitted.info, view.hardware_page_info(BASE).unwrap());
+        assert_eq!(
+            view.retained_hardware_page(BASE).unwrap().0.pointer(),
+            storage.pointer()
+        );
+        let token = admitted.write.unwrap();
+        assert!(!token.needs_publication());
+        assert_eq!(
+            view.hardware_write_frame(BASE + 17).unwrap().storage,
+            token.storage
+        );
+        view.mark_hardware_write(BASE + 17).unwrap();
+        view.mark_hardware_frame_write(token.clone()).unwrap();
+        assert_eq!(memory.resident_bytes(), PAGE_SIZE as usize);
+        unframed(&memory);
+        // SAFETY: the only mapping belongs to this stopped CPU.
+        unsafe {
+            storage.pointer().write(91);
+        }
+        drop((view, original, backing, storage, around));
+        memory.commit_parallel().unwrap();
+        assert_eq!(memory.read_array::<1>(BASE), Ok([91]));
+        memory.unmap(BASE, 512 * PAGE_SIZE).unwrap();
+        memory.map(BASE, 512 * PAGE_SIZE, Permissions::RW).unwrap();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        assert_eq!(
+            view.mark_hardware_frame_write(token),
+            Err(MemoryError::InvalidRange)
+        );
+        assert!(memory
+            .anonymous
+            .containing(BASE)
+            .unwrap()
+            .1
+            .template
+            .store
+            .lookup(BASE)
+            .is_none());
+        assert!(
+            weak.upgrade().is_some(),
+            "backend still owns the old mapping"
+        );
+        drop(admitted.owner);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(view.read_array::<1>(BASE), Ok([0]));
+    }
+    #[test]
     fn retained_neighbor_batches_preserve_order_overrides_permissions_and_live_gaps() {
         use crate::{Access, Memory, Permissions};
         const BASE: u64 = 0x200000;
@@ -2257,6 +2448,13 @@ mod tests {
         assert_eq!(collect(6, 10, false, Permissions::RW, 99), [6, 7, 8, 9]);
         assert_eq!(collect(6, 10, false, Permissions::RW, 2), [6, 7]);
         assert_eq!(memory.resident_bytes(), resident);
+        for base in [BASE + 8 * PAGE_SIZE, BASE + 9 * PAGE_SIZE] {
+            assert!(!memory
+                .parallel_cache
+                .as_ref()
+                .unwrap()
+                .anonymous_frame_cached(base));
+        }
         assert!(
             owners
                 .values()
