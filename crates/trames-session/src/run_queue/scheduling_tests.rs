@@ -85,7 +85,7 @@ impl<const E: bool, const LOCAL: bool> trames_engine::Cpu<Abi> for Fixture<E, LO
         _: &mut trames_memory::parallel::View,
         _: u64,
     ) -> SliceOutcome {
-        panic!("not an execution backend")
+        SliceOutcome::Yield { instructions: 0 }
     }
 }
 fn epoch<const E: bool>(active: u64) -> Arc<Epoch<Fixture<E>>> {
@@ -121,6 +121,35 @@ fn memory() -> Memory {
     let mut m = Memory::default();
     m.map(0x1000, 4096, Permissions::RW).unwrap();
     m
+}
+
+#[cfg(trames_interpreter_conformance)]
+#[test]
+fn physical_interrupt_never_claims_an_interpreter_poll() {
+    fn check<const EXACT: bool>(expected: usize) {
+        use trames_engine::Cpu as _;
+        let epoch = epoch::<EXACT>(1);
+        let mut memory = memory();
+        let item = job(1, &epoch, &mut memory);
+        // Counting instructions does not confer either mapping capability.
+        assert!(Fixture::<EXACT>::QUIESCED.is_none());
+        assert!(Fixture::<EXACT>::PARKABLE.is_none());
+        let mut workers = crate::workers::Pool::new(1);
+        workers.ensure(0).unwrap();
+        workers.dispatch(0, item.work).unwrap();
+        let done = workers
+            .complete_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(done.chunks, 1);
+        assert_eq!(done.instructions, 0);
+        assert_eq!(epoch.control.claims.load(Ordering::Relaxed), expected);
+        drop(done);
+        drop(workers);
+        assert!(memory.parallel_views_quiescent());
+    }
+    check::<false>(0);
+    check::<true>(1);
 }
 #[test]
 fn broadcast_defers_one_placement_pass_and_rechecks_pause_and_affinity() {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Exercise the VFS controller with resident waits and no host lock or clock.
+pub(crate) use super::cgroup_io::limited as io_limited;
 use super::{arena, cgroup_io::*, resource_io, Errno, PREEMPT};
 use alloc::sync::Arc;
 use trames_shared::{time::Instant, IoSignal, IoWake, ResourcePending};

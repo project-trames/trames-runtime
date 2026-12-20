@@ -378,15 +378,7 @@ impl trames_engine::Cpu for Cpu {
         }
         result
     }
-    fn run_quiesced(
-        &mut self,
-        engine: &mut Engine,
-        memory: &mut Memory,
-        registry: &mut Registry,
-        quantum: std::time::Duration,
-    ) -> Option<SliceOutcome> {
-        Some(self.coordinated(engine, memory, registry, quantum))
-    }
+    const QUIESCED: Option<trames_engine::Quiesced<Self>> = Some(Self::coordinated);
     fn run_parallel(&mut self, engine: &mut Engine, memory: &mut View, _: u64) -> SliceOutcome {
         self.parallel(engine, memory, std::time::Duration::from_millis(2))
     }

@@ -7,7 +7,7 @@ use trames_execution::Aarch64Abi as Abi;
 #[cfg(target_arch = "x86_64")]
 use trames_execution::X86_64Abi as Abi;
 use trames_execution::{ArchitecturalState, ExecutionArchitecture, SyscallRegisters};
-use trames_memory::{parallel::View, Memory};
+use trames_memory::parallel::View;
 use trames_session::{MemoryLimits, Runtime, RuntimeOptions};
 type State = <Abi as ExecutionArchitecture>::State;
 #[derive(Clone, Default)]
@@ -100,10 +100,13 @@ impl Cpu<Abi> for Traps {
     fn decode_stats(&self) -> DecodeStats {
         Default::default()
     }
-    fn run(&mut self, _: &mut (), _: &mut Memory, _: u64) -> SliceOutcome<Abi> {
-        self.step()
-    }
-    fn run_parallel(&mut self, _: &mut (), _: &mut View, _: u64) -> SliceOutcome<Abi> {
+    fn run_resident(
+        &mut self,
+        _: &mut (),
+        _: &mut View,
+        _: bool,
+        _: &impl trames_engine::SliceControl,
+    ) -> SliceOutcome<Abi> {
         self.step()
     }
 }

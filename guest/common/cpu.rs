@@ -11,9 +11,9 @@ use trames_kernel::GuestAbi as Abi;
 type State = <Abi as ExecutionArchitecture>::State;
 type CpuFault = trames_engine::CpuFault<Abi>;
 type SliceOutcome = trames_engine::SliceOutcome<Abi>;
-use alloc::{boxed::Box, sync::Arc};
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use trames_engine::{Cpu, DecodeStats};
+use trames_engine::{Cpu, DecodeStats, SliceControl};
 use trames_memory::{
     parallel::{MappingRead, Registry, View},
     Memory, MemoryError,
@@ -70,7 +70,7 @@ impl Timer {
     }
     /// Prepare hardware timer and publish user-execution state before user entry.
     /// Returns `false` if an asynchronous exit request was already observed.
-    fn arm(&mut self, precise: bool, pause: Option<&dyn trames_engine::MemoryPause>) -> bool {
+    fn arm(&mut self, precise: bool, control: &impl SliceControl) -> bool {
         self.expired = false;
         #[cfg(session_register_probe)]
         // Probe 4 runs the *intact* register workloads under the same
@@ -83,17 +83,16 @@ impl Timer {
             && self.assigned
             && self.deadline.is_none()
             && !trames_shared::io_pending()
-            && pause.is_some_and(|p| p.can_extend_slice());
+            && control.can_extend_slice();
         if try_tickless {
             session::enter_exec_state(session::EXEC_USER_TICKLESS);
             if self.exit_requested() {
                 session::leave_exec_state();
                 return false;
             }
-            let p = pause.unwrap();
-            if !trames_shared::io_pending() && p.can_extend_slice() {
+            if !trames_shared::io_pending() && control.can_extend_slice() {
                 self.tickless = true;
-                match p.maintenance_deadline() {
+                match control.maintenance_deadline() {
                     Some(at) => time::arm(deadline_ticks(at)),
                     None => time::arm(0),
                 }
@@ -123,7 +122,7 @@ impl Timer {
         session::preempted();
     }
 
-    fn renew(&mut self, pause: &dyn trames_engine::MemoryPause) -> bool {
+    fn renew(&mut self, control: &impl SliceControl) -> bool {
         // A latched interrupt can yield before the next arm(). Consume
         // this expiry exactly once so that yield cannot renew it again.
         if !self.assigned
@@ -132,7 +131,7 @@ impl Timer {
             || self.exit_requested()
             || self.deadline.is_some()
             || trames_shared::io_pending()
-            || !pause.can_extend_slice()
+            || !control.can_extend_slice()
         {
             return false;
         }
@@ -325,50 +324,25 @@ impl Cpu<Abi> for User {
     fn prepare_hardware_view(view: &mut View) {
         view.enable_hardware()
     }
-    fn run(&mut self, engine: &mut Engine, memory: &mut Memory, budget: u64) -> SliceOutcome {
-        let mut registry = Registry::default();
-        if let Err(error) = Self::prepare_hardware_memory(memory, &mut registry) {
-            return self.failed(error);
-        }
-        let Some(mut view) = memory.parallel_view(&mut registry) else {
-            return SliceOutcome::Fault(CpuFault::Host("no resident execution view".into()));
-        };
-        Self::prepare_hardware_view(&mut view);
-        let outcome = self.run_parallel(engine, &mut view, budget);
-        drop(view);
-        match memory.commit_parallel() {
-            Ok(()) => outcome,
-            Err(e) => self.failed(e),
-        }
-    }
-    fn run_scheduled_memory_pause(
+    fn run_resident(
         &mut self,
         engine: &mut Engine,
-        memory: &mut Option<Box<View>>,
-        _budget: u64,
+        view: &mut View,
         precise: bool,
-        pause: &mut dyn trames_engine::MemoryPause,
+        control: &impl SliceControl,
     ) -> SliceOutcome {
         loop {
-            let outcome = self.run_inner(
-                engine,
-                memory.as_deref_mut().expect("active view"),
-                precise,
-                Some(pause),
-            );
+            let outcome = self.run_inner(engine, view, precise, control);
             // A timer yield has already detached the root before renew()
             // consults the scheduler. A syscall instead returns to the
             // regular worker with complete registers and no View borrow.
             if precise
                 || !matches!(outcome, SliceOutcome::Yield { instructions: 0 })
-                || !engine.timer.renew(pause)
+                || !engine.timer.renew(control)
             {
                 return outcome;
             }
         }
-    }
-    fn run_parallel(&mut self, engine: &mut Engine, view: &mut View, _: u64) -> SliceOutcome {
-        self.run_inner(engine, view, true, None)
     }
 }
 impl User {
@@ -377,7 +351,7 @@ impl User {
         engine: &mut Engine,
         view: &mut View,
         precise: bool,
-        pause: Option<&dyn trames_engine::MemoryPause>,
+        control: &impl SliceControl,
     ) -> SliceOutcome {
         // IRQs remain masked until user entry. An earlier request is
         // latched here. A later one either interrupts user mode or is
@@ -396,7 +370,7 @@ impl User {
         {
             self.damage_vector();
         }
-        if !engine.timer.arm(precise, pause) {
+        if !engine.timer.arm(precise, control) {
             engine.active = None;
             return SliceOutcome::Yield { instructions: 0 };
         }

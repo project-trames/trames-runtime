@@ -91,17 +91,14 @@ impl Paused {
     }
 }
 
-pub(crate) struct Pause<'a, C: Cpu> {
+/// No mapping handoff is needed to decide whether a timer can be renewed.
+pub(crate) struct Slice<'a, C: Cpu, F> {
     pub epoch: Option<&'a Epoch<C>>,
     pub domain: Option<&'a Arc<Domain>>,
-    #[cfg(not(target_os = "none"))]
-    pub pid: u32,
     pub slot: usize,
-    #[cfg(not(target_os = "none"))]
-    pub shared_raw: bool,
-    pub continuation: &'a dyn Fn() -> bool,
+    pub continuation: F,
 }
-impl<C: Cpu> trames_engine::MemoryPause for Pause<'_, C> {
+impl<C: Cpu, F: Fn() -> bool> trames_engine::SliceControl for Slice<'_, C, F> {
     fn can_extend_slice(&self) -> bool {
         let (Some(epoch), Some(domain)) = (self.epoch, self.domain) else {
             return false;
@@ -118,15 +115,21 @@ impl<C: Cpu> trames_engine::MemoryPause for Pause<'_, C> {
         }
         epoch.preemption_hint()
     }
-    #[cfg(target_os = "none")]
-    fn pause(&mut self, _: &mut Option<Box<View>>) -> bool {
-        // A resident CPU cannot park its native engine frame. Decline the
-        // same-thread shortcut and use the ordinary owned mapping checkpoint.
-        false
+}
+
+#[cfg(not(target_os = "none"))]
+pub(crate) struct Pause<'a, C: Cpu, F> {
+    pub slice: Slice<'a, C, F>,
+    pub pid: u32,
+    pub shared_raw: bool,
+}
+#[cfg(not(target_os = "none"))]
+impl<C: Cpu, F: Fn() -> bool> trames_engine::MemoryPause for Pause<'_, C, F> {
+    fn can_extend_slice(&self) -> bool {
+        trames_engine::SliceControl::can_extend_slice(&self.slice)
     }
-    #[cfg(not(target_os = "none"))]
     fn pause(&mut self, view: &mut Option<Box<View>>) -> bool {
-        let (Some(epoch), Some(domain)) = (self.epoch, self.domain) else {
+        let (Some(epoch), Some(domain)) = (self.slice.epoch, self.slice.domain) else {
             return false;
         };
         if !domain.memory_pause_requested() || epoch.control.stopped() {
@@ -139,7 +142,7 @@ impl<C: Cpu> trames_engine::MemoryPause for Pause<'_, C> {
             }
             let Some(paused) =
                 q.domains
-                    .pause_memory_worker(self.pid, self.slot, self.shared_raw, view)
+                    .pause_memory_worker(self.pid, self.slice.slot, self.shared_raw, view)
             else {
                 return false;
             };

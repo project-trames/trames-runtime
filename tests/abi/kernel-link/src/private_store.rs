@@ -8,10 +8,8 @@ use trames_shared::io::{self, Seek, SeekFrom, Write};
 
 #[path = "../../../../crates/trames-vfs/src/storage/log_file.rs"]
 mod log_file;
-#[path = "../../../../crates/trames-vfs/src/storage/provider.rs"]
-#[allow(dead_code)]
-mod provider;
 use provider::{Key, Stage};
+use trames_vfs::disk_provider as provider;
 
 #[derive(Default)]
 struct Device {
@@ -80,7 +78,15 @@ pub fn check() {
     let device = Arc::new(Device::default());
     device.size.store(3, Relaxed);
     device.fail_write.store(true, Relaxed);
-    let open = || log_file::LogFile::open(Box::new(File(device.clone(), 0))).unwrap();
+    let open = || {
+        let mut file = File(device.clone(), 0);
+        let end = file.seek(SeekFrom::End(0)).unwrap();
+        let mut log = log_file::LogFile::new(Box::new(file));
+        log.positioned(provider::Position::Ready(end), true)
+            .unwrap();
+        assert_eq!(log.flush(), Ok(false));
+        log
+    };
     let mut journal = open();
     let write = |f: &mut dyn provider::RecordIo| io::write_record(f, b"abcd").1.map_err(host_errno);
     assert_eq!(journal.append(4, write), Err(Errno(28)));

@@ -2197,10 +2197,14 @@ fn restart_wait() -> Result<(), u32> {
                     ..Default::default()
                 };
                 let args = [black_box(0x1000), op, 1, 2, 3, 4];
-                let retry = Interrupted::futex(action, black_box(timed))
-                    .restart_args(|| (black_box(number), args));
-                if retry != (restart && (number != 98 || !timed)).then_some(args) {
-                    return Err(117);
+                for result in [Err(4), Err(110), Ok(0)] {
+                    let retry = Interrupted::futex(action, black_box(timed), black_box(result))
+                        .restart_args(|| (black_box(number), args));
+                    if retry
+                        != (result == Err(4) && restart && (number != 98 || !timed)).then_some(args)
+                    {
+                        return Err(117);
+                    }
                 }
             }
         }

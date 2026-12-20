@@ -24,8 +24,8 @@ impl CpuEvents for Events {
     fn interrupt(&self, _: usize) {
         panic!("unarmed interrupt")
     }
-    fn sleep(&self, _: Option<Instant>) {
-        panic!("unexpected hardware idle")
+    fn sleep(&self, _: Option<Instant>, reason: trames_shared::IdleReason) {
+        panic!("unexpected hardware idle {reason:?}")
     }
 }
 

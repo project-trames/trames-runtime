@@ -14,23 +14,46 @@ pub use native::{
     x86_64_media_slot, x86_64_media_trap, DeferredNative, NativeCall, NativeHandler, NativeReturn,
 };
 
+/// Read-only scheduler policy at a timer or user-entry boundary. It never
+/// transfers memory ownership. Check again after publishing a tickless run.
+pub trait SliceControl {
+    fn can_extend_slice(&self) -> bool;
+    /// Earliest timer/protocol deadline when no idle slot can service it.
+    fn maintenance_deadline(&self) -> Option<trames_shared::time::Instant>;
+}
+
+/// Enter a bounded hardware run while the mapping transaction owns this mm.
+/// The caller admits the window *only* if this capability is present.
+pub type Quiesced<C, A = Aarch64Abi> = fn(
+    &mut C,
+    &mut <C as Cpu<A>>::Engine,
+    &mut Memory,
+    &mut trames_memory::parallel::Registry,
+    core::time::Duration,
+) -> SliceOutcome<A>;
+
+/// Only an executor that can stay parked on its original host thread may
+/// relinquish its mapping and later accept a replacement within one entry.
+#[cfg(not(target_os = "none"))]
+pub type Parkable<C, A = Aarch64Abi> = fn(
+    &mut C,
+    &mut <C as Cpu<A>>::Engine,
+    &mut Option<Box<View>>,
+    &mut dyn MemoryPause,
+) -> SliceOutcome<A>;
+
 /// Mapping rendezvous on the original worker. The caller has published writes
 /// and stopped its CPU; no guest byte borrow may survive this callback. A true
 /// return replaces the old View with an admitted new one. On cancellation the
 /// View may be absent: the backend must fully capture CPU state and yield, and
 /// the worker must not access guest memory before ordinary redispatch.
+#[cfg(not(target_os = "none"))]
 pub trait MemoryPause {
     fn pause(&mut self, view: &mut Option<Box<View>>) -> bool;
     /// Only at the backend's existing quantum boundary. False preserves the
     /// ordinary handoff; true permits bounded same-worker user-mode renewal.
     fn can_extend_slice(&self) -> bool {
         false
-    }
-    /// Earliest global scheduler/timer/protocol deadline when no idle slot
-    /// is available to service it. Returns `None` when an idle slot owns
-    /// deadlines or no timed waiter exists.
-    fn maintenance_deadline(&self) -> Option<trames_shared::time::Instant> {
-        None
     }
 }
 
@@ -311,9 +334,11 @@ pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + '
     /// Software backends can retire a reached RET without entering a new CPU
     /// slice. The caller has committed HLT and supplies remaining exact credit.
     /// Hardware keeps its architectural exception/BTI return path.
+    #[cfg(not(target_os = "none"))]
     fn native_return(&mut self, _: &mut View, _: u64) -> bool {
         false
     }
+    #[cfg(not(target_os = "none"))]
     fn inline_native_calls(&self) -> bool {
         false
     }
@@ -324,27 +349,29 @@ pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + '
     fn clear_exclusive(&mut self);
     fn fault_retired(&self) -> u64;
     fn decode_stats(&self) -> DecodeStats;
+    #[cfg(not(target_os = "none"))]
     fn run(
         &mut self,
         engine: &mut Self::Engine,
         memory: &mut Memory,
         budget: u64,
     ) -> SliceOutcome<A>;
-    /// Optional bounded CPU run while the caller already exclusively owns
-    /// this mm at a mapping checkpoint. No native operation is executed here;
-    /// an exit is returned to the ordinary worker dispatch. Software engines
-    /// keep their existing coordinator policy and return None. Only engines
-    /// with unavailable instruction counts may opt in; exact engines need
-    /// the ordinary budget-owning worker path.
-    fn run_quiesced(
+    /// Only hardware with its own deadline and no instruction accounting
+    /// can use an exclusive mapping window. Every exit is handled normally.
+    const QUIESCED: Option<Quiesced<Self, A>> = None;
+    /// Precise runs (perf or single-step) always use the ordinary entry.
+    #[cfg(not(target_os = "none"))]
+    const PARKABLE: Option<Parkable<Self, A>> = None;
+    /// A resident CPU uses the current mm and its own timer. The mapping
+    /// borrow cannot be replaced by another worker while executing.
+    #[cfg(target_os = "none")]
+    fn run_resident(
         &mut self,
-        _: &mut Self::Engine,
-        _: &mut Memory,
-        _: &mut trames_memory::parallel::Registry,
-        _: core::time::Duration,
-    ) -> Option<SliceOutcome<A>> {
-        None
-    }
+        engine: &mut Self::Engine,
+        memory: &mut View,
+        precise: bool,
+        control: &impl SliceControl,
+    ) -> SliceOutcome<A>;
     fn prepare_hardware_memory(
         _: &mut Memory,
         _: &mut trames_memory::parallel::Registry,
@@ -359,6 +386,7 @@ pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + '
     ) -> Option<alloc::sync::Arc<trames_memory::HardwareWait>> {
         None
     }
+    #[cfg(not(target_os = "none"))]
     fn run_parallel(
         &mut self,
         engine: &mut Self::Engine,
@@ -367,6 +395,7 @@ pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + '
     ) -> SliceOutcome<A>;
     /// Scheduling credit in an unbounded session may end at a whole-block
     /// boundary. Finite limits and debugger stepping always request precision.
+    #[cfg(not(target_os = "none"))]
     fn run_scheduled(
         &mut self,
         engine: &mut Self::Engine,
@@ -382,6 +411,7 @@ pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + '
     /// assignment exit, before finish_execution. Never transfer an incomplete
     /// task to another worker. Other outcomes and ordinary run APIs stay full.
     /// Backends that do not defer state use their existing scheduled entry.
+    #[cfg(not(target_os = "none"))]
     fn run_scheduled_deferred(
         &mut self,
         engine: &mut Self::Engine,
@@ -391,25 +421,9 @@ pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + '
     ) -> SliceOutcome<A> {
         self.run_scheduled(engine, memory, budget, precise)
     }
-    /// Optional same-worker mapping pause. Ordinary engines keep the existing
-    /// run boundary; no incomplete architectural state can leave this call.
-    fn run_scheduled_memory_pause(
-        &mut self,
-        engine: &mut Self::Engine,
-        memory: &mut Option<Box<View>>,
-        budget: u64,
-        precise: bool,
-        _pause: &mut dyn MemoryPause,
-    ) -> SliceOutcome<A> {
-        self.run_scheduled_deferred(
-            engine,
-            memory.as_deref_mut().expect("execution View"),
-            budget,
-            precise,
-        )
-    }
     /// Execute synchronous native calls inside the existing CPU entry. A
     /// deferred call returns the original pending HLT without retiring it.
+    #[cfg(not(target_os = "none"))]
     fn run_scheduled_native<H: NativeHandler<View>>(
         &mut self,
         engine: &mut Self::Engine,

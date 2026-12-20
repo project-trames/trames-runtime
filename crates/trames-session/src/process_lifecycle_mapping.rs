@@ -113,8 +113,9 @@ impl<C: Cpu> Lifecycle<C> {
         // Retain the existing bounded batching rule: this CPU can execute
         // quiesced guest instructions only when there is no unrelated job to
         // claim. It reuses this worker's engine and adds no execution slot.
-        let batch = !C::EXACT_INSTRUCTIONS && epoch.checkpoint_owns_all_jobs(checkpoint);
-        let deadline = Instant::now() + Duration::from_micros(250);
+        let batch = C::QUIESCED
+            .filter(|_| !C::EXACT_INSTRUCTIONS && epoch.checkpoint_owns_all_jobs(checkpoint))
+            .map(|enter| (enter, Instant::now() + Duration::from_micros(250)));
         for job in &mut checkpoint.jobs {
             let Some(call) = job.structural_call().and_then(|call| call.memory()) else {
                 continue;
@@ -131,7 +132,7 @@ impl<C: Cpu> Lifecycle<C> {
                 job.work.pid,
                 Some(self.layouts.sync_executor()),
             );
-            let batch = batch && !p.signals.io.is_traced();
+            let batch = batch.filter(|_| !p.signals.io.is_traced());
             if p.signals.io.lifecycle().termination().is_some() {
                 job.complete_checkpoint();
                 continue;
@@ -167,7 +168,7 @@ impl<C: Cpu> Lifecycle<C> {
             // A metadata scope can briefly execute guest code with its root mm.
             // It participates in global barriers even while its queue domain is
             // structurally paused; retaining Views is not the execution lease.
-            let execution = batch.then(|| {
+            let execution = batch.map(|_| {
                 job.domain
                     .as_ref()
                     .expect("mapping domain")
@@ -288,9 +289,11 @@ impl<C: Cpu> Lifecycle<C> {
                 report.mapping_syscalls += 1;
                 report.mapping_batch[2] += u64::from(extra);
                 report.time[3] += elapsed;
+                let Some((enter, deadline)) = batch else {
+                    break;
+                };
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                if !batch
-                    || job.io.active()
+                if job.io.active()
                     || p.stopped()
                     || p.frozen(pid)
                     || p.seccomp.mode() != 0
@@ -321,14 +324,10 @@ impl<C: Cpu> Lifecycle<C> {
                 let outcome = {
                     let _guest_access =
                         trames_memory::userfault::UserAccessScope::for_memory(&p.memory);
-                    p.cpu
-                        .run_quiesced(engine, &mut p.memory, registry, remaining)
+                    enter(&mut *p.cpu, engine, &mut p.memory, registry, remaining)
                 };
-                let elapsed = outcome.as_ref().map_or(Duration::ZERO, |_| began.elapsed());
+                let elapsed = began.elapsed();
                 p.signals.io.finish_accounting(began, elapsed, slot);
-                let Some(outcome) = outcome else {
-                    break;
-                };
                 p.cpu_time += elapsed;
                 report.batch_cpu[slot] += elapsed;
                 report.time[6] += elapsed;

@@ -23,9 +23,11 @@ use trames_memory::parallel::View;
 use trames_shared::prelude::*;
 use trames_shared::time::Instant;
 
+#[cfg(not(target_os = "none"))]
 struct NativeContinuation<F>(F);
 // SAFETY: the read-only catalog contains only immutable guest byte reads; the
 // worker closure below preserves the frozen View and never executes guest code.
+#[cfg(not(target_os = "none"))]
 unsafe impl<F> trames_engine::NativeHandler<View> for NativeContinuation<F>
 where
     F: FnMut(&mut View, trames_engine::NativeCall) -> Option<trames_engine::NativeReturn>,
@@ -52,10 +54,12 @@ pub(crate) use crate::execution_control::Control;
 /// Cross the estimated deadline with bounded execution margin instead of
 /// polling tiny fragments or returning just before it. Otherwise descheduling
 /// bookkeeping can consume a user sampling point. Instruction limits win.
+#[cfg(not(target_os = "none"))]
 #[derive(Default)]
 struct PerfPacing {
     ns_per_instruction_q10: u64,
 }
+#[cfg(not(target_os = "none"))]
 impl PerfPacing {
     fn limit(&self, limit: u64, left: Duration) -> u64 {
         if self.ns_per_instruction_q10 == 0 {
@@ -635,6 +639,7 @@ impl<C: Cpu> Starter<C> {
         let streams=self.streams.clone();
         move || {
                 let mut engine = C::Engine::default();
+                #[cfg(not(target_os="none"))]
                 let mut perf_pacing = PerfPacing::default();
                 #[cfg(target_os="none")]
                 let mut registry = trames_accel::native::Registry::default();
@@ -713,7 +718,10 @@ impl<C: Cpu> Starter<C> {
                     let mut running = false;
                     let mut rejected_native = None;
                     let mut gpu_stats = GpuStats::default();
-                    let mut credit = 0;
+                    // Finite limits are rejected at admission on CPUs that cannot
+                    // count instructions. Only exact engines claim and refund them.
+                    // On all other CPUs credit stays zero, including after native calls.
+                    let mut credit = 0_u64;
                     let mut syscalls = 0;
                     let mut syscall_time = Duration::ZERO;
                     let mut resource_start = began;
@@ -1061,7 +1069,7 @@ impl<C: Cpu> Starter<C> {
                                 let _guest_access = trames_memory::userfault::UserAccessScope::for_memory(work.memory.as_deref().expect("worker view"));
                                 let accepted = pending.compile.is_some();
                                 let call = pending.call;
-                                if !accepted && credit == 0 {
+                                if C::EXACT_INSTRUCTIONS && !accepted && credit == 0 {
                                     let Some(claimed) = work.control.claim() else { job.gpu_pending = Some(pending); yielded = !work.control.stopped(); break SliceOutcome::Yield { instructions: 0 }; };
                                     credit = claimed;
                                 }
@@ -1171,7 +1179,7 @@ impl<C: Cpu> Starter<C> {
                             }
                             // A saved SVC or fault already spent its instruction
                             // credit. Native bodies still need a retirement credit.
-                            if credit == 0 && !matches!(job.entry.outcome,
+                            if C::EXACT_INSTRUCTIONS && credit == 0 && !matches!(job.entry.outcome,
                                 Some(SliceOutcome::Syscall { .. } | SliceOutcome::Fault(_))) {
                                 let Some(claimed) = work.control.claim() else {
                                     yielded = !work.control.stopped();
@@ -1185,7 +1193,7 @@ impl<C: Cpu> Starter<C> {
                             if stepping && work.syscalls.as_ref().is_some_and(|s| crate::profile::pending_step(&s.io_signals, &mut *work.cpu, &mut engine)) {
                                 maintenance=true;break SliceOutcome::Yield {instructions:0};
                             }
-                            let budget = if stepping && C::EXACT_INSTRUCTIONS { credit.min(1) } else { credit };
+                            let budget = if stepping { credit.min(1) } else { credit };
                             work.cpu.set_single_step(stepping);
                             if !running {
                                 if profile_native_overlap {
@@ -1195,9 +1203,9 @@ impl<C: Cpu> Starter<C> {
                                 running = true;
                             }
                             let fresh_entry = job.entry.outcome.is_none();
-                            let inline_retired = 0;
                             let mut inline_error = None;
                             let mut inline_gpu = None;
+                            #[cfg(not(target_os="none"))]
                             let mut inline_continue = false;
                             let result = if let Some(pending) = job.entry.outcome.take() {
                                 pending
@@ -1218,10 +1226,41 @@ impl<C: Cpu> Starter<C> {
                                 }
                                 let perf_budget=perf_execution.as_mut().and_then(trames_vfs::perf::Execution::budget);
                                 C::set_execution_deadline(&mut engine,perf_budget.and_then(|budget|Instant::now().checked_add(budget)));
-                                let budget=if C::EXACT_INSTRUCTIONS {perf_budget.map_or(budget,|left|perf_pacing.limit(budget,left))} else {budget};
+                                let precise = stepping || work.control.precise_budget() || perf_budget.is_some();
+                                #[cfg(not(target_os="none"))]
+                                let budget = if C::EXACT_INSTRUCTIONS {
+                                    perf_budget.map_or(budget, |left| perf_pacing.limit(budget, left))
+                                } else {
+                                    // The JIT uses this local poll interval only in precise mode.
+                                    POLL_INSTRUCTIONS
+                                };
                                 if let Some(perf)=&perf_execution {perf.kernel(false);}
                                 let _guest_access = trames_memory::userfault::UserAccessScope::for_memory(work.memory.as_deref().expect("worker view"));
+                                let snapshot = work.syscalls.as_ref();
+                                let continuation = || {
+                                    !precise
+                                        && !barrier_pending.load(Ordering::Relaxed)
+                                        && snapshot.is_none_or(|s| {
+                                            let signals = &s.io_signals;
+                                            !s.quiesced() && signals.lifecycle().termination().is_none()
+                                                && !signals.has_pending_frame()
+                                                && !signals.trace_control_pending() && !signals.trace_single_step()
+                                                && signals.effective_affinity() & (1u64 << index) != 0
+                                                && !signals.has_cpu_deadline()
+                                                && signals.next_delivery(!signals.mask()).is_none()
+                                                && signals.cgroup().is_none_or(|task| !task.resource_limited() && !task.memory_controlled())
+                                        })
+                                };
+                                let slice = || crate::run_queue::mm_pause::Slice {
+                                    epoch: epoch.as_deref(), domain: domain.as_ref(), slot: index,
+                                    continuation,
+                                };
+                                #[cfg(target_os="none")]
+                                let result = work.cpu.run_resident(&mut engine,
+                                    work.memory.as_deref_mut().expect("worker view"), precise, &slice());
+                                #[cfg(not(target_os="none"))]
                                 let perf_run_at=(C::EXACT_INSTRUCTIONS && perf_budget.is_some()).then(Instant::now);
+                                #[cfg(not(target_os="none"))]
                                 let result = if C::EXACT_INSTRUCTIONS && work.cpu.inline_native_calls()
                                     && !stepping && !profile_native_overlap && perf_execution.is_none() {
                                     let mut calls = 0;
@@ -1250,37 +1289,19 @@ impl<C: Cpu> Starter<C> {
                                     });
                                     let result = work.cpu.run_scheduled_native(&mut engine,
                                         work.memory.as_deref_mut().expect("worker view"), budget,
-                                        stepping || work.control.precise_budget() || perf_budget.is_some(), &mut handler);
+                                        precise, &mut handler);
                                     inline_continue = calls == 32 && matches!(result, SliceOutcome::Yield { instructions } if instructions < budget);
                                     result
-                                } else {
-                                    let control = &work.control;
-                                    let snapshot = work.syscalls.as_ref();
-                                    let continuation = || {
-                                        !stepping && perf_budget.is_none() && !control.precise_budget()
-                                            && !barrier_pending.load(Ordering::Relaxed)
-                                            && snapshot.is_none_or(|s| {
-                                                let signals = &s.io_signals;
-                                                !s.quiesced() && signals.lifecycle().termination().is_none()
-                                                    && !signals.has_pending_frame()
-                                                    && !signals.trace_control_pending() && !signals.trace_single_step()
-                                                    && signals.effective_affinity() & (1u64 << index) != 0
-                                                    && !signals.has_cpu_deadline()
-                                                    && signals.next_delivery(!signals.mask()).is_none()
-                                                    && signals.cgroup().is_none_or(|task| !task.resource_limited() && !task.memory_controlled())
-                                            })
-                                    };
+                                } else if let Some(enter) = C::PARKABLE.filter(|_| !precise) {
                                     let mut pause = crate::run_queue::mm_pause::Pause {
-                                        epoch: epoch.as_deref(), domain: domain.as_ref(), slot: index,
-                                        #[cfg(not(target_os="none"))]
-                                        pid: work.pid,
-                                        #[cfg(not(target_os="none"))]
-                                        shared_raw: work.cpu.shared_raw_memory(),
-                                        continuation: &continuation,
+                                        slice: slice(), pid: work.pid, shared_raw: work.cpu.shared_raw_memory(),
                                     };
-                                    work.cpu.run_scheduled_memory_pause(&mut engine, &mut work.memory, budget,
-                                        stepping || work.control.precise_budget() || perf_budget.is_some(), &mut pause)
+                                    enter(&mut *work.cpu, &mut engine, &mut work.memory, &mut pause)
+                                } else {
+                                    work.cpu.run_scheduled_deferred(&mut engine,
+                                        work.memory.as_deref_mut().expect("worker view"), budget, precise)
                                 };
+                                #[cfg(not(target_os="none"))]
                                 if let (Some(at),SliceOutcome::Yield {instructions})=(perf_run_at,&result) {
                                     perf_pacing.observe(*instructions,at.elapsed());
                                 }
@@ -1306,7 +1327,7 @@ impl<C: Cpu> Starter<C> {
                             }
                             // Replaying a saved exit performs only kernel work.
                             let retired = if fresh_entry { match &result {
-                                SliceOutcome::Fault(_) => work.cpu.fault_retired() + inline_retired,
+                                SliceOutcome::Fault(_) => work.cpu.fault_retired(),
                                 SliceOutcome::Yield { instructions }
                                 | SliceOutcome::Syscall { instructions }
                                 | SliceOutcome::NativeCall { instructions, .. } => *instructions,
@@ -1438,7 +1459,8 @@ impl<C: Cpu> Starter<C> {
                                         crate::profile::complete_native(&mut *work.cpu, *pc, value.value, value.fallback);
                                         instructions += 1;
                                         credit = credit.saturating_sub(1);
-                                        if !value.fallback && !stepping && !profile_native_overlap && perf_execution.is_none() && work.cpu.native_return(work.memory.as_deref_mut().expect("worker view"), credit) {
+                                        #[cfg(not(target_os="none"))]
+                                        if C::EXACT_INSTRUCTIONS && !value.fallback && !stepping && !profile_native_overlap && perf_execution.is_none() && work.cpu.native_return(work.memory.as_deref_mut().expect("worker view"), credit) {
                                             instructions += 1;
                                             credit -= 1;
                                         }
@@ -1472,6 +1494,7 @@ impl<C: Cpu> Starter<C> {
                                 // this assignment. Requeue to obtain a fresh token.
                                 yielded=true; break result;
                             }
+                            #[cfg(not(target_os="none"))]
                             if inline_continue { continue; }
                             if !stepping && !work.control.precise_budget()
                                 && matches!(result, SliceOutcome::Yield { instructions } if instructions != 0)
@@ -1479,7 +1502,7 @@ impl<C: Cpu> Starter<C> {
                                 // A cooperative backend retired complete blocks.
                                 // Return unused credit and request a fresh quantum;
                                 // no tiny prefix or VM checkpoint is needed.
-                                work.control.refund(credit);
+                                if C::EXACT_INSTRUCTIONS { work.control.refund(credit); }
                                 credit = 0;
                                 continue;
                             }
@@ -1549,7 +1572,7 @@ impl<C: Cpu> Starter<C> {
                             unreachable!("production CPU execution requires source resources");
                         }
                     }
-                    work.control.refund(credit);
+                    if C::EXACT_INSTRUCTIONS { work.control.refund(credit); }
                     drop(perf_execution);
                     let elapsed = began.elapsed();
                     if let Some(share) = cpu_share { share.account(elapsed); }

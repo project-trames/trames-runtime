@@ -33,5 +33,23 @@ for path in session.glob('process*.rs'):
     assert not re.search(r'\.initialize\(|trames_linux::GuestOutput|\.poll_control\(|io\.control\(', text), path
     if not path.name.startswith('process_lifecycle'):
         assert not re.search(r'\.cpu\s*\.run\w*\(|kernel\.engine|self\.engine', text), path
-assert not re.search(r'\bPARALLEL\b|run_coordinated', (root / 'crates/trames-engine/src/lib.rs').read_text())
+engine = (root / 'crates/trames-engine/src/lib.rs').read_text()
+assert not re.search(r'\bPARALLEL\b|run_coordinated|run_scheduled_memory_pause|fn run_quiesced', engine)
+
+# A resident user entry borrows its current mm. Reconstructing a standalone
+# execution, borrowing an interpreter poll or parking a host thread is invalid.
+def check_resident(source):
+    forbidden = re.search(
+        r'\b(?:MemoryPause|POLL_INSTRUCTIONS|run_parallel|run_scheduled\w*|'
+        r'parallel_view|commit_parallel|QUIESCED|PARKABLE)\b', production(source))
+    assert not forbidden, ('resident CPU requests a hosted operation', forbidden[0])
+
+check_resident((root / 'guest/common/cpu.rs').read_text())
+for operation in ['memory.parallel_view(registry)', 'control.claim(POLL_INSTRUCTIONS)',
+                  'cpu.run_scheduled_memory_pause(engine)', 'dyn MemoryPause']:
+    try:
+        check_resident('fn run() { ' + operation + '; }')
+    except AssertionError:
+        continue
+    raise AssertionError(('missed resident entry violation', operation))
 print('Host execution verified: one bootstrap, live-only execution interface, no host CPU loop or stopped callback')

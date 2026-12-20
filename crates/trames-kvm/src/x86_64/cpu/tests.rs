@@ -128,14 +128,13 @@ fn public_cpu_interrupts_uncooperative_code_and_retires_handles() {
             std::thread::sleep(Duration::from_millis(5));
             interrupt.request_exit();
         });
-        let outcome = cpu
-            .run_quiesced(
-                &mut engine,
-                &mut memory,
-                &mut registry,
-                Duration::from_secs(2),
-            )
-            .unwrap();
+        let outcome = Cpu::QUIESCED.unwrap()(
+            &mut cpu,
+            &mut engine,
+            &mut memory,
+            &mut registry,
+            Duration::from_secs(2),
+        );
         assert!(matches!(outcome, Outcome::Yield { .. }), "{outcome:?}");
         sender.join().unwrap();
     });
@@ -149,13 +148,13 @@ fn public_cpu_interrupts_uncooperative_code_and_retires_handles() {
     let count = cpu.state.regs.r12;
     Cpu::finish_execution(&mut engine);
     assert!(matches!(
-        cpu.run_quiesced(
+        Cpu::QUIESCED.unwrap()(
+            &mut cpu,
             &mut engine,
             &mut memory,
             &mut registry,
             Duration::from_millis(20)
-        )
-        .unwrap(),
+        ),
         Outcome::Yield { .. }
     ));
     assert!(cpu.state.regs.r12 > count);
