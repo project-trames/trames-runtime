@@ -11,6 +11,7 @@ use std::{
 use syn::{visit::Visit, UseTree};
 
 mod graph;
+mod native_mm;
 
 fn category(parts: &[String]) -> &'static str {
     let Some(module) = parts.first().map(String::as_str) else {
@@ -326,6 +327,13 @@ fn collect(dir: &Path, files: &mut Vec<PathBuf>) {
 
 fn main() {
     let mode = env::args().nth(1).unwrap_or_default();
+    if matches!(
+        mode.as_str(),
+        "--native-mm" | "--native-mm-clean" | "--check-native-mm"
+    ) {
+        native_mm::check(&mode);
+        return;
+    }
     assert!(matches!(
         mode.as_str(),
         "" | "--write"
@@ -338,6 +346,7 @@ fn main() {
     ));
     let mut files = vec![];
     if mode == "--check" {
+        native_mm::check(&mode);
         graph::check_freestanding();
     }
     let crates = graph::resolve(mode == "--graph");

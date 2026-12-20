@@ -2,7 +2,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Reject interpreter or platform dependencies in the common Linux runtime."""
 import json
+import os
+import re
 import subprocess
+import tempfile
 import sys
 from pathlib import Path
 
@@ -93,13 +96,37 @@ else:
             text=True)
         packages = {line.split()[0] for line in tree.splitlines() if line.strip()}
         assert packages == {'hashbrown', 'trames-execution', 'trames-kernel', 'trames-kernel-files', 'trames-kernel-net', 'trames-memory', 'trames-shared'}, (target, tree)
-    # Check cfg branches and test code as well as the active host target.
-    subprocess.run(['cargo', 'run', '--quiet', '--locked',
-                    '--manifest-path', 'tests/abi/kernel-std/Cargo.toml',
-                    '--target-dir', 'target/std-audit', '--', '--check'], check=True)
+    # Compare the reviewed inventory with the pre-push or PR base. Actions
+    # normally checks out only one commit. A new branch has no previous tip.
+    audit = ['--quiet', '--locked', '--manifest-path', 'tests/abi/kernel-std/Cargo.toml',
+             '--target-dir', 'target/std-audit']
+    with tempfile.TemporaryDirectory() as tmp:
+        env = os.environ.copy()
+        if env.get('GITHUB_ACTIONS') == 'true' and env.get('GITHUB_EVENT_NAME') in ('push', 'pull_request'):
+            event = json.loads(Path(env['GITHUB_EVENT_PATH']).read_text())
+            base = (event['pull_request']['base']['sha'] if env['GITHUB_EVENT_NAME'] == 'pull_request'
+                    else event['before'])
+            if not re.fullmatch('[0-9a-f]{40}', base):
+                raise ValueError('invalid native mm base revision')
+            if base != '0' * 40:
+                ledger = 'tests/abi/kernel-std/native-mm.tsv'
+                if subprocess.run(['git', 'cat-file', '-e', base], stderr=subprocess.DEVNULL).returncode:
+                    subprocess.run(['git', 'fetch', '--no-tags', '--depth=1', 'origin', base], check=True)
+                if subprocess.check_output(['git', 'ls-tree', base, '--', ledger]):
+                    previous = Path(tmp) / 'native-mm-base.tsv'
+                    previous.write_bytes(subprocess.check_output(['git', 'show', f'{base}:{ledger}']))
+                    env['TRAMES_NATIVE_MM_BASE'] = str(previous)
+            subprocess.run(['cargo', 'test', *audit], check=True)
+        # Check cfg branches and test code as well as the active host target.
+        subprocess.run(['cargo', 'run', *audit, '--', '--check'], env=env, check=True)
     if '--freestanding' in sys.argv:
         extra = [flag for flag in ('--instructions', '--run-native') if flag in sys.argv]
         subprocess.run([sys.executable, 'tests/abi/kernel-link/check.py', *extra], check=True)
+if 'trames-hvf' in members or 'trames-whpx' in members:
+    # Run the paired Runtime's scanner from the product source root.
+    manifest = Path(__file__).resolve().parents[1] / 'tests/abi/kernel-std/Cargo.toml'
+    subprocess.run(['cargo', 'run', '--quiet', '--locked', '--manifest-path', str(manifest),
+                    '--target-dir', 'target/std-audit', '--', '--check-native-mm'], check=True)
 print('Project boundaries verified: common runtime, interpreter and native product compositions')
 
 assert 'trames-jit' not in ids, 'retired JIT must not return to the dependency graph'

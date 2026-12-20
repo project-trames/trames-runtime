@@ -176,3 +176,33 @@ available. Hosted reexports the standard macro. The freestanding path
 retains records in a private diagnostic journal. Output to process streams
 and general `std::io::stderr` handles require manual review. For an already
 formatted, newline-terminated diagnostic use `trames_shared::diagnostics::line`.
+
+## Native memory dependencies
+
+Build in Runtime and run the resulting tool from the root of Runtime or
+a paired macOS or Windows source tree. Use the same tool for all three.
+
+```sh
+cargo build --locked --manifest-path tests/abi/kernel-std/Cargo.toml --target-dir target/std-audit
+audit="$PWD/target/std-audit/debug/kernel-std"
+"$audit" --native-mm
+"$audit" --check-native-mm
+```
+
+`--native-mm` lists the current checkout's sites by source file, enclosing
+item or import, symbol and count. `--check-native-mm` compares them with the
+matching subset of [native-mm.tsv](native-mm.tsv) compiled into the tool.
+When retiring a dependency, remove or decrease the corresponding row in
+Runtime, rebuild and check the paired sources. Never overwrite the shared
+file from a single checkout. Runtime CI uses `TRAMES_NATIVE_MM_BASE` to
+compare the whole inventory with the previous revision when available.
+A deletion cannot offset a new caller. Runtime CI alone cannot check the
+product repositories' Rust sources.
+
+Use `--native-mm-clean` to require zero sites even if the inventory still
+allows them. This is expected to fail until the migration is complete.
+The scan covers explicit parallel paths, selected methods and legacy fields
+in [the audited modules](src/native_mm.rs). It cannot resolve arbitrary
+reexports, expand macros or establish runtime reachability. Verify the
+production hardware builds with software execution views excluded, and
+exercise mapping, fault, handoff and teardown before declaring completion.
