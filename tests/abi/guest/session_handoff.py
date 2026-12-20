@@ -27,17 +27,21 @@ def configure(image, tag, *values):
 
 STALE = {'replace': 0, 'readonly': 1, 'unmap': 2, 'none': 3, 'cow': 4}
 SIGNALS = {'readonly', 'unmap', 'none'}
+SILENT = {*STALE, 'sparse_cow'}
 
 
 def cases(cpus):
     turns = ['same', 'shared', 'fork']
-    return turns + (['cross'] if cpus > 1 else []) + list(STALE)
+    return turns + (['cross'] if cpus > 1 else []) + list(STALE) + ['sparse_cow']
 
 
 def probes(directory, amd64, cpus, rounds, pages):
     turns, stale = build_probes(directory, amd64, ('session_handoff', 'session_stale'))
     for case in cases(cpus):
-        if case in STALE:
+        if case == 'sparse_cow':
+            private, = build_probes(directory, amd64, ('session_private',), strip=True)
+            yield case, private.read_bytes()
+        elif case in STALE:
             yield case, configure(stale.read_bytes(), b'MMretire', STALE[case])
         else:
             yield case, configure(turns.read_bytes(), b'MMswitch', rounds, case == 'cross',
@@ -55,9 +59,9 @@ def timings(out, rounds):
 
 
 def output(case, status, out, err, rounds):
-    if status != (139 if case in SIGNALS else 0) or err or (case in STALE and out):
+    if status != (139 if case in SIGNALS else 0) or err or (case in SILENT and out):
         raise ValueError((case, status, out[:80], err[:160]))
-    return {} if case in STALE else timings(out, rounds)
+    return {} if case in SILENT else timings(out, rounds)
 
 
 def counters(header, name):

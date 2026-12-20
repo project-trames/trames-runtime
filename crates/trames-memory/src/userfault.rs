@@ -393,13 +393,8 @@ impl UserfaultFile {
                         .then_some(a)
                 })
                 .collect();
-            present.extend(
-                memory
-                    .sparse_pages
-                    .borrow()
-                    .range(start..end)
-                    .filter_map(|(&a, p)| p.charge.present().then_some(a)),
-            );
+            // The sparse store already enumerates every present charge,
+            // including native subpages. Wrappers do not own residency.
             present.extend(
                 memory
                     .anonymous

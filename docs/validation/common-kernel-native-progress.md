@@ -1,6 +1,6 @@
 # 通用内核全阶段进度
 
-**R2ae 已删除全量页身份树并修正共享脏页观察。下一项修复父子隔离。** Runtime 与五端使用 `feat/kernelv2`。沿用 R1 的[等待](common-kernel-r1-task-waits-20261220.md)、[陷入](common-kernel-r1-accepted-entry-20261220.md)、[原 I/O](common-kernel-r1-io-20261220.md)、[现场](common-kernel-r1-registers-20261220.md)、[操作数](common-kernel-r1-operands-20261220.md)、[执行能力](common-kernel-r1-slices-20261220.md)和[配置与反查](common-kernel-r1-execution-20261220.md)。默认部署仍为 Hosted。
+**R2af 修复了父子页隔离并删除重复稀疏页表，继续收回短映射和移动。** Runtime 与五端使用 `feat/kernelv2`。沿用 R1 的[等待](common-kernel-r1-task-waits-20261220.md)、[陷入](common-kernel-r1-accepted-entry-20261220.md)、[原 I/O](common-kernel-r1-io-20261220.md)、[现场](common-kernel-r1-registers-20261220.md)、[操作数](common-kernel-r1-operands-20261220.md)、[执行能力](common-kernel-r1-slices-20261220.md)和[配置与反查](common-kernel-r1-execution-20261220.md)。默认部署仍为 Hosted。
 
 每次交接先重读[完整计划](../roadmap/common-kernel-native-execution-20261220.md)，按[阶段复审](../roadmap/common-kernel-native-execution-20261220.md#阶段复审)逐行核对。此表只保留当前结论和证据入口。历史记录由 Git 及各批报告保留。
 
@@ -10,20 +10,20 @@
 |---|---|---|---|
 | R0 · 1–3 | 已验收基本运行 | [改前版本](#版本和复现)与[正式镜像结果](common-kernel-r0-mounts-20261220.md)。双架构 no_std、Hosted 检查、HVF/KVM/WHPX 重启通过 | 后续按受影响路径回放。Windows 整包重建、完整版本矩阵归 R7 |
 | R1 · 4–5 | 任务状态已分离，硬件接口仍依赖 View | [最后调用者与十次回放](common-kernel-r1-execution-20261220.md)。硬件配置零字节，原始指令预算和普通执行签名已分离。Work 与 Cpu 仍要求执行视图 | 与 R2 一起移除硬件准入、调度和 syscall 对软件视图的依赖。父提交和新内核均曾出现长停顿 |
-| R2 · 6–8 | 已移除全量页身份别名树，硬件仍需冻结视图 | [执行域与 PFN](common-kernel-native-mm-20261220.md)、[实际 PTE](common-kernel-pte-20261221.md)、[区间](common-kernel-vma-20261221.md)、[预留](common-kernel-guards-20261221.md)、[匿名后备](common-kernel-physical-faults-20261221.md)、[原槽号](common-kernel-original-slots-20261221.md)、[页表变更](common-kernel-table-edits-20261221.md)、[软件翻译](common-kernel-software-translation-20261221.md)、[CPU 投影](common-kernel-cpu-projection-20261221.md)、[写者与观察](common-kernel-grant-aliases-20261221.md)。三端 162/162。另在 R2ad 复现稀疏页 fork 后修改权限会破坏隔离 | 先修稀疏页唯一 COW 所有权，再解除显式后备、写追踪、调度和 syscall 的 View 依赖 |
+| R2 · 6–8 | 稀疏 COW 隔离已修，硬件仍需冻结视图 | [执行域与 PFN](common-kernel-native-mm-20261220.md)、[实际 PTE](common-kernel-pte-20261221.md)、[区间](common-kernel-vma-20261221.md)、[预留](common-kernel-guards-20261221.md)、[匿名后备](common-kernel-physical-faults-20261221.md)、[原槽号](common-kernel-original-slots-20261221.md)、[页表变更](common-kernel-table-edits-20261221.md)、[软件翻译](common-kernel-software-translation-20261221.md)、[CPU 投影](common-kernel-cpu-projection-20261221.md)、[写者与观察](common-kernel-grant-aliases-20261221.md)、[私有页所有权](common-kernel-private-owners-20261221.md)。三端 171/171，fork 时间回退 | 先收回短映射、移动与 fork 的页所有权，再解除写追踪、调度和 syscall 的 View 依赖 |
 | R3 · 9–10 | 尚未硬件直访 | [物理后备固定宽度读写](common-kernel-r1-operands-20261220.md)复用原检查和分片访问，已脱离解释器操作数表。常驻页仍需在软件中查页 | 确认对应映射寿命后接入当前 mm 的硬件访问，验证跨页、部分完成、异常恢复及远端 mm |
-| R4 · 11–13 | 计时归属已修正，同核与跨核回退待解 | [计时归属](common-kernel-r4-accounting-20261220.md)与[交接实测](common-kernel-r2-handoff-20261220.md)。R2o 在 WHPX 的 22/24 对比 R1f 慢，旧线程时钟无法比较总核时。[R2ae 对父版](common-kernel-grant-aliases-20261221.md#交接)HVF 同核带共享页慢 37/40，WHPX 跨核对 R2ac 慢 11/24，KVM 上轮慢 13/16 | 先随 R2 移除调度的 View 依赖，再追踪唤醒到执行并消除普通交接的全局选择，核对公平性及身份 |
+| R4 · 11–13 | 计时归属已修正，同核与跨核回退待解 | [计时归属](common-kernel-r4-accounting-20261220.md)与[交接实测](common-kernel-r2-handoff-20261220.md)。R2o 在 WHPX 的 22/24 对比 R1f 慢，旧线程时钟无法比较总核时。[R2af 对父版](common-kernel-private-owners-20261221.md#交接)HVF 跨核慢 28/40，WHPX 跨核慢 31/42。KVM 既有回退未销项 | 先随 R2 移除调度的 View 依赖，再追踪唤醒到执行并消除普通交接的全局选择，核对公平性及身份 |
 | R5 · 14–15 | 可审查入口 | [硬件拦截记录](common-kernel-implicit-exits-20261219.md)可复用。尚未证明所有入口可省略完整保存 | 先审查编译产物。改保存策略前覆盖信号、嵌套、向量、迁移和任务隔离 |
 | R6 · 16–17 | 事件来源待核对 | [混合设备](common-kernel-mixed-devices-20261218.md)与[固定页回放](common-kernel-r2-handoff-20261220.md)。R2s 两次首滚窗口回执 21.13、17.05 Hz，最长 rAF 空窗 1.61、2.24 秒。未测实际不同呈现帧 | R4 回查任务交接，R6 补单设备、持续事件和实际呈现。授权依赖 R2、R3 |
 | R7 · 18–20 | 未放行 | 实测两个 Linux 环境的交接、撤销及 COW 行为。历史 gVisor 与浏览器数据不能代表新版本 | 集成时补四方同机对照、旧 Guest 纵向回放、双 ABI 差分、五端产品演练和旧入口核查 |
 
 ## 最近一次全计划复审
 
-2026-12-21，沿用 R2ad 的[第 0–6 节复审](../roadmap/common-kernel-native-execution-20261220.md)。核对 Runtime `d51ec6f3`、五端、R2u–R2ad 和[本批证据](common-kernel-grant-aliases-20261221.md)。旧第 446 批未标完成，沿用阶段内编号。
+2026-12-21，上下文恢复后重读[完整计划](../roadmap/common-kernel-native-execution-20261220.md)第 0–6 节，计划版本 `8fdf1474`。核对 Runtime `43fb1248`、五端配对、R2u 至 R2ae 和[本批镜像与结果](common-kernel-private-owners-20261221.md)。旧第 446 批未标完成，沿用阶段内编号。
 
-**阶段变化**　R2 按真实写入者统计多个授权，移除 identities 和 alias_count，修复保守登记撤销后跨 mm 过早报告干净。另以 R2ad 复现稀疏私有页父进程保护切换后 3/8 组合写入子进程，重新打开 COW 隔离。R4 的 WHPX 跨核等待次数仍波动，HVF 同核出现 0.5%–1.3% 的小幅回退，未解除切换阻塞。其余行核对沿用。R0 保持启动基线，R1、R3 仍有 View 与软件查页，R5 保留完整现场，R6 缺设备因果与实际呈现，R7 欠独立无视图构建、同机对照、gVisor 与五端矩阵。Hosted 默认不变。
+**本次复审**　R0 保留启动基线。R1 的 Work 和 Cpu 仍需 View。R2 的稀疏私有页保护切换反例已修复，删除重复 sparse_pages，保留原生和三端反例对照。新增每个驻留页 16 字节，单核 fork 到子进程时间回退 1.9%–7.3%。R3 常驻页仍需软件查询。R4 同核本次略快，跨核在 HVF 和 WHPX 复验仍慢，继续阻止切换。R5 尚无省略完整保存的证据。R6 尚缺设备与实际呈现因果。R7 欠无视图产品、同机四方、gVisor 和五端验收。Hosted 默认不变。
 
-**下一步**　沿真实驻留页维护原 COW 身份，删除重复稀疏页表。先回放父子可见性、重新保护、移动、丢弃、失败回滚及退出，再跑同一批正式 Guest 输入和对应 Hosted 测试。显式依赖 223 / 25 / 33。
+**下一步**　R2 按第 2 步继续。先去掉短 VMA 依赖缓存状态和移动时的全 mm 转换，验证未触页、混合区间、失败、撤销和旧址复用。然后收回 fork 的逐页转换和真实写故障，沿用 session_private、session_cow、handoff、mappings、writes 和 Hosted 矩阵。显式依赖 223 / 25 / 33。
 
 ## 版本和复现
 

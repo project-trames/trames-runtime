@@ -846,7 +846,6 @@ impl Memory {
             page.register_backing();
         }
         self.anonymous = self.anonymous.fork(&account);
-        self.sparse_pages.get_mut().clear();
         self.invalidate_translations();
         account.record_peak(previous_peak);
         self.account = account;
@@ -946,7 +945,6 @@ impl Memory {
         // Preserve ordinary resident tickets and COW ownership. This is not a
         // second RSS-budget admission and cannot temporarily double total usage.
         self.anonymous = self.anonymous.fork(&self.account);
-        self.sparse_pages.get_mut().clear();
         self.invalidate_translations();
         self.account.record_peak(peak);
         Ok(())

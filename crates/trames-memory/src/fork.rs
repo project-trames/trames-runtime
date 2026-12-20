@@ -33,24 +33,6 @@ fn isolate(source: &Page) -> Result<Arc<PageBytes>, MemoryError> {
     }
 }
 
-// New wrappers pin the original sparse bytes to establish COW identity.
-// A rejected child must not grow the original descriptor cache, retire
-// translations or disturb entries borrowed before the transaction.
-struct SparseOwners<'a> {
-    parent: &'a Memory,
-    created: Slots<u64>,
-}
-impl Drop for SparseOwners<'_> {
-    fn drop(&mut self) {
-        if !self.created.is_empty() {
-            let mut pages = self.parent.sparse_pages.borrow_mut();
-            for base in self.created.iter() {
-                pages.remove(base);
-            }
-        }
-    }
-}
-
 fn inherit(
     source: &Page,
     account: &Arc<residency::Account>,
@@ -170,7 +152,6 @@ impl Memory {
             mmu: self.mmu.as_ref().map(|_| Box::default()),
             pages: self.pages.clone(),
             anonymous,
-            sparse_pages: RefCell::new(BTreeMap::new()),
             parallel_anonymous_dirty: false,
             parallel_anonymous_changes: Vec::new(),
             anonymous_retired: Vec::new(),
@@ -229,10 +210,9 @@ impl Memory {
         }
         // A retained worker can have reached pages absent from the coordinator's
         // descriptor table. Fork them through the same COW boundary as pages.
-        let mut owners = SparseOwners {
-            parent: self,
-            created: Slots::new(),
-        };
+        // Keep parent descriptors private to this transaction until the
+        // child and all its COW charges have been admitted.
+        let mut owners = Slots::new();
         for base in self.anonymous.try_populated()? {
             if self.vma_policy.nofork.contains(base) || self.vma_policy.wipe.contains(base) {
                 continue;
@@ -242,8 +222,11 @@ impl Memory {
                     v.grow(cloned.pages.len(), cloned.frames.len())?;
                 }
             }
-            let source = self.try_sparse_page(base, || owners.created.try_push(base))?;
-            let page = inherit(source, &cloned.account, retained, &mut cow_parents)?;
+            let owner = self.sparse_descriptor(base)?;
+            let page = inherit(&owner.page, &cloned.account, retained, &mut cow_parents)?;
+            if !retained && owner.pending {
+                owners.try_push(owner)?;
+            }
             cloned.anonymous.remove(base, base + PAGE_SIZE);
             cloned.try_insert_owned_page(base, page)?;
         }
@@ -256,7 +239,9 @@ impl Memory {
             v.check()?;
         }
         cloned.fork_view = view;
-        owners.created = Slots::new();
+        for owner in owners {
+            owner.publish();
+        }
         // Commit only after every child charge succeeded. No tentative child
         // can execute while it shares a still-writable parent CPU alias.
         if !cow_parents.is_empty() {

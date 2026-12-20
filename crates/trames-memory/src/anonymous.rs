@@ -127,6 +127,36 @@ impl Physical {
 pub(super) struct Resident {
     pub bytes: Arc<SharedPage>,
     pub charge: Arc<Charge>,
+    // The original mm owns this descriptor. Hardware readers pin the
+    // resident, never PageBytes, so only real COW owners count as sharing.
+    owner: trames_shared::state::Slot<Option<Arc<Page>>>,
+}
+
+impl Resident {
+    pub(super) fn owner_count(&self) -> usize {
+        self.owner
+            .with(|owner| owner.as_ref().map_or(1, |p| Arc::strong_count(&p.bytes)))
+    }
+    #[cfg(test)]
+    pub(super) fn descriptor(&self) -> Option<Arc<Page>> {
+        self.owner.load()
+    }
+}
+
+// Only the mm under structural custody can install or transfer an owner.
+// Worker access to the same resident operates on bytes and charge directly.
+pub(super) struct Descriptor {
+    resident: Arc<Resident>,
+    pub(super) page: Arc<Page>,
+    pub(super) pending: bool,
+}
+
+impl Descriptor {
+    pub(super) fn publish(self) {
+        if self.pending {
+            drop(self.resident.owner.replace(Some(self.page)));
+        }
+    }
 }
 // An aligned hardware run and every constituent 4 KiB page share one
 // publication domain. Table snapshots pin the original owners while
@@ -270,6 +300,7 @@ impl Store {
             offset,
         });
         Arc::new(Resident {
+            owner: Default::default(),
             bytes: Arc::new(SharedPage::from_hardware(storage)),
             charge: Charge::native(&self.account, &r.charge, offset),
         })
@@ -300,6 +331,7 @@ impl Store {
                 None => zero
                     .get_or_insert_with(|| {
                         Arc::new(Resident {
+                            owner: Default::default(),
                             bytes: SharedPage::from_owned(PageBytes::Zero, slot.take().unwrap()()),
                             charge: Charge::new(&self.account),
                         })
@@ -408,12 +440,12 @@ impl Store {
         &self,
         start: u64,
         end: u64,
-        mut visit: impl FnMut(u64),
+        mut visit: impl FnMut(u64, Option<&Resident>),
     ) -> Result<(), MemoryError> {
         for shard in self.snapshots(start, end) {
             for (&base, page) in shard.pages.range(start..end) {
                 if page.charge.resident() && shard.covering(base).is_none() {
-                    visit(base);
+                    visit(base, Some(page));
                 }
             }
             let first = shard.covering(start).map_or(start, |(at, _)| at);
@@ -429,7 +461,8 @@ impl Store {
                     r.residency((lo - at) as usize, &mut flags[..count])?;
                     for (i, &bit) in flags[..count].iter().enumerate() {
                         if bit & 1 != 0 {
-                            visit(lo + i as u64 * PAGE_SIZE);
+                            let base = lo + i as u64 * PAGE_SIZE;
+                            visit(base, shard.pages.get(&base).map(Arc::as_ref));
                         }
                     }
                     lo += count as u64 * PAGE_SIZE;
@@ -921,7 +954,7 @@ impl Anonymous {
             if store.native {
                 // A failed native residency query contributes only the pages
                 // actually observed. Never allocate a dense VM-sized bitmap.
-                let _ = store.visit_resident(start, range.end, |_| count += 1);
+                let _ = store.visit_resident(start, range.end, |_, _| count += 1);
             } else {
                 for shard in store.shards.populated() {
                     count += shard.inspect(|s| {
@@ -1284,12 +1317,8 @@ impl Memory {
             } else {
                 break;
             };
-            let page = if let Some(existing) = self.sparse_pages.get_mut().remove(&at) {
-                (*existing).clone()
-            } else if n == 0 || store.lookup(at).is_some() {
-                let page = self.sparse_page(at).clone();
-                self.sparse_pages.get_mut().remove(&at);
-                page
+            let page = if n == 0 || store.lookup(at).is_some() {
+                self.take_sparse_page(at)
             } else {
                 let mut page = template.page.clone();
                 if page.backing.as_mut().unwrap().try_resolve(at).is_err() {
@@ -1335,7 +1364,7 @@ impl Memory {
                 page.charge = Charge::new(&self.account);
                 page
             } else {
-                self.sparse_page(base).clone()
+                self.take_sparse_page(base)
             };
             if !self.has_parallel_users() {
                 let range = self.anonymous.containing(base).unwrap().1;
@@ -1345,7 +1374,6 @@ impl Memory {
                 }
             }
 
-            self.sparse_pages.get_mut().remove(&base);
             self.invalidate_translations();
             self.retire_anonymous_range(base, base + PAGE_SIZE);
             self.anonymous.remove(base, base + PAGE_SIZE);
@@ -1381,55 +1409,69 @@ impl Memory {
         Ok(())
     }
     pub(super) fn sparse_page(&self, base: u64) -> &Page {
-        self.try_sparse_page(base, || Ok(()))
-            .expect("sparse descriptor exhausted")
+        let descriptor = self
+            .sparse_descriptor(base)
+            .expect("sparse descriptor exhausted");
+        let pointer = Arc::as_ptr(&descriptor.page);
+        descriptor.publish();
+        // SAFETY: the live mapping pins the resident and its installed Page.
+        // Under &Memory all subsequent accesses find the same descriptor,
+        // including fork. Replacement, transfer or pruning of the current
+        // owner requires a mapping change under &mut Memory. Workers can
+        // add other residents but cannot change this owner.
+        unsafe { &*pointer }
     }
-    pub(super) fn try_sparse_page(
-        &self,
-        base: u64,
-        before_insert: impl FnOnce() -> Result<(), MemoryError>,
-    ) -> Result<&Page, MemoryError> {
-        use alloc::collections::btree_map::Entry;
+    fn take_sparse_page(&mut self, base: u64) -> Page {
+        let descriptor = self
+            .sparse_descriptor(base)
+            .expect("sparse descriptor exhausted");
+        drop(descriptor.resident.owner.take());
+        Arc::unwrap_or_clone(descriptor.page)
+    }
+    pub(super) fn sparse_descriptor(&self, base: u64) -> Result<Descriptor, MemoryError> {
         let range = self
             .anonymous
             .containing(base)
             .expect("anonymous translation")
             .1;
-        let mut pages = self.sparse_pages.borrow_mut();
-        let page = match pages.entry(base) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                before_insert()?;
-                let resident = range.template.store.get(base);
-                let mut page = range.template.page.clone();
-                page.charge = resident.charge.clone();
-                if let Some(backing) = &mut page.backing {
-                    backing.resolve(base);
-                    page.register_backing();
-                } else {
-                    page.bytes =
-                        crate::fork::try_arc(PageBytes::Concurrent(resident.bytes.clone()))?;
-                }
-                entry.insert(crate::fork::try_arc(page)?)
-            }
-        };
-        let pointer = Arc::as_ptr(page);
-        drop(pages);
-        // SAFETY: coordinator-local wrappers are retained until a VM mutation
-        // invalidates translations. Insertion never moves an Arc allocation.
-        Ok(unsafe { &*pointer })
+        let resident = range.template.store.get(base);
+        let template = &range.template.page;
+        let previous = resident.owner.load();
+        if previous.as_ref().is_some_and(|p| {
+            p.instruction_revision == template.instruction_revision
+                && p.permissions == template.permissions
+                && p.mapping == template.mapping
+        }) {
+            return Ok(Descriptor {
+                resident,
+                page: previous.unwrap(),
+                pending: false,
+            });
+        }
+        let mut page = template.clone();
+        page.charge = resident.charge.clone();
+        if let Some(backing) = &mut page.backing {
+            backing.resolve(base);
+            page.register_backing();
+        } else if let Some(previous) = previous {
+            // A new VMA revision can change access rights or move this
+            // page. It cannot sever the parent's original COW share.
+            page.bytes = previous.bytes.clone();
+        } else {
+            page.bytes = crate::fork::try_arc(PageBytes::Concurrent(resident.bytes.clone()))?;
+        }
+        Ok(Descriptor {
+            resident,
+            page: crate::fork::try_arc(page)?,
+            pending: true,
+        })
     }
-    pub(super) fn retire_sparse(&mut self, start: u64, end: u64) {
+    pub(super) fn invalidate_sparse_translations(&mut self) {
         // Readers of a retired generation must not follow a new root.
-        // The live edit path can rebind its own readers under mm admission.
+        // Metadata refresh at the next access preserves physical ownership.
         self.anonymous.live = Default::default();
         self.parallel_anonymous_dirty = true;
         self.invalidate_translations();
-        let pages = self.sparse_pages.get_mut();
-        let keys: Vec<_> = pages.range(start..end).map(|(&base, _)| base).collect();
-        for base in keys {
-            pages.remove(&base);
-        }
     }
 }
 
@@ -1507,6 +1549,7 @@ mod tests {
                 retired: retired.clone(),
             }));
             let resident = Arc::new(Resident {
+                owner: Default::default(),
                 bytes: Arc::new(bytes),
                 charge: Charge::new(&memory.account),
             });
@@ -1599,6 +1642,120 @@ mod tests {
         child.write_array(base, 99u64.to_le_bytes()).unwrap();
         assert_eq!(m.read_u64(base).unwrap(), 8);
         assert_eq!(child.read_u64(base).unwrap(), 99);
+    }
+
+    #[test]
+    fn sparse_fork_keeps_private_bytes_through_parent_protection_changes() {
+        let base = 1 << 32;
+        let mut outcomes = Vec::new();
+        for hardware in [false, true] {
+            for worker in [false, true] {
+                for protect in [false, true] {
+                    let mut parent = if hardware {
+                        Memory::unprojected(1 << 26)
+                    } else {
+                        Memory::default()
+                    };
+                    parent.map(base, 1 << 30, Permissions::RW).unwrap();
+                    let mut registry = Registry::default();
+                    if hardware {
+                        registry.use_hardware();
+                    }
+                    let mut view = parent.parallel_view(&mut registry).unwrap();
+                    if hardware {
+                        view.enable_hardware();
+                    }
+                    view.write_array(base, [17; 8]).unwrap();
+                    drop(view);
+                    parent.commit_parallel().unwrap();
+                    assert!(parent.pages.is_empty());
+                    let child = parent.try_fork().unwrap();
+                    if protect {
+                        parent.protect(base, PAGE_SIZE, Permissions::R).unwrap();
+                        parent.protect(base, PAGE_SIZE, Permissions::RW).unwrap();
+                    }
+                    if worker {
+                        let mut view = parent.parallel_view(&mut registry).unwrap();
+                        if hardware {
+                            view.enable_hardware();
+                        }
+                        view.write_array(base, [29; 8]).unwrap();
+                        drop(view);
+                        parent.commit_parallel().unwrap();
+                    } else {
+                        parent.write_array(base, [29; 8]).unwrap();
+                    }
+                    outcomes.push((
+                        hardware,
+                        worker,
+                        protect,
+                        parent.read_array::<1>(base).unwrap()[0],
+                        child.read_array::<1>(base).unwrap()[0],
+                    ));
+                }
+            }
+        }
+        assert!(
+            outcomes.iter().all(|row| row.3 == 29 && row.4 == 17),
+            "{outcomes:?}"
+        );
+    }
+
+    #[test]
+    fn sparse_forks_survive_moving_discarding_and_reusing_the_parent_range() {
+        let base = 1 << 32;
+        let moved = 1 << 34;
+        let size = 1 << 30;
+        let mut parent = Memory::unprojected(1 << 26);
+        parent.map(base, size, Permissions::RW).unwrap();
+        let mut registry = Registry::default();
+        registry.use_hardware_cow();
+        let mut view = parent.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        for i in 0..3 {
+            view.write_array(base + i * PAGE_SIZE, [i as u8 + 17])
+                .unwrap();
+        }
+        drop(view);
+        parent.commit_parallel().unwrap();
+        let original = Arc::downgrade(
+            &parent
+                .anonymous
+                .containing(base)
+                .unwrap()
+                .1
+                .template
+                .store
+                .lookup(base)
+                .unwrap(),
+        );
+        let mut first = parent.try_fork().unwrap();
+        parent.remap(base, size, moved, size, false).unwrap();
+        assert!(parent.pages.is_empty());
+        parent.map(base, size, Permissions::RW).unwrap();
+        parent.write_array(base, [31]).unwrap();
+        parent.discard(moved + PAGE_SIZE, PAGE_SIZE).unwrap();
+        parent.protect(moved, PAGE_SIZE, Permissions::R).unwrap();
+        let second = parent.try_fork().unwrap();
+        parent.protect(moved, PAGE_SIZE, Permissions::RW).unwrap();
+        first.write_array(base + 2 * PAGE_SIZE, [37]).unwrap();
+        parent.write_array(moved, [29]).unwrap();
+        parent.write_array(moved + PAGE_SIZE, [41]).unwrap();
+        assert_eq!(first.read_array::<1>(base).unwrap(), [17]);
+        assert_eq!(first.read_array::<1>(base + PAGE_SIZE).unwrap(), [18]);
+        assert_eq!(first.read_array::<1>(base + 2 * PAGE_SIZE).unwrap(), [37]);
+        assert_eq!(parent.read_array::<1>(base).unwrap(), [31]);
+        assert_eq!(parent.read_array::<1>(moved).unwrap(), [29]);
+        assert_eq!(parent.read_array::<1>(moved + PAGE_SIZE).unwrap(), [41]);
+        assert_eq!(parent.read_array::<1>(moved + 2 * PAGE_SIZE).unwrap(), [19]);
+        assert_eq!(second.read_array::<1>(base).unwrap(), [31]);
+        assert_eq!(second.read_array::<1>(moved).unwrap(), [17]);
+        assert_eq!(second.read_array::<1>(moved + PAGE_SIZE).unwrap(), [0]);
+        assert_eq!(second.read_array::<1>(moved + 2 * PAGE_SIZE).unwrap(), [19]);
+        drop(parent);
+        assert!(original.upgrade().is_none());
+        assert_eq!(second.read_array::<1>(moved).unwrap(), [17]);
+        assert_eq!(first.read_array::<1>(base).unwrap(), [17]);
     }
 
     #[test]

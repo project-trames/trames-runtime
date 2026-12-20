@@ -84,12 +84,8 @@ impl Memory {
             for (a, r) in self.anonymous.overlapping(start, end) {
                 let lo = a.max(start);
                 let hi = r.end.min(end);
-                result = r.template.store.visit_resident(lo, hi, |base| {
-                    let owners = self
-                        .sparse_pages
-                        .borrow()
-                        .get(&base)
-                        .map_or(1, |p| Arc::strong_count(&p.bytes));
+                result = r.template.store.visit_resident(lo, hi, |base, resident| {
+                    let owners = resident.map_or(1, |page| page.owner_count());
                     area.page(
                         owners,
                         true,
@@ -338,7 +334,16 @@ mod tests {
         parent.map(PAGE_SIZE, 1 << 38, Permissions::RW).unwrap();
         assert_eq!(fields(&parent, false)["Rss"], 0);
         assert_eq!(parent.resident_bytes(), 0);
-        assert!(parent.sparse_pages.borrow().is_empty());
+        assert!(parent
+            .anonymous
+            .containing(PAGE_SIZE)
+            .unwrap()
+            .1
+            .template
+            .store
+            .lookup(PAGE_SIZE)
+            .is_none());
+        assert!(parent.pages.is_empty());
         parent.write(PAGE_SIZE, &[1]).unwrap();
         parent.write(1 << 36, &[1]).unwrap();
         let mut child = parent.try_fork().unwrap();
@@ -361,6 +366,34 @@ mod tests {
         }
         drop(child);
         assert_eq!(fields(&parent, true)["Private_Dirty"], 8);
+    }
+
+    #[test]
+    fn sparse_census_uses_original_cow_identity_across_protection_and_exit() {
+        let base = 1 << 32;
+        let mut parent = Memory::unprojected(1 << 26);
+        parent.map(base, 1 << 30, Permissions::RW).unwrap();
+        let mut registry = parallel::Registry::default();
+        registry.use_hardware();
+        let mut view = parent.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        view.write_array(base, [11]).unwrap();
+        drop(view);
+        parent.commit_parallel().unwrap();
+        let child = parent.try_fork().unwrap();
+        parent.protect(base, PAGE_SIZE, Permissions::R).unwrap();
+        for mm in [&parent, &child] {
+            let stats = fields(mm, true);
+            assert_eq!(
+                (stats["Rss"], stats["Pss"], stats["Shared_Dirty"]),
+                (4, 2, 4)
+            );
+        }
+        assert_eq!(parent.read_array::<1>(base).unwrap(), [11]);
+        assert_eq!(fields(&parent, true)["Pss"], 2);
+        drop(child);
+        let stats = fields(&parent, true);
+        assert_eq!((stats["Pss"], stats["Private_Dirty"]), (4, 4));
     }
 
     #[test]

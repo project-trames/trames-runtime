@@ -434,7 +434,6 @@ pub struct Memory {
     locks: locking::Locks,
     future_lock: Option<bool>,
     anonymous: anonymous::Anonymous,
-    sparse_pages: RefCell<BTreeMap<u64, Arc<Page>>>,
     parallel_anonymous_dirty: bool,
     parallel_anonymous_changes: Vec<core::ops::Range<u64>>,
     anonymous_retired: Vec<anonymous::Retirement>,
@@ -625,7 +624,6 @@ impl Memory {
             locks: Default::default(),
             future_lock: None,
             anonymous: anonymous::Anonymous::default(),
-            sparse_pages: RefCell::new(BTreeMap::new()),
             parallel_anonymous_dirty: false,
             parallel_anonymous_changes: Vec::new(),
             anonymous_retired: Vec::new(),
@@ -1061,7 +1059,7 @@ impl Memory {
         self.vma_policy.remove(address, end);
         self.locks.remove(address, end);
         self.invalidate_proc_reads(address, end);
-        self.retire_sparse(address, end);
+        self.invalidate_sparse_translations();
         self.retire_anonymous_range(address, end);
         if self.anonymous.overlaps(address, end) {
             self.note_anonymous_change(address, end);
@@ -1363,7 +1361,7 @@ impl Memory {
             Vec::new()
         };
         self.invalidate_proc_reads(address, end);
-        self.retire_sparse(address, end);
+        self.invalidate_sparse_translations();
         self.advance_mapping_revision(address, end, Some(permissions));
         for (a, mut r) in self.anonymous.extract(address, end) {
             let template = Arc::make_mut(&mut r.template);

@@ -1184,7 +1184,7 @@ impl Memory {
             faults.remove(address, end, false, None);
         }
         self.invalidate_proc_reads(address, end);
-        self.retire_sparse(address, end);
+        self.invalidate_sparse_translations();
         self.retire_anonymous_range(address, end);
         self.advance_code_revision();
         for (a, mut r) in self.anonymous.extract(address, end) {

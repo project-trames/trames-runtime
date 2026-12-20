@@ -460,8 +460,23 @@ mod tests {
         drop(view);
         mm.commit_parallel().unwrap();
         assert_eq!(mm.read_array::<1>(base).unwrap(), [1]);
-        let original = mm.sparse_pages.borrow().get(&base).cloned().unwrap();
-        let before = mm.sparse_pages.borrow().len();
+        let store = mm
+            .anonymous
+            .containing(base)
+            .unwrap()
+            .1
+            .template
+            .store
+            .clone();
+        let descriptor = |address| store.lookup(address).unwrap().descriptor();
+        let original = descriptor(base).unwrap();
+        let count = || {
+            (0..512u64)
+                .filter(|i| descriptor(base + *i * PAGE_SIZE).is_some())
+                .count()
+        };
+        let before = count();
+        assert_eq!(before, 1);
         let epoch = mm.fork_epoch.get();
         let total = mm.account.total.as_ref().unwrap();
         let rss = total.used.load(Ordering::Relaxed);
@@ -473,8 +488,8 @@ mod tests {
         );
         for _ in 0..3 {
             assert!(matches!(mm.try_fork_for(42), Err(MemoryError::Limit)));
-            assert_eq!(mm.sparse_pages.borrow().len(), before);
-            assert!(Arc::ptr_eq(&mm.sparse_pages.borrow()[&base], &original));
+            assert_eq!(count(), before);
+            assert!(Arc::ptr_eq(&descriptor(base).unwrap(), &original));
             assert_eq!(total.used.load(Ordering::Relaxed), rss);
             assert_eq!(mm.fork_epoch.get(), epoch);
             assert_eq!(zone.fork_views.load(Ordering::Relaxed), 0);
