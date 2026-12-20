@@ -2479,7 +2479,7 @@ impl<C: Cpu> Epoch<C> {
         }
         false
     }
-    #[cfg(all(test, trames_interpreter_conformance))]
+    #[cfg(test)]
     pub fn take_with_engine(&self, slot: usize, engine: &mut C::Engine) -> Option<Box<Job<C>>> {
         self.take_turn(slot, engine, None)
     }
@@ -2838,10 +2838,16 @@ impl<C: Cpu> Epoch<C> {
             q.sleeping_slots &= !(1 << slot);
         }
     }
-    #[cfg(all(test, trames_interpreter_conformance))]
+    #[cfg(test)]
     pub fn park(&self, job: Box<Job<C>>, waiting: Option<WaitState>) {
         let mut exits = ExitRequests::default();
-        drop(self.return_task(job, waiting, &mut exits, &mut None));
+        drop(self.return_task(
+            job,
+            waiting,
+            &mut exits,
+            #[cfg(not(target_os = "none"))]
+            &mut None,
+        ));
         dispatch_exits(exits);
     }
 

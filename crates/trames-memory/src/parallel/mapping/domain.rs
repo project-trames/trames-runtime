@@ -65,6 +65,7 @@ impl Journal {
     }
 }
 
+#[derive(Default)]
 struct Domain {
     journal: Slot<Journal>,
     #[cfg(test)]
@@ -72,18 +73,6 @@ struct Domain {
     changes: Arc<Readiness>,
     #[cfg(not(target_os = "none"))]
     blocking: (parking_lot::Mutex<()>, parking_lot::Condvar),
-}
-impl Default for Domain {
-    fn default() -> Self {
-        Self {
-            journal: Slot::default(),
-            #[cfg(test)]
-            reclaims: AtomicUsize::new(0),
-            changes: Arc::default(),
-            #[cfg(not(target_os = "none"))]
-            blocking: Default::default(),
-        }
-    }
 }
 #[derive(Default)]
 pub(crate) struct Publication(Arc<Domain>);

@@ -144,7 +144,7 @@ impl Memory {
             return root.borrow_mut().edit_anonymous_live(address, len, edit);
         }
         let end = Self::mapping_end(address, len).ok()?;
-        self.edit_private_ranges(&[address..end], Some(edit), |m| {
+        self.edit_private_ranges(core::slice::from_ref(&(address..end)), Some(edit), |m| {
             m.apply_anonymous_edit(address, len, edit)
         })
     }

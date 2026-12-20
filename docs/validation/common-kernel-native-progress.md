@@ -1,6 +1,6 @@
 # 通用内核全阶段进度
 
-**R4a 后回到 R2。下一批先让硬件生产构建看不到冻结视图的构造入口，按报错和真实调用图切换 mm 所有权。WHPX 跨核回退仍在。** Runtime 与五端使用 `feat/kernelv2`。沿用 R1 的[等待](common-kernel-r1-task-waits-20261220.md)、[陷入](common-kernel-r1-accepted-entry-20261220.md)、[原 I/O](common-kernel-r1-io-20261220.md)、[现场](common-kernel-r1-registers-20261220.md)、[操作数](common-kernel-r1-operands-20261220.md)、[执行能力](common-kernel-r1-slices-20261220.md)和[配置与反查](common-kernel-r1-execution-20261220.md)。默认部署仍为 Hosted。
+**R4a 后回到 R2。按[实现顺序与提交边界](../roadmap/common-kernel-native-execution-20261220.md#实现顺序与提交边界)先禁用硬件目标的冻结视图构造，汇总真实依赖。WHPX 跨核回退仍在。** Runtime 与五端使用 `feat/kernelv2`。沿用 R1 的[等待](common-kernel-r1-task-waits-20261220.md)、[陷入](common-kernel-r1-accepted-entry-20261220.md)、[原 I/O](common-kernel-r1-io-20261220.md)、[现场](common-kernel-r1-registers-20261220.md)、[操作数](common-kernel-r1-operands-20261220.md)、[执行能力](common-kernel-r1-slices-20261220.md)和[配置与反查](common-kernel-r1-execution-20261220.md)。默认部署仍为 Hosted。
 
 每次交接先重读[完整计划](../roadmap/common-kernel-native-execution-20261220.md)，按[阶段复审](../roadmap/common-kernel-native-execution-20261220.md#阶段复审)逐行核对。此表只保留当前结论和证据入口。历史记录由 Git 及各批报告保留。
 
@@ -19,15 +19,15 @@
 
 ## 最近一次全计划复审
 
-2026-12-20，R4a 后按所有权重排工作。复核[计划](../roadmap/common-kernel-native-execution-20261220.md)第 0–6 节、Runtime `8cdc1b81`、五端配对引用、R2s、R2t 与 R4a 记录。本次只改计划和检查。旧第 446 批只有进行中记录，沿用阶段内编号。
+2026-12-20，完成 R4a 后的实施计划复审。对照[计划第 0–6 节](../roadmap/common-kernel-native-execution-20261220.md)、Runtime `76135c9a`、五端配套提交及[上轮 CI](https://github.com/project-trames/trames-runtime/actions/runs/50640125386)。按[实现顺序与提交边界](../roadmap/common-kernel-native-execution-20261220.md#实现顺序与提交边界)推进。沿用阶段内编号，旧第 446 批只有进行中记录。
 
-**逐项核对**　R0 沿用正式重启结果。R1 原有任务状态与寄存器接管保留，硬件入口的 View 依赖仍未解除。R2 已有共享根、物理页撤销与在途引用，但缺页仍经 View 导出 Frame，映射修改仍刷新 Snapshot。R3 当前 mm 仍查软件页。R4 保留计时修正，暂缓队列调优。R5 仍需完整保存。R6 首滚长停顿未归因。R7 缺四方同机、双 ABI gVisor、五端实机及删除证明，维持 Hosted 默认。
+**逐项核对**　R0 保留启动基线。R1 保留 Linux 任务和寄存器所有权，Work 与 Cpu 仍携带 View。R2 保留共享根、撤销与在途页引用。Space 缺页依赖视图导出，Level.children 持有子页表和数据页引用，须先交接真实寿命。R3 当前 mm 仍查软件页。R4 计时修正保留，跨核回退未解除。R5 保留完整现场。R6 长停顿与实际呈现仍需验证。R7 缺同机四方、双 ABI gVisor、五端实机与删除证明。维持 Hosted 默认。
 
-**检查基线**　[依赖清单](../../tests/abi/kernel-std/native-mm.tsv)共 290 个文件、所属项与符号的组合。Runtime 231 个，分布为 Session 100、KVM 51、Guest 42、内存结构字段 24、Engine 10、Linux 4。配套源码 HVF 25、WHPX 34。它包含导入与签名，不能换算成执行次数、耗时或进度。按 mm、页寿命、调度和访问责任成组删除，禁止逐行包装绕开检查。
+**验证前置**　CI 中由 [Runtime 工作流](../../.github/workflows/runtime.yml) 取推送前或 PR 基准清单并运行检查，公共 Python 脚本只处理源码与依赖边界。实际执行工作流检查段，工具测试 17 项通过。沿用[清单](../../tests/abi/kernel-std/native-mm.tsv) 290 个显式位置，Runtime 231、HVF 25、WHPX 34。清单没有放宽，三处严格清零仍未满足。它包含导入和签名，不能折算成运行成本或完成率。
 
-**验证**　[检查工具](../../tests/abi/kernel-std/README.md#native-memory-dependencies)在 macOS 与 Linux 各通过 17 项测试。macOS 通过 Clippy、`python3 scripts/check-execution-boundaries.py` 及两端适配源码核对。Linux 核对 Runtime 通过。模拟恢复一项已删依赖被拒绝。三处 `--native-mm-clean` 均如期失败。此项没有增加 R2 已验收范围。
+**受影响检查**　修正匿名编辑单区间借用和 Domain 默认初始化。撤销测试直接走已有的 apply_anonymous_edit，调度测试复用 take_turn 和 return_task。仅为 Io 枚举保留内联重试状态的 Clippy 例外，防止在每次重试引入分配。macOS 全工作区严格 Clippy、格式检查、解释器和原生函数撤销 2 项通过。Linux ARM 的 JIT 严格 Clippy、撤销 1 项及内存库 513 项通过，6 项忽略。Linux ARM 默认 ABI 和 macOS 全特性 amd64 配置各通过 16 项调度测试。macOS 首次回环监听被沙盒禁止，仅在沙盒外重跑该项通过。
 
-**下一步**　让生产硬件目标排除软件视图构造与提交，沿所有调用者接通同一 mm。用 session_handoff、session_withdrawal、session_mappings 和 session_writes 对照同 mm 交接、并发撤销、缺页、COW、共享写与最后释放，补用户访问恢复、别名和设备固定页用例。保留软件后端独立回归。待有内核改动再测 WHPX 与固定页面。
+**下一步**　从硬件独立构建排除软件视图构造、导出和提交，在本地汇总全部接口依赖。先交还原 mm 的执行域与映射许可，同时解决硬件页身份、调度准入和用户访问的剩余依赖。按原 ELF 验同 mm 交接、并发缺页、撤销、COW、共享写入与最后释放。此轮没有切换内存模型，不增加 R2 验收范围。涉及运行机制的改动落地后再复测 WHPX 和固定页面。
 
 ## 版本和复现
 

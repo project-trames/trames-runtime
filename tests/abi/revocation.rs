@@ -533,9 +533,7 @@ fn concurrent_revocation<E: Default>(
                     drop(issuer.take());
                     memory.commit_parallel().unwrap();
                     match transition {
-                        Race(Unmap, _) => memory.unmap(BASE, LEN),
-                        Race(Discard, _) => memory.discard(BASE, LEN),
-                        Race(Protect(permissions), _) => memory.protect(BASE, LEN, permissions),
+                        Race(change, _) => memory.apply_anonymous_edit(BASE, LEN, change),
                         Remap => memory.map(BASE, LEN, Permissions::RW),
                         Check => unreachable!(),
                     }

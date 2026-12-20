@@ -7,6 +7,10 @@ use trames_linux::{FilePending, PendingIo};
 /// Armed and unbound are mutually exclusive. The closed-session form
 /// boxes only a cross-mm transfer; ordinary completions allocate nothing.
 #[derive(Default)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the boxed job owns its retry state inline to avoid allocating on each I/O retry"
+)]
 pub(crate) enum Io<W = PendingIo> {
     #[default]
     Idle,
