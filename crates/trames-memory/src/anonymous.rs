@@ -99,11 +99,30 @@ pub(super) struct Physical {
     pub permissions: Permissions,
     pub code_revision: u64,
     pub resident: Arc<Resident>,
+    pub bytes: Arc<SharedPage>,
+    pub shared: bool,
+    pub can_split: bool,
 }
 impl Physical {
-    pub(super) fn new(base: u64, range: &Range, resident: Arc<Resident>) -> Self {
+    pub(super) fn new(
+        base: u64,
+        range: &Range,
+        resident: Arc<Resident>,
+        access: Option<Access>,
+    ) -> Self {
         let page = &range.template.page;
+        let (bytes, shared) = resident.with_anonymous(|bytes, owner| {
+            (
+                bytes.clone(),
+                owner.is_some_and(|p| Arc::strong_count(p) > 1),
+            )
+        });
         Self {
+            bytes,
+            shared,
+            can_split: shared
+                && access == Some(Access::Write)
+                && !range.template.store.native_contains(base),
             base,
             permissions: page.permissions,
             code_revision: page.instruction_revision,
@@ -120,41 +139,116 @@ impl Physical {
         resident
             .charge
             .resident()
-            .then(|| Self::new(base, range, resident))
+            .then(|| Self::new(base, range, resident, None))
     }
 }
 
 pub(super) struct Resident {
-    pub bytes: Arc<SharedPage>,
     pub charge: Arc<Charge>,
-    // The original mm owns this descriptor. Hardware readers pin the
-    // resident, never PageBytes, so only real COW owners count as sharing.
-    owner: trames_shared::state::Slot<Option<Arc<Page>>>,
+    owner: trames_shared::state::Slot<Owner>,
+}
+
+// Each mapping owns exactly one reference. Only fork needs a shared
+// PageBytes identity. Only an actual Linux Page consumer needs a descriptor.
+// A hardware translation or a byte loan retains SharedPage independently.
+#[derive(Clone)]
+enum Owner {
+    Private(Arc<SharedPage>),
+    Forked(Arc<PageBytes>),
+    Described(Arc<Page>),
 }
 
 impl Resident {
     pub(super) fn owner_count(&self) -> usize {
-        self.owner
-            .with(|owner| owner.as_ref().map_or(1, |p| Arc::strong_count(&p.bytes)))
+        self.owner.with(|owner| match owner {
+            Owner::Private(_) => 1,
+            Owner::Forked(bytes) => Arc::strong_count(bytes),
+            Owner::Described(page) => Arc::strong_count(&page.bytes),
+        })
     }
+
+    // Only copy scalar state and retain existing references under the gate.
+    // A PageBytes identity can have a single COW owner and still be
+    // observable through a descriptor. Only Private omits that identity.
+    pub(super) fn with_anonymous<T>(
+        &self,
+        pin: impl FnOnce(&Arc<SharedPage>, Option<&Arc<PageBytes>>) -> T,
+    ) -> T {
+        self.owner.with(|owner| {
+            let bytes = match owner {
+                Owner::Private(bytes) => return pin(bytes, None),
+                Owner::Forked(bytes) => bytes,
+                Owner::Described(page) => &page.bytes,
+            };
+            pin(bytes.shared().expect("anonymous storage"), Some(bytes))
+        })
+    }
+
+    pub(super) fn prepare_share(
+        self: &Arc<Self>,
+    ) -> Result<(Arc<PageBytes>, Option<Pending>), MemoryError> {
+        match self.owner.with(|owner| owner.clone()) {
+            Owner::Private(bytes) => {
+                let shared = crate::fork::try_arc(PageBytes::Concurrent(bytes))?;
+                let parent = Pending {
+                    resident: self.clone(),
+                    owner: Owner::Forked(shared.clone()),
+                };
+                Ok((shared, Some(parent)))
+            }
+            Owner::Forked(bytes) => Ok((bytes, None)),
+            Owner::Described(page) => Ok((page.bytes.clone(), None)),
+        }
+    }
+
+    // A complete mm cohort and exclusive mapping custody exclude competing
+    // access. Keep the old COW share until even dormant PTEs are revoked:
+    // the last sibling can reuse the physical bytes as soon as we drop it.
+    pub(super) fn split(&self, bytes: Arc<SharedPage>, withdraw: impl FnOnce()) {
+        let old = self.owner.replace(Owner::Private(bytes));
+        withdraw();
+        drop(old);
+    }
+
     #[cfg(test)]
     pub(super) fn descriptor(&self) -> Option<Arc<Page>> {
-        self.owner.load()
+        self.owner.with(|owner| match owner {
+            Owner::Described(page) => Some(page.clone()),
+            _ => None,
+        })
+    }
+    #[cfg(test)]
+    pub(super) fn private(&self) -> bool {
+        self.owner.with(|owner| matches!(owner, Owner::Private(_)))
     }
 }
 
-// Only the mm under structural custody can install or transfer an owner.
-// Worker access to the same resident operates on bytes and charge directly.
+// Publish the parent's ownership only after every child admission succeeds.
+pub(super) struct Pending {
+    resident: Arc<Resident>,
+    owner: Owner,
+}
+impl Pending {
+    pub(super) fn publish(self) {
+        drop(self.resident.owner.replace(self.owner));
+    }
+}
+
 pub(super) struct Descriptor {
     resident: Arc<Resident>,
     pub(super) page: Arc<Page>,
-    pub(super) pending: bool,
+    pending: bool,
 }
-
 impl Descriptor {
-    pub(super) fn publish(self) {
-        if self.pending {
-            drop(self.resident.owner.replace(Some(self.page)));
+    pub(super) fn into_pending(self) -> Option<Pending> {
+        self.pending.then_some(Pending {
+            resident: self.resident,
+            owner: Owner::Described(self.page),
+        })
+    }
+    fn publish(self) {
+        if let Some(owner) = self.into_pending() {
+            owner.publish();
         }
     }
 }
@@ -300,8 +394,7 @@ impl Store {
             offset,
         });
         Arc::new(Resident {
-            owner: Default::default(),
-            bytes: Arc::new(SharedPage::from_hardware(storage)),
+            owner: Owner::Private(Arc::new(SharedPage::from_hardware(storage))).into(),
             charge: Charge::native(&self.account, &r.charge, offset),
         })
     }
@@ -331,8 +424,11 @@ impl Store {
                 None => zero
                     .get_or_insert_with(|| {
                         Arc::new(Resident {
-                            owner: Default::default(),
-                            bytes: SharedPage::from_owned(PageBytes::Zero, slot.take().unwrap()()),
+                            owner: Owner::Private(SharedPage::from_owned(
+                                PageBytes::Zero,
+                                slot.take().unwrap()(),
+                            ))
+                            .into(),
                             charge: Charge::new(&self.account),
                         })
                     })
@@ -357,6 +453,25 @@ impl Store {
             }
         }
     }
+    // A new child's store has not yet been published. Ownership and
+    // accounting must be complete before the parent can be write protected.
+    pub(super) fn inherit(
+        &self,
+        base: u64,
+        bytes: Arc<PageBytes>,
+        charge: Arc<Charge>,
+    ) -> Result<(), MemoryError> {
+        let resident = crate::fork::try_arc(Resident {
+            charge,
+            owner: Owner::Forked(bytes).into(),
+        })?;
+        let previous = self
+            .shard(base)
+            .edit(|s| s.pages.insert(base, resident.clone()));
+        debug_assert!(previous.is_none());
+        Ok(())
+    }
+
     pub fn lookup(&self, base: u64) -> Option<Arc<Resident>> {
         self.shards
             .get(self.stripe(base))?
@@ -389,7 +504,7 @@ impl Store {
         let first = out.len();
         for shard in self.snapshots(0, ADDRESS_LIMIT) {
             for (&base, page) in shard.pages.range(0..ADDRESS_LIMIT) {
-                if page.charge.present() {
+                if page.charge.inherited() {
                     out.try_reserve(1).map_err(|_| MemoryError::Limit)?;
                     out.push(base);
                 }
@@ -1361,7 +1476,7 @@ impl Memory {
             if !self.has_parallel_users() {
                 let range = self.anonymous.containing(base).unwrap().1;
                 range.template.store.remove(base);
-                if !page.charge.resident() {
+                if !page.charge.retains_contents() {
                     page.bytes = Arc::new(PageBytes::Zero);
                 }
             }
@@ -1409,15 +1524,15 @@ impl Memory {
         // SAFETY: the live mapping pins the resident and its installed Page.
         // Under &Memory all subsequent accesses find the same descriptor,
         // including fork. Replacement, transfer or pruning of the current
-        // owner requires a mapping change under &mut Memory. Workers can
-        // add other residents but cannot change this owner.
+        // owner requires a mapping change under &mut Memory, or complete
+        // hardware custody that forbids borrowing the original mm until
+        // the entire admitted cohort rejoins.
         unsafe { &*pointer }
     }
     fn take_sparse_page(&mut self, base: u64) -> Page {
         let descriptor = self
             .sparse_descriptor(base)
             .expect("sparse descriptor exhausted");
-        drop(descriptor.resident.owner.take());
         Arc::unwrap_or_clone(descriptor.page)
     }
     pub(super) fn sparse_descriptor(&self, base: u64) -> Result<Descriptor, MemoryError> {
@@ -1428,29 +1543,32 @@ impl Memory {
             .1;
         let resident = range.template.store.get(base);
         let template = &range.template.page;
-        let previous = resident.owner.load();
-        if previous.as_ref().is_some_and(|p| {
-            p.instruction_revision == template.instruction_revision
+        let previous = resident.owner.with(|owner| owner.clone());
+        if let Owner::Described(p) = &previous {
+            if p.instruction_revision == template.instruction_revision
                 && p.permissions == template.permissions
                 && p.mapping == template.mapping
-        }) {
-            return Ok(Descriptor {
-                resident,
-                page: previous.unwrap(),
-                pending: false,
-            });
+            {
+                return Ok(Descriptor {
+                    resident,
+                    page: p.clone(),
+                    pending: false,
+                });
+            }
         }
         let mut page = template.clone();
         page.charge = resident.charge.clone();
         if let Some(backing) = &mut page.backing {
             backing.resolve(base);
             page.register_backing();
-        } else if let Some(previous) = previous {
-            // A new VMA revision can change access rights or move this
-            // page. It cannot sever the parent's original COW share.
-            page.bytes = previous.bytes.clone();
         } else {
-            page.bytes = crate::fork::try_arc(PageBytes::Concurrent(resident.bytes.clone()))?;
+            // A new VMA revision may change rights or move this page,
+            // but cannot sever an existing COW share.
+            page.bytes = match previous {
+                Owner::Private(bytes) => crate::fork::try_arc(PageBytes::Concurrent(bytes))?,
+                Owner::Forked(bytes) => bytes,
+                Owner::Described(page) => page.bytes.clone(),
+            };
         }
         Ok(Descriptor {
             resident,
@@ -1541,8 +1659,7 @@ mod tests {
                 retired: retired.clone(),
             }));
             let resident = Arc::new(Resident {
-                owner: Default::default(),
-                bytes: Arc::new(bytes),
+                owner: Owner::Private(Arc::new(bytes)).into(),
                 charge: Charge::new(&memory.account),
             });
             store
@@ -1691,6 +1808,75 @@ mod tests {
             outcomes.iter().all(|row| row.3 == 29 && row.4 == 17),
             "{outcomes:?}"
         );
+    }
+
+    #[test]
+    fn sparse_cow_reentry_keeps_original_stores_and_only_faults_the_written_page() {
+        let base = 1 << 32;
+        let fresh = 1 << 34;
+        let mut parent = Memory::unprojected(1 << 26);
+        parent.map(base, 1 << 30, Permissions::RW).unwrap();
+        let mut registry = Registry::default();
+        registry.use_hardware_cow();
+        let mut init = parent.parallel_view(&mut registry).unwrap();
+        init.enable_hardware();
+        for i in 0..64 {
+            init.write_array(base + i * PAGE_SIZE, [i as u8 + 19])
+                .unwrap();
+        }
+        drop(init);
+        parent.commit_parallel().unwrap();
+        let mut child = parent.try_fork().unwrap();
+        let mut second = child.try_fork().unwrap();
+        for mm in [&mut parent, &mut child, &mut second] {
+            mm.memory_report().bind_read_waker(Arc::new(|_| {}));
+            mm.map(fresh, PAGE_SIZE, Permissions::RW).unwrap();
+            let mut v = mm.parallel_view(&mut registry).unwrap();
+            v.enable_hardware();
+            assert!(
+                mm.pages.is_empty() && mm.frames.is_empty(),
+                "eagerly promoted {} pages",
+                mm.pages.len()
+            );
+            assert!(!v.hardware_page_info(base).unwrap().writable);
+            assert_eq!(v.read_array::<1>(base + PAGE_SIZE).unwrap(), [20]);
+            v.write_array(fresh, [9]).unwrap();
+            drop(v);
+            mm.commit_parallel().unwrap();
+        }
+        let mut reader = parent.parallel_view(&mut registry).unwrap();
+        reader.enable_hardware();
+        let mut writer = reader.clone();
+        let before = reader.hardware_page_info(base).unwrap();
+        let Err(MemoryError::Pending(first)) = writer.write_array(base, [221]) else {
+            panic!("unguarded writer must rejoin");
+        };
+        assert!(!reader.hardware_page_info(base).unwrap().writable);
+        assert_eq!(reader.read_array::<1>(base).unwrap(), [19]);
+        let Err(MemoryError::Pending(again)) = reader.write_array(base + 7, [241]) else {
+            panic!("duplicate write must coalesce");
+        };
+        assert!(Arc::ptr_eq(&first.wait, &again.wait));
+        assert!(!parent.activate_proc_reads());
+        drop((reader, writer));
+        parent.commit_parallel().unwrap();
+        assert!(parent.activate_proc_reads() && first.wait.ready());
+        let mut next = parent.parallel_view(&mut registry).unwrap();
+        next.enable_hardware();
+        next.write_array(base, [221]).unwrap();
+        assert_ne!(
+            before.storage_id,
+            next.hardware_page_info(base).unwrap().storage_id
+        );
+        assert!(!next.hardware_page_info(base + PAGE_SIZE).unwrap().writable);
+        drop(next);
+        parent.commit_parallel().unwrap();
+        assert_eq!(child.read_array::<1>(base).unwrap(), [19]);
+        assert_eq!(second.read_array::<1>(base).unwrap(), [19]);
+        assert_eq!(parent.read_array::<1>(base).unwrap(), [221]);
+        assert_eq!(parent.read_array::<1>(fresh).unwrap(), [9]);
+        assert!(parent.pages.len() <= 1, "unrelated pages promoted");
+        assert_eq!(registry.metrics.full_rebuild_pages, 0);
     }
 
     #[test]
@@ -2158,7 +2344,8 @@ mod native_tests {
             native.pointer().add(3 * PAGE_SIZE as usize).write(41);
         }
         let mut byte = [0];
-        page.bytes.copy_read(0, &mut byte);
+        page.with_anonymous(|bytes, _| bytes.clone())
+            .copy_read(0, &mut byte);
         assert_eq!(byte, [41]);
     }
     #[test]
@@ -2425,6 +2612,102 @@ mod native_tests {
             "one sample captures the peak before release"
         );
     }
+    fn cold_native_mapping() -> (Memory, Registry) {
+        let (mut m, mut registry) = setup(ADDRESS_LIMIT as usize);
+        let mut view = m.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        let native = Native::new();
+        // SAFETY: only the stopped actor can access this original backing.
+        // Simulate a dirty page which the host paged out: residency returns
+        // zero but populated_pages still includes the modified bytes.
+        unsafe {
+            view.export_hardware_range(0x200000, || Ok(native.clone()))
+                .unwrap()
+                .unwrap();
+            native.pointer().add(3 * PAGE_SIZE as usize).write(73);
+        }
+        drop(view);
+        m.commit_parallel().unwrap();
+        assert_eq!(m.resident_bytes(), 0);
+        (m, registry)
+    }
+
+    #[test]
+    fn cold_native_storage_survives_repeated_fork_before_any_charge() {
+        let (mut parent, _) = cold_native_mapping();
+        let mut child = parent.try_fork().unwrap();
+        let grandchild = child.try_fork().unwrap();
+        for mm in [&parent, &child, &grandchild] {
+            assert_eq!(mm.resident_bytes(), 0);
+        }
+        assert_eq!(grandchild.read_array::<1>(0x203000), Ok([73]));
+        child.write_array(0x203001, [9]).unwrap();
+        assert_eq!(child.read_array::<2>(0x203000), Ok([73, 9]));
+        assert_eq!(grandchild.read_array::<2>(0x203000), Ok([73, 0]));
+        assert_eq!(parent.read_array::<2>(0x203000), Ok([73, 0]));
+        parent.write_array(0x203000, [5]).unwrap();
+        assert_eq!(child.read_array::<2>(0x203000), Ok([73, 9]));
+    }
+
+    #[test]
+    fn cold_native_storage_survives_eager_backend_and_retained_writer() {
+        for retained in [false, true] {
+            let (parent, mut registry) = cold_native_mapping();
+            let mut child = parent.try_fork().unwrap();
+            if retained {
+                let mut view = child.parallel_view(&mut registry).unwrap();
+                view.enable_hardware();
+                let next = child.try_fork().unwrap();
+                assert_eq!(next.read_array::<1>(0x203000), Ok([73]));
+                view.write_array(0x203000, [1]).unwrap();
+                assert_eq!(next.read_array::<1>(0x203000), Ok([73]));
+            } else {
+                let mut view = child.parallel_view(&mut registry).unwrap();
+                view.enable_hardware();
+                assert_eq!(view.read_array::<1>(0x203000), Ok([73]));
+            }
+        }
+    }
+
+    #[test]
+    fn cold_native_storage_fault_checks_quota_before_exposing_bytes() {
+        for backend in 0..3 {
+            let (mut m, mut registry) = cold_native_mapping();
+            m.set_limit(0).unwrap();
+            assert_eq!(m.resident_bytes(), 0);
+            for budget in [0, PAGE_SIZE as usize] {
+                m.set_limit(budget).unwrap();
+                let mut out = [91];
+                let result = if backend == 0 {
+                    m.read(0x203000, &mut out)
+                } else {
+                    if backend == 1 {
+                        registry = Registry::default();
+                    }
+                    let mut view = m.parallel_view(&mut registry).unwrap();
+                    if backend == 2 {
+                        view.enable_hardware();
+                    }
+                    let read = view.read(0x203000, &mut out);
+                    assert_eq!(view.read_array::<1>(0x203000), read.clone().map(|_| out));
+                    drop(view);
+                    m.commit_parallel().unwrap();
+                    read
+                };
+                if budget == 0 {
+                    assert_eq!(result, Err(MemoryError::Limit));
+                    assert_eq!(out, [91]);
+                    assert_eq!(m.write_array(0x203001, [2]), Err(MemoryError::Limit));
+                } else {
+                    assert_eq!(result, Ok(()));
+                    assert_eq!(out, [73]);
+                    assert_eq!(m.read_array::<2>(0x203000), Ok([73, 0]));
+                }
+                assert_eq!(m.resident_bytes(), budget);
+            }
+        }
+    }
+
     #[test]
     fn an_untouched_native_fork_withdraws_the_block_without_inventing_residency() {
         let group = crate::MemoryCgroup::new(None);

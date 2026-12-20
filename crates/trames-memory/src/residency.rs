@@ -365,14 +365,16 @@ impl Charge {
         old: &Self,
         fork: Option<bool>,
     ) -> Result<Arc<Self>, MemoryError> {
-        let native = old.state.load() == Residency::NATIVE;
         old.materialize_native_owner()?;
         let mut permit = old.ownership.claim()?;
         loop {
             let (state, cow, needs_root) = permit.sample(|owner| {
                 let state = old.state.load();
                 let cow = fork == Some(true)
-                    && (native || matches!(state, Residency::RESIDENT | Residency::FORK_SHARED))
+                    && matches!(
+                        state,
+                        Residency::RESIDENT | Residency::STORED | Residency::FORK_SHARED
+                    )
                     && owner.cache.is_none();
                 (state, cow, cow && owner.physical.is_none())
             });
@@ -416,7 +418,7 @@ impl Charge {
             // Even an untouched native extent needs its block proof withdrawn
             // after fork: a later hardware store must not reach the child's
             // retained zero bytes. This marker carries no resident charge.
-            Residency::ABSENT => self.ownership.read(|owner| owner.physical.is_some()),
+            Residency::STORED => self.ownership.read(|owner| owner.physical.is_some()),
             _ => false,
         }
     }
@@ -484,7 +486,7 @@ impl Charge {
                 self.state.store(if resident {
                     Residency::RESIDENT
                 } else {
-                    Residency::ABSENT
+                    Residency::STORED
                 });
             }
             (old, extent, live)
@@ -520,6 +522,25 @@ impl Charge {
     }
     fn record_fault(&self) {
         crate::fault_accounting::fault(self.major.swap(false, Ordering::Relaxed));
+    }
+    #[inline]
+    pub(super) fn retains_contents(&self) -> bool {
+        self.state.load().retains_contents()
+    }
+    pub(super) fn inherited(&self) -> bool {
+        let state = self.state.load();
+        state.present() || state == Residency::STORED
+    }
+    /// A real stored read must be admitted before touching user bytes.
+    /// Zero loans and already resident pages retain their old fast paths.
+    #[inline]
+    pub(super) fn read_anonymous(&self) -> Result<(), MemoryError> {
+        match self.state.load() {
+            Residency::STORED => return self.ensure(),
+            Residency::ABSENT => self.note_zero_read(),
+            _ => {}
+        }
+        Ok(())
     }
     pub(super) fn note_zero_read(&self) {
         if self.state.note_zero_read() {

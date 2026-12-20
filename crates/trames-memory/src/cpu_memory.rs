@@ -843,11 +843,11 @@ impl Memory {
         {
             return None;
         }
+        if !write {
+            page.charge.read_anonymous().ok()?;
+        }
         let pointer = match &*page.bytes {
-            crate::mmu::PageBytes::Zero if !write => {
-                page.charge.note_zero_read();
-                INTERPRETER_ZERO.as_ptr().cast_mut()
-            }
+            crate::mmu::PageBytes::Zero if !write => INTERPRETER_ZERO.as_ptr().cast_mut(),
             crate::mmu::PageBytes::Heap(bytes) => bytes.as_ptr().cast_mut(),
             crate::mmu::PageBytes::Mapped { owner, offset, .. } => {
                 owner.kernel.as_ptr().wrapping_add(*offset)
@@ -974,7 +974,7 @@ impl Memory {
                 alloc::sync::Arc::new(crate::mmu::PageBytes::Zero),
             );
             let mut owned = alloc::sync::Arc::try_unwrap(old).unwrap_or_else(|old| {
-                if page.charge.resident() {
+                if page.charge.retains_contents() {
                     (*old).clone()
                 } else {
                     crate::mmu::PageBytes::Zero

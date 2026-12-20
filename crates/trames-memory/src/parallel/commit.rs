@@ -57,7 +57,7 @@ pub(super) fn prepare_frame(
         && direct_owned
         && page.permissions.write
         && Arc::strong_count(&page.bytes) > 1
-        && page.charge.resident()
+        && page.charge.retains_contents()
         && page.charge.fork_pending();
     let direct = direct_owned
         || resident_backing.is_some()
@@ -143,7 +143,7 @@ pub(super) fn prepare_frame(
         } else {
             let old = core::mem::replace(&mut page.bytes, Arc::new(PageBytes::Zero));
             let owned = Arc::try_unwrap(old).unwrap_or_else(|old| {
-                if !page.charge.resident() {
+                if !page.charge.retains_contents() {
                     return PageBytes::Zero;
                 }
                 if !old.is_zero() {
@@ -325,6 +325,21 @@ impl Memory {
             return;
         };
         let Some(old) = snapshot.explicit(base) else {
+            // A joined write that cannot replace a live PTE uses the
+            // original mm's ordinary single-page write path. Never charge
+            // or move a replacement mapping on behalf of a stale waiter.
+            let Some(range) = self.anonymous.containing(base).map(|(_, r)| r) else {
+                return;
+            };
+            if range.template.page.permissions.write
+                && range.template.page.backing.is_none()
+                && range.template.store.lookup(base).is_some_and(|p| {
+                    p.with_anonymous(|bytes, _| bytes.identity == identity)
+                        && p.charge.write_ready()
+                })
+            {
+                self.materialize_descriptors(base, PAGE_SIZE as usize);
+            }
             return;
         };
         if old.fork_source.is_none() || old.bytes.identity != identity || !old.charge.write_ready()
@@ -473,7 +488,7 @@ impl Memory {
             return;
         }
         let forked = Arc::strong_count(&page.bytes) > 1;
-        let zero = page.bytes.is_zero() || (!page.charge.resident() && forked);
+        let zero = page.bytes.is_zero();
         let copy = !zero
             && ((forked && page.permissions.write) || matches!(&*page.bytes, PageBytes::Heap(_)));
         if zero || copy {
@@ -531,14 +546,17 @@ impl Memory {
         // admission retains the original mm and lets its caller park on the
         // original backing; no page access is used to probe a native mutation.
         let publication = self.prepare_parallel_layouts()?;
-        if self
-            .parallel_cache
-            .as_ref()
-            .map_or(self.fork_epoch.get() != 0, |cache| {
+        // A CPU which can fault on COW consumes the original sparse
+        // owners directly. Eager projections are confined to execution
+        // modes which cannot resume a write at the original instruction.
+        if self.fork_epoch.get() != 0
+            && self.parallel_cache.as_ref().is_none_or(|cache| {
                 cache.source_fork_epoch != self.fork_epoch.get()
+                    || (cache.snapshot.hardware_cow && !registry.hardware_cow)
             })
+            && !(registry.hardware_cow && self.memory_report().supports_reads())
         {
-            self.adopt_anonymous();
+            self.project_fork_shares();
         }
         if !self.has_parallel_users()
             && (!self.anonymous_retired.is_empty()

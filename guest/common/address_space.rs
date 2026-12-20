@@ -113,28 +113,17 @@ impl Space {
         // Admission may allocate or return a provider wait. Never hold the
         // page-table loan across it. The mapping reader forbids concurrent
         // unmap, permission revocation and storage replacement.
-        let split = if access == Access::Write {
-            // SAFETY: split holds sole mm custody during the callback. Clear
-            // the old leaf and retire its local translation before allowing
-            // another walker, even if the subsequent installation must park.
-            unsafe {
-                view.split_hardware_fork(va, Page::export, |base| {
-                    let mut slot = self.tables.try_write().expect("exclusive COW");
-                    slot.as_mut().expect("active root").clear_fork(base);
-                })
-            }?
-        } else {
-            None
-        };
-        let grant = if let Some(grant) = split {
-            #[cfg(session_write_probe)]
-            session::local().cow_splits.fetch_add(1, Relaxed);
-            grant
-        } else {
-            // SAFETY: the same frame supplies the retained owner and writer.
-            // Competing admissions converge on its published physical bytes.
-            unsafe { view.admit_hardware_page(va, access, Page::export, Page::import) }?
-        };
+        let mut replaced = false;
+        // SAFETY: a physical COW split has exclusive mm custody in
+        // this callback. Withdraw even if the later PTE install must park.
+        let grant = unsafe {
+            view.admit_hardware_page(va, access, Page::export, Page::import, |base| {
+                let mut slot = self.tables.try_write().expect("exclusive COW");
+                replaced = slot.as_mut().expect("active root").clear_fork(base);
+                #[cfg(session_write_probe)]
+                session::local().cow_splits.fetch_add(1, Relaxed);
+            })
+        }?;
         Tables::validate(va, access, &grant.info)?;
         // Fault-around: speculatively collect up to 15 adjacent already-exported
         // pages within the same 2 MiB leaf table (64 KiB window) before acquiring
@@ -142,7 +131,6 @@ impl Space {
         const FAULT_AROUND: usize = 15;
         let mut extras: [Option<(u64, HardwareAdmission)>; FAULT_AROUND] =
             [const { None }; FAULT_AROUND];
-        let mut extra_count = 0usize;
         let base = va & !4095;
         let leaf_end = (base & !((1u64 << 21) - 1)) + (1u64 << 21);
         let prefault_access = if access == Access::Write {
@@ -150,21 +138,18 @@ impl Space {
         } else {
             access
         };
-        let mut next = base.saturating_add(4096);
-        while extra_count < FAULT_AROUND && next < leaf_end {
-            // SAFETY: mapping read scope held; never allocates, charges, or triggers COW.
-            let Some(extra) =
-                (unsafe { view.try_admit_existing_hardware_page(next, prefault_access) })
-            else {
-                break;
-            };
-            if Tables::validate(next, prefault_access, &extra.info).is_err() {
-                break;
+        let next = base.saturating_add(4096);
+        // A protection fault on a present COW leaf changes just that PTE.
+        // Adjacent pages had their fault-around opportunity on first touch.
+        let extra_count = if replaced || next >= leaf_end {
+            0
+        } else {
+            let count = FAULT_AROUND.min(((leaf_end - next) / 4096) as usize);
+            // SAFETY: this same mapping reader covers leaf publication.
+            unsafe {
+                view.admit_existing_hardware_pages(next, prefault_access, &mut extras[..count])
             }
-            extras[extra_count] = Some((next, extra));
-            extra_count += 1;
-            next = next.saturating_add(4096);
-        }
+        };
         let mut prepared;
         let mut slot = self.tables.write_or_wait().map_err(busy(va))?;
         let mut tables = slot.as_mut().expect("active root");
@@ -371,10 +356,10 @@ impl Tables {
     }
     // Only the faulting CPU can be attached. Keep all ancestor pages
     // intact as the root is live. Reclaim empty branches at the next join.
-    fn clear_fork(&mut self, base: u64) {
+    fn clear_fork(&mut self, base: u64) -> bool {
         let leaves = Table::root(&self.root).walk(base);
         if leaves.shift != 12 {
-            return;
+            return false;
         }
         let slot = leaves.slot(base);
         let word = slot.load(Relaxed);
@@ -391,6 +376,7 @@ impl Tables {
             self.writes.replace(base, None);
             drop(old);
         }
+        word != 0
     }
 
     // Validate the primary access before reserving or linking any

@@ -182,8 +182,9 @@ impl View {
         self.load_frame(frame, address)?;
         if frame.backed {
             frame.charge.ensure()?;
+        } else {
+            frame.charge.read_anonymous()?;
         }
-        frame.charge.note_zero_read();
         self.read_fragment(frame, offset, &mut bytes)?;
         Ok(bytes)
     }

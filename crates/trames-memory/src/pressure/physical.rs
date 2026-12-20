@@ -504,6 +504,69 @@ mod tests {
     }
 
     #[test]
+    fn failed_sparse_hardware_fork_rolls_back_actual_charges_without_future_frames() {
+        let (free, domain, _) = setup();
+        let mut mm = parent_in(&domain);
+        mm.prepare_hardware().unwrap();
+        let base = 1 << 32;
+        let page = PAGE_SIZE as usize;
+        mm.map(base, PAGE_SIZE * 512, Permissions::RW).unwrap();
+        mm.memory_report().bind_read_waker(Arc::new(|_| {}));
+        let mut registry = parallel::Registry::default();
+        registry.use_hardware_cow();
+        let mut view = mm.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        for i in 0..512 {
+            view.write_array(base + i * PAGE_SIZE, [(i % 251 + 1) as u8])
+                .unwrap();
+        }
+        drop(view);
+        mm.commit_parallel().unwrap();
+        let total = mm.account.total.as_ref().unwrap();
+        let zone = domain.physical.as_ref().unwrap();
+        let epoch = mm.fork_epoch.get();
+        let store = mm
+            .anonymous
+            .containing(base)
+            .unwrap()
+            .1
+            .template
+            .store
+            .clone();
+        let owners = || {
+            (0..512)
+                .filter(|i| !store.lookup(base + i * PAGE_SIZE).unwrap().private())
+                .count()
+        };
+        assert_eq!(owners(), 0);
+        for n in [0, 1, 256, 511] {
+            total.limit.store((512 + n) * page, Ordering::Relaxed);
+            assert!(matches!(mm.try_fork(), Err(MemoryError::Limit)));
+            assert_eq!(total.used.load(Ordering::Relaxed), 512 * page);
+            assert_eq!(owners(), 0);
+            assert_eq!(mm.fork_epoch.get(), epoch);
+            assert_eq!(zone.fork_views.load(Ordering::Relaxed), 0);
+        }
+        total.limit.store(1024 * page, Ordering::Relaxed);
+        free.store(domain.watermarks()[0], Ordering::Relaxed);
+        let child = mm.try_fork().unwrap();
+        assert!(child.frames.is_empty() && child.pages.is_empty());
+        assert_eq!(owners(), 512);
+        assert!(store.lookup(base).unwrap().descriptor().is_none());
+        assert_eq!(zone.fork_views.load(Ordering::Relaxed), 0);
+        assert_eq!(total.used.load(Ordering::Relaxed), 1024 * page);
+        assert_eq!(child.read_array::<1>(base).unwrap(), [1]);
+        drop(child);
+        assert_eq!(total.used.load(Ordering::Relaxed), 512 * page);
+        free.store(128 << 20, Ordering::Relaxed);
+        let mut resumed = mm.parallel_view(&mut registry).unwrap();
+        resumed.enable_hardware();
+        resumed.write_array(base, [9]).unwrap();
+        assert_eq!(resumed.read_array::<1>(base).unwrap(), [9]);
+        assert!(mm.pages.is_empty() && mm.frames.is_empty());
+    }
+
+    #[test]
     fn pending_fork_views_compete_until_dispatch_or_cancellation_and_wake_faults() {
         let (free, domain, actor) = setup();
         let mut mm = parent_in(&domain);

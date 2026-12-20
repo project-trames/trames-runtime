@@ -32,6 +32,9 @@ impl Audit {
         let name = id.to_string();
         let name = name.strip_prefix("r#").unwrap_or(&name);
         match name {
+            // The same fault-around edge still reads the frozen explicit
+            // index. Keep its inventory key until that dependency is gone.
+            "admit_existing_hardware_pages" => self.record(id, "try_admit_existing_hardware_page"),
             "parallel_view"
             | "current_parallel_view"
             | "parallel_views_quiescent"
@@ -349,6 +352,17 @@ mod tests {
         "#,
         );
         assert_eq!(rows, Edges::from([("resume\tcommit_parallel".into(), 1)]));
+    }
+
+    #[test]
+    fn fault_around_batch_retains_the_original_edge() {
+        let old = inventory("fn fault() { v.try_admit_existing_hardware_page(); }");
+        let batch = inventory("fn fault() { read.admit_existing_hardware_pages(); }");
+        assert_eq!(old, batch);
+        let both = inventory(
+            "fn fault() { v.try_admit_existing_hardware_page(); read.admit_existing_hardware_pages(); }",
+        );
+        assert_eq!(differences(old, &both).len(), 1);
     }
 
     #[test]

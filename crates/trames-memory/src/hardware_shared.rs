@@ -1377,9 +1377,13 @@ mod tests {
     #[test]
     fn hardware_fork_last_survivor_upgrades_its_existing_page_without_copying() {
         use crate::{parallel::Registry, Access, CpuMemory, Memory, Permissions};
-        for readers in [0, 1, 7] {
+        for (readers, sparse) in [0, 1, 7].into_iter().flat_map(|n| [(n, false), (n, true)]) {
             let base = 0x40000;
-            let mut parent = Memory::default();
+            let mut parent = if sparse {
+                Memory::unprojected(1 << 25)
+            } else {
+                Memory::default()
+            };
             parent.map(base, PAGE_SIZE, Permissions::RW).unwrap();
             let mut registry = Registry::default();
             registry.use_hardware_cow();
@@ -1421,25 +1425,20 @@ mod tests {
             unsafe { crate::parallel::View::admit_hardware_epoch(&mut all) };
             drop(all);
             let promoted = unsafe {
-                assert!(view
-                    .try_with_mapping_read(|read| read.split_hardware_fork(
+                view.try_with_mapping_read(|read| {
+                    read.admit_hardware_page(
                         base,
+                        Access::Write,
                         |_| panic!("unnecessary page copy"),
-                        |_| unreachable!()
-                    ))
-                    .ok()
-                    .unwrap()
-                    .unwrap()
-                    .is_none());
-                assert!(view.hardware_page_info(base).unwrap().writable);
-                view.admit_hardware_page(
-                    base,
-                    Access::Write,
-                    |_| panic!("unnecessary page copy"),
-                    |_| unreachable!(),
-                )
+                        |_| unreachable!(),
+                        |_| panic!("same-page upgrade must not withdraw"),
+                    )
+                })
+                .ok()
+                .unwrap()
                 .unwrap()
             };
+            assert!(view.hardware_page_info(base).unwrap().writable);
             assert!(Arc::ptr_eq(&grant.owner, &promoted.owner));
             unsafe { promoted.owner.pointer().write(9) };
             for peer in &mut peers {
@@ -1465,13 +1464,24 @@ mod tests {
 
     #[test]
     fn hardware_fork_local_split_is_private_and_publishes_exactly_the_granted_page() {
-        use crate::{parallel::Registry, CpuMemory, Memory, MemoryError, Permissions};
+        for sparse in [false, true] {
+            check_local_split(sparse, 0);
+            check_local_split(sparse, 2);
+        }
+    }
+
+    fn check_local_split(sparse: bool, readers: usize) {
+        use crate::{parallel::Registry, Access, CpuMemory, Memory, MemoryError, Permissions};
         let target = Arc::new(crate::CgroupMemoryTarget::default());
         let _scope = target.scope();
         let group = crate::MemoryCgroup::new(None);
         target.set(Some(group.clone()));
         let base = 0x40000;
-        let mut parent = Memory::default();
+        let mut parent = if sparse {
+            Memory::unprojected(1 << 25)
+        } else {
+            Memory::default()
+        };
         parent.map(base, PAGE_SIZE, Permissions::RW).unwrap();
         let mut registry = Registry::default();
         registry.use_hardware_cow();
@@ -1481,21 +1491,68 @@ mod tests {
         drop(initial);
         parent.commit_parallel().unwrap();
         let mut child = parent.try_fork().unwrap();
+        let physical = |mm: &Memory| {
+            mm.anonymous
+                .containing(base)
+                .and_then(|(_, r)| r.template.store.lookup(base))
+        };
+        let parent_slot = physical(&parent);
+        let child_slot = physical(&child);
+        assert_eq!(child_slot.is_some(), sparse);
+        assert_eq!(parent_slot.is_some(), sparse);
         let report = child.memory_report();
         report.bind_read_waker(Arc::new(|_| {}));
         let mut view = child.parallel_view(&mut registry).unwrap();
         view.enable_hardware();
         let original = view.hardware_page_info(base).unwrap().storage_id;
-        // SAFETY: no actors enter this mm while we hold its only view.
-        unsafe { crate::parallel::View::admit_hardware_epoch(&mut [&mut view]) };
+        // Dormant readers may have reached kernel access metadata before
+        // the store. A later read must resolve the new physical identity.
+        let mut peers: Vec<_> = (0..readers).map(|_| view.clone()).collect();
+        for peer in &mut peers {
+            assert_eq!(peer.read_array::<1>(base).unwrap(), [8]);
+        }
+        let mut all: Vec<_> = peers.iter_mut().collect();
+        all.push(&mut view);
+        // SAFETY: this is the entire stopped cohort. Only the writer
+        // runs during withdrawal and installation in this simulated root.
+        unsafe { crate::parallel::View::admit_hardware_epoch(&mut all) };
+        drop(all);
         // SAFETY: no CPU has installed an alias in this simulated root.
         let failure = unsafe {
             view.try_with_mapping_read(|read| {
-                read.split_hardware_fork(base, |_| Err(MemoryError::Limit), |_| unreachable!())
+                read.admit_hardware_page(
+                    base,
+                    Access::Write,
+                    |_| Err(MemoryError::Limit),
+                    |_| unreachable!(),
+                    |_| unreachable!(),
+                )
             })
             .ok()
             .unwrap()
         };
+        if readers != 0 {
+            // A hosted mapping reader cannot atomically upgrade. It must
+            // queue one joined write, never run the allocation or withdrawal.
+            let Err(MemoryError::Pending(fault)) = failure else {
+                panic!("multiple hosted actors must rejoin");
+            };
+            assert_eq!(fault.address, base);
+            assert_eq!(group.current(), 2 * PAGE_SIZE as usize);
+            for peer in &mut peers {
+                assert_eq!(peer.read_array::<1>(base).unwrap(), [8]);
+                assert!(!peer.hardware_page_info(base).unwrap().writable);
+            }
+            drop((peers, view));
+            child.commit_parallel().unwrap();
+            assert!(child.activate_proc_reads() && fault.wait.ready());
+            let mut retry = child.parallel_view(&mut registry).unwrap();
+            retry.enable_hardware();
+            retry.write_array(base, [11]).unwrap();
+            assert_eq!(retry.read_array::<1>(base).unwrap(), [11]);
+            assert_eq!(parent.read_array::<1>(base).unwrap(), [8]);
+            return;
+        }
         assert!(matches!(failure, Err(MemoryError::Limit)));
         assert_eq!(group.current(), PAGE_SIZE as usize);
         assert_eq!(view.read_array::<1>(base).unwrap(), [8]);
@@ -1505,8 +1562,9 @@ mod tests {
         let mut withdrawn = None;
         let grant = unsafe {
             view.try_with_mapping_read(|read| {
-                read.split_hardware_fork(
+                read.admit_hardware_page(
                     base,
+                    Access::Write,
                     |bytes| {
                         let page = Storage {
                             bytes: Box::new(UnsafeCell::new(bytes.unwrap().try_into().unwrap())),
@@ -1514,17 +1572,26 @@ mod tests {
                         };
                         Ok(Arc::new(page))
                     },
+                    |_| unreachable!(),
                     |at| {
                         assert_eq!(withdrawn.replace(at), None);
+                        // The other mm must still see two COW owners until
+                        // its sibling's last old translation has retired.
+                        if let Some(slot) = &parent_slot {
+                            assert_eq!(slot.owner_count(), 2);
+                        }
                     },
                 )
             })
             .ok()
             .unwrap()
         }
-        .unwrap()
         .unwrap();
         assert_eq!(withdrawn, Some(base));
+        if let Some(slot) = parent_slot {
+            assert_eq!(slot.owner_count(), 1);
+            assert!(child_slot.as_ref().unwrap().private());
+        }
         assert!(grant.info.writable);
         assert_eq!(group.current(), 2 * PAGE_SIZE as usize);
         assert_ne!(original, grant.info.storage_id);
@@ -1538,22 +1605,28 @@ mod tests {
         assert_eq!(view.read_array::<1>(base).unwrap(), [9]);
         view.write_array(base + 1, [4]).unwrap();
         // SAFETY: still the same sole actor. Already split pages use the normal leaf path.
-        assert!(unsafe {
+        let again = unsafe {
             view.try_with_mapping_read(|read| {
-                read.split_hardware_fork(
+                read.admit_hardware_page(
                     base,
+                    Access::Write,
                     |_| panic!("duplicate allocation"),
                     |_| unreachable!(),
+                    |_| panic!("duplicate withdrawal"),
                 )
             })
             .ok()
             .unwrap()
         }
-        .unwrap()
-        .is_none());
+        .unwrap();
+        assert!(Arc::ptr_eq(&grant.owner, &again.owner));
+        assert!(again.info.writable);
         assert!(!report.has_requested_reads());
         drop(view);
         child.commit_parallel().unwrap();
+        if let Some(slot) = child_slot {
+            assert!(Arc::ptr_eq(&slot, &physical(&child).unwrap()));
+        }
         assert_eq!(child.read_array::<2>(base).unwrap(), [9, 4]);
         let mut next = child.parallel_view(&mut registry).unwrap();
         next.enable_hardware();
@@ -1562,6 +1635,10 @@ mod tests {
             grant.info.storage_id
         );
         assert_eq!(parent.read_array::<2>(base).unwrap(), [8, 0]);
+        if sparse {
+            assert!(child.pages.is_empty() && child.frames.is_empty());
+            assert!(parent.pages.is_empty() && parent.frames.is_empty());
+        }
     }
 
     // SAFETY: tests grant bytes only through the page's existing region locks.
@@ -2411,7 +2488,10 @@ mod tests {
             .store
             .clone();
         let original = backing.lookup(BASE).unwrap();
-        assert_eq!(original.bytes.identity, before.storage_id);
+        assert_eq!(
+            original.with_anonymous(|bytes, _| bytes.identity),
+            before.storage_id
+        );
         let unframed = |memory: &Memory| {
             assert!(!memory
                 .parallel_cache
@@ -2422,27 +2502,45 @@ mod tests {
             assert!(backing.lookup(cold).is_none());
         };
         unframed(&memory);
-        let (admitted, around) = view.with_mapping_read(|v| {
-            // SAFETY: one actor, no outstanding byte borrows. The read scope
-            // covers the actual admission and both speculative probes.
-            unsafe {
-                let admitted = v
-                    .admit_hardware_page(
-                        BASE + 41,
-                        Access::Write,
-                        |_| Ok(storage.clone()),
-                        |_| panic!("private import"),
-                    )
-                    .unwrap();
-                assert!(v
-                    .try_admit_existing_hardware_page(cold + 19, Access::Read)
-                    .is_none());
-                let around = v
-                    .try_admit_existing_hardware_page(BASE + 11, Access::Read)
-                    .unwrap();
-                (admitted, around)
-            }
-        });
+        let (admitted, around) = view
+            .try_with_mapping_read(|v| {
+                // SAFETY: one actor with no outstanding byte borrows. The
+                // same loan covers admission and the whole speculative window.
+                unsafe {
+                    let admitted = v
+                        .admit_hardware_page(
+                            BASE + 41,
+                            Access::Write,
+                            |_| Ok(storage.clone()),
+                            |_| panic!("private import"),
+                            |_| unreachable!(),
+                        )
+                        .unwrap();
+                    let mut window = [None, None];
+                    for (address, access) in [
+                        (u64::MAX, Access::Read),
+                        (cold + 19, Access::Read),
+                        (BASE, Access::Write),
+                        (BASE, Access::Execute),
+                    ] {
+                        assert_eq!(
+                            v.admit_existing_hardware_pages(address, access, &mut window),
+                            0
+                        );
+                        assert!(window.iter().all(Option::is_none));
+                    }
+                    assert_eq!(
+                        v.admit_existing_hardware_pages(BASE + 11, Access::Read, &mut window),
+                        1
+                    );
+                    assert!(window[1].is_none());
+                    let (at, around) = window[0].take().unwrap();
+                    assert_eq!(at, BASE);
+                    (admitted, around)
+                }
+            })
+            .ok()
+            .unwrap();
         assert_eq!(admitted.info, around.info);
         assert!(Arc::ptr_eq(&admitted.owner, &around.owner));
         assert_eq!(admitted.info.storage_id, before.storage_id);
@@ -2565,6 +2663,29 @@ mod tests {
         assert_eq!(collect(4, 10, true, Permissions::RW, 99), [9, 8, 7, 6]);
         assert_eq!(collect(6, 10, false, Permissions::RW, 99), [6, 7, 8, 9]);
         assert_eq!(collect(6, 10, false, Permissions::RW, 2), [6, 7]);
+        // One read loan covers an anonymous run, a pinned explicit page
+        // and a read-only neighbor. Stop at the first cold or missing byte.
+        view.try_with_mapping_read(|read| {
+            for (at, limit, count) in [(0, 10, 4), (1, 2, 2), (4, 6, 0), (5, 5, 0), (6, 4, 4)] {
+                let mut window = [const { None }; 10];
+                let start = BASE + at * PAGE_SIZE;
+                // SAFETY: no other actor, all grants remain inside this scope.
+                let actual = unsafe {
+                    read.admit_existing_hardware_pages(start, Access::Read, &mut window[..limit])
+                };
+                assert_eq!(actual, count);
+                for (i, slot) in window[..actual].iter().enumerate() {
+                    let (address, grant) = slot.as_ref().unwrap();
+                    assert_eq!(*address, start + i as u64 * PAGE_SIZE);
+                    assert_eq!(grant.owner.pointer(), owners[address].pointer());
+                    assert_eq!(grant.info, read.hardware_page_info(*address).unwrap());
+                    assert_eq!(grant.info.writable, *address != BASE + 3 * PAGE_SIZE);
+                }
+                assert!(window[actual..].iter().all(Option::is_none));
+            }
+        })
+        .ok()
+        .unwrap();
         assert_eq!(memory.resident_bytes(), resident);
         for base in [BASE + 8 * PAGE_SIZE, BASE + 9 * PAGE_SIZE] {
             assert!(!memory

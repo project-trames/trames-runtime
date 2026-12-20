@@ -677,11 +677,11 @@ impl Memory {
                     // this anonymous page was ever written. Promoting every
                     // uncharged alias through snapshot()+memcpy materializes
                     // sparse BSS/heap zeros at mapping and 16KiB regrouping
-                    // boundaries. Quota admission precedes every real store;
-                    // uncharged anonymous bytes are therefore still zeros.
+                    // boundaries. Preserve native bytes even if the host
+                    // has paged them out and their RSS ticket is deferred.
                     for (index, &frame) in frames.iter().enumerate() {
                         let page = self.frames[frame].as_mut().expect("mapped page");
-                        if !page.charge.resident() && !page.bytes.is_zero() {
+                        if !page.charge.retains_contents() && !page.bytes.is_zero() {
                             page.bytes = Arc::new(PageBytes::Zero);
                             if self.parallel_cache.is_some() {
                                 self.parallel_mappings.insert(at + index as u64 * PAGE_SIZE);

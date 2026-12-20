@@ -19,7 +19,7 @@ pub(super) fn try_arc<T>(value: T) -> Result<Arc<T>, MemoryError> {
 }
 
 fn isolate(source: &Page) -> Result<Arc<PageBytes>, MemoryError> {
-    if !source.charge.resident() || source.bytes.is_zero() {
+    if !source.charge.retains_contents() || source.bytes.is_zero() {
         return try_arc(PageBytes::Zero);
     }
     #[cfg(target_os = "none")]
@@ -33,6 +33,19 @@ fn isolate(source: &Page) -> Result<Arc<PageBytes>, MemoryError> {
     }
 }
 
+fn inherit_charge(
+    source: &Arc<Charge>,
+    account: &Arc<residency::Account>,
+    private: bool,
+    cow_parents: &mut Slots<Arc<Charge>>,
+) -> Result<Arc<Charge>, MemoryError> {
+    let charge = Charge::fork(account, source, private)?;
+    if charge.fork_pending() {
+        cow_parents.try_push(source.clone())?;
+    }
+    Ok(charge)
+}
+
 fn inherit(
     source: &Page,
     account: &Arc<residency::Account>,
@@ -43,17 +56,15 @@ fn inherit(
     if isolate_bytes {
         page.bytes = isolate(source)?;
     }
-    page.charge = Charge::fork(
-        account,
+    page.charge = inherit_charge(
         &source.charge,
+        account,
         source
             .backing
             .as_ref()
             .is_none_or(|b| !b.shared && b.private_copy),
+        cow_parents,
     )?;
-    if page.charge.fork_pending() {
-        cow_parents.try_push(source.charge.clone())?;
-    }
     page.register_backing();
     page.parallel_dirty = false;
     Ok(page)
@@ -210,28 +221,64 @@ impl Memory {
         }
         // A retained worker can have reached pages absent from the coordinator's
         // descriptor table. Fork them through the same COW boundary as pages.
-        // Keep parent descriptors private to this transaction until the
+        // Keep parent ownership changes private to this transaction until the
         // child and all its COW charges have been admitted.
         let mut owners = Slots::new();
-        for base in self.anonymous.try_populated()? {
+        // Only a software projection needs an eager execution slot for
+        // each COW owner before it can run. Charge its anticipated rows
+        // without actually constructing them in the child's Linux mm.
+        let mut projected = 0;
+        for (i, base) in self.anonymous.try_populated()?.into_iter().enumerate() {
             if self.vma_policy.nofork.contains(base) || self.vma_policy.wipe.contains(base) {
                 continue;
             }
-            if cloned.pages.len().is_multiple_of(BATCH) {
+            if i.is_multiple_of(BATCH) {
                 if let Some(v) = &mut view {
-                    v.grow(cloned.pages.len(), cloned.frames.len())?;
+                    v.grow(
+                        cloned.pages.len() + projected,
+                        cloned.frames.len() + projected,
+                    )?;
                 }
             }
-            let owner = self.sparse_descriptor(base)?;
-            let page = inherit(&owner.page, &cloned.account, retained, &mut cow_parents)?;
-            if !retained && owner.pending {
-                owners.try_push(owner)?;
+            let source = &self
+                .anonymous
+                .containing(base)
+                .expect("populated VMA")
+                .1
+                .template;
+            if !retained && source.page.backing.is_none() {
+                // Share the actual physical bytes. Neither mm needs a Page,
+                // a VMA hole or an execution slot for a sparse COW owner.
+                let resident = source.store.get(base);
+                let (bytes, pending) = resident.prepare_share()?;
+                let charge =
+                    inherit_charge(&resident.charge, &cloned.account, true, &mut cow_parents)?;
+                if let Some(parent) = pending {
+                    owners.try_push(parent)?;
+                }
+                let range = cloned.anonymous.containing(base).expect("inherited VMA").1;
+                range.template.store.inherit(base, bytes, charge)?;
+                cloned.fork_epoch.set(1);
+                projected += usize::from(cloned.mmu.is_some());
+            } else {
+                // Explicit file descriptors and isolated copies retain
+                // their original provider/immutable storage contract.
+                let owner = self.sparse_descriptor(base)?;
+                let page = inherit(&owner.page, &cloned.account, retained, &mut cow_parents)?;
+                if !retained {
+                    if let Some(parent) = owner.into_pending() {
+                        owners.try_push(parent)?;
+                    }
+                }
+                cloned.anonymous.remove(base, base + PAGE_SIZE);
+                cloned.try_insert_owned_page(base, page)?;
             }
-            cloned.anonymous.remove(base, base + PAGE_SIZE);
-            cloned.try_insert_owned_page(base, page)?;
         }
         if let Some(v) = &mut view {
-            v.grow(cloned.pages.len(), cloned.frames.len())?;
+            v.grow(
+                cloned.pages.len() + projected,
+                cloned.frames.len() + projected,
+            )?;
         }
         cloned.apply_fork_policy(&self.vma_policy)?;
         cloned.attachments = self.attachments.fork(&self.vma_policy.nofork, pid);

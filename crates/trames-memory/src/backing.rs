@@ -875,8 +875,8 @@ impl Page {
                 return b.object.read(offset, out);
             }
         }
+        self.charge.read_anonymous()?;
         self.bytes.copy_read(offset, out);
-        self.charge.note_zero_read();
         Ok(())
     }
     #[inline]

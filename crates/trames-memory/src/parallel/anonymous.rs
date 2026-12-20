@@ -281,10 +281,6 @@ impl Anonymous {
         let _scope = mm.admission.enter()?;
         Physical::existing(address, &self.range(address)?)
     }
-    pub(super) fn existing(&self, mm: &Mm, base: u64) -> Option<Physical> {
-        let _scope = mm.admission.try_read()?;
-        Physical::existing(base, &self.range(base)?)
-    }
     pub(super) fn validate_write(&self, mm: &Mm, base: u64, id: u64) -> Result<(), MemoryError> {
         let _scope = mm
             .admission
@@ -294,7 +290,7 @@ impl Anonymous {
             .range(base)
             .and_then(|r| Physical::existing(base, &r))
             .ok_or(MemoryError::InvalidRange)?;
-        if !page.permissions.write || page.resident.bytes.identity != id {
+        if !page.permissions.write || page.bytes.identity != id {
             return Err(MemoryError::InvalidRange);
         }
         Ok(())
@@ -351,6 +347,11 @@ impl Anonymous {
         }
         true
     }
+    pub(super) fn withdraw_cached(&self, base: u64) {
+        if let Some(shard) = self.pages.get(shard(base)) {
+            drop(shard.edit(|pages| pages.remove(&base)));
+        }
+    }
     #[cfg(test)]
     pub(super) fn cached(&self, address: u64) -> Option<Arc<Frame>> {
         self.pages
@@ -380,7 +381,7 @@ impl Anonymous {
         access: Option<Access>,
     ) -> Result<Option<Physical>, MemoryError> {
         self.resolve(mm, address, access, |r, base| {
-            Physical::new(base, r, r.template.store.get(base))
+            Physical::new(base, r, r.template.store.get(base), access)
         })
     }
 
@@ -443,14 +444,20 @@ impl Anonymous {
             return frame;
         }
         let resident = Self::resident(r, base, interpreter);
-        // This store is private to the VM: fork adopts reached pages and
-        // gives unreached child ranges a new store. Existing coordinator
-        // wrappers/pins retain another Arc and stay guarded. Registering a
-        // later pin materializes this address into the root frame table.
-        let private =
-            Arc::strong_count(&resident.bytes) == 1 && resident.bytes.owns_private_storage();
-        let storage = resident.bytes.clone();
-        let bytes = Arc::new(ConcurrentPage::shared(storage, self.code_epoch.clone()));
+        // A kernel read may borrow a COW page. Its access scope keeps
+        // the old frame alive across a physical split, but is never
+        // authority to write the shared bytes.
+        let (storage, fork_source, unique) = resident.with_anonymous(|bytes, owner| {
+            let unique = owner.is_none() && Arc::strong_count(bytes) == 1;
+            let fork = owner.filter(|p| Arc::strong_count(p) > 1);
+            (bytes.clone(), fork.map(Arc::downgrade), unique)
+        });
+        let private = unique && storage.owns_private_storage();
+        let bytes = Arc::new(if fork_source.is_some() {
+            ConcurrentPage::forked(storage, self.code_epoch.clone())
+        } else {
+            ConcurrentPage::shared(storage, self.code_epoch.clone())
+        });
         bytes
             .executable
             .store(r.template.page.permissions.execute, Ordering::Relaxed);
@@ -458,7 +465,7 @@ impl Anonymous {
             #[cfg(feature = "native-code")]
             lazy_cpu: trames_shared::Published::new(),
             write_error: None,
-            fork_source: None,
+            fork_source,
             base,
             root_frame: usize::MAX,
             permissions: r.template.page.permissions,
@@ -530,6 +537,20 @@ impl Snapshot {
     }
 }
 impl Memory {
+    pub(super) fn project_fork_shares(&mut self) {
+        for base in self.anonymous.populated() {
+            let range = self.anonymous.containing(base).unwrap().1;
+            if range.template.page.backing.is_none()
+                && range
+                    .template
+                    .store
+                    .lookup(base)
+                    .is_some_and(|page| page.owner_count() > 1)
+            {
+                self.materialize_descriptors(base, PAGE_SIZE as usize);
+            }
+        }
+    }
     pub(crate) fn adopt_anonymous(&mut self) {
         let pages = self.anonymous.populated();
         for base in pages {
@@ -541,6 +562,23 @@ impl Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn descriptor_ownership_does_not_grant_private_software_access() {
+        let mut memory = Memory::default();
+        let base = 0x1000000;
+        memory.map(base, 512 * PAGE_SIZE, Permissions::RW).unwrap();
+        let id = memory.sparse_page(base).bytes.shared().unwrap().identity;
+        let view = memory.parallel_view(&mut Default::default()).unwrap();
+        let frame = view
+            .snapshot
+            .anonymous_frame(view.mm(), base, Access::Read)
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.bytes.mutable().unwrap().identity, id);
+        assert!(!frame.pending_fork());
+        assert_eq!(frame.private_access, 0);
+    }
 
     #[test]
     fn simultaneous_frame_misses_enqueue_only_the_published_owner() {

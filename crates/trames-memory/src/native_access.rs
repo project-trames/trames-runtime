@@ -202,7 +202,7 @@ impl NativeMemory for Memory {
         if page.bytes.shared().is_some() {
             return Ok(None);
         }
-        page.charge.note_zero_read();
+        page.charge.read_anonymous()?;
         Ok(Some(&page.bytes))
     }
     #[inline]
@@ -377,7 +377,7 @@ impl Memory {
             .as_ref()
             .is_none_or(|b| !b.shared && b.private_current())
         {
-            page.charge.note_zero_read();
+            page.charge.read_anonymous()?;
             let read = |bytes: &[u8]| read_ordered::<ACQUIRE, T>(bytes, operation);
             if let Some(bytes) = page.bytes.shared() {
                 return bytes

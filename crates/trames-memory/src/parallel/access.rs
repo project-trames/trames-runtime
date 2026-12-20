@@ -95,7 +95,7 @@ impl InterpreterRead {
             return None;
         }
         if !frame.backed {
-            frame.charge.note_zero_read();
+            frame.charge.read_anonymous().ok()?;
         }
         if let Some(reader) = self.direct_read {
             // SAFETY: this exporting View owns the descriptor chain and Frame.
@@ -359,6 +359,11 @@ impl View {
             let Some(frame) = self.snapshot.anonymous_frame(self.mm(), address, access)? else {
                 return Ok(None);
             };
+            // COW can change the physical owner without changing the VMA.
+            // Keep a read loan by allocation, never by the reusable address.
+            if frame.pending_fork() {
+                return Ok(Some(self.pin_frame(frame)));
+            }
             // A provider may have reentered. Always take the pointer from
             // the retained object, even if another loan won the insertion.
             Arc::as_ptr(self.scoped_frames.borrow_mut().entry(key).or_insert(frame))
@@ -378,6 +383,9 @@ impl View {
         let base = address & !(PAGE_SIZE - 1);
         let Some(frame) = self.snapshot.explicit(base) else {
             if let Some(frame) = self.anonymous_access(address, access)? {
+                if frame.pending_fork() {
+                    return self.explicit_access(frame, address, access);
+                }
                 if let Some(faults) = &self.snapshot.userfaults {
                     faults.check(address, access)?;
                 }
@@ -508,8 +516,8 @@ impl View {
         if frame.backed {
             frame.charge.ensure()?;
         }
-        if access != Access::Write {
-            frame.charge.note_zero_read();
+        if access != Access::Write && !frame.backed {
+            frame.charge.read_anonymous()?;
         }
         Ok((frame, offset))
     }
@@ -610,11 +618,12 @@ impl View {
             self.load_frame(frame, address)?;
             if frame.backed {
                 frame.charge.ensure()?;
+            } else {
+                frame.charge.read_anonymous()?;
             }
             let offset = (address % PAGE_SIZE) as usize;
             let len = (out.len() - done).min(PAGE_SIZE as usize - offset);
             self.read_fragment(frame, offset, &mut out[done..done + len])?;
-            frame.charge.note_zero_read();
             done += len;
             address += len as u64;
         }
@@ -953,7 +962,7 @@ impl CpuMemory for View {
                     guard.copy_write_from(0, &[]);
                 }
             } else {
-                frame.charge.note_zero_read();
+                frame.charge.read_anonymous().ok()?;
                 // A writable zero page currently points at static ZERO. A
                 // checked store can materialize different bytes even when its
                 // later write export is declined (for example under pressure).
