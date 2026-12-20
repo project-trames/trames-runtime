@@ -668,6 +668,56 @@ mod tests {
     }
 
     #[test]
+    fn mm_publication_rebind_drains_the_old_writer_before_changing_ownership() {
+        let pages: Vec<_> = (0..3).map(|_| PublishedPage::new()).collect();
+        let mut registry = Default::default();
+        let (mut memory, writes) = retained_writers(&pages, &mut registry);
+        let count = || {
+            pages
+                .iter()
+                .map(|p| p.published.load(Ordering::Relaxed))
+                .collect::<Vec<_>>()
+        };
+        let original = count()[0];
+        let view = writer_view(&mut memory, &mut registry);
+        writes.publish(&view).unwrap();
+        drop(writes);
+        drop(view);
+        pages[1].fail.store(true, Ordering::Relaxed);
+        assert_eq!(
+            memory.set_cgroup_controlled(true),
+            Err(crate::MemoryError::BackingIo(5))
+        );
+        assert!(!memory.cgroup_controlled());
+        assert_eq!(count(), [original + 1, original, original]);
+        memory.set_cgroup_controlled(true).unwrap();
+        assert!(memory.cgroup_controlled());
+        assert_eq!(count(), [original + 1; 3]);
+        memory.commit_parallel().unwrap();
+        assert_eq!(count(), [original + 1; 3]);
+    }
+
+    #[test]
+    fn mm_publication_one_private_generation_survives_replacing_the_snapshot() {
+        use crate::CpuMemory;
+        let mut memory = crate::Memory::unprojected(1 << 25);
+        memory
+            .map(0x1000, PAGE_SIZE, crate::Permissions::RW)
+            .unwrap();
+        let mut registry = crate::parallel::Registry::default();
+        let mut view = writer_view(&mut memory, &mut registry);
+        view.write_array(0x1000, [94]).unwrap();
+        view.mark_hardware_private_writes();
+        let before = memory.revision();
+        drop(view);
+        memory.set_cgroup_controlled(true).unwrap();
+        memory.commit_parallel().unwrap();
+        assert_eq!(memory.revision(), before.wrapping_add(1));
+        assert_eq!(memory.read_array::<1>(0x1000), Ok([94]));
+        memory.commit_parallel().unwrap();
+        assert_eq!(memory.revision(), before.wrapping_add(1));
+    }
+    #[test]
     fn packed_observation_survives_binding_changes_until_the_last_dirty_bit_drains() {
         let pages: Vec<_> = (0..130).map(|_| PublishedPage::new()).collect();
         let mut registry = Default::default();

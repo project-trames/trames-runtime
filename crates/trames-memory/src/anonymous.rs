@@ -465,11 +465,58 @@ impl Store {
             charge,
             owner: Owner::Forked(bytes).into(),
         })?;
+        self.install(base, resident);
+        Ok(())
+    }
+    fn install(&self, base: u64, resident: Arc<Resident>) {
         let previous = self
             .shard(base)
             .edit(|s| s.pages.insert(base, resident.clone()));
         debug_assert!(previous.is_none());
-        Ok(())
+    }
+
+    // Staging a new budget must not insert even a cold page in the old
+    // native range. Pin the original bytes and prepare a separate ticket.
+    fn rebind_page(
+        &self,
+        base: u64,
+        change: &mut residency::Rebind<'_>,
+    ) -> Result<Arc<Resident>, MemoryError> {
+        if let Some(old) = self.lookup(base) {
+            let charge = change.charge(&old.charge)?;
+            if Arc::ptr_eq(&charge, &old.charge) {
+                return Ok(old);
+            }
+            let mut owner = old.owner.with(|owner| owner.clone());
+            if let Owner::Described(before) = owner {
+                let mut page = (*before).clone();
+                page.charge = charge.clone();
+                let after = crate::fork::try_arc(page)?;
+                if before.backing.is_some() {
+                    change.files.try_push((before, after.clone()))?;
+                }
+                owner = Owner::Described(after);
+            }
+            return crate::fork::try_arc(Resident {
+                charge,
+                owner: owner.into(),
+            });
+        }
+        let (start, r) = self
+            .shard(base)
+            .inspect(|s| s.covering(base).map(|(at, r)| (at, r.clone())))
+            .expect("populated native subpage");
+        let offset = r.offset + (base - start) as usize;
+        let charge = change.subpage(&r.charge, offset)?;
+        let storage = crate::fork::try_arc(RangePage {
+            range: r.storage,
+            offset,
+        })?;
+        let bytes = crate::fork::try_arc(SharedPage::from_hardware(storage))?;
+        crate::fork::try_arc(Resident {
+            charge,
+            owner: Owner::Private(bytes).into(),
+        })
     }
 
     pub fn lookup(&self, base: u64) -> Option<Arc<Resident>> {
@@ -811,7 +858,11 @@ impl Template {
         self.writable_aliases == other.writable_aliases
             && self.page.permissions == other.page.permissions
             && self.page.mapping == other.page.mapping
-            && self.page.instruction_revision == other.page.instruction_revision
+            // A data-only mprotect round trip must not leave one sparse
+            // range per protected page. Execute permission always acquires
+            // a fresh code revision, so executable neighbors still require
+            // the exact same instruction identity.
+            && (!self.page.permissions.execute || self.page.instruction_revision == other.page.instruction_revision)
             && Arc::ptr_eq(&self.store, &other.store)
     }
 }
@@ -1229,9 +1280,63 @@ impl Anonymous {
     pub fn overlapping(&self, start: u64, end: u64) -> impl Iterator<Item = (u64, &Range)> {
         spans(&self.ranges, start, end)
     }
-    pub fn fork(&self, account: &Arc<Account>) -> Self {
-        self.try_fork(account, None)
-            .expect("anonymous ranges exhausted")
+    /// Rebind only stores that change budget, need their native runs
+    /// withdrawn or can now issue coarse grants. Split VMAs sharing a store
+    /// still share it after the transaction. No execution projection is built.
+    pub(super) fn rebind(&self, change: &mut residency::Rebind<'_>) -> Result<Self, MemoryError> {
+        let mut ranges = self.ranges.clone();
+        let mut replacements = BTreeMap::new();
+        let mut pages = Vec::new();
+        for (&start, r) in &self.ranges {
+            let store = &r.template.store;
+            let same = Arc::ptr_eq(&store.account, change.account);
+            if same
+                && (store.native || !change.native)
+                && !store
+                    .shards
+                    .populated()
+                    .any(|shard| shard.inspect(|s| !s.ranges.is_empty()))
+            {
+                continue;
+            }
+            // Only a split store needs a transaction-wide association.
+            // An unsplit VMA never enters an auxiliary index. Extra readers
+            // can only cause a redundant entry, not a missed sibling.
+            let shared = Arc::strong_count(&r.template) > 1 || Arc::strong_count(store) > 1;
+            let mut template = (*r.template).clone();
+            let pending = shared.then(|| replacements.entry(Arc::as_ptr(store)));
+            template.store = match pending {
+                Some(alloc::collections::btree_map::Entry::Occupied(done)) => {
+                    Arc::clone(done.get())
+                }
+                entry => {
+                    let replacement = Store::try_store(change.account.clone(), change.native)?;
+                    pages.clear();
+                    store.collect_populated(&mut pages)?;
+                    for &base in &pages {
+                        if self
+                            .containing(base)
+                            .is_some_and(|(_, range)| Arc::ptr_eq(store, &range.template.store))
+                        {
+                            replacement.install(base, store.rebind_page(base, change)?);
+                        }
+                    }
+                    if let Some(alloc::collections::btree_map::Entry::Vacant(entry)) = entry {
+                        entry.insert(replacement.clone());
+                    }
+                    replacement
+                }
+            };
+            if !same {
+                template.page.charge = Charge::try_new(change.account)?;
+            }
+            ranges.get_mut(&start).unwrap().template = crate::fork::try_arc(template)?;
+        }
+        Ok(Self {
+            ranges,
+            executable: self.executable,
+            live: Default::default(),
+        })
     }
     pub(super) fn try_fork(
         &self,
@@ -1810,6 +1915,208 @@ mod tests {
         );
     }
 
+    fn charged_sparse() -> Memory {
+        let base = 1 << 32;
+        let mut mm = Memory::unprojected(1 << 26);
+        mm.map(base, 1 << 30, Permissions::RW).unwrap();
+        let mut registry = Registry::default();
+        registry.use_hardware_cow();
+        let mut writer = mm.parallel_view(&mut registry).unwrap();
+        writer.enable_hardware();
+        for i in 0..64 {
+            writer
+                .write_array(base + i * 7 * PAGE_SIZE, [i as u8 + 11])
+                .unwrap();
+        }
+        drop(writer);
+        mm.commit_parallel().unwrap();
+        assert!(mm.frames.is_empty() && mm.pages.is_empty());
+        mm
+    }
+
+    #[test]
+    fn sparse_budget_rebind_preserves_the_original_mapping_on_failure_and_cow_on_success() {
+        let base = 1 << 32;
+        let page = PAGE_SIZE as usize;
+        let mut mm = charged_sparse();
+        let other = mm.try_fork().unwrap();
+        let owner = mm
+            .anonymous
+            .containing(base)
+            .unwrap()
+            .1
+            .template
+            .store
+            .clone();
+        let original = owner.lookup(base).unwrap();
+        let old = mm.account.clone();
+        let epoch = mm.fork_epoch.get();
+        for admitted in [0, 1, 31, 63] {
+            assert_eq!(mm.set_total_limit(admitted * page), Err(MemoryError::Limit));
+            assert!(mm.frames.is_empty() && mm.pages.is_empty());
+            assert!(Arc::ptr_eq(&old, &mm.account));
+            assert!(Arc::ptr_eq(
+                &owner,
+                &mm.anonymous.containing(base).unwrap().1.template.store
+            ));
+            assert!(Arc::ptr_eq(&original, &owner.lookup(base).unwrap()));
+            assert_eq!(mm.resident_bytes(), 64 * page);
+            assert_eq!(mm.fork_epoch.get(), epoch);
+            assert_eq!(original.owner_count(), 2);
+        }
+        drop((original, owner));
+        mm.set_total_limit(64 * page).unwrap();
+        assert!(mm.frames.is_empty() && mm.pages.is_empty());
+        assert_eq!(mm.resident_bytes(), 64 * page);
+        assert_eq!(old.resident_bytes(), 0);
+        assert_eq!(
+            mm.write_array(base + PAGE_SIZE, [33]),
+            Err(MemoryError::Limit)
+        );
+        mm.write_array(base, [99]).unwrap();
+        assert_eq!(other.read_array::<1>(base), Ok([11]));
+        assert_eq!(mm.read_array::<1>(base), Ok([99]));
+        mm.unmap(base, 1 << 30).unwrap();
+        assert_eq!(mm.resident_bytes(), 0);
+    }
+
+    #[test]
+    fn sparse_budget_observers_follow_success_and_stay_on_the_old_budget_on_failure() {
+        let mut mm = charged_sparse();
+        let page = PAGE_SIZE as usize;
+        let report = mm.memory_report();
+        let mut other = Memory::unprojected(1 << 26);
+        other.set_total_limit(64 * page).unwrap();
+        other.map(0x4000, PAGE_SIZE, Permissions::RW).unwrap();
+        other.write_array(0x4000, [1]).unwrap();
+        mm.set_total_limit(64 * page).unwrap();
+        assert_eq!(report.resident_bytes(), 64 * page);
+        assert_eq!(mm.inherit_total_limit(&other), Err(MemoryError::Limit));
+        assert_eq!(report.resident_bytes(), 64 * page);
+        assert_eq!(other.resident_bytes(), page);
+        other.unmap(0x4000, PAGE_SIZE).unwrap();
+        mm.inherit_total_limit(&other).unwrap();
+        assert_eq!(report.resident_bytes(), 64 * page);
+        other.map(0x4000, PAGE_SIZE, Permissions::RW).unwrap();
+        assert_eq!(other.write_array(0x4000, [1]), Err(MemoryError::Limit));
+        mm.unmap(1 << 32, 1 << 30).unwrap();
+        assert_eq!(report.resident_bytes(), 0);
+        assert!(report.peak_resident_bytes() >= 64 * page);
+        other.write_array(0x4000, [2]).unwrap();
+    }
+    #[test]
+    fn sparse_budget_exec_inheritance_is_idempotent_for_the_same_aggregate() {
+        let budget = 64 * PAGE_SIZE as usize;
+        let mut root = Memory::unprojected(1 << 26);
+        root.set_total_limit(budget).unwrap();
+        let mut parent = root.share();
+        let mut mm = charged_sparse();
+        let mut shared = mm.share();
+        shared.inherit_total_limit(&parent).unwrap();
+        assert_eq!(mm.resident_bytes(), budget);
+        assert!(!mm.can_fork());
+        mm.inherit_total_limit(&root).unwrap();
+        shared.inherit_total_limit(&mm).unwrap();
+        assert_eq!(shared.resident_bytes(), budget);
+        assert_eq!(parent.inherit_total_limit(&shared), Ok(()));
+        shared.unmap(1 << 32, 1 << 30).unwrap();
+        assert_eq!(mm.resident_bytes(), 0);
+        assert!(mm.can_fork());
+    }
+
+    #[test]
+    fn sparse_budget_split_store_rejoins_after_permission_restore() {
+        let base = 1 << 32;
+        let mut mm = charged_sparse();
+        mm.protect(base + PAGE_SIZE * 7, PAGE_SIZE, Permissions::R)
+            .unwrap();
+        assert_eq!(mm.anonymous.ranges.len(), 3);
+        mm.set_total_limit(64 * PAGE_SIZE as usize).unwrap();
+        let first = &mm.anonymous.containing(base).unwrap().1.template.store;
+        assert!(mm
+            .anonymous
+            .ranges
+            .iter()
+            .all(|(_, r)| Arc::ptr_eq(first, &r.template.store)));
+        assert_eq!(mm.read_array::<1>(base + PAGE_SIZE * 7), Ok([12]));
+        mm.protect(base + PAGE_SIZE * 7, PAGE_SIZE, Permissions::RW)
+            .unwrap();
+        assert_eq!(mm.anonymous.ranges.len(), 1);
+        assert_eq!(mm.resident_bytes(), 64 * PAGE_SIZE as usize);
+        let inner = base + PAGE_SIZE * 7;
+        mm.protect(base, 1 << 30, Permissions::RX).unwrap();
+        let identity = mm.instruction_page_identity(inner).unwrap();
+        mm.protect(inner, PAGE_SIZE, Permissions::RW).unwrap();
+        let mut registry = Registry::default();
+        registry.use_hardware_cow();
+        let mut writer = mm.parallel_view(&mut registry).unwrap();
+        writer.enable_hardware();
+        writer.write_array(inner, [87]).unwrap();
+        drop(writer);
+        mm.commit_parallel().unwrap();
+        assert!(mm.pages.is_empty());
+        mm.protect(inner, PAGE_SIZE, Permissions::RX).unwrap();
+        assert_eq!(mm.anonymous.ranges.len(), 3);
+        assert_ne!(mm.instruction_page_identity(inner).unwrap(), identity);
+        assert_eq!(mm.read_array::<1>(inner), Ok([87]));
+        mm.protect(base, 1 << 30, Permissions::RW).unwrap();
+        assert_eq!(mm.anonymous.ranges.len(), 1);
+    }
+
+    #[test]
+    fn sparse_budget_active_worker_does_not_allow_rebinding() {
+        let mut mm = charged_sparse();
+        let mut registry = Registry::default();
+        registry.use_hardware_cow();
+        let view = mm.parallel_view(&mut registry).unwrap();
+        assert_eq!(mm.set_total_limit(1 << 20), Err(MemoryError::InvalidRange));
+        assert_eq!(
+            mm.set_cgroup_controlled(true),
+            Err(MemoryError::InvalidRange)
+        );
+        assert!(!mm.cgroup_controlled());
+        assert_eq!(view.read_array::<1>(1 << 32), Ok([11]));
+        drop(view);
+        mm.commit_parallel().unwrap();
+        mm.set_total_limit(1 << 20).unwrap();
+        mm.set_cgroup_controlled(true).unwrap();
+        assert!(mm.cgroup_controlled());
+    }
+
+    #[test]
+    fn sparse_budget_controls_keep_existing_slots_and_do_not_charge_twice() {
+        let base = 1 << 32;
+        let mut mm = charged_sparse();
+        mm.set_total_limit(64 * PAGE_SIZE as usize).unwrap();
+        let slot = mm
+            .anonymous
+            .containing(base)
+            .unwrap()
+            .1
+            .template
+            .store
+            .lookup(base)
+            .unwrap();
+        for (cgroup, userfault) in [(true, false), (true, true), (false, true), (false, false)] {
+            mm.set_native_control(Some(cgroup), Some(userfault))
+                .unwrap();
+            assert!(mm.frames.is_empty() && mm.pages.is_empty());
+            assert!(Arc::ptr_eq(
+                &slot,
+                &mm.anonymous
+                    .containing(base)
+                    .unwrap()
+                    .1
+                    .template
+                    .store
+                    .lookup(base)
+                    .unwrap()
+            ));
+            assert_eq!(mm.resident_bytes(), 64 * PAGE_SIZE as usize);
+            assert_eq!(mm.read_array::<1>(base + 7 * PAGE_SIZE), Ok([12]));
+        }
+    }
+
     #[test]
     fn sparse_cow_reentry_keeps_original_stores_and_only_faults_the_written_page() {
         let base = 1 << 32;
@@ -2214,6 +2521,7 @@ mod native_tests {
         pointer: usize,
         resident: AtomicUsize,
         queries: AtomicUsize,
+        page_in_after_query: core::sync::atomic::AtomicBool,
     }
     impl Native {
         fn new() -> Arc<Self> {
@@ -2228,6 +2536,7 @@ mod native_tests {
                 pointer: pointer as usize,
                 resident: AtomicUsize::new(0),
                 queries: AtomicUsize::new(0),
+                page_in_after_query: Default::default(),
             })
         }
     }
@@ -2258,6 +2567,9 @@ mod native_tests {
         }
         fn resident_bytes(&self) -> usize {
             self.queries.fetch_add(1, Ordering::Relaxed);
+            if self.page_in_after_query.swap(false, Ordering::Relaxed) {
+                return self.resident.swap(PAGE_SIZE as usize, Ordering::Relaxed);
+            }
             self.resident.load(Ordering::Relaxed)
         }
         fn residency(&self, offset: usize, pages: &mut [u8]) -> Result<(), MemoryError> {
@@ -2630,6 +2942,130 @@ mod native_tests {
         m.commit_parallel().unwrap();
         assert_eq!(m.resident_bytes(), 0);
         (m, registry)
+    }
+
+    #[test]
+    fn sparse_budget_reopens_an_untouched_vma_created_at_a_lower_limit() {
+        for control in [false, true] {
+            let (mut mm, mut registry) = setup(16 << 20);
+            if control {
+                mm.set_cgroup_controlled(true).unwrap();
+            }
+            mm.set_limit(ADDRESS_LIMIT as usize).unwrap();
+            if control {
+                let mut v = mm.parallel_view(&mut registry).unwrap();
+                v.enable_hardware();
+                assert!(!v.hardware_ranges_enabled());
+                drop(v);
+                mm.commit_parallel().unwrap();
+                mm.set_cgroup_controlled(false).unwrap();
+            }
+            let mut v = mm.parallel_view(&mut registry).unwrap();
+            v.enable_hardware();
+            assert!(v.hardware_ranges_enabled());
+            // SAFETY: the sole actor supplies an aligned, untouched allocation.
+            let block = unsafe { v.export_hardware_range(0x200000, || Ok(Native::new())) }.unwrap();
+            assert!(block.is_some());
+            drop(v);
+            mm.commit_parallel().unwrap();
+            assert!(mm.pages.is_empty() && mm.frames.is_empty());
+        }
+    }
+
+    #[test]
+    fn sparse_budget_rechecks_per_page_residency_before_withdrawing_a_native_run() {
+        let (mut mm, mut registry) = setup(ADDRESS_LIMIT as usize);
+        let native = Native::new();
+        let mut v = mm.parallel_view(&mut registry).unwrap();
+        v.enable_hardware();
+        // SAFETY: this actor is the only user of the aligned range.
+        unsafe {
+            v.export_hardware_range(0x200000, || Ok(native.clone()))
+                .unwrap()
+                .unwrap();
+            native.pointer().add(3 * PAGE_SIZE as usize).write(97);
+        }
+        drop(v);
+        mm.commit_parallel().unwrap();
+        native.page_in_after_query.store(true, Ordering::Relaxed);
+        assert_eq!(mm.set_limit(0), Err(MemoryError::Limit));
+        assert_eq!(mm.limit(), ADDRESS_LIMIT as usize);
+        assert_eq!(mm.resident_bytes(), PAGE_SIZE as usize);
+        let mut v = mm.parallel_view(&mut registry).unwrap();
+        v.enable_hardware();
+        assert!(v.hardware_block_range(0x200000).is_some());
+        drop(v);
+        mm.commit_parallel().unwrap();
+        mm.set_limit(PAGE_SIZE as usize).unwrap();
+        assert_eq!(mm.read_array::<1>(0x203000), Ok([97]));
+        assert_eq!(mm.resident_bytes(), PAGE_SIZE as usize);
+    }
+    #[test]
+    fn sparse_budget_native_failed_transfer_leaves_whole_run_and_original_rss() {
+        let (mut mm, mut registry) = setup(ADDRESS_LIMIT as usize);
+        let native = Native::new();
+        let mut v = mm.parallel_view(&mut registry).unwrap();
+        v.enable_hardware();
+        // SAFETY: the complete actor set is stopped; only this test owns
+        // the original bytes. Page three is resident, earlier offsets cold.
+        unsafe {
+            v.export_hardware_range(0x200000, || Ok(native.clone()))
+                .unwrap()
+                .unwrap();
+            native.pointer().add(3 * PAGE_SIZE as usize).write(85);
+        }
+        native.resident.store(PAGE_SIZE as usize, Ordering::Relaxed);
+        drop(v);
+        mm.commit_parallel().unwrap();
+        let account = mm.account.clone();
+        let store = mm
+            .anonymous
+            .containing(0x200000)
+            .unwrap()
+            .1
+            .template
+            .store
+            .clone();
+        for _ in 0..2 {
+            assert_eq!(mm.set_total_limit(0), Err(MemoryError::Limit));
+            assert!(Arc::ptr_eq(&mm.account, &account));
+            assert_eq!(mm.resident_bytes(), PAGE_SIZE as usize);
+            assert!(store.lookup(0x200000).is_none());
+            assert!(store.lookup(0x203000).is_none());
+            assert!(mm.frames.is_empty() && mm.pages.is_empty());
+            let mut v = mm.parallel_view(&mut registry).unwrap();
+            v.enable_hardware();
+            assert!(v.hardware_block_range(0x200000).is_some());
+            drop(v);
+            mm.commit_parallel().unwrap();
+        }
+        mm.set_total_limit(PAGE_SIZE as usize).unwrap();
+        assert_eq!(mm.resident_bytes(), PAGE_SIZE as usize);
+        assert_eq!(mm.read_array::<1>(0x203000), Ok([85]));
+        assert_eq!(account.resident_bytes(), 0);
+        assert!(mm.frames.is_empty() && mm.pages.is_empty());
+    }
+
+    #[test]
+    fn sparse_budget_native_revoke_preserves_cold_bytes_without_explicit_slots() {
+        for group in [true, false] {
+            let (mut mm, mut registry) = cold_native_mapping();
+            if group {
+                mm.set_cgroup_controlled(true).unwrap();
+            } else {
+                mm.set_total_limit(PAGE_SIZE as usize).unwrap();
+            }
+            assert!(mm.frames.is_empty() && mm.pages.is_empty());
+            assert_eq!(mm.resident_bytes(), 0);
+            let mut v = mm.parallel_view(&mut registry).unwrap();
+            v.enable_hardware();
+            assert!(v.hardware_block_range(0x200000).is_none());
+            assert_eq!(v.read_array::<1>(0x203000), Ok([73]));
+            assert_eq!(mm.resident_bytes(), PAGE_SIZE as usize);
+            drop(v);
+            mm.commit_parallel().unwrap();
+            assert!(mm.frames.is_empty() && mm.pages.is_empty());
+        }
     }
 
     #[test]

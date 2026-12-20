@@ -591,13 +591,7 @@ impl Memory {
         if self.resident_bytes() > limit {
             return Err(MemoryError::Limit);
         }
-        self.replace_native_account(limit)?;
-        if native_policy_changed {
-            self.parallel_cache = None;
-        }
-        self.limit = limit;
-        self.update_resident_limit(limit);
-        Ok(())
+        self.update_resident_limit(limit, native_policy_changed)
     }
     /// Standalone software CPU embedding, including protected host aliases.
     pub fn new(limit: usize) -> Self {

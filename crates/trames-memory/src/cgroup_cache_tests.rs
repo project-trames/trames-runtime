@@ -525,6 +525,44 @@ impl PageBacking for File {
 }
 
 #[test]
+fn sparse_budget_rebind_commits_file_links_only_after_all_charges() {
+    let p = PAGE_SIZE;
+    for shared in [false, true] {
+        let raw: Arc<Vec<_>> = Arc::new((0..8).map(|_| CachePage::new()).collect());
+        let source = Arc::new(File(raw.clone(), 2));
+        let mut mm = Memory::unprojected(1 << 24);
+        mm.map_linear(BASE, 6 * p, source, shared, Permissions::RW, false)
+            .unwrap();
+        for n in [1, 3] {
+            assert_eq!(mm.read_array::<1>(BASE + n * p), Ok([9]));
+        }
+        assert!(mm.pages.is_empty());
+        let old = mm.account.clone();
+        assert_eq!(mm.set_total_limit(p as usize), Err(MemoryError::Limit));
+        assert!(mm.pages.is_empty());
+        assert_eq!(old.resident_bytes(), (2 * p) as usize);
+        assert_eq!(raw[3].owners.resident_count(), 1);
+        raw[3].owners.invalidate_evicted_cache();
+        assert_eq!(old.resident_bytes(), p as usize);
+        assert_eq!(mm.read_array::<1>(BASE + p), Ok([9]));
+        mm.set_total_limit((2 * p) as usize).unwrap();
+        assert!(mm.pages.is_empty());
+        assert_eq!(old.resident_bytes(), 0);
+        assert_eq!(mm.resident_bytes(), (2 * p) as usize);
+        for i in [3, 5] {
+            assert_eq!(raw[i].owners.resident_count(), 1);
+            raw[i].owners.invalidate_evicted_cache();
+        }
+        assert_eq!(mm.resident_bytes(), 0);
+        assert_eq!(mm.read_array::<1>(BASE + 3 * p), Ok([9]));
+        assert_eq!(raw[5].owners.resident_count(), 1);
+        mm.unmap(BASE, 6 * p).unwrap();
+        assert_eq!(mm.resident_bytes(), 0);
+        assert_eq!(raw[5].owners.resident_count(), 0);
+    }
+}
+
+#[test]
 fn sparse_remap_keeps_file_offsets_and_one_cache_link_per_alias() {
     let n = 32;
     let p = PAGE_SIZE;

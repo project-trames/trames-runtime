@@ -551,12 +551,6 @@ impl Memory {
             }
         }
     }
-    pub(crate) fn adopt_anonymous(&mut self) {
-        let pages = self.anonymous.populated();
-        for base in pages {
-            self.materialize_descriptors(base, PAGE_SIZE as usize);
-        }
-    }
 }
 
 #[cfg(test)]
