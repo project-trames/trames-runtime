@@ -109,15 +109,16 @@ impl<C: Cpu> Kernel<C> {
         // Keep identity validation and original cleanup in the same object
         // custody interval. Source exec admission must not interleave a rekey.
         let _custody = original.as_ref().map(|task| task.collect_admission());
-        self.restore_worker_return(done);
-        // Exec may have retired/rekeyed this exact task while its asynchronous
-        // statistics were in transit. Never apply old cleanup to a replacement.
+        // Even the previous body's registers are no longer ours to write
+        // after exec. Account its final work without publishing stale state.
         if original
             .as_ref()
             .is_some_and(|task| !self.processes.directory().contains_original(pid, task))
         {
+            self.account_worker_stats(done.take_stats());
             return Ok(());
         }
+        self.restore_worker_return(done);
         self.begin_source_projection(pid, status)
     }
     #[cfg(all(test, trames_interpreter_conformance))]

@@ -502,6 +502,44 @@ fn joined_pipe_wait_skips_unrelated_retries_and_keeps_original_ofd() {
 }
 
 #[test]
+fn one_register_bank_follows_each_task_through_dispatch_and_completion() {
+    let mut k = kernel();
+    let mut task = process();
+    task.cpu.set_x(9, 0x1234);
+    let sibling = task.fork();
+    k.processes.insert(1, task);
+    k.processes.insert(2, sibling);
+    k.publish_io_tasks(None);
+    let identity = |cpu: &Cpu| core::ptr::from_ref(cpu);
+    let original = identity(&k.processes.read(&1).cpu);
+    let other = identity(&k.processes.read(&2).cpu);
+    assert_ne!(original, other);
+    let control = Arc::new(crate::workers::Control::new(2));
+    for i in 0..8 {
+        let mut job = k.capture_worker(
+            1,
+            None,
+            &control,
+            &mut Default::default(),
+            &mut Default::default(),
+            &mut Default::default(),
+        );
+        assert!(k.processes.read(&1).cpu.local().is_none());
+        assert_eq!(identity(&job.work.cpu), original);
+        assert_eq!(job.work.cpu.x(9), 0x1234 + i);
+        job.work.cpu.set_x(9, 0x1235 + i);
+        let done = job.finish(Some(SliceOutcome::Yield { instructions: 0 }), 0);
+        assert!(k.processes.read(&1).cpu.local().is_none());
+        assert_eq!(identity(&done.cpu), original);
+        k.adopt_worker_return(done, true);
+        let current = k.processes.read(&1);
+        assert_eq!(identity(&current.cpu), original);
+        assert_eq!(current.cpu.x(9), 0x1235 + i);
+        assert_eq!(identity(&k.processes.read(&2).cpu), other);
+        assert_eq!(k.processes.read(&2).cpu.x(9), 0x1234);
+    }
+}
+#[test]
 fn mapping_close_wait_moves_without_replaying_the_structural_syscall() {
     // munmap has already removed its VMA. Only the last backing close is
     // outstanding, even though the original number decodes as a memory edit.
@@ -1638,7 +1676,7 @@ fn process_with_presence(presence: Arc<trames_kernel::task::Presence>) -> Box<Pr
     let process = Box::new(Process {
         trace: Default::default(),
         entry: Default::default(),
-        cpu: Cpu::new(0x4000, 0x9000),
+        cpu: Cpu::new(0x4000, 0x9000).into(),
         last_cpu: 0,
         memory,
         linux,
@@ -1849,6 +1887,7 @@ fn host_pty_keyboard_and_resize_signals_are_scoped_to_the_foreground_session() {
 pub(super) fn kernel() -> Kernel {
     Kernel {
         host_launches: Default::default(),
+        launch_options: Default::default(),
         #[cfg(all(test, trames_interpreter_conformance))]
         byte_target: Arc::new(JoinedByteWake(std::thread::current())),
         exits: Default::default(),
@@ -2617,7 +2656,7 @@ fn native_workers_execute_shared_atomic_guest_loops_and_account_the_budget() {
             trames_memory::Permissions::RX,
         )
         .unwrap();
-    p.cpu = Cpu::new(0x4000, 0);
+    *p.cpu = Cpu::new(0x4000, 0);
     p.cpu.set_x(0, 0x8000);
     p.cpu.set_x(1, 1);
     p.cpu.set_x(2, 50000);
@@ -2994,7 +3033,7 @@ fn pure_queries_run_on_source_with_blocked_peers() {
             trames_memory::Permissions::RX,
         )
         .unwrap();
-    p.cpu = Cpu::new(0x4000, 0);
+    *p.cpu = Cpu::new(0x4000, 0);
     p.cpu.set_x(8, 172);
     let mut peer = p.fork();
     peer.state = State::Sleep(Instant::now() + Duration::from_secs(86400), 0);
@@ -4393,7 +4432,8 @@ fn signal_frame_restores_integer_vector_fp_state_and_accepts_guest_context_edits
 fn signal_return_restores_interrupted_leaf_stack_without_call_boundary_alignment() {
     let mut p = process();
     let mut k = kernel();
-    p.cpu.set_sp(p.cpu.sp().wrapping_sub(8));
+    let interrupted_sp = p.cpu.sp().wrapping_sub(8);
+    p.cpu.set_sp(interrupted_sp);
     let old_sp = p.cpu.sp();
     p.signals.actions.set(
         10,

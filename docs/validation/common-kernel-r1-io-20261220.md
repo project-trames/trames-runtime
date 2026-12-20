@@ -25,7 +25,7 @@ Linux 任务提交的 I/O 在等待期间可以跨执行槽，已取得的打开
 
 ## 同输入交错启动
 
-Apple M6、12 个逻辑 CPU、24 GiB、macOS 27.0.1，低电量模式关闭。未固定宿主调度亲和性。无附加探针。使用 [配对脚本](../../tests/abi/guest/session_io_pairs.py) 和[原始值](common-kernel-r1-io-hvf-20261220.csv)。每对改变首发版本。先用父版自比 30 对，再对比 60 对。两组 p95 略高且管道有次序效应，复测 120 对。总计 840 次启动，0 失败。所有数值为完整 Session 毫秒，Δ 是逐对后减前的差值。分位数取升序向上取整的位次。
+Apple M6、12 个逻辑 CPU、24 GiB、macOS 27.0.1，低电量模式关闭。未固定宿主调度亲和性。无附加探针。使用 [配对脚本](../../tests/abi/guest/session_pairs.py) 和[原始值](common-kernel-r1-io-hvf-20261220.csv)。每对改变首发版本。先用父版自比 30 对，再对比 60 对。两组 p95 略高且管道有次序效应，复测 120 对。总计 840 次启动，0 失败。所有数值为完整 Session 毫秒，Δ 是逐对后减前的差值。分位数取升序向上取整的位次。
 
 | 负载 | 对数 | 前 / 后中位 | 前 / 后 p95 | 前 / 后 p99 | 前 / 后最长 | Δ 中位 | Δ p95 |
 |---|---:|---|---|---|---|---:|---:|
@@ -39,7 +39,7 @@ Apple M6、12 个逻辑 CPU、24 GiB、macOS 27.0.1，低电量模式关闭。�
 `rights` 每次 4 个子进程各完成 128 轮文件描述符传输，覆盖丢弃、只读字节和重复 MSG_PEEK 后接收。输入 SHA-256 为 `ea1764958b0b48b9e12e788f82bd9cb6c1d636085e7be67a096526ca3c915ed8`。`pipeline` 每次 8 条 Alpine 管道，精确核对 36 字节输出，启动输入为 `869e515a0ee4d1a78a34a27f5c6d9c96cda64adef7775b1160c48f1b98b72d44`。rootfs 为 `eaba4c90ec1fa3b6a62e35bcd1d1746921e07d7c6fea8346371fff2cab50165e`。
 
 ```sh
-python3 -B tests/abi/guest/session_io_pairs.py --before "$OLD" --after "$NEW" \
+python3 -B tests/abi/guest/session_pairs.py --before "$OLD" --after "$NEW" \
   --monitor "$MONITOR" --rootfs "$ALPINE" --pairs 60 --csv pairs.csv
 ```
 

@@ -71,7 +71,7 @@ fn fatal_aio_wait_releases_the_only_slot_without_requeueing_exit_or_discarding_o
         audio: None,
         gpu: None,
         pid: 1,
-        cpu,
+        cpu: cpu.into(),
         memory: Some(Box::new(
             memory.parallel_view(&mut Default::default()).unwrap(),
         )),

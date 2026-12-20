@@ -242,7 +242,7 @@ impl Dispatch {
             gpu,
             audio,
             pid: id,
-            cpu: core::mem::take(&mut p.cpu),
+            cpu: p.cpu.take(),
             memory: view.into(),
             control: control.clone(),
             trace: core::mem::take(&mut p.trace),
@@ -381,9 +381,9 @@ impl Dispatch {
                     // e.g. on close of the last mapping or detached AIO.
                     job.io = crate::run_queue::Io::Retry(p.take_io_call(number, args));
                 } else if job.entry.outcome.is_none() {
-                    crate::profile::restore_number(&mut job.work.cpu, number as u64);
+                    crate::profile::restore_number(&mut *job.work.cpu, number as u64);
                     for (i, value) in args.into_iter().enumerate() {
-                        crate::profile::restore_argument(&mut job.work.cpu, i, value);
+                        crate::profile::restore_argument(&mut *job.work.cpu, i, value);
                     }
                     job.entry.outcome = Some(SliceOutcome::Syscall { instructions: 0 });
                 }

@@ -43,6 +43,7 @@ impl<C: Cpu> Child<C> {
     }
 }
 pub(super) struct Birth {
+    launch_options: trames_engine::ExecutionOptions,
     ids: Arc<trames_kernel::task::Ids>,
     capacity: Arc<trames_kernel::task::Capacity>,
     resources: Arc<AtomicU64>,
@@ -69,6 +70,7 @@ impl Birth {
     }
     pub(super) fn capture<C: Cpu>(kernel: &Kernel<C>) -> Self {
         Self {
+            launch_options: kernel.launch_options,
             ids: kernel.task_ids.clone(),
             capacity: kernel.task_capacity.clone(),
             resources: kernel.next_resource.clone(),
@@ -456,7 +458,7 @@ impl Birth {
             child.family.set_parent(p.tgid);
             child.parentage.set_parent_thread(pid);
         }
-        plan.start.apply(&mut ChildRegisters(&mut child.cpu));
+        plan.start.apply(&mut ChildRegisters(&mut *child.cpu));
         // CLONE_THREAD shares the process wait event. Its reap target must
         // remain the leader; a departing worker owns only its thread presence.
         if !inherit_parent {
@@ -871,12 +873,13 @@ impl Birth {
         let slot = self.reserve_task(&root.linux.vfs)?;
         let id = self.ids.allocate().ok_or(Errno(11))?;
         let parent = root.signals.io.lifecycle().clone();
-        let mut child = root.fork_state(
+        let mut child = root.child_state(
             Memory::default(),
             false,
             false,
             false,
             Arc::new(slot.into_presence()),
+            |_| crate::registers::Registers::AwaitingImage(self.launch_options),
         );
         child
             .memory

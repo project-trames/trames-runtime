@@ -144,7 +144,7 @@ impl<C: Cpu> Kernel<C> {
                 let mut p = self.processes.checkout(&pid).expect("paused task");
                 p.linux.vfs.sync_task_namespaces();
 
-                p.cpu = core::mem::take(&mut job.work.cpu);
+                job.work.cpu.transfer_to(&mut p.cpu);
                 let control = p.signals.io.lifecycle().enter(&p.signals.io, pid);
                 p.state = State::Ready;
                 if p.seccomp.mode() != 0 {
@@ -152,7 +152,7 @@ impl<C: Cpu> Kernel<C> {
                         .entry
                         .decision
                         .take()
-                        .unwrap_or_else(|| p.seccomp.entry_cpu(&p.cpu));
+                        .unwrap_or_else(|| p.seccomp.entry_cpu(&*p.cpu));
                     let allowed = entry.allowed();
                     p.entry.decision = Some(entry);
                     if !allowed {
@@ -160,22 +160,22 @@ impl<C: Cpu> Kernel<C> {
                         // boundary. Preserve this entry and its BPF result for
                         // the ordinary joined call, without replaying either.
                         job.request_checkpoint(outcome);
-                        job.work.cpu = core::mem::take(&mut p.cpu);
+                        p.cpu.transfer_to(&mut job.work.cpu);
                         self.processes.insert(pid, p);
                         return Ok(false);
                     }
                 }
                 if matches!(
-                    crate::structural::Call::from_cpu(&p.cpu),
+                    crate::structural::Call::from_cpu(&*p.cpu),
                     Some(crate::structural::Call::Clone | crate::structural::Call::Clone3)
                 ) {
                     // Copy actual signal state before inheriting it. Mapping
                     // custody alone did not need this task-state handoff.
                     p.signals.finish_io();
-                    let a = args(&p.cpu);
+                    let a = args(&*p.cpu);
                     let call_began = Instant::now();
                     p.trace = core::mem::take(&mut job.work.trace);
-                    let number = crate::profile::number(&p.cpu);
+                    let number = crate::profile::number(&*p.cpu);
                     self.call(pid, &mut p, number, a, io);
                     job.work.trace = core::mem::take(&mut p.trace);
                     self.vm_checkpoint_time[3] += call_began.elapsed();
@@ -193,16 +193,16 @@ impl<C: Cpu> Kernel<C> {
                     }
                     p.bind_parent_wait(job);
                     p.signals.begin_io();
-                    job.work.cpu = core::mem::take(&mut p.cpu);
+                    p.cpu.transfer_to(&mut job.work.cpu);
                     control.finish(job.stop_hold());
                     self.processes.insert(pid, p);
                     continue;
                 }
-                let call = crate::structural::Call::from_cpu(&p.cpu)
+                let call = crate::structural::Call::from_cpu(&*p.cpu)
                     .and_then(|call| call.memory())
                     .expect("original memory operation");
                 let number = call.number();
-                let args = core::array::from_fn(|i| crate::profile::argument(&p.cpu, i));
+                let args = core::array::from_fn(|i| crate::profile::argument(&*p.cpu, i));
                 self.vm_checkpoint_calls[call.index()] += 1;
                 let call_began = Instant::now();
                 p.trace = core::mem::take(&mut job.work.trace);
@@ -221,7 +221,7 @@ impl<C: Cpu> Kernel<C> {
                 // The compatibility handler can finish the accepted operation,
                 // but it cannot execute a subsequent guest instruction. Native
                 // batching exists only on the original execution worker.
-                job.work.cpu = core::mem::take(&mut p.cpu);
+                p.cpu.transfer_to(&mut job.work.cpu);
                 control.finish(job.stop_hold());
                 if let Some(task) = p.signals.io.cgroup() {
                     task.acknowledge();
@@ -263,7 +263,8 @@ impl<C: Cpu> Kernel<C> {
                 };
                 views
             };
-            self.admit_private_views(&mut views);
+            let active: BTreeMap<_, _> = checkpoint.view_capabilities().collect();
+            self.admit_views(&mut views, |id| active.get(&id).copied().unwrap_or(false));
             let mut files = trames_vfs::FileEpoch::default();
             let mut urings = trames_linux::UringEpoch::default();
             let mut network = trames_vfs::NetworkEpoch::default();
@@ -1541,7 +1542,7 @@ mod tests {
         code(&mut a, &[0xd4000001, 0xf9000120, 0x14000000]); // read, save result, spin
         a.cpu.set_x(9, 0x2000);
         a.cpu.set_x(8, 63);
-        put_args(&mut a.cpu, [fd as u64, 0x1000, 24, 0, 0, 0]);
+        put_args(&mut *a.cpu, [fd as u64, 0x1000, 24, 0, 0, 0]);
         let mut b = a.fork();
         b.tgid = 2;
         b.vm_id = 2;
@@ -1561,7 +1562,7 @@ mod tests {
                 .unwrap();
             code(&mut b, &[0xd4000001, 0x14000000]);
             b.cpu.set_x(8, 63);
-            put_args(&mut b.cpu, [reader as u64, 0x1000, 1, 0, 0, 0]);
+            put_args(&mut *b.cpu, [reader as u64, 0x1000, 1, 0, 0, 0]);
         }
         let mut io = Roundtrip {
             checks: 0,
@@ -1573,7 +1574,7 @@ mod tests {
         };
         if start_parked {
             for (id, p) in [(1, &mut a), (2, &mut b)] {
-                let arguments = args(&p.cpu);
+                let arguments = args(&*p.cpu);
                 p.cpu.pc += 4; // as if the read SVC has already retired
                 k.call(id, p, 63, arguments, &mut io);
                 assert!(matches!(p.state, State::Blocked(63, _)));

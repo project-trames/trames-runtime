@@ -10,6 +10,8 @@ use trames_memory::parallel::View;
 pub(crate) struct Paused {
     pub pid: u32,
     pub slot: usize,
+    /// Frozen for this handoff, while its real CPU cannot change options.
+    pub shared_raw: bool,
     pub returned: AtomicBool,
     #[cfg(not(target_os = "none"))]
     state: Mutex<Handoff<Box<View>>>,
@@ -20,10 +22,11 @@ pub(crate) struct Paused {
 }
 impl Paused {
     #[cfg(not(target_os = "none"))]
-    pub fn new(pid: u32, slot: usize, view: Box<View>) -> Arc<Self> {
+    pub fn new(pid: u32, slot: usize, shared_raw: bool, view: Box<View>) -> Arc<Self> {
         Arc::new(Self {
             pid,
             slot,
+            shared_raw,
             returned: AtomicBool::new(false),
             #[cfg(not(target_os = "none"))]
             state: Mutex::new(Handoff::new(view)),
@@ -94,6 +97,8 @@ pub(crate) struct Pause<'a, C: Cpu> {
     #[cfg(not(target_os = "none"))]
     pub pid: u32,
     pub slot: usize,
+    #[cfg(not(target_os = "none"))]
+    pub shared_raw: bool,
     pub continuation: &'a dyn Fn() -> bool,
 }
 impl<C: Cpu> trames_engine::MemoryPause for Pause<'_, C> {
@@ -132,7 +137,10 @@ impl<C: Cpu> trames_engine::MemoryPause for Pause<'_, C> {
             if epoch.control.stopped() {
                 return false;
             }
-            let Some(paused) = q.domains.pause_memory_worker(self.pid, self.slot, view) else {
+            let Some(paused) =
+                q.domains
+                    .pause_memory_worker(self.pid, self.slot, self.shared_raw, view)
+            else {
                 return false;
             };
             if q.domains.notify_ready() {
@@ -161,7 +169,7 @@ mod tests {
     #[test]
     fn mapping_pause_retires_old_view_before_publishing_unmap_to_original_thread() {
         let (mut memory, mut registry, view) = memory();
-        let paused = Paused::new(1, 7, view);
+        let paused = Paused::new(1, 7, false, view);
         let peer = paused.clone();
         let worker = std::thread::spawn(move || {
             let original = std::thread::current().id();
@@ -183,7 +191,7 @@ mod tests {
     #[test]
     fn cancellation_before_wait_releases_real_view_without_lost_wake() {
         let (memory, _, view) = memory();
-        let paused = Paused::new(1, 0, view);
+        let paused = Paused::new(1, 0, false, view);
         paused.abort();
         assert!(std::thread::spawn(move || paused.wait())
             .join()
@@ -195,7 +203,7 @@ mod tests {
     #[test]
     fn aborted_entry_keeps_prepared_view_for_its_cold_returned_job() {
         let (mut memory, mut registry, view) = memory();
-        let paused = Paused::new(1, 0, view);
+        let paused = Paused::new(1, 0, false, view);
         paused.retire_view();
         memory.protect(0x10000, 4096, Permissions::R).unwrap();
         memory.commit_parallel().unwrap();

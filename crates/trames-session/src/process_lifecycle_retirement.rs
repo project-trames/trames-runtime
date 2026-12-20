@@ -506,7 +506,7 @@ impl<C: Cpu> Lifecycle<C> {
                 }
                 Kernel::<C>::log_worker_diagnostics(p, done);
                 p.linux.vfs.sync_task_namespaces();
-                p.cpu = core::mem::take(&mut done.cpu);
+                done.cpu.transfer_to(&mut p.cpu);
                 p.trace = core::mem::take(&mut done.trace);
                 p.signals.finish_io();
                 p.last_cpu = done.worker;

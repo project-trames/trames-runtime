@@ -170,7 +170,7 @@ pub(super) struct Continuation {
     policy: seccomp::Seccomp,
 }
 pub(crate) struct Process<C: Cpu> {
-    cpu: C,
+    cpu: crate::registers::Registers<C>,
     entry: crate::entry::Entry,
     last_cpu: usize,
     memory: Memory,
@@ -652,6 +652,24 @@ impl<C: Cpu> Process<C> {
         shared_actions: bool,
         presence: Arc<trames_kernel::task::Presence>,
     ) -> Box<Self> {
+        self.child_state(
+            memory,
+            shared_files,
+            shared_fs,
+            shared_actions,
+            presence,
+            |shared_vm| self.cpu.fork_cpu(shared_vm).into(),
+        )
+    }
+    fn child_state(
+        &self,
+        memory: Memory,
+        shared_files: bool,
+        shared_fs: bool,
+        shared_actions: bool,
+        presence: Arc<trames_kernel::task::Presence>,
+        registers: impl FnOnce(bool) -> crate::registers::Registers<C>,
+    ) -> Box<Self> {
         // Bind allocation metadata to actual Memory identity, including test
         // and embedding clones; a copied address space must not share a cursor.
         let shared_vm = memory.coordinator_ownership().0 == self.memory.coordinator_ownership().0;
@@ -667,7 +685,7 @@ impl<C: Cpu> Process<C> {
         Box::new(Self {
             trace: Default::default(),
             entry: Default::default(),
-            cpu: self.cpu.fork_cpu(shared_vm),
+            cpu: registers(shared_vm),
             last_cpu: self.last_cpu,
             memory,
             linux,
@@ -786,6 +804,7 @@ type EpochObserver<C> = Arc<std::sync::OnceLock<alloc::sync::Weak<crate::run_que
 
 pub(crate) struct Kernel<C: Cpu> {
     host_launches: Arc<host::Launches<C>>,
+    launch_options: trames_engine::ExecutionOptions,
     #[cfg(all(test, trames_interpreter_conformance))]
     byte_target: Arc<dyn trames_vfs::IoWake>,
     exits: exit::Retirements,
@@ -1118,9 +1137,9 @@ impl<C: Cpu> Kernel<C> {
             let context = self.gpu_context(p);
             if let Ok(call) = context.prepare(
                 &p.memory,
-                crate::profile::argument(&p.cpu, 0),
-                crate::profile::argument(&p.cpu, 1),
-                crate::profile::argument(&p.cpu, 2),
+                crate::profile::argument(&*p.cpu, 0),
+                crate::profile::argument(&*p.cpu, 1),
+                crate::profile::argument(&*p.cpu, 2),
             ) {
                 if call.try_lock().is_none() {
                     return false;
@@ -1153,7 +1172,7 @@ impl<C: Cpu> Kernel<C> {
                     );
                 }
                 p.cpu.set_syscall_result(value);
-                crate::profile::restore_argument(&mut p.cpu, 1, 0);
+                crate::profile::restore_argument(&mut *p.cpu, 1, 0);
                 p.cpu.set_pc(pc + 4);
                 if !retired {
                     self.instructions += 1;
@@ -2091,7 +2110,7 @@ impl<C: Cpu> Kernel<C> {
         delivered: crate::run_queue::Delivered,
     ) -> Result<bool, Errno> {
         p.signals.finish_io();
-        delivered.finish_call(&p.signals.io, &mut p.cpu, &mut p.trace);
+        delivered.finish_call(&p.signals.io, &mut *p.cpu, &mut p.trace);
         let (sig, info, action) = (delivered.sig, delivered.info, delivered.action);
         let state = p.cpu.architectural_state();
         let sme = p.cpu.sme_config().map(|config| {
@@ -2488,7 +2507,7 @@ impl<C: Cpu> Kernel<C> {
             },
             173 => Ok(Some(p.linux.vfs.visible_pid(p.family.parent()) as u64)),
             96 => {
-                p.linux.dispatch_task_untraced(pid, &mut p.cpu, &mut p.memory, io);
+                p.linux.dispatch_task_untraced(pid, &mut *p.cpu, &mut p.memory, io);
                 Ok(Some(p.linux.vfs.visible_pid(pid) as u64))
             },
             220 | 435 => {
@@ -2538,7 +2557,7 @@ impl<C: Cpu> Kernel<C> {
                 self.begin_task_copy_call(pid,p,call)
             },
             167 if prctl::entry(a) => prctl::call(
-                &mut p.cpu, &p.linux.command_name, Some(&p.parentage), Some(&p.family), (&p.signals.io, p.linux.vfs.pid_namespace()), a, &mut p.memory
+                &mut *p.cpu, &p.linux.command_name, Some(&p.parentage), Some(&p.family), (&p.signals.io, p.linux.vfs.pid_namespace()), a, &mut p.memory
             ).expect("original task controls").map(Some),
             72 | 73 => self.poll(pid, p, number, a, io),
             22 | 441 => self.epoll(pid, p, number, a, io),
@@ -2679,7 +2698,7 @@ impl<C: Cpu> Kernel<C> {
                         }
                     }
                 }
-                let outcome = p.linux.dispatch_task_untraced(pid, &mut p.cpu, &mut p.memory, io);
+                let outcome = p.linux.dispatch_task_untraced(pid, &mut *p.cpu, &mut p.memory, io);
                 if let SyscallOutcome::Exit(code) = outcome {
                     self.exit(pid, p, (code as i32) << 8);
                     return Ok(None);
@@ -2692,7 +2711,7 @@ impl<C: Cpu> Kernel<C> {
                     p.held_io.file_checkpoint = p.linux.take_ioctl_checkpoint(pid).or_else(||p.linux.take_uring_checkpoint(pid));
                     return Ok(None);
                 }
-                let raw = crate::profile::argument(&p.cpu, 0);
+                let raw = crate::profile::argument(&*p.cpu, 0);
                 // A blocking FIFO open reserves a hidden descriptor. Resolve its
                 // rendezvous before descriptor-based PTY inspection, which must
                 // reject that descriptor while the open is still pending.
@@ -2954,8 +2973,8 @@ impl<C: Cpu> Kernel<C> {
                 );
             }
         }
-        crate::profile::restore_number(&mut p.cpu, number as u64);
-        put_args(&mut p.cpu, a);
+        crate::profile::restore_number(&mut *p.cpu, number as u64);
+        put_args(&mut *p.cpu, a);
         let ids = |c: &trames_vfs::Credentials| {
             [
                 c.euid, c.egid, c.fsuid, c.fsgid, c.uid, c.gid, c.suid, c.sgid,
@@ -3349,7 +3368,7 @@ impl<C: Cpu> Kernel<C> {
             Ok(None) => {
                 if matches!(p.state, State::Ready) && !matches!(number, 221 | 281 | 139 | 93 | 94) {
                     p.state = State::Blocked(number, a);
-                    put_args(&mut p.cpu, a);
+                    put_args(&mut *p.cpu, a);
                 }
                 None
             }
@@ -3763,9 +3782,9 @@ impl<C: Cpu> Kernel<C> {
                 let began = Instant::now();
                 p.signals.io.proc_view.begin_accounting(began, p.last_cpu);
                 let a = [
-                    crate::profile::argument(&p.cpu, 0),
-                    crate::profile::argument(&p.cpu, 1),
-                    crate::profile::argument(&p.cpu, 2),
+                    crate::profile::argument(&*p.cpu, 0),
+                    crate::profile::argument(&*p.cpu, 1),
+                    crate::profile::argument(&*p.cpu, 2),
                 ];
                 // Views can defer before effects when code changes during
                 // validation or backing writes need coordinator authority. A
@@ -3780,7 +3799,7 @@ impl<C: Cpu> Kernel<C> {
                 match result {
                     Ok(Some(value)) => {
                         crate::profile::complete_native(
-                            &mut p.cpu,
+                            &mut *p.cpu,
                             pc,
                             value.value,
                             value.fallback,
@@ -3795,7 +3814,7 @@ impl<C: Cpu> Kernel<C> {
                             Error::Memory(error) => trames_engine::CpuFault::Memory { pc, error },
                             Error::InvalidEntry | Error::Checkpoint => {
                                 p.linux.vfs.log(4, &format!("pid={id} NativeCall rejected module={module:#x} function={function} pc={pc:#x} comm={:?}", String::from_utf8_lossy(&p.linux.command_name.get())));
-                                crate::profile::rejected_native(&mut p.cpu, pc)
+                                crate::profile::rejected_native(&mut *p.cpu, pc)
                             }
                         };
                         self.synchronous_fault(id, p, &fault);
@@ -3812,8 +3831,8 @@ impl<C: Cpu> Kernel<C> {
                 if account {
                     self.instructions += instructions
                 };
-                let number = crate::profile::number(&p.cpu);
-                let a = args(&p.cpu);
+                let number = crate::profile::number(&*p.cpu);
+                let a = args(&*p.cpu);
                 let return_pc = p.cpu.program_counter();
                 self.call(id, p, number, a, io);
                 // Queries and shared timer controls have no task/FD/mapping
@@ -3853,15 +3872,26 @@ impl<C: Cpu> Kernel<C> {
         &mut self,
         views: &mut [(u32, usize, Box<trames_memory::parallel::View>)],
     ) {
+        self.admit_views(views, |_| unreachable!("initial dispatch holds all CPUs"));
+    }
+
+    fn admit_views(
+        &mut self,
+        views: &mut [(u32, usize, Box<trames_memory::parallel::View>)],
+        dispatched_raw: impl Fn(u32) -> bool,
+    ) {
         // Count actual Memory roots, including blocked/zombie processes. vm_id
         // alone cannot detect a retired handle or an alias in a host callback.
         let mut spaces = BTreeMap::<u64, (usize, usize, bool)>::new();
-        for p in self.processes.values() {
+        for (id, p) in self.processes.iter() {
             let (identity, owners) = p.memory.coordinator_ownership();
             let counts = spaces.entry(identity).or_insert((0, owners, true));
             counts.0 += 1;
             counts.1 = owners;
-            counts.2 &= p.cpu.shared_raw_memory();
+            counts.2 &= p
+                .cpu
+                .local()
+                .map_or_else(|| dispatched_raw(id), |cpu| cpu.shared_raw_memory());
         }
         let mut groups = BTreeMap::<u64, Vec<&mut trames_memory::parallel::View>>::new();
         for (id, _, view) in views {
@@ -4400,16 +4430,23 @@ impl<C: Cpu> Kernel<C> {
             members.iter().map(|(id, _)| *id).collect();
         epoch.assign(chosen);
         for &(_, slot) in chosen {
-            self.workers
-                .launch(slot, epoch.clone())
-                .map_err(|_| RuntimeError::Arguments("CPU worker disconnected"))?;
+            if self.workers.launch(slot, epoch.clone()).is_err() {
+                // start_slot closed admission. The epoch already owns the
+                // register banks, even if its first activation failed.
+                // Join any live peers and drain through source completion.
+                debug_assert!(epoch.activation_failed() && control.closing());
+                break;
+            }
         }
         self.parallel_dispatch_time += began.elapsed();
         let mut stopped = 0;
         let mut checkpoint_error;
         #[cfg(all(test, trames_interpreter_conformance))]
         let mut proc_waits: Vec<proc::ProcReadWait<C>> = Vec::new();
-        if terminal {
+        if epoch.activation_failed() {
+            // Report with late activation failures after join.
+            checkpoint_error = None;
+        } else if terminal {
             checkpoint_error = self.wait_source(&epoch, io).err();
         } else {
             #[cfg(all(test, trames_interpreter_conformance))]
@@ -4707,7 +4744,7 @@ impl<C: Cpu> Kernel<C> {
                 return Err(error);
             }
             if completed.iter().any(|r| r.entry.outcome.is_none()) {
-                for done in completed {
+                for mut done in completed {
                     let mut task =
                         done.task
                             .as_ref()
@@ -4717,7 +4754,7 @@ impl<C: Cpu> Kernel<C> {
                                     .get_mut(&done.pid)
                                     .expect("dispatched process")
                             });
-                    task.cpu = done.cpu;
+                    done.cpu.transfer_to(&mut task.cpu);
                     task.trace = done.trace;
                 }
                 return Err(RuntimeError::Arguments("CPU worker panicked"));
@@ -4862,7 +4899,7 @@ impl<C: Cpu> Kernel<C> {
                 Some(SliceOutcome::Syscall { .. }) => {
                     *self
                         .cohort_return_syscalls
-                        .entry(crate::profile::number(&done.cpu))
+                        .entry(crate::profile::number(&*done.cpu))
                         .or_default() += 1;
                 }
                 Some(SliceOutcome::NativeCall {
@@ -5160,7 +5197,7 @@ pub(super) fn run<C: Cpu>(
     let mut root = Process::<C> {
         entry,
         trace: Default::default(),
-        cpu: core::mem::take(&mut runtime.cpu),
+        cpu: core::mem::take(&mut runtime.cpu).into(),
         last_cpu: 0,
         memory: core::mem::take(&mut runtime.memory),
         linux,
@@ -5209,6 +5246,7 @@ pub(super) fn run<C: Cpu>(
     let count = runtime.cpu_count.clamp(1, 32);
     let mut kernel = Kernel::<C> {
         host_launches: Default::default(),
+        launch_options: root.cpu.execution_options(),
         #[cfg(all(test, trames_interpreter_conformance))]
         byte_target: Arc::new(JoinedByteWake(std::thread::current())),
         exits: Default::default(),
@@ -5425,7 +5463,7 @@ pub(super) fn run<C: Cpu>(
     }
     if let Some(p) = kernel.processes.remove(&1) {
         let p = p.into_inner();
-        runtime.cpu = p.cpu;
+        runtime.cpu = p.cpu.into_cpu();
         runtime.continuation = Some(Continuation {
             started: kernel.started,
             entry: p.entry,

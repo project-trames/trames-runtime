@@ -232,7 +232,7 @@ pub(in crate::process) fn join_layout<C: Cpu>(
                 // An owned scope can be parked on an independent image/layout
                 // wait. Original task/mm custody proves it is not executing;
                 // do not wait for that unrelated operation to release bytes.
-                p.cpu.clear_exclusive();
+                p.cpu.clear_parked_reservation();
                 p.memory.commit_parallel()?;
                 break;
             }
@@ -244,7 +244,7 @@ pub(in crate::process) fn join_layout<C: Cpu>(
                 request.retain_wait(subscription);
                 break;
             }
-            p.cpu.clear_exclusive();
+            p.cpu.clear_parked_reservation();
             p.memory.commit_parallel()?;
             break;
         }
@@ -436,7 +436,7 @@ mod tests {
             assert_eq!(caller.work.pid, 1);
             let a = [0x10000, PAGE_SIZE, 3, 0x11, fd as u64, 0];
             caller.work.cpu.set_x(8, 222);
-            put_args(&mut caller.work.cpu, a);
+            put_args(&mut *caller.work.cpu, a);
             epoch.checkpoint(caller, SliceOutcome::Syscall { instructions: 0 });
             let foreign = epoch.take(0).unwrap();
             assert_eq!(foreign.work.pid, 2, "mmap releases the only execution slot");
@@ -576,7 +576,7 @@ mod tests {
             let mut caller = epoch.take(0).unwrap();
             assert_eq!(caller.work.pid, 1);
             caller.work.cpu.set_x(8, 220);
-            put_args(&mut caller.work.cpu, [17, 0, 0, 0, 0, 0]);
+            put_args(&mut *caller.work.cpu, [17, 0, 0, 0, 0, 0]);
             file.armed
                 .store(true, core::sync::atomic::Ordering::Relaxed);
             epoch.checkpoint(caller, SliceOutcome::Syscall { instructions: 0 });
@@ -788,7 +788,7 @@ mod tests {
         );
         mapper.work.cpu.set_x(8, 222);
         put_args(
-            &mut mapper.work.cpu,
+            &mut *mapper.work.cpu,
             [0x20000, PAGE_SIZE, 3, 0x32, u64::MAX, 0],
         );
         epoch.checkpoint(mapper, SliceOutcome::Syscall { instructions: 0 });

@@ -73,7 +73,9 @@ impl Timer {
     fn arm(&mut self, precise: bool, pause: Option<&dyn trames_engine::MemoryPause>) -> bool {
         self.expired = false;
         #[cfg(session_register_probe)]
-        let force_timer = session::word(108) == 2;
+        // Probe 4 runs the *intact* register workloads under the same
+        // forced quantum as the timer corruption control (2).
+        let force_timer = matches!(session::word(108), 2 | 4);
         #[cfg(not(session_register_probe))]
         let force_timer = false;
         let try_tickless = !force_timer

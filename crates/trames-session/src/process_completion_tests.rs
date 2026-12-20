@@ -74,6 +74,30 @@ fn an_already_exited_root_uses_source_completion_without_a_host_retry_loop() {
 }
 
 #[test]
+fn failed_first_activation_returns_the_original_register_bank() {
+    let mut k = kernel();
+    k.cpu_count = 1;
+    let mut root = admitted_process(&k);
+    executable(&mut root, &[0xd28000e0, 0xd2800ba8, 0xd4000001]);
+    root.cpu.set_x(19, 0x1234);
+    let address = core::ptr::from_ref(&*root.cpu);
+    k.publish_task(1, &root);
+    k.processes.insert(1, root);
+    let occupied = k.workers.occupy_slot(0);
+    let result = k.drive(&mut trames_linux::CapturedOutput::default(), 100000);
+    drop(occupied);
+    assert!(matches!(
+        result,
+        Err(RuntimeError::Arguments("cannot start CPU worker"))
+    ));
+    assert!(k.source_completed);
+    let task = k.processes.read(&1);
+    assert_eq!(core::ptr::from_ref(&*task.cpu), address);
+    assert_eq!(task.cpu.x(19), 0x1234);
+    assert_eq!(k.instructions, 0);
+}
+
+#[test]
 fn single_cpu_root_exit_is_completed_by_the_source_lifecycle() {
     for cpus in [1, 4, 12] {
         let mut k = kernel();
@@ -478,7 +502,7 @@ fn closing_preserves_an_accepted_cpu_trap_without_executing_it_on_the_waiting_ho
     root.entry.outcome = Some(SliceOutcome::Syscall { instructions: 0 });
     root.entry.decision = Some(
         root.seccomp
-            .entry_decision(172, root.cpu.pc(), args(&root.cpu)),
+            .entry_decision(172, root.cpu.pc(), args(&*root.cpu)),
     );
     // A later policy publication must not re-evaluate the already accepted SVC.
     let filter = [

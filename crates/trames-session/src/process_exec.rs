@@ -99,7 +99,7 @@ impl<C: Cpu> Kernel<C> {
             // so the generic caller deliberately does not create a wait state.
             // Preserve this unfinished entry explicitly; never run past SVC.
             p.state = State::Blocked(number, a);
-            put_args(&mut p.cpu, a);
+            put_args(&mut *p.cpu, a);
             return Ok(None);
         }
         let image = if let Some(pending) = p.exec_pending.take() {
@@ -145,7 +145,7 @@ impl<C: Cpu> Kernel<C> {
                 pending.complete(Err(ImageError::Pending(retry)));
                 p.exec_pending = Some(Preparation::Disk(pending));
                 p.state = State::Blocked(number, a);
-                put_args(&mut p.cpu, a);
+                put_args(&mut *p.cpu, a);
                 Ok(None)
             }
         }
@@ -203,8 +203,7 @@ impl<C: Cpu> Kernel<C> {
         runtime.linux.set_boot_clock(p.linux.boot_clock());
         runtime.linux.inherit_exec_addresses(&p.linux);
         p.linux = runtime.linux;
-        runtime.cpu.inherit_exec(&p.cpu);
-        p.cpu = runtime.cpu;
+        p.cpu.install_image(runtime.cpu);
         p.space.retire();
         p.space = p.space.fresh();
         p.signals
@@ -328,7 +327,8 @@ impl<C: Cpu> Kernel<C> {
         replaced: &mut Vec<u32>,
     ) -> Result<bool, RuntimeError> {
         while let Some(index) = checkpoint.jobs.iter().position(|job| {
-            job.checkpoint().is_some() && matches!(crate::profile::number(&job.work.cpu), 221 | 281)
+            job.checkpoint().is_some()
+                && matches!(crate::profile::number(&*job.work.cpu), 221 | 281)
         }) {
             let job = &mut checkpoint.jobs[index];
             let pid = job.work.pid;
@@ -348,7 +348,7 @@ impl<C: Cpu> Kernel<C> {
                     .entry
                     .decision
                     .take()
-                    .unwrap_or_else(|| p.seccomp.entry_cpu(&job.work.cpu));
+                    .unwrap_or_else(|| p.seccomp.entry_cpu(&*job.work.cpu));
                 let allowed = entry.allowed();
                 job.entry.decision = Some(entry);
                 if !allowed {
@@ -364,7 +364,7 @@ impl<C: Cpu> Kernel<C> {
             // background ring/resource state if image preparation fails.
             let mut done = core::mem::take(&mut job.stats).finish(
                 pid,
-                core::mem::take(&mut job.work.cpu),
+                job.work.cpu.take(),
                 crate::entry::Entry {
                     outcome: Some(outcome),
                     ..core::mem::take(&mut job.entry)
@@ -377,8 +377,8 @@ impl<C: Cpu> Kernel<C> {
             self.adopt_worker_return(done, false);
             let mut p = self.processes.checkout(&pid).expect("exec task");
             let old_vm = p.vm_id;
-            let number = crate::profile::number(&p.cpu);
-            let a = args(&p.cpu);
+            let number = crate::profile::number(&*p.cpu);
+            let a = args(&*p.cpu);
             let control = p.signals.io.lifecycle().enter(&p.signals.io, pid);
             let mut retirement_error = None;
             self.call_with(pid, &mut p, number, a, io, |kernel, pid, p, _| {
@@ -427,7 +427,7 @@ impl<C: Cpu> Kernel<C> {
                 drop(job);
             } else {
                 p.signals.begin_io();
-                job.work.cpu = core::mem::take(&mut p.cpu);
+                p.cpu.transfer_to(&mut job.work.cpu);
                 let before = job.work.cpu.decode_stats();
                 job.stats = crate::run_queue::Stats {
                     before,
@@ -979,7 +979,7 @@ mod tests {
                     root.memory
                         .protect(0x4000, PAGE_SIZE, Permissions::RX)
                         .unwrap();
-                    root.cpu = trames_cpu::Cpu::new(0x4000, 0);
+                    *root.cpu = trames_cpu::Cpu::new(0x4000, 0);
                     if cpus == 4 {
                         root.linux.vfs.credentials.caps.no_new_privs.set();
                         root.memory
@@ -1055,7 +1055,7 @@ mod tests {
                     let late = (mode == 5).then(|| {
                         let mut done = crate::run_queue::Stats::default().finish(
                             1,
-                            trames_cpu::Cpu::default(),
+                            trames_cpu::Cpu::default().into(),
                             crate::entry::Entry {
                                 outcome: Some(SliceOutcome::Syscall { instructions: 0 }),
                                 ..Default::default()

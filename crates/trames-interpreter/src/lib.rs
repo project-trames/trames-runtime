@@ -1276,6 +1276,9 @@ impl trames_engine::Cpu for Cpu {
     fn native_return(&mut self, memory: &mut trames_memory::parallel::View, credit: u64) -> bool {
         self.native_return(memory, credit)
     }
+    fn execution_options(&self) -> trames_engine::ExecutionOptions {
+        self.execution
+    }
     fn set_execution_options(&mut self, options: trames_engine::ExecutionOptions) {
         self.execution = options;
     }

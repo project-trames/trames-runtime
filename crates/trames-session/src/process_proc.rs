@@ -60,7 +60,7 @@ impl<C: Cpu> Kernel<C> {
                 waiting.push(wait);
                 continue;
             }
-            p.cpu.clear_exclusive();
+            p.cpu.clear_parked_reservation();
             p.memory.commit_parallel()?;
             assert!(p.memory.activate_proc_reads());
         }
@@ -128,7 +128,7 @@ impl<C: Cpu> Kernel<C> {
         {
             p.memory.memory_report();
         }
-        if crate::profile::argument(&p.cpu, 0) > u64::MAX - 4095 {
+        if crate::profile::argument(&*p.cpu, 0) > u64::MAX - 4095 {
             return;
         }
         if matches!(number, 97 | 268 | 277)

@@ -12,7 +12,7 @@ pub(super) fn publish<C: Cpu>(
 ) -> Published {
     Kernel::<C>::log_worker_diagnostics(p, &done);
     p.linux.vfs.sync_task_namespaces();
-    p.cpu = core::mem::take(&mut done.cpu);
+    done.cpu.transfer_to(&mut p.cpu);
     p.trace = core::mem::take(&mut done.trace);
     p.entry = core::mem::take(&mut done.entry);
     p.signals.finish_io();

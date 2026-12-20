@@ -45,7 +45,7 @@ impl<C: Cpu> Lifecycle<C> {
                     source.defer_read(report.clone(), signal, vec![subscription]);
                     break;
                 }
-                p.cpu.clear_exclusive();
+                p.cpu.clear_parked_reservation();
                 if let Err(error) = p.memory.commit_parallel() {
                     self.report.lock().unwrap().error = Some(error.into());
                     epoch.fail();

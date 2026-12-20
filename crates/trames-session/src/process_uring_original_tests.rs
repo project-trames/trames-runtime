@@ -212,7 +212,7 @@ fn original_uring_body_keeps_accepted_resources_without_a_join_in_blocking_and_a
             }
             root.cpu.set_x(8, 427);
             root.linux.dispatch_untraced(
-                &mut root.cpu,
+                &mut *root.cpu,
                 &mut root.memory,
                 &mut trames_linux::CapturedOutput::default(),
             );

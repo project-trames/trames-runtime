@@ -16,6 +16,9 @@ for path in source.rglob('*.rs'):
     text = production(path.read_text())
     assert not re.search(r'\.(?:handoff|missing_capability|bind_owner)\(|\bMissing\b', text), path
     assert not re.search(r'\b(?:pending_cpu|pending_accounted|pending_entry|seccomp_entry|resumed_policy)\b', text), path
+    # The outer public Runtime is moved once when entering a Session. Inside
+    # it a transfer must not construct a dummy CPU in the former owner.
+    assert not re.search(r'\bmem::take\(\s*&mut\s+(?!runtime\.)[\w.]+\.cpu\s*\)', text), path
 control = production((source / 'execution_control.rs').read_text())
 assert not re.search(r'fn (?:suspend|handoff|missing_capability)\b|\bHANDOFF\b', control)
 queue = production((source / 'run_queue.rs').read_text())

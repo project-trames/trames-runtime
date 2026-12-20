@@ -14,7 +14,9 @@ from arm_session_smp import CASES, verify_cpus
 from session_probes import build_probes
 
 CONTROLS = ('clean', 'syscall', 'timer', 'wake')
-WORKLOADS = ('bank', 'threads', 'rotate', 'lifecycle') + CONTROLS
+PRODUCT = ('bank', 'threads', 'rotate', 'lifecycle', 'clean')
+ARMED = ('armed_bank', 'armed_clean')
+WORKLOADS = PRODUCT + ARMED + CONTROLS[1:]
 
 
 def programs(folder, amd64):
@@ -53,16 +55,17 @@ def programs(folder, amd64):
 
 def image(kernel, programs, name):
     binaries, pc = programs
-    ram = pack(kernel, binaries[name], 128 << 20)
-    if name in CONTROLS:
-        struct.pack_into('<QQ', ram, 0x100000 + 108 * 8, CONTROLS.index(name), pc)
+    ram = pack(kernel, binaries[name.removeprefix('armed_')], 128 << 20)
+    if name in CONTROLS or name in ARMED:
+        selector = 4 if name in ARMED else CONTROLS.index(name)
+        struct.pack_into('<QQ', ram, 0x100000 + 108 * 8, selector, pc)
     return ram
 
 
 def verify(data, amd64, name, cpus):
     header, status, out, err = capture(data)
     expected = (0, b'')
-    if name == 'bank' and not amd64:
+    if name in ('bank', 'armed_bank') and not amd64:
         expected = (37, b'Trames init\n')
     elif name in ('threads', 'rotate'):
         expected = (CASES[name][3], b'')
@@ -72,7 +75,11 @@ def verify(data, amd64, name, cpus):
         raise ValueError((name, expected, status, out[:120], err[:120]))
     if cpus > 1:
         verify_cpus(header, cpus, name == 'rotate')
-    if name not in ('threads', 'lifecycle') and not re.search(rb' preempt=[1-9][0-9]* ', header):
+    # Uncontended production tasks can run tickless. Check the actual
+    # rotation workload and both forced intact controls against the
+    # damaged timer case. Syscall/wake injection need no timer interrupt.
+    count, = re.findall(rb'^Session exit=\d+ faults=\d+ preempt=(\d+) ', header, re.M)
+    if name in (*ARMED, 'rotate', 'timer') and not int(count):
         raise ValueError(('no timer preemption', name, header))
     return header.splitlines()[-1].decode()
 
@@ -94,7 +101,7 @@ def main():
         parser.error('select --images, --monitor or --verify')
     if args.verify and (args.images or args.monitor or args.kernel):
         parser.error('offline verification takes only captures')
-    names = WORKLOADS if args.probe else WORKLOADS[:5]
+    names = WORKLOADS if args.probe else PRODUCT
     if args.verify:
         for name in names:
             data = (args.verify / (name + '.out')).read_bytes()

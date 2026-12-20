@@ -510,11 +510,11 @@ impl<C: Cpu> Job<C> {
     }
     pub fn structural_call(&self) -> Option<crate::structural::Call> {
         self.checkpoint_syscall()?;
-        crate::structural::Call::from_cpu(&self.work.cpu)
+        crate::structural::Call::from_cpu(&*self.work.cpu)
     }
     pub fn checkpoint_syscall(&self) -> Option<u32> {
         matches!(self.checkpoint(), Some(SliceOutcome::Syscall { .. }))
-            .then(|| crate::profile::number(&self.work.cpu))
+            .then(|| crate::profile::number(&*self.work.cpu))
     }
     pub fn new(
         mut work: Work<C>,
@@ -557,7 +557,7 @@ impl<C: Cpu> Job<C> {
     fn finish_wake(&mut self, exits: &mut ExitRequests) {
         let waiting = self.waiting.take().expect("claimed futex wait");
         let value = waiting.complete(FutexResume::Wake, exits);
-        self.work.trace.finish(&mut self.work.cpu, value);
+        self.work.trace.finish(&mut *self.work.cpu, value);
     }
     fn review_deadline(&mut self, now: impl FnOnce() -> Instant, exits: &mut ExitRequests) {
         let Some((at, action)) = self.waiting.as_ref().and_then(WaitState::expiry) else {
@@ -569,7 +569,7 @@ impl<C: Cpu> Job<C> {
         if let Some(value) = action.apply(&mut self.waiting, |wait| {
             wait.complete(FutexResume::Deadline, exits)
         }) {
-            self.work.trace.finish(&mut self.work.cpu, value);
+            self.work.trace.finish(&mut *self.work.cpu, value);
         }
     }
     pub fn restart_sleep_after_stop(&mut self) -> bool {
@@ -589,9 +589,9 @@ impl<C: Cpu> Job<C> {
         self.sleep_stop_generation = generation;
         self.entry.restart = self.waiting.take();
         self.entry.decision = None;
-        let absolute = crate::profile::number(&self.work.cpu) == 115
-            && crate::profile::argument(&self.work.cpu, 1) & 1 != 0;
-        crate::profile::restart_sleep_entry(&mut self.work.cpu, absolute);
+        let absolute = crate::profile::number(&*self.work.cpu) == 115
+            && crate::profile::argument(&*self.work.cpu, 1) & 1 != 0;
+        crate::profile::restart_sleep_entry(&mut *self.work.cpu, absolute);
         self.entry.outcome = Some(SliceOutcome::Syscall { instructions: 0 });
         true
     }
@@ -874,7 +874,7 @@ impl Stats {
     pub fn finish<C: Cpu>(
         self,
         pid: u32,
-        cpu: C,
+        cpu: crate::registers::Registers<C>,
         entry: crate::entry::Entry,
         waiting: Option<WaitState>,
         io: Io<Box<trames_linux::PendingIo>>,
@@ -3767,7 +3767,7 @@ mod tests {
                 audio: None,
                 gpu: None,
                 pid,
-                cpu: trames_cpu::Cpu::default(),
+                cpu: trames_cpu::Cpu::default().into(),
                 memory: Some(Box::new(
                     memory.parallel_view(&mut Default::default()).unwrap(),
                 )),
@@ -4810,7 +4810,7 @@ mod tests {
                     audio: None,
                     gpu: None,
                     pid,
-                    cpu: trames_cpu::Cpu::default(),
+                    cpu: trames_cpu::Cpu::default().into(),
                     memory: Some(Box::new(view)),
                     control: epoch.control.clone(),
                     trace: Default::default(),

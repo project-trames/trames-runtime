@@ -53,7 +53,7 @@ impl<C: Cpu> Lifecycle<C> {
             p.signals.io.proc_view.begin_accounting(began, slot);
             let _execution = job.domain.as_ref().expect("native mm").enter_scoped(slot);
             let control = p.signals.io.lifecycle().enter(&p.signals.io, job.work.pid);
-            let a = crate::profile::native_arguments(&job.work.cpu);
+            let a = crate::profile::native_arguments(&*job.work.cpu);
             // A changed backing may invalidate a stub observation. Retry before
             // effects with the same bounded rule as solo execution; an unstable
             // entry becomes its original guest fault, never an owner handoff.
@@ -87,7 +87,7 @@ impl<C: Cpu> Lifecycle<C> {
             match attempt {
                 crate::gpu::Attempt::Complete(Ok(value)) => {
                     crate::profile::complete_native(
-                        &mut job.work.cpu,
+                        &mut *job.work.cpu,
                         pc,
                         value.value,
                         value.fallback,
@@ -115,7 +115,7 @@ impl<C: Cpu> Lifecycle<C> {
                     job.work.control.refund(1);
                     job.entry.outcome = Some(crate::profile::SliceOutcome::Fault(
                         crate::workers::native_fault(
-                            &mut job.work.cpu,
+                            &mut *job.work.cpu,
                             error,
                             pc,
                             module,
@@ -322,7 +322,7 @@ mod tests {
         p.memory
             .protect(0x5000, PAGE_SIZE, Permissions::RX)
             .unwrap();
-        p.cpu = Cpu::new(0x4000, 0);
+        *p.cpu = Cpu::new(0x4000, 0);
         p.cpu.set_native_calls(true);
         p.cpu.set_x(0, 0x2000);
         p.cpu.set_x(1, 7);
@@ -464,7 +464,7 @@ mod tests {
             .unwrap();
         foreign.tgid = 4;
         foreign.set_group(4);
-        foreign.cpu = Cpu::new(0x4000, 0);
+        *foreign.cpu = Cpu::new(0x4000, 0);
         let foreign_family = foreign.family.clone();
         k.processes.insert(4, foreign);
         k.publish_io_tasks(None);

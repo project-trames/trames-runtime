@@ -9,6 +9,26 @@ use trames_cpu::Cpu;
 type Pool = crate::workers::Pool<Cpu>;
 type Work = crate::workers::Work<Cpu>;
 
+impl Pool {
+    // Fail start *after* ensure and capture, keeping the actual worker
+    // available for the source completion command.
+    pub(crate) fn occupy_slot(&mut self, index: usize) -> impl Drop {
+        struct Occupied(Starter<Cpu>, usize);
+        impl Drop for Occupied {
+            fn drop(&mut self) {
+                let mut slot = self.0.workers[self.1].lock().unwrap();
+                slot.as_mut().unwrap().control = None;
+            }
+        }
+        self.ensure(index).unwrap();
+        let mut slot = self.workers[index].lock().unwrap();
+        let worker = slot.as_mut().unwrap();
+        assert!(worker.control.is_none());
+        worker.control = Some(Arc::new(Control::new(1000)));
+        Occupied(self.starter(), index)
+    }
+}
+
 #[test]
 fn closed_cpu_pool_reports_source_activation_failure_and_keeps_the_job() {
     let pool = Pool::new(2);
@@ -127,7 +147,7 @@ fn cohort_blocked_recvmsg_checkpoint_restores_original_arguments() {
             audio: None,
             gpu: None,
             pid: 7,
-            cpu,
+            cpu: cpu.into(),
             memory: Some(Box::new(view)),
             control: control.clone(),
             trace: Default::default(),
@@ -229,7 +249,7 @@ fn work(pid: u32, code: &[u32], count: u64, control: Arc<Control>) -> Work {
         audio: None,
         gpu: None,
         pid,
-        cpu,
+        cpu: cpu.into(),
         memory: Some(Box::new(
             memory.parallel_view(&mut Default::default()).unwrap(),
         )),
@@ -304,7 +324,7 @@ fn direct_read_work(vfs: &trames_vfs::Vfs, fd: u32) -> (Work, Memory) {
             audio: None,
             gpu: None,
             pid: 1,
-            cpu,
+            cpu: cpu.into(),
             memory: Some(Box::new(
                 memory.parallel_view(&mut Default::default()).unwrap(),
             )),
@@ -379,7 +399,7 @@ fn child_waits_and_signal_restarts_share_one_slot_without_owner_requests() {
             Work {
                 task: None,
                 pid: 1,
-                cpu,
+                cpu: cpu.into(),
                 memory: Some(Box::new(
                     memory.parallel_view(&mut Default::default()).unwrap(),
                 )),
@@ -497,7 +517,7 @@ fn caught_io_signal_and_sigreturn_complete_on_the_source_worker() {
     let work = Work {
         task: None,
         pid: 1,
-        cpu,
+        cpu: cpu.into(),
         memory: Some(Box::new(
             memory.parallel_view(&mut Default::default()).unwrap(),
         )),
@@ -812,7 +832,7 @@ fn cgroup_freeze_thaw_and_completed_events_use_existing_executor_slots() {
                 Work {
                     task: None,
                     pid,
-                    cpu,
+                    cpu: cpu.into(),
                     memory: Some(Box::new(
                         memory.parallel_view(&mut Default::default()).unwrap(),
                     )),
@@ -956,7 +976,7 @@ fn thread_group_stop_wait_continue_runs_on_one_slot_without_owner_requests() {
                 Work {
                     task: None,
                     pid,
-                    cpu: Cpu::new(pc, 0),
+                    cpu: Cpu::new(pc, 0).into(),
                     memory: Some(Box::new(
                         memory.parallel_view(&mut Default::default()).unwrap(),
                     )),
@@ -1116,7 +1136,7 @@ fn guest_signal_send_wakes_all_signal_wait_apis_on_the_only_worker_slot() {
                 Work {
                     task: None,
                     pid,
-                    cpu,
+                    cpu: cpu.into(),
                     memory: Some(Box::new(
                         memory.parallel_view(&mut Default::default()).unwrap(),
                     )),
@@ -1246,7 +1266,7 @@ fn posix_timer_api_expiry_and_signal_return_use_the_only_worker_slot() {
         Work {
             task: None,
             pid: 1,
-            cpu,
+            cpu: cpu.into(),
             memory: Some(Box::new(
                 memory.parallel_view(&mut Default::default()).unwrap(),
             )),
@@ -1350,7 +1370,7 @@ fn masked_event_wait_signal_and_sigreturn_need_no_owner_service() {
             Work {
                 task: None,
                 pid: 1,
-                cpu,
+                cpu: cpu.into(),
                 memory: Some(Box::new(
                     memory.parallel_view(&mut Default::default()).unwrap(),
                 )),
@@ -1565,7 +1585,7 @@ fn aio_releases_the_only_slot_and_retains_its_batch_across_cohort_handoff() {
     let source = Work {
         task: None,
         pid: 1,
-        cpu: Cpu::new(0x1000, 0),
+        cpu: Cpu::new(0x1000, 0).into(),
         memory: Some(Box::new(
             memory.parallel_view(&mut Default::default()).unwrap(),
         )),
@@ -1758,7 +1778,7 @@ fn faulting_wait(number: u64) {
     let source = Work {
         task: None,
         pid: 1,
-        cpu,
+        cpu: cpu.into(),
         memory: Some(Box::new(
             memory.parallel_view(&mut Default::default()).unwrap(),
         )),
@@ -2117,7 +2137,7 @@ fn shared_futex_alias_requeue_and_wake_release_one_slot_with_exact_svc_retiremen
                 audio: None,
                 gpu: None,
                 pid: i as u32 + 1,
-                cpu,
+                cpu: cpu.into(),
                 memory: Some(Box::new(view)),
                 control: control.clone(),
                 trace: Default::default(),
@@ -2266,7 +2286,7 @@ fn cohort_wait_wake_and_yield_release_one_host_slot_without_a_checkpoint() {
                 audio: None,
                 gpu: None,
                 pid,
-                cpu,
+                cpu: cpu.into(),
                 memory: Some(Box::new(view)),
                 control: control.clone(),
                 trace: Default::default(),
@@ -2394,7 +2414,7 @@ fn byte_resource_and_epoll_handoff_release_one_slot_and_retire_each_svc_once() {
                     audio: None,
                     gpu: None,
                     pid,
-                    cpu,
+                    cpu: cpu.into(),
                     memory: Some(Box::new(view)),
                     control: control.clone(),
                     trace: Default::default(),
@@ -2552,7 +2572,7 @@ fn log_readers_park_and_resume_on_one_slot_without_services_or_svc_replay() {
                     audio: None,
                     gpu: None,
                     pid,
-                    cpu,
+                    cpu: cpu.into(),
                     memory: Some(Box::new(view)),
                     control: control.clone(),
                     trace: Default::default(),
@@ -2635,7 +2655,7 @@ fn blocking_flock_releases_one_host_slot_and_retires_each_svc_once() {
                 audio: None,
                 gpu: None,
                 pid,
-                cpu,
+                cpu: cpu.into(),
                 memory: Some(Box::new(view)),
                 control: control.clone(),
                 trace: Default::default(),
@@ -2706,7 +2726,7 @@ fn nanosleep_resumes_with_success_while_a_peer_uses_the_same_host_slot() {
                 audio: None,
                 gpu: None,
                 pid,
-                cpu,
+                cpu: cpu.into(),
                 memory: Some(Box::new(view)),
                 control: control.clone(),
                 trace: Default::default(),
@@ -2823,7 +2843,7 @@ fn timer_read_epoll_and_ppoll_rearm_and_wake_on_one_host_slot_without_services()
                     audio: None,
                     gpu: None,
                     pid,
-                    cpu,
+                    cpu: cpu.into(),
                     memory: Some(Box::new(view)),
                     control: control.clone(),
                     trace: Default::default(),
@@ -2963,13 +2983,13 @@ fn native_audio_open_and_video_surface_creation_use_live_notification_fds_on_wor
             ));
             let video = trames_video::Context::default();
             if audio {
-                <Cpu as trames_engine::Cpu>::set_audio_calls(&mut work.cpu, true);
+                <Cpu as trames_engine::Cpu>::set_audio_calls(&mut *work.cpu, true);
                 work.audio = Some(crate::devices::Audio {
                     context: trames_audio::Context::new(0),
                     events: events.clone(),
                 });
             } else {
-                <Cpu as trames_engine::Cpu>::set_video_calls(&mut work.cpu, true);
+                <Cpu as trames_engine::Cpu>::set_video_calls(&mut *work.cpu, true);
                 let mut authority: crate::gpu::Authority =
                     trames_vulkan::Context::new(trames_vulkan::Backend::new()).into();
                 authority.video = video.clone();
@@ -3350,7 +3370,7 @@ fn native_work(
             audio: None,
             gpu: None,
             pid: 1,
-            cpu,
+            cpu: cpu.into(),
             memory: Some(Box::new(memory_view)),
             control,
             trace: Default::default(),
@@ -3904,7 +3924,7 @@ fn a_peer_completes_native_work_while_another_native_body_is_blocked_on_its_page
             audio: None,
             gpu: None,
             pid: 2,
-            cpu: peer_cpu,
+            cpu: peer_cpu.into(),
             memory: first.memory.clone(),
             control: control.clone(),
             trace: Default::default(),
@@ -4332,7 +4352,7 @@ fn resumed_seccomp_dispatch_checks_live_registers_and_task_before_reusing_a_verd
         let mut snapshot = syscall_snapshot();
         snapshot.seccomp.push(deny(13));
         snapshot.seccomp.dispatch_entry(172, 0x1000, [0; 6], None);
-        let saved = snapshot.seccomp.entry_cpu(&item.cpu);
+        let saved = snapshot.seccomp.entry_cpu(&*item.cpu);
         // A peer publishes a policy after admission. The initial register
         // snapshot remains valid only for the unmodified, original call.
         snapshot.seccomp.clone().push(deny(7));

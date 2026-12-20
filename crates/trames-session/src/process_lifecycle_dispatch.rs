@@ -80,8 +80,8 @@ impl<C: Cpu> Lifecycle<C> {
             p.linux.vfs.set_process_context(job.work.pid);
             p.linux.vfs.set_lock_owner(p.tgid);
             let control = p.signals.io.lifecycle().enter(&p.signals.io, job.work.pid);
-            let number = crate::profile::number(&job.work.cpu);
-            let args = core::array::from_fn(|i| crate::profile::argument(&job.work.cpu, i));
+            let number = crate::profile::number(&*job.work.cpu);
+            let args = core::array::from_fn(|i| crate::profile::argument(&*job.work.cpu, i));
             let result = self.dispatch_call(epoch, job, p, number, args)?;
             let elapsed = began.elapsed();
             job.stats.elapsed += elapsed;
@@ -379,7 +379,7 @@ impl<C: Cpu> Lifecycle<C> {
                 ));
             }
             None => {
-                if let Some(value) = snapshot.invoke(&job.work.cpu, &mut *p.memory) {
+                if let Some(value) = snapshot.invoke(&*job.work.cpu, &mut *p.memory) {
                     Ok(value)
                 } else if let Some(attempt) = snapshot.direct.start_metadata_copy(
                     number,
@@ -443,7 +443,7 @@ impl<C: Cpu> Lifecycle<C> {
                     crate::profile::dispatch_task_untraced(
                         job.work.pid,
                         p.linux,
-                        &mut job.work.cpu,
+                        &mut *job.work.cpu,
                         p.memory.owner_mut(),
                         &mut output,
                     );
@@ -468,7 +468,7 @@ impl<C: Cpu> Lifecycle<C> {
             trames_vfs::TaskSignal::raise(&*snapshot.io_signals, 25);
         }
         snapshot.finish_event_mask(value);
-        job.work.trace.finish(&mut job.work.cpu, raw);
+        job.work.trace.finish(&mut *job.work.cpu, raw);
         job.stats.syscalls += 1;
         job.complete_checkpoint();
         Ok(None)

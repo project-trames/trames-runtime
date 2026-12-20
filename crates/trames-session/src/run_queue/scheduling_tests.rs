@@ -104,7 +104,7 @@ fn job<const E: bool, const LOCAL: bool>(
             audio: None,
             gpu: None,
             pid,
-            cpu: Fixture::default(),
+            cpu: Fixture::default().into(),
             memory: Some(Box::new(
                 memory.parallel_view(&mut Default::default()).unwrap(),
             )),

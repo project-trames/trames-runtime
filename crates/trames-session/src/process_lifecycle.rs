@@ -543,14 +543,14 @@ impl<C: Cpu> Lifecycle<C> {
                 continue;
             }
             assert!(matches!(
-                crate::structural::Call::from_cpu(&job.work.cpu),
+                crate::structural::Call::from_cpu(&*job.work.cpu),
                 Some(crate::structural::Call::Clone | crate::structural::Call::Clone3)
             ));
             let began = Instant::now();
             p.linux.vfs.sync_task_namespaces();
             p.linux.vfs.set_process_context(job.work.pid);
             p.linux.vfs.set_lock_owner(p.tgid);
-            p.cpu = core::mem::take(&mut job.work.cpu);
+            job.work.cpu.transfer_to(&mut p.cpu);
             p.state = State::Ready;
             let control = p.signals.io.lifecycle().enter(&p.signals.io, job.work.pid);
             // The accepted BPF result already allowed this exact entry. Never
@@ -560,8 +560,8 @@ impl<C: Cpu> Lifecycle<C> {
             match self.birth.clone_entry(
                 job.work.pid,
                 p,
-                crate::profile::number(&p.cpu),
-                args(&p.cpu),
+                crate::profile::number(&*p.cpu),
+                args(&*p.cpu),
             ) {
                 Ok(child) => {
                     let id = child.id;
@@ -587,7 +587,7 @@ impl<C: Cpu> Lifecycle<C> {
                 .proc_view
                 .waiting(job.waiting.is_some() || !matches!(p.state, State::Ready));
             p.memory.memory_report();
-            job.work.cpu = core::mem::take(&mut p.cpu);
+            p.cpu.transfer_to(&mut job.work.cpu);
             control.finish(job.stop_hold());
             if let Some(cgroup) = p.signals.io.cgroup() {
                 cgroup.acknowledge();
@@ -620,7 +620,9 @@ impl<C: Cpu> Lifecycle<C> {
             }
             return Ok(false);
         };
-        self.admit_private_views(&mut views, registry);
+        // A task has no register owner while dispatched. Ask each actual
+        // CPU, in exactly the order in which its mapping will be installed.
+        self.admit_private_views(&mut views, registry, checkpoint.view_capabilities());
         checkpoint.install_views(views);
         report.time[4] += began.elapsed();
         Ok(true)
@@ -657,6 +659,7 @@ impl<C: Cpu> Lifecycle<C> {
         &self,
         views: &mut [(u32, usize, Box<trames_memory::parallel::View>)],
         registry: &mut trames_memory::parallel::Registry,
+        mut capabilities: impl Iterator<Item = (u32, bool)>,
     ) {
         let mut groups =
             BTreeMap::<u64, (usize, Vec<&mut trames_memory::parallel::View>, bool)>::new();
@@ -664,7 +667,8 @@ impl<C: Cpu> Lifecycle<C> {
             let task = self.tasks.handle(id).expect("admitted task");
             let state = task.read();
             let (identity, owners) = state.memory.coordinator_ownership();
-            let raw = state.cpu.shared_raw_memory();
+            let (owner, raw) = capabilities.next().expect("view has an execution owner");
+            assert_eq!(owner, *id);
             drop(state);
             let group = groups
                 .entry(identity)
@@ -673,6 +677,7 @@ impl<C: Cpu> Lifecycle<C> {
             group.0 = owners;
             group.1.push(view.as_mut());
         }
+        assert!(capabilities.next().is_none());
         for (_, (owners, mut views, raw)) in groups {
             if owners != views.len() {
                 continue;
@@ -772,7 +777,7 @@ mod tests {
         let foreign = epoch.take(0).unwrap();
         epoch.park(foreign, Some(crate::run_queue::WaitState::OwnerEvent));
         caller.work.cpu.set_x(8, 222);
-        put_args(&mut caller.work.cpu, [0x8000, 4096, 3, 0x32, u64::MAX, 0]);
+        put_args(&mut *caller.work.cpu, [0x8000, 4096, 3, 0x32, u64::MAX, 0]);
         let lifecycle = epoch.lifecycle_for_test();
         let accounting = lifecycle.report.lock().unwrap();
         epoch.checkpoint(caller, SliceOutcome::Syscall { instructions: 0 });
@@ -858,7 +863,7 @@ mod tests {
             let mut caller = epoch.take(0).unwrap();
             caller.work.cpu.set_x(8, 281);
             let args = [fd as u64, 0x1000, 0x1100, 0, 0x1000, 0];
-            put_args(&mut caller.work.cpu, args);
+            put_args(&mut *caller.work.cpu, args);
             epoch.checkpoint(caller, SliceOutcome::Syscall { instructions: 0 });
             let foreign = epoch.take(0).unwrap();
             assert_eq!(foreign.work.pid, 4, "disk wait releases the same executor");
@@ -878,7 +883,7 @@ mod tests {
                 let done = epoch.drain();
                 assert_eq!(done.len(), 2);
                 let caller = done.into_iter().find(|d| d.pid == 1).unwrap();
-                assert_eq!(super::super::args(&caller.cpu), args);
+                assert_eq!(super::super::args(&*caller.cpu), args);
                 k.adopt_worker_return(caller, false);
                 let mut task = k.processes.checkout(&1).unwrap();
                 k.call(
@@ -892,7 +897,7 @@ mod tests {
                     matches!(task.state, State::Blocked(281, accepted) if accepted == args),
                     "an unfinished exec image must never resume guest instructions"
                 );
-                assert_eq!(super::super::args(&task.cpu), args);
+                assert_eq!(super::super::args(&*task.cpu), args);
                 k.processes.insert(1, task);
             }
             if mode == 2 {
@@ -976,7 +981,7 @@ mod tests {
                     assert_eq!(kernel.seccomp(&mut root, [1, 0, 0x1100, 0, 0, 0]), Ok(0));
                 }
                 let policy = root.seccomp.clone();
-                root.cpu = Cpu::new(0x4000, 0);
+                *root.cpu = Cpu::new(0x4000, 0);
                 root.cpu.set_x(8, 220);
                 root.cpu.set_x(0, flags);
                 kernel.publish_task(1, &root);
@@ -1061,10 +1066,10 @@ mod tests {
                 root.memory
                     .protect(0x4000, trames_memory::PAGE_SIZE, Permissions::RX)
                     .unwrap();
-                root.cpu = Cpu::new(0x4000, 0);
+                *root.cpu = Cpu::new(0x4000, 0);
                 root.cpu.set_x(8, 222);
                 let args = [0, trames_memory::PAGE_SIZE, 3, 0x22, u64::MAX, 0];
-                put_args(&mut root.cpu, args);
+                put_args(&mut *root.cpu, args);
                 let mut foreign = super::super::tests::admitted_process(&k);
                 foreign
                     .memory
@@ -1074,7 +1079,7 @@ mod tests {
                     .memory
                     .protect(0x4000, trames_memory::PAGE_SIZE, Permissions::RX)
                     .unwrap();
-                foreign.cpu = Cpu::new(0x4000, 0);
+                *foreign.cpu = Cpu::new(0x4000, 0);
                 foreign.cpu.set_x(8, 93);
                 foreign.cpu.set_x(0, 7);
                 foreign.tgid = 4;
@@ -1222,10 +1227,10 @@ mod tests {
             let mut mapper = epoch.take(0).unwrap();
             assert_eq!((fork.work.pid, mapper.work.pid), (1, 2));
             fork.work.cpu.set_x(8, 220);
-            put_args(&mut fork.work.cpu, [17, 0, 0, 0, 0, 0]);
+            put_args(&mut *fork.work.cpu, [17, 0, 0, 0, 0, 0]);
             mapper.work.cpu.set_x(8, 226);
             put_args(
-                &mut mapper.work.cpu,
+                &mut *mapper.work.cpu,
                 [0x6000, trames_memory::PAGE_SIZE, 1, 0, 0, 0],
             );
             epoch.checkpoint(fork, SliceOutcome::Syscall { instructions: 0 });
@@ -1310,7 +1315,7 @@ mod tests {
                 let mut caller = epoch.take(0).unwrap();
                 assert_eq!(caller.work.pid, 1);
                 caller.work.cpu.set_x(8, 220);
-                put_args(&mut caller.work.cpu, [17, 0, 0, 0, 0, 0]);
+                put_args(&mut *caller.work.cpu, [17, 0, 0, 0, 0, 0]);
                 let original = caller.work.task.as_ref().unwrap().clone();
                 let (release, released) = std::sync::mpsc::channel();
                 let (ready, held) = std::sync::mpsc::channel();

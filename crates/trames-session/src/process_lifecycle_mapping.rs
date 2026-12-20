@@ -137,7 +137,7 @@ impl<C: Cpu> Lifecycle<C> {
                 continue;
             }
             if call.mapping() {
-                let args = args(&job.work.cpu);
+                let args = args(&*job.work.cpu);
                 if let Err(layout) = p
                     .linux
                     .admit_mmap_for::<crate::profile::GuestAbi>(args, &p.memory)
@@ -161,7 +161,7 @@ impl<C: Cpu> Lifecycle<C> {
             p.linux.vfs.sync_task_namespaces();
             p.linux.vfs.set_process_context(pid);
             p.linux.vfs.set_lock_owner(p.tgid);
-            p.cpu = core::mem::take(&mut job.work.cpu);
+            job.work.cpu.transfer_to(&mut p.cpu);
             p.state = State::Ready;
             let control = p.signals.io.lifecycle().enter(&p.signals.io, pid);
             // A metadata scope can briefly execute guest code with its root mm.
@@ -176,7 +176,7 @@ impl<C: Cpu> Lifecycle<C> {
             let mut extra = false;
             let mut used_window = false;
             loop {
-                let call = crate::structural::Call::from_cpu(&p.cpu)
+                let call = crate::structural::Call::from_cpu(&*p.cpu)
                     .and_then(|call| call.memory())
                     .expect("accepted original memory operation");
                 let number = call.number();
@@ -189,7 +189,7 @@ impl<C: Cpu> Lifecycle<C> {
                 let began = Instant::now();
                 // The selected mapping ABI has no host terminal/output effects.
                 // Use the same Linux implementation as the joined caller.
-                job.work.trace.begin(pid, number, args(&p.cpu));
+                job.work.trace.begin(pid, number, args(&*p.cpu));
                 if matches!(
                     call,
                     crate::structural::Memory::AioSetup | crate::structural::Memory::AioDestroy
@@ -202,7 +202,7 @@ impl<C: Cpu> Lifecycle<C> {
                             .held
                             .file_checkpoint
                             .expect("accepted mapping checkpoint");
-                        let original_args = args(&p.cpu);
+                        let original_args = args(&*p.cpu);
                         self.file_boundary(epoch, job, p, file, number, original_args)
                     } else {
                         let direct = &job
@@ -215,7 +215,7 @@ impl<C: Cpu> Lifecycle<C> {
                             direct,
                             &mut p.memory,
                             number,
-                            args(&p.cpu),
+                            args(&*p.cpu),
                             pid,
                             &epoch.io_target,
                         )
@@ -244,7 +244,7 @@ impl<C: Cpu> Lifecycle<C> {
                     crate::profile::dispatch_task_untraced(
                         pid,
                         &mut p.linux,
-                        &mut p.cpu,
+                        &mut *p.cpu,
                         &mut p.memory,
                         &mut trames_linux::CapturedOutput::default(),
                     );
@@ -261,7 +261,7 @@ impl<C: Cpu> Lifecycle<C> {
                         closed,
                         p.cpu.syscall_result(),
                         number,
-                        args(&p.cpu),
+                        args(&*p.cpu),
                         &mut p.memory,
                         pid,
                         &epoch.io_target,
@@ -336,7 +336,7 @@ impl<C: Cpu> Lifecycle<C> {
                 report.mapping_batch[1] += 1;
                 used_window = true;
                 if matches!(outcome, SliceOutcome::Syscall { .. })
-                    && crate::structural::Call::from_cpu(&p.cpu)
+                    && crate::structural::Call::from_cpu(&*p.cpu)
                         .and_then(|call| call.memory())
                         .is_some_and(|call| !call.mapping())
                 {
@@ -350,7 +350,7 @@ impl<C: Cpu> Lifecycle<C> {
                 break;
             }
             p.publish_stop_hold(pid);
-            job.work.cpu = core::mem::take(&mut p.cpu);
+            p.cpu.transfer_to(&mut job.work.cpu);
             control.finish(job.stop_hold());
             if let Some(cgroup) = p.signals.io.cgroup() {
                 cgroup.acknowledge();

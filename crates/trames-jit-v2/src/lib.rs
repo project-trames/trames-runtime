@@ -253,6 +253,9 @@ impl Backend for Cpu {
     fn set_single_step(&mut self, enabled: bool) {
         self.single_step = enabled;
     }
+    fn execution_options(&self) -> trames_engine::ExecutionOptions {
+        self.inner.execution_options()
+    }
     fn set_execution_options(&mut self, options: trames_engine::ExecutionOptions) {
         self.inner.set_execution_options(options);
     }

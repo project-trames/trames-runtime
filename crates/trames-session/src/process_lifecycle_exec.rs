@@ -30,7 +30,7 @@ impl<C: Cpu> Lifecycle<C> {
                 let request = exec::Request::capture(
                     p,
                     job.structural_call().expect("accepted exec").number(),
-                    args(&job.work.cpu),
+                    args(&*job.work.cpu),
                     self.birth.memory_limits.per_process,
                     self.birth.started,
                 );
@@ -132,10 +132,10 @@ impl<C: Cpu> Lifecycle<C> {
             }
             let began = Instant::now();
             let number = job.structural_call().expect("accepted exec").number();
-            let a = args(&job.work.cpu);
+            let a = args(&*job.work.cpu);
             let group = p.signals.io.lifecycle().clone();
             let members = &groups[&(Arc::as_ptr(&group) as usize)];
-            p.cpu = core::mem::take(&mut job.work.cpu);
+            job.work.cpu.transfer_to(&mut p.cpu);
             p.state = State::Ready;
             p.linux.vfs.sync_task_namespaces();
             p.linux.vfs.set_process_context(pid);
@@ -166,7 +166,7 @@ impl<C: Cpu> Lifecycle<C> {
                         report.exit_groups.push(group.clone());
                     }
                     p.signals.begin_io();
-                    job.work.cpu = core::mem::take(&mut p.cpu);
+                    p.cpu.transfer_to(&mut job.work.cpu);
                     control.finish(job.stop_hold());
                     let elapsed = began.elapsed();
                     if job.work.syscalls.as_ref().is_some_and(|s| s.profile) {
@@ -198,7 +198,7 @@ impl<C: Cpu> Lifecycle<C> {
                         }
                         p.exec_pending = Some(exec::Preparation::PeerExit(Box::new(image), hold));
                         p.signals.begin_io();
-                        job.work.cpu = core::mem::take(&mut p.cpu);
+                        p.cpu.transfer_to(&mut job.work.cpu);
                         job.release_checkpoint();
                         job.waiting = Some(crate::run_queue::WaitState::Custody(Arc::new(
                             tasks::AdmissionWait {

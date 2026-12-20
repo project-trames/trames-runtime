@@ -930,7 +930,7 @@ pub(super) fn program(p: &mut Process<Interpreter>, code: Vec<u32>) {
     p.memory
         .protect(0x4000, PAGE_SIZE, Permissions::RX)
         .unwrap();
-    p.cpu = Interpreter::new(0x4000, 0);
+    *p.cpu = Interpreter::new(0x4000, 0);
     p.signals.io.scheduling.set_affinity(1);
 }
 pub(super) fn mov(rd: u32, value: u32) -> u32 {

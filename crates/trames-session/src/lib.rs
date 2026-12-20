@@ -40,6 +40,7 @@ mod gpu;
 mod proc_views;
 mod process;
 mod profile;
+mod registers;
 /// A task can be suspended inside at most one accepted syscall. The
 /// ordinary resident path does not allocate a continuation.
 pub(crate) enum PendingEntry {

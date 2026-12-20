@@ -274,7 +274,7 @@ impl<C: Cpu> crate::workers::Work<C> {
         }
         snapshot.namespaces = Some(state);
         self.trace.finish(
-            &mut self.cpu,
+            &mut *self.cpu,
             result.unwrap_or_else(|e| 0u64.wrapping_sub(e.0 as u64)),
         );
     }

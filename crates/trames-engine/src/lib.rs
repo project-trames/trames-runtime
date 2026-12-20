@@ -302,6 +302,11 @@ pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + '
     fn set_processor_topology(&mut self, processor: u32, _count: u32) {
         self.set_processor(processor);
     }
+    /// Configuration for an independent program in this session. Never
+    /// inspect another running thread's registers to start an image.
+    fn execution_options(&self) -> ExecutionOptions {
+        ExecutionOptions::default()
+    }
     fn set_execution_options(&mut self, _: ExecutionOptions) {}
     /// Software backends can retire a reached RET without entering a new CPU
     /// slice. The caller has committed HLT and supplies remaining exact credit.

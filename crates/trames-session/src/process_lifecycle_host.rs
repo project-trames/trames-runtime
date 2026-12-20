@@ -203,7 +203,12 @@ impl<C: Cpu> Lifecycle<C> {
                         }
                     }
                     let mut views = views.expect("ready source host child");
-                    self.admit_private_views(&mut views, &mut registry);
+                    let raw = task.read().cpu.shared_raw_memory();
+                    self.admit_private_views(
+                        &mut views,
+                        &mut registry,
+                        core::iter::once((id, raw)),
+                    );
                     let (_, _, view) = views.pop().expect("host child View");
                     let job = self.dispatch.job(
                         (id, task),
@@ -313,6 +318,29 @@ mod tests {
         k.publish_task(1, &root);
         k.processes.insert(1, root);
         (k, output, process)
+    }
+    #[test]
+    fn host_launch_uses_configured_execution_without_borrowing_the_running_parent() {
+        use trames_engine::Cpu as _;
+        let (mut k, mut output, _process) = setup(false);
+        k.launch_options.interpreter_data_tlb = false;
+        let mut parent = k.processes.get_mut(&1).unwrap();
+        parent.cpu.set_x(19, 0x1234);
+        let mut busy = parent.cpu.take();
+        let birth = birth::Birth::capture(&k);
+        let (child, request) = birth
+            .prepare_host(&parent, output.0.take().unwrap())
+            .unwrap();
+        assert!(child.process.cpu.local().is_none());
+        drop(parent);
+        let child = birth
+            .finish_host(child, request.load().ok().unwrap())
+            .unwrap();
+        assert_eq!(child.process.cpu.execution_options(), k.launch_options);
+        assert!(!child.process.cpu.shared_raw_memory());
+        assert_eq!(child.process.cpu.x(19), 0);
+        assert_eq!(busy.x(19), 0x1234);
+        busy.transfer_to(&mut k.processes.get_mut(&1).unwrap().cpu);
     }
     #[test]
     fn host_launch_preserves_inherited_cpu_mask() {

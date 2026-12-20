@@ -250,6 +250,13 @@ pub(crate) struct Checkpoint<C: Cpu> {
     requesters: BTreeSet<u32>,
 }
 impl<C: Cpu> Checkpoint<C> {
+    pub(crate) fn view_capabilities(&self) -> impl Iterator<Item = (u32, bool)> + '_ {
+        self.jobs
+            .iter()
+            .map(|j| (j.work.pid, j.work.cpu.shared_raw_memory()))
+            .chain(self.peers.iter().map(|p| (p.pid, p.shared_raw)))
+    }
+
     pub(crate) fn view_members(&self) -> Vec<(u32, usize)> {
         self.jobs
             .iter()
@@ -504,6 +511,7 @@ impl<C: Cpu> Domains<C> {
         &mut self,
         pid: u32,
         slot: usize,
+        shared_raw: bool,
         view: &mut Option<Box<trames_memory::parallel::View>>,
     ) -> Option<Arc<Paused>> {
         if !self.source_lifecycle {
@@ -521,7 +529,7 @@ impl<C: Cpu> Domains<C> {
             .interrupts
             .lock()
             .get_mut(&slot)?
-            .park(|| Paused::new(pid, slot, view.take().expect("running View")))?;
+            .park(|| Paused::new(pid, slot, shared_raw, view.take().expect("running View")))?;
         assert!(entry.parked.insert(pid, paused.clone()).is_none());
         Some(paused)
     }
@@ -1466,7 +1474,7 @@ mod tests {
                 task: None,
                 audio: None,
                 pid,
-                cpu: Default::default(),
+                cpu: trames_cpu::Cpu::default().into(),
                 memory: Some(view),
                 control: epoch.control.clone(),
                 syscalls: None,
@@ -1488,6 +1496,7 @@ mod tests {
             domain: Some(&original),
             pid: 1,
             slot: 0,
+            shared_raw: false,
             continuation: &allowed,
         };
         assert!(pause.can_extend_slice());
@@ -1508,6 +1517,7 @@ mod tests {
             domain: Some(&original),
             pid: 1,
             slot: 0,
+            shared_raw: false,
             continuation: &denied
         }
         .can_extend_slice());
@@ -1651,12 +1661,16 @@ mod tests {
         assert_eq!(other_kick.0.load(Ordering::Relaxed), 0);
         assert!(!unrelated.paused());
         let paused = domains
-            .pause_memory_worker(2, 1, &mut peer.work.memory)
+            .pause_memory_worker(2, 1, false, &mut peer.work.memory)
             .unwrap();
         assert!(domains.suspended(original.id));
         assert_eq!(domains.entries[&original.id].running, 1); // occupied original slot
         let mut checkpoint = domains.take(false).unwrap();
         assert_eq!(checkpoint.peers.len(), 1);
+        assert_eq!(
+            checkpoint.view_capabilities().collect::<Vec<_>>(),
+            [(1, true), (2, false)]
+        );
         assert_eq!(checkpoint.ids, BTreeSet::from([original.id]));
         drop(checkpoint.jobs[0].work.memory.take());
         paused.retire_view();
@@ -1728,7 +1742,7 @@ mod tests {
             let guard = original.enter(0, Arc::default()).unwrap();
             assert!(send(|exits| domains.pause_mappings(original.id, exits)));
             let paused = domains
-                .pause_memory_worker(1, 0, &mut peer.work.memory)
+                .pause_memory_worker(1, 0, false, &mut peer.work.memory)
                 .unwrap();
             let checkpoint = domains.take(true).unwrap();
             paused.retire_view();
@@ -1785,7 +1799,7 @@ mod tests {
                 .unwrap();
             assert!(send(|exits| domains.pause_mappings(original.id, exits)));
             let paused = domains
-                .pause_memory_worker(1, 0, &mut peer.work.memory)
+                .pause_memory_worker(1, 0, false, &mut peer.work.memory)
                 .unwrap();
             assert!(domains.suspended(original.id));
             assert!(domains.notify_ready());
