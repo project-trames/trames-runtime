@@ -1503,7 +1503,7 @@ impl<C: Cpu> Kernel<C> {
         }
         if pid != 1 {
             p.linux.vfs.retire_task_namespace();
-            p.memory = Memory::default();
+            drop(p.memory.take_address_space());
         }
         p.state = State::Zombie(status);
         p.signals.io.finish_exit(pid);
@@ -1591,7 +1591,7 @@ impl<C: Cpu> Kernel<C> {
                     .io
                     .lifecycle()
                     .retain_image_peak(thread.memory.peak_resident_bytes());
-                thread.memory = Memory::default();
+                drop(thread.memory.take_address_space());
                 Self::release_vfork(&mut thread);
                 thread.signals.io.finish_exit(id);
             }
@@ -5199,7 +5199,7 @@ pub(super) fn run<C: Cpu>(
         trace: Default::default(),
         cpu: core::mem::take(&mut runtime.cpu).into(),
         last_cpu: 0,
-        memory: core::mem::take(&mut runtime.memory),
+        memory: runtime.memory.take_address_space(),
         linux,
         family: Arc::default(),
         parentage: Arc::default(),

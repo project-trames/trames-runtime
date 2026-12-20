@@ -186,6 +186,10 @@ impl Backend for Cpu {
         &native::features::profile().names
     }
 
+    fn image_memory(limit: usize) -> Memory {
+        // Direct precise execution can still run through the interpreter.
+        Memory::new(limit)
+    }
     fn prepare_hardware_memory(
         memory: &mut Memory,
         registry: &mut trames_memory::parallel::Registry,

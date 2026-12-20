@@ -303,7 +303,7 @@ impl<C: Cpu> Lifecycle<C> {
                 t.state = State::Zombie(0);
                 Kernel::clear_exit_resources(t);
                 t.linux.vfs.retire_task_namespace();
-                self.memory.retire(core::mem::take(&mut t.memory))?;
+                self.memory.retire(t.memory.take_address_space())?;
                 self.tasks.retire(*peer, original);
             }
             self.timers.clear_process(actual, true);

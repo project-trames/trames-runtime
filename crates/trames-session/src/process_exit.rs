@@ -180,7 +180,7 @@ impl<C: Cpu> Kernel<C> {
             // losing later guarded-borrower marks, then detach physical mm
             // custody from PID/group completion (like an external mm reference).
             if pid != 1 {
-                let memory = core::mem::take(&mut p.memory);
+                let memory = p.memory.take_address_space();
                 self.memory_retirements().retire(memory)?;
             } else {
                 p.memory.commit_retired_parallel()?;
@@ -188,8 +188,8 @@ impl<C: Cpu> Kernel<C> {
         } else if p.memory.parallel_views_quiescent() {
             p.memory.commit_parallel()?;
         }
-        if pid != 1 {
-            p.memory = Memory::default();
+        if pid != 1 && !borrowed {
+            drop(p.memory.take_address_space());
         }
         p.state = State::Zombie(status);
         let completed = p.signals.io.finish_exit(pid);

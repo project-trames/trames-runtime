@@ -981,7 +981,7 @@ impl Memory {
                 }
             });
             if owned.is_zero() {
-                if let Some(bytes) = self.mmu.page(base) {
+                if let Some(bytes) = self.mmu.as_ref().and_then(|mmu| mmu.page(base)) {
                     owned = alloc::sync::Arc::try_unwrap(bytes)
                         .unwrap_or_else(|_| unreachable!("fresh MMU page"));
                 }

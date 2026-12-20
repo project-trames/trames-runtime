@@ -288,7 +288,7 @@ impl<C: Cpu> Kernel<C> {
                     t.signals.presence.visibility().reap();
                 }
                 Self::release_vfork(&mut t);
-                self.retire_detached_memory(core::mem::take(&mut t.memory))?;
+                self.retire_detached_memory(t.memory.take_address_space())?;
             }
         }
         self.timers.clear_process(p.tgid, true);
@@ -1848,9 +1848,9 @@ impl Request {
                 )
             });
             input.mapping = Some(
-                crate::profile::ElfLoader::from_inputs(
+                crate::profile::ElfLoader::in_address_space(
                     input.bytes.take().expect("original main image bytes"),
-                    self.options.memory_limits.per_process,
+                    C::image_memory(self.options.memory_limits.per_process),
                     Some(self.vfs.executable_mapping(self.file.as_ref().unwrap())),
                     interpreter,
                     C::VA_LIMIT,

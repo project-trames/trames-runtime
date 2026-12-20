@@ -1300,6 +1300,9 @@ impl trames_engine::Cpu for Cpu {
         counter::sample()
     }
     const EXACT_INSTRUCTIONS: bool = true;
+    fn image_memory(limit: usize) -> trames_memory::Memory {
+        trames_memory::Memory::new(limit)
+    }
     fn prepare_hardware_memory(
         memory: &mut trames_memory::Memory,
         _: &mut trames_memory::parallel::Registry,

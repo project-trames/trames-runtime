@@ -481,7 +481,7 @@ impl Memory {
             // A true fork detaches a writable COW page once, into mapped RAM;
             // worker Arc owners alone never trigger that copy.
             let data = copy.then(|| page.bytes.snapshot());
-            if let Some(mut bytes) = self.mmu.page(base) {
+            if let Some(mut bytes) = self.mmu.as_ref().and_then(|mmu| mmu.page(base)) {
                 if let Some(data) = data {
                     Arc::get_mut(&mut bytes)
                         .expect("fresh page owner")

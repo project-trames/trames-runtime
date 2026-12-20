@@ -992,7 +992,8 @@ impl Memory {
             }
             let bytes = self
                 .mmu
-                .page(base)
+                .as_ref()
+                .and_then(|mmu| mmu.page(base))
                 .unwrap_or_else(|| Arc::new(PageBytes::new([0; PAGE_SIZE as usize])));
             self.frames[frame].as_mut().expect("mapped page").bytes = bytes;
             return Ok(true);
@@ -1013,7 +1014,8 @@ impl Memory {
             if page.backing.is_none() && page.bytes.is_zero() {
                 page.bytes = self
                     .mmu
-                    .page(base)
+                    .as_ref()
+                    .and_then(|mmu| mmu.page(base))
                     .unwrap_or_else(|| Arc::new(PageBytes::new([0; PAGE_SIZE as usize])));
                 changed = true;
             }

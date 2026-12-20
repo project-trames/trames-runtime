@@ -1313,10 +1313,10 @@ impl Memory {
             return;
         }
         let base = address & !(PAGE_SIZE - 1);
-        let entry = self.translations[Translation::slot(base)].get();
         if len <= (PAGE_SIZE - address % PAGE_SIZE) as usize
-            && entry.matches(base, Translation::VALID)
-            && entry.frame & TOKEN == 0
+            && self.cached_translation(base).is_some_and(|entry| {
+                entry.matches(base, Translation::VALID) && entry.frame & TOKEN == 0
+            })
         {
             return;
         }

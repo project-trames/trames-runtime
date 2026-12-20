@@ -167,7 +167,7 @@ impl Memory {
             va_limit: self.va_limit,
             max_map_count: self.max_map_count.clone(),
             userfaults: None,
-            mmu: self.mmu.empty_like(),
+            mmu: self.mmu.as_ref().map(|_| Box::default()),
             pages: self.pages.clone(),
             anonymous,
             sparse_pages: RefCell::new(BTreeMap::new()),
@@ -180,7 +180,6 @@ impl Memory {
             future_lock: None,
             frames,
             free_frames,
-            translations: core::array::from_fn(|_| Cell::new(Translation::EMPTY)),
             limit: self.limit,
             account,
             report_cache: RefCell::new(None),
@@ -266,9 +265,10 @@ impl Memory {
             }
             self.account.publish_cow();
         }
-        self.invalidate_translations();
-        if !retained {
-            self.mmu.retire();
+        if retained {
+            self.invalidate_translations();
+        } else {
+            self.retire_cpu_aliases();
             self.fork_epoch.set(self.fork_epoch.get().wrapping_add(1));
         }
         Ok(cloned)

@@ -64,8 +64,7 @@ fn source(kind: u32) -> Memory {
         // A software-only host group uses heap storage on the same COW path.
         let frame = memory.frame(BASE).unwrap();
         let bytes = memory.frames[frame].as_ref().unwrap().bytes.snapshot();
-        memory.mmu.retire();
-        memory.invalidate_translations();
+        memory.retire_cpu_aliases();
         memory.frames[frame].as_mut().unwrap().bytes = Arc::new(PageBytes::new(bytes));
     } else if kind == 2 {
         let mut registry = parallel::Registry::default();

@@ -656,14 +656,15 @@ impl<C: Cpu> Runtime<C> {
         } else {
             None
         };
-        let elf = trames_elf::load_inputs::<crate::profile::GuestAbi>(
+        let elf = trames_elf::ImageLoader::<crate::profile::GuestAbi>::in_address_space(
             bytes,
-            options.memory_limits.per_process,
+            C::image_memory(options.memory_limits.per_process),
             accepted.as_ref().map(|f| vfs.executable_mapping(f.file())),
             interpreter,
             C::VA_LIMIT,
-            vfs.map_count_limit(),
-        )?;
+        )?
+        .with_map_count(vfs.map_count_limit())
+        .load_blocking()?;
         let accepted = match (accepted, argv.first()) {
             (None, Some(path)) => vfs
                 .executable_file_at(trames_vfs::AT_FDCWD, path, 0)

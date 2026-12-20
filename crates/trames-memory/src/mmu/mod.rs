@@ -273,6 +273,7 @@ impl Window {
 }
 
 pub(super) struct Arena {
+    pub(super) translations: [Cell<Translation>; TRANSLATION_SLOTS],
     windows: RefCell<BTreeMap<u64, Arc<Window>>>,
     unavailable: RefCell<BTreeSet<u64>>,
     cache: Cache,
@@ -283,6 +284,7 @@ pub(super) struct Arena {
 impl Default for Arena {
     fn default() -> Self {
         Self {
+            translations: core::array::from_fn(|_| Cell::new(Translation::EMPTY)),
             windows: RefCell::new(BTreeMap::new()),
             unavailable: RefCell::default(),
             cache: Cache::default(),
@@ -293,22 +295,9 @@ impl Default for Arena {
     }
 }
 impl Arena {
-    /// Hardware executors own their translations. Keep canonical byte owners,
-    /// never create a second protected CPU alias arena at later mmap/write/fork.
-    pub fn without_cpu_aliases() -> Self {
-        Self {
-            granule: 0,
-            ..Self::default()
-        }
-    }
-    pub fn cpu_aliases_enabled(&self) -> bool {
-        self.granule != 0
-    }
-    pub fn empty_like(&self) -> Self {
-        if self.cpu_aliases_enabled() {
-            Self::default()
-        } else {
-            Self::without_cpu_aliases()
+    pub(super) fn invalidate(&self) {
+        for entry in &self.translations {
+            entry.set(Translation::EMPTY);
         }
     }
     fn window(&self, address: u64, create: bool) -> Option<Arc<Window>> {
@@ -369,7 +358,10 @@ impl Arena {
     /// Fork stops using old CPU aliases before publishing another byte owner.
     /// Retired kernel aliases stay alive through their PageBytes. New mapping
     /// windows are populated lazily; fork does not eagerly copy guest RAM.
-    pub fn retire(&self) {
+    fn retire(&self) {
+        // Cached CPU addresses may point anywhere in the retired windows,
+        // including pages unrelated to the operation that triggered retirement.
+        self.invalidate();
         self.cache.clear();
         self.unavailable.borrow_mut().clear();
         for window in self.windows.borrow().values() {
@@ -502,23 +494,28 @@ impl Arena {
 }
 
 impl Memory {
+    pub(super) fn retire_cpu_aliases(&self) {
+        if let Some(mmu) = &self.mmu {
+            mmu.retire();
+        }
+    }
     pub(super) fn prepare_mmu_write(
         &mut self,
         address: u64,
         len: usize,
     ) -> Result<(), MemoryError> {
-        let granule = self.mmu.granule as u64;
+        let granule = self.mmu.as_ref().map_or(0, |mmu| mmu.granule as u64);
         let base = address & !(PAGE_SIZE - 1);
-        let cached = self.translations[Translation::slot(base)].get();
         if granule > PAGE_SIZE
             && !self.has_parallel_users()
             && len <= (PAGE_SIZE - address % PAGE_SIZE) as usize
-            && cached.matches(base, Translation::VALID)
-            && cached.frame & anonymous::TOKEN != 0
+            && self.cached_translation(base).is_some_and(|cached| {
+                cached.matches(base, Translation::VALID) && cached.frame & anonymous::TOKEN != 0
+            })
         {
             // The software CPU aliases protect a host granule at a time. Only
             // reached granules need descriptors; untouched neighbors stay zero
-            // and uncharged. Hardware-only executors keep granule == 0.
+            // and uncharged. Hardware-only executors have no CPU projection.
             let begin = address & !(granule - 1);
             self.materialize_descriptors(begin, granule as usize);
         } else {
@@ -527,8 +524,9 @@ impl Memory {
         if self.materialize_zero(address, len)? {
             self.invalidate_translations();
         }
+        let Some(mmu) = &self.mmu else { return Ok(()) };
         if len <= P - (address as usize & (P - 1)) {
-            if self.mmu.prepared(address) {
+            if mmu.prepared(address) {
                 return Ok(());
             }
             // Backings always retain the software path (including live EOF
@@ -554,18 +552,19 @@ impl Memory {
     /// strong references to the current cached Snapshot. Runtime joined paths
     /// normally have no users and retain their existing source windows.
     pub(super) fn refresh_mapping_mmu(&mut self, address: u64, len: u64) -> bool {
+        let Some(mmu) = &self.mmu else { return false };
         if self.has_parallel_users() {
-            self.invalidate_translations();
-            self.mmu.retire();
+            mmu.retire();
         }
         self.refresh_mmu(address, len)
     }
     /// Called only at quiescent mapping/COW boundaries. Hardware groups with
     /// holes, mixed permissions or backing I/O stay on the shared software path.
     pub(super) fn refresh_mmu(&mut self, address: u64, len: u64) -> bool {
+        let Some(mmu) = &self.mmu else { return false };
         #[cfg(test)]
-        self.mmu.preparations.set(self.mmu.preparations.get() + 1);
-        let granule = self.mmu.granule;
+        mmu.preparations.set(mmu.preparations.get() + 1);
+        let granule = mmu.granule;
         if granule == 0 || len == 0 {
             return false;
         }
@@ -582,15 +581,13 @@ impl Memory {
             .map(|(&base, _)| base & window_mask)
             .collect();
         windows.extend(
-            self.mmu
-                .windows
+            mmu.windows
                 .borrow()
                 .range((begin & window_mask)..end)
                 .map(|(&base, _)| base),
         );
         windows.extend(
-            self.mmu
-                .unavailable
+            mmu.unavailable
                 .borrow()
                 .range((begin & window_mask)..end)
                 .copied(),
@@ -598,10 +595,7 @@ impl Memory {
         for window_base in windows {
             let mut at = begin.max(window_base);
             let stop = end.min(window_base + WINDOW as u64);
-            let Some(window) = self
-                .mmu
-                .window(at, self.pages.range(at..stop).next().is_some())
-            else {
+            let Some(window) = mmu.window(at, self.pages.range(at..stop).next().is_some()) else {
                 let base = at & !(WINDOW as u64 - 1);
                 if self
                     .pages
@@ -609,7 +603,7 @@ impl Memory {
                     .next()
                     .is_none()
                 {
-                    self.mmu.unavailable.borrow_mut().remove(&base);
+                    mmu.unavailable.borrow_mut().remove(&base);
                 }
                 // Huge reserved/hole ranges own no physical windows. Skip the
                 // entire sparse window instead of inspecting every 4KiB page.
@@ -623,8 +617,8 @@ impl Memory {
             {
                 // Quiescent unmap/fixed-replacement boundary. Byte owners in a
                 // fork or retained snapshot may live on, but not this CPU VA.
-                self.mmu.cache.clear();
-                self.mmu.windows.borrow_mut().remove(&window.base);
+                mmu.cache.clear();
+                mmu.windows.borrow_mut().remove(&window.base);
                 changed = true;
                 continue;
             }

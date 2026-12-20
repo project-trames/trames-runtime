@@ -48,7 +48,7 @@ impl Memory {
         }
         // Retire existing software CPU aliases before any canonical bytes move.
         // Hardware providers must additionally retire their original GPA below.
-        self.mmu.retire();
+        self.retire_cpu_aliases();
         let mut mappings = Vec::with_capacity(pages.len());
         let mut cursor = 0;
         // Bound one native promotion run, independently of the file budget.

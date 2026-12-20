@@ -1021,10 +1021,9 @@ impl Memory {
         if !self.parallel_views_quiescent() {
             return Err(MemoryError::BackingIo(95));
         }
-        // A canonical SharedPage can transfer Heap -> hardware storage during
-        // this epoch. Retire coordinator cached byte pointers at every admission,
-        // even though the separate software CPU alias arena stays disabled.
-        self.invalidate_translations();
+        // No live views. Discard any software projection inherited from a
+        // standalone embedding before canonical storage can move to RAM.
+        self.mmu = None;
         if let Some(cache) = &mut self.parallel_cache {
             if let Some(snapshot) = Arc::get_mut(&mut cache.snapshot) {
                 // No live View: retire derived canonical read addresses before
@@ -1036,9 +1035,6 @@ impl Memory {
                 // quiescent boundary no worker can return another stale table.
                 drop(translations.tlbs.replace(Vec::new()));
             }
-        }
-        if self.mmu.cpu_aliases_enabled() {
-            self.mmu = mmu::Arena::without_cpu_aliases();
         }
         Ok(())
     }

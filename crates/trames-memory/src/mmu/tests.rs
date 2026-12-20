@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 
+impl Memory {
+    fn arena(&self) -> &Arena {
+        self.mmu.as_deref().expect("standalone software CPU")
+    }
+}
+
 #[test]
 fn partial_unmap_reclaims_empty_host_granules_and_reuse_is_zeroed() {
     let mut memory = Memory::default();
@@ -11,7 +17,7 @@ fn partial_unmap_reclaims_empty_host_granules_and_reuse_is_zeroed() {
         memory.write_array(base + offset as u64, [0xa5; 8]).unwrap();
     }
     let owner = memory
-        .mmu
+        .arena()
         .window(base, false)
         .unwrap()
         .mapping
@@ -49,7 +55,7 @@ fn reclaim_waits_for_fork_byte_owners_and_not_the_whole_window() {
         memory.write_array(base + offset as u64, [42; 8]).unwrap();
     }
     let owner = memory
-        .mmu
+        .arena()
         .window(base, false)
         .unwrap()
         .mapping
@@ -135,12 +141,12 @@ fn software_zero_publication_keeps_coordinator_reads_coherent() {
 fn untouched_worker_pages_release_physical_va_on_fork() {
     let base = 0x400000;
     let mut parent = Memory::default();
-    parent.mmu.granule = 16384;
+    parent.mmu.as_mut().unwrap().granule = 16384;
     parent
         .map(base, 4 * WINDOW as u64, Permissions::RW)
         .unwrap();
     let physical: Vec<_> = parent
-        .mmu
+        .arena()
         .windows
         .borrow()
         .values()
@@ -178,14 +184,14 @@ fn forked_untouched_parallel_pages_stay_sparse_when_host_groups_relocate() {
     let base = 0x40000;
     let len = 16 * PAGE_SIZE;
     let mut parent = Memory::default();
-    parent.mmu.granule = 16384;
+    parent.mmu.as_mut().unwrap().granule = 16384;
     parent.map(base, len, Permissions::RW).unwrap();
     let mut registry = crate::parallel::Registry::default();
     drop(parent.parallel_view(&mut registry).unwrap());
     parent.commit_parallel().unwrap();
     assert_eq!(parent.resident_bytes(), 0);
     let mut child = parent.clone();
-    child.mmu.granule = 16384;
+    child.mmu.as_mut().unwrap().granule = 16384;
     child.refresh_mapping_mmu(base, len);
     assert!(
         child.pages.values().all(|&i| {
@@ -196,7 +202,7 @@ fn forked_untouched_parallel_pages_stay_sparse_when_host_groups_relocate() {
     );
     #[cfg(target_os = "linux")]
     {
-        let window = child.mmu.window(base, false).unwrap();
+        let window = child.arena().window(base, false).unwrap();
         let owner = window.mapping.as_ref().unwrap();
         let mut resident = vec![0u8; WINDOW / host::page_size().unwrap()];
         // SAFETY: mincore only reports residency for this complete live mapping.
@@ -224,7 +230,7 @@ fn retired_and_empty_cpu_windows_release_va_without_dropping_fork_bytes() {
     let base = 0x40000;
     memory.map(base, 65536, Permissions::RW).unwrap();
     memory.write_array(base, [42; 8]).unwrap();
-    let window = memory.mmu.window(base, false).unwrap();
+    let window = memory.arena().window(base, false).unwrap();
     let cpu_view = Arc::downgrade(&window);
     let physical = Arc::downgrade(window.mapping.as_ref().unwrap());
     drop(window);
@@ -236,7 +242,7 @@ fn retired_and_empty_cpu_windows_release_va_without_dropping_fork_bytes() {
     assert!(physical.upgrade().is_some());
     assert_eq!(child.read_array::<8>(base), Ok([42; 8]));
     memory.write_array(base, [17; 8]).unwrap();
-    let window = memory.mmu.window(base, false).unwrap();
+    let window = memory.arena().window(base, false).unwrap();
     let replacement = Arc::downgrade(&window);
     drop(window);
     memory.unmap(base, 65536).unwrap();
@@ -254,32 +260,32 @@ fn unavailable_host_window_stays_on_checked_software_until_a_mapping_boundary() 
     let mut memory = Memory::default();
     let base = 0x40000;
     memory.map(base, 65536, Permissions::RW).unwrap();
-    memory.mmu.retire();
+    memory.arena().retire();
     // Same state as Window::new declining the optional host VA reservation.
     memory
-        .mmu
+        .arena()
         .unavailable
         .borrow_mut()
         .insert(base & !(WINDOW as u64 - 1));
-    let preparations = memory.mmu.preparations.get();
+    let preparations = memory.arena().preparations.get();
     for value in 0..1000u32 {
         memory.write_array(base, value.to_le_bytes()).unwrap();
     }
     assert_eq!(memory.read_array::<4>(base), Ok(999u32.to_le_bytes()));
-    assert_eq!(memory.mmu.preparations.get(), preparations);
-    assert!(memory.mmu.windows.borrow().is_empty());
+    assert_eq!(memory.arena().preparations.get(), preparations);
+    assert!(memory.arena().windows.borrow().is_empty());
     memory.protect(base, 65536, Permissions::R).unwrap();
-    assert!(memory.mmu.unavailable.borrow().is_empty());
-    assert_eq!(memory.mmu.read::<4>(base), Some(999u32.to_le_bytes()));
+    assert!(memory.arena().unavailable.borrow().is_empty());
+    assert_eq!(memory.arena().read::<4>(base), Some(999u32.to_le_bytes()));
     assert!(memory.write_array(base, [7]).is_err());
     let mut empty = Memory::default();
     empty
-        .mmu
+        .arena()
         .unavailable
         .borrow_mut()
         .insert(base & !(WINDOW as u64 - 1));
     empty.unmap(base, 65536).unwrap();
-    assert!(empty.mmu.unavailable.borrow().is_empty());
+    assert!(empty.arena().unavailable.borrow().is_empty());
 }
 
 #[test]
@@ -291,7 +297,7 @@ fn actual_cpu_alias_obeys_hardware_protections_and_keeps_kernel_bytes_coherent()
     // first-write accounting gate. Commit the target page through Memory first.
     memory.write_array(base, [0u8]).unwrap();
     assert!(
-        memory.mmu.read::<8>(base).is_some(),
+        memory.arena().read::<8>(base).is_some(),
         "test requires a real host mapping"
     );
     for offset in 0..32 {
@@ -299,11 +305,11 @@ fn actual_cpu_alias_obeys_hardware_protections_and_keeps_kernel_bytes_coherent()
             ($n:literal) => {{
                 let address = base + offset;
                 let value = [0xa5; $n];
-                assert!(memory.mmu.write(address, value).is_some());
+                assert!(memory.arena().write(address, value).is_some());
                 let mut plain = [0; $n];
                 memory.read(address, &mut plain).unwrap();
                 assert_eq!(plain, value);
-                assert_eq!(memory.mmu.read::<$n>(address), Some(value));
+                assert_eq!(memory.arena().read::<$n>(address), Some(value));
             }};
         }
         check!(1);
@@ -314,10 +320,10 @@ fn actual_cpu_alias_obeys_hardware_protections_and_keeps_kernel_bytes_coherent()
     }
     memory.protect(base, 65536, Permissions::R).unwrap();
     let before = memory.read_array::<8>(base).unwrap();
-    assert_eq!(memory.mmu.write(base, [0; 8]), None);
+    assert_eq!(memory.arena().write(base, [0; 8]), None);
     assert_eq!(memory.read_array::<8>(base).unwrap(), before);
     memory.protect(base, 65536, Permissions::NONE).unwrap();
-    assert_eq!(memory.mmu.read::<8>(base), None);
+    assert_eq!(memory.arena().read::<8>(base), None);
     assert_eq!(
         memory.read_array::<8>(base),
         Err(MemoryError::Permission {
@@ -337,73 +343,73 @@ fn actual_cpu_alias_obeys_hardware_protections_and_keeps_kernel_bytes_coherent()
         )
         .unwrap();
     memory.write_array(base, [9; 8]).unwrap();
-    assert_eq!(memory.mmu.read::<8>(base), None);
+    assert_eq!(memory.arena().read::<8>(base), None);
     assert!(memory.read_array::<8>(base).is_err());
 }
 
 #[test]
 fn sixteen_kib_host_groups_demote_and_recover_without_permission_leaks() {
     let mut memory = Memory::default();
-    memory.mmu.granule = 16384.max(host::page_size().unwrap());
+    memory.mmu.as_mut().unwrap().granule = 16384.max(host::page_size().unwrap());
     let base = 0x40000;
     memory.map(base, 65536, Permissions::RW).unwrap();
     memory.write_array(base, [42; 8]).unwrap();
-    assert_eq!(memory.mmu.read::<8>(base), Some([42; 8]));
+    assert_eq!(memory.arena().read::<8>(base), Some([42; 8]));
     memory
         .protect(base + PAGE_SIZE, PAGE_SIZE, Permissions::R)
         .unwrap();
-    assert_eq!(memory.mmu.read::<8>(base), None);
+    assert_eq!(memory.arena().read::<8>(base), None);
     assert_eq!(memory.read_array::<8>(base), Ok([42; 8]));
     assert!(memory.write_array(base + PAGE_SIZE, [7; 8]).is_err());
     memory
         .protect(base + PAGE_SIZE, PAGE_SIZE, Permissions::RW)
         .unwrap();
-    assert_eq!(memory.mmu.read::<8>(base), Some([42; 8]));
+    assert_eq!(memory.arena().read::<8>(base), Some([42; 8]));
     memory.unmap(base + PAGE_SIZE, PAGE_SIZE).unwrap();
-    assert_eq!(memory.mmu.read::<8>(base), None);
+    assert_eq!(memory.arena().read::<8>(base), None);
     memory
         .map(base + PAGE_SIZE, PAGE_SIZE, Permissions::RW)
         .unwrap();
-    assert_eq!(memory.mmu.read::<8>(base), Some([42; 8]));
+    assert_eq!(memory.arena().read::<8>(base), Some([42; 8]));
     assert_eq!(memory.read_array::<8>(base + PAGE_SIZE), Ok([0; 8]));
 }
 
 #[test]
 fn software_only_host_groups_do_not_rebuild_on_each_store() {
     let mut memory = Memory::default();
-    memory.mmu.granule = 16384.max(host::page_size().unwrap());
+    memory.mmu.as_mut().unwrap().granule = 16384.max(host::page_size().unwrap());
     let base = 0x40000;
     // One guest page leaves holes in a 16KiB host group. This is ordinary
     // small-heap RAM, not a file/device backing that can be skipped separately.
     memory.map(base, PAGE_SIZE, Permissions::RW).unwrap();
-    let prepared = memory.mmu.preparations.get();
+    let prepared = memory.arena().preparations.get();
     for value in 0..1000u32 {
         memory.write_array(base, value.to_le_bytes()).unwrap();
     }
     assert_eq!(memory.read_array::<4>(base), Ok(999u32.to_le_bytes()));
-    assert_eq!(memory.mmu.preparations.get(), prepared);
+    assert_eq!(memory.arena().preparations.get(), prepared);
     // Mapping the rest must invalidate the negative result and enable aliases.
     memory
         .map(
             base + PAGE_SIZE,
-            memory.mmu.granule as u64 - PAGE_SIZE,
+            memory.arena().granule as u64 - PAGE_SIZE,
             Permissions::RW,
         )
         .unwrap();
-    assert_eq!(memory.mmu.read::<4>(base), Some(999u32.to_le_bytes()));
+    assert_eq!(memory.arena().read::<4>(base), Some(999u32.to_le_bytes()));
     memory
         .protect(base + PAGE_SIZE, PAGE_SIZE, Permissions::R)
         .unwrap();
-    let prepared = memory.mmu.preparations.get();
+    let prepared = memory.arena().preparations.get();
     for value in 0..1000u32 {
         memory.write_array(base, value.to_le_bytes()).unwrap();
     }
-    assert_eq!(memory.mmu.preparations.get(), prepared);
+    assert_eq!(memory.arena().preparations.get(), prepared);
     assert!(memory.write_array(base + PAGE_SIZE, [1u8]).is_err());
     memory
         .protect(base + PAGE_SIZE, PAGE_SIZE, Permissions::RW)
         .unwrap();
-    assert_eq!(memory.mmu.read::<4>(base), Some(999u32.to_le_bytes()));
+    assert_eq!(memory.arena().read::<4>(base), Some(999u32.to_le_bytes()));
 }
 
 #[test]
@@ -412,12 +418,12 @@ fn fork_remap_discard_and_native_calls_never_leave_stale_hardware_aliases() {
     memory.map(0x40000, 65536, Permissions::RW).unwrap();
     memory.write_array(0x40000, [11; 8]).unwrap();
     let mut child = memory.clone();
-    assert!(memory.mmu.windows.borrow().is_empty());
-    assert!(child.mmu.windows.borrow().is_empty());
+    assert!(memory.arena().windows.borrow().is_empty());
+    assert!(child.arena().windows.borrow().is_empty());
     child
         .with_write_chunk(0x40000, 8, |bytes| bytes.fill(22))
         .unwrap();
-    assert_eq!(child.mmu.read::<8>(0x40000), Some([22; 8]));
+    assert_eq!(child.arena().read::<8>(0x40000), Some([22; 8]));
     assert_eq!(memory.read_array::<8>(0x40000), Ok([11; 8]));
     memory.write_array(0x40008, [33; 8]).unwrap();
     assert_eq!(child.read_array::<8>(0x40008), Ok([0; 8]));
@@ -427,12 +433,12 @@ fn fork_remap_discard_and_native_calls_never_leave_stale_hardware_aliases() {
     assert_eq!(memory.read_array::<8>(0x40000), Ok([11; 8]));
     assert_eq!(memory.read_array::<8>(0x40008), Ok([33; 8]));
     memory.discard(0x40000, PAGE_SIZE).unwrap();
-    assert_eq!(memory.mmu.read::<8>(0x40000), Some([0; 8]));
+    assert_eq!(memory.arena().read::<8>(0x40000), Some([0; 8]));
     memory
         .remap(0x40000, 131072, 0x7fffff000000, 131072, false)
         .unwrap();
     assert!(memory.read_array::<8>(0x40000).is_err());
-    assert_eq!(memory.mmu.read::<8>(0x7fffff000000), Some([0; 8]));
+    assert_eq!(memory.arena().read::<8>(0x7fffff000000), Some([0; 8]));
 }
 
 #[test]
@@ -624,7 +630,7 @@ fn cached_cpu_aliases_are_revoked_before_fork_remap_and_page_reuse() {
     second.write_array(base, [22; 8]).unwrap();
     assert_eq!(second.read_array::<8>(base), Ok([22; 8]));
     let child = first.clone();
-    assert_eq!(first.translations[Translation::slot(base)].get().cpu, 0);
+    assert_eq!(first.cached_translation(base).unwrap().cpu, 0);
     first.write_array(base, [33; 8]).unwrap();
     assert_eq!(child.read_array::<8>(base), Ok([11; 8]));
     first.unmap(base, 65536).unwrap();
@@ -681,16 +687,16 @@ fn cached_missing_windows_are_invalidated_before_later_mapping_or_fork_write() {
     let mut memory = Memory::default();
     let base = 0x40000;
     for _ in 0..4 {
-        assert_eq!(memory.mmu.read::<8>(base), None);
+        assert_eq!(memory.arena().read::<8>(base), None);
     }
     memory.map(base, 65536, Permissions::RW).unwrap();
-    assert_eq!(memory.mmu.read::<8>(base), Some([0; 8]));
+    assert_eq!(memory.arena().read::<8>(base), Some([0; 8]));
     let child = memory.clone();
     for _ in 0..4 {
-        assert_eq!(memory.mmu.read::<8>(base), None);
+        assert_eq!(memory.arena().read::<8>(base), None);
     }
     memory.write_array(base, [42; 8]).unwrap();
-    assert_eq!(memory.mmu.read::<8>(base), Some([42; 8]));
+    assert_eq!(memory.arena().read::<8>(base), Some([42; 8]));
     assert_eq!(child.read_array::<8>(base), Ok([0; 8]));
 }
 
@@ -727,7 +733,7 @@ fn native_cow_promotion_invalidates_cached_neighbor_pages() {
 fn host_group_relocation_refreshes_unchanged_parallel_neighbors() {
     let mut memory = Memory::default();
     let granule = 16384.max(host::page_size().unwrap());
-    memory.mmu.granule = granule;
+    memory.mmu.as_mut().unwrap().granule = granule;
     let base = 0x40000;
     memory.map(base, granule as u64, Permissions::RW).unwrap();
     let mut registry = parallel::Registry::default();
@@ -756,21 +762,51 @@ fn host_group_relocation_refreshes_unchanged_parallel_neighbors() {
 }
 
 #[test]
+fn clone_vm_handles_never_allocate_a_second_cpu_projection() {
+    const BASE: u64 = 0x40000;
+    for mut owner in [Memory::new(1 << 24), Memory::unprojected(1 << 24)] {
+        let software = owner.mmu.is_some();
+        owner.map(BASE, 64 * PAGE_SIZE, Permissions::RW).unwrap();
+        owner.write_array(BASE, [0x27; 8]).unwrap();
+        let mut peers: Vec<_> = (0..96).map(|_| owner.share()).collect();
+        assert!(owner.mmu.is_none() && peers.iter().all(|peer| peer.mmu.is_none()));
+        let root = owner.shared.as_ref().unwrap();
+        assert_eq!(root.borrow().mmu.is_some(), software);
+        assert_eq!(owner.coordinator_ownership().1, 97);
+        let child = peers[0].try_fork().unwrap();
+        assert_eq!(child.mmu.is_some(), software);
+        peers[95].write_array(BASE, [0x42; 8]).unwrap();
+        assert_eq!(child.read_array::<8>(BASE), Ok([0x27; 8]));
+        assert_eq!(peers[0].read_array::<8>(BASE), Ok([0x42; 8]));
+        peers[0].protect(BASE, PAGE_SIZE, Permissions::R).unwrap();
+        assert!(matches!(
+            peers[95].write_array(BASE, [1]),
+            Err(MemoryError::Permission { .. })
+        ));
+        drop(peers);
+        assert_eq!(owner.coordinator_ownership().1, 1);
+        assert_eq!(owner.read_array::<8>(BASE), Ok([0x42; 8]));
+        owner.prepare_hardware().unwrap();
+        assert!(owner.shared.as_ref().unwrap().borrow().mmu.is_none());
+    }
+}
+
+#[test]
 fn hardware_admission_keeps_software_cpu_windows_disabled_across_mapping_writes_and_fork() {
     let mut parent = Memory::default();
     parent.map(0x40000, 4 * PAGE_SIZE, Permissions::RW).unwrap();
     parent.write_array(0x40000, [0x31; 8]).unwrap();
     parent.prepare_hardware().unwrap();
-    assert!(!parent.mmu.cpu_aliases_enabled());
+    assert!(parent.mmu.is_none());
     for i in 0..8 {
         let address = 0x100000 + i * 4 * PAGE_SIZE;
         parent.map(address, 4 * PAGE_SIZE, Permissions::RW).unwrap();
         parent.write_array(address, [i as u8; 8]).unwrap();
         parent.protect(address, PAGE_SIZE, Permissions::R).unwrap();
-        assert!(parent.mmu.windows.borrow().is_empty());
+        assert!(parent.mmu.is_none());
     }
     let mut child = parent.clone();
-    assert!(!child.mmu.cpu_aliases_enabled());
+    assert!(child.mmu.is_none());
     let mut registry = crate::parallel::Registry::default();
     registry.use_hardware();
     let mut view = child.parallel_view(&mut registry).unwrap();
@@ -780,21 +816,21 @@ fn hardware_admission_keeps_software_cpu_windows_disabled_across_mapping_writes_
     child.commit_parallel().unwrap();
     assert_eq!(child.read_array::<8>(0x40000).unwrap(), [0x72; 8]);
     assert_eq!(parent.read_array::<8>(0x40000).unwrap(), [0x31; 8]);
-    assert!(child.mmu.windows.borrow().is_empty());
-    assert!(parent.mmu.windows.borrow().is_empty());
+    assert!(child.mmu.is_none());
+    assert!(parent.mmu.is_none());
     // A fresh interpreter address space keeps its protected alias fast path.
     let mut software = Memory::default();
     software
         .map(0x40000, 4 * PAGE_SIZE, Permissions::RW)
         .unwrap();
-    assert!(software.mmu.cpu_aliases_enabled());
-    assert!(!software.mmu.windows.borrow().is_empty());
+    assert!(software.mmu.is_some());
+    assert!(!software.arena().windows.borrow().is_empty());
 }
 
 #[test]
 fn sparse_large_vma_reaches_only_one_host_granule_and_keeps_cpu_aliases() {
     let mut memory = Memory::new(PAGE_SIZE as usize);
-    memory.mmu.granule = 16384;
+    memory.mmu.as_mut().unwrap().granule = 16384;
     let base = 0x400000;
     memory.map(base, 1 << 30, Permissions::RW).unwrap();
     assert!(memory.pages.is_empty());

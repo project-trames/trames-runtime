@@ -728,9 +728,10 @@ impl<C: Cpu> Lifecycle<C> {
         if last_mm {
             p.memory.retire_memory_report();
         }
-        if last_mm && !p.memory.parallel_views_quiescent() {
+        let borrowed = last_mm && !p.memory.parallel_views_quiescent();
+        if borrowed {
             if work.pid != 1 {
-                self.memory.retire(core::mem::take(&mut p.memory))?;
+                self.memory.retire(p.memory.take_address_space())?;
             } else {
                 p.memory.commit_retired_parallel()?;
             }
@@ -739,7 +740,9 @@ impl<C: Cpu> Lifecycle<C> {
         }
         if work.pid != 1 {
             p.linux.vfs.retire_task_namespace();
-            p.memory = Memory::default();
+            if !borrowed {
+                drop(p.memory.take_address_space());
+            }
         }
         p.state = State::Zombie(work.status);
         let completed = p.signals.io.finish_exit(work.pid);

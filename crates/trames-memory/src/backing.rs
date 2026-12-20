@@ -1521,8 +1521,7 @@ impl Memory {
             self.invalidate_translations();
             return Ok(());
         }
-        self.invalidate_translations();
-        self.mmu.retire();
+        self.retire_cpu_aliases();
         let mut pages = Vec::new();
         for base in (old..old_end).step_by(PAGE_SIZE as usize) {
             pages.push(

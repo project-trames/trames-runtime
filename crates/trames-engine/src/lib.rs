@@ -393,6 +393,11 @@ pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + '
         precise: bool,
         control: &impl SliceControl,
     ) -> SliceOutcome<A>;
+    /// Choose the address space before ELF segments and the initial stack
+    /// are written. Only software CPUs requiring local aliases opt into them.
+    fn image_memory(limit: usize) -> Memory {
+        Memory::unprojected(limit)
+    }
     fn prepare_hardware_memory(
         _: &mut Memory,
         _: &mut trames_memory::parallel::Registry,

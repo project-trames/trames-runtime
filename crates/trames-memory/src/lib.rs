@@ -416,7 +416,9 @@ pub struct Memory {
     va_limit: u64,
     max_map_count: Option<MapCount>,
     userfaults: Option<Arc<userfault::Faults>>,
-    mmu: mmu::Arena,
+    // Only an address space with a software CPU owns translation rows
+    // and protected process-local aliases. Shared handles have neither.
+    mmu: Option<Box<mmu::Arena>>,
     // Ordered mappings serve mmap and procfs; stable frame indices serve the
     // interpreter. The translation cache owns no bytes, so it cannot trigger
     // false COW or retain an old allocation after a write.
@@ -434,7 +436,6 @@ pub struct Memory {
     anonymous_retired: Vec<anonymous::Retirement>,
     frames: Slots<Option<Page>>,
     free_frames: Slots<usize>,
-    translations: [Cell<Translation>; TRANSLATION_SLOTS],
     limit: usize,
     account: alloc::sync::Arc<Account>,
     report_cache: RefCell<Option<(u64, MemoryReport, alloc::sync::Arc<report::ReportOwner>)>>,
@@ -540,17 +541,23 @@ impl SharedRoot {
 }
 
 impl Memory {
+    /// Move the original mm into execution or retirement. The vacated
+    /// task no longer has a CPU and must not allocate translation state.
+    pub fn take_address_space(&mut self) -> Self {
+        core::mem::replace(self, Self::unprojected(DEFAULT_MEMORY_LIMIT))
+    }
+
     /// CLONE_VM shares mappings, protections, bytes and the decoder revision.
     /// The inner address space remains private. A local CPU slice may borrow it
     /// once; no guard crosses a scheduler turn or native/host callback.
     pub fn share(&mut self) -> Self {
         if self.shared.is_none() {
-            let owned = core::mem::replace(self, Self::new(self.limit));
+            let owned = core::mem::replace(self, Self::unprojected(self.limit));
             self.shared = Some(Arc::new(Root::new(owned)));
         }
         Self {
             shared: self.shared.clone(),
-            ..Self::new(self.limit)
+            ..Self::unprojected(self.limit)
         }
     }
     /// Address-space identity and number of original `Memory` owners.
@@ -592,14 +599,22 @@ impl Memory {
         self.update_resident_limit(limit);
         Ok(())
     }
+    /// Standalone software CPU embedding, including protected host aliases.
     pub fn new(limit: usize) -> Self {
+        let mut memory = Self::unprojected(limit);
+        memory.mmu = Some(Box::default());
+        memory
+    }
+    /// An mm before any software CPU has been selected. ELF construction,
+    /// hardware execution and CLONE_VM handles need no CPU projection.
+    pub fn unprojected(limit: usize) -> Self {
         let identity = NEXT_SPACE.fetch_add(1, Ordering::Relaxed);
         Self {
             mm: Arc::new(Mm::new(identity)),
             va_limit: ADDRESS_LIMIT,
             max_map_count: None,
             userfaults: None,
-            mmu: mmu::Arena::default(),
+            mmu: None,
             pages: Default::default(),
             attachments: Default::default(),
             vma_policy: Default::default(),
@@ -612,7 +627,6 @@ impl Memory {
             anonymous_retired: Vec::new(),
             frames: Slots::new(),
             free_frames: Slots::new(),
-            translations: core::array::from_fn(|_| Cell::new(Translation::EMPTY)),
             limit,
             account: Account::new(limit),
             report_cache: RefCell::new(None),
@@ -670,13 +684,21 @@ impl Memory {
     }
 
     fn invalidate_translations(&self) {
-        for entry in &self.translations {
-            entry.set(Translation::EMPTY);
+        if let Some(mmu) = &self.mmu {
+            mmu.invalidate();
         }
     }
 
     #[inline]
+    fn cached_translation(&self, base: u64) -> Option<Translation> {
+        Some(self.mmu.as_ref()?.translations[Translation::slot(base)].get())
+    }
+
+    #[inline]
     fn frame(&self, base: u64) -> Option<usize> {
+        if self.mmu.is_none() {
+            return self.pages.get(&base).copied();
+        }
         self.translation(base)
             .filter(|entry| entry.frame & anonymous::TOKEN == 0)
             .map(|entry| entry.frame)
@@ -684,11 +706,9 @@ impl Memory {
 
     #[inline]
     fn translation(&self, base: u64) -> Option<Translation> {
-        let entry = self.translations[Translation::slot(base)].get();
-        if entry.matches(base, Translation::VALID) {
-            return Some(entry);
-        }
-        self.fill_translation(base)
+        self.cached_translation(base)
+            .filter(|entry| entry.matches(base, Translation::VALID))
+            .or_else(|| self.fill_translation(base))
     }
 
     #[cold]
@@ -717,12 +737,16 @@ impl Memory {
             frame,
             permissions,
             page.backing.is_some(),
-            self.mmu.page_alias(base, &page.bytes),
+            self.mmu
+                .as_ref()
+                .map_or(0, |mmu| mmu.page_alias(base, &page.bytes)),
         );
         if page.charge.write_ready() {
             entry.tag |= Translation::RESIDENT;
         }
-        self.translations[Translation::slot(base)].set(entry);
+        if let Some(mmu) = &self.mmu {
+            mmu.translations[Translation::slot(base)].set(entry);
+        }
         Some(entry)
     }
 
@@ -734,13 +758,15 @@ impl Memory {
         access: Access,
     ) -> Result<Translation, MemoryError> {
         let base = address & !(PAGE_SIZE - 1);
-        let entry = self.translations[Translation::slot(base)].get();
         // A matching mapped page proves the 48-bit range. Callers normally
         // already established the single-page bound, allowing LLVM to fold it.
-        if len <= (PAGE_SIZE - (address & (PAGE_SIZE - 1))) as usize
-            && entry.matches(base, Translation::access_bit(access))
-        {
-            return Ok(entry);
+        if len <= (PAGE_SIZE - (address & (PAGE_SIZE - 1))) as usize {
+            if let Some(entry) = self
+                .cached_translation(base)
+                .filter(|entry| entry.matches(base, Translation::access_bit(access)))
+            {
+                return Ok(entry);
+            }
         }
         self.access_translation_slow(address, len, access)
     }
@@ -770,8 +796,8 @@ impl Memory {
             .is_some_and(|p| p.permissions.allows(access))
         {
             self.check_userfault(address, access)?;
-            if self.userfaults.is_some() {
-                self.translations[Translation::slot(address & !(PAGE_SIZE - 1))]
+            if let Some(mmu) = self.mmu.as_ref().filter(|_| self.userfaults.is_some()) {
+                mmu.translations[Translation::slot(address & !(PAGE_SIZE - 1))]
                     .set(Translation::EMPTY);
             }
         }
