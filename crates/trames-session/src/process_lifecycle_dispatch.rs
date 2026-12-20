@@ -75,21 +75,16 @@ impl<C: Cpu> Lifecycle<C> {
                 .io
                 .cgroup()
                 .map(trames_vfs::CgroupTask::memory_scope);
-            let began = Instant::now();
+            let execution = ExecutionTime::begin(p, slot);
             p.linux.vfs.sync_task_namespaces();
             p.linux.vfs.set_process_context(job.work.pid);
             p.linux.vfs.set_lock_owner(p.tgid);
             let control = p.signals.io.lifecycle().enter(&p.signals.io, job.work.pid);
             let number = crate::profile::number(&*job.work.cpu);
             let args = core::array::from_fn(|i| crate::profile::argument(&*job.work.cpu, i));
-            let result = self.dispatch_call(epoch, job, p, number, args)?;
-            let elapsed = began.elapsed();
-            job.stats.elapsed += elapsed;
-            job.stats.cpu_times[slot] += elapsed;
-            if job.work.syscalls.as_ref().is_some_and(|s| s.profile) {
-                job.stats.syscall_time += elapsed;
-            }
-            report.time[3] += elapsed;
+            let result = self.dispatch_call(epoch, job, p, number, args);
+            execution.syscall(job, report);
+            let result = result?;
             p.memory.memory_report();
             control.finish(job.stop_hold());
             if let Some(cgroup) = p.signals.io.cgroup() {

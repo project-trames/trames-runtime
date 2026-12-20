@@ -396,6 +396,11 @@ impl<C: Cpu> Done<C> {
     }
 }
 impl Stats {
+    pub(super) fn account(&mut self, slot: usize, elapsed: Duration) {
+        self.elapsed += elapsed;
+        self.cpu_times[slot] += elapsed;
+    }
+
     pub fn merge(&mut self, other: Self) {
         self.after.lookups += other.after.lookups - other.before.lookups;
         self.after.misses += other.after.misses - other.before.misses;

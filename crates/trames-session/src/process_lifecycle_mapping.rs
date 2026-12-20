@@ -175,7 +175,7 @@ impl<C: Cpu> Lifecycle<C> {
                     .io
                     .cgroup()
                     .map(trames_vfs::CgroupTask::memory_scope);
-                let began = Instant::now();
+                let operation = ExecutionTime::begin(p, slot);
                 // The selected mapping ABI has no host terminal/output effects.
                 // Use the same Linux implementation as the joined caller.
                 job.work.trace.begin(pid, number, args(&*p.cpu));
@@ -225,6 +225,7 @@ impl<C: Cpu> Lifecycle<C> {
                                 );
                             }
                             job.io = crate::run_queue::Io::Armed(wait);
+                            operation.syscall(job, report);
                             break;
                         }
                         _ => unreachable!("original AIO mapping authority"),
@@ -266,17 +267,13 @@ impl<C: Cpu> Lifecycle<C> {
                     }
                 }
                 p.memory.memory_report();
-                let elapsed = began.elapsed();
-                if job.work.syscalls.as_ref().is_some_and(|s| s.profile) {
-                    job.stats.syscall_time += elapsed;
-                }
+                operation.syscall(job, report);
                 job.work.trace.record(p.cpu.syscall_result());
                 job.work.trace.flush();
                 job.stats.syscalls += 1;
                 report.mapping_calls[kind] += 1;
                 report.mapping_syscalls += 1;
                 report.mapping_batch[2] += u64::from(extra);
-                report.time[3] += elapsed;
                 let Some((enter, deadline)) = batch else {
                     break;
                 };
@@ -307,18 +304,13 @@ impl<C: Cpu> Lifecycle<C> {
                         break;
                     }
                 }
-                let began = Instant::now();
-                p.signals.io.proc_view.begin_accounting(began, slot);
+                let user = ExecutionTime::begin(p, slot);
                 let outcome = {
                     let _guest_access =
                         trames_memory::userfault::UserAccessScope::for_memory(&p.memory);
                     enter(&mut *p.cpu, engine, &mut p.memory, registry, remaining)
                 };
-                let elapsed = began.elapsed();
-                p.signals.io.finish_accounting(began, elapsed, slot);
-                p.cpu_time += elapsed;
-                report.batch_cpu[slot] += elapsed;
-                report.time[6] += elapsed;
+                report.time[6] += user.finish(&mut job.stats);
                 report.mapping_batch[0] += u64::from(!used_window);
                 report.mapping_batch[1] += 1;
                 used_window = true;

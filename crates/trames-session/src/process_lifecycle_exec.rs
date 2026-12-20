@@ -9,20 +9,23 @@ impl<C: Cpu> Lifecycle<C> {
     pub(super) fn prepare_images(
         &self,
         epoch: &Epoch<C>,
-        checkpoint: &Checkpoint<C>,
+        checkpoint: &mut Checkpoint<C>,
+        report: &mut Report,
+        slot: usize,
     ) -> Option<tasks::AdmissionWait> {
         let mut wait: Option<tasks::AdmissionWait> = None;
         let mut pending = false;
         for job in checkpoint
             .jobs
-            .iter()
+            .iter_mut()
             .filter(|job| job.structural_call().is_some_and(|call| call.exec()))
         {
-            let original = job.work.task.as_ref().expect("original exec task");
+            let original = job.work.task.as_ref().expect("original exec task").clone();
             let p = &mut *original.write();
             if p.signals.io.lifecycle().termination().is_some() {
                 continue;
             }
+            let preparation = ExecutionTime::begin(p, slot);
             if p.exec_pending.is_none() {
                 p.linux.vfs.sync_task_namespaces();
                 p.linux.vfs.set_process_context(job.work.pid);
@@ -54,6 +57,8 @@ impl<C: Cpu> Lifecycle<C> {
             if let Some(result) = &p.exec_pending {
                 result.resume(self.images.as_ref());
             }
+            // Disk service and the admission wait below do not own this CPU.
+            preparation.syscall(job, report);
             let Some(result) = p.exec_pending.as_ref().filter(|result| !result.ready()) else {
                 continue;
             };
@@ -113,6 +118,7 @@ impl<C: Cpu> Lifecycle<C> {
         checkpoint: &mut Checkpoint<C>,
         groups: &Groups<C>,
         report: &mut Report,
+        slot: usize,
     ) -> Result<Vec<(u32, usize)>, RuntimeError> {
         let mut replaced = Vec::new();
         while let Some(index) = checkpoint
@@ -130,7 +136,10 @@ impl<C: Cpu> Lifecycle<C> {
                 checkpoint.jobs.push(job);
                 continue;
             }
-            let began = Instant::now();
+            // Capture completed slices before opening the live interval. A
+            // successful exec consumes the job instead of returning a Done.
+            let prior = p.cpu_time.max(p.signals.io.proc_view.elapsed());
+            let execution = ExecutionTime::begin(p, slot);
             let number = job.structural_call().expect("accepted exec").number();
             let a = args(&*job.work.cpu);
             let group = p.signals.io.lifecycle().clone();
@@ -168,11 +177,7 @@ impl<C: Cpu> Lifecycle<C> {
                     p.signals.begin_io();
                     p.cpu.transfer_to(&mut job.work.cpu);
                     control.finish(job.stop_hold());
-                    let elapsed = began.elapsed();
-                    if job.work.syscalls.as_ref().is_some_and(|s| s.profile) {
-                        job.stats.syscall_time += elapsed;
-                    }
-                    report.time[3] += elapsed;
+                    execution.syscall(&mut job, report);
                     checkpoint.jobs.push(job);
                     continue;
                 }
@@ -207,6 +212,7 @@ impl<C: Cpu> Lifecycle<C> {
                             },
                         )));
                         control.finish(job.stop_hold());
+                        execution.syscall(&mut job, report);
                         checkpoint.jobs.push(job);
                         continue;
                     }
@@ -225,7 +231,7 @@ impl<C: Cpu> Lifecycle<C> {
                 });
             // Source proc counters already account every execution slice, even
             // if an exited peer's Done is awaiting asynchronous collection.
-            p.cpu_time = p.cpu_time.max(p.signals.io.proc_view.elapsed());
+            p.cpu_time = prior;
             let identity = |p: &Process<C>| {
                 let c = &p.linux.vfs.credentials;
                 [c.euid, c.egid, c.fsuid, c.fsgid]
@@ -319,6 +325,9 @@ impl<C: Cpu> Lifecycle<C> {
             }
             p.vm_id = self.birth.resource_id();
             p.linux.vfs.set_process_context(actual);
+            // Close before publishing the completed group total. A live
+            // projection ignores cold updates, including exited peers.
+            p.cpu_time += execution.syscall(&mut job, report);
             self.birth.publish_task_core(actual, p);
             self.birth.publish_family(actual, p);
             self.birth.bind_task_cgroup(actual, p);
@@ -339,11 +348,6 @@ impl<C: Cpu> Lifecycle<C> {
                 task.trace_point(5, None, || state);
             }
             epoch.forget_checkpoint_member(pid);
-            let elapsed = began.elapsed();
-            if job.work.syscalls.as_ref().is_some_and(|s| s.profile) {
-                job.stats.syscall_time += elapsed;
-            }
-            report.time[3] += elapsed;
             let slot = job.stats.worker;
             report.workers.merge(core::mem::take(&mut job.stats));
             replaced.push((actual, slot));

@@ -66,8 +66,65 @@ struct Report {
     mapping_calls: [u64; 10],
     mapping_batch: [u64; 3],
     mapping_syscalls: u64,
-    batch_cpu: [Duration; 32],
 }
+
+/// Work performed on behalf of a stopped assignment still belongs to its
+/// original thread. Only open an interval *after* acquiring custody. This is
+/// local to the executing slot and never stored on a suspended job.
+struct ExecutionTime {
+    task: Arc<trames_kernel::signal::IoTask>,
+    share: Option<Arc<trames_vfs::CpuShare>>,
+    slot: usize,
+    began: Option<Instant>,
+}
+
+impl ExecutionTime {
+    fn begin<C: Cpu>(p: &Process<C>, slot: usize) -> Self {
+        let task = p.signals.io.clone();
+        let share = task.cgroup().and_then(trames_vfs::CgroupTask::cpu_share);
+        let began = Instant::now();
+        task.proc_view.begin_accounting(began, slot);
+        Self {
+            task,
+            share,
+            slot,
+            began: Some(began),
+        }
+    }
+
+    fn finish(mut self, stats: &mut crate::run_queue::Stats) -> Duration {
+        let began = self.began.take().expect("active execution");
+        let elapsed = began.elapsed();
+        self.task.finish_accounting(began, elapsed, self.slot);
+        if let Some(share) = &self.share {
+            share.account(elapsed);
+        }
+        stats.account(self.slot, elapsed);
+        elapsed
+    }
+
+    fn syscall<C: Cpu>(self, job: &mut Job<C>, report: &mut Report) -> Duration {
+        let elapsed = self.finish(&mut job.stats);
+        if job.work.syscalls.as_ref().is_some_and(|s| s.profile) {
+            job.stats.syscall_time += elapsed;
+        }
+        report.time[3] += elapsed;
+        elapsed
+    }
+}
+
+impl Drop for ExecutionTime {
+    fn drop(&mut self) {
+        // A failing backend or caught host panic must not leave the thread
+        // or slot clock running. Do not dispatch timer callbacks on unwind.
+        if let Some(began) = self.began.take() {
+            self.task
+                .proc_view
+                .finish_accounting(began, began.elapsed(), self.slot);
+        }
+    }
+}
+
 /// Selection inspects already-accepted job metadata, never task-body locks.
 /// Mixed mapping/lifecycle requests use the same original affected resources.
 #[cfg(all(test, trames_interpreter_conformance))]
@@ -274,10 +331,6 @@ impl<C: Cpu> Lifecycle<C> {
         {
             *target += value;
         }
-        for (target, value) in kernel.per_cpu.iter_mut().zip(report.batch_cpu) {
-            *target += value;
-            kernel.cpu_total += value;
-        }
         kernel.parallel_memory.metrics.merge(report.memory);
         if report.backend_error.is_some() {
             kernel.backend_error = report.backend_error;
@@ -409,9 +462,6 @@ impl<C: Cpu> Lifecycle<C> {
         for (target, value) in total.mapping_batch.iter_mut().zip(report.mapping_batch) {
             *target += value;
         }
-        for (target, value) in total.batch_cpu.iter_mut().zip(report.batch_cpu) {
-            *target += value;
-        }
         for (target, value) in total.time.iter_mut().zip(report.time) {
             *target += value;
         }
@@ -488,7 +538,7 @@ impl<C: Cpu> Lifecycle<C> {
         }
         report.time[2] += began.elapsed();
         self.dispatch_calls(epoch, checkpoint, report, slot)?;
-        *pending_image = self.prepare_images(epoch, checkpoint);
+        *pending_image = self.prepare_images(epoch, checkpoint, report, slot);
         if pending_image.is_some() {
             report.time[0] = Duration::ZERO;
             report.time[1] = Duration::ZERO;
@@ -506,7 +556,7 @@ impl<C: Cpu> Lifecycle<C> {
         } else {
             committed.len()
         } as u64;
-        let replaced = self.replace_images(epoch, checkpoint, groups, report)?;
+        let replaced = self.replace_images(epoch, checkpoint, groups, report, slot)?;
         self.capture_created(epoch, checkpoint, replaced);
         self.native_calls(epoch, checkpoint, report, slot);
         *pending_image = self.edit_mappings(epoch, checkpoint, registry, report, slot, engine);
@@ -546,7 +596,7 @@ impl<C: Cpu> Lifecycle<C> {
                 crate::structural::Call::from_cpu(&*job.work.cpu),
                 Some(crate::structural::Call::Clone | crate::structural::Call::Clone3)
             ));
-            let began = Instant::now();
+            let execution = ExecutionTime::begin(p, slot);
             p.linux.vfs.sync_task_namespaces();
             p.linux.vfs.set_process_context(job.work.pid);
             p.linux.vfs.set_lock_owner(p.tgid);
@@ -593,11 +643,7 @@ impl<C: Cpu> Lifecycle<C> {
                 cgroup.acknowledge();
             }
             job.stats.syscalls += 1;
-            let elapsed = began.elapsed();
-            if job.work.syscalls.as_ref().is_some_and(|s| s.profile) {
-                job.stats.syscall_time += elapsed;
-            }
-            report.time[3] += elapsed;
+            execution.syscall(job, report);
         }
         drop(policy_permits);
         let began = Instant::now();
@@ -713,6 +759,100 @@ mod tests {
     use crate::workers::{Control, Event};
     use trames_cpu::Cpu;
     use trames_memory::Permissions;
+
+    #[test]
+    fn checkpoint_time_follows_the_executing_thread_slot_and_cpu_timer_once() {
+        let mut k = super::super::tests::kernel();
+        let mut p = super::super::tests::admitted_process(&k);
+        k.install_proc_source(&p, None);
+        k.publish_task(1, &p);
+        let task = p.signals.io.clone();
+        let counters = k.proc_source.as_ref().unwrap().counters.clone();
+        p.memory.write_array(0x1118, 1u64.to_le_bytes()).unwrap();
+        k.timers
+            .call(
+                103,
+                [2, 0x1100, 0, 0, 0, 0],
+                &mut p.memory,
+                Instant::now(),
+                &task,
+                &p.signals.io_directory,
+                &Default::default(),
+            )
+            .unwrap();
+        assert!(task.has_cpu_deadline());
+        // Already due by the end of the next interval, at any host speed.
+        let prior = Duration::from_micros(1);
+        task.proc_view.account(prior, 0);
+        p.cpu_time = prior;
+        k.processes.insert(1, p);
+        let epoch = Epoch::with_events(Arc::new(Control::new(10000)), k.workers.events(), true);
+        epoch.bind_lifecycle(Lifecycle::capture(&k));
+        for (id, _, view) in k.prepare_parallel_views(&[(1, 0)]).unwrap() {
+            epoch.add(k.capture_worker(
+                id,
+                view,
+                &epoch.control,
+                &mut Default::default(),
+                &mut Default::default(),
+                &mut Default::default(),
+            ));
+        }
+        let mut caller = epoch.take(0).unwrap();
+        for (n, a, result) in [
+            (222, [0x8000, 4096, 3, 0x32, u64::MAX, 0], 0x8000),
+            (226, [0x8001, 4096, 3, 0, 0, 0], (-22i64) as u64),
+            (220, [0x800, 0, 0, 0, 0, 0], (-22i64) as u64),
+        ] {
+            let previous = task.proc_view.elapsed();
+            caller.work.cpu.set_x(8, n);
+            put_args(&mut *caller.work.cpu, a);
+            epoch.checkpoint(caller, SliceOutcome::Syscall { instructions: 0 });
+            caller = epoch.take(0).unwrap();
+            assert_eq!(caller.work.cpu.x(0), result, "syscall {n}");
+            let elapsed = caller.stats.elapsed;
+            assert!(previous < prior + elapsed);
+            assert_eq!(task.proc_view.elapsed(), prior + elapsed);
+            assert_eq!(counters.times(1, Instant::now()), [prior + elapsed]);
+            assert_eq!(caller.stats.cpu_times[0], elapsed);
+            assert_eq!(
+                epoch.lifecycle_for_test().report.lock().unwrap().time[3],
+                elapsed
+            );
+            if n == 222 {
+                assert_eq!(task.process().take(27).unwrap().code, 128);
+                assert!(!task.has_cpu_deadline());
+            }
+            assert!(task.process().take(27).is_none());
+        }
+        let elapsed = caller.stats.elapsed;
+        epoch.park(caller, None);
+        epoch.stop();
+        let done = epoch.drain().pop().unwrap();
+        k.adopt_worker_return(done, false);
+        assert!(epoch.collect_lifecycle(&mut k).is_none());
+        assert_eq!(k.cpu_total, elapsed);
+        assert_eq!(k.per_cpu[0], elapsed);
+        assert_eq!(
+            k.processes.handle(&1).unwrap().read().cpu_time,
+            prior + elapsed
+        );
+        assert_eq!(task.proc_view.elapsed(), prior + elapsed);
+    }
+
+    #[test]
+    fn abandoned_execution_does_not_keep_a_task_or_cpu_clock_running() {
+        let k = super::super::tests::kernel();
+        let p = super::super::tests::admitted_process(&k);
+        let counters = Arc::new(trames_vfs::ProcCounters::new(2));
+        p.signals.io.proc_view.bind_counters(&counters);
+        drop(ExecutionTime::begin(&p, 1));
+        let spent = p.signals.io.proc_view.elapsed();
+        assert_eq!(
+            counters.times(2, Instant::now() + Duration::from_secs(1)),
+            [Duration::ZERO, spent]
+        );
+    }
 
     #[test]
     fn memory_policy_checkpoint_republishes_without_a_clone_or_mutable_peer_borrow() {
@@ -869,6 +1009,8 @@ mod tests {
             assert_eq!(foreign.work.pid, 4, "disk wait releases the same executor");
             epoch.park(foreign, Some(crate::run_queue::WaitState::OwnerEvent));
             let (request, result) = receive.recv_timeout(Duration::from_secs(2)).unwrap();
+            let prepared = original.read().signals.io.proc_view.elapsed();
+            assert!(prepared > Duration::ZERO);
             // No task/mm custody is retained during disk I/O. A shared-FD close
             // and guest argument overwrite cannot replace the accepted request.
             {
@@ -878,6 +1020,7 @@ mod tests {
                 assert!(p.exec_pending.as_ref().is_some_and(|r| !r.ready()));
             }
             assert!(epoch.take_checkpoint().is_none());
+            assert_eq!(original.read().signals.io.proc_view.elapsed(), prepared);
             if cancel {
                 epoch.stop();
                 let done = epoch.drain();
@@ -931,6 +1074,12 @@ mod tests {
                 assert_eq!(caller.work.pid, 1);
                 assert_eq!(caller.work.cpu.x(0), super::super::error(Errno(8)));
                 assert_eq!(caller.stats.syscalls, 1);
+                assert!(caller.stats.elapsed > prepared);
+                assert_eq!(
+                    caller.stats.elapsed,
+                    original.read().signals.io.proc_view.elapsed()
+                );
+                assert_eq!(caller.stats.elapsed, caller.stats.cpu_times[0]);
                 epoch.park(caller, None);
                 epoch.stop();
                 assert_eq!(epoch.drain().len(), 2);

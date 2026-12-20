@@ -1594,10 +1594,9 @@ impl<C: Cpu> Starter<C> {
                     if let Some(snapshot) = &work.syscalls {
                         snapshot.io_signals.finish_accounting(began,elapsed,index);
                     }
-                    stats.elapsed += elapsed;
+                    stats.account(index, elapsed);
                     stats.after = after;
                     stats.worker = index;
-                    stats.cpu_times[index] += elapsed;
                     stats.instructions += instructions;
                     stats.chunks += chunks;
                     stats.syscalls += syscalls;

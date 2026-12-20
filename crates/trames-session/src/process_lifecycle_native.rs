@@ -49,8 +49,7 @@ impl<C: Cpu> Lifecycle<C> {
                 .io
                 .cgroup()
                 .map(trames_vfs::CgroupTask::memory_scope);
-            let began = Instant::now();
-            p.signals.io.proc_view.begin_accounting(began, slot);
+            let execution = ExecutionTime::begin(p, slot);
             let _execution = job.domain.as_ref().expect("native mm").enter_scoped(slot);
             let control = p.signals.io.lifecycle().enter(&p.signals.io, job.work.pid);
             let a = crate::profile::native_arguments(&*job.work.cpu);
@@ -130,11 +129,7 @@ impl<C: Cpu> Lifecycle<C> {
             if let Some(cgroup) = p.signals.io.cgroup() {
                 cgroup.acknowledge();
             }
-            let elapsed = began.elapsed();
-            p.signals.io.finish_accounting(began, elapsed, slot);
-            job.stats.cpu_times[slot] += elapsed;
-            job.stats.elapsed += elapsed;
-            report.time[3] += elapsed;
+            report.time[3] += execution.finish(&mut job.stats);
             registry.metrics.worker_calls = registry.metrics.calls;
             job.stats
                 .native
