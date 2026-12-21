@@ -18,7 +18,7 @@ use trames_execution::{
     X86_64UserState,
 };
 use trames_kernel::signal::x86_64::{classify_exception, Exception};
-use trames_memory::{parallel::{MappingRead, View}, HardwareStorage, MemoryError};
+use trames_memory::{HardwareFault, HardwareStorage, MemoryError};
 pub const FEATURES: X86_64Features = X86_64Features;
 pub const NAMES: &str = "fpu tsc msr pae cx8 cmov mmx fxsr sse sse2 syscall nx lm";
 // Set once by the monitor, before any vCPU is started. Older monitors
@@ -30,9 +30,11 @@ fn avx() -> bool {
 pub(super) fn media_selectors(state: &X86_64UserState) -> (u64, u64) {
     (state.regs.r10, state.regs.r11)
 }
-pub(super) fn media_slot(view: &MappingRead<'_>, pc: u64) -> Result<bool, MemoryError> {
-    use trames_memory::CpuMemory;
-    trames_engine::x86_64_media_slot(pc, |at| view.fetch_u32(at))
+pub(super) fn media_slot(
+    pc: u64,
+    fetch: impl FnMut(u64) -> Result<u32, MemoryError>,
+) -> Result<bool, MemoryError> {
+    trames_engine::x86_64_media_slot(pc, fetch)
 }
 pub(super) fn initial_state(pc: u64, sp: u64) -> X86_64UserState {
     let mut state = X86_64UserState::for_exec(pc, sp);
@@ -220,7 +222,7 @@ fn canonical(address: u64) -> bool {
 impl User {
     pub(crate) fn execute(
         &mut self,
-        view: &mut View,
+        task: &HardwareFault<'_>,
         space: &Space,
         timer: &mut Timer,
     ) -> Result<SliceOutcome<X86_64Abi>, MemoryError> {
@@ -253,7 +255,7 @@ impl User {
         }
         let cpu = index();
         load_tls(cpu, state);
-        let outcome = self.resume(view, space, timer, saved);
+        let outcome = self.resume(task, space, timer, saved);
         // A segment load by the task can reset the hidden base even
         // when the selector value appears unchanged. Capture once on
         // return to Session, never for internal hardware page repairs.
@@ -267,7 +269,7 @@ impl User {
     }
     fn resume(
         &mut self,
-        view: &mut View,
+        task: &HardwareFault<'_>,
         space: &Space,
         timer: &mut Timer,
         saved: (u64, u64, u64, u64),
@@ -280,8 +282,13 @@ impl User {
             // YMM bank are disjoint and exclusively owned until return.
             unsafe { enter_user(&mut state.regs, state.fp.0.as_mut_ptr(), &mut trap, ymm) }
             if trap[0] == 6 && self.1 {
-                if let Some(call) = Self::media_call(state, view)? {
-                    (state.trap, state.error_code, state.fault_address, state.orig_rax) = saved;
+                if let Some(call) = Self::media_call(state, task)? {
+                    (
+                        state.trap,
+                        state.error_code,
+                        state.fault_address,
+                        state.orig_rax,
+                    ) = saved;
                     return Ok(call);
                 }
             }
@@ -327,7 +334,7 @@ impl User {
                     if address >= <X86_64Abi as trames_execution::GuestAbi>::ADDRESS_LIMIT {
                         return Err(MemoryError::Unmapped(address));
                     }
-                    space.fault(view, address, access)?;
+                    space.fault(task, address, access)?;
                     (
                         state.trap,
                         state.error_code,

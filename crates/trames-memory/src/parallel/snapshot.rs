@@ -1316,7 +1316,8 @@ mod tests {
                 // SAFETY: no running actors and the old slot must not export.
                 unsafe {
                     assert_eq!(
-                        read.admit_existing_hardware_pages(base, Access::Read, &mut extra),
+                        read.root
+                            .resolve_resident_prefix(base, Access::Read, &mut extra),
                         0
                     );
                     read.admit_hardware_page(

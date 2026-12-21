@@ -435,13 +435,18 @@ impl Memory {
                     return;
                 };
                 let page = original.frames[index].as_ref().unwrap();
-                if page.permissions.write
-                    && page.charge.write_ready()
-                    && page
-                        .backing
-                        .as_ref()
-                        .is_none_or(|b| !b.shared && b.private_current())
-                    && (page.bytes.shared().is_none() || Arc::strong_count(&page.bytes) != 1)
+                // Transfer a uniquely owned heap or mapped page without
+                // copying it even if read-only. A fork origin is immutable
+                // until actual write admission and joined withdrawal.
+                let unique = Arc::strong_count(&page.bytes) == 1;
+                let joined = page.permissions.write && page.charge.write_ready();
+                if page
+                    .backing
+                    .as_ref()
+                    .is_none_or(|b| !b.shared && b.private_current())
+                    && ((page.bytes.shared().is_none()
+                        && (unique || !page.charge.retains_contents()))
+                        || (joined && !unique))
                 {
                     original.frames[index]
                         .as_mut()

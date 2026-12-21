@@ -14,7 +14,7 @@ use core::{
 };
 use trames_engine::{CpuFault, SliceOutcome};
 use trames_execution::{Aarch64State as State, Features, Registers};
-use trames_memory::{parallel::{MappingRead, View}, Access, MemoryError};
+use trames_memory::{Access, HardwareFault, MemoryError};
 pub const FEATURES: Features = Features {
     hwcap: 3,
     hwcap2: 0,
@@ -23,9 +23,11 @@ pub const NAMES: &str = "fp asimd";
 pub(super) fn media_selectors(state: &State) -> (u64, u64) {
     (state.x(16), state.x(17))
 }
-pub(super) fn media_slot(view: &MappingRead<'_>, pc: u64) -> Result<bool, MemoryError> {
-    use trames_memory::CpuMemory;
-    Ok(view.fetch_u32(pc)? == trames_accel::native::INSTRUCTION)
+pub(super) fn media_slot(
+    pc: u64,
+    fetch: impl FnOnce(u64) -> Result<u32, MemoryError>,
+) -> Result<bool, MemoryError> {
+    Ok(fetch(pc)? == trames_accel::native::INSTRUCTION)
 }
 pub(super) fn initial_state(pc: u64, sp: u64) -> State {
     use trames_execution::ExecutionArchitecture;
@@ -203,7 +205,7 @@ pub(super) fn refresh(va: u64) {
 impl User {
     pub(crate) fn execute(
         &mut self,
-        view: &mut View,
+        task: &HardwareFault<'_>,
         space: &Space,
         timer: &mut Timer,
     ) -> Result<SliceOutcome, MemoryError> {
@@ -235,7 +237,7 @@ impl User {
                 }
             }
             if esr >> 26 == 0 && self.1 {
-                if let Some(call) = Self::media_call(&self.0, view)? {
+                if let Some(call) = Self::media_call(&self.0, task)? {
                     return Ok(call);
                 }
             }
@@ -264,7 +266,7 @@ impl User {
             // Pending faults return to the scheduler. Keep the shared fatal
             // report untouched even if a peer has already panicked.
             match esr & 63 {
-                4..=7 | 12..=15 if va < 1 << 48 => space.fault(view, va, access),
+                4..=7 | 12..=15 if va < 1 << 48 => space.fault(task, va, access),
                 33 => Err(MemoryError::Alignment(va)),
                 _ => Err(MemoryError::Unmapped(va)),
             }?;

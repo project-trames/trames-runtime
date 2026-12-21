@@ -381,7 +381,7 @@ impl MutablePage {
     }
     /// Return an already-exported live hardware storage handle without
     /// allocating, charging, loading, or mutating the page.
-    pub(super) fn existing_live_hardware(
+    pub(crate) fn existing_live_hardware(
         &self,
     ) -> Option<alloc::sync::Arc<dyn crate::HardwareStorage>> {
         let _regions = self.lock_regions(u64::MAX);
@@ -1305,7 +1305,7 @@ impl MutablePage {
         Ok(self.request_mask(mask(offset, len), address)?.into_bytes())
     }
     #[inline(always)]
-    pub(super) fn request_raw(
+    pub(crate) fn request_raw(
         &self,
         offset: usize,
         len: usize,

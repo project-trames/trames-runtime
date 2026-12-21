@@ -6,7 +6,7 @@ use super::*;
 /// Only this fault reader can request a nonblocking storage split.
 pub struct MappingRead<'a> {
     view: &'a View,
-    pub(super) root: crate::RootRead<'a>,
+    pub(crate) root: crate::RootRead<'a>,
 }
 impl core::ops::Deref for MappingRead<'_> {
     type Target = View;

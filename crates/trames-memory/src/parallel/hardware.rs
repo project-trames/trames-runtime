@@ -133,6 +133,21 @@ impl View {
                 .unregister(&active.actor);
         }
     }
+    fn fault_task(&self) -> HardwareFault<'_> {
+        HardwareFault {
+            mm: self.mm(),
+            actors: self.hardware_actors,
+            stack_limits: self.stack_limits.as_ref(),
+        }
+    }
+    /// End the previous guarded access before borrowing the task's mm.
+    /// Fault resolution and PTE installation require no software frame.
+    pub fn prepare_hardware_fault(&mut self) -> HardwareFault<'_> {
+        assert!(self.hardware_mode && self.operands.is_none());
+        self.refresh_mappings();
+        self.fault_task()
+    }
+
     /// A software fastmem grant must rearm its writable loans after a join.
     /// The hardware translation path has no use for this counter.
     pub fn fastmem_write_round(&self) -> u64 {
@@ -657,32 +672,31 @@ impl MappingRead<'_> {
         withdraw: impl FnOnce(u64),
     ) -> Result<HardwareAdmission, MemoryError> {
         assert!(self.hardware_mode);
-        Memory::end(address, 1)?;
-        let source = if self.operands.is_some() {
-            self.frame(address, access)
-                .map(HardwarePage::Materialized)?
-        } else {
-            self.original_hardware_page(&self.root, address, Some(access))?
-        };
-        if let HardwarePage::Resident(page) = source {
-            // SAFETY: hold the root loan and revoke all dormant aliases
-            // before the last old COW owner can disappear.
+        if self.operands.is_none() {
+            // Hosted callers still admit a particular projection. An
+            // earlier one must not bind a recycled slot in its successor.
+            if !self.mm().mappings.with(|index| {
+                index
+                    .as_ref()
+                    .is_some_and(|index| Arc::ptr_eq(index, self.snapshot.anonymous.index()))
+            }) {
+                return Err(MemoryError::InvalidRange);
+            }
+            // SAFETY: this reader and the caller own the leaf through
+            // publication and withdrawal. JIT keeps its operand adapter.
             return unsafe {
-                self.root.admit_resident(
-                    page,
+                self.root.resolve_fault(
+                    &self.fault_task(),
                     address,
                     access,
-                    self.hardware_actors,
                     allocate,
                     import,
-                    |base| {
-                        self.snapshot.anonymous.withdraw_cached(base);
-                        withdraw(base);
-                    },
+                    withdraw,
                 )
             };
         }
-        self.check_hardware_access(&source, address, access)?;
+        Memory::end(address, 1)?;
+        let source = HardwarePage::Materialized(self.frame(address, access)?);
         // SAFETY: the caller supplied the hardware admission contract.
         unsafe { self.export_admitted(source, address, access, allocate, import) }
     }
@@ -756,103 +770,5 @@ impl View {
                 .export_storage(page, charge, withdraw_code_proof, allocate, import)
         }?;
         source.admit(self, storage, access)
-    }
-}
-
-impl MappingRead<'_> {
-    /// Pin the already exported prefix of a hardware fault-around window.
-    /// One mapping loan excludes edits for the entire walk. The VMA, not
-    /// a per-address publication, bounds each run of anonymous storage.
-    /// Never allocate, charge, invoke a provider or resolve a COW/UFFD wait.
-    ///
-    /// # Safety
-    /// The caller serializes installation and finishes it inside this loan.
-    pub unsafe fn admit_existing_hardware_pages(
-        &self,
-        address: u64,
-        access: Access,
-        output: &mut [Option<(u64, HardwareAdmission)>],
-    ) -> usize {
-        if !self.hardware_mode
-            || access == Access::Write
-            || self.mm().userfaults_active()
-            || Memory::end(address, 1).is_err()
-        {
-            return 0;
-        }
-        let mut base = address & !(PAGE_SIZE - 1);
-        // Pinned and other explicit overrides take precedence even inside
-        // a run. Walk their ordered positions once for the whole interval.
-        let end = base
-            .saturating_add((output.len() as u64).saturating_mul(PAGE_SIZE))
-            .min(ADDRESS_LIMIT);
-        let Some(index_root) = self.mm().mappings.load() else {
-            return 0;
-        };
-        let mut overrides = index_root.pages.range(base..end).peekable();
-        let mut range: Option<crate::anonymous::Range> = None;
-        for (index, slot) in output.iter_mut().enumerate() {
-            if base >= ADDRESS_LIMIT {
-                return index;
-            }
-            let source = if let Some((_, &root)) = overrides.next_if(|(at, _)| **at == base) {
-                if !Arc::ptr_eq(&index_root, self.snapshot.anonymous.index()) {
-                    return index;
-                }
-                let Ok(private) = index_root.private_slot(root, base) else {
-                    return index;
-                };
-                if let Some(page) = private {
-                    if !page.charge().resident() {
-                        return index;
-                    }
-                    HardwarePage::Resident(page)
-                } else {
-                    let Some(frame) = self.snapshot.frames.get(root).filter(|f| f.base == base)
-                    else {
-                        return index;
-                    };
-                    if frame.error.is_some()
-                        || !frame.can_export()
-                        || (frame.bytes.source().is_some() && frame.bytes.loaded.get().is_none())
-                        || !frame.charge.resident()
-                    {
-                        return index;
-                    }
-                    HardwarePage::Materialized(frame)
-                }
-            } else {
-                if range.as_ref().is_none_or(|r| base >= r.end) {
-                    range = index_root.lookup(base);
-                }
-                let Some(page) = range
-                    .as_ref()
-                    .and_then(|r| crate::anonymous::Physical::existing(base, r))
-                else {
-                    return index;
-                };
-                HardwarePage::Resident(page)
-            };
-            if !source.permissions().allows(access) {
-                return index;
-            }
-            let storage = match &source {
-                HardwarePage::Materialized(frame) => frame
-                    .bytes
-                    .mutable()
-                    .or_else(|| frame.bytes.loaded.exported())
-                    .and_then(|page| page.existing_live_hardware()),
-                HardwarePage::Resident(page) => page.bytes.existing_live_hardware(),
-            };
-            let Some(storage) = storage else {
-                return index;
-            };
-            let Ok(admission) = source.admit(self, storage, access) else {
-                return index;
-            };
-            *slot = Some((base, admission));
-            base += PAGE_SIZE;
-        }
-        output.len()
     }
 }

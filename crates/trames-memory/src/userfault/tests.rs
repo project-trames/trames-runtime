@@ -42,6 +42,73 @@ fn pending(error: MemoryError) -> PageFault {
     fault
 }
 #[test]
+fn original_hardware_read_and_userfault_wait_observe_fill_unregister_and_close() {
+    let base = 0x10000;
+    let mut memory = memory();
+    memory
+        .protect(base, 4 * PAGE_SIZE, Permissions::RX)
+        .unwrap();
+    let file = memory.userfaultfd(false);
+    file.initialize().unwrap();
+    finish(&mut memory, file.register(base, 4 * PAGE_SIZE).unwrap());
+    memory.prepare_hardware().unwrap();
+    let request = |memory: &Memory, address| {
+        let mm = &memory.owner.mm;
+        let task = crate::HardwareFault::new(mm, None);
+        let root = mm.read_root().ok().unwrap();
+        // SAFETY: a userfault must be returned before any installation.
+        pending(
+            unsafe {
+                root.resolve_fault(
+                    &task,
+                    address,
+                    Access::Read,
+                    |_| unreachable!(),
+                    |_| unreachable!(),
+                    |_| unreachable!(),
+                )
+            }
+            .err()
+            .unwrap(),
+        )
+    };
+    let first = request(&memory, base + 5);
+    let second = request(&memory, base + PAGE_SIZE + 7);
+    let last = request(&memory, base + 2 * PAGE_SIZE + 11);
+    let fetch = |memory: &Memory| {
+        let mm = &memory.owner.mm;
+        let task = crate::HardwareFault::new(mm, None);
+        mm.read_root()
+            .ok()
+            .unwrap()
+            .fetch_instruction(&task, base + 8)
+    };
+    let fetch_wait = pending(fetch(&memory).unwrap_err());
+    assert_eq!(first.address, base + 5);
+    assert_eq!(fetch_wait.address, base + 8);
+    assert_eq!(memory.resident_bytes(), 0);
+    assert_eq!(file.read(128).unwrap().len(), 128);
+    finish(
+        &mut memory,
+        file.fill(base, Some(vec![23; PAGE_SIZE as usize]), false)
+            .unwrap(),
+    );
+    memory.prepare_hardware().unwrap();
+    assert_eq!(fetch(&memory).unwrap(), u32::from_le_bytes([23; 4]));
+    assert!(!first.wait.ready() && !fetch_wait.wait.ready());
+    file.wake(base, PAGE_SIZE).unwrap();
+    assert!(first.wait.ready() && fetch_wait.wait.ready());
+    finish(
+        &mut memory,
+        file.unregister(base + PAGE_SIZE, PAGE_SIZE).unwrap(),
+    );
+    assert!(second.wait.ready() && !last.wait.ready());
+    drop(file);
+    assert!(last.wait.ready());
+    assert!(memory.owner.parallel_cache.is_none());
+}
+
+#[test]
 fn original_views_copy_dontwake_and_zero_page_share_real_storage() {
     let mut memory = memory();
     let file = memory.userfaultfd(false);

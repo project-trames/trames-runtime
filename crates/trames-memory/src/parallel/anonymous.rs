@@ -347,11 +347,6 @@ impl Anonymous {
         }
         true
     }
-    pub(super) fn withdraw_cached(&self, base: u64) {
-        if let Some(shard) = self.pages.get(shard(base)) {
-            drop(shard.edit(|pages| pages.remove(&base)));
-        }
-    }
     #[cfg(test)]
     pub(super) fn cached(&self, address: u64) -> Option<Arc<Frame>> {
         self.pages
@@ -408,7 +403,27 @@ impl Anonymous {
     ) -> Arc<Frame> {
         let pages = self.pages.open(shard(base));
         if let Some(frame) = pages.inspect(|pages| pages.get(&base).cloned()) {
-            return frame;
+            if !frame.pending_fork()
+                || r.template.store.lookup(base).is_some_and(|resident| {
+                    resident.with_anonymous(|bytes, _| {
+                        frame
+                            .bytes
+                            .mutable()
+                            .is_some_and(|old| Arc::ptr_eq(old, bytes))
+                    })
+                })
+            {
+                return frame;
+            }
+            // A physical split may replace the allocation with no VMA
+            // change. Retire only this old loan; never evict its winner.
+            drop(pages.edit(|pages| {
+                if pages.get(&base).is_some_and(|old| Arc::ptr_eq(old, &frame)) {
+                    pages.remove(&base)
+                } else {
+                    None
+                }
+            }));
         }
         let resident = Self::resident(r, base, interpreter);
         // A kernel read may borrow a COW page. Its access scope keeps
@@ -463,6 +478,11 @@ impl Anonymous {
                 0
             },
         });
+        // Hardware-only uaccess already pins a borrowed fork origin in
+        // the access scope. It must not cache that loan by virtual address.
+        if interpreter.is_none() && frame.pending_fork() {
+            return frame;
+        }
         if let Some(winner) = pages.edit(|pages| {
             if let Some(winner) = pages.get(&base) {
                 return Some(winner.clone());

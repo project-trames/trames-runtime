@@ -146,8 +146,33 @@ struct FileSlot {
 // A short loan copies only the references needed to fault. Never call a
 // provider, acquire a charge lock or dispose of an owner under Readers.
 enum SlotSource {
-    Local(Option<Physical>, Option<Arc<dyn PageBacking>>),
+    Local(PhysicalSource, Option<Arc<dyn PageBacking>>),
     File(FileSlot),
+}
+pub(super) enum PhysicalSource {
+    Ready(Physical),
+    Immutable(Frozen),
+}
+pub(super) struct Frozen {
+    pub origin: Arc<PageBytes>,
+    pub charge: Arc<Charge>,
+    slot: usize,
+    base: u64,
+    permissions: Permissions,
+    code_revision: u64,
+}
+impl Frozen {
+    pub(super) fn resident(self, bytes: Arc<SharedPage>) -> Physical {
+        Physical {
+            base: self.base,
+            permissions: self.permissions,
+            bytes,
+            code_revision: self.code_revision,
+            owner: PhysicalOwner::Slot(self.slot, self.charge),
+            fork_shared: true,
+            can_split: false,
+        }
+    }
 }
 impl FileSlot {
     fn resolve(
@@ -1207,7 +1232,7 @@ impl Mappings {
                 })
             })
             .ok_or(MemoryError::InvalidRange)?;
-        Ok(Self::local_page(original))
+        Ok(original.map(Self::local_page))
     }
     pub(super) fn fault_slot(
         &self,
@@ -1216,6 +1241,18 @@ impl Mappings {
         address: u64,
         access: Option<Access>,
     ) -> Result<Option<Physical>, MemoryError> {
+        Ok(match self.resolve_slot(mm, slot, address, access)? {
+            Some(PhysicalSource::Ready(page)) => Some(page),
+            _ => None,
+        })
+    }
+    pub(super) fn resolve_slot(
+        &self,
+        mm: &Mm,
+        slot: usize,
+        address: u64,
+        access: Option<Access>,
+    ) -> Result<Option<PhysicalSource>, MemoryError> {
         let base = address & !(PAGE_SIZE - 1);
         let source = self
             .slots
@@ -1232,10 +1269,19 @@ impl Mappings {
                             fault: backing.file_fault(),
                         })
                     } else {
-                        SlotSource::Local(
-                            Physical::materialized(page, slot, base),
-                            page.backing.as_ref().map(|b| b.object.clone()),
-                        )
+                        let provider = page.backing.as_ref().map(|b| b.object.clone());
+                        let source = match Physical::materialized(page, slot, base) {
+                            Some(page) => PhysicalSource::Ready(page),
+                            None => PhysicalSource::Immutable(Frozen {
+                                origin: page.bytes.clone(),
+                                charge: page.charge.clone(),
+                                permissions: page.permissions,
+                                code_revision: page.instruction_revision,
+                                slot,
+                                base,
+                            }),
+                        };
+                        SlotSource::Local(source, provider)
                     }
                 })
             })
@@ -1246,38 +1292,58 @@ impl Mappings {
             }
             Ok(())
         };
-        let (original, provider) = match source {
-            SlotSource::Local(resident, provider) => (resident, provider),
+        // Even a detached MAP_PRIVATE page can be beyond EOF. Do these
+        // checks before touching physical storage or paying a COW charge.
+        let check = |permissions, provider: Option<&Arc<dyn PageBacking>>| {
+            allow(permissions)?;
+            if let Some(provider) = provider {
+                provider.check(base).map_err(|e| e.at_access(address))?;
+            }
+            if let Some(access) = access {
+                mm.check_userfault(address, access)?;
+            }
+            Ok::<_, MemoryError>(())
+        };
+        let page = match source {
+            SlotSource::Local(PhysicalSource::Ready(resident), provider) => {
+                check(resident.permissions, provider.as_ref())?;
+                let mut page = Self::local_page(resident);
+                page.can_split = access == Some(Access::Write) && page.fork_shared;
+                page
+            }
             SlotSource::File(file) => {
                 allow(file.permissions)?;
-                return file.resolve(self, mm, slot, address, access);
+                return file
+                    .resolve(self, mm, slot, address, access)
+                    .map(|page| page.map(PhysicalSource::Ready));
+            }
+            SlotSource::Local(PhysicalSource::Immutable(frozen), provider) => {
+                check(frozen.permissions, provider.as_ref())?;
+                // A borrowed immutable origin can never become writable
+                // in place, including if the last sibling has just left.
+                if access == Some(Access::Write) {
+                    frozen
+                        .charge
+                        .ensure_write()
+                        .map_err(|e| e.at_access(address))?;
+                    return Err(mm.request_fork_write(address, &frozen.charge));
+                }
+                let Some(bytes) = frozen.charge.frozen_page(&frozen.origin) else {
+                    return Ok(Some(PhysicalSource::Immutable(frozen)));
+                };
+                frozen.resident(bytes)
             }
         };
-        let Some(mut page) = Self::local_page(original) else {
-            return Ok(None);
-        };
-        allow(page.permissions)?;
-        // A detached MAP_PRIVATE page has its own bytes, but can still
-        // be beyond the end of the file after truncation.
-        if let Some(provider) = provider {
-            provider.check(base).map_err(|e| e.at_access(address))?;
-        }
-        if let Some(access) = access {
-            mm.check_userfault(address, access)?;
-        }
-        page.can_split = access == Some(Access::Write) && page.fork_shared;
-        Ok(Some(page))
+        Ok(Some(PhysicalSource::Ready(page)))
     }
-    fn local_page(resident: Option<Physical>) -> Option<Physical> {
-        let mut page = resident?;
-        // An installed split already owns the bytes even if the last
-        // sibling has since released the pre-split PageBytes. Inspect
-        // the charge only after dropping the slot loan.
+    fn local_page(mut page: Physical) -> Physical {
+        // The last sibling may release its pre-split bytes after the
+        // winner has been published. Inspect only outside the slot loan.
         if let Some((crate::residency::WriteSource::Split, bytes)) = page.charge().written() {
             page.bytes = bytes;
             page.fork_shared = false;
         }
-        Some(page)
+        page
     }
     pub(super) fn resolve_sparse<T>(
         &self,

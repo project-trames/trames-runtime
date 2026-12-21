@@ -343,6 +343,9 @@ enum Link {
     None,
     Native(Arc<crate::cgroup_memory::NativeCharge>, usize),
     Fork(Arc<Resolution>),
+    // An immutable fork origin cannot become a writable SharedPage. Keep
+    // its actual read-only export only for this exact original allocation.
+    Frozen(alloc::sync::Weak<PageBytes>, Arc<SharedPage>),
     // Virtual addresses are aligned. Preserve MAP_PRIVATE in the low bit.
     Cache(CacheLink),
 }
@@ -355,7 +358,7 @@ impl Link {
         }
     }
     fn take_fork(&mut self) -> Self {
-        if matches!(self, Self::Fork(_)) {
+        if matches!(self, Self::Fork(_) | Self::Frozen(..)) {
             core::mem::take(self)
         } else {
             Self::None
@@ -423,6 +426,35 @@ impl Charge {
         // may already have isolated the child's physical bytes at fork.
         self.ownership
             .read(|o| matches!(&o.link, Link::Fork(decision) if decision.get().is_none()))
+    }
+    pub(super) fn frozen_page(&self, origin: &Arc<PageBytes>) -> Option<Arc<SharedPage>> {
+        self.ownership.read(|owner| match &owner.link {
+            Link::Frozen(bytes, page) if bytes.as_ptr() == Arc::as_ptr(origin) => {
+                Some(page.clone())
+            }
+            _ => None,
+        })
+    }
+    // No allocator, provider or hardware destructor may run under the
+    // ownership lock. Losing proposals are released after publication.
+    pub(super) fn publish_frozen(
+        &self,
+        origin: &Arc<PageBytes>,
+        candidate: Arc<SharedPage>,
+    ) -> Result<Arc<SharedPage>, MemoryError> {
+        let (winner, retired) = self.ownership.edit(|owner| {
+            match &owner.link {
+                Link::Frozen(bytes, page) if bytes.as_ptr() == Arc::as_ptr(origin) => {
+                    return Ok((page.clone(), Link::None))
+                }
+                Link::None | Link::Frozen(..) => {}
+                _ => return Err(MemoryError::InvalidRange),
+            }
+            let next = Link::Frozen(Arc::downgrade(origin), candidate.clone());
+            Ok((candidate.clone(), core::mem::replace(&mut owner.link, next)))
+        })?;
+        drop(retired);
+        Ok(winner)
     }
     pub(super) fn finish_joined_fork(&self) {
         drop(self.ownership.edit(|o| o.link.take_fork()));
@@ -517,7 +549,7 @@ impl Charge {
                     written: None,
                     physical: owner.physical.clone(),
                     link: match &owner.link {
-                        Link::Fork(_) => Link::None,
+                        Link::Fork(_) | Link::Frozen(..) => Link::None,
                         link => link.clone(),
                     },
                 }

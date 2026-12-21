@@ -16,7 +16,7 @@ use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use trames_engine::{Cpu, DecodeStats, SliceControl};
 use trames_memory::{
     parallel::{Registry, View},
-    Memory, MemoryError,
+    HardwareFault, Memory, MemoryError,
 };
 
 use super::{session::deadline_ticks, time};
@@ -166,18 +166,19 @@ pub struct Engine {
 }
 
 impl User {
-    fn enter(&mut self, view: &mut View, engine: &mut Engine) -> Result<SliceOutcome, MemoryError> {
+    fn enter(
+        &mut self,
+        task: &HardwareFault<'_>,
+        engine: &mut Engine,
+    ) -> Result<SliceOutcome, MemoryError> {
         if !engine
             .active
             .as_ref()
-            .is_some_and(|a| a.matches(view.mm(), &engine.resident))
+            .is_some_and(|a| a.matches(task.mm(), &engine.resident))
         {
             engine.active = None;
-            // End any transient kernel access scope before entering user
-            // code. Installing the hardware root only borrows the mm.
-            view.refresh_mappings();
             engine.active = Some(Active::install(
-                view.mm(),
+                task.mm(),
                 self.0.program_counter(),
                 &mut engine.resident,
             )?);
@@ -188,25 +189,23 @@ impl User {
         let space = engine.active.as_ref().unwrap().space();
         if !engine.resident.try_publish() {
             let pc = self.0.program_counter();
-            space.publish_explicit(view.mm(), pc)?;
+            space.publish_explicit(task.mm(), pc)?;
         }
         session::entered();
-        self.execute(view, space, &mut engine.timer)
+        self.execute(task, space, &mut engine.timer)
     }
     // The original Session checks the complete executable stub before
     // resolving authority. Consume the trap before changing signal state.
     pub(crate) fn media_call(
         state: &State,
-        view: &mut View,
+        task: &HardwareFault<'_>,
     ) -> Result<Option<SliceOutcome>, MemoryError> {
         let (module, function) = arch::media_selectors(state);
         let pc = state.program_counter();
-        if module == trames_vulkan::PROFILE
-            && function == 1
-            && view
-                .try_with_mapping_read(|read| arch::media_slot(read, pc))
-                .map_err(|wait| wait.fault(pc))??
-        {
+        if module == trames_vulkan::PROFILE && function == 1 && {
+            let read = task.mm().read_root().map_err(|wait| wait.fault(pc))?;
+            arch::media_slot(pc, |at| read.fetch_instruction(task, at))?
+        } {
             return Ok(Some(SliceOutcome::NativeCall {
                 instructions: 0,
                 pc,
@@ -396,7 +395,9 @@ impl User {
             engine.active = None;
             return SliceOutcome::Yield { instructions: 0 };
         }
-        let result = self.enter(view, engine);
+        // End the guarded kernel scope before user entry. The ISA loop
+        // receives only the mm and this task's fault policy.
+        let result = self.enter(&view.prepare_hardware_fault(), engine);
         session::leave_exec_state();
         #[cfg(session_register_probe)]
         if matches!(

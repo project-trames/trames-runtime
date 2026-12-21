@@ -21,6 +21,27 @@ pub(super) enum HardwareActors {
     Multiple,
 }
 
+/// Per-task stack policy and the hardware execution epoch. This borrows
+/// the original mm; it carries no mapping index or translation cache.
+pub struct HardwareFault<'a> {
+    pub(super) mm: &'a Mm,
+    pub(super) stack_limits: Option<&'a Arc<regions::MemoryPolicy>>,
+    pub(super) actors: HardwareActors,
+}
+impl<'a> HardwareFault<'a> {
+    /// An unverified actor can fault normally but cannot claim sole custody.
+    pub fn new(mm: &'a Mm, stack_limits: Option<&'a Arc<regions::MemoryPolicy>>) -> Self {
+        Self {
+            mm,
+            stack_limits,
+            actors: HardwareActors::Unverified,
+        }
+    }
+    pub fn mm(&self) -> &'a Mm {
+        self.mm
+    }
+}
+
 impl Charge {
     pub(super) fn admit_access(&self, access: Access) -> Result<(), MemoryError> {
         if access == Access::Write {
@@ -263,6 +284,111 @@ impl RootRead<'_> {
         })
         .unwrap_or(Ok(None))
     }
+    fn reached(
+        &self,
+        task: &HardwareFault<'_>,
+        address: u64,
+        access: Access,
+    ) -> Result<crate::anonymous::PhysicalSource, MemoryError> {
+        use crate::anonymous::{FaultPage, PhysicalSource};
+        if !core::ptr::eq(task.mm, self.mm()) {
+            return Err(MemoryError::InvalidRange);
+        }
+        match self.fault_page(address, Some(access))? {
+            Some(FaultPage::Sparse(page)) => Ok(PhysicalSource::Ready(page)),
+            Some(FaultPage::Explicit(slot, index)) => index
+                .resolve_slot(self.mm(), slot, address, Some(access))?
+                .ok_or(MemoryError::InvalidRange),
+            None => Err(match task.stack_limits {
+                Some(limits) => self.mm().stack_fault(address, limits),
+                None => MemoryError::Unmapped(address),
+            }),
+        }
+    }
+
+    /// Inspect a reached executable word under one mapping loan. This is
+    /// used for emulated instruction traps; an execute-only PTE suffices.
+    /// The caller retains the root while matching the entire instruction.
+    pub fn fetch_instruction(
+        &self,
+        task: &HardwareFault<'_>,
+        address: u64,
+    ) -> Result<u32, MemoryError> {
+        use crate::anonymous::PhysicalSource;
+        if !address.is_multiple_of(4) {
+            return Err(MemoryError::Alignment(address));
+        }
+        Memory::end(address, 4)?;
+        let offset = (address % PAGE_SIZE) as usize;
+        let mut word = [0; 4];
+        match self.reached(task, address, Access::Execute)? {
+            PhysicalSource::Ready(page) => {
+                if page
+                    .provider()
+                    .is_some_and(|(_, provider, _)| provider.charge_reads())
+                {
+                    page.charge().ensure()?;
+                } else {
+                    page.charge().read_anonymous()?;
+                }
+                page.bytes
+                    .request_raw(offset, 4, address)?
+                    .read_into(offset, &mut word);
+            }
+            PhysicalSource::Immutable(frozen) => {
+                frozen.charge.read_anonymous()?;
+                word.copy_from_slice(&frozen.origin[offset..offset + 4]);
+            }
+        }
+        Ok(u32::from_le_bytes(word))
+    }
+
+    /// Resolve the actual byte and install its authorized physical storage.
+    /// Neither a software projection nor a table lock is required to fault.
+    ///
+    /// # Safety
+    /// Keep this reader through PTE installation on the faulting CPU.
+    /// The actor set must cover the same mm through withdrawal. Revoke old
+    /// dormant aliases synchronously on split. Allocation and import obey
+    /// SharedPage::export_hardware_with_mapping and stay live with the PTE.
+    pub unsafe fn resolve_fault(
+        &self,
+        task: &HardwareFault<'_>,
+        address: u64,
+        access: Access,
+        mut allocate: impl FnMut(Option<&[u8]>) -> Result<Arc<dyn HardwareStorage>, MemoryError>,
+        import: impl FnOnce(SharedMapping) -> Result<Arc<dyn HardwareStorage>, MemoryError>,
+        withdraw: impl FnOnce(u64),
+    ) -> Result<HardwareAdmission, MemoryError> {
+        use crate::anonymous::PhysicalSource;
+        Memory::end(address, 1)?;
+        let page = match self.reached(task, address, access)? {
+            PhysicalSource::Ready(page) => page,
+            PhysicalSource::Immutable(frozen) => {
+                // Copy this immutable origin directly to the final allocation,
+                // without a second staging buffer or a speculative COW.
+                frozen.charge.ensure().map_err(|e| e.at_access(address))?;
+                let owner = allocate(Some(&frozen.origin[..]))?;
+                let bytes = crate::fork::try_arc(SharedPage::from_hardware(owner))?;
+                let winner = frozen.charge.publish_frozen(&frozen.origin, bytes)?;
+                frozen.resident(winner)
+            }
+        };
+        // SAFETY: this read and the caller cover both the actual fault
+        // and installation; no borrowed page escapes into a wait.
+        unsafe {
+            self.admit_resident(
+                page,
+                address,
+                access,
+                task.actors,
+                allocate,
+                import,
+                withdraw,
+            )
+        }
+    }
+
     /// Install a resident directly from its original mapping.
     /// No software frame is created or retained for this fault.
     ///
@@ -704,5 +830,79 @@ impl Memory {
                 .instruction_revision = self.owner.code_revision;
         }
         Ok(())
+    }
+}
+
+impl RootRead<'_> {
+    /// Pin the already exported prefix of a hardware fault-around window.
+    /// One original mapping loan excludes edits for this entire walk.
+    /// Each anonymous run ends at its VMA boundary or an explicit slot.
+    /// Never allocate, charge, invoke a provider or resolve a COW/UFFD wait.
+    ///
+    /// # Safety
+    /// The caller serializes installation and finishes it inside this loan.
+    pub unsafe fn resolve_resident_prefix(
+        &self,
+        address: u64,
+        access: Access,
+        output: &mut [Option<(u64, HardwareAdmission)>],
+    ) -> usize {
+        if access == Access::Write
+            || self.mm().userfaults_active()
+            || Memory::end(address, 1).is_err()
+        {
+            return 0;
+        }
+        let mut base = address & !(PAGE_SIZE - 1);
+        // Pinned and other explicit overrides take precedence even inside
+        // a run. Walk their ordered positions once for the whole interval.
+        let end = base
+            .saturating_add((output.len() as u64).saturating_mul(PAGE_SIZE))
+            .min(ADDRESS_LIMIT);
+        let Some(index_root) = self.mm().mappings.load() else {
+            return 0;
+        };
+        let mut overrides = index_root.pages.range(base..end).peekable();
+        let mut range: Option<crate::anonymous::Range> = None;
+        for (index, slot) in output.iter_mut().enumerate() {
+            if base >= ADDRESS_LIMIT {
+                return index;
+            }
+            let source = if let Some((_, &root)) = overrides.next_if(|(at, _)| **at == base) {
+                // A direct page has no external permission or EOF
+                // check. Stop before a provider, even if the resource
+                // happened to be resident during an earlier fault.
+                let Ok(Some(page)) = index_root.private_slot(root, base) else {
+                    return index;
+                };
+                if !page.charge().resident() {
+                    return index;
+                }
+                page
+            } else {
+                if range.as_ref().is_none_or(|r| base >= r.end) {
+                    range = index_root.lookup(base);
+                }
+                let Some(page) = range
+                    .as_ref()
+                    .and_then(|r| crate::anonymous::Physical::existing(base, r))
+                else {
+                    return index;
+                };
+                page
+            };
+            if !source.permissions.allows(access) {
+                return index;
+            }
+            let Some(storage) = source.bytes.existing_live_hardware() else {
+                return index;
+            };
+            let Ok(admission) = source.admit(self.mm(), storage, access) else {
+                return index;
+            };
+            *slot = Some((base, admission));
+            base += PAGE_SIZE;
+        }
+        output.len()
     }
 }

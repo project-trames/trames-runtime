@@ -31,7 +31,9 @@ pub use fault_accounting::{FaultCounts, FaultScope};
 mod page_fault_tests;
 pub use page_fault::{PageFault, PageWait};
 mod hardware;
-pub use hardware::{HardwareAdmission, HardwarePageInfo, HardwarePublication, HardwareWriteFrame};
+pub use hardware::{
+    HardwareAdmission, HardwareFault, HardwarePageInfo, HardwarePublication, HardwareWriteFrame,
+};
 pub use trames_execution::memory::revocation::HardwareMappingReset;
 #[cfg(not(target_os = "none"))]
 mod hardware_tlb;

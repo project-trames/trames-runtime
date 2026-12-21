@@ -19,9 +19,8 @@ use core::{
 pub(super) use residency::Resident;
 use residency::{Link, Pin};
 use trames_memory::{
-    parallel::{MappingRead, View},
-    Access, ExecutionState, HardwareAdmission, HardwarePublication, HardwareStorage, HardwareUsers,
-    HardwareWrites, MappingWithdrawal, MemoryError, Mm, PageWait, RootRead,
+    Access, ExecutionState, HardwareAdmission, HardwareFault, HardwarePublication, HardwareStorage,
+    HardwareUsers, HardwareWrites, MappingWithdrawal, MemoryError, Mm, PageWait, RootRead,
 };
 #[cfg(session_write_probe)]
 use trames_shared::state::Slot;
@@ -96,20 +95,21 @@ impl Space {
 
     pub(crate) fn fault(
         &self,
-        view: &mut View,
+        task: &HardwareFault<'_>,
         va: u64,
         access: Access,
     ) -> Result<(), MemoryError> {
         if va >= arch::USER_END {
             return Err(MemoryError::InvalidRange);
         }
-        view.try_with_mapping_read(|read| self.install_fault(read, va, access))
-            .map_err(|wait| wait.fault(va))?
+        let root = task.mm().read_root().map_err(|wait| wait.fault(va))?;
+        self.install_fault(&root, task, va, access)
     }
 
     fn install_fault(
         &self,
-        view: &MappingRead<'_>,
+        root: &RootRead<'_>,
+        task: &HardwareFault<'_>,
         va: u64,
         access: Access,
     ) -> Result<(), MemoryError> {
@@ -120,7 +120,7 @@ impl Space {
         // SAFETY: a physical COW split has exclusive mm custody in
         // this callback. Withdraw even if the later PTE install must park.
         let grant = unsafe {
-            view.admit_hardware_page(va, access, Page::export, Page::import, |base| {
+            root.resolve_fault(task, va, access, Page::export, Page::import, |base| {
                 let mut slot = self.tables.try_write().expect("exclusive COW");
                 replaced = slot.as_mut().expect("active root").clear_fork(base);
                 #[cfg(session_write_probe)]
@@ -149,9 +149,7 @@ impl Space {
         } else {
             let count = FAULT_AROUND.min(((leaf_end - next) / 4096) as usize);
             // SAFETY: this same mapping reader covers leaf publication.
-            unsafe {
-                view.admit_existing_hardware_pages(next, prefault_access, &mut extras[..count])
-            }
+            unsafe { root.resolve_resident_prefix(next, prefault_access, &mut extras[..count]) }
         };
         let mut prepared;
         let mut slot = self.tables.write_or_wait().map_err(busy(va))?;
