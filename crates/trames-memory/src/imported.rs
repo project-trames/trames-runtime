@@ -348,6 +348,100 @@ mod tests {
         assert!(registry.metrics.backing_page_checks > before);
     }
     #[test]
+    fn private_cow_cannot_grant_writes_to_the_imported_allocation() {
+        let revision = Arc::new(core::sync::atomic::AtomicU64::new(0));
+        let mapping =
+            mapping(Arc::new(AtomicUsize::new(0))).with_external_revision(revision.clone());
+        let mut memory = Memory::default();
+        let objects = Memory::imported_pages(PAGE_SIZE, &mapping).unwrap();
+        memory
+            .map_backed(0x10000, objects, false, Permissions::RW, false)
+            .unwrap();
+        memory.map(0x20000, PAGE_SIZE, Permissions::RW).unwrap();
+        memory.import_mapping(0x20000, PAGE_SIZE, mapping).unwrap();
+        memory.write(0x10000, &[31]).unwrap();
+        let start = revision.load(Ordering::Relaxed);
+        let mut registry = crate::parallel::Registry::default();
+        registry.use_hardware();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        let mut bytes = [0; 8];
+        let held = view.exclusive_read(0x20000, &mut bytes).unwrap();
+        let token = view.hardware_write_frame(0x10000).unwrap();
+        let publication = token.needs_publication();
+        view.mark_hardware_frame_write(token).unwrap();
+        assert_eq!(revision.load(Ordering::Relaxed), start);
+        assert!(!publication);
+        view.write_array(0x10000, [52]).unwrap();
+        assert_eq!(revision.load(Ordering::Relaxed), start);
+        assert!(view.exclusive_write(0x20000, &bytes, Some(held)).unwrap());
+        drop(view);
+        memory.commit_parallel().unwrap();
+        assert_eq!(memory.read_array::<1>(0x10000).unwrap(), [52]);
+        assert_eq!(memory.read_array::<1>(0x20000).unwrap(), [0]);
+    }
+
+    #[test]
+    fn changing_execute_permission_rejects_stale_allocation_and_code_batches() {
+        for tracked in [false, true] {
+            let revision = Arc::new(core::sync::atomic::AtomicU64::new(0));
+            let mapping =
+                mapping(Arc::new(AtomicUsize::new(0))).with_external_revision(revision.clone());
+            let mut memory = Memory::default();
+            let base = 0x10000;
+            memory.map(base, PAGE_SIZE, Permissions::RW).unwrap();
+            memory.import_mapping(base, PAGE_SIZE, mapping).unwrap();
+            memory.write(base, &[7]).unwrap();
+            let mut registry = crate::parallel::Registry::default();
+            registry.use_hardware();
+            let mut writes = if tracked {
+                crate::HardwareWrites::with_dirty_tracking()
+            } else {
+                crate::HardwareWrites::default()
+            };
+            let mut view = memory.parallel_view(&mut registry).unwrap();
+            view.enable_hardware();
+            writes.replace(base, Some(view.hardware_write_frame(base).unwrap()));
+            writes.publish(&view).unwrap();
+            drop(view);
+            memory.commit_parallel().unwrap();
+            for execute in [true, false] {
+                memory
+                    .protect(
+                        base,
+                        PAGE_SIZE,
+                        Permissions {
+                            execute,
+                            ..Permissions::RW
+                        },
+                    )
+                    .unwrap();
+                let mut view = memory.parallel_view(&mut registry).unwrap();
+                view.enable_hardware();
+                let old = revision.load(Ordering::Relaxed);
+                let code = view.instruction_page_identity(base);
+                if execute {
+                    assert!(code.is_ok());
+                }
+                assert_eq!(writes.publish(&view), Err(MemoryError::InvalidRange));
+                assert_eq!(revision.load(Ordering::Relaxed), old);
+                assert_eq!(view.instruction_page_identity(base), code);
+                writes.replace(base, Some(view.hardware_write_frame(base).unwrap()));
+                writes.publish(&view).unwrap();
+                if execute {
+                    assert_ne!(view.instruction_page_identity(base), code);
+                } else {
+                    assert_eq!(revision.load(Ordering::Relaxed), old + 1);
+                }
+                drop(view);
+                memory.commit_parallel().unwrap();
+            }
+            writes.remove_range(base..base + PAGE_SIZE);
+            memory.unmap(base, PAGE_SIZE).unwrap();
+        }
+    }
+
+    #[test]
     fn hardware_data_publication_uses_one_allocation_epoch_and_preserves_reservations() {
         let revision = Arc::new(core::sync::atomic::AtomicU64::new(0));
         let mapping =
@@ -373,7 +467,7 @@ mod tests {
         assert!(Arc::ptr_eq(alias.publication_epoch().unwrap(), &revision));
         let mut bytes = [0; 8];
         let reservation = view.exclusive_read(0x20000, &mut bytes).unwrap();
-        view.mark_hardware_frame_write(first).unwrap();
+        view.mark_hardware_frame_write(first.clone()).unwrap();
         assert_eq!(revision.load(Ordering::Relaxed), 1);
         assert!(!view
             .exclusive_write(0x20000, &bytes, Some(reservation))
@@ -399,6 +493,13 @@ mod tests {
         assert!(code.publication_epoch().is_none());
         assert!(code.publication_word().is_some());
         let before = view.instruction_page_identity(0x10000).unwrap();
+        let current_epoch = revision.load(Ordering::Relaxed);
+        assert_eq!(
+            view.mark_hardware_frame_write(first),
+            Err(MemoryError::InvalidRange)
+        );
+        assert_eq!(revision.load(Ordering::Relaxed), current_epoch);
+        assert_eq!(view.instruction_page_identity(0x10000).unwrap(), before);
         view.mark_hardware_frame_write(code).unwrap();
         assert_ne!(view.instruction_page_identity(0x10000).unwrap(), before);
     }

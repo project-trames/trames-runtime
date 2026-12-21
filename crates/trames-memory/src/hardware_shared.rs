@@ -555,6 +555,7 @@ mod tests {
         bytes: Arc<SharedPage>,
         identity: u64,
         published: AtomicUsize,
+        grants: AtomicUsize,
         fail: core::sync::atomic::AtomicBool,
     }
     impl PublishedPage {
@@ -563,6 +564,7 @@ mod tests {
                 bytes: Arc::new(SharedPage::new([0; PAGE_SIZE as usize])),
                 identity: crate::new_backing_identity(),
                 published: AtomicUsize::new(0),
+                grants: AtomicUsize::new(0),
                 fail: Default::default(),
             })
         }
@@ -572,6 +574,7 @@ mod tests {
             Some(self.bytes.clone())
         }
         fn hardware_writer_versions(&self) -> bool {
+            self.grants.fetch_add(1, Ordering::Relaxed);
             true
         }
         fn parallel_key(&self) -> Option<(u64, u64)> {
@@ -658,7 +661,7 @@ mod tests {
             let va = i * PAGE_SIZE;
             view.write_array(va, [7]).unwrap();
             let token = view.hardware_write_frame(va).unwrap();
-            assert!(token.writers.is_some());
+            assert!(token.writers().is_some());
             writes.replace(va, Some(token));
         }
         writes.publish(&view).unwrap();
@@ -680,7 +683,7 @@ mod tests {
             writes.publish(&view).unwrap();
             drop(view);
             drop(writes);
-            let _file = memory.userfaultfd(true);
+            drop(memory.owner.parallel_cache.take().unwrap());
             let apply = |m: &mut crate::Memory| match op {
                 0 => m.unmap(PAGE_SIZE, PAGE_SIZE),
                 1 => m.protect(PAGE_SIZE, PAGE_SIZE, Permissions::R),
@@ -735,7 +738,7 @@ mod tests {
         writes.publish(&v).unwrap();
         drop(v);
         drop(writes);
-        let _file = m.userfaultfd(true);
+        drop(m.owner.parallel_cache.take().unwrap());
         let count = || {
             [
                 a.published.load(Ordering::Relaxed),
@@ -768,7 +771,7 @@ mod tests {
             assert_eq!(pages[n - 1].bytes.dirty.load(Ordering::Relaxed), 2);
             drop(view);
             drop(writes);
-            let _file = memory.userfaultfd(true);
+            drop(memory.owner.parallel_cache.take().unwrap());
             assert!(memory.parallel_view(&mut registry).is_none());
             pages[n - 1].fail.store(true, Ordering::Relaxed);
             assert_eq!(
@@ -810,7 +813,7 @@ mod tests {
                 }
                 drop(writes);
                 drop(view);
-                let _file = memory.userfaultfd(true);
+                drop(memory.owner.parallel_cache.take().unwrap());
                 assert!(memory.owner.parallel_cache.is_none());
                 let failed = n / 2;
                 pages[failed].fail.store(true, Ordering::Relaxed);
@@ -895,7 +898,7 @@ mod tests {
             .0
             .lock()
             .extend([addresses[0], addresses[1], addresses[3]]);
-        let _file = memory.userfaultfd(true);
+        drop(memory.owner.parallel_cache.take().unwrap());
         assert!(memory.owner.parallel_cache.is_none());
         pages[2].fail.store(true, Ordering::Relaxed);
         assert_eq!(
@@ -965,9 +968,9 @@ mod tests {
                 view.mm().mark_private_writes();
             }
             drop(view);
-            // Opening a userfault descriptor discards execution caches.
-            // The ordinary mm, its canonical RAM and the dirty obligation live on.
-            let _file = memory.userfaultfd(true);
+            // Discard the last execution cache while the original mm, its
+            // canonical RAM and its dirty obligation live on.
+            drop(memory.owner.parallel_cache.take().unwrap());
             assert!(memory.owner.parallel_cache.is_none());
             memory.commit_parallel().unwrap();
             assert_eq!(memory.revision(), before.wrapping_add(1));
@@ -1310,7 +1313,7 @@ mod tests {
         .unwrap();
         let view = writer_view(&mut a, &mut registry);
         let token = view.hardware_write_frame(0x1000).unwrap();
-        assert!(token.writers.is_none());
+        assert!(token.writers().is_none());
         let mut code = HardwareWrites::with_dirty_tracking();
         let entry = code.tracked_entry();
         code.replace(0x1000, Some(token));
@@ -1425,7 +1428,7 @@ mod tests {
         let mut view = writer_view(&mut memory, &mut registry);
         let mut writes = HardwareWrites::default();
         let token = view.hardware_write_frame(0x1000).unwrap();
-        assert!(token.writers.is_some());
+        assert!(token.writers().is_some());
         let start = first.bytes.revision();
         let untouched = second.bytes.revision();
         let before = first.published.load(Ordering::Relaxed);
@@ -1516,6 +1519,125 @@ mod tests {
         assert_eq!(page.bytes.revision(), start + 201);
         left.commit_parallel().unwrap();
         assert_eq!(page.published.load(Ordering::Relaxed), before + 3);
+    }
+
+    #[test]
+    fn replacing_an_alias_of_the_same_physical_page_rejects_the_old_grant() {
+        use crate::{Memory, MemoryError, Permissions};
+        let provider = PublishedPage::new();
+        let mut memory = Memory::default();
+        let mut registry = crate::parallel::Registry::default();
+        registry.use_hardware();
+        let mut bind = |memory: &mut Memory| {
+            memory
+                .map_backed(0x1000, vec![provider.clone()], true, Permissions::RW, false)
+                .unwrap();
+            memory.write(0x1000, &[37]).unwrap();
+            let mut view = memory.parallel_view(&mut registry).unwrap();
+            view.enable_hardware();
+            let grant = view.hardware_write_frame(0x1000).unwrap();
+            (view, grant)
+        };
+        let (first, old) = bind(&mut memory);
+        drop(first);
+        memory.commit_parallel().unwrap();
+        memory.unmap(0x1000, PAGE_SIZE).unwrap();
+        let (second, current) = bind(&mut memory);
+        assert_eq!(
+            (old.vm, old.base, old.root, old.storage),
+            (current.vm, current.base, current.root, current.storage)
+        );
+        assert_eq!(
+            second.arm_hardware_write(&old, false),
+            Err(MemoryError::InvalidRange)
+        );
+        assert_eq!(
+            second.mark_hardware_frame_write(old),
+            Err(MemoryError::InvalidRange)
+        );
+        second.arm_hardware_write(&current, false).unwrap();
+        second.mark_hardware_frame_write(current).unwrap();
+        drop(second);
+        memory.commit_parallel().unwrap();
+    }
+
+    #[test]
+    fn replacing_a_mapping_retires_the_batched_writer_even_with_identical_bytes() {
+        use crate::{MemoryError, Permissions};
+        for total in [1, 12, 130] {
+            let pages: Vec<_> = (0..total).map(|_| PublishedPage::new()).collect();
+            let mut registry = Default::default();
+            let (mut memory, mut writes) = retained_writers(&pages, &mut registry);
+            let va = PAGE_SIZE * total as u64;
+            let last = &pages[total - 1];
+            let view = writer_view(&mut memory, &mut registry);
+            let old = view.hardware_write_frame(va).unwrap();
+            writes.publish(&view).unwrap();
+            drop(view);
+            memory.commit_parallel().unwrap();
+            memory.unmap(va, PAGE_SIZE).unwrap();
+            memory
+                .map_backed(va, vec![last.clone()], true, Permissions::RW, false)
+                .unwrap();
+            memory.write(va, &[0x55]).unwrap();
+            let view = writer_view(&mut memory, &mut registry);
+            let new = view.hardware_write_frame(va).unwrap();
+            assert_eq!(
+                (old.vm, old.base, old.root, old.storage),
+                (new.vm, new.base, new.root, new.storage)
+            );
+            // Retired tokens must not keep the original mapping or its charge.
+            assert!(old.binding.upgrade().is_none());
+            let calls = last.published.load(Ordering::Relaxed);
+            assert_eq!(writes.publish(&view), Err(MemoryError::InvalidRange));
+            assert_eq!(memory.worker_dirty_backing(va), None);
+            writes.replace(va, Some(new));
+            writes.publish(&view).unwrap();
+            assert_eq!(memory.worker_dirty_backing(va), Some(false));
+            writes.remove_range(va..va + PAGE_SIZE);
+            drop(view);
+            memory.commit_parallel().unwrap();
+            assert_eq!(last.published.load(Ordering::Relaxed), calls + 1);
+            memory.unmap(va, PAGE_SIZE).unwrap();
+        }
+    }
+
+    #[test]
+    fn only_hardware_grants_consult_the_shared_write_provider() {
+        use crate::{CpuMemory, Memory, Permissions};
+        let provider = PublishedPage::new();
+        let mut memory = Memory::default();
+        memory
+            .map_backed(
+                0x1000,
+                vec![provider.clone(), provider.clone()],
+                true,
+                Permissions::RW,
+                false,
+            )
+            .unwrap();
+        let mut registry = crate::parallel::Registry::default();
+        let mut software = memory.parallel_view(&mut registry).unwrap();
+        software.write_array(0x1000, [27]).unwrap();
+        drop(software);
+        memory.commit_parallel().unwrap();
+        assert_eq!(provider.grants.load(Ordering::Relaxed), 0);
+        registry.use_hardware();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        assert_eq!(view.read_array::<1>(0x2000).unwrap(), [27]);
+        assert_eq!(provider.grants.load(Ordering::Relaxed), 0);
+        let token = view.hardware_write_frame(0x1000).unwrap();
+        assert!(token.writers().is_some());
+        assert_eq!(provider.grants.load(Ordering::Relaxed), 1);
+        let mut writes = crate::HardwareWrites::default();
+        writes.replace(0x1000, Some(token));
+        writes.publish(&view).unwrap();
+        writes.publish(&view).unwrap();
+        assert_eq!(provider.grants.load(Ordering::Relaxed), 1);
+        drop(writes);
+        drop(view);
+        memory.commit_parallel().unwrap();
     }
 
     #[test]
@@ -1956,7 +2078,9 @@ mod tests {
         drop(view);
         // Exercise both cached joins and the same COW split after the
         // last projection was retired. No second byte allocation is legal.
-        let _file = (readers == 0).then(|| child.userfaultfd(true));
+        if readers == 0 {
+            drop(child.owner.parallel_cache.take().unwrap());
+        }
         child.commit_parallel().unwrap();
         if let Some(slot) = child_slot {
             assert!(Arc::ptr_eq(&slot, &physical(&child).unwrap()));

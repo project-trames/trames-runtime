@@ -710,7 +710,7 @@ mod tests {
             core::mem::size_of::<page::MutablePage>()
         );
         std::println!(
-            "frame_offsets bytes={} charge={} base={} root={} permissions={} private={} error={} write_error={}",
+            "frame_offsets bytes={} charge={} base={} root={} permissions={} private={} error={} target={}",
             core::mem::offset_of!(Frame, bytes),
             core::mem::offset_of!(Frame, charge),
             core::mem::offset_of!(Frame, base),
@@ -718,7 +718,7 @@ mod tests {
             core::mem::offset_of!(Frame, permissions),
             core::mem::offset_of!(Frame, private_access),
             core::mem::offset_of!(Frame, error),
-            core::mem::offset_of!(Frame, write_error)
+            core::mem::offset_of!(Frame, target)
         );
         std::println!("memory_p3_flags slots=2048 reuse=true exports=true");
         std::println!(

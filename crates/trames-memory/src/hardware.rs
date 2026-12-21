@@ -16,6 +16,26 @@ impl HardwarePublication {
     }
 }
 
+/// One checked publication destination per writable hardware binding.
+/// These variants are mutually exclusive, including after a remap.
+#[derive(Clone, Debug)]
+pub(crate) enum WriteGrant {
+    Private,
+    Exact,
+    Versioned(Arc<crate::hardware_writes::PageWriters>),
+    Allocation(Arc<core::sync::atomic::AtomicU64>),
+}
+impl WriteGrant {
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Private, Self::Private) | (Self::Exact, Self::Exact) => true,
+            (Self::Versioned(a), Self::Versioned(b)) => Arc::ptr_eq(a, b),
+            (Self::Allocation(a), Self::Allocation(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
 /// A checked metadata index. It owns no guest bytes and cannot pin physical RAM.
 /// Reuse verifies VM, virtual/physical identity and current frame membership.
 #[derive(Clone, Debug)]
@@ -24,26 +44,44 @@ pub struct HardwareWriteFrame {
     pub(crate) base: u64,
     pub(crate) root: usize,
     pub(crate) storage: u64,
-    pub(crate) publication: bool,
-    pub(crate) writers: Option<Arc<crate::hardware_writes::PageWriters>>,
-    pub(crate) epoch: Option<Arc<core::sync::atomic::AtomicU64>>,
+    // One charge per materialized mapping, including distinct aliases of a
+    // single physical allocation. A weak handle prevents address reuse of
+    // the identity without holding RAM, quota, or the provider alive.
+    pub(crate) binding: alloc::sync::Weak<Charge>,
+    pub(crate) grant: WriteGrant,
 }
 impl HardwareWriteFrame {
+    pub(crate) fn matches(&self, charge: &Arc<Charge>) -> bool {
+        !self.needs_publication() || self.binding.as_ptr() == Arc::as_ptr(charge)
+    }
     /// Canonical private RAM needs no joined provider/instruction publication.
     /// Host code writers publish at the producer; guest code uses IC/DC.
     pub fn needs_publication(&self) -> bool {
-        self.publication || self.epoch.is_some()
+        !matches!(self.grant, WriteGrant::Private)
     }
     /// Compact publication membership, retained only while the executor's
     /// original mapping validation keeps this writable binding current.
     pub fn publication_word(&self) -> Option<(usize, u64)> {
-        self.publication
-            .then(|| (self.root / 64, 1 << (self.root % 64)))
+        match self.grant {
+            WriteGrant::Exact | WriteGrant::Versioned(_) => {
+                Some((self.root / 64, 1 << (self.root % 64)))
+            }
+            _ => None,
+        }
     }
     /// Existing allocation epoch, not byte ownership. Retain membership only
     /// while the executor's original mapping validation keeps this binding live.
     pub fn publication_epoch(&self) -> Option<&Arc<core::sync::atomic::AtomicU64>> {
-        self.epoch.as_ref()
+        match &self.grant {
+            WriteGrant::Allocation(epoch) => Some(epoch),
+            _ => None,
+        }
+    }
+    pub(crate) fn writers(&self) -> Option<&Arc<crate::hardware_writes::PageWriters>> {
+        match &self.grant {
+            WriteGrant::Versioned(writers) => Some(writers),
+            _ => None,
+        }
     }
 }
 

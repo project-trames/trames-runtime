@@ -53,10 +53,19 @@ pub struct Mm {
     // observer. A fork starts with no locks, even while the parent runs.
     pub(super) locks: crate::locking::Locks,
     pub(super) region_layout: Arc<crate::anonymous::Layout>,
+    // Installed by the first observer or cold demand of this image. A closed
+    // empty slot prevents a late service borrower from creating a new lifetime.
+    pub(super) report: trames_shared::Published<Option<crate::MemoryReport>>,
+    // Only the first successful registration under exclusive mm custody
+    // installs this registry. A descriptor probe needs no fault service.
+    pub(super) userfaults: Option<Arc<crate::userfault::Faults>>,
     pub(super) ic_epoch: AtomicU64,
     // Private bytes are already canonical. A change in any actor survives
     // retirement of that actor and replacement of its translation caches.
     private_dirty: AtomicBool,
+    // A retained mapping can still address an older provider. Keep this
+    // conservative capability with the mm, never with individual actors.
+    async_providers: AtomicBool,
     pub(super) admission: Arc<trames_shared::access::Gate<false>>,
     pub(super) state: Option<Arc<dyn ExecutionState>>,
     // A replacement can race a retained service reader. Invalidate
@@ -75,14 +84,18 @@ impl Mm {
         identity: u64,
         account: Arc<Account>,
         region_layout: Arc<crate::anonymous::Layout>,
+        async_providers: bool,
     ) -> Self {
         Self {
             identity,
             account,
             region_layout,
+            report: Default::default(),
+            userfaults: Default::default(),
             locks: Default::default(),
             ic_epoch: AtomicU64::new(0),
             private_dirty: AtomicBool::new(false),
+            async_providers: AtomicBool::new(async_providers),
             admission: Arc::default(),
             state: None,
             ranges_enabled: AtomicBool::new(false),
@@ -91,6 +104,27 @@ impl Mm {
             membership: 0,
             history: Default::default(),
         }
+    }
+
+    pub(super) fn note_async_provider(&self) {
+        self.async_providers.store(true, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn has_async_providers(&self) -> bool {
+        self.async_providers.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(super) fn userfaults_active(&self) -> bool {
+        self.userfaults
+            .as_ref()
+            .is_some_and(|faults| faults.active())
+    }
+
+    #[inline]
+    pub(super) fn async_faults_possible(&self) -> bool {
+        self.account.copy_may_wait() || self.has_async_providers()
     }
 
     /// The caller must finish installing or revalidating the root and

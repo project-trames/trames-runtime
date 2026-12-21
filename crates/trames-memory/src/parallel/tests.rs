@@ -418,7 +418,7 @@ fn commit_coalesces_dirty_runs_and_preserves_clean_backing_alias_holes() {
     assert_eq!(memory.commit_parallel(), Err(MemoryError::BackingIo(5)));
     assert!(memory.current_parallel_view().is_none());
     assert!(memory.parallel_view(&mut registry).is_none());
-    let _file = memory.userfaultfd(true);
+    drop(memory.owner.parallel_cache.take().unwrap());
     assert!(memory.owner.parallel_cache.is_none());
     // A replacement projection must not copy the old bytes over a
     // failed temporary writer. Only an explicit retry can report I/O.

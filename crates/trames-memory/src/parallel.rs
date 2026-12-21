@@ -341,6 +341,34 @@ impl ConcurrentPage {
         Ok(())
     }
 }
+// A write has one destination. A fork source is retained by the original
+// COW owners. A shared alias names the actual provider without keeping it
+// mapped after withdrawal. Only a shared provider can reject a VMA write.
+#[derive(Clone)]
+enum WriteTarget {
+    Private,
+    Fork(Weak<PageBytes>),
+    Shared(Weak<dyn PageBacking>),
+    Denied(MemoryError),
+}
+impl WriteTarget {
+    fn fork(&self) -> Option<&Weak<PageBytes>> {
+        match self {
+            Self::Fork(source) => Some(source),
+            _ => None,
+        }
+    }
+    fn shared(&self) -> bool {
+        matches!(self, Self::Shared(_) | Self::Denied(_))
+    }
+    fn error(&self) -> Option<&MemoryError> {
+        match self {
+            Self::Denied(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
 // Keep actual access facts in the first cache line, independently of Rust's
 // default field reordering. No extra alignment/padding allocation is required.
 #[repr(C)]
@@ -362,16 +390,9 @@ pub(super) struct Frame {
     native_one_shot: core::sync::atomic::AtomicBool,
     native_live_private: core::sync::atomic::AtomicBool,
     proc_anonymous: core::sync::atomic::AtomicBool,
-    hardware_shared_export: bool,
-    hardware_track_writes: bool,
-    hardware_writer_versions: bool,
-    hardware_write_epoch: Option<Arc<AtomicU64>>,
     backing_domain: Option<(u64, u64)>,
     error: Option<MemoryError>,
-    write_error: Option<MemoryError>,
-    // Logical permissions are unchanged. A complete hardware cohort may
-    // restore writes to the original storage once the last sibling leaves.
-    fork_source: Option<Weak<PageBytes>>,
+    target: WriteTarget,
     #[cfg(feature = "native-code")]
     lazy_cpu: trames_shared::Published<Option<mmu::LazyPage>>,
 }
@@ -385,7 +406,7 @@ impl Frame {
         use crate::residency::WriteSource;
         let source = if !self.direct {
             WriteSource::Copy
-        } else if self.fork_source.is_some() {
+        } else if self.target.fork().is_some() {
             WriteSource::Split
         } else if self.bytes.source.is_some() {
             WriteSource::Deferred
@@ -397,11 +418,11 @@ impl Frame {
     }
     #[inline]
     fn pending_fork(&self) -> bool {
-        self.fork_source.is_some() && self.bytes.loaded.get().is_none()
+        self.target.fork().is_some() && self.bytes.loaded.get().is_none()
     }
     #[inline]
     fn admits_write(&self) -> bool {
-        !self.pending_fork() && self.write_error.is_none()
+        !self.pending_fork() && self.target.error().is_none()
     }
     /// Same VM/storage, changed software permissions. Retain the old storage
     /// protocol and private bits: an old raw writer or guarded reader can still
@@ -426,14 +447,9 @@ impl Frame {
             native_one_shot: core::sync::atomic::AtomicBool::new(true),
             native_live_private: core::sync::atomic::AtomicBool::new(false),
             proc_anonymous: core::sync::atomic::AtomicBool::new(true),
-            hardware_shared_export: self.hardware_shared_export,
-            hardware_track_writes: self.hardware_track_writes,
-            hardware_writer_versions: self.hardware_writer_versions,
-            hardware_write_epoch: self.hardware_write_epoch.clone(),
             backing_domain: self.backing_domain,
             error: self.error.clone(),
-            write_error: self.write_error.clone(),
-            fork_source: self.fork_source.clone(),
+            target: self.target.clone(),
             #[cfg(feature = "native-code")]
             lazy_cpu: trames_shared::Published::new(),
         }
@@ -541,14 +557,12 @@ use trames_execution::memory::dirty::DirtyPages;
 
 pub(super) struct Snapshot {
     va_limit: u64,
-    userfaults: Option<Arc<userfault::Faults>>,
     pub(super) anonymous: anonymous::Anonymous,
     interpreter: Option<Box<operands::Interpreter>>,
     hardware_cow: bool,
     dynamic_code: bool,
     dynamic_code_pages: usize,
     external_code: bool,
-    async_sources: bool,
     backings: snapshot::BackingIndex,
     backing_revision: u64,
     code_identity: u64,

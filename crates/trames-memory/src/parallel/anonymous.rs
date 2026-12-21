@@ -15,7 +15,6 @@ pub(crate) struct Anonymous {
     // after the first reference to one of its anonymous pages.
     pages: Shards<Table<Arc<Frame>>>,
     code_epoch: Arc<AtomicU64>,
-    pub(super) report: crate::MemoryReport,
 }
 
 /// Window projections and the pending list belong to the interpreter only.
@@ -158,7 +157,6 @@ impl Anonymous {
     }
     pub(super) fn freeze(memory: &mut Memory, epoch: Arc<AtomicU64>) -> Self {
         Self {
-            report: memory.memory_report(),
             mappings: {
                 let original = &mut *memory.owner;
                 original.anonymous.observe(&original.mm.region_layout)
@@ -406,9 +404,13 @@ impl Anonymous {
             if !r.template.page.permissions.allows(access) {
                 return Err(MemoryError::Permission { address, access });
             }
+            // An absent user-managed page must remain absent while its
+            // handler chooses the contents. Even a cold software miss must
+            // not instantiate the physical owner or publish an operand.
+            mm.check_userfault(address, access)?;
         }
         if r.template.page.backing.is_some() {
-            return Err(self.report.demand(address, r.template.page.mapping));
+            return Err(mm.demand(address, r.template.page.mapping));
         }
         Ok(Some(acquire(&r, address & !(PAGE_SIZE - 1))))
     }
@@ -465,8 +467,7 @@ impl Anonymous {
         let frame = Arc::new(Frame {
             #[cfg(feature = "native-code")]
             lazy_cpu: trames_shared::Published::new(),
-            write_error: None,
-            fork_source,
+            target: fork_source.map_or(WriteTarget::Private, WriteTarget::Fork),
             base,
             root_frame: usize::MAX,
             permissions: r.template.page.permissions,
@@ -484,10 +485,6 @@ impl Anonymous {
             bytes,
             charge: resident.charge.clone(),
             direct: true,
-            hardware_shared_export: true,
-            hardware_track_writes: false,
-            hardware_writer_versions: false,
-            hardware_write_epoch: None,
             backed: false,
             has_backing: false,
             dynamic_code: r.template.page.permissions.execute && r.template.page.permissions.write,

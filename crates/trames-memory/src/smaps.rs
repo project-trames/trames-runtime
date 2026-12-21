@@ -73,8 +73,8 @@ impl Memory {
         }
         let mut total = Totals::default();
         let mut result = Ok(());
-        let stack = self.owner.image_ranges.map(|r| r.start_stack);
         let layout = self.owner.mm.region_layout.read();
+        let stack = layout.image.map(|r| r.start_stack);
         let text = layout.describe_maps(stack, !rollup, root, |out, start, end, perm, mapping| {
             if result.is_err() {
                 return;

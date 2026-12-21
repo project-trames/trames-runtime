@@ -212,6 +212,7 @@ pub struct VmSizes {
 
 #[derive(Clone, Default)]
 pub struct RegionLayout {
+    pub(super) image: Option<crate::ImageRanges>,
     pub(super) origins: Mappings,
     pub(super) index: trames_shared::intervals::Regions<Permissions>,
     pub(super) revision: u64,

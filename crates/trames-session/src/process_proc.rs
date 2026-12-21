@@ -72,7 +72,6 @@ impl<C: Cpu> Kernel<C> {
         root: &Process<C>,
         host: Option<Arc<dyn Fn() -> trames_linux::HostMemoryInfo + Send + Sync>>,
     ) {
-        root.memory.renew_memory_report();
         let source = self.make_proc_source(root.signals.io_directory.clone(), host);
         root.linux.vfs.set_proc_source(source.clone());
         self.proc_source = Some(source);

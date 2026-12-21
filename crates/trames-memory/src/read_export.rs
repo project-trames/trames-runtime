@@ -267,12 +267,7 @@ impl Memory {
         if !self.parallel_views_quiescent() {
             return false;
         }
-        let report = self
-            .owner
-            .report_cache
-            .borrow()
-            .as_ref()
-            .map(|(_, r, _)| r.clone());
+        let report = self.owner.mm.observed().cloned();
         let Some(report) = report else { return true };
         report.finish_demands(Some(self));
         report.finish_controls(Some(self));
@@ -312,12 +307,7 @@ impl Memory {
         true
     }
     pub(super) fn invalidate_proc_reads(&self, start: u64, end: u64) {
-        let report = self
-            .owner
-            .report_cache
-            .borrow()
-            .as_ref()
-            .map(|(_, r, _)| r.clone());
+        let report = self.owner.mm.observed().cloned();
         if let Some(report) = report {
             for read in report.read_ranges(start, end) {
                 // Keep requests racing this edit. Retirement is terminal.
@@ -430,7 +420,7 @@ mod tests {
         drop(view);
         memory.commit_parallel().unwrap();
         memory.retire_memory_report();
-        memory.renew_memory_report();
+        memory.renew_memory_report().unwrap();
         assert!(!memory.has_memory_report(&report));
         assert!(!memory.memory_report().same_resource(&report));
     }

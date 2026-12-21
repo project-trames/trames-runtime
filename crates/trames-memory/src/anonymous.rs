@@ -13,28 +13,33 @@ use trames_shared::{
 pub(super) type Demands = trames_shared::memory::WeakIndex<PageWait>;
 const STACK: u64 = 1;
 const FORK_WRITE: u64 = 2;
-impl MemoryReport {
+impl Mm {
+    pub(super) fn stack_fault(
+        &self,
+        address: u64,
+        limits: &Arc<regions::MemoryPolicy>,
+    ) -> MemoryError {
+        let (soft, space) = limits.bounds();
+        if self
+            .region_layout
+            .read()
+            .expansion(address, soft, space)
+            .is_none()
+        {
+            return MemoryError::Unmapped(address);
+        }
+        self.request_mapping(address, Arc::as_ptr(limits) as u64, STACK, Some(limits))
+    }
+
     pub(super) fn demand(&self, address: u64, mapping: u64) -> MemoryError {
         if let Some(actor) = CgroupMemoryTarget::pressure_task() {
             if let Err(error) = actor.admit_provider() {
                 return error.at_access(address);
             }
         }
-        self.request_page(address, mapping, None)
+        self.request_mapping(address, mapping, 0, None)
     }
-    pub(super) fn request_page(
-        &self,
-        address: u64,
-        identity: u64,
-        policy: Option<&Arc<regions::MemoryPolicy>>,
-    ) -> MemoryError {
-        self.request_mapping(
-            address,
-            identity,
-            if policy.is_some() { STACK } else { 0 },
-            policy,
-        )
-    }
+
     pub(super) fn request_fork_write(&self, address: u64, identity: u64) -> MemoryError {
         self.request_mapping(address, identity, FORK_WRITE, None)
     }
@@ -45,8 +50,11 @@ impl MemoryReport {
         kind: u64,
         policy: Option<&Arc<regions::MemoryPolicy>>,
     ) -> MemoryError {
-        let requests = self.0.demands.get_or_publish(Default::default);
-        if !self.alive() {
+        let Some(report) = self.service() else {
+            return MemoryError::Unmapped(address);
+        };
+        let requests = report.0.demands.get_or_publish(Default::default);
+        if !report.alive() {
             return MemoryError::Unmapped(address);
         }
         // A page-aligned address leaves low bits free for each
@@ -56,15 +64,17 @@ impl MemoryReport {
         let (wait, created) = requests.intern(key, |_| true, || PageWait::demand(policy.cloned()));
         // Retirement may have detached its batch just before installation.
         // A second actor can already hold the same wait.
-        if !self.alive() {
+        if !report.alive() {
             wait.finish();
             return MemoryError::Unmapped(address);
         }
         if created {
-            self.wake_reads();
+            report.wake_reads();
         }
         wait.fault(address)
     }
+}
+impl MemoryReport {
     pub(super) fn has_demands(&self) -> bool {
         self.0.demands.get().is_some_and(|q| q.slots() != 0)
     }

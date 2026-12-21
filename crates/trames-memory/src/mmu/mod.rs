@@ -23,7 +23,7 @@ pub(super) fn host_mapping_granule() -> usize {
 }
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize};
-use core::{ops::Deref, ops::DerefMut, ptr::NonNull};
+use core::{cell::RefCell, ops::Deref, ops::DerefMut, ptr::NonNull};
 pub(crate) use physical::{Pool, Slot};
 pub(crate) use worker::Frozen;
 #[cfg(feature = "native-code")]

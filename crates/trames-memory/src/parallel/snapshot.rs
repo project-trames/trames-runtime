@@ -585,7 +585,12 @@ impl Memory {
         // Resolve the last removal against the old source before swapping roots.
         // Reuse of a root slot at a new VA cannot change an old entry.
         snapshot.source = self.owner.pages.clone();
-        let can_refault = registry.hardware_cow && snapshot.anonymous.report.supports_reads();
+        let can_refault = registry.hardware_cow
+            && self
+                .owner
+                .mm
+                .observed()
+                .is_some_and(MemoryReport::supports_reads);
         let mut previous = removed.iter().peekable();
         for &base in &changed {
             let old = previous.next_if(|frame| frame.base == base);
@@ -645,8 +650,6 @@ impl Memory {
         snapshot.code_identity = original.code_identity;
         snapshot.code_revision = original.code_revision;
         snapshot.external_code = original.has_external_code;
-        snapshot.async_sources = original.has_async_sources;
-        snapshot.userfaults = original.userfaults.clone();
         if executable_changed {
             snapshot.backing_revision = backing_revision;
         }

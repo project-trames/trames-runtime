@@ -199,7 +199,7 @@ impl Memory {
                 .anonymous
                 .current(snapshot.anonymous.index(), &self.owner.mm.region_layout)
             || !snapshot.users.sole()
-            || self.owner.userfaults.is_some()
+            || self.owner.mm.userfaults_active()
             || self.mapping_cleanup_pending()
             || !self.owner.parallel_mappings.is_empty()
             || !self.owner.parallel_dirty.is_empty()

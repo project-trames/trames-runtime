@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use crate::{parallel::View, HardwareWriteFrame, MemoryError};
+use crate::{hardware::WriteGrant, parallel::View, HardwareWriteFrame, MemoryError};
 use alloc::{collections::BTreeMap, sync::Arc};
 use core::{ops::Range, sync::atomic::Ordering::Relaxed};
 use trames_shared::collections::HashMap;
@@ -63,6 +63,14 @@ impl Batch {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct Validation {
+    vm: u64,
+    domain: u64,
+    generation: u64,
+    pending: bool,
+}
+
 /// Current writable bindings, with the same joined-epoch publication contract
 /// as native execution. Backend object locks serialize binding edits; publication
 /// takes the same object's read lock while shared page tables may be active.
@@ -72,6 +80,11 @@ pub struct HardwareWrites {
     bindings: BTreeMap<u64, HardwareWriteFrame>,
     words: HashMap<usize, u64>,
     batch: Batch,
+    validation: trames_shared::state::Slot<Validation>,
+    // Only the binding editor (&mut self) can change this list. Publishers
+    // borrow it under the existing backend read permit. The short state gate
+    // above must never grow or clone a Vec, even on the first incremental edit.
+    added: Vec<u64>,
     // Sparse groups of 512 4K pages. Only backends harvesting guest PTEs
     // maintain this index. No frame or RAM ownership is retained here.
     tracked: Option<BTreeMap<u64, [u64; 8]>>,
@@ -86,7 +99,7 @@ pub struct HardwareWrites {
 impl Drop for HardwareWrites {
     fn drop(&mut self) {
         for token in self.bindings.values() {
-            if let Some(writers) = &token.writers {
+            if let Some(writers) = token.writers() {
                 writers.unbind(&self.batch.clock, token.root, self.tracked.is_none());
             }
         }
@@ -156,22 +169,10 @@ impl HardwareWrites {
         // removing/reinserting three trees and dropping/recreating epoch owners.
         if let Some(new) = write.as_ref() {
             if let Some(old) = self.bindings.get_mut(&va) {
-                let same_epoch = match (old.publication_epoch(), new.publication_epoch()) {
-                    (None, None) => true,
-                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                    _ => false,
-                };
-                let same_writers = match (&old.writers, &new.writers) {
-                    (None, None) => true,
-                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                    _ => false,
-                };
-                if same_epoch
-                    && same_writers
-                    && old.publication_word() == new.publication_word()
-                    && (old.writers.is_none()
-                        || (old.vm, old.base, old.storage, old.root)
-                            == (new.vm, new.base, new.storage, new.root))
+                if old.binding.ptr_eq(&new.binding)
+                    && (old.vm, old.base, old.storage, old.root)
+                        == (new.vm, new.base, new.storage, new.root)
+                    && old.grant.same(&new.grant)
                 {
                     *old = write.expect("present replacement");
                     return;
@@ -180,8 +181,8 @@ impl HardwareWrites {
         }
         let previous = self.bindings.remove(&va);
         if let Some(tracked) = &mut self.tracked {
-            let old = previous.as_ref().is_some_and(|t| t.writers.is_some());
-            let new = write.as_ref().is_some_and(|t| t.writers.is_some());
+            let old = previous.as_ref().is_some_and(|t| t.writers().is_some());
+            let new = write.as_ref().is_some_and(|t| t.writers().is_some());
             if old != new {
                 let base = va & !0x1f_ffff;
                 let index = ((va >> 12) & 511) as usize;
@@ -198,7 +199,7 @@ impl HardwareWrites {
             }
         }
         if let Some(HardwareWriteFrame {
-            writers: Some(writers),
+            grant: WriteGrant::Versioned(writers),
             root,
             ..
         }) = &previous
@@ -215,7 +216,7 @@ impl HardwareWrites {
             }
         }
         if let Some(HardwareWriteFrame {
-            writers: Some(writers),
+            grant: WriteGrant::Versioned(writers),
             root,
             ..
         }) = &write
@@ -229,11 +230,29 @@ impl HardwareWrites {
             }
         }
         self.track(
-            previous.as_ref().filter(|w| w.writers.is_none()),
-            write.as_ref().filter(|w| w.writers.is_none()),
+            previous.as_ref().filter(|w| w.writers().is_none()),
+            write.as_ref().filter(|w| w.writers().is_none()),
         );
         if let Some(write) = write {
             self.bindings.insert(va, write);
+            let state = self.validation.get_mut();
+            if state.domain != 0 {
+                if !state.pending {
+                    self.added.clear();
+                }
+                if self.added.len() >= self.bindings.len() {
+                    // Repeated replacements can outnumber the live bindings.
+                    // Recheck the actual set instead of growing a duplicate log.
+                    *state = Validation::default();
+                    self.added.clear();
+                } else {
+                    self.added.push(va);
+                    state.pending = true;
+                }
+            }
+        } else if self.bindings.is_empty() {
+            *self.validation.get_mut() = Validation::default();
+            self.added.clear();
         }
         if self.tracked.is_some() {
             // The serialized binding editor publishes this before exposing
@@ -329,7 +348,7 @@ impl HardwareWrites {
         // Validate the exact token/frame pairs before caching root slots.
         // Keep accepted prefixes armed if a later token is stale.
         let mut words = Vec::<(usize, u64)>::new();
-        for token in self.bindings.values().filter(|t| t.writers.is_some()) {
+        for token in self.bindings.values().filter(|t| t.writers().is_some()) {
             memory.arm_hardware_write(token, self.has_write_aliases())?;
             if pack {
                 let word = token.root / 64;
@@ -358,7 +377,56 @@ impl HardwareWrites {
         (self.words.len(), self.epochs.len())
     }
 
+    fn validate(&self, memory: &View) -> core::result::Result<(), MemoryError> {
+        if self.bindings.is_empty() {
+            return Ok(());
+        }
+        let mm = memory.mm();
+        let vm = mm.identity;
+        let domain = mm.hardware_publication().identity().0;
+        let generation = mm.hardware_generation();
+        let previous = self.validation.with(|v| *v);
+        let same_domain = domain != 0 && previous.domain == domain && previous.vm == vm;
+        if same_domain && previous.generation == generation && !previous.pending {
+            return Ok(());
+        }
+        let delta = same_domain
+            .then(|| mm.hardware_mapping_ranges(previous.generation))
+            .flatten();
+        if let Some(ranges) = delta {
+            if previous.pending {
+                for va in &self.added {
+                    if let Some(token) = self.bindings.get(va) {
+                        memory.validate_hardware_write_frame(token)?;
+                    }
+                }
+            }
+            for range in ranges.filter(|r| !r.is_empty()) {
+                for (_, token) in self.bindings.range(range) {
+                    memory.validate_hardware_write_frame(token)?;
+                }
+            }
+        } else {
+            // A lost history or a different mm cannot authorize a partial check.
+            for token in self.bindings.values() {
+                memory.validate_hardware_write_frame(token)?;
+            }
+        }
+        if domain != 0 {
+            self.validation.with(|v| {
+                if v.vm != vm || v.domain != domain || v.generation <= generation {
+                    v.vm = vm;
+                    v.domain = domain;
+                    v.generation = generation;
+                    v.pending = false;
+                }
+            });
+        }
+        Ok(())
+    }
+
     pub fn publish(&self, memory: &View) -> core::result::Result<(), MemoryError> {
+        self.validate(memory)?;
         memory.mm().mark_private_writes();
         let batch = &self.batch;
         if batch.count != 0 {
@@ -376,7 +444,8 @@ impl HardwareWrites {
                 }
                 if seen != 0 && seen == batch.previous {
                     for va in &batch.added {
-                        if let Some(token) = self.bindings.get(va).filter(|t| t.writers.is_some()) {
+                        if let Some(token) = self.bindings.get(va).filter(|t| t.writers().is_some())
+                        {
                             memory
                                 .arm_hardware_write(token, self.has_write_aliases())
                                 .inspect_err(|_| journal.require_coalescing())?;
@@ -415,51 +484,47 @@ mod tests {
     #[test]
     fn live_entries_observe_binding_changes_without_double_publishing() {
         let mut memory = Memory::default();
+        memory
+            .map_shared_anonymous(4096, 4096, crate::Permissions::RW, false)
+            .unwrap();
+        memory.write_array(4096, [0u8]).unwrap();
+        let file = trames_shared::SharedFile::anonymous().unwrap();
+        file.set_len(4096).unwrap();
+        let device = Arc::new(AtomicU64::new(0));
+        let mapping = unsafe { crate::SharedMapping::from_shared_file(file.map(0, 4096).unwrap()) }
+            .with_external_revision(device.clone());
+        memory.map(8192, 4096, crate::Permissions::RW).unwrap();
+        memory.import_mapping(8192, 4096, mapping).unwrap();
+        memory.write_array(8192, [0u8]).unwrap();
+        memory.prepare_hardware().unwrap();
+        let before_device = device.load(Relaxed);
         let mut registry = Registry::default();
         registry.use_hardware();
-        let view = memory.parallel_view(&mut registry).unwrap();
-        let writers = Arc::new(PageWriters::default());
-        let device = Arc::new(AtomicU64::new(0));
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        let shared = view.hardware_write_frame(4096).unwrap();
+        let writers = shared.writers().expect("versioned shared page").clone();
+        let external = view.hardware_write_frame(8192).unwrap();
         let mut root = HardwareWrites::with_dirty_tracking();
         let cpu = root.tracked_entry();
         let other = root.tracked_entry();
         assert!(cpu.try_publish());
-        let shared = HardwareWriteFrame {
-            vm: 1,
-            base: 4096,
-            root: 0,
-            storage: 7,
-            publication: true,
-            writers: Some(writers.clone()),
-            epoch: None,
-        };
-        root.replace(4096, Some(shared.clone()));
+        root.replace(4096, Some(shared));
         assert!(other.try_publish());
         assert_eq!(writers.revision(), 1);
-        root.replace(
-            8192,
-            Some(HardwareWriteFrame {
-                base: 8192,
-                root: 1,
-                storage: 8,
-                publication: false,
-                writers: None,
-                epoch: Some(device.clone()),
-                ..shared
-            }),
-        );
+        root.replace(8192, Some(external));
         assert!(!cpu.try_publish());
         assert_eq!(writers.revision(), 1);
         root.publish(&view).unwrap();
         assert_eq!(writers.revision(), 2);
-        assert_eq!(device.load(Relaxed), 1);
+        assert_eq!(device.load(Relaxed), before_device + 1);
         root.remove_range(8192..12288);
         assert!(other.try_publish());
         assert_eq!(writers.revision(), 3);
         root.replace(4096, None);
         assert!(cpu.try_publish());
         assert_eq!(writers.revision(), 3);
-        assert_eq!(device.load(Relaxed), 1);
+        assert_eq!(device.load(Relaxed), before_device + 1);
     }
 
     #[test]
@@ -476,9 +541,8 @@ mod tests {
                     base,
                     root,
                     storage: base,
-                    publication: false,
-                    writers: None,
-                    epoch: Some(epoch.clone()),
+                    binding: alloc::sync::Weak::new(),
+                    grant: WriteGrant::Allocation(epoch.clone()),
                 }),
             );
         }

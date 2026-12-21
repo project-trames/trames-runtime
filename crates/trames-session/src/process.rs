@@ -5147,6 +5147,9 @@ pub(super) fn run<C: Cpu>(
 ) -> Result<Exit, RuntimeError> {
     runtime.memory_limits.validate()?;
     let host_memory_source = runtime.memory_limits.source(io)?;
+    // Reopen before binding pressure, publishing proc metadata or moving the
+    // address space into the new root. A continuation keeps its live service.
+    runtime.memory.renew_memory_report()?;
     let host_memory = host_memory_source.as_ref().map(|sample| sample());
     runtime
         .memory

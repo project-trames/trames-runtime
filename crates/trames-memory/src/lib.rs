@@ -145,7 +145,7 @@ pub use backing::{
     backing_changed, backing_invalidated, external_memory_changed, JoinedWrites, MappingRemap,
     PageBacking, PageSource, SyncCompletion, SyncExecutor, SyncRange, SyncResource, WriteDomain,
 };
-use core::{cell::Cell, cell::RefCell, fmt, sync::atomic::AtomicU64, sync::atomic::Ordering};
+use core::{cell::Cell, fmt, sync::atomic::AtomicU64, sync::atomic::Ordering};
 pub use cpu_memory::{
     CpuMemory, CpuSlice, InstructionEpochs, InterpreterPage, InterpreterScope, PageWriter,
 };
@@ -463,7 +463,6 @@ struct Original {
     // addresses retain architectural validation and may use a checked backend.
     va_limit: u64,
     max_map_count: Option<MapCount>,
-    userfaults: Option<Arc<userfault::Faults>>,
     // Only an address space with a software CPU owns translation rows
     // and protected process-local aliases. Shared handles have neither.
     mmu: Option<Box<mmu::Arena>>,
@@ -483,8 +482,6 @@ struct Original {
     frames: Slots<Option<Page>>,
     free_frames: Slots<usize>,
     limit: usize,
-    report_cache: RefCell<Option<(u64, MemoryReport, alloc::sync::Arc<report::ReportOwner>)>>,
-    image_ranges: Option<ImageRanges>,
     revision: u64,
     code_revision: u64,
     // Proc/layout observers follow virtual ownership and permissions, not JIT
@@ -496,7 +493,6 @@ struct Original {
     has_backings: bool,
     private_invalidation_revision: u64,
     has_external_code: bool,
-    has_async_sources: bool,
     closed_resources: BTreeMap<u64, Arc<dyn SyncResource>>,
     mm_close_resources: BTreeMap<u64, Arc<dyn SyncResource>>,
     mapping_cleanup: Option<Arc<mapping_cleanup::Cleanup>>,
@@ -674,12 +670,16 @@ impl Memory {
     }
     fn allocate(limit: usize) -> Box<Original> {
         let code_identity = NEXT_SPACE.fetch_add(1, Ordering::Relaxed);
-        let mm = Arc::new(Mm::new(code_identity, Account::new(limit), Arc::default()));
+        let mm = Arc::new(Mm::new(
+            code_identity,
+            Account::new(limit),
+            Arc::default(),
+            false,
+        ));
         Box::new(Original {
             mm,
             va_limit: ADDRESS_LIMIT,
             max_map_count: None,
-            userfaults: None,
             mmu: None,
             pages: Default::default(),
             attachments: Default::default(),
@@ -692,8 +692,6 @@ impl Memory {
             frames: Slots::new(),
             free_frames: Slots::new(),
             limit,
-            report_cache: RefCell::new(None),
-            image_ranges: None,
             revision: 0,
             code_revision: 0,
             layout_revision: 0,
@@ -701,7 +699,6 @@ impl Memory {
             has_backings: false,
             private_invalidation_revision: backing::private_invalidation_revision(),
             has_external_code: false,
-            has_async_sources: false,
             closed_resources: BTreeMap::new(),
             mm_close_resources: BTreeMap::new(),
             mapping_cleanup: None,
@@ -791,6 +788,7 @@ impl Memory {
         let mut permissions = page.permissions;
         if self
             .owner
+            .mm
             .userfaults
             .as_ref()
             .is_some_and(|faults| faults.missing(base))
@@ -849,10 +847,9 @@ impl Memory {
         Self::end(address, len as u64)?;
         if self
             .owner
-            .report_cache
-            .borrow()
-            .as_ref()
-            .is_some_and(|(_, mm, _)| mm.process_reaped())
+            .mm
+            .observed()
+            .is_some_and(MemoryReport::process_reaped)
             && self
                 .page_for_access_unchecked(address)
                 .is_some_and(|p| p.backing.as_ref().is_none_or(|b| !b.shared))
@@ -863,12 +860,12 @@ impl Memory {
             .page_for_access_unchecked(address)
             .is_some_and(|p| p.permissions.allows(access))
         {
-            self.check_userfault(address, access)?;
+            self.owner.mm.check_userfault(address, access)?;
             if let Some(mmu) = self
                 .owner
                 .mmu
                 .as_ref()
-                .filter(|_| self.owner.userfaults.is_some())
+                .filter(|_| self.owner.mm.userfaults_active())
             {
                 mmu.translations[Translation::slot(address & !(PAGE_SIZE - 1))]
                     .set(Translation::EMPTY);
@@ -1062,9 +1059,6 @@ impl Memory {
         }
         if self.owner.layout_revision == 0 {
             self.invalidate_report_layout_cache();
-            if let Some((generation, _, _)) = &mut *self.owner.report_cache.borrow_mut() {
-                *generation = u64::MAX;
-            }
         }
     }
 
@@ -1199,7 +1193,7 @@ impl Memory {
             original.frames[frame] = None;
             original.free_frames.push(frame);
         }
-        if let Some(faults) = &self.owner.userfaults {
+        if let Some(faults) = self.owner.mm.userfaults.as_ref() {
             faults.remove(address, end, true, None);
         }
         self.owner.revision = self.owner.revision.wrapping_add(1);
@@ -1321,7 +1315,7 @@ impl Memory {
             return Ok(false);
         };
         if end > self.owner.va_limit
-            || self.owner.userfaults.is_some()
+            || self.owner.mm.userfaults_active()
             || self.mapping_cleanup_pending()
             || !self.reservation(address, end)
             || self.owner.mm.locks.overlaps(address, end)

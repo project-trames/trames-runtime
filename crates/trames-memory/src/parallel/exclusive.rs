@@ -532,7 +532,7 @@ fn unrelated_deferred_files_do_not_disable_resident_private_cpu_aliases() {
     let mut registry = Registry::default();
     let mut view = memory.parallel_view(&mut registry).unwrap();
     admit(&mut view);
-    assert!(view.snapshot.async_sources);
+    assert!(view.async_faults_possible());
     assert!(view.cpu_native_available());
     // SAFETY: only inspect the current loan's protected addresses. No raw byte
     // reference or native instruction survives another CpuMemory call.

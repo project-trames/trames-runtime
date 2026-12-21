@@ -35,6 +35,7 @@ enum {
     nr_220 = 56, nr_222 = 9, nr_226 = 10, nr_232 = 27, nr_233 = 28,
     nr_221 = 59, nr_274 = 314, nr_275 = 315, // execve, sched_setattr, sched_getattr
     nr_260 = 61, nr_261 = 302, nr_278 = 318, nr_279 = 319, // wait4, prlimit64, getrandom, memfd_create
+    nr_282 = 323, // userfaultfd
     nr_425 = 425, nr_426 = 426, nr_427 = 427, nr_435 = 435, nr_437 = 437,
     nr_428 = 428, nr_429 = 429, nr_430 = 430, nr_431 = 431, // open_tree through fsconfig
     nr_432 = 432, nr_433 = 433, nr_442 = 442, // fsmount, fspick, mount_setattr

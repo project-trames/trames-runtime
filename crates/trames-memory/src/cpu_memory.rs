@@ -1233,12 +1233,7 @@ impl CpuMemory for Memory {
     #[inline]
     fn userfaults_active(&self) -> bool {
         self.owner.shared().map_or_else(
-            || {
-                self.owner
-                    .userfaults
-                    .as_ref()
-                    .is_some_and(|faults| faults.active())
-            },
+            || self.owner.mm.userfaults_active(),
             |shared| shared.borrow().userfaults_active(),
         )
     }
@@ -1259,7 +1254,7 @@ impl CpuMemory for Memory {
         if let Some(root) = self.owner.shared() {
             return root.borrow().async_faults_possible();
         }
-        self.owner.mm.account.copy_may_wait() || self.owner.has_async_sources
+        self.owner.mm.async_faults_possible()
     }
     fn numa_mode_at(&self, address: u64) -> u32 {
         if let Some(shared) = self.owner.shared() {

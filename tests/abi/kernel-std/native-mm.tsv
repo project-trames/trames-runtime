@@ -89,10 +89,6 @@ crates/trames-memory/src/lib.rs	Memory	parallel_cache	1
 crates/trames-memory/src/lib.rs	Memory	parallel_dirty	1
 crates/trames-memory/src/lib.rs	Memory	parallel_mappings	1
 crates/trames-memory/src/lib.rs	Memory	parallel_users	1
-crates/trames-memory/src/parallel.rs	Frame	hardware_shared_export	1
-crates/trames-memory/src/parallel.rs	Frame	hardware_track_writes	1
-crates/trames-memory/src/parallel.rs	Frame	hardware_write_epoch	1
-crates/trames-memory/src/parallel.rs	Frame	hardware_writer_versions	1
 crates/trames-memory/src/parallel.rs	Registry	hardware	1
 crates/trames-memory/src/parallel.rs	Registry	hardware_cow	1
 crates/trames-memory/src/parallel.rs	Snapshot	hardware_cow	1

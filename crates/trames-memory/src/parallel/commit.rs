@@ -26,9 +26,6 @@ pub(super) fn prepare_frame(
         .filter(|b| b.shared || (!b.private_copy && !page.permissions.write))
         .filter(|_| error.is_none())
         .and_then(|b| b.object.shared_page());
-    let hardware_shared_export = page.backing.as_ref().is_none_or(|b| !b.shared)
-        || resident_backing.is_some()
-        || source.is_some();
     let key = page
         .backing
         .as_ref()
@@ -43,7 +40,7 @@ pub(super) fn prepare_frame(
         f.data_revision.load(Ordering::Relaxed) == page.data_revision
             && f.backing_version.load(Ordering::Relaxed) == backing_version
             && f.error == error
-            && f.write_error == write_error
+            && f.target.error() == write_error.as_ref()
     });
     let direct_owned = page
         .backing
@@ -167,7 +164,7 @@ pub(super) fn prepare_frame(
             Arc::new(ConcurrentPage::forked(shared, registry.code_epoch.clone()))
         } else if let Some(previous) = previous.filter(|f| {
             // A fork wrapper still identifies and pins the read-only source.
-            f.fork_source.is_none()
+            f.target.fork().is_none()
                 && f.direct
                 && f.bytes
                     .mutable()
@@ -250,9 +247,15 @@ pub(super) fn prepare_frame(
         && bytes
             .mutable()
             .is_some_and(|bytes| Arc::strong_count(bytes) == 2);
-    let hardware_write_epoch = (!page.permissions.execute && direct)
-        .then(|| page.backing.as_ref()?.object.hardware_write_epoch())
-        .flatten();
+    let target = if let Some(error) = write_error {
+        WriteTarget::Denied(error)
+    } else if let Some(backing) = page.backing.as_ref().filter(|b| b.shared) {
+        WriteTarget::Shared(Arc::downgrade(&backing.object))
+    } else if fork_cow {
+        WriteTarget::Fork(Arc::downgrade(&page.bytes))
+    } else {
+        WriteTarget::Private
+    };
     Some(Frame {
         #[cfg(feature = "native-code")]
         lazy_cpu: trames_shared::Published::new(),
@@ -277,8 +280,7 @@ pub(super) fn prepare_frame(
                 .is_some_and(|b| !b.shared && !b.private_copy && !direct),
         ),
         error,
-        write_error,
-        fork_source: fork_cow.then(|| Arc::downgrade(&page.bytes)),
+        target,
         charge: page.charge.clone(),
         private_access: if private_unique {
             PrivateMode::Exclusive as u8
@@ -292,21 +294,6 @@ pub(super) fn prepare_frame(
         },
         bytes,
         direct,
-        hardware_shared_export,
-        // Hardware executes private code from these same canonical bytes.
-        // Guest IC/DC maintenance handles guest stores; actual host writes
-        // publish their range at the producer. Executability alone must not
-        // invent a write and rebuild code metadata after every joined epoch.
-        hardware_track_writes: hardware_write_epoch.is_none()
-            && (!direct || page.backing.as_ref().is_some_and(|b| b.shared)),
-        hardware_writer_versions: direct
-            && !page.permissions.execute
-            && hardware_write_epoch.is_none()
-            && page
-                .backing
-                .as_ref()
-                .is_some_and(|b| b.shared && b.object.hardware_writer_versions()),
-        hardware_write_epoch,
         dynamic_code: page.permissions.execute
             && (page.permissions.write
                 || page
@@ -342,7 +329,9 @@ impl Memory {
             }
             return;
         };
-        if old.fork_source.is_none() || old.bytes.identity != identity || !old.charge.write_ready()
+        if old.target.fork().is_none()
+            || old.bytes.identity != identity
+            || !old.charge.write_ready()
         {
             return;
         }
@@ -540,11 +529,10 @@ impl Memory {
         if !self.has_parallel_users() {
             let report = self
                 .owner
-                .report_cache
-                .borrow()
-                .as_ref()
-                .filter(|(_, r, _)| r.has_demands())
-                .map(|(_, report, _)| report.clone());
+                .mm
+                .observed()
+                .filter(|r| r.has_demands())
+                .cloned();
             if let Some(report) = report {
                 report.finish_demands(Some(self));
             }
@@ -561,7 +549,12 @@ impl Memory {
                 cache.source_fork_epoch != self.owner.fork_epoch.get()
                     || (cache.snapshot.hardware_cow && !registry.hardware_cow)
             })
-            && !(registry.hardware_cow && self.memory_report().supports_reads())
+            && !(registry.hardware_cow
+                && self
+                    .owner
+                    .mm
+                    .observed()
+                    .is_some_and(MemoryReport::supports_reads))
         {
             self.project_fork_shares();
         }
@@ -684,7 +677,12 @@ impl Memory {
             registry.metrics.code_invalidations +=
                 u64::from(cache.snapshot.code_revision != self.owner.code_revision);
         }
-        let can_refault = registry.hardware_cow && self.memory_report().supports_reads();
+        let can_refault = registry.hardware_cow
+            && self
+                .owner
+                .mm
+                .observed()
+                .is_some_and(MemoryReport::supports_reads);
         // A complete admission may replace provider or slot identities.
         // Revoke previous grants even if a later admission fails.
         if registry.hardware || self.owner.mm.tracking_mappings() {
@@ -734,8 +732,6 @@ impl Memory {
             dynamic_code: dynamic_code_pages != 0 || anonymous_executable,
             dynamic_code_pages,
             external_code: self.owner.has_external_code,
-            userfaults: self.owner.userfaults.clone(),
-            async_sources: self.owner.has_async_sources,
             backings,
             backing_revision,
             code_identity: self.owner.code_identity,

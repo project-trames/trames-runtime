@@ -1,6 +1,6 @@
 # 通用内核全阶段进度
 
-**R2am 已交付。自省发现硬件准入仍随交接重复，R2an 待验。** Runtime 与五端使用 `feat/kernelv2`。沿用 R1 的[等待](common-kernel-r1-task-waits-20261220.md)、[陷入](common-kernel-r1-accepted-entry-20261220.md)、[原 I/O](common-kernel-r1-io-20261220.md)、[现场](common-kernel-r1-registers-20261220.md)、[操作数](common-kernel-r1-operands-20261220.md)、[执行能力](common-kernel-r1-slices-20261220.md)和[配置与反查](common-kernel-r1-execution-20261220.md)。默认部署仍为 Hosted。
+**R2an3、R2ao1 已接回并验证。发布和缺页仍依赖 View。** Runtime 与五端使用 `feat/kernelv2`。沿用 R1 的[等待](common-kernel-r1-task-waits-20261220.md)、[陷入](common-kernel-r1-accepted-entry-20261220.md)、[原 I/O](common-kernel-r1-io-20261220.md)、[现场](common-kernel-r1-registers-20261220.md)、[操作数](common-kernel-r1-operands-20261220.md)、[执行能力](common-kernel-r1-slices-20261220.md)和[配置与反查](common-kernel-r1-execution-20261220.md)。默认部署仍为 Hosted。
 
 每次交接先重读[完整计划](../roadmap/common-kernel-native-execution-20261220.md)，按[阶段复审](../roadmap/common-kernel-native-execution-20261220.md#阶段复审)逐行核对。此表只保留当前结论和证据入口。历史记录由 Git 及各批报告保留。
 
@@ -10,20 +10,20 @@
 |---|---|---|---|
 | R0 · 1–3 | 已验收基本运行 | [改前版本](#版本和复现)与[正式镜像结果](common-kernel-r0-mounts-20261220.md)。双架构 no_std、Hosted 检查、HVF/KVM/WHPX 重启通过 | 后续按受影响路径回放。Windows 整包重建、完整版本矩阵归 R7 |
 | R1 · 4–5 | 任务状态已分离，硬件接口仍依赖 View | [最后调用者与十次回放](common-kernel-r1-execution-20261220.md)。硬件配置零字节，原始指令预算和普通执行签名已分离。Work 与 Cpu 仍要求执行视图 | 与 R2 一起移除硬件准入、调度和 syscall 对软件视图的依赖。父提交和新内核均曾出现长停顿 |
-| R2 · 6–8 | 共享句柄和 Guest 根安装归属 mm | [执行域与 PFN](common-kernel-native-mm-20261220.md)、[实际 PTE](common-kernel-pte-20261221.md)、[区间](common-kernel-vma-20261221.md)、[预留](common-kernel-guards-20261221.md)、[匿名后备](common-kernel-physical-faults-20261221.md)、[原槽号](common-kernel-original-slots-20261221.md)、[页表变更](common-kernel-table-edits-20261221.md)、[软件翻译](common-kernel-software-translation-20261221.md)、[CPU 投影](common-kernel-cpu-projection-20261221.md)、[写者与观察](common-kernel-grant-aliases-20261221.md)、[私有页所有权](common-kernel-private-owners-20261221.md)、[短映射与移动](common-kernel-vma-owners-20261221.md)、[稀疏继承](common-kernel-sparse-fork-20261221.md)、[额度](common-kernel-sparse-budgets-20261221.md)、[私有写入](common-kernel-private-publication-20261221.md)、[共享写回](common-kernel-physical-writes-20261221.md)、[映射失效](common-kernel-mm-revocation-20261221.md)、[共享与根安装](common-kernel-mm-handles-20261221.md)、[本次自省](common-kernel-r2-native-review-20261221.md)。原 PFN 和 PTE 已接管。三端同核各 512 次交接有 516 次准入、515 次根复用。严格清单仍为 206 / 25 / 32 | 先拒绝同物理页重映射前的旧写凭据，拆除硬件缺页和显式发布对 View 的依赖，接着处理 Work、Cpu 和 syscall |
+| R2 · 6–8 | 原 mm 已接管缺页服务与登记，授权按实际后备决定 | [执行域与 PFN](common-kernel-native-mm-20261220.md)、[实际 PTE](common-kernel-pte-20261221.md)、[区间](common-kernel-vma-20261221.md)、[预留](common-kernel-guards-20261221.md)、[匿名后备](common-kernel-physical-faults-20261221.md)、[原槽号](common-kernel-original-slots-20261221.md)、[页表变更](common-kernel-table-edits-20261221.md)、[软件翻译](common-kernel-software-translation-20261221.md)、[CPU 投影](common-kernel-cpu-projection-20261221.md)、[写者与观察](common-kernel-grant-aliases-20261221.md)、[私有页所有权](common-kernel-private-owners-20261221.md)、[短映射与移动](common-kernel-vma-owners-20261221.md)、[稀疏继承](common-kernel-sparse-fork-20261221.md)、[额度](common-kernel-sparse-budgets-20261221.md)、[私有写入](common-kernel-private-publication-20261221.md)、[共享写回](common-kernel-physical-writes-20261221.md)、[映射失效](common-kernel-mm-revocation-20261221.md)、[共享与根安装](common-kernel-mm-handles-20261221.md)、[改序后复审](common-kernel-r2-native-review-20261221.md)、[R2ao 自省](common-kernel-r2ao-review-20261221.md)、[缺页和物理写入授权](common-kernel-mm-grants-20261221.md)。原 PFN 和 PTE 已接管。三端同核各 512 次交接有 516 次准入、515 次根复用。当前严格清单为 202 / 25 / 32，均未归零 | 拆除硬件显式发布和缺页对 View 的依赖，接着处理 Work、Cpu 和 syscall |
 | R3 · 9–10 | 尚未硬件直访 | [物理后备固定宽度读写](common-kernel-r1-operands-20261220.md)复用原检查和分片访问，已脱离解释器操作数表。常驻页仍需在软件中查页 | 确认对应映射寿命后接入当前 mm 的硬件访问，验证跨页、部分完成、异常恢复及远端 mm |
-| R4 · 11–13 | 计时归属已修正，同核与跨核回退待解 | [计时归属](common-kernel-r4-accounting-20261220.md)与[交接实测](common-kernel-r2-handoff-20261220.md)。R2o 在 WHPX 的 22/24 对比 R1f 慢，旧线程时钟无法比较总核时。[R2am 对 R2al](common-kernel-mm-handles-20261221.md#交接) WHPX 跨核慢 33/42，中位 +26.1%。[R2an3 对 R2am2](common-kernel-r2-native-review-20261221.md#成本和反证) HVF 同核慢 20/20，中位 +1.6%。WHPX 跨核方向不一致。未达放行要求 | 先随 R2 移除调度的 View 依赖，再追踪唤醒到执行并消除普通交接的全局选择，核对公平性及身份 |
+| R4 · 11–13 | 计时归属已修正，同核与跨核回退待解 | [计时归属](common-kernel-r4-accounting-20261220.md)与[交接实测](common-kernel-r2-handoff-20261220.md)。R2o 在 WHPX 的 22/24 对比 R1f 慢，旧线程时钟无法比较总核时。[R2am 对 R2al](common-kernel-mm-handles-20261221.md#交接) WHPX 跨核慢 33/42，中位 +26.1%。[R2an3 对 R2am2](common-kernel-r2-native-review-20261221.md#成本和反证) HVF 同核慢 20/20，中位 +1.6%。R2ao1 对 R2am2 WHPX 同核慢 34/42、跨核慢 29/42，HVF 同核慢 19/20。未达放行要求 | 先随 R2 移除调度的 View 依赖，再追踪唤醒到执行并消除普通交接的全局选择，核对公平性及身份 |
 | R5 · 14–15 | 可审查入口 | [硬件拦截记录](common-kernel-implicit-exits-20261219.md)可复用。尚未证明所有入口可省略完整保存 | 先审查编译产物。改保存策略前覆盖信号、嵌套、向量、迁移和任务隔离 |
 | R6 · 16–17 | 事件来源待核对 | [混合设备](common-kernel-mixed-devices-20261218.md)与[固定页回放](common-kernel-r2-handoff-20261220.md)。R2s 两次首滚窗口回执 21.13、17.05 Hz，最长 rAF 空窗 1.61、2.24 秒。未测实际不同呈现帧 | R4 回查任务交接，R6 补单设备、持续事件和实际呈现。授权依赖 R2、R3 |
 | R7 · 18–20 | 未放行 | 实测两个 Linux 环境的交接、撤销及 COW 行为。历史 gVisor 与浏览器数据不能代表新版本 | 集成时补四方同机对照、旧 Guest 纵向回放、双 ABI 差分、五端产品演练和旧入口核查 |
 
 ## 最近一次全计划复审
 
-2026-12-21，按项目所有者要求重读[完整计划](../roadmap/common-kernel-native-execution-20261220.md)第 0–6 节，版本 `8fdf1474`。核对改序点 `e001caaf`、已交付 Runtime `c321cfe9` 与五端引用、本地候选及隔离实验。沿用阶段内编号，旧第 446 批未标完成。
+2026-12-21，恢复迭代和上下文时重读[执行计划](../roadmap/common-kernel-native-execution-20261220.md)第 0–6 节，计划版本 `8fdf1474`。核对父版本 `e0401e17`、R2an3 与 R2ao1 接回版、镜像与五端引用。[自省后的 20 项目标](common-kernel-r2-native-review-20261221.md#接下来-20-项目标)继续有效。
 
-**本次复审**　[实测、未通过项与后续 20 项目标](common-kernel-r2-native-review-20261221.md)。R0 启动仍有效。R1 的 Session、Engine 显式依赖仍各 100、10 条。R2 已去掉页表镜像，硬件路径还要求冻结视图。R2an3 候选过 171+6 个 Guest 用例，HVF 同核有回退。R2ao 隔离实验同后备重映射失败。R3 未实现当前 mm 常驻直访。R4 同核和跨核疑点未关闭。R5 保留完整现场。R6 欠当前浏览器时间线和实际呈现。R7 欠四方基线、双 ABI gVisor 与五端产品验收。维持 Hosted 默认。
+**本轮变化**　R2 第 2 步。原 mm 管缺页服务、用户缺页登记和退出。授权按实际后备取得，拒绝重映射和执行权限变更后的旧凭据。删除四项冻结 Frame 硬件策略。三端 Guest 共 171/171，用户缺页 6/6，Hosted 相关入口通过。R4 同核与跨核回退保留。R0 基本运行沿用，R1 的 Work 和 Cpu、R3 的用户访问、R5 现场、R6 设备与真实浏览器、R7 兼容性和五端产品仍按上表验收。继续 Hosted 默认。
 
-**下一步**　按 R2 第二步继续。先用同一地址、槽号和物理页重建映射，验证新旧写授权、脏位、权限和最后释放。随后从实际硬件入口去除旧依赖。禁止删撤销确认或在旧视图上继续调优。
+**下一步**　R2ap 将显式发布交还给原 mm 与物理页，测试没有 View 和缓存时的写回、重映射、旧授权和最后释放。沿用 writes、mappings、withdrawal、handoff 与高地址撤销。接着处理缺页、用户访问与调度入口。同核重复准入未消失，暂停旧路径调优。
 
 ## 版本和复现
 

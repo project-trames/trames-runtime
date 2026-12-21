@@ -6,12 +6,15 @@ fn an_unregistered_or_closed_probe_does_not_lock_ordinary_memory_accesses() {
     let file = memory.userfaultfd(true);
     file.initialize().unwrap();
     assert!(!memory.async_faults_possible());
-    let faults = file.faults.clone();
-    faults.0.edit(|_| {
-        assert!(UserAccessScope::for_memory(&memory).is_none());
-        assert_eq!(memory.read_array::<1>(0x10000).unwrap(), [0]);
-    });
+    assert!(memory.owner.mm.userfaults.is_none());
+    assert!(file.faults.get().is_none());
+    assert!(UserAccessScope::for_memory(&memory).is_none());
+    assert_eq!(file.read(32), Err(11));
+    assert_eq!(file.poll(1, true).0, 0);
+    file.wake(0x10000, PAGE_SIZE).unwrap();
+    assert_eq!(memory.read_array::<1>(0x10000).unwrap(), [0]);
     finish(&mut memory, file.register(0x10000, PAGE_SIZE).unwrap());
+    let faults = file.faults.get().unwrap().clone();
     assert!(memory.userfaults_active());
     assert!(memory.async_faults_possible());
     drop(file);
@@ -165,6 +168,41 @@ fn user_only_rejects_kernel_copies_and_shared_mm_preserves_original_registration
 }
 
 #[test]
+fn rejected_registration_never_attaches_and_disjoint_handlers_share_one_registry() {
+    let mut memory = memory();
+    let first = memory.userfaultfd(false);
+    let second = memory.userfaultfd(false);
+    first.initialize().unwrap();
+    second.initialize().unwrap();
+    let unmapped = first.register(0x30000, PAGE_SIZE).unwrap();
+    assert!(memory.activate_proc_reads());
+    assert_eq!(unmapped.result(), Some(Err(12)));
+    assert!(first.faults.get().is_none());
+    assert!(memory.owner.mm.userfaults.is_none());
+    assert!(!memory.async_faults_possible());
+    finish(&mut memory, first.register(0x10000, PAGE_SIZE).unwrap());
+    let conflict = second.register(0x10000, PAGE_SIZE).unwrap();
+    assert!(memory.activate_proc_reads());
+    assert_eq!(conflict.result(), Some(Err(16)));
+    assert!(second.faults.get().is_none());
+    let foreign = second.fill(0x10000, None, true).unwrap();
+    assert!(memory.activate_proc_reads());
+    assert_eq!(foreign.result(), Some(Err(2)));
+    finish(&mut memory, second.register(0x11000, PAGE_SIZE).unwrap());
+    let faults = memory.owner.mm.userfaults.as_ref().unwrap();
+    assert!(Arc::ptr_eq(faults, first.faults.get().unwrap()));
+    assert!(Arc::ptr_eq(faults, second.faults.get().unwrap()));
+    let a = pending(memory.read_array::<1>(0x10000).unwrap_err());
+    let b = pending(memory.read_array::<1>(0x11000).unwrap_err());
+    drop(first);
+    assert!(a.wait.ready() && !b.wait.ready());
+    assert_eq!(second.read(64).unwrap().len(), 32);
+    drop(second);
+    assert!(b.wait.ready());
+    assert!(!memory.userfaults_active());
+}
+
+#[test]
 fn unregister_capability_covers_other_contexts_in_the_original_mm() {
     let mut memory = memory();
     let owner = memory.userfaultfd(false);
@@ -239,11 +277,19 @@ fn fill_covers_faults_arriving_after_allocation_selection_and_before_publication
         // Hold precisely the first fault selected by the fill preflight.
         let first = file
             .faults
+            .get()
+            .unwrap()
             .0
             .inspect(|state| state.pending.first(page))
             .unwrap();
-        let late = pending(file.faults.check(page, Access::Write).unwrap_err());
-        file.faults.filled(page, file.id, wake);
+        let late = pending(
+            file.faults
+                .get()
+                .unwrap()
+                .check(page, Access::Write)
+                .unwrap_err(),
+        );
+        file.faults.get().unwrap().filled(page, file.id, wake);
         assert_eq!(file.read(64), Err(11));
         assert_eq!(file.poll(1, true).0, 0);
         assert_eq!(early.wait.ready(), wake);
@@ -252,6 +298,8 @@ fn fill_covers_faults_arriving_after_allocation_selection_and_before_publication
         assert!(early.wait.ready() && late.wait.ready());
         assert!(file
             .faults
+            .get()
+            .unwrap()
             .0
             .inspect(|state| state.pending.first(page).is_none()));
         drop(first);
@@ -268,7 +316,13 @@ fn thousands_of_same_page_waiters_cancel_and_read_independently() {
     let mut waiters = Vec::new();
     for i in 0..8193 {
         let at = page + (i % 2) * PAGE_SIZE;
-        let fault = pending(file.faults.check(at, Access::Read).unwrap_err());
+        let fault = pending(
+            file.faults
+                .get()
+                .unwrap()
+                .check(at, Access::Read)
+                .unwrap_err(),
+        );
         waiters.push((i, at, fault));
     }
     waiters.retain(|(i, _, _)| i % 3 != 1);
@@ -290,7 +344,12 @@ fn thousands_of_same_page_waiters_cancel_and_read_independently() {
         assert_eq!(fault.wait.ready(), *at == page);
     }
     drop(waiters);
-    assert!(file.faults.0.inspect(|state| state.pending.is_empty()));
+    assert!(file
+        .faults
+        .get()
+        .unwrap()
+        .0
+        .inspect(|state| state.pending.is_empty()));
 }
 
 #[test]
@@ -301,7 +360,15 @@ fn concurrent_read_cancel_wake_and_close_leave_no_live_subscriptions() {
     let page = 0x11000;
     finish(&mut memory, file.register(page, PAGE_SIZE).unwrap());
     let waiters: Vec<_> = (0..512)
-        .map(|_| pending(file.faults.check(page, Access::Read).unwrap_err()))
+        .map(|_| {
+            pending(
+                file.faults
+                    .get()
+                    .unwrap()
+                    .check(page, Access::Read)
+                    .unwrap_err(),
+            )
+        })
         .collect();
     let (keep, cancel): (Vec<_>, Vec<_>) = waiters
         .into_iter()
@@ -321,8 +388,183 @@ fn concurrent_read_cancel_wake_and_close_leave_no_live_subscriptions() {
         file.wake(page, PAGE_SIZE).unwrap();
     });
     assert!(keep.iter().all(|(_, fault)| fault.wait.ready()));
-    assert!(file.faults.0.inspect(|state| state.pending.is_empty()));
-    let last = pending(file.faults.check(page, Access::Read).unwrap_err());
+    assert!(file
+        .faults
+        .get()
+        .unwrap()
+        .0
+        .inspect(|state| state.pending.is_empty()));
+    let last = pending(
+        file.faults
+            .get()
+            .unwrap()
+            .check(page, Access::Read)
+            .unwrap_err(),
+    );
     drop(file);
     assert!(last.wait.ready());
+}
+
+#[test]
+fn probe_keeps_existing_translations_and_only_registration_introduces_waits() {
+    for hardware in [false, true] {
+        let mut m = memory();
+        let mut registry = parallel::Registry::default();
+        if hardware {
+            registry.use_hardware();
+        }
+        let view = m.parallel_view(&mut registry).unwrap();
+        let file = m.userfaultfd(false);
+        file.initialize().unwrap();
+        assert!(m.owner.parallel_cache.is_some());
+        assert!(!view.userfaults_active());
+        assert!(!view.async_faults_possible());
+        assert_eq!(view.read_array::<1>(0x10000), Ok([0]));
+        let request = file.register(0x11000, PAGE_SIZE).unwrap();
+        assert!(!m.activate_proc_reads());
+        assert!(request.result().is_none());
+        drop(view);
+        finish(&mut m, request);
+        let view = m.parallel_view(&mut registry).unwrap();
+        assert!(view.userfaults_active() && view.async_faults_possible());
+        let wait = pending(view.read_array::<1>(0x11000).unwrap_err());
+        drop(file);
+        assert!(wait.wait.ready());
+        assert!(!view.userfaults_active() && view.async_faults_possible());
+        assert_eq!(view.read_array::<1>(0x11000), Ok([0]));
+    }
+}
+
+#[test]
+fn missing_registration_precedes_sparse_storage_and_follows_vma_permissions() {
+    for hardware in [false, true] {
+        let mut m = memory();
+        let base = 1 << 34;
+        m.map(base, 1 << 30, Permissions::R).unwrap();
+        let file = m.userfaultfd(false);
+        file.initialize().unwrap();
+        finish(&mut m, file.register(base, PAGE_SIZE).unwrap());
+        let store = m
+            .owner
+            .anonymous
+            .containing(base)
+            .unwrap()
+            .1
+            .template
+            .store
+            .clone();
+        assert!(store.lookup(base).is_none());
+        let mut registry = parallel::Registry::default();
+        if hardware {
+            registry.use_hardware();
+        }
+        let mut view = m.parallel_view(&mut registry).unwrap();
+        let (denied, missing) = if hardware {
+            view.enable_hardware();
+            let fault = |access| {
+                // SAFETY: the sole hardware actor. Both faults must resolve
+                // before a physical allocation or byte alias is attempted.
+                unsafe {
+                    view.export_hardware_page(base, access, |_| panic!("premature allocation"))
+                }
+                .err()
+                .unwrap()
+            };
+            (fault(Access::Write), fault(Access::Read))
+        } else {
+            (
+                view.write_array(base, [9]).unwrap_err(),
+                view.read_array::<1>(base).unwrap_err(),
+            )
+        };
+        assert_eq!(
+            denied,
+            MemoryError::Permission {
+                address: base,
+                access: Access::Write
+            }
+        );
+        let wait = pending(missing);
+        assert!(store.lookup(base).is_none());
+        assert_eq!(file.read(64).unwrap().len(), 32);
+        drop(view);
+        finish(
+            &mut m,
+            file.fill(base, Some(vec![47; PAGE_SIZE as usize]), true)
+                .unwrap(),
+        );
+        assert!(wait.wait.ready());
+        assert_eq!(m.read_array::<1>(base), Ok([47]));
+    }
+}
+
+#[test]
+fn rerun_isolates_old_handlers_waiters_and_their_cleanup() {
+    let mut m = memory();
+    let mut peer = m.share();
+    let old = m.userfaultfd(false);
+    old.initialize().unwrap();
+    finish(&mut peer, old.register(0x10000, PAGE_SIZE).unwrap());
+    let view = m.parallel_view(&mut Default::default()).unwrap();
+    let wait = pending(view.read_array::<1>(0x10000).unwrap_err());
+    peer.retire_memory_report();
+    assert!(wait.wait.ready());
+    assert_eq!(m.renew_memory_report(), Err(MemoryError::BackingIo(16)));
+    assert!(peer.has_memory_report(&old.report));
+    drop(view);
+    peer.renew_memory_report().unwrap();
+    let live = m.memory_report();
+    live.bind_read_waker(Arc::new(|_| {}));
+    assert!(live.alive());
+    assert!(!m.has_memory_report(&old.report));
+    assert!(!peer.async_faults_possible());
+    let new = peer.userfaultfd(false);
+    assert!(new.faults.get().is_none());
+    new.initialize().unwrap();
+    finish(&mut m, new.register(0x10000, PAGE_SIZE).unwrap());
+    assert!(!Arc::ptr_eq(
+        old.faults.get().unwrap(),
+        new.faults.get().unwrap()
+    ));
+    let fault = pending(peer.read_array::<1>(0x10000).unwrap_err());
+    assert!(matches!(old.register(0x10000, PAGE_SIZE), Err(3)));
+    assert!(matches!(old.fill(0x10000, None, true), Err(3)));
+    drop(old);
+    assert!(!fault.wait.ready());
+    assert_eq!(new.read(32).unwrap().len(), 32);
+    finish(
+        &mut peer,
+        new.fill(0x10000, Some(vec![63; PAGE_SIZE as usize]), true)
+            .unwrap(),
+    );
+    assert!(fault.wait.ready());
+    assert_eq!(m.read_array::<1>(0x10000), Ok([63]));
+}
+
+#[test]
+fn closing_or_unregistering_a_handler_preserves_the_accepted_copy_prefix() {
+    for unregister in [false, true] {
+        let mut m = memory();
+        m.write(0x10ffd, b"old").unwrap();
+        let file = m.userfaultfd(false);
+        file.initialize().unwrap();
+        finish(&mut m, file.register(0x11000, PAGE_SIZE).unwrap());
+        let input = CopiedInput::default();
+        let mut buffer = [0; 6];
+        let fault = pending(input.read(&m, 0x10ffd, &mut buffer).unwrap_err());
+        m.write(0x10ffd, b"new").unwrap();
+        if unregister {
+            finish(&mut m, file.unregister(0x11000, PAGE_SIZE).unwrap());
+        } else {
+            drop(file);
+        }
+        assert!(fault.wait.ready());
+        m.write(0x11000, b"end").unwrap();
+        input.read(&m, 0x10ffd, &mut buffer).unwrap();
+        assert_eq!(&buffer, b"oldend");
+        input.clear();
+        input.read(&m, 0x10ffd, &mut buffer).unwrap();
+        assert_eq!(&buffer, b"newend");
+        assert!(!m.try_fork().unwrap().async_faults_possible());
+    }
 }

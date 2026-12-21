@@ -1079,7 +1079,9 @@ impl Memory {
         self.owner.has_backings = true;
         self.owner.cpu_borrow_safe &= cpu_safe;
         self.owner.has_external_code |= external_code;
-        self.owner.has_async_sources |= async_sources;
+        if async_sources {
+            self.owner.mm.note_async_provider();
+        }
         Ok(())
     }
     pub fn prepare_sync(&self, address: u64, len: u64) -> Result<SyncRange, MemoryError> {
@@ -1192,7 +1194,7 @@ impl Memory {
             return Err(MemoryError::InvalidRange);
         }
         self.flush_before_edit()?;
-        if let Some(faults) = &self.owner.userfaults {
+        if let Some(faults) = self.owner.mm.userfaults.as_ref() {
             faults.remove(address, end, false, None);
         }
         self.invalidate_proc_reads(address, end);
@@ -1372,6 +1374,7 @@ impl Memory {
         let userfault = (old == new)
             .then(|| {
                 self.owner
+                    .mm
                     .userfaults
                     .as_ref()
                     .map(|faults| faults.in_place(old, old + old_len, old + new_len))
@@ -1380,6 +1383,7 @@ impl Memory {
         self.remap_inner(old, old_len, new, new_len, fixed)?;
         if let Some(saved) = userfault {
             self.owner
+                .mm
                 .userfaults
                 .as_ref()
                 .unwrap()
@@ -2063,6 +2067,36 @@ mod tests {
         assert!(pages.page(32).is_none());
         assert_eq!(pages.resident_pages(), 0);
     }
+    #[test]
+    fn rerun_shared_provider_requests_follow_the_live_mm() {
+        let mut mm = Memory::default();
+        let start = 1 << 34;
+        mm.map_shared_anonymous(start, 1 << 36, Permissions::RW, false)
+            .unwrap();
+        let mut registry = crate::parallel::Registry::default();
+        let previous = mm.memory_report();
+        drop(mm.parallel_view(&mut registry).unwrap());
+        mm.commit_parallel().unwrap();
+        mm.retire_memory_report();
+        mm.renew_memory_report().unwrap();
+        let live = mm.memory_report();
+        assert!(!previous.alive());
+        assert!(!live.same_resource(&previous));
+
+        let view = mm.parallel_view(&mut registry).unwrap();
+        let wait = match view.read_array::<1>(start) {
+            Err(MemoryError::Pending(f)) => f.wait,
+            other => panic!("new demand was not submitted: {other:?}"),
+        };
+        assert!(live.has_requested_reads());
+        assert!(!previous.has_requested_reads());
+        drop(view);
+        mm.commit_parallel().unwrap();
+        assert!(mm.activate_proc_reads());
+        assert!(wait.ready());
+        assert_eq!(mm.read_array::<1>(start), Ok([0]));
+    }
+
     #[test]
     fn sparse_worker_demand_joins_once_and_rejects_replaced_mappings() {
         let mut mm = Memory::default();

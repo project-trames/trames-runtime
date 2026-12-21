@@ -138,7 +138,9 @@ impl Memory {
     }
     fn forced_page(&self, address: u64, write: bool) -> Result<Translation, MemoryError> {
         Self::end(address, 1)?;
-        self.check_userfault(address, if write { Access::Write } else { Access::Read })?;
+        self.owner
+            .mm
+            .check_userfault(address, if write { Access::Write } else { Access::Read })?;
         let entry = self
             .translation(address & !(PAGE_SIZE - 1))
             .ok_or(MemoryError::Unmapped(address))?;
@@ -775,7 +777,7 @@ mod tests {
         mm.retire_memory_report();
         assert!(done.ready());
         assert_eq!(pending.take(), Some(Err(TransferError::Retired)));
-        mm.renew_memory_report();
+        mm.renew_memory_report().unwrap();
         assert!(!old.matches(&mm.memory_report()));
         assert!(matches!(
             old.submit(0x1000, true, vec![3], signal()),

@@ -157,7 +157,7 @@ mod tests {
         memory.retire_memory_report();
         assert_eq!(request.result(), Some(Err(3)));
         assert_eq!(release.result(), Some(Ok(Vec::new())));
-        memory.renew_memory_report();
+        memory.renew_memory_report().unwrap();
         assert!(!original.same_resource(&memory.memory_report()));
     }
 }

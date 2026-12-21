@@ -309,10 +309,10 @@ impl View {
     pub(super) fn fork_write_source<'a>(&self, frame: &'a Frame) -> Option<&'a Arc<SharedPage>> {
         frame.bytes.hardware_constant.get().filter(|_| {
             self.hardware_actors != HardwareActors::Unverified
-                && self.snapshot.userfaults.is_none()
+                && !self.mm().userfaults_active()
                 && !frame.permissions.execute
-                && !frame.hardware_track_writes
-                && frame.hardware_write_epoch.is_none()
+                && frame.direct
+                && !frame.target.shared()
                 && frame.bytes.constant.is_none()
         })
     }
@@ -374,6 +374,9 @@ impl View {
         if !frame.permissions.allows(access) {
             return Err(MemoryError::Permission { address, access });
         }
+        if admitted.is_some() {
+            self.mm().check_userfault(address, access)?;
+        }
         Ok(Some(frame))
     }
 
@@ -385,9 +388,6 @@ impl View {
             if let Some(frame) = self.anonymous_access(address, access)? {
                 if frame.pending_fork() {
                     return self.explicit_access(frame, address, access);
-                }
-                if let Some(faults) = &self.snapshot.userfaults {
-                    faults.check(address, access)?;
                 }
                 if self.operands.is_none() {
                     return Ok(frame);
@@ -418,7 +418,7 @@ impl View {
 
     pub(super) fn missing_access(&self, address: u64) -> MemoryError {
         match &self.stack_limits {
-            Some(policy) => self.snapshot.anonymous.report.stack_fault(address, policy),
+            Some(policy) => self.mm().stack_fault(address, policy),
             None => MemoryError::Unmapped(address),
         }
     }
@@ -437,13 +437,11 @@ impl View {
             return Err(error.clone().at_access(address));
         }
         if access == Access::Write {
-            if let Some(error) = &frame.write_error {
+            if let Some(error) = frame.target.error() {
                 return Err(error.clone().at_access(address));
             }
         }
-        if let Some(faults) = &self.snapshot.userfaults {
-            faults.check(address, access)?;
-        }
+        self.mm().check_userfault(address, access)?;
         if access == Access::Write && frame.pending_fork() {
             // The task owns its pressure/cgroup context here. On failure
             // leave the original physical sharing and translations intact.
@@ -456,15 +454,11 @@ impl View {
             // keep reading the right bytes and upgrade on their own fault.
             if let Some(page) = self
                 .fork_write_source(frame)
-                .filter(|_| frame.fork_source.as_ref().unwrap().strong_count() == 1)
+                .filter(|_| frame.target.fork().unwrap().strong_count() == 1)
             {
                 frame.bytes.loaded.get_or_publish(|| page.clone());
             } else {
-                return Err(self
-                    .snapshot
-                    .anonymous
-                    .report
-                    .request_fork_write(address, frame.bytes.identity));
+                return Err(self.mm().request_fork_write(address, frame.bytes.identity));
             }
         }
         let Some(operands) = &self.operands else {
@@ -1299,10 +1293,7 @@ impl CpuMemory for View {
     }
     #[inline]
     fn userfaults_active(&self) -> bool {
-        self.snapshot
-            .userfaults
-            .as_ref()
-            .is_some_and(|faults| faults.active())
+        self.mm().userfaults_active()
     }
     fn mapped_at_or_after(&self, address: u64) -> bool {
         let address = address & 0x00ff_ffff_ffff_ffff;
@@ -1315,7 +1306,7 @@ impl CpuMemory for View {
             .is_some_and(|(_, end)| address < end)
     }
     fn async_faults_possible(&self) -> bool {
-        self.snapshot.async_sources || self.mm().account.copy_may_wait()
+        self.mm().async_faults_possible()
     }
     fn numa_mode_at(&self, address: u64) -> u32 {
         self.nodes.at(address)

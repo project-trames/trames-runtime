@@ -70,7 +70,12 @@ impl Account {
     // Hosted acquires these same resources synchronously.
     #[inline]
     pub(super) fn copy_may_wait(&self) -> bool {
-        cfg!(target_os = "none") || self.pressure_possible() || crate::CgroupMemoryTarget::active()
+        // Closing the last uffd wakes accepted copies. Until this image
+        // ends those operations can still own a prefix they must not replay.
+        cfg!(target_os = "none")
+            || self.userfault_controlled.load(Ordering::Relaxed)
+            || self.pressure_possible()
+            || crate::CgroupMemoryTarget::active()
     }
 
     // HostManaged has no extra allocation admission. Its native pager already
@@ -1089,10 +1094,8 @@ impl Memory {
         Arc::get_mut(&mut self.owner.mm)
             .expect("joined account")
             .account = account;
-        if !same && self.owner.report_cache.get_mut().is_some() {
-            // Refresh open /proc and pressure links at publication. A reader
-            // holding an existing report need never reopen it to see the RSS.
-            self.memory_report();
+        if !same {
+            self.owner.mm.rebind_report();
         }
         Ok(())
     }

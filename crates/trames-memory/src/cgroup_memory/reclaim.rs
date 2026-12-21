@@ -164,7 +164,7 @@ impl crate::CgroupReclaim for crate::report::Report {
         if bytes == 0 {
             return None;
         }
-        let report = MemoryReport(self.owner.upgrade()?.0.get()?.upgrade()?);
+        let report = MemoryReport(self.weak.upgrade()?);
         if !report.alive() || !report.supports_reads() {
             return None;
         }
@@ -176,6 +176,11 @@ impl crate::CgroupReclaim for crate::report::Report {
             .get_or_publish(Default::default)
             .0
             .edit(|requests| {
+                // Retirement either drains this request or preceded entry
+                // into the published queue. Never park after its final drain.
+                if !report.alive() {
+                    return None;
+                }
                 requests
                     .pending
                     .retain(|request| request.strong_count() != 0);
