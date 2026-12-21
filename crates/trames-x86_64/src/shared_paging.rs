@@ -915,6 +915,17 @@ impl<P: TablePage + Send + Sync> ChunkGuard<'_, P> {
                 Mapping::Small { count, .. } => usize::from(*count),
             };
             entry(chunk.directory.as_ref(), (self.key & 511) as usize).swap(0, Ordering::AcqRel);
+            // A CPU can still have the old page-table pointer cached. Break
+            // each tracked file leaf atomically with collecting its final D.
+            if let Mapping::Small { pt, .. } = &mapping {
+                if let Some(writers) = self.tables.writers.file_writers() {
+                    writers.remove_file_leaves(lo..hi, |va| {
+                        let index = ((va >> 12) & 511) as usize;
+                        let old = entry(pt.as_ref(), index).swap(0, Ordering::AcqRel);
+                        trames_execution::memory::dirty::x86_dirty(old) == Some(true)
+                    });
+                }
+            }
             self.tables.retire([Retired::Mapping(mapping)]);
             self.shard.chunks.remove(&self.key);
             return Ok(count);
@@ -924,10 +935,16 @@ impl<P: TablePage + Send + Sync> ChunkGuard<'_, P> {
             return Ok(0);
         };
         let mut retired = Vec::new();
+        let writers = self.tables.writers.file_writers();
         for va in (lo..hi).step_by(PAGE_SIZE as usize) {
             let index = ((va >> 12) & 511) as usize;
             if let Some(leaf) = leaves[index].take() {
-                entry(pt.as_ref(), index).swap(0, Ordering::AcqRel);
+                let old = entry(pt.as_ref(), index).swap(0, Ordering::AcqRel);
+                if let Some(writers) = &writers {
+                    if trames_execution::memory::dirty::x86_dirty(old) == Some(true) {
+                        writers.removed_dirty(va);
+                    }
+                }
                 retired.push(Retired::Leaf(leaf));
                 *count -= 1;
             }
@@ -1160,6 +1177,85 @@ mod tests {
             .unwrap();
         assert_eq!(tables.writer_counts(), (0, 0));
         assert!(harvest().is_empty());
+    }
+
+    #[test]
+    fn live_leaf_and_directory_withdrawal_preserve_only_the_last_dirty_write() {
+        for span in [2 * PAGE_SIZE, BLOCK_SIZE] {
+            let pool = Pool::new();
+            let tables = SharedTables::<Page>::new(36).unwrap();
+            let va = BLOCK_SIZE;
+            let pages = trames_memory::SharedAnonymousPages::default();
+            let dirty = pages.first(2).unwrap();
+            let clean = pages.page(1).unwrap();
+            let mut memory = trames_memory::Memory::unprojected(1 << 26);
+            memory
+                .map_linear(
+                    va,
+                    2 * PAGE_SIZE,
+                    dirty.clone(),
+                    true,
+                    Permissions::RW,
+                    false,
+                )
+                .unwrap();
+            let view = memory.task_memory().unwrap();
+            for offset in [0, PAGE_SIZE] {
+                let at = va + offset;
+                let admission = view.mm().with_hosted_root(|root| {
+                    // SAFETY: this test owns both CPU access and the simulated PTE.
+                    unsafe {
+                        root.resolve_hosted(
+                            &view.fault(),
+                            at,
+                            Access::Write,
+                            |bytes| {
+                                let frame = Ram::new(0x1000_0000 + offset, 4096);
+                                if let Some(src) = bytes {
+                                    std::ptr::copy_nonoverlapping(
+                                        src.as_ptr(),
+                                        frame.pointer(),
+                                        src.len(),
+                                    );
+                                }
+                                Ok(frame)
+                            },
+                            |_| panic!("unexpected anonymous import"),
+                        )
+                        .unwrap()
+                    }
+                });
+                tables
+                    .lock(at)
+                    .map_4k(at, admission, || pool.page())
+                    .unwrap();
+            }
+            assert_eq!(tables.writer_counts(), (2, 1));
+            let before = (dirty.version(), clean.version());
+            {
+                let guard = tables.lock(va);
+                let Some(Mapping::Small { pt, .. }) = &guard.shard.chunks[&guard.key].mapping
+                else {
+                    panic!("missing leaf");
+                };
+                entry(pt.as_ref(), 0).fetch_or(0x60, Ordering::Relaxed);
+                entry(pt.as_ref(), 1).fetch_or(0x20, Ordering::Relaxed);
+            }
+            assert_eq!(
+                tables
+                    .invalidate_range(va..va + span, || pool.page())
+                    .unwrap(),
+                2
+            );
+            assert_eq!(tables.writer_counts(), (0, 0));
+            drop(view);
+            memory.publish_joined().unwrap();
+            assert_ne!(dirty.version(), before.0);
+            assert_eq!(clean.version(), before.1);
+            let version = dirty.version();
+            memory.publish_joined().unwrap();
+            assert_eq!(dirty.version(), version);
+        }
     }
 
     #[test]

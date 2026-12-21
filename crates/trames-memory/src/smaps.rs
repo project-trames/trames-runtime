@@ -164,9 +164,8 @@ impl Memory {
                         "dc",
                         self.owner.vma_policy.nofork.contains(start)
                             || self
-                                .page_for_access_unchecked(start)
-                                .and_then(|p| p.backing.as_ref())
-                                .is_some_and(|b| !b.object.inherit_on_fork()),
+                                .mapping_attributes(start)
+                                .is_some_and(|p| !p.inherit_on_fork()),
                     ),
                     ("de", !self.mapping_expandable(start)),
                 ] {

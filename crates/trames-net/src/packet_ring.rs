@@ -104,7 +104,9 @@ impl Ring {
         } else {
             None
         };
-        let pages = if trames_shared::memory::sparse_backing(size as u64) {
+        // Retain a direct slot per packet page for small rings. This is
+        // private socket storage, independent of every VMA that maps it.
+        let pages = if size > 2 * 1024 * 1024 {
             Pages::Sparse(trames_shared::memory::SparsePages::new(
                 (size / PAGE) as u64,
             ))
@@ -173,12 +175,7 @@ impl Ring {
     pub fn mapped(&self) -> bool {
         Arc::strong_count(&self.storage) > 1
     }
-    pub fn pages(
-        &self,
-        owner: Arc<dyn Send + Sync>,
-        len: u64,
-        source_only: bool,
-    ) -> Result<Vec<Arc<dyn PageBacking>>> {
+    pub fn source(&self, owner: Arc<dyn Send + Sync>, len: u64) -> Result<Arc<dyn PageBacking>> {
         if len != self.storage.count as u64 * PAGE_SIZE {
             return Err(NetError(22));
         }
@@ -186,15 +183,11 @@ impl Ring {
             storage: self.storage.clone(),
             _description: owner,
         });
-        Ok((0..if source_only { 1 } else { self.storage.count })
-            .map(|index| {
-                Arc::new(Page {
-                    bytes: Published::new(),
-                    mapping: mapping.clone(),
-                    index,
-                }) as Arc<dyn PageBacking>
-            })
-            .collect())
+        Ok(Arc::new(Page {
+            bytes: Published::new(),
+            mapping,
+            index: 0,
+        }))
     }
     pub fn receive(
         &mut self,
@@ -269,6 +262,12 @@ impl Page {
     }
 }
 impl PageBacking for Page {
+    fn write_tracking(&self) -> trames_memory::WriteTracking {
+        trames_memory::WriteTracking::Ram
+    }
+    fn fixed_storage(&self) -> bool {
+        true
+    }
     fn linear_mapping(&self) -> bool {
         true
     }

@@ -18,9 +18,9 @@
 
 **2026-12-21 复审约束。** [R2av 切换及实测](../validation/common-kernel-native-mm-cut-20261221.md)后先交付 profile 供项目所有者审查。审查前不实施新的性能优化。禁止为当前 mm 已映射的普通访存添加预防性软件许可、逐次重复的所有权验证或由硬件已执行的权限检查。保留真实 Linux 权限、地址界限、生命周期和故障恢复。需要额外同步时，必须指出缺少它会破坏的具体并发不变量及对应测试。
 
-### R2av 后的下一次切换 · 常驻 mm 与定向撤销
+### R2aw · 常驻 mm 与定向撤销
 
-先读[调查与可复现反例](../validation/common-kernel-mm-lifetime-20261221.md)和[完整切换计划](common-kernel-mm-lifetime-20261221.md)。本次基线为 Runtime `8d43a85f`。R2av 已经删除硬件视图入口。现有文件驻留仍能引发多余撤销，普通映射操作仍能要求任务集体归还 mm。重新打开 R2 的缺页与失效条件，以及 R1、R3、R4 所涉及的任务引用、等待和恢复。审查通过后按新计划第 6 节一次切完并集中验证，保留本总计划的阶段复审、性能、兼容性与发布要求。暂缓独立的调度策略和设备调优。
+先读[调查与交付验证](../validation/common-kernel-mm-lifetime-20261221.md)和[完整切换计划](common-kernel-mm-lifetime-20261221.md)。从 Runtime `8d43a85f` 出发，普通文件与特殊映射已改用原 mm 的区间和按需后备。实测的重复访问、无关文件和普通映射同伴反例已消失。验收范围限已回放的输入。后续按同一计划核对在途授权、最后释放、无稳定通知的来源及真实撤销。保留 HVF 的 fork 交接回退和 Firefox 的退出超时。按项目所有者要求暂停 Windows 性能测试，允许必要的无窗口正确性回放。R3 的错误和恢复差分可独立开展。暂缓独立的调度策略和设备调优。
 
 ### R2av 已完成的切换 · 历史起点与保留条件
 
@@ -281,7 +281,7 @@ R0–R7 标识阶段，1–20 标识工作目标。实际交付批次独立续�
 - **行为。** 原内存测试和[跨执行器撤销](../../tests/abi/revocation.rs)先行，接着用 [handoff](../../tests/abi/guest/session_handoff.py)、[withdrawal](../../tests/abi/guest/session_withdrawal.py)、[mappings](../../tests/abi/guest/session_mappings.py)、[writes](../../tests/abi/guest/session_writes.py) 测正式路径，适用时对照相同 Linux ELF。单核验本地交接，多核增测并发撤销、持锁核被抢占与离线核恢复。补充原脚本未覆盖的失败与最后释放。Hosted 解释器、原生函数及 Linux ARM JIT 各回测撤销和高地址。
 - **规模与成本。** 独立增加虚拟跨度、实际触页数、VMA 数、同 mm 线程数、无关共享页数与 vCPU 数。固定其余变量，记录区间、页表、物理页、辅助索引和线程分摊字节。无变化交接对页数零遍历，未触页区间成本不随跨度逐页增长。按第 5 节复测 WHPX 跨核回退与固定 PNG、首页，窗口回执和实际呈现分开。未解决的回退继续阻止放行，禁止在旧视图路径上恢复调优。
 
-**三种证据缺一不可。** [源码检查](../../tests/abi/kernel-std/README.md#native-memory-dependencies)按调用方只减不增，结束时对 Runtime、HVF、WHPX 分别执行 `--native-mm-clean`。独立构建证明硬件产物无法依赖软件视图。实际运行证明语义、资源寿命与成本。R2av 已通过原清单归零与独立构建。新切换还须证明运行时不再依赖全局对账与任务收回，产品验收继续挂账。
+**三种证据缺一不可。** [源码检查](../../tests/abi/kernel-std/README.md#native-memory-dependencies)按调用方只减不增，结束时对 Runtime、HVF、WHPX 分别执行 `--native-mm-clean`。独立构建证明硬件产物无法依赖软件视图。实际运行证明语义、资源寿命与成本。R2av 已通过原清单归零与独立构建。R2aw 在第 15 节所列映射输入上通过。还须扩展在途授权、实际并发和资源成本证据，产品验收继续挂账。
 
 **判断是否做了减法。** 用相同稀疏区间、常驻页和线程数记录 VMA 数、常驻页数、页表页数、额外索引字节及每次修改的发布次数。硬件不再因新建线程、缺页或普通映射修改准备软件执行快照。页表撤销只对可能使用旧翻译的 CPU 与受影响的真实别名生效。R2 各组保留权限、最后写入、信号、内存额度和释放验证。R3 补硬件用户访问异常恢复，R4 补等待到执行的计时与公平性。每个可独立验证的行为完成后就提交并配对，性能未达标单列，不能合入主线。
 
@@ -444,4 +444,4 @@ R0 到 R7 均执行。首次进入、准备结束、切换到独立工作、恢�
 
 ### 上下文恢复短文
 
-> R1 起使用 `feat/kernelv2`，Runtime 与五端引用配对。每阶段进入、退出、转向和上下文恢复时重读 common-kernel-native-execution-20261220.md 全文，核对 Git、镜像、批次和验证记录，审视 R0–R7 并更新 common-kernel-native-progress.md。复用一套 Rust Linux 内核与 Hosted 测试。按 CPU、Task、mm 和事件设计，补偿留给相应后端。Guest 内部不主动跨 VM，复用宿主 API 与驱动。保留 Hosted 解释器、JIT、HVF、KVM、WHPX 和现有网络，延后 Tramix 与网络 v2。R2av 已删除硬件视图。下一步重读 [常驻 mm 切换计划](common-kernel-mm-lifetime-20261221.md)和[最新复现](../validation/common-kernel-mm-lifetime-20261221.md)。待审查后，以稳定 mm、轻量 VMA、原页缓存和硬件 PTE 一次切完文件缺页、定向撤销与任务寿命，删除全局对账和普通内存 checkpoint 后集中编译修复验收。每批交付一个完整行为，接管即删旧路，局部阻塞继续独立项。每 20 批自省。R7 核验原生、历史与当前 Hosted、Guest，缺测不放行。
+> R1 起使用 `feat/kernelv2`，Runtime 与五端引用配对。每阶段进入、退出、转向和上下文恢复时重读 common-kernel-native-execution-20261220.md 全文，核对 Git、镜像、批次和验证记录，审视 R0–R7 并更新 common-kernel-native-progress.md。复用一套 Rust Linux 内核与 Hosted 测试。按 CPU、Task、mm 和事件设计，补偿留给相应后端。Guest 内部不主动跨 VM，复用宿主 API 与驱动。保留 Hosted 解释器、JIT、HVF、KVM、WHPX 和现有网络，延后 Tramix 与网络 v2。R2av 已删除硬件视图。R2aw 的文件首读、无关文件、同伴及特殊映射已回放。重读[常驻 mm 计划](common-kernel-mm-lifetime-20261221.md)和[交付验证](../validation/common-kernel-mm-lifetime-20261221.md)。优先处理在途授权、撤销与最后释放。核对 HVF fork 回退和 Firefox 退出。按原要求暂停 Windows 性能测试。关联迁移和删除一次做完，再集中验证。每批交付一个完整行为，接管即删旧路，局部阻塞继续独立项。每 20 批自省。R7 核验原生、历史与当前 Hosted、Guest，缺测不放行。

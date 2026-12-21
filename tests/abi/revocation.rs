@@ -154,8 +154,12 @@ impl PageBacking for FilePage {
     fn parallel_metadata_changes_since(&self, old: u64) -> Option<Vec<std::ops::Range<u64>>> {
         (self.writer_versions && old == self.length.load(Ordering::Relaxed)).then(Vec::new)
     }
-    fn hardware_writer_versions(&self) -> bool {
-        self.writer_versions
+    fn write_tracking(&self) -> trames_memory::WriteTracking {
+        if self.writer_versions {
+            trames_memory::WriteTracking::File
+        } else {
+            trames_memory::WriteTracking::Exact
+        }
     }
     fn check(&self, address: u64) -> Result<(), MemoryError> {
         if self.length.load(Ordering::Relaxed) == 0 {
@@ -596,8 +600,9 @@ fn scheduled<A: ExecutionArchitecture, C: Cpu<A>>(
         memory.publish_joined().unwrap();
         result
     });
-    // A cold shared VMA must fault back to its original mm. A writable
-    // anonymous block here would silently create a second set of bytes.
+    // Both engines must resolve the same original shared page. A hardware
+    // fault installs it directly. Only the software operand table demands
+    // a provider slot from the original mm before it can retry.
     let len = 32_u64 << 30;
     let mut sparse_trace = |engine: &mut C::Engine, at: u64| {
         let mut sparse = setup(code, 0);
@@ -611,11 +616,20 @@ fn scheduled<A: ExecutionArchitecture, C: Cpu<A>>(
             let result = run(engine, &mut view, at, write);
             drop(view);
             mm.publish_joined().unwrap();
-            let Err(MemoryError::Pending(fault)) = result else {
-                panic!("expected a shared mapping demand, got {result:?}")
-            };
-            assert!(mm.activate_proc_reads());
-            assert!(fault.wait.ready());
+            if C::Access::SOFTWARE {
+                let Err(MemoryError::Pending(fault)) = result else {
+                    panic!("expected a software mapping demand, got {result:?}")
+                };
+                assert!(mm.activate_proc_reads());
+                assert!(fault.wait.ready());
+            } else {
+                assert_eq!(
+                    result,
+                    Ok(STORED),
+                    "a hardware fault must resolve in this mm"
+                );
+                assert!(!mm.has_software_translations());
+            }
             let mut view = prepare(mm, &mut registry);
             assert_eq!(run(engine, &mut view, at, write), Ok(STORED));
             drop(view);

@@ -152,7 +152,7 @@ impl FilePage {
         self.source_generation.fetch_add(1, Ordering::Relaxed);
         drop(_permit);
         if let Some(state) = state.upgrade() {
-            state.changed(None);
+            state.replaced(*offset..offset.saturating_add(PAGE_SIZE));
         }
     }
 }

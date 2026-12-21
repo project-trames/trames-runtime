@@ -146,7 +146,52 @@ impl crate::FileLayouts {
     }
 }
 
+// A single committed operation can both detach a file and retire old
+// CPU translations. The task owns one result even if they finish in either
+// order. SyncTask keeps its own resource pins on cancellation.
+struct MappingClose {
+    file: Arc<FileResult>,
+    withdrawal: trames_memory::MappingCompletion,
+}
+impl trames_shared::ResourceWait for MappingClose {
+    fn ready(&self) -> bool {
+        self.file.ready() && self.withdrawal.as_ref().is_none_or(|w| w.ready())
+    }
+    fn subscribe(&self, signal: &Arc<IoSignal>) -> Vec<trames_shared::IoSubscription> {
+        let mut subscriptions = self
+            .withdrawal
+            .as_ref()
+            .map_or_else(Vec::new, |w| w.subscribe_changes(signal));
+        subscriptions.push(self.file.subscribe(signal));
+        subscriptions
+    }
+    fn deadline(&self) -> Option<trames_shared::time::Instant> {
+        self.withdrawal.as_ref().and_then(|w| w.deadline())
+    }
+}
+
 impl DirectSyscalls {
+    pub fn finish_mapping_close(
+        &self,
+        closed: Vec<Arc<dyn SyncResource>>,
+        withdrawal: trames_memory::MappingCompletion,
+    ) -> trames_memory::MappingCompletion {
+        if closed.is_empty() {
+            return withdrawal;
+        }
+        let file = self
+            .file_layouts
+            .as_ref()
+            .expect("original file layout executor")
+            .close_mappings(closed, 0);
+        if file.ready() {
+            return withdrawal;
+        }
+        Some(trames_memory::PageWait::resource(Arc::new(MappingClose {
+            file,
+            withdrawal,
+        })))
+    }
     pub(super) fn start_memory_sync(
         &self,
         args: [u64; 6],

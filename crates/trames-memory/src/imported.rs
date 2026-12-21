@@ -3,22 +3,54 @@
 use crate::*;
 use alloc::sync::Arc;
 
-struct ImportedPage(Arc<SharedPage>, u64, bool);
+struct Import {
+    allocation: SharedMapping,
+    end: usize,
+    domain: u64,
+}
+struct ImportedPage {
+    import: Arc<Import>,
+    offset: usize,
+    bytes: Arc<SharedPage>,
+}
+impl Import {
+    fn source(mapping: SharedMapping, len: u64) -> Result<Arc<dyn PageBacking>, MemoryError> {
+        let offset = mapping.allocation_offset();
+        let end = usize::try_from(len)
+            .ok()
+            .and_then(|n| offset.checked_add(n))
+            .filter(|&end| {
+                end <= mapping.allocation_len() && offset.is_multiple_of(PAGE_SIZE as usize)
+            })
+            .ok_or(MemoryError::InvalidRange)?;
+        let bytes = mapping.shared_page();
+        let import = Arc::new(Self {
+            allocation: mapping,
+            end,
+            domain: new_backing_identity(),
+        });
+        Ok(Arc::new(ImportedPage {
+            import,
+            offset,
+            bytes,
+        }))
+    }
+}
 impl PageBacking for ImportedPage {
     fn sync_required(&self) -> bool {
         false
     }
     fn external_code_updates(&self) -> bool {
-        self.0.has_external_revision()
+        self.bytes.has_external_revision()
     }
     fn cpu_borrow_safe(&self) -> bool {
         true
     }
     fn parallel_key(&self) -> Option<(u64, u64)> {
-        Some((self.0.identity, 0))
+        Some((self.bytes.identity, 0))
     }
     fn shared_page(&self) -> Option<Arc<SharedPage>> {
-        Some(self.0.clone())
+        Some(self.bytes.clone())
     }
     fn parallel_versioned(&self) -> bool {
         true
@@ -26,7 +58,7 @@ impl PageBacking for ImportedPage {
     fn parallel_metadata_domain(&self) -> Option<(u64, u64)> {
         // The allocation/page identity and infallible checks never change.
         // CPU bytes and their live SharedPage version are not cached here.
-        Some((self.1, 0))
+        Some((self.import.domain, 0))
     }
     fn parallel_commit_isolated(&self) -> bool {
         true
@@ -34,8 +66,10 @@ impl PageBacking for ImportedPage {
     fn native_resident(&self) -> bool {
         true
     }
-    fn hardware_write_epoch(&self) -> Option<Arc<core::sync::atomic::AtomicU64>> {
-        self.0.external_write_epoch()
+    fn write_tracking(&self) -> WriteTracking {
+        self.bytes
+            .external_write_epoch()
+            .map_or(WriteTracking::Exact, WriteTracking::Allocation)
     }
     fn publish_write(&self, _: usize, _: usize) -> Result<(), MemoryError> {
         backing_changed();
@@ -45,14 +79,14 @@ impl PageBacking for ImportedPage {
         Ok(())
     }
     fn read(&self, offset: usize, out: &mut [u8]) -> Result<(), MemoryError> {
-        self.0.copy_read(offset, out);
+        self.bytes.copy_read(offset, out);
         Ok(())
     }
     fn write(&self, offset: usize, bytes: &[u8]) -> Result<(), MemoryError> {
-        if !self.2 {
+        if !self.import.allocation.writable() {
             return Err(MemoryError::BackingIo(13));
         }
-        self.0.copy_write(offset, bytes);
+        self.bytes.copy_write(offset, bytes);
         backing_changed();
         Ok(())
     }
@@ -62,7 +96,7 @@ impl PageBacking for ImportedPage {
         len: usize,
         f: &mut dyn FnMut(&[u8]),
     ) -> Result<bool, MemoryError> {
-        self.0.with_read(offset, len, f);
+        self.bytes.with_read(offset, len, f);
         Ok(true)
     }
     fn with_write(
@@ -71,10 +105,10 @@ impl PageBacking for ImportedPage {
         len: usize,
         f: &mut dyn FnMut(&mut [u8]),
     ) -> Result<bool, MemoryError> {
-        if !self.2 {
+        if !self.import.allocation.writable() {
             return Err(MemoryError::BackingIo(13));
         }
-        self.0.with_write(offset, len, f);
+        self.bytes.with_write(offset, len, f);
         backing_changed();
         Ok(true)
     }
@@ -82,43 +116,56 @@ impl PageBacking for ImportedPage {
         Ok(())
     }
     fn version(&self) -> u64 {
-        self.0.revision()
+        self.bytes.revision()
     }
     fn writable(&self) -> bool {
-        self.2
+        self.import.allocation.writable()
     }
-    fn next_page(&self, _: u64) -> Result<Arc<dyn PageBacking>, MemoryError> {
-        Err(MemoryError::InvalidRange)
+    fn fixed_storage(&self) -> bool {
+        true
+    }
+    fn linear_mapping(&self) -> bool {
+        true
+    }
+    fn expandable(&self) -> bool {
+        false
+    }
+    fn next_page(&self, pages: u64) -> Result<Arc<dyn PageBacking>, MemoryError> {
+        let offset = usize::try_from(pages)
+            .ok()
+            .and_then(|p| p.checked_mul(PAGE_SIZE as usize))
+            .and_then(|n| self.offset.checked_add(n))
+            .filter(|&offset| offset < self.import.end)
+            .ok_or(MemoryError::InvalidRange)?;
+        let bytes = self
+            .import
+            .allocation
+            .with_offset(offset)
+            .ok_or(MemoryError::InvalidRange)?
+            .shared_page();
+        Ok(Arc::new(Self {
+            import: self.import.clone(),
+            offset,
+            bytes,
+        }))
     }
 }
 
 impl Memory {
-    fn imported_pages(
+    fn install_import(
+        &mut self,
+        address: u64,
         len: u64,
-        mapping: &SharedMapping,
-    ) -> Result<Vec<Arc<dyn PageBacking>>, MemoryError> {
-        let n = usize::try_from(len).map_err(|_| MemoryError::InvalidRange)?;
-        if !mapping
-            .allocation_offset()
-            .is_multiple_of(PAGE_SIZE as usize)
-            || mapping
-                .allocation_offset()
-                .checked_add(n)
-                .is_none_or(|end| end > mapping.allocation_len())
-        {
-            return Err(MemoryError::InvalidRange);
-        }
-        let domain = new_backing_identity();
-        Ok((0..n)
-            .step_by(PAGE_SIZE as usize)
-            .map(|offset| {
-                let page = mapping
-                    .with_offset(mapping.allocation_offset() + offset)
-                    .unwrap()
-                    .shared_page();
-                Arc::new(ImportedPage(page, domain, mapping.writable())) as Arc<dyn PageBacking>
-            })
-            .collect())
+        mapping: SharedMapping,
+        replace: bool,
+    ) -> Result<(), MemoryError> {
+        let permissions = if mapping.writable() {
+            Permissions::RW
+        } else {
+            Permissions::R
+        };
+        let source = Import::source(mapping, len)?;
+        self.map_linear(address, len, source, true, permissions, replace)
     }
     /// Map a new native resource under original structural-mm custody. The
     /// armed lease follows original backing identities through moved aliases;
@@ -135,14 +182,8 @@ impl Memory {
                 .map_imported_resource(address, len, mapping);
         }
         Self::mapping_end(address, len)?;
-        let objects = Self::imported_pages(len, &mapping)?;
-        let permissions = if mapping.writable() {
-            Permissions::RW
-        } else {
-            Permissions::R
-        };
-        self.map_backed(address, objects.clone(), true, permissions, false)?;
-        Ok(self.mapping_lease(objects))
+        self.install_import(address, len, mapping, false)?;
+        Ok(self.mapping_lease(address))
     }
     /// Replace an already-reserved writable range with an explicit shared resource
     /// mapping. The caller must use the ordinary joined structural-change boundary.
@@ -160,13 +201,7 @@ impl Memory {
         let n = usize::try_from(len).map_err(|_| MemoryError::InvalidRange)?;
         self.check(address, n, Access::Write)?;
         self.check(address, n, Access::Read)?;
-        let objects = Self::imported_pages(len, &mapping)?;
-        let permissions = if mapping.writable() {
-            Permissions::RW
-        } else {
-            Permissions::R
-        };
-        self.map_backed(address, objects, true, permissions, true)
+        self.install_import(address, len, mapping, true)
     }
 }
 
@@ -187,7 +222,7 @@ mod tests {
         }
     }
     fn mapping(drops: Arc<AtomicUsize>) -> SharedMapping {
-        let size = crate::host_mapping_granule();
+        let size = crate::host_mapping_granule().max(4 * PAGE_SIZE as usize);
         let layout = Layout::from_size_align(size, size).unwrap();
         let pointer = unsafe { alloc_zeroed(layout) };
         assert!(!pointer.is_null());
@@ -293,6 +328,27 @@ mod tests {
         assert_eq!(drops.load(Ordering::Relaxed), 1);
     }
     #[test]
+    fn cancelled_import_follows_untouched_split_and_move_but_never_reused_addresses() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut mm = Memory::default();
+        let p = PAGE_SIZE;
+        let lease = mm
+            .map_imported_resource(0x10000, 4 * p, mapping(drops.clone()))
+            .unwrap();
+        mm.protect(0x10000, p, Permissions::R).unwrap();
+        mm.map_fixed(0x11000, p, Permissions::RW).unwrap();
+        mm.remap(0x12000, 2 * p, 0x20000, 2 * p, false).unwrap();
+        mm.map(0x12000, 2 * p, Permissions::RW).unwrap();
+        mm.write(0x11000, &[71]).unwrap();
+        mm.write(0x13000, &[37]).unwrap();
+        drop(lease);
+        assert!(mm.reap_mapping_cleanup().unwrap());
+        assert!(mm.is_free(0x10000, p) && mm.is_free(0x20000, 2 * p));
+        assert_eq!(mm.read_array::<1>(0x11000).unwrap(), [71]);
+        assert_eq!(mm.read_array::<1>(0x13000).unwrap(), [37]);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+    }
+    #[test]
     fn import_checks_complete_geometry_and_permissions_before_replacing_bytes() {
         let drops = Arc::new(AtomicUsize::new(0));
         let mapping = mapping(drops);
@@ -353,9 +409,9 @@ mod tests {
         let mapping =
             mapping(Arc::new(AtomicUsize::new(0))).with_external_revision(revision.clone());
         let mut memory = Memory::default();
-        let objects = Memory::imported_pages(PAGE_SIZE, &mapping).unwrap();
+        let source = Import::source(mapping.clone(), PAGE_SIZE).unwrap();
         memory
-            .map_backed(0x10000, objects, false, Permissions::RW, false)
+            .map_linear(0x10000, PAGE_SIZE, source, false, Permissions::RW, false)
             .unwrap();
         memory.map(0x20000, PAGE_SIZE, Permissions::RW).unwrap();
         memory.import_mapping(0x20000, PAGE_SIZE, mapping).unwrap();
@@ -448,10 +504,14 @@ mod tests {
 
     #[test]
     fn hardware_data_publication_uses_one_allocation_epoch_and_preserves_reservations() {
+        for memory in [Memory::default(), Memory::unprojected(DEFAULT_MEMORY_LIMIT)] {
+            check_allocation_writes(memory);
+        }
+    }
+    fn check_allocation_writes(mut memory: Memory) {
         let revision = Arc::new(core::sync::atomic::AtomicU64::new(0));
         let mapping =
             mapping(Arc::new(AtomicUsize::new(0))).with_external_revision(revision.clone());
-        let mut memory = Memory::default();
         memory.map(0x10000, PAGE_SIZE, Permissions::RW).unwrap();
         memory
             .import_mapping(0x10000, PAGE_SIZE, mapping.clone())
@@ -459,6 +519,7 @@ mod tests {
         memory.map(0x20000, PAGE_SIZE, Permissions::RW).unwrap();
         memory.import_mapping(0x20000, PAGE_SIZE, mapping).unwrap();
 
+        let explicit = memory.owner.pages.contains_key(&0x10000);
         let mut view = memory.task_memory().unwrap();
         view.write_array(0x10000, [0; 8]).unwrap();
         view.read_array::<1>(0x20000).unwrap();
@@ -501,14 +562,19 @@ mod tests {
                 },
             )
             .unwrap();
-        let view = memory.task_memory().unwrap();
+        let code_epoch = memory.instruction_identity();
+        revision.fetch_add(1, Ordering::Relaxed);
+        external_memory_changed();
+        assert_ne!(memory.instruction_identity(), code_epoch);
+        let mut view = memory.task_memory().unwrap();
+        view.write_array(0x10000, [38]).unwrap();
         let code = view
             .mm()
             .hosted_root()
             .hardware_write_frame(0x10000)
             .unwrap();
         assert!(code.publication_epoch().is_none());
-        assert!(code.publication_word().is_some());
+        assert_eq!(code.publication_word().is_some(), explicit);
         let before = view.instruction_page_identity(0x10000).unwrap();
         let current_epoch = revision.load(Ordering::Relaxed);
         assert_eq!(

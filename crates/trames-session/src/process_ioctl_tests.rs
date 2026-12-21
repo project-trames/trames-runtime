@@ -48,14 +48,15 @@ fn binder_call_reply_parks_original_workers_with_one_or_many_cpu_slots() {
             .vfs
             .mapping_file(fd)
             .unwrap()
-            .binder_pages(0x100000, 0, 0x10000, false)
+            .binder_source(0x100000, 0, 0x10000, false)
             .unwrap()
             .unwrap();
         p.memory
-            .map_backed(
+            .map_linear(
                 0x100000,
+                0x10000,
                 pages,
-                false,
+                true,
                 Permissions {
                     read: true,
                     write: false,

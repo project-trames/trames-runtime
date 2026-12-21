@@ -1069,15 +1069,6 @@ impl Drop for Charge {
     }
 }
 impl Memory {
-    /// Virtual admission is independent of the number of reached pages.
-    pub fn check_backed_mapping(
-        &self,
-        address: u64,
-        len: u64,
-        _fixed: bool,
-    ) -> Result<(), MemoryError> {
-        Self::mapping_end(address, len).map(|_| ())
-    }
     /// Anonymous zero mappings are not resident until their first write. File
     /// mappings are charged on access; fork still charges each VM.
     pub fn resident_bytes(&self) -> usize {
@@ -1412,8 +1403,14 @@ mod tests {
             .unwrap();
         m.write_array(0x11000, [42u8]).unwrap();
         assert_eq!(m.resident_bytes(), 2 * P);
-        assert_eq!(m.check_backed_mapping(0x12000, PAGE_SIZE, false), Ok(()));
-        assert_eq!(m.check_backed_mapping(0x10000, PAGE_SIZE, true), Ok(()));
+        // Virtual admission still succeeds with the entire RSS budget in use.
+        let untouched = 0x900000;
+        m.map_shared_anonymous(untouched, PAGE_SIZE, Permissions::RW, false)
+            .unwrap();
+        m.map_shared_anonymous(untouched, PAGE_SIZE, Permissions::R, true)
+            .unwrap();
+        assert_eq!(m.resident_bytes(), 2 * P);
+        m.unmap(untouched, PAGE_SIZE).unwrap();
         assert_eq!(m.write_array(0x12000, [99u8]), Err(MemoryError::Limit));
         assert_eq!(m.read_array::<1>(0x12000), Ok([0]));
         m.discard(0x10000, PAGE_SIZE).unwrap();

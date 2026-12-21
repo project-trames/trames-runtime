@@ -28,9 +28,9 @@ impl Physical {
         self.check_write(mm, address, access, HardwareActors::Unverified)?;
         if access == Access::Write {
             self.charge().ensure_write()?;
-            if self.slot() != usize::MAX && self.provider().is_some() {
+            if let Some((slot, ..)) = self.file_slot() {
                 let journal = mm.writes.load().ok_or(MemoryError::InvalidRange)?;
-                if self.slot() / 64 >= journal.word_count() {
+                if slot / 64 >= journal.word_count() {
                     return Err(MemoryError::InvalidRange);
                 }
             }
@@ -61,7 +61,11 @@ impl Physical {
         if self.permissions.execute {
             mm.invalidate_instructions();
         }
-        if let Some((charge, _, access)) = self.provider() {
+        if let Some(writer) = self.direct_write() {
+            writer
+                .mark(parallel::page::mask(start, len))
+                .expect("pinned file write");
+        } else if let Some((slot, charge, access)) = self.file_slot() {
             match access {
                 FileAccess::Private => charge.hold_write(&self.bytes, WriteSource::Split),
                 FileAccess::Deferred => charge.hold_write(&self.bytes, WriteSource::Deferred),
@@ -70,11 +74,11 @@ impl Physical {
             }
             let mask = parallel::page::mask(start, len);
             self.bytes.dirty.fetch_or(mask, Ordering::Relaxed);
-            mm.writes
-                .load()
-                .expect("admitted write")
-                .mark(self.slot(), false);
+            mm.writes.load().expect("admitted write").mark(slot, false);
         } else {
+            // A kernel store into canonical RAM or imported data has
+            // already advanced the shared page and its reservations.
+            // The device epoch belongs to writes outside this path.
             mm.mark_private_writes();
         }
     }
@@ -328,7 +332,8 @@ impl CpuMemory for TaskMemory {
     fn prepare_sync(&self, address: u64, len: u64) -> Option<Result<SyncRange, MemoryError>> {
         let work = self.observed(address, |index| {
             let end = Memory::mapping_end(address, len)?;
-            crate::anonymous::validate(&index.read().layout, address, end)?;
+            let root = index.read().clone();
+            crate::anonymous::validate(&root.layout, address, end)?;
             let mut sources = Vec::new();
             for (_, &slot) in index.pages.range(address..end) {
                 let object = index.slot_value(slot, |page| {
@@ -341,7 +346,11 @@ impl CpuMemory for TaskMemory {
                     sources.push(object);
                 }
             }
-            SyncRange::capture(sources.iter())
+            SyncRange::capture(sources.iter().chain(crate::anonymous::shared_sources(
+                &root.ranges,
+                address,
+                end,
+            )))
         });
         match work {
             Ok(work) if !work.source_scoped() => None,

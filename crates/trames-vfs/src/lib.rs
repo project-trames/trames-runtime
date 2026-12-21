@@ -70,8 +70,8 @@ pub mod perf;
 mod resource_limits;
 pub use descriptor_factory::{DescriptorFactory, PreparedDescriptor, PreparedPair};
 pub use resource_limits::{
-    DescriptorCeiling, DescriptorLimit, FileSizeLimit, FixedLimits, MemoryResourceLimits,
-    MutableLimits, TaskLimit,
+    AioLimits, AioReservation, DescriptorCeiling, DescriptorLimit, FileSizeLimit, FixedLimits,
+    MemoryResourceLimits, MutableLimits, TaskLimit,
 };
 mod open_handle;
 pub use open_handle::OfdIdentity;

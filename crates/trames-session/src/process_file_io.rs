@@ -276,7 +276,7 @@ impl<C: Cpu> Kernel<C> {
             | trames_linux::FileBoundary::Ioctl(_)) => {
                 p.signals.finish_io();
                 let source = trames_linux::DirectSyscalls::new(p.linux.vfs.direct_descriptors())
-                    .with_aio(p.linux.aio.clone(), p.linux.vfs.native_events())
+                    .with_task_aio(&p.linux)
                     .with_paths(p.linux.vfs.path_queries())
                     .with_resources(p.linux.vfs.descriptor_factory())
                     .with_task_signal(p.signals.io.clone())

@@ -1,8 +1,10 @@
 # 通用内核 R2 · 常驻地址空间、文件缺页与定向撤销切换计划
 
-2026-12-21 · 基线 `8d43a85f` · `feat/kernelv2` · **方案待审，尚未实施**
+2026-12-21 · 基线 `8d43a85f` · `feat/kernelv2` · **R2aw 已覆盖三项反例，见[交付验证](../validation/common-kernel-mm-lifetime-20261221.md)**
 
 [全局执行计划](common-kernel-native-execution-20261220.md) · [调查、版本与复现](../validation/common-kernel-mm-lifetime-20261221.md) · [阶段进度](../validation/common-kernel-native-progress.md)
+
+2026-12-22 更新。第 0–6 节描述切换前状态与执行契约。当前覆盖范围以[第 15 节的矩阵和第 16 节的成本](../validation/common-kernel-mm-lifetime-20261221.md#15-r2aw-交付验证)为准。实际缺测仍按第 7–8 节验收。新修改继续按整条生产调用链完成后集中编译、修复与验证。
 
 ## 0. 决定与范围
 

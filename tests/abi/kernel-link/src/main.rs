@@ -14,6 +14,7 @@ mod cache;
 use cache::mapped;
 use epoll::operation;
 use trames_kernel::files::Errno;
+use trames_memory::{Access, ImageRanges, MemoryError, PAGE_SIZE};
 type Result<T, E = Errno> = core::result::Result<T, E>;
 mod bytes;
 #[path = "../../../../crates/trames-memory/src/parallel/mapping/domain.rs"]
@@ -188,6 +189,15 @@ pub extern "C" fn kernel_probe() -> u32 {
     arena::isolated(pending_faults);
     arena::isolated(page_publication);
     arena::isolated(retained_layout);
+    arena::isolated(private_store::check);
+    arena::isolated(cgroup::check);
+    arena::isolated(retry_handover);
+    arena::isolated(driver_handover);
+    arena::isolated(page_index);
+    arena::isolated(checkpoint_requests);
+    arena::isolated(structural_admission);
+    arena::isolated(hardware_tlb);
+    arena::isolated(bytes::probe);
     match transaction().and_then(|()| stream::probe()) {
         Ok(()) if arena::UNDER_GATE.load(Relaxed) => 181,
         Ok(()) => {
@@ -540,15 +550,6 @@ fn unix_registry() {
 }
 
 fn transaction() -> Result<(), u32> {
-    private_store::check();
-    cgroup::check();
-    retry_handover();
-    driver_handover();
-    page_index();
-    checkpoint_requests();
-    structural_admission();
-    hardware_tlb();
-    bytes::probe();
     let mut value = trames_kernel::Published::new();
     let chosen = value.get_or_publish(|| {
         assert!(!PREEMPT.disabled());
@@ -2926,8 +2927,8 @@ fn mapping_completion() {
     let epoch = AtomicU64::new(0);
     let reader = mapping.register(&epoch);
     let idle = mapping.register(&epoch);
-    assert!(mapping.covers(&AtomicUsize::new(2)));
-    idle.park();
+    assert!(!mapping.advance_unobserved(&epoch));
+    mapping.park(&idle, &epoch);
     let owner = Arc::new(5u64);
     let weak = Arc::downgrade(&owner);
     let target = mapping.publish(&epoch, 4096..8192, alloc::vec![owner]);
@@ -2949,6 +2950,8 @@ fn mapping_completion() {
     assert!(!pending.ready());
     mapping.unregister(&idle);
     assert!(pending.ready());
+    assert!(mapping.advance_unobserved(&epoch));
+    assert_eq!(epoch.load(Relaxed), next + 1);
 }
 
 fn pending_faults() {
@@ -2977,7 +2980,7 @@ fn pending_faults() {
 fn page_publication() {
     use trames_execution::memory::dirty::DirtyPages;
     use trames_shared::{memory::SparsePages, state::Catalog};
-    use writers::{Clock, PageWriters, Replay};
+    use writers::{Clock, PageWriters, Publication, Replay};
     // A nested publisher wins the first attempt. Retrying must preserve it.
     let versions = Catalog::<u64>::default();
     versions.edit(|n| {
@@ -2993,32 +2996,40 @@ fn page_publication() {
     let a = Arc::new(Clock::default());
     let b = Arc::new(Clock::default());
     let journal = Arc::new(DirtyPages::new(128));
-    page.bind(&a, 65);
-    alias.bind(&a, 7);
-    page.bind(&b, 18);
+    assert_eq!(a.entry.load(Relaxed), 0);
+    assert!(!page.bind(&a, 65, true));
+    assert!(alias.bind(&a, 7, true));
+    assert!(!page.bind(&b, 18, true));
     a.sequence.fetch_add(3, Relaxed);
     b.sequence.fetch_add(2, Relaxed);
-    drop(a.replay.replace(Some(Arc::new(Replay {
-        stamp: 7,
-        schema: (8, 9),
+    drop(a.publication.replace(Publication {
         journal: Arc::downgrade(&journal),
-        words: alloc::vec![(1, 2)].into_boxed_slice(),
-    }))));
-    let batch = a.replay.load().unwrap();
+        replay: Some(Arc::new(Replay {
+            stamp: 7,
+            schema: (8, 9),
+            words: alloc::vec![(1, 2)].into_boxed_slice(),
+        })),
+    }));
+    let batch = a.publication.with(|p| p.replay.clone()).unwrap();
     assert_eq!((batch.stamp, batch.schema), (7, (8, 9)));
     for &(word, bits) in &batch.words {
         journal.arm_word(word, bits);
     }
     assert!(!page.pending());
-    alias.unbind(&a, 7);
+    assert!(alias.unbind(&a, 7, true));
     assert!(page.pending());
     assert_eq!(alias.revision(), 5);
+    assert!(!alias.unbind(&a, 65, true));
+    assert!(page.pending());
     drop(journal);
     assert!(!page.pending());
-    alias.unbind(&a, 65);
     a.sequence.fetch_add(10, Relaxed);
-    page.unbind(&b, 18);
+    assert!(!page.unbind(&b, 18, true));
     assert_eq!(page.revision(), 5);
+    page.enqueue();
+    alias.enqueue();
+    assert!(page.dequeue() && page.pending());
+    assert!(!alias.dequeue() && !page.pending());
 }
 
 fn retained_layout() {
@@ -3033,7 +3044,7 @@ fn retained_layout() {
             Origin::Stack,
             Origin::Vdso,
             Origin::Vvar,
-            Origin::SharedAnon(8),
+            Origin::SharedAnon(8, Some(PAGE_SIZE)),
             Origin::Other,
         ]
         .into_iter()
@@ -3064,6 +3075,11 @@ fn retained_layout() {
         );
     });
     let kept = layout.read();
+    assert!(kept.image.is_none());
+    assert!(matches!(
+        kept.futex_backing(0x4004),
+        Ok(region_layout::FutexBacking::Shmem(8, 0))
+    ));
     assert_eq!(kept.vm_sizes().stack, 4096);
     assert!(kept.origins.vvar_at(0x3001));
     let rights = [(0x7000, 0x8000, Some(Permissions::R))];
@@ -3109,17 +3125,15 @@ fn interval_index() -> Result<(), u32> {
     }
     let mut original = Ranges::default();
     original.insert(0, end);
-    let mut reader = original.clone();
+    let reader = original.clone();
     original.remove(4096, 12288);
-    let mut dirty = Ranges::default();
-    dirty.insert(4096, 12288);
-    reader.refresh(&original, &mut dirty);
     if layout.covered(0, end) != end - 4096
         || layout.count() != 3
         || layout.at(8192).is_some()
-        || reader != original
-        || !reader.contains(end - 1)
-        || reader.contains(4096)
+        || !reader.contains(4096)
+        || !original.contains(end - 1)
+        || original.contains(4096)
+        || !original.pieces(0, end).eq([(0, 4096), (12288, end)])
     {
         return Err(160);
     }

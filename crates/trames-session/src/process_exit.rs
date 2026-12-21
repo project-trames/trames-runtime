@@ -254,7 +254,7 @@ impl<C: Cpu> Kernel<C> {
                 owner: std::thread::current(),
             });
             let source = trames_linux::DirectSyscalls::new(p.linux.vfs.direct_descriptors())
-                .with_aio(p.linux.aio.clone(), p.linux.vfs.native_events())
+                .with_task_aio(&p.linux)
                 .with_paths(p.linux.vfs.path_queries())
                 .with_file_executor(self.workers.file_executor())
                 .with_file_layouts(self.file_layout_work())
@@ -458,7 +458,7 @@ mod tests {
             kernel.publish_io_tasks(Some((1, &root)));
             let mut child = kernel.processes.checkout(&2).unwrap();
             let source = trames_linux::DirectSyscalls::new(child.linux.vfs.direct_descriptors())
-                .with_aio(child.linux.aio.clone(), child.linux.vfs.native_events())
+                .with_task_aio(&child.linux)
                 .with_paths(child.linux.vfs.path_queries());
             let target = Arc::downgrade(&kernel.byte_target);
             child

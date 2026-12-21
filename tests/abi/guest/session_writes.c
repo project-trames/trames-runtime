@@ -6,7 +6,7 @@
 enum { PAGE = 4096, PAGES = 513, SIZE = PAGE * PAGES, ROUNDS = 16 };
 
 static int join(long target) {
-    return !call(226, target, PAGE, 1) && !call(226, target, PAGE, 3);
+    return !call(227, target, PAGE, 4); // MS_SYNC
 }
 
 // Cycle through available CPUs, verifying each actual migration.
@@ -36,8 +36,8 @@ int main(void) {
     const long start = (1L << 40) - PAGE;
     check(six(222, start, SIZE, 3, 0x11, fd, 0) == start);
     long other = six(222, 0, PAGE, 3, 1, fd, 0);
-    // A private anonymous mprotect can complete without an mm join.
-    // Use a separate file alias to force a real harvest between stores.
+    // Changing another VMA's permissions has no writeback semantics.
+    // Use a real file sync between stores through alternating aliases.
     long target = six(222, 0, PAGE, 3, 1, fd, 0);
     long region = six(222, 0, SIZE, 3, 0x22, -1, 0);
     check(other > 0 && target > 0 && region > 0);

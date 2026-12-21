@@ -10,12 +10,18 @@ impl View {
         if let Err(error) = self.observe_mapped(address, len) {
             return Some(Err(error));
         }
+        let roots = self.snapshot.anonymous.index().read().clone();
         let work = match SyncRange::capture(
             self.snapshot
                 .backings
                 .syncs
                 .range(address..address + len)
-                .map(|(_, object)| object),
+                .map(|(_, object)| object)
+                .chain(crate::anonymous::shared_sources(
+                    &roots.ranges,
+                    address,
+                    address + len,
+                )),
         ) {
             Ok(work) => work,
             Err(error) => return Some(Err(error)),

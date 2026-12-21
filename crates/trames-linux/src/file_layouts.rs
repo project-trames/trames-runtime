@@ -211,6 +211,9 @@ impl FileLayoutRequest {
     pub fn cancelled(&self) -> bool {
         matches!(&self.work, LayoutWork::File(_, result) if result.cancelled())
     }
+    pub fn readers(&self) -> Vec<trames_memory::MemoryReport> {
+        self.ticket.as_ref().expect("accepted layout").readers()
+    }
     pub fn layout(&self) -> &Arc<Layout> {
         self.ticket.as_ref().expect("accepted layout").layout()
     }

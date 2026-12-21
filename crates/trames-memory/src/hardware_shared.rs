@@ -575,9 +575,9 @@ pub(crate) mod tests {
         fn shared_page(&self) -> Option<Arc<SharedPage>> {
             Some(self.bytes.clone())
         }
-        fn hardware_writer_versions(&self) -> bool {
+        fn write_tracking(&self) -> crate::WriteTracking {
             self.grants.fetch_add(1, Ordering::Relaxed);
-            true
+            crate::WriteTracking::File
         }
         fn parallel_key(&self) -> Option<(u64, u64)> {
             Some((self.identity, 0))

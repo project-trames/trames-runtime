@@ -1158,7 +1158,7 @@ impl Linux {
             (new_end, old_end - new_end, AnonymousEdit::Unmap, None)
         };
         let progress = if live {
-            if lock.is_some() {
+            if lock.is_some() && !memory.hardware_mappings() {
                 return None;
             }
             memory.edit_anonymous_live(start, len, edit)?
@@ -1225,48 +1225,118 @@ impl Linux {
         &mut self,
         a: [u64; 6],
         memory: &mut Memory,
-    ) -> Option<Result<MappingProgress<u64>>> {
-        if self.mmap_pending.is_some()
-            || a[3] & 0x23 != 0x22
-            || a[2] & 4 != 0
-            || a[3] & 0x2000 != 0
+    ) -> Result<Option<MappingProgress<Result<u64>>>> {
+        let mut plan = self.take_mmap_plan::<A>(a, memory)?;
+        let (address, length) = (plan.address, plan.length);
+        if memory.hardware_mappings() {
+            if !plan.try_admit(memory.memory_report()) {
+                let wait = plan
+                    .layout()
+                    .expect("conflicting original source")
+                    .wait_for_reader();
+                self.keep_mmap_plan(a, plan);
+                return Ok(Some(MappingProgress::Retry(wait)));
+            }
+            let mut accepted = Some(plan);
+            // The Linux plan owns population, lock policy, source and cursor.
+            // Only replacing an actual mapping can need withdrawal.
+            if memory.is_free(address, length) {
+                if let Some(value) = memory.insert_sparse_live(address, length, |mm| {
+                    let mut plan = accepted.take().unwrap();
+                    plan.flags &= !0x10;
+                    self.apply_mmap(plan, mm)
+                }) {
+                    return Ok(Some(MappingProgress::ready(value)));
+                }
+            } else if let Some(result) = memory.replace_sparse_live(address, length, |mm| {
+                self.apply_mmap(accepted.take().unwrap(), mm)
+            }) {
+                let progress = result.map_err(Self::memory_errno)?;
+                if let Some(plan) = accepted {
+                    debug_assert!(matches!(&progress, MappingProgress::Retry(_)));
+                    self.keep_mmap_plan(a, plan);
+                }
+                return Ok(Some(progress));
+            }
+            plan = accepted.unwrap();
+            plan.lease = None;
+        }
+
+        // Software execution can still add private anonymous storage when
+        // all retained translations admit it. Preserve other accepted files
+        // for their original joined consumer, even across an epoch change.
+        if plan.flags & (0x2000 | 0x23) != 0x22
+            || plan.permissions.execute
+            || plan.flags & (0x8000 | 0x10000) == 0x8000
             || memory.future_lock().is_some()
         {
-            return None;
-        }
-        let additive = Self::mmap_is_additive(a);
-        if !additive && a[3] & (0x8000 | 0x10000) == 0x8000 {
-            // Population can block. Do not begin a replacement in that case.
-            return None;
-        }
-        let plan = match self.prepare_mmap_for::<A>(a, memory) {
-            Ok(plan) => plan,
-            Err(error) => return Some(Err(error)),
-        };
-        let progress = if additive {
-            match memory.map_anonymous_live(plan.address, plan.length) {
-                Ok(true) => Ok(MappingProgress::ready(())),
-                Ok(false) => return None,
-                Err(error) => Err(error),
+            if plan.file.is_some() {
+                self.keep_mmap_plan(a, plan);
             }
+            return Ok(None);
+        }
+        let progress = if Self::mmap_is_additive(a) {
+            if !memory
+                .map_anonymous_live(address, length)
+                .map_err(Self::memory_errno)?
+            {
+                return Ok(None);
+            }
+            MappingProgress::ready(())
         } else {
-            memory.edit_anonymous_live(plan.address, plan.length, plan.anonymous_edit())?
+            let Some(progress) = memory.edit_anonymous_live(address, length, plan.anonymous_edit())
+            else {
+                return Ok(None);
+            };
+            progress.map_err(Self::memory_errno)?
         };
-        Some(
-            progress
-                .map_err(Self::memory_errno)
-                .map(|progress| progress.map(|()| self.finish_mmap(plan, memory, None))),
-        )
+        Ok(Some(
+            progress.map(|()| Ok(self.finish_mmap(plan, memory, None))),
+        ))
     }
+
+    fn keep_mmap_plan(&mut self, args: [u64; 6], mut plan: MmapPlan) {
+        plan.lease = None;
+        self.mmap_pending = Some(PendingMmap {
+            args,
+            plan: Ok(plan),
+            waited: true,
+            wake: None,
+        });
+    }
+
     #[cfg(test)]
     fn mmap(&mut self, a: [u64; 6], memory: &mut Memory) -> Result<u64> {
         self.mmap_impl_for::<Aarch64Abi>(a, memory)
     }
-    fn attach_shm<A: crate::LinuxMemoryAbi>(
+    pub(crate) fn shm_progress<A: crate::LinuxMemoryAbi>(
         &mut self,
+        number: u32,
         a: [u64; 6],
         memory: &mut Memory,
-    ) -> Result<u64> {
+        live: bool,
+    ) -> Result<Option<MappingProgress<Result<u64>>>> {
+        if live && !memory.hardware_mappings() {
+            return Ok(None);
+        }
+        if number == 197 {
+            let group = self.vfs.local_sender_credentials()[0];
+            let pid = if group == 0 {
+                self.vfs.process_context()
+            } else {
+                group
+            };
+            let address = A::mapping_address(a[0]);
+            if !A::mapping_fits(address, PAGE_SIZE) {
+                return Err(Errno(22));
+            }
+            return memory
+                .detach_segment_progress(address, pid, live)
+                .map_err(Self::memory_errno)
+                .map(|p| {
+                    p.map(|progress| progress.map(|v| v.map(|()| 0).map_err(Self::memory_errno)))
+                });
+        }
         let flags = a[2] as u32;
         let fixed = flags & 0o40000 != 0;
         let mut address = A::mapping_address(a[1]);
@@ -1309,34 +1379,65 @@ impl Linux {
         )?;
         let address = plan.address;
         let lock = self.admit_locked_mapping(memory, address, len, false)?;
+        let gap = memory.is_free(address, len);
+        let install = |memory: &mut Memory| {
+            let replace = fixed && !gap;
+            memory
+                .map_linear(
+                    address,
+                    len,
+                    segment.first_page(),
+                    true,
+                    plan.permissions,
+                    replace,
+                )
+                .map_err(Self::memory_errno)?;
+            let segment = segment.commit();
+            memory.track_attachment(
+                address,
+                len,
+                Permissions {
+                    read: true,
+                    write,
+                    execute: true,
+                },
+                segment,
+            );
+            if let Some(on_fault) = lock {
+                let _ = memory.set_range_lock(address, len, Some(on_fault));
+            }
+            if plan.advance_cursor {
+                self.heap.set_cursor(address + len)
+            }
+            Ok(address)
+        };
+        if !live {
+            return Ok(Some(MappingProgress::ready(install(memory))));
+        }
+        if gap {
+            return Ok(memory
+                .insert_sparse_live(address, len, install)
+                .map(MappingProgress::ready));
+        }
         memory
-            .map_backed(address, segment.pages(), true, plan.permissions, fixed)
-            .map_err(Self::memory_errno)?;
-        let segment = segment.commit();
-        memory.track_attachment(
-            address,
-            len,
-            Permissions {
-                read: true,
-                write,
-                execute: true,
-            },
-            segment,
-        );
-        if let Some(on_fault) = lock {
-            let _ = memory.set_range_lock(address, len, Some(on_fault));
-        }
-        if plan.advance_cursor {
-            self.heap.set_cursor(address + len)
-        }
-        Ok(address)
+            .replace_sparse_live(address, len, install)
+            .transpose()
+            .map_err(Self::memory_errno)
     }
     pub(crate) fn mmap_impl_for<A: LinuxMemoryAbi>(
         &mut self,
         a: [u64; 6],
         memory: &mut Memory,
     ) -> Result<u64> {
-        let plan = if let Some(pending) = self.mmap_pending.take() {
+        let plan = self.take_mmap_plan::<A>(a, memory)?;
+        self.apply_mmap(plan, memory)
+    }
+    fn take_mmap_plan<A: LinuxMemoryAbi>(
+        &mut self,
+        a: [u64; 6],
+        memory: &Memory,
+    ) -> Result<MmapPlan> {
+        if let Some(pending) = self.mmap_pending.take() {
             assert_eq!(pending.args, a, "original accepted mmap");
             let mut plan = pending.plan?;
             // Epoch cancellation can let another thread edit this mm before
@@ -1345,11 +1446,10 @@ impl Linux {
             if pending.waited {
                 self.revalidate_mmap_for::<A>(a, &mut plan, memory)?;
             }
-            plan
+            Ok(plan)
         } else {
-            self.prepare_mmap_for::<A>(a, memory)?
-        };
-        self.apply_mmap(plan, memory)
+            self.prepare_mmap_for::<A>(a, memory)
+        }
     }
     /// Retain the accepted file and validation result before yielding a source
     /// slot. The eventual dispatch consumes them exactly once, also after an
@@ -1435,11 +1535,6 @@ impl Linux {
         if plan.flags & 0x100000 != 0 && !memory.is_free(plan.address, plan.length) {
             return Err(Errno(17));
         }
-        if plan.flags & 0x20 == 0 || plan.flags & 3 != 2 {
-            memory
-                .check_backed_mapping(plan.address, plan.length, a[3] & 0x10 != 0)
-                .map_err(Self::memory_errno)?;
-        }
         Ok(())
     }
     #[inline(always)]
@@ -1455,9 +1550,9 @@ impl Linux {
         let mapping::Request {
             len,
             flags,
-            shared,
             fixed,
             reservation,
+            ..
         } = request;
         self.admit_virtual_growth(memory, len, fixed.then_some(a[0]))?;
         request.validate_fixed::<A>(a[0]).map_err(Errno)?;
@@ -1481,11 +1576,6 @@ impl Linux {
             return Err(Errno(17));
         }
         let permissions = A::permissions(a[2]);
-        if flags & 0x20 == 0 || shared {
-            memory
-                .check_backed_mapping(address, len, flags & 0x10 != 0)
-                .map_err(Self::memory_errno)?;
-        }
         let file = if flags & 0x20 == 0 {
             a[5].checked_add(len)
                 .filter(|n| *n <= i64::MAX as u64)
@@ -1536,19 +1626,18 @@ impl Linux {
         };
         if let Some(file) = file.filter(|_| zero_access.is_none()) {
             let fixed = flags & 0x10 != 0;
-            if let Some(pages) = file.binder_pages(address, offset, len, permissions.write) {
-                // Binder maps kernel-owned pages even with MAP_PRIVATE.
-                memory.map_backed(address, pages?, true, permissions, fixed)
-            } else if let Some(source) =
-                file.linear_source(offset, len, shared, permissions.write, memory)?
+            let (source, shared) = match file.binder_source(address, offset, len, permissions.write)
             {
-                memory.map_linear(address, len, source, shared, permissions, fixed)
-            } else {
-                let pages =
-                    file.pages_for_memory(offset, len, shared, permissions.write, memory)?;
-                memory.map_backed(address, pages, shared, permissions, fixed)
-            }
-            .map_err(Self::memory_errno)?;
+                // Binder maps kernel-owned pages even with MAP_PRIVATE.
+                Some(source) => (source?, true),
+                None => (
+                    file.source_for_memory(offset, len, shared, permissions.write, memory)?,
+                    shared,
+                ),
+            };
+            memory
+                .map_linear(address, len, source, shared, permissions, fixed)
+                .map_err(Self::memory_errno)?;
         } else if shared {
             memory
                 .map_shared_anonymous_with_access(
@@ -1594,7 +1683,28 @@ impl Linux {
         }
         address
     }
-    fn set_vma_name(memory: &mut Memory, a: [u64; 6]) -> Result<u64> {
+    pub(crate) fn create_userfaultfd(&mut self, memory: &mut Memory, raw: u64) -> Result<u64> {
+        let flags = raw as u32;
+        if flags & 1 == 0
+            && !self
+                .vfs
+                .credentials
+                .has_cap(trames_vfs::capabilities::SYS_PTRACE)
+        {
+            return Err(Errno(1));
+        }
+        if flags & !(1 | trames_vfs::O_NONBLOCK | trames_vfs::O_CLOEXEC) != 0 {
+            return Err(Errno(22));
+        }
+        self.vfs
+            .descriptor_factory()
+            .userfaultfd(memory.userfaultfd(flags & 1 != 0), flags)
+            .map(u64::from)
+    }
+    pub(crate) fn prepare_vma_name(
+        memory: &impl CpuMemory,
+        a: [u64; 6],
+    ) -> Result<Option<alloc::sync::Arc<[u8]>>> {
         if a[1] != 0 {
             return Err(Errno(22));
         }
@@ -1616,6 +1726,13 @@ impl Linux {
             }
             Some(bytes.into())
         };
+        Ok(name)
+    }
+    pub(crate) fn apply_vma_name(
+        memory: &mut Memory,
+        a: [u64; 6],
+        name: Option<alloc::sync::Arc<[u8]>>,
+    ) -> Result<u64> {
         if !a[2].is_multiple_of(PAGE_SIZE) {
             return Err(Errno(22));
         }
@@ -2037,14 +2154,9 @@ impl Linux {
             194..=195 => crate::shm::control(
                 &self.vfs.descriptor_factory(), number as u32, a, memory, self.vfs.process_context(),
             ),
-            196 => self.attach_shm::<A>(a, memory.owner_mut()),
-            197 => {
-                let group = self.vfs.local_sender_credentials()[0];
-                let pid = if group == 0 { self.vfs.process_context() } else { group };
-                let address = A::mapping_address(a[0]);
-                if !A::mapping_fits(address, PAGE_SIZE) { return Err(Errno(22)); }
-                memory.owner_mut().detach_segment(address, pid).map_err(Self::memory_errno)?;
-                Ok(0)
+            196 | 197 => match self.shm_progress::<A>(number as u32, a, memory.owner_mut(), false)? {
+                Some(MappingProgress::Committed { value, .. }) => value,
+                _ => unreachable!("joined shmat/shmdt"),
             },
             182 | 183 | 185..=193 => crate::direct::message::call(&self.vfs.descriptor_factory(), number as u32, a, memory, self.vfs.process_context()),
             280 => self.bpf_syscall(a, memory),
@@ -2249,7 +2361,10 @@ impl Linux {
             },
             172 => Ok(1),
             173 => Ok(0),
-            167 if a[0] == crate::PR_SET_VMA => Self::set_vma_name(memory.owner_mut(), a),
+            167 if a[0] == crate::PR_SET_VMA => {
+                let name = Self::prepare_vma_name(memory, a)?;
+                Self::apply_vma_name(memory.owner_mut(), a, name)
+            },
             167 if matches!(a[0], 15 | 16) => crate::task_name_call(&self.command_name, a, memory),
             169 => crate::gettimeofday(memory, a[0], a[1]),
             444..=446 => self.vfs.landlock_call(number as u32, a, memory),
@@ -2286,12 +2401,7 @@ impl Linux {
                 self.mapping_control::<A>(233, a, memory.owner_mut())
             },
             214 => Ok(self.brk_for::<A>(a[0], memory.owner_mut())),
-            282 => {
-                let flags = a[0] as u32;
-                if flags & 1 == 0 && !self.vfs.credentials.has_cap(trames_vfs::capabilities::SYS_PTRACE) { return Err(Errno(1)); }
-                if flags & !(1 | trames_vfs::O_NONBLOCK | trames_vfs::O_CLOEXEC) != 0 { return Err(Errno(22)); }
-                self.vfs.descriptor_factory().userfaultfd(memory.owner_mut().userfaultfd(flags & 1 != 0), flags).map(u64::from)
-            },
+            282 => self.create_userfaultfd(memory.owner_mut(), a[0]),
             222 => self.mmap_impl_for::<A>(a, memory.owner_mut()),
             215 | 226 => self.mapping_control::<A>(number as u32, a, memory.owner_mut()),
             228..=231 | 284 => self.memory_lock::<A>(number, a, memory.owner_mut()),
@@ -2305,6 +2415,53 @@ impl Linux {
 mod tests {
     use super::*;
     use trames_vfs::O_NONBLOCK;
+    #[test]
+    fn hardware_file_reads_survive_unrelated_calls_and_revoke_on_truncate() {
+        for prot in [1, 5] {
+            let mut linux = Linux::new(0);
+            let mut memory = Memory::default();
+            let fd = linux
+                .vfs
+                .open_at(trames_vfs::AT_FDCWD, b"/mapped", 0x42, 0o600)
+                .unwrap();
+            linux
+                .vfs
+                .write(fd, &vec![65; 17 * PAGE_SIZE as usize])
+                .unwrap();
+            let task = memory.task_memory().unwrap();
+            let peer = task.clone();
+            let before = task.mm().hardware_generation();
+            let mut install = |fd, pages| {
+                let a = [0, pages * PAGE_SIZE, prot, 2, fd, 0];
+                let Some(MappingProgress::Committed {
+                    value,
+                    completion: None,
+                }) = linux.mapping_live_for::<Aarch64Abi>(222, a, &mut memory)
+                else {
+                    panic!("file insertion required a checkpoint")
+                };
+                value
+            };
+            let base = install(fd as u64, 17).unwrap();
+            for i in (0..17).rev() {
+                assert_eq!(peer.read_array::<1>(base + i * PAGE_SIZE), Ok([65]));
+            }
+            assert_eq!(install(u64::MAX, 1), Err(Errno(9)));
+            assert!(install(fd as u64, 1).is_ok());
+            assert_eq!(task.mm().hardware_generation(), before);
+            drop((peer, task));
+            memory.publish_joined().unwrap();
+            let task = memory.task_memory().unwrap();
+            assert_eq!(task.mm().hardware_generation(), before);
+            assert_eq!(task.read_array::<1>(base), Ok([65]));
+            drop(task);
+            linux.vfs.truncate_fd(fd, 0).unwrap();
+            let task = memory.task_memory().unwrap();
+            assert_ne!(task.mm().hardware_generation(), before);
+            assert_eq!(task.read_array::<1>(base), Err(MemoryError::Bus(base)));
+        }
+    }
+
     #[test]
     fn transfer_allocation_failure_preserves_scratch_and_allows_retry() {
         let mut bytes = vec![1, 2, 3, 4];

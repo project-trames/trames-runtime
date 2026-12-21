@@ -135,20 +135,11 @@ impl Memory {
             })
     }
 
-    /// When descriptors and application bytes compete for the same physical
-    /// pages, keep a linear provider for every range above the direct table.
-    /// This changes representation only, never mapping admission or geometry.
-    pub fn prefers_linear_source(&self, len: u64) -> bool {
-        if trames_shared::memory::sparse_backing(len) {
-            return true;
-        }
-        if len <= mmu::DIRECT_MAPPING_BYTES {
-            return false;
-        }
+    pub fn hardware_mappings(&self) -> bool {
         if let Some(shared) = self.owner.shared() {
-            return shared.borrow().prefers_linear_source(len);
+            return shared.borrow().hardware_mappings();
         }
-        self.shares_physical_heap()
+        self.owner.providers.registered() && !self.owner.projected() && !self.owner.has_arena()
     }
 
     /// Task creation still has to install CPU state, the initial execution
@@ -420,10 +411,25 @@ mod tests {
     fn physical_provider_clusters_follow_residency_in_both_directions() {
         let (free, domain, _) = setup();
         let mut mm = parent_in(&domain);
-        assert!(!mm.prefers_linear_source(mmu::DIRECT_MAPPING_BYTES));
-        assert!(mm.prefers_linear_source(mmu::DIRECT_MAPPING_BYTES + PAGE_SIZE));
-        assert!(!Memory::default().prefers_linear_source(mmu::DIRECT_MAPPING_BYTES + PAGE_SIZE));
-        assert!(Memory::default().prefers_linear_source(4 << 20));
+        // Eager slots belong only to an active software projection.
+        let mut hardware = Memory::unprojected(1 << 24);
+        for m in [&mut hardware, &mut mm, &mut Memory::default()] {
+            for len in [
+                mmu::DIRECT_MAPPING_BYTES,
+                mmu::DIRECT_MAPPING_BYTES + PAGE_SIZE,
+                4 << 20,
+            ] {
+                let base = 1 << 28;
+                m.map_shared_anonymous(base, len, Permissions::RW, false)
+                    .unwrap();
+                let eager = m.owner.has_arena() && len <= mmu::DIRECT_MAPPING_BYTES;
+                let slots = if eager { len / PAGE_SIZE } else { 0 };
+                assert_eq!(m.owner.pages.len(), slots as usize);
+                assert_eq!(m.owner.anonymous.overlaps(base, base + len), !eager);
+                assert_eq!(m.resident_bytes(), 0);
+                m.unmap(base, len).unwrap();
+            }
+        }
 
         let mut registry = parallel::Registry::default();
         let start = 1 << 30;

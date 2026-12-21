@@ -136,14 +136,48 @@ impl Linux {
         mapping::edit::<A>(number, A::mapping_address(a[0]), a[1], a[2]).map_err(Errno)
     }
 
+    /// Read the caller's user arguments through its actual execution
+    /// backend. Only owned metadata crosses to the original mm.
+    pub fn mapping_from_task<A: LinuxMemoryAbi>(
+        &mut self,
+        number: u32,
+        a: [u64; 6],
+        input: &impl trames_memory::CpuMemory,
+        memory: &mut Memory,
+    ) -> Option<MappingProgress<Result<u64, Errno>>> {
+        let result = match number {
+            167 if a[0] == crate::PR_SET_VMA && memory.hardware_mappings() => {
+                Self::prepare_vma_name(input, a)
+                    .and_then(|name| Self::apply_vma_name(memory, a, name))
+            }
+            235 if memory.hardware_mappings() => {
+                let can_move_all = self
+                    .vfs
+                    .credentials
+                    .has_cap(trames_vfs::capabilities::SYS_NICE);
+                crate::mempolicy::prepare_bind::<A>(input, a, can_move_all)
+                    .and_then(|plan| crate::mempolicy::apply_bind(memory, plan))
+            }
+            _ => return self.mapping_live_for::<A>(number, a, memory),
+        };
+        Some(MappingProgress::ready(result))
+    }
+
     pub fn mapping_live_for<A: LinuxMemoryAbi>(
         &mut self,
         number: u32,
         a: [u64; 6],
         memory: &mut Memory,
     ) -> Option<MappingProgress<Result<u64, Errno>>> {
-        if number == 216 {
-            return match self.remap_progress::<A>(a, memory, true) {
+        if matches!(number, 196 | 197 | 216 | 222) {
+            let result = if matches!(number, 196 | 197) {
+                self.shm_progress::<A>(number, a, memory, true)
+            } else if number == 222 {
+                self.mmap_live_for::<A>(a, memory)
+            } else {
+                self.remap_progress::<A>(a, memory, true)
+            };
+            return match result {
                 Ok(progress) => progress,
                 Err(error) => Some(MappingProgress::ready(Err(error))),
             };
@@ -162,7 +196,28 @@ impl Linux {
     ) -> Option<Result<MappingProgress<u64>, Errno>> {
         match number {
             214 => return self.change_brk::<A>(a[0], memory, true).map(Ok),
-            222 => return self.mmap_live_for::<A>(a, memory),
+
+            228..=231 | 284 if memory.hardware_mappings() => {
+                return Some(
+                    self.memory_lock::<A>(u64::from(number), a, memory)
+                        .map(MappingProgress::ready),
+                );
+            }
+            450 if memory.hardware_mappings() => {
+                return Some(
+                    crate::mempolicy::home_node::<A>(memory, a).map(MappingProgress::ready),
+                );
+            }
+            282 if memory.hardware_mappings() => {
+                return Some(
+                    self.create_userfaultfd(memory, a[0])
+                        .map(MappingProgress::ready),
+                );
+            }
+            233 if a[2] as u32 != 4 && memory.hardware_mappings() => {
+                return crate::memory_query(memory, number, a)
+                    .map(|r| r.map(MappingProgress::ready));
+            }
             215 | 226 => {}
             233 if a[2] as u32 == 4 => {}
             _ => return None,
@@ -285,16 +340,21 @@ fn shared_mapping_commits_match_joined_abi_and_preserve_the_break_on_failure() {
         run(216, [AT + P, P, P, 3, AT, 0], Ok(AT));
         run(215, [AT, P, 0, 0, 0, 0], Ok(0));
         run(222, fixed(0, 1, 0x22), Ok(0x1000_0000));
-        assert_eq!(live.heap_context().2, 0x1000_0000 + P);
-        // Executable, file-backed, shared and locked mappings must keep
-        // the existing complete path without consuming any pending plan.
-        for (prot, flags) in [(5, 0x32), (3, 2), (3, 0x21), (3, 0x2022)] {
-            assert!(live
-                .mapping_live_for::<A>(222, fixed(AT, prot, flags), &mut source)
-                .is_none());
-        }
+        // Executable and shared additions into holes are visible to
+        // the live peer. An invalid file completes before any withdrawal.
+        run(222, fixed(AT, 5, 0x32), Ok(AT));
+        run(222, fixed(AT, 3, 2), Err(Errno(9)));
+        run(222, fixed(AT + 2 * P, 3, 0x100021), Ok(AT + 2 * P));
+        // MAP_LOCKED uses the original address selection, including the
+        // occupied hint, and must not reboot the other task's mapping state.
+        run(222, fixed(AT, 3, 0x2022), Ok(0x1000_0000 + P));
+        assert_eq!(live.heap_context().2, 0x1000_0000 + 2 * P);
         assert!(!live.has_pending_mmap());
-        assert!(source.is_free(AT, P));
+        assert_eq!(view.read_array::<1>(AT), Ok([0]));
+        drop(view);
+        source.publish_joined().unwrap();
+        source.unmap(AT, 3 * P).unwrap();
+        let mut view = source.task_memory().unwrap();
         // Linux fixed movement removes its destination before finding
         // the hole in the source. The error must retain the remote wait.
         const OLD: u64 = 0xa00000;

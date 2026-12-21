@@ -66,12 +66,12 @@ unsafe impl Image for Plane {
     fn shared_mapping(&self) -> Option<trames_memory::SharedMapping> {
         Some(self.mapping.clone())
     }
-    fn cpu_pages(
+    fn cpu_source(
         &self,
         offset: u64,
         length: u64,
-    ) -> io::Result<Vec<Arc<dyn trames_memory::PageBacking>>> {
-        self.cpu.pages(offset, length)
+    ) -> io::Result<Arc<dyn trames_memory::PageBacking>> {
+        self.cpu.source(offset, length)
     }
     fn cpu_access(&self, _: bool) -> io::Result<()> {
         Ok(())

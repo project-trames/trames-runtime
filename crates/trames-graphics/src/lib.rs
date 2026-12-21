@@ -105,12 +105,24 @@ pub unsafe trait Image: Send + Sync {
     fn dma_buf(&self) -> io::Result<Arc<DmaBuf>> {
         Err(io::Error::from_raw_os_error(95))
     }
-    fn cpu_pages(
+    fn cpu_source(
         &self,
         _offset: u64,
         _length: u64,
-    ) -> io::Result<Vec<Arc<dyn trames_memory::PageBacking>>> {
+    ) -> io::Result<Arc<dyn trames_memory::PageBacking>> {
         Err(io::Error::from_raw_os_error(95))
+    }
+    fn cpu_pages(
+        &self,
+        offset: u64,
+        length: u64,
+    ) -> io::Result<Vec<Arc<dyn trames_memory::PageBacking>>> {
+        self.cpu_source(offset, length)?.pages(length).map_err(|e| {
+            io::Error::from_raw_os_error(match e {
+                trames_memory::MemoryError::BackingIo(errno) => errno as i32,
+                _ => 12,
+            })
+        })
     }
     fn cpu_access(&self, _begin: bool) -> io::Result<()> {
         Err(io::Error::from_raw_os_error(95))

@@ -68,7 +68,9 @@ pub fn descriptor_pa(word: u64, shift: u32) -> u64 {
 }
 pub const BROADCAST_REVOKE: bool = false;
 pub const HARDWARE_DIRTY: bool = true;
-pub(crate) use trames_execution::memory::dirty::take_x86_dirty as take_dirty;
+pub(crate) use trames_execution::memory::dirty::{
+    take_x86_dirty as take_dirty, x86_dirty as removed_dirty,
+};
 const BOOT: u64 = 0x2000;
 
 pub(super) fn index() -> usize {
@@ -234,7 +236,9 @@ impl User {
             state.orig_rax,
         );
         if state.avx.is_some() != avx() {
-            return Ok(SliceOutcome::Fault(CpuFault::Host("incompatible AVX state".into())));
+            return Ok(SliceOutcome::Fault(CpuFault::Host(
+                "incompatible AVX state".into(),
+            )));
         }
         if !canonical(state.regs.rip)
             || !canonical(state.regs.rsp)
@@ -277,7 +281,10 @@ impl User {
         let state = &mut self.0;
         loop {
             let mut trap = [0; 4];
-            let ymm = state.avx.as_mut().map_or(core::ptr::null_mut(), |bank| bank.0.as_mut_ptr());
+            let ymm = state
+                .avx
+                .as_mut()
+                .map_or(core::ptr::null_mut(), |bank| bank.0.as_mut_ptr());
             // SAFETY: the aligned FXSAVE64 prefix and optional unaligned
             // YMM bank are disjoint and exclusively owned until return.
             unsafe { enter_user(&mut state.regs, state.fp.0.as_mut_ptr(), &mut trap, ymm) }
@@ -316,10 +323,7 @@ impl User {
                     session::exit_ipi_recv();
                     time::acknowledge();
                     session::user_ipi();
-                    if timer.exit_requested()
-                        || timer.tickless()
-                        || session::was_exec_kicked()
-                    {
+                    if timer.exit_requested() || timer.tickless() || session::was_exec_kicked() {
                         return Ok(SliceOutcome::Yield { instructions: 0 });
                     }
                     continue;

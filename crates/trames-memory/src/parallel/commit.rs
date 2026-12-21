@@ -313,7 +313,7 @@ impl Memory {
             return None;
         }
         let cache = self.owner.software_cache.as_ref()?;
-        if self.owner.layout_publication.is_none()
+        if self.owner.mm.layout_publication.load().is_none()
             && self
                 .owner
                 .layout_index
@@ -325,7 +325,7 @@ impl Memory {
         Some(View::new(
             &self.owner.mm,
             cache.snapshot.clone(),
-            self.owner.layout_publication.clone(),
+            self.owner.mm.layout_publication.load(),
             self.owner.vma_policy.nodes.clone(),
         ))
     }
@@ -407,10 +407,12 @@ impl Memory {
         // Never refresh or replace a projection over failed writes. A
         // projection cannot report the provider error to its caller. Leave
         // those effects with the original mm for an explicit joined retry.
-        if self.owner.mm.writes.load().is_some_and(|j| {
-            j.retry_required()
-                || (j.pending() && self.owner.software_cache.is_none() && !self.has_accessors())
-        }) {
+        if self.owner.mm.file_writes.pending()
+            || self.owner.mm.writes.load().is_some_and(|j| {
+                j.retry_required()
+                    || (j.pending() && self.owner.software_cache.is_none() && !self.has_accessors())
+            })
+        {
             return None;
         }
         // Standalone View users may have no session read waker. A joined

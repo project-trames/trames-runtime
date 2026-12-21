@@ -1004,7 +1004,7 @@ impl Wave {
         drop(transaction);
         drop(retired);
         self.file.attr.validity.invalidate();
-        self.file.attr.cache.changed(true);
+        self.file.attr.cache.content_changed();
         let result = if self.fsync {
             let recorded = self.file.attr.cache.check_error(&self.file.writeback_seen);
             result.and(recorded)

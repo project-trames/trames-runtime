@@ -32,41 +32,21 @@ pub fn vectors<E>(
     filename: &[u8],
     read: impl Fn(u64, &mut [u8]) -> Result<(), E>,
     error: impl Fn(u32) -> E + Copy,
-    save: impl FnMut(bool, Vec<u8>) -> Result<(), E>,
+    save: impl FnMut(bool, Vec<u8>) -> Result<(), u32>,
 ) -> Result<[usize; 2], E> {
-    trames_kernel::image::import(
-        pointers,
-        soft,
-        filename,
-        |addr| {
-            let mut word = [0; 8];
-            read(addr, &mut word)?;
-            Ok(u64::from_le_bytes(word))
-        },
-        |addr, limit| {
-            let mut value = Vec::new();
-            let mut part = [0u8; 256];
-            while value.len() < limit {
-                let at = addr
-                    .checked_add(value.len() as u64)
-                    .ok_or_else(|| error(14))?;
-                let n = part
-                    .len()
-                    .min(limit - value.len())
-                    .min((PAGE_SIZE - at % PAGE_SIZE) as usize);
-                read(at, &mut part[..n])?;
-                let len = part[..n].iter().position(|&b| b == 0).unwrap_or(n);
-                value.try_reserve(len).map_err(|_| error(12))?;
-                value.extend_from_slice(&part[..len]);
-                if len < n {
-                    return Ok(value);
-                }
-            }
-            Err(error(7))
-        },
-        save,
-        error,
-    )
+    use trames_kernel::user_access::Failure;
+    trames_kernel::image::Import::default()
+        .vectors(
+            pointers,
+            soft,
+            filename,
+            |at, bytes| read(at, bytes).map_err(Failure::Page),
+            save,
+        )
+        .map_err(|failure| match failure {
+            Failure::Page(fault) => fault,
+            Failure::Error(errno) => error(errno),
+        })
 }
 
 pub fn enabled() -> bool {

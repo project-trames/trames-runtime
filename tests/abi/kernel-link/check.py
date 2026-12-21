@@ -116,6 +116,26 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3, full=Fal
     return args, image.parent
 
 
+def check_native_mm(args, folder):
+    # Reuse the exact rlibs linked below, including Cargo's resolved features.
+    # A missing dependency must fail the positive control, not pass the probe.
+    command = [*args, '--crate-name', 'native_mm', '--crate-type', 'lib',
+               '--emit', 'metadata', '-o', folder / 'native_mm.rmeta', '-']
+    current = ('#![no_std]\nuse trames_memory::{Memory, TaskMemory};\n'
+               'pub fn task(mm: &mut Memory) -> Option<TaskMemory> { mm.task_memory() }\n')
+    subprocess.run(command, input=current, text=True, check=True)
+    for name in ('View', 'Registry', 'Snapshot', 'parallel_view', 'commit_parallel'):
+        if name[0].isupper():
+            probe = f'pub type Old = trames_memory::parallel::{name};'
+            missing = ('E0425', 'E0412', 'E0433')
+        else:
+            probe = f'pub fn old() {{ let _ = Memory::{name}; }}'
+            missing = ('E0599',)
+        result = subprocess.run(command, input=current + probe, text=True, capture_output=True)
+        if not result.returncode or not any(f'error[{code}]' in result.stderr for code in missing):
+            raise RuntimeError(f'expected missing hardware memory API {name}: {result.stderr}')
+
+
 def build(target, features):
     args, directory = kernel_inputs(target, features, full=True)
     image = directory / 'trames-kernel-link'
@@ -123,6 +143,7 @@ def build(target, features):
     # This one-shot test has no runtime provider or host syscall. Inject an
     # independent page per build, only into the standalone transaction.
     with tempfile.TemporaryDirectory() as tmp:
+        check_native_mm(args, Path(tmp))
         entropy = Path(tmp).resolve() / 'entropy'
         entropy.write_bytes(os.urandom(4096))
         subprocess.run([*args, '-Clink-arg=-Ttests/abi/kernel-link/locals.ld', source, '-o', image],

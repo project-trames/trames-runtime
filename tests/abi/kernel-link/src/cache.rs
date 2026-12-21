@@ -18,8 +18,9 @@ pub(crate) mod mapped {
     #[derive(Default)]
     pub struct MappingState(pub AtomicUsize);
     impl MappingState {
-        pub fn changed(&self, bytes: Option<Range<u64>>) {
-            assert!(bytes.is_none() && !crate::PREEMPT.disabled());
+        pub fn replaced(&self, bytes: Range<u64>) {
+            assert_eq!(bytes, super::PAGE_SIZE..2 * super::PAGE_SIZE);
+            assert!(!crate::PREEMPT.disabled());
             self.0.fetch_add(1, Relaxed);
         }
     }

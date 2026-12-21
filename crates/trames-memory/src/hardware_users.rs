@@ -77,12 +77,14 @@ impl<T, const N: usize> HardwareUsers<T, N> {
     /// The worker has stopped all user access. A concurrent invalidator
     /// either cancels our parked right or hands us its acknowledgement.
     pub fn park(&self, cpu: usize) {
-        if self.cpus[cpu]
+        match self.cpus[cpu]
             .state
             .compare_exchange(RUNNING, PARKED, Release, Acquire)
-            .is_err()
         {
-            self.leave(cpu);
+            // The issuing CPU can already have left during its own edit.
+            Ok(_) | Err(IDLE) => {}
+            Err(LEAVING) => self.leave(cpu),
+            Err(_) => unreachable!("already parked hardware user"),
         }
     }
     /// Only the owner of the same physical slot can attempt this. Check

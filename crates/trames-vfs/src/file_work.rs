@@ -1509,7 +1509,30 @@ impl FileWork {
         self
     }
     pub fn begin_layout(&self) -> Option<trames_memory::layout::LayoutWrite> {
-        self.admission_layout().map(|layout| layout.write())
+        let layout = self.admission_layout()?;
+        // File offsets belong to the already accepted command. Unknown
+        // cursors, append, source replacement and whole-file sync keep
+        // whole-file exclusion. Never re-resolve a descriptor here.
+        let ticket = match &self.command {
+            FileCommand::Truncate(length) => layout.write_range(*length..u64::MAX),
+            FileCommand::SyncRange { offset, length, .. } => {
+                let end = if *length == 0 {
+                    u64::MAX
+                } else {
+                    offset.saturating_add(*length)
+                };
+                layout.write_range(*offset..end)
+            }
+            FileCommand::Allocate {
+                offset,
+                length,
+                mode,
+            } if mode & (0x08 | 0x20) == 0 => {
+                layout.write_range(*offset..offset.saturating_add(*length))
+            }
+            _ => layout.write(),
+        };
+        Some(ticket)
     }
     pub fn admission_layout(&self) -> Option<Arc<trames_memory::layout::Layout>> {
         self.command

@@ -46,6 +46,9 @@ impl<const E: bool, const LOCAL: bool> trames_engine::Cpu<Abi> for Fixture<E, LO
     #[cfg(feature = "guest-amd64")]
     const FEATURES: trames_execution::X86_64Features = trames_execution::X86_64Features;
     const FEATURE_NAMES: &'static str = "scheduler contract";
+    fn initialize_mm(memory: &mut trames_memory::Memory) -> Result<(), trames_memory::MemoryError> {
+        memory.prepare_hardware()
+    }
     const EXACT_INSTRUCTIONS: bool = E;
     const MAPPING_IPI: Option<fn(usize)> = if LOCAL { Some(record_ipi) } else { None };
     const PREEMPTION: Preemption = if LOCAL {

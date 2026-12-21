@@ -384,15 +384,16 @@ fn tick(source: &ProcessView, ip: u64) {
 }
 fn map_ring(vfs: &Vfs, fd: u32, memory: &mut Memory, data_pages: u64, writable: bool) {
     let len = (data_pages + 1) * PAGE_SIZE;
-    let pages = vfs
+    let source = vfs
         .mapping_file(fd)
         .unwrap()
-        .pages_for_memory(0, len, true, writable, memory)
+        .source_for_memory(0, len, true, writable, memory)
         .unwrap();
     memory
-        .map_backed(
+        .map_linear(
             MAP,
-            pages,
+            len,
+            source,
             true,
             if writable {
                 Permissions::RW
@@ -579,19 +580,19 @@ fn pinned_ring_admission_uses_the_environment_uid_and_original_mm_and_retries_li
         .unwrap();
     let file = v.mapping_file(second).unwrap();
     assert!(matches!(
-        file.pages_for_memory(0, 129 * PAGE_SIZE, true, true, &m),
+        file.source_for_memory(0, 129 * PAGE_SIZE, true, true, &m),
         Err(Errno(1))
     ));
     v.memory_resource_limits().set(8, 1024 * 1024);
     let pages = file
-        .pages_for_memory(0, 129 * PAGE_SIZE, true, true, &m)
+        .source_for_memory(0, 129 * PAGE_SIZE, true, true, &m)
         .unwrap();
     drop(pages);
     // Failed admission and a temporary successful map both return their quota.
     m.unmap(MAP, 129 * PAGE_SIZE).unwrap();
     v.memory_resource_limits().set(8, 64 * 1024);
     assert!(file
-        .pages_for_memory(0, 129 * PAGE_SIZE, true, true, &m)
+        .source_for_memory(0, 129 * PAGE_SIZE, true, true, &m)
         .is_ok());
 }
 
@@ -677,7 +678,7 @@ fn redirected_samples_keep_the_source_identity_and_unmap_revokes_all_attachments
     assert!(matches!(
         v.mapping_file(source_fd)
             .unwrap()
-            .pages_for_memory(0, 2 * PAGE_SIZE, true, true, &m),
+            .source_for_memory(0, 2 * PAGE_SIZE, true, true, &m),
         Err(Errno(16))
     ));
     assert_eq!(
@@ -851,7 +852,7 @@ fn inherited_samples_use_primary_ids_and_distinct_stream_ids_in_the_accepted_rin
     assert!(matches!(
         v.mapping_file(fd)
             .unwrap()
-            .pages_for_memory(0, 2 * PAGE_SIZE, true, true, &m),
+            .source_for_memory(0, 2 * PAGE_SIZE, true, true, &m),
         Err(Errno(22))
     ));
     assert_eq!(event.ioctl(0x2402, 1, &mut m), Err(Errno(22)));
@@ -894,12 +895,12 @@ fn live_perf_policy_controls_new_event_and_map_admission_and_frequency_ioctl() {
     settings.set(Setting::MlockKb, 0).unwrap();
     let file = v.mapping_file(fd).unwrap();
     assert!(matches!(
-        file.pages_for_memory(0, 2 * PAGE_SIZE, true, true, &m),
+        file.source_for_memory(0, 2 * PAGE_SIZE, true, true, &m),
         Err(Errno(1))
     ));
     settings.set(Setting::Paranoid, -1).unwrap();
     let pages = file
-        .pages_for_memory(0, 2 * PAGE_SIZE, true, true, &m)
+        .source_for_memory(0, 2 * PAGE_SIZE, true, true, &m)
         .unwrap();
     drop(pages);
     settings.set(Setting::MaxSampleRate, 1000).unwrap();
@@ -923,6 +924,20 @@ fn ring_mapping_growth_and_zero_size_remap_fail_without_losing_the_original_buff
         .unwrap();
     let event = v.perf_event(fd).unwrap().unwrap();
     map_ring(&v, fd, &mut m, 1, true);
+    {
+        // The control page shares RAM with user space. A read fault on a
+        // sample page must never create a writable hardware binding.
+        let mut task = m.task_memory().unwrap();
+        task.write_array(MAP + 1032, 0u64.to_le_bytes()).unwrap();
+        task.read_array::<1>(MAP + PAGE_SIZE).unwrap();
+        let root = task.mm().hosted_root();
+        assert!(root.hardware_write_frame(MAP).is_ok());
+        assert!(!root.page_info(MAP + PAGE_SIZE).unwrap().writable);
+        assert!(matches!(
+            root.hardware_write_frame(MAP + PAGE_SIZE),
+            Err(MemoryError::Bus(address)) if address == MAP + PAGE_SIZE
+        ));
+    }
     m.protect(MAP + PAGE_SIZE, PAGE_SIZE, Permissions::RW)
         .unwrap();
     assert_eq!(

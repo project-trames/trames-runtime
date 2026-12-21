@@ -79,9 +79,9 @@ mod tests {
         let mut memory = Memory::default();
         let objects = trames_memory::SharedAnonymousPages::fixed_mapping(1);
         memory
-            .map_backed(0x1000, objects.clone(), true, Permissions::RW, false)
+            .map_backed(0x1000, objects, true, Permissions::RW, false)
             .unwrap();
-        let lease = memory.mapping_lease(objects);
+        let lease = memory.mapping_lease(0x1000);
         let alias = memory.share();
         let id = memory.coordinator_ownership().0;
         let view = memory.parallel_view(&mut Default::default()).unwrap();
@@ -131,9 +131,9 @@ mod tests {
         let mut memory = Memory::default();
         let objects = trames_memory::SharedAnonymousPages::fixed_mapping(1);
         memory
-            .map_backed(0x1000, objects.clone(), true, Permissions::RW, false)
+            .map_backed(0x1000, objects, true, Permissions::RW, false)
             .unwrap();
-        let lease = memory.mapping_lease(objects);
+        let lease = memory.mapping_lease(0x1000);
         let alias = memory.share();
         let view = memory.parallel_view(&mut Default::default()).unwrap();
         drop(lease);

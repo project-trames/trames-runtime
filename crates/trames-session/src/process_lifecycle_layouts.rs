@@ -210,7 +210,7 @@ pub(in crate::process) fn join_layout<C: Cpu>(
     if request.cancelled() {
         return Ok(());
     }
-    for report in request.layout().readers() {
+    for report in request.readers() {
         for (_, task) in tasks.memory(&report, epoch) {
             let _custody = match tasks::admit_on(&task, &request.signal) {
                 Ok(Some(permit)) => permit,

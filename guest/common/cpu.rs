@@ -271,9 +271,6 @@ impl Cpu<Abi> for User {
             ..Timer::default()
         };
     }
-    fn detach_user_mappings(engine: &mut Engine) {
-        engine.active = None;
-    }
     fn set_execution_deadline(engine: &mut Engine, at: Option<Instant>) {
         engine.timer.deadline = at;
     }

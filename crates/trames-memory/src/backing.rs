@@ -120,6 +120,24 @@ impl SyncResource for BackingClose {
     }
 }
 
+pub(super) fn capture_close(
+    resources: &mut BTreeMap<u64, Arc<dyn SyncResource>>,
+    object: &Arc<dyn PageBacking>,
+) {
+    let key = object.sync_key();
+    if key.is_none_or(|k| !resources.contains_key(&k)) {
+        if let Some(resource) = object.close_resource() {
+            resources.insert(
+                key.unwrap_or_else(new_backing_identity),
+                Arc::new(BackingClose {
+                    resource,
+                    _backing: object.clone(),
+                }),
+            );
+        }
+    }
+}
+
 /// Accepted original writeback resources. No guest pointers, Memory borrow or
 /// View survives capture; unmap/replacement cannot redirect a parked sync.
 #[derive(Default)]
@@ -191,6 +209,19 @@ impl Drop for JoinedWrites {
     }
 }
 
+/// What must outlive a writable mapping. File and RAM observers use
+/// SharedPage::revision(), including live and retired hardware writers.
+pub enum WriteTracking {
+    /// Unknown providers need exact byte publication.
+    Exact,
+    /// The backing must receive dirty ranges even after the last unmap.
+    File,
+    /// Canonical shared RAM. Its bytes and version are the complete result.
+    Ram,
+    /// Imported memory whose versions and reservations include this epoch.
+    Allocation(Arc<AtomicU64>),
+}
+
 /// Retained original mapping resources, movable with their address space.
 /// Implementations synchronize their own metadata and physical byte owners;
 /// Send + Sync does not authorize concurrent structural changes to a Memory.
@@ -248,8 +279,10 @@ pub trait PageBacking: Send + Sync {
     fn dumpable(&self) -> bool {
         true
     }
-    fn mapping_remap(&self) -> Option<Arc<dyn MappingRemap>> {
-        None
+    /// A file may reject a new address before the source moves, or update
+    /// its live owner only after a successful move (e.g. an AIO context).
+    fn mapping_remap(&self) -> Result<Option<Arc<dyn MappingRemap>>, MemoryError> {
+        Ok(None)
     }
     /// Retained immutable Views of device pages may need the original VMA/OFD
     /// lifetime even without writeback. Kept in cold snapshot metadata only;
@@ -337,6 +370,12 @@ pub trait PageBacking: Send + Sync {
     fn parallel_metadata_domain(&self) -> Option<(u64, u64)> {
         self.parallel_change_domain()
     }
+    /// Hardware tracks backing replacement, permissions and EOF separately
+    /// from software frame availability. Notify the actual changed offsets
+    /// on replacement. Filling an absent page cannot revoke a translation.
+    fn mapping_events(&self) -> Option<(u64, &trames_shared::ChangeSource)> {
+        None
+    }
     /// Local mapping commits may run while other address spaces retain this
     /// provider's exported pages. Opt-in requires retained physical owners and
     /// guarded coordinator byte access: check/version/publish/drop and local
@@ -382,19 +421,10 @@ pub trait PageBacking: Send + Sync {
         batch.flush();
         self.publish_write(offset, len)
     }
-    /// Canonical external data with no dirty-range/persistence work may publish
-    /// hardware writes once per original allocation through its existing epoch.
-    /// Every exported page's version and software reservation must include that
-    /// epoch. No byte/storage/check change may require a per-page commit hook.
-    /// Executable mappings never use this optimization. Other providers retain
-    /// their original dirty-page publication, including file writeback.
-    fn hardware_write_epoch(&self) -> Option<alloc::sync::Arc<core::sync::atomic::AtomicU64>> {
-        None
-    }
-    /// Direct shared bytes whose observers use SharedPage::revision and whose
-    /// persistence hooks run at joined commit. Devices default to exact writes.
-    fn hardware_writer_versions(&self) -> bool {
-        false
+    /// Stable over the mapping lifetime. Only opt out of writeback when
+    /// neither persistence nor device state requires a per-page callback.
+    fn write_tracking(&self) -> WriteTracking {
+        WriteTracking::Exact
     }
     fn check(&self, address: u64) -> Result<(), MemoryError>;
     /// Immutable shared-mapping write-fault policy, distinct from VMA access
@@ -465,12 +495,37 @@ pub trait PageBacking: Send + Sync {
     fn executable(&self) -> bool {
         true
     }
-    /// Any page offset can be resolved independently, including beyond EOF.
-    /// Device and attachment providers keep their explicit page geometry.
+    /// The source resolves every offset of its admitted VMA independently.
+    /// A device validates the whole geometry before handing over the source.
     fn linear_mapping(&self) -> bool {
         false
     }
     fn next_page(&self, pages: u64) -> Result<Arc<dyn PageBacking>, MemoryError>;
+}
+impl dyn PageBacking {
+    pub(super) fn may_write(&self, shared: bool) -> bool {
+        if shared {
+            self.writable()
+        } else {
+            self.private_writable()
+        }
+    }
+    /// Explicit consumers (e.g. CPU image readback) need a complete vector.
+    /// A VMA keeps just the source and uses next_page at the faulting offset.
+    pub fn pages(self: &Arc<Self>, len: u64) -> Result<Vec<Arc<Self>>, MemoryError> {
+        let count = usize::try_from(len.div_ceil(PAGE_SIZE)).map_err(|_| MemoryError::Limit)?;
+        let mut pages = Vec::new();
+        pages
+            .try_reserve_exact(count)
+            .map_err(|_| MemoryError::Limit)?;
+        if count != 0 {
+            pages.push(self.clone());
+            for i in 1..count {
+                pages.push(self.next_page(i as u64)?);
+            }
+        }
+        Ok(pages)
+    }
 }
 /// A physical backing page may appear in several guest page tables. Execution
 /// pins and file-cache references do not constitute additional mappings.
@@ -619,6 +674,12 @@ enum FaultState {
     Empty,
     Refault(Arc<(u64, Arc<Charge>)>),
     Source(Arc<FileFault>),
+    // A reached sparse descriptor is already the binding. Its first
+    // shared store installs the publication link before exposing bytes.
+    Writer(Arc<crate::writeback::FileWrite>),
+    // A coalesced private fault can pay for its charge on the submitting
+    // CPU, then run out of allocation space while the last reader leaves.
+    CopyFailed(MemoryError),
 }
 
 // A shared provider must name its canonical storage. Only a private
@@ -792,6 +853,18 @@ impl Clone for Backed {
     }
 }
 impl Backed {
+    pub(super) fn same_origin(&self, other: &Self) -> bool {
+        self.base == other.base && Arc::ptr_eq(&self.object, &other.object)
+    }
+    pub(super) fn file_offset(&self, base: u64) -> Option<u64> {
+        let offset = self.object.parallel_domain_offset()?;
+        if self.template {
+            offset.checked_add(base.checked_sub(self.base)?)
+        } else {
+            // A resolved provider names one file page even after mremap.
+            Some(offset)
+        }
+    }
     pub(super) fn mapped_address(&self) -> u64 {
         debug_assert!(!self.template);
         self.base
@@ -812,6 +885,13 @@ impl Backed {
             template: true,
             ..Self::new(object, shared, base)
         }
+    }
+    fn relocated(&self, start: u64, old: u64, new: u64) -> Result<Self, MemoryError> {
+        let mut b = self.clone();
+        if b.base < old {
+            b.try_resolve(start)?;
+        }
+        Ok(Self::provider(b.object, b.shared, new + (b.base - old)))
     }
     pub(super) fn try_resolve(&mut self, base: u64) -> Result<(), MemoryError> {
         if self.template {
@@ -843,6 +923,52 @@ impl Backed {
     }
     pub(super) fn account_rebound(&mut self) {
         drop(self.fault.replace(FaultState::Empty));
+    }
+    pub(super) fn copy_failed(&self, error: MemoryError) {
+        drop(self.fault.replace(FaultState::CopyFailed(error)));
+    }
+    pub(super) fn take_copy_error(&self) -> Result<(), MemoryError> {
+        self.fault.with(|state| {
+            if matches!(state, FaultState::CopyFailed(_)) {
+                let FaultState::CopyFailed(error) = core::mem::take(state) else {
+                    unreachable!()
+                };
+                return Err(error);
+            }
+            Ok(())
+        })
+    }
+    pub(super) fn writer(
+        &self,
+        mm: &Mm,
+        bytes: &Arc<SharedPage>,
+        create: bool,
+    ) -> Result<Option<Arc<crate::writeback::FileWrite>>, MemoryError> {
+        let current = |state: &mut FaultState| match state {
+            FaultState::Writer(w) if w.matches(mm, bytes) => Some(w.clone()),
+            _ => None,
+        };
+        if let Some(writer) = self.fault.with(current) {
+            return Ok(Some(writer));
+        }
+        if !create {
+            return Ok(None);
+        }
+        let link = crate::writeback::FileWrite::new(mm, &self.object, bytes)?;
+        let mut candidate = FaultState::Writer(link.clone());
+        let winner = self.fault.with(|state| {
+            if let Some(w) = current(state) {
+                return Ok(w);
+            }
+            match state {
+                FaultState::Empty | FaultState::Writer(_) => {
+                    core::mem::swap(state, &mut candidate);
+                    Ok(link)
+                }
+                _ => Err(MemoryError::InvalidRange),
+            }
+        })?;
+        Ok(Some(winner))
     }
     pub(super) fn file_fault(&self) -> Option<Arc<FileFault>> {
         self.fault.with(|s| match s {
@@ -907,6 +1033,8 @@ impl Backed {
                     (FaultState::Empty, FaultState::Empty) => true,
                     (FaultState::Refault(a), FaultState::Refault(b)) => Arc::ptr_eq(a, b),
                     (FaultState::Source(a), FaultState::Source(b)) => Arc::ptr_eq(a, b),
+                    (FaultState::Writer(a), FaultState::Writer(b)) => Arc::ptr_eq(a, b),
+                    (FaultState::CopyFailed(_), FaultState::CopyFailed(_)) => true,
                     _ => false,
                 };
                 if unchanged {
@@ -949,6 +1077,11 @@ impl Backed {
     }
 }
 impl Page {
+    pub(super) fn inherit_on_fork(&self) -> bool {
+        self.backing
+            .as_ref()
+            .is_none_or(|b| b.object.inherit_on_fork())
+    }
     pub(super) fn access_charge(&self) -> alloc::borrow::Cow<'_, Arc<Charge>> {
         if let Some(backing) = self.backing.as_ref().filter(|b| b.private_stale()) {
             alloc::borrow::Cow::Owned(backing.refault_charge(&self.charge))
@@ -1094,6 +1227,10 @@ impl Page {
 }
 // Only the anonymous mapping constructor owns the entire fixed-size
 // shmem extent. Arbitrary vectors of named pages need not be contiguous.
+enum MappingObjects {
+    Linear(Arc<dyn PageBacking>),
+    Pages(Vec<Arc<dyn PageBacking>>),
+}
 #[derive(Clone, Copy)]
 enum Sharing {
     Private,
@@ -1115,7 +1252,7 @@ impl Memory {
         if let Some(shared) = self.owner.shared() {
             return shared.borrow().mapping_expandable(address);
         }
-        self.page_for_access_unchecked(address).is_none_or(|page| {
+        self.mapping_attributes(address).is_none_or(|page| {
             page.backing
                 .as_ref()
                 .is_none_or(|backing| backing.object.expandable())
@@ -1123,13 +1260,19 @@ impl Memory {
     }
     pub(super) fn check_mapping_boundary(&self, address: u64) -> Result<(), MemoryError> {
         let base = address & !(PAGE_SIZE - 1);
-        if let Some(page) = self.page_for_access_unchecked(base) {
+        if let Some(page) = self.mapping_attributes(base) {
             if let Some((offset, _)) = page
                 .backing
                 .as_ref()
                 .and_then(|b| b.object.indivisible_mapping())
             {
-                if offset != 0 || address != base {
+                if offset != 0
+                    || address != base
+                    || page
+                        .backing
+                        .as_ref()
+                        .is_some_and(|b| b.template && b.base != base)
+                {
                     return Err(MemoryError::InvalidRange);
                 }
             }
@@ -1142,7 +1285,7 @@ impl Memory {
         }
         !self.owner.vma_policy.nodump.contains(address)
             && self
-                .page_for_access_unchecked(address)
+                .mapping_attributes(address)
                 .and_then(|p| p.backing.as_ref())
                 .is_none_or(|b| b.object.dumpable())
     }
@@ -1160,7 +1303,7 @@ impl Memory {
         self.install_backed(
             address,
             len,
-            objects,
+            MappingObjects::Pages(objects),
             shared_mapping.into(),
             permissions,
             fixed,
@@ -1181,7 +1324,7 @@ impl Memory {
         self.install_backed(
             address,
             len,
-            vec![source],
+            MappingObjects::Linear(source),
             shared_mapping.into(),
             permissions,
             fixed,
@@ -1191,7 +1334,7 @@ impl Memory {
         &mut self,
         address: u64,
         len: u64,
-        objects: Vec<Arc<dyn PageBacking>>,
+        objects: MappingObjects,
         sharing: Sharing,
         permissions: Permissions,
         fixed: bool,
@@ -1206,34 +1349,33 @@ impl Memory {
                 fixed,
             );
         }
+        let providers = match &objects {
+            MappingObjects::Linear(source) => core::slice::from_ref(source),
+            MappingObjects::Pages(pages) => pages.as_slice(),
+        };
         let shared_mapping = !matches!(sharing, Sharing::Private);
-        Self::mapping_end(address, len)?;
-        if permissions.execute && objects.iter().any(|backing| !backing.executable()) {
+        let end = Self::mapping_end(address, len)?;
+        if permissions.execute && providers.iter().any(|backing| !backing.executable()) {
             return Err(MemoryError::Permission {
                 address,
                 access: Access::Execute,
             });
         }
-        if permissions.write
-            && objects.iter().any(|b| {
-                if shared_mapping {
-                    !b.writable()
-                } else {
-                    !b.private_writable()
-                }
-            })
-        {
+        if permissions.write && providers.iter().any(|b| !b.may_write(shared_mapping)) {
             return Err(MemoryError::Permission {
                 address,
                 access: Access::Write,
             });
         }
-        let cpu_safe = objects.iter().all(|object| object.cpu_borrow_safe());
-        let external_code =
-            permissions.execute && objects.iter().any(|object| object.external_code_updates());
-        let async_sources = objects.iter().any(|object| object.page_source().is_some());
-        self.check_backed_mapping(address, len, fixed)?;
-        let source = &objects[0];
+        let cpu_safe = providers.iter().all(|object| object.cpu_borrow_safe());
+        let external_code = permissions.execute
+            && providers
+                .iter()
+                .any(|object| object.external_code_updates());
+        let async_sources = providers
+            .iter()
+            .any(|object| object.page_source().is_some());
+        let source = &providers[0];
         let origin = if let Sharing::Shmem(inode) = sharing {
             region_layout::Origin::SharedAnon(inode, Some(len))
         } else if let Some(info) = source.proc_file() {
@@ -1244,20 +1386,15 @@ impl Memory {
             region_layout::Origin::Other
         };
         let mapping = region_layout::Mapping {
-            end: address + len,
+            end,
             offset: source.parallel_domain_offset().unwrap_or(0),
             origin,
             shared: shared_mapping,
             write_only: false,
-            may_write: if shared_mapping {
-                source.writable()
-            } else {
-                source.private_writable()
-            },
+            may_write: source.may_write(shared_mapping),
             may_execute: source.executable(),
             name: None,
         };
-        let end = address + len;
         if !fixed && !self.is_free(address, len) {
             return Err(MemoryError::Overlap(address));
         }
@@ -1265,26 +1402,22 @@ impl Memory {
         if fixed {
             self.unmap_inner(address, end)?;
         }
-        let linear = objects.len() == 1 && len > PAGE_SIZE;
         self.publish_vma(
             address,
             end,
             permissions,
             |layout| layout.origins.insert(address, mapping),
-            |mm| {
-                if linear {
+            |mm| match objects {
+                MappingObjects::Linear(source) => {
                     let mut page = mm.anonymous_page(permissions);
-                    page.backing = Some(Backed::provider(
-                        objects[0].clone(),
-                        shared_mapping,
-                        address,
-                    ));
+                    page.backing = Some(Backed::provider(source, shared_mapping, address));
                     let original = &mut *mm.owner;
                     original
                         .anonymous
                         .insert(address, end, page, &original.mm.account);
                     mm.note_anonymous_change(address, end);
-                } else {
+                }
+                MappingObjects::Pages(objects) => {
                     // A non-linear source already supplies the actual page
                     // objects. Install each mapping once, with a fresh ticket.
                     let zero = Arc::new(PageBytes::Zero);
@@ -1298,12 +1431,11 @@ impl Memory {
                 }
             },
         );
-        if linear {
-            #[cfg(any(feature = "software-execution", test))]
-            self.project_small_mapping(address, len);
-        }
         #[cfg(any(feature = "software-execution", test))]
-        self.refresh_mapping_mmu(address, len);
+        {
+            self.project_small_mapping(address, len);
+            self.refresh_mapping_mmu(address, len);
+        }
         self.invalidate_translations();
         self.owner.has_backings = true;
         self.owner.cpu_borrow_safe &= cpu_safe;
@@ -1331,7 +1463,12 @@ impl Memory {
                         .as_ref()
                         .filter(|b| b.shared)
                         .map(|b| &b.object)
-                }),
+                })
+                .chain(anonymous::shared_sources(
+                    &self.owner.anonymous.ranges,
+                    address,
+                    end,
+                )),
         )
     }
     pub fn sync_range(&self, address: u64, len: u64) -> Result<(), MemoryError> {
@@ -1367,18 +1504,31 @@ impl Memory {
             .mm_close_resources
             .values()
             .cloned()
-            .chain(self.owner.pages.values().filter_map(|&frame| {
-                let backing = self.owner.frames[frame].as_ref()?.backing.as_ref()?;
-                if !backing.shared
-                    || backing
-                        .object
-                        .sync_key()
-                        .is_some_and(|key| !seen.insert(key))
-                {
-                    return None;
-                }
-                backing.object.close_resource()
-            }))
+            .chain(
+                self.owner
+                    .pages
+                    .values()
+                    .filter_map(|&frame| {
+                        let backing = self.owner.frames[frame].as_ref()?.backing.as_ref()?;
+                        backing.shared.then_some(&backing.object)
+                    })
+                    .chain(anonymous::shared_sources(
+                        &self.owner.anonymous.ranges,
+                        0,
+                        ADDRESS_LIMIT,
+                    ))
+                    .filter_map(|object| {
+                        let key = object.sync_key();
+                        if key.is_some_and(|key| seen.contains(&key)) {
+                            return None;
+                        }
+                        let resource = object.close_resource()?;
+                        if let Some(key) = key {
+                            seen.insert(key);
+                        }
+                        Some(resource)
+                    }),
+            )
             .collect()
     }
     pub fn resident(&self, address: u64, len: u64) -> Result<Vec<u8>, MemoryError> {
@@ -1433,6 +1583,11 @@ impl Memory {
         for (a, mut r) in self.owner.anonymous.extract(address, end) {
             let template = Arc::make_mut(&mut r.template);
             template.page.instruction_revision = self.owner.code_revision;
+            if let Some(b) = &mut template.page.backing {
+                if let Some(hole) = b.object.after_discard() {
+                    *b = Backed::provider(hole, b.shared, a);
+                }
+            }
             template.store = anonymous::Store::new(self.owner.mm.account.clone());
             self.owner.anonymous.insert_template(a, r.end, r.template);
         }
@@ -1487,7 +1642,7 @@ impl Memory {
     }
     fn alias_source(&self, address: u64) -> Result<(&Backed, Permissions), MemoryError> {
         let page = self
-            .page_for_access_unchecked(address)
+            .mapping_attributes(address)
             .ok_or(MemoryError::Unmapped(address))?;
         let source = page
             .backing
@@ -1511,12 +1666,14 @@ impl Memory {
             return mm.borrow_mut().alias_shared_mapping(old, new, len);
         }
         Self::mapping_end(old, PAGE_SIZE)?;
-        self.check_backed_mapping(new, len, false)?;
+        Self::mapping_end(new, len)?;
         let (source, permissions) = self.alias_source(old)?;
         if old == new {
             return Err(MemoryError::Overlap(new));
         }
-        let source = source.object.clone();
+        let mut source = source.clone();
+        source.try_resolve(old)?;
+        let source = source.object;
         self.flush_before_edit()?;
         let origins = self
             .owner
@@ -1528,19 +1685,10 @@ impl Memory {
         let policy = self.owner.vma_policy.moved(old, PAGE_SIZE, new, len);
         let locks = self.owner.mm.locks.moved(old, PAGE_SIZE, new, len);
         let attachments = self.owner.attachments.moved(old, PAGE_SIZE, new, len);
-        if source.linear_mapping() && trames_shared::memory::sparse_backing(len) {
+        if source.linear_mapping() {
             self.map_linear(new, len, source, true, permissions, false)?;
         } else {
-            let mut objects = vec![source.clone()];
-            for offset in 1..len / PAGE_SIZE {
-                objects.push(
-                    match self.owner.attachments.extension(old + PAGE_SIZE, offset) {
-                        Some(page) => page?,
-                        None => source.next_page(offset)?,
-                    },
-                );
-            }
-            self.map_backed(new, objects, true, permissions, false)?;
+            self.map_backed(new, source.pages(len)?, true, permissions, false)?;
         }
         self.publish_layout(|layout| layout.origins.extend(origins));
         self.owner.attachments.0.extend(attachments);
@@ -1582,13 +1730,13 @@ impl Memory {
         let policy = self.owner.vma_policy.moved(old, old_len, new, new_len);
         let moved_locks = self.owner.mm.locks.moved(old, old_len, new, new_len);
         let moved = self.owner.attachments.moved(old, old_len, new, new_len);
-        let callback = (old != new)
-            .then(|| {
-                self.page_for_access_unchecked(old)
-                    .and_then(|page| page.backing.as_ref())
-                    .and_then(|backing| backing.object.mapping_remap())
-            })
-            .flatten();
+        let callback = if old != new {
+            self.mapping_attributes(old)
+                .and_then(|page| page.backing.as_ref())
+                .map_or(Ok(None), |b| b.object.mapping_remap())?
+        } else {
+            None
+        };
         let restore = callback.as_ref().map(|_| {
             (
                 self.owner
@@ -1664,9 +1812,6 @@ impl Memory {
         new_len: u64,
         fixed: bool,
     ) -> Result<(), MemoryError> {
-        if let Some(shared) = self.owner.shared() {
-            return shared.borrow_mut().remap(old, old_len, new, new_len, fixed);
-        }
         let old_end = Self::mapping_end(old, old_len)?;
         let new_end = Self::mapping_end(new, new_len)?;
         if fixed && old == new {
@@ -1694,186 +1839,113 @@ impl Memory {
             return Err(MemoryError::BackingIo(14));
         }
         let first = self
-            .page_for_access_unchecked(old)
-            .ok_or(MemoryError::Unmapped(old))?
-            .clone();
-        let sparse = first.backing.as_ref().is_some_and(|b| {
-            b.object.linear_mapping()
-                && (trames_shared::memory::sparse_backing(new_len)
-                    || self.owner.anonymous.overlaps(old, old_end))
-        });
-        if first.backing.is_none() || sparse {
-            let mismatched = |p: &Page| {
-                p.backing.is_some() != first.backing.is_some()
-                    || p.permissions != first.permissions
-                    || p.mapping != first.mapping
-            };
-            if self.unbacked_intervals(old, old_end).next().is_some()
-                || self
-                    .owner
-                    .anonymous
-                    .overlapping(old, old_end)
-                    .any(|(_, r)| mismatched(&r.template.page))
-                || self
-                    .owner
-                    .pages
-                    .range(old..old_end)
-                    .any(|(_, &i)| mismatched(self.owner.frames[i].as_ref().unwrap()))
-            {
-                return Err(MemoryError::BackingIo(14));
-            }
-            if old == new && new_len > old_len && !self.is_free(old_end, new_len - old_len) {
-                return Err(MemoryError::Overlap(old_end));
-            }
-            if old != new && !fixed && !self.is_free(new, new_len) {
-                return Err(MemoryError::Overlap(new));
-            }
-            self.admit_move(old, old_end, new, new_end, first.permissions)?;
-            // A VMA can contain a mixture of explicit and sparse pages.
-            // Transfer just the covered owners. No other VMA is a party
-            // to this move, and hidden holes need no zero descriptors.
-            let relocated = self
+            .mapping_attributes(old)
+            .ok_or(MemoryError::Unmapped(old))?;
+        let (permissions, mapping, backed) =
+            (first.permissions, first.mapping, first.backing.is_some());
+        let mismatched = |p: &Page| {
+            p.backing.is_some() != backed || p.permissions != permissions || p.mapping != mapping
+        };
+        if self.unbacked_intervals(old, old_end).next().is_some()
+            || self
                 .owner
                 .anonymous
-                .overlaps(old, old_end)
-                .then(|| {
-                    self.owner.anonymous.relocated_store(
-                        old,
-                        old_end.min(old + new_len),
-                        new,
-                        &self.owner.mm.account,
-                    )
-                })
-                .transpose()?;
-            let pages: Vec<_> = self
+                .overlapping(old, old_end)
+                .any(|(_, r)| mismatched(&r.template.page))
+            || self
                 .owner
                 .pages
-                .range(old..old_end.min(old + new_len))
-                .map(|(&base, &i)| {
-                    (
-                        new + base - old,
-                        self.owner.frames[i].as_ref().unwrap().clone(),
-                    )
-                })
-                .collect();
-            self.unmap_inner(old, old_end)?;
-            if fixed {
-                self.unmap_inner(new, new_end)?;
-            }
-            if old != new && first.backing.is_some() {
-                if let Some(store) = &relocated {
-                    store.relocate_cache_links();
-                }
-            }
-            self.publish_vma(
-                new,
-                new_end,
-                first.permissions,
-                |_| {},
-                |mm| {
-                    // The explicit index is ordered. Install templates only
-                    // for intervening spans, never one placeholder per page.
-                    let mut template = None;
-                    let mut gap = |mm: &mut Self, start, end| {
-                        if start == end {
-                            return;
-                        }
-                        let range = template.get_or_insert_with(|| {
-                            let mut page = mm.anonymous_page(first.permissions);
-                            page.mapping = first.mapping;
-                            page.backing = first
-                                .backing
-                                .as_ref()
-                                .map(|b| Backed::provider(b.object.clone(), b.shared, new));
-                            let store = relocated.clone().unwrap_or_else(|| {
-                                anonymous::Store::new(mm.owner.mm.account.clone())
-                            });
-                            Arc::new(anonymous::Template::new(page, store))
-                        });
-                        mm.owner
-                            .anonymous
-                            .insert_template(start, end, range.clone());
-                    };
-                    let mut start = new;
-                    for (base, page) in pages {
-                        gap(mm, start, base);
-                        mm.install_moved_page(base, page);
-                        start = base + PAGE_SIZE;
-                    }
-                    gap(mm, start, new_end);
-                    mm.note_anonymous_change(new, new_end);
-                },
-            );
-            #[cfg(any(feature = "software-execution", test))]
-            self.project_small_mapping(new, new_len);
-            #[cfg(any(feature = "software-execution", test))]
-            self.refresh_mapping_mmu(new, new_len);
-            self.invalidate_translations();
-            return Ok(());
-        }
-        #[cfg(any(feature = "software-execution", test))]
-        self.retire_cpu_aliases();
-        let mut pages = Vec::new();
-        for base in (old..old_end).step_by(PAGE_SIZE as usize) {
-            pages.push(
-                self.owner.frames[*self
-                    .owner
-                    .pages
-                    .get(&base)
-                    .ok_or(MemoryError::Unmapped(base))?]
-                .as_ref()
-                .expect("page")
-                .clone(),
-            );
-        }
-        // Linux requires a single mapping; reject mixed protection/backing ranges.
-        let permissions = pages[0].permissions;
-        let first_backed = pages[0].backing.is_some();
-        let mapping = pages[0].mapping;
-        if pages.iter().any(|p| {
-            p.mapping != mapping
-                || p.permissions != permissions
-                || p.backing.is_some() != first_backed
-        }) {
+                .range(old..old_end)
+                .any(|(_, &i)| mismatched(self.owner.frames[i].as_ref().unwrap()))
+        {
             return Err(MemoryError::BackingIo(14));
+        }
+        if old == new && new_len > old_len && !self.is_free(old_end, new_len - old_len) {
+            return Err(MemoryError::Overlap(old_end));
         }
         if old != new && !fixed && !self.is_free(new, new_len) {
             return Err(MemoryError::Overlap(new));
         }
         self.admit_move(old, old_end, new, new_end, permissions)?;
-        if old == new && new_len > old_len && !self.is_free(old_end, new_len - old_len) {
-            return Err(MemoryError::Overlap(old_end));
+        // A VMA can contain a mixture of explicit and sparse pages.
+        // Transfer just the covered owners. No other VMA is a party
+        // to this move, and hidden holes need no zero descriptors.
+        let retained_end = old_end.min(old + new_len);
+        let relocated = self
+            .owner
+            .anonymous
+            .overlaps(old, retained_end)
+            .then(|| {
+                self.owner
+                    .anonymous
+                    .relocated_store(old, retained_end, new, &self.owner.mm.account)
+            })
+            .transpose()?;
+        // Preserve distinct providers within the same mapping. In
+        // particular, moving a discarded device span cannot recreate
+        // the original pages, or discard its still-live neighbours.
+        let mut spans = Vec::new();
+        for (a, range) in self.owner.anonymous.overlapping(old, retained_end) {
+            let start = a.max(old);
+            let backing = range
+                .template
+                .page
+                .backing
+                .as_ref()
+                .map(|b| b.relocated(start, old, new))
+                .transpose()?;
+            spans.push((
+                new + (start - old),
+                new + (range.end.min(retained_end) - old),
+                backing,
+            ));
         }
-        let count = (new_len / PAGE_SIZE) as usize;
-        if count > pages.len() {
-            let last = pages.last().expect("page").clone();
-            let original_count = pages.len();
-            for i in original_count..count {
-                let mut page = last.clone();
-                page.bytes = Arc::new(PageBytes::Zero);
-                page.charge = Charge::new(&self.owner.mm.account);
-                if let Some(b) = &mut page.backing {
-                    b.object = if let Some(expected) = self
-                        .owner
-                        .attachments
-                        .extension(old_end, (i + 1 - original_count) as u64)
-                    {
-                        expected?
-                    } else {
-                        last.backing
-                            .as_ref()
-                            .expect("backed")
-                            .object
-                            .next_page((i + 1 - original_count) as u64)?
-                    };
-                    b.private_copy = false;
+        let mut pages: Vec<_> = self
+            .owner
+            .pages
+            .range(old..retained_end)
+            .map(|(&base, &i)| {
+                (
+                    new + (base - old),
+                    self.owner.frames[i].as_ref().unwrap().clone(),
+                )
+            })
+            .collect();
+        if new_len > old_len {
+            let start = new + old_len;
+            // Extend from the last provider, including an explicit tail
+            // following a sparse prefix. Keep its original file offset.
+            let tail = old_end - PAGE_SIZE;
+            match &self.mapping_attributes(tail).unwrap().backing {
+                None => spans.push((start, new_end, None)),
+                Some(b) if b.object.linear_mapping() => {
+                    spans.push((start, new_end, Some(b.relocated(tail, old, new)?)));
                 }
-                pages.push(page);
+                Some(last) => {
+                    // A vector of unrelated providers has no common resolver.
+                    // Validate every new object before moving any old page.
+                    for base in (start..new_end).step_by(PAGE_SIZE as usize) {
+                        let object = last.object.next_page(1 + (base - start) / PAGE_SIZE)?;
+                        let mut page = self.anonymous_page(permissions);
+                        page.mapping = mapping;
+                        page.backing = Some(Backed::new(object, last.shared, base));
+                        pages.push((base, page));
+                    }
+                }
             }
         }
-        self.unmap_inner(old, old_end)?;
-        if fixed && old != new {
+        #[cfg(any(feature = "software-execution", test))]
+        if !pages.is_empty() {
+            self.retire_cpu_aliases();
+        }
+        if fixed {
             self.unmap_inner(new, new_end)?;
+        }
+        self.remove_mapping(old, old_end, Some(new..new_end))?;
+        if old != new && backed {
+            if let Some(store) = &relocated {
+                store.relocate_cache_links();
+            }
         }
         self.publish_vma(
             new,
@@ -1881,16 +1953,33 @@ impl Memory {
             permissions,
             |_| {},
             |mm| {
-                mm.owner.cpu_borrow_safe &= pages.iter().all(|p| {
-                    p.backing
-                        .as_ref()
-                        .is_none_or(|b| b.object.cpu_borrow_safe())
-                });
-                for (i, page) in pages.into_iter().take(count).enumerate() {
-                    mm.install_moved_page(new + i as u64 * PAGE_SIZE, page);
+                for (base, page) in pages {
+                    if let Some(b) = &page.backing {
+                        mm.owner.cpu_borrow_safe &= b.object.cpu_borrow_safe();
+                    }
+                    mm.install_moved_page(base, page);
                 }
+                if spans.is_empty() {
+                    return;
+                }
+                for (start, end, backing) in spans {
+                    let mut page = mm.anonymous_page(permissions);
+                    page.mapping = mapping;
+                    page.backing = backing;
+                    let store = relocated
+                        .clone()
+                        .unwrap_or_else(|| anonymous::Store::new(mm.owner.mm.account.clone()));
+                    mm.owner.anonymous.insert_template(
+                        start,
+                        end,
+                        Arc::new(anonymous::Template::new(page, store)),
+                    );
+                }
+                mm.note_anonymous_change(new, new_end);
             },
         );
+        #[cfg(any(feature = "software-execution", test))]
+        self.project_small_mapping(new, new_len);
         #[cfg(any(feature = "software-execution", test))]
         self.refresh_mapping_mmu(new, new_len);
         self.invalidate_translations();
@@ -1901,7 +1990,6 @@ impl Memory {
 struct AnonymousData {
     owners: MappedResidents,
     bytes: Arc<SharedPage>,
-    revision: AtomicU64,
     identity: u64,
 }
 impl AnonymousData {
@@ -1909,7 +1997,6 @@ impl AnonymousData {
         Self {
             owners: Default::default(),
             bytes: Arc::new(SharedPage::zero()),
-            revision: AtomicU64::new(0),
             identity: new_backing_identity(),
         }
     }
@@ -1919,11 +2006,18 @@ struct AnonymousExtent {
     inode: u64,
     pages: trames_shared::memory::SparsePages<AnonymousData>,
 }
+#[derive(Clone)]
+enum Extent {
+    Linear(Arc<AnonymousExtent>),
+    // The segment and its attachments retain the directory. A detached
+    // CPU pin keeps its data, never an inode or a cycle through that inode.
+    Named(alloc::sync::Weak<NamedPages>, u64),
+    Fixed(Arc<SharedQueue>),
+}
 struct AnonymousPage {
-    extent: Option<Arc<AnonymousExtent>>,
+    extent: Extent,
     data: Arc<AnonymousData>,
     index: u64,
-    fixed_extent: bool,
     may_write: bool,
 }
 impl core::ops::Deref for AnonymousPage {
@@ -1933,31 +2027,18 @@ impl core::ops::Deref for AnonymousPage {
     }
 }
 impl AnonymousPage {
-    fn new() -> Arc<Self> {
-        Self::with_extent(false)
-    }
-    fn with_extent(fixed_extent: bool) -> Arc<Self> {
-        Arc::new(Self {
-            extent: None,
-            data: Arc::new(AnonymousData::zero()),
-            index: 0,
-            fixed_extent,
-            may_write: true,
-        })
-    }
     fn first(count: u64, may_write: bool) -> Arc<Self> {
         let pages = trames_shared::memory::SparsePages::new(count);
         let data = pages
             .resolve(0, AnonymousData::zero)
             .expect("nonempty mapping");
         Arc::new(Self {
-            extent: Some(Arc::new(AnonymousExtent {
+            extent: Extent::Linear(Arc::new(AnonymousExtent {
                 inode: data.identity,
                 pages,
             })),
             data,
             index: 0,
-            fixed_extent: false,
             may_write,
         })
     }
@@ -1970,6 +2051,9 @@ struct BeyondAnonymousEnd {
     index: u64,
 }
 impl PageBacking for BeyondAnonymousEnd {
+    fn fixed_storage(&self) -> bool {
+        true
+    }
     fn linear_mapping(&self) -> bool {
         true
     }
@@ -2017,51 +2101,96 @@ impl PageBacking for BeyondAnonymousEnd {
 /// A named segment shares the ordinary anonymous page provider across independent
 /// attachments, and retains modified pages between detach and reattach.
 #[derive(Default)]
-pub struct SharedAnonymousPages(Slot<Arc<Vec<Arc<AnonymousPage>>>>);
+pub struct SharedAnonymousPages(Arc<NamedPages>);
+struct NamedPages {
+    inode: u64,
+    count: AtomicU64,
+    pages: trames_shared::memory::RetainedIndex<AnonymousPage>,
+}
+impl Default for NamedPages {
+    fn default() -> Self {
+        Self {
+            inode: new_backing_identity(),
+            count: AtomicU64::new(0),
+            pages: Default::default(),
+        }
+    }
+}
+impl NamedPages {
+    fn page(self: &Arc<Self>, index: u64) -> Option<Arc<dyn PageBacking>> {
+        if index >= self.count.load(Ordering::Relaxed) {
+            return None;
+        }
+        Some(self.pages.get_or_insert_with(index.into(), || {
+            Arc::new(AnonymousPage {
+                extent: Extent::Named(Arc::downgrade(self), self.inode),
+                data: Arc::new(AnonymousData::zero()),
+                index,
+                may_write: true,
+            })
+        }))
+    }
+}
+/// A fixed shared queue has one physical page array. Kernel producers use
+/// the bytes directly. Mapped consumers use the ordinary shmem provider.
+pub struct SharedQueue {
+    pages: Vec<Arc<AnonymousData>>,
+    remap: Option<Arc<dyn MappingRemap>>,
+}
+impl SharedQueue {
+    pub fn new(count: usize) -> Self {
+        Self {
+            pages: (0..count)
+                .map(|_| Arc::new(AnonymousData::zero()))
+                .collect(),
+            remap: None,
+        }
+    }
+    pub fn bind(mut self, owner: Arc<dyn MappingRemap>) -> Arc<Self> {
+        self.remap = Some(owner);
+        Arc::new(self)
+    }
+    pub fn page(self: &Arc<Self>, index: usize) -> Arc<dyn PageBacking> {
+        Arc::new(AnonymousPage {
+            extent: Extent::Fixed(self.clone()),
+            data: self.pages[index].clone(),
+            index: index as u64,
+            may_write: true,
+        })
+    }
+}
+impl core::ops::Index<usize> for SharedQueue {
+    type Output = SharedPage;
+    fn index(&self, index: usize) -> &SharedPage {
+        &self.pages[index].bytes
+    }
+}
 impl SharedAnonymousPages {
     /// Shared kernel queue storage has a fixed extent even after mremap.
     pub fn fixed_mapping(count: usize) -> Vec<Arc<dyn PageBacking>> {
-        (0..count)
-            .map(|_| AnonymousPage::with_extent(true) as Arc<dyn PageBacking>)
-            .collect()
+        let queue = Arc::new(SharedQueue::new(count));
+        (0..count).map(|index| queue.page(index)).collect()
+    }
+    pub fn first(&self, count: u64) -> Option<Arc<dyn PageBacking>> {
+        if count == 0 {
+            return None;
+        }
+        self.0.count.fetch_max(count, Ordering::Relaxed);
+        self.0.page(0)
     }
     pub fn mapping(&self, count: usize) -> Vec<Arc<dyn PageBacking>> {
-        let mut pages = self.0.load();
-        // Named segments only grow. Prepare new objects once, then append
-        // just the missing suffix if another attachment extended the prefix.
-        if pages.len() < count {
-            let base = pages.len();
-            let added: Vec<_> = (base..count).map(|_| AnonymousPage::new()).collect();
-            while pages.len() < count {
-                let mut next = Vec::with_capacity(count);
-                next.extend_from_slice(&pages);
-                next.extend_from_slice(&added[pages.len() - base..]);
-                let mut prepared = Arc::new(next);
-                pages = self.0.with(|current| {
-                    if Arc::ptr_eq(current, &pages) {
-                        core::mem::swap(current, &mut prepared);
-                    }
-                    current.clone()
-                });
-            }
-        }
-        pages[..count]
-            .iter()
-            .map(|p| p.clone() as Arc<dyn PageBacking>)
-            .collect()
+        self.0.count.fetch_max(count as u64, Ordering::Relaxed);
+        (0..count).map(|i| self.page(i).unwrap()).collect()
     }
     pub fn page(&self, index: usize) -> Option<Arc<dyn PageBacking>> {
-        self.0
-            .load()
-            .get(index)
-            .map(|p| p.clone() as Arc<dyn PageBacking>)
+        self.0.page(index as u64)
     }
     pub fn resident_pages(&self) -> u64 {
+        let mut count = 0;
         self.0
-            .load()
-            .iter()
-            .filter(|p| !p.bytes.unmaterialized_zero())
-            .count() as u64
+            .pages
+            .visit(|p| count += u64::from(!p.bytes.unmaterialized_zero()));
+        count
     }
 }
 impl SharedPage {
@@ -2081,12 +2210,8 @@ impl PageBacking for AnonymousPage {
     fn fixed_storage(&self) -> bool {
         true
     }
-    fn hardware_writer_versions(&self) -> bool {
-        // Shared anonymous mappings, SysV attachments and fixed queues use
-        // the same canonical SharedPage. Version observers include its live
-        // and retired writers. The normal joined hook handles dirty pages.
-        // Admission separately excludes executable and non-direct mappings.
-        true
+    fn write_tracking(&self) -> WriteTracking {
+        WriteTracking::Ram
     }
     fn parallel_commit_isolated(&self) -> bool {
         // A local VMA edit cannot replace a peer's retained allocation.
@@ -2100,7 +2225,11 @@ impl PageBacking for AnonymousPage {
         !self.bytes.unmaterialized_zero()
     }
     fn proc_shmem_inode(&self) -> Option<u64> {
-        Some(self.extent.as_ref().map_or(self.identity, |e| e.inode))
+        Some(match &self.extent {
+            Extent::Linear(e) => e.inode,
+            Extent::Named(_, inode) => *inode,
+            Extent::Fixed(q) => q.pages[0].identity,
+        })
     }
     fn sync_required(&self) -> bool {
         false
@@ -2129,15 +2258,16 @@ impl PageBacking for AnonymousPage {
     }
     fn futex_key(&self) -> Option<(u64, u64)> {
         match &self.extent {
-            Some(extent) => Some((extent.inode, self.index * PAGE_SIZE)),
-            None => self.parallel_key(),
+            Extent::Linear(extent) => Some((extent.inode, self.index * PAGE_SIZE)),
+            Extent::Named(_, inode) => Some((*inode, self.index * PAGE_SIZE)),
+            Extent::Fixed(_) => self.parallel_key(),
         }
     }
     fn shared_page(&self) -> Option<alloc::sync::Arc<SharedPage>> {
         Some(self.bytes.clone())
     }
     fn publish_write(&self, _: usize, _: usize) -> Result<(), MemoryError> {
-        self.revision.fetch_add(1, Ordering::Relaxed);
+        self.bytes.version.fetch_add(1, Ordering::Relaxed);
         backing_changed();
         Ok(())
     }
@@ -2152,7 +2282,6 @@ impl PageBacking for AnonymousPage {
     fn write(&self, offset: usize, bytes: &[u8]) -> Result<(), MemoryError> {
         self.bytes
             .try_with_write(offset, bytes.len(), |out| out.copy_from_slice(bytes))?;
-        self.revision.fetch_add(1, Ordering::Relaxed);
         backing_changed();
         Ok(())
     }
@@ -2171,42 +2300,58 @@ impl PageBacking for AnonymousPage {
         len: usize,
         f: &mut dyn FnMut(&mut [u8]),
     ) -> Result<bool, MemoryError> {
-        self.bytes.try_with_write(offset, len, |bytes| {
-            self.revision.fetch_add(1, Ordering::Relaxed);
-            backing_changed();
-            f(bytes)
-        })?;
+        self.bytes.try_with_write(offset, len, f)?;
+        backing_changed();
         Ok(true)
     }
     fn sync(&self) -> Result<(), MemoryError> {
         Ok(())
     }
     fn version(&self) -> u64 {
-        self.revision
-            .load(Ordering::Relaxed)
-            .wrapping_add(self.bytes.revision())
+        self.bytes.revision()
     }
     fn writable(&self) -> bool {
         self.may_write
     }
+    fn mapping_remap(&self) -> Result<Option<Arc<dyn MappingRemap>>, MemoryError> {
+        Ok(match &self.extent {
+            Extent::Fixed(q) => q.remap.clone(),
+            _ => None,
+        })
+    }
+    fn expandable(&self) -> bool {
+        !matches!(self.extent, Extent::Fixed(_))
+    }
+    fn executable(&self) -> bool {
+        !matches!(&self.extent, Extent::Fixed(q) if q.remap.is_some())
+    }
     fn linear_mapping(&self) -> bool {
-        self.extent.is_some()
+        true
     }
     fn next_page(&self, pages: u64) -> Result<Arc<dyn PageBacking>, MemoryError> {
-        if self.fixed_extent {
-            return Err(MemoryError::BackingIo(14));
-        }
         let index = self
             .index
             .checked_add(pages)
             .ok_or(MemoryError::InvalidRange)?;
         // Only cold descriptor creation consults the extent. All aliases
         // subsequently use the same physical page without an index lock.
-        let Some(data) = self
-            .extent
-            .as_ref()
-            .and_then(|e| e.pages.resolve(index, AnonymousData::zero))
-        else {
+        let data = match &self.extent {
+            Extent::Linear(e) => e.pages.resolve(index, AnonymousData::zero),
+            Extent::Named(owner, _) => {
+                let segment = owner.upgrade().ok_or(MemoryError::InvalidRange)?;
+                if let Some(page) = segment.page(index) {
+                    return Ok(page);
+                }
+                None
+            }
+            Extent::Fixed(q) => Some(
+                q.pages
+                    .get(index as usize)
+                    .ok_or(MemoryError::BackingIo(14))?
+                    .clone(),
+            ),
+        };
+        let Some(data) = data else {
             return Ok(Arc::new(BeyondAnonymousEnd {
                 object: self.proc_shmem_inode().unwrap(),
                 may_write: self.may_write,
@@ -2217,38 +2362,11 @@ impl PageBacking for AnonymousPage {
             extent: self.extent.clone(),
             data,
             index,
-            fixed_extent: false,
             may_write: self.may_write,
         }))
     }
 }
 impl Memory {
-    /// Unmap only the surviving parts of this original resource. An application
-    /// may have replaced or protected an interior page since queue creation.
-    pub fn unmap_backings(
-        &mut self,
-        address: u64,
-        objects: &[Arc<dyn PageBacking>],
-    ) -> Result<(), MemoryError> {
-        if let Some(shared) = self.owner.shared() {
-            return shared.borrow_mut().unmap_backings(address, objects);
-        }
-        let mut run = None;
-        for i in 0..=objects.len() {
-            let addr = address + i as u64 * PAGE_SIZE;
-            let original = objects.get(i).is_some_and(|object| {
-                self.page_for_access_unchecked(addr)
-                    .and_then(|p| p.backing.as_ref())
-                    .is_some_and(|b| Arc::ptr_eq(&b.object, object))
-            });
-            if original {
-                run.get_or_insert(addr);
-            } else if let Some(start) = run.take() {
-                self.unmap(start, addr - start)?;
-            }
-        }
-        Ok(())
-    }
     pub fn map_shared_anonymous(
         &mut self,
         address: u64,
@@ -2267,16 +2385,16 @@ impl Memory {
         may_write: bool,
     ) -> Result<(), MemoryError> {
         Self::mapping_end(address, len)?;
-        self.check_backed_mapping(address, len, fixed)?;
         let source = AnonymousPage::first(len / PAGE_SIZE, may_write);
         let sharing = Sharing::Shmem(source.identity);
-        let mut objects: Vec<Arc<dyn PageBacking>> = vec![source.clone()];
-        if !trames_shared::memory::sparse_backing(len) {
-            for i in 1..len / PAGE_SIZE {
-                objects.push(source.next_page(i)?);
-            }
-        }
-        self.install_backed(address, len, objects, sharing, permissions, fixed)
+        self.install_backed(
+            address,
+            len,
+            MappingObjects::Linear(source),
+            sharing,
+            permissions,
+            fixed,
+        )
     }
 }
 
@@ -2460,7 +2578,18 @@ mod tests {
             .unwrap();
         let mut child = parent.clone();
         let mut registry = crate::parallel::Registry::default();
+        // Fault in just the peer's slot before the independent writer runs.
+        let cold = child.parallel_view(&mut registry).unwrap();
+        let Err(MemoryError::Pending(fault)) = cold.read_array::<1>(0x2000) else {
+            panic!("expected a cold software provider demand")
+        };
+        drop(cold);
+        child.publish_joined().unwrap();
+        assert!(child.activate_proc_reads());
+        assert!(fault.wait.ready());
+        assert_eq!(child.owner.pages.len(), 1);
         let peer = child.parallel_view(&mut registry).unwrap();
+        assert_eq!(peer.read_array::<1>(0x2000), Ok([0]));
         assert!(peer.commit_domains().is_empty());
         drop(parent.parallel_view(&mut registry).unwrap());
         parent.publish_joined().unwrap();

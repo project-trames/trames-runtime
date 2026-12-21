@@ -21,28 +21,41 @@ pub struct MappingCleanupStatus {
     pub subscriptions: Vec<trames_shared::IoSubscription>,
     pub resources: Vec<Arc<dyn SyncResource>>,
 }
-enum Target {
-    Objects(Vec<Arc<dyn PageBacking>>),
-    Resource(Arc<dyn MappingCleanup>),
-}
-impl Target {
-    fn cleanup(&self, memory: &mut Memory) -> Result<(), MemoryError> {
-        match self {
-            Self::Objects(objects) => memory.unmap_original_objects(objects),
-            Self::Resource(resource) => resource.cleanup(memory),
+// A VMA keeps its original mapping identity across splits and moves.
+// A new allocation at a reused VA never inherits this cancellation.
+struct Allocation(u64);
+impl MappingCleanup for Allocation {
+    fn cleanup(&self, mm: &mut Memory) -> Result<(), MemoryError> {
+        let mut runs = trames_shared::intervals::Ranges::default();
+        for (&base, range) in &mm.owner.anonymous.ranges {
+            if range.template.page.mapping == self.0 {
+                runs.insert(base, range.end);
+            }
         }
+        for (&base, &frame) in &mm.owner.pages {
+            if mm.owner.frames[frame]
+                .as_ref()
+                .is_some_and(|p| p.mapping == self.0)
+            {
+                runs.insert(base, base + PAGE_SIZE);
+            }
+        }
+        for (&base, &end) in runs.spans() {
+            mm.unmap(base, end - base)?;
+        }
+        Ok(())
     }
 }
 
 #[derive(Default)]
 pub(super) struct Cleanup {
     pending: AtomicBool,
-    objects: Slot<LinkedList<Target>>,
+    objects: Slot<LinkedList<Arc<dyn MappingCleanup>>>,
 }
 pub struct MappingLease {
     identity: u64,
     cleanup: Weak<Cleanup>,
-    objects: Option<Target>,
+    objects: Option<Arc<dyn MappingCleanup>>,
 }
 impl MappingLease {
     pub fn commit(mut self) {
@@ -82,19 +95,15 @@ impl Drop for MappingLease {
 impl Memory {
     /// Called with original mapping custody after this allocation is mapped.
     /// The lease carries neither a VM owner nor a borrowed guest pointer.
-    pub fn mapping_lease(&mut self, objects: Vec<Arc<dyn PageBacking>>) -> MappingLease {
+    pub fn mapping_lease(&mut self, address: u64) -> MappingLease {
         if let Some(root) = self.owner.shared() {
-            return root.borrow_mut().mapping_lease(objects);
+            return root.borrow_mut().mapping_lease(address);
         }
-        let original = &mut *self.owner;
-        let cleanup = original
-            .mapping_cleanup
-            .get_or_insert_with(Default::default);
-        MappingLease {
-            identity: original.mm.identity,
-            cleanup: Arc::downgrade(cleanup),
-            objects: Some(Target::Objects(objects)),
-        }
+        let id = self
+            .mapping_attributes(address)
+            .expect("new mapping")
+            .mapping;
+        self.mapping_cleanup_lease(Arc::new(Allocation(id)))
     }
     pub fn mapping_cleanup_lease(&mut self, resource: Arc<dyn MappingCleanup>) -> MappingLease {
         if let Some(root) = self.owner.shared() {
@@ -107,7 +116,7 @@ impl Memory {
         MappingLease {
             identity: original.mm.identity,
             cleanup: Arc::downgrade(cleanup),
-            objects: Some(Target::Resource(resource)),
+            objects: Some(resource),
         }
     }
     pub fn mapping_cleanup_pending(&self) -> bool {
@@ -154,39 +163,6 @@ impl Memory {
                 return Ok(true);
             }
         }
-    }
-    fn unmap_original_objects(
-        &mut self,
-        objects: &[Arc<dyn PageBacking>],
-    ) -> Result<(), MemoryError> {
-        // Identity follows moved aliases. Replacements, and a fork's independent
-        // mm, cannot be removed by cancellation of this original allocation.
-        let identities: BTreeSet<_> = objects
-            .iter()
-            .map(|object| Arc::as_ptr(object) as *const () as usize)
-            .collect();
-        let mut ranges: Vec<(u64, u64)> = Vec::new();
-        for (&base, &frame) in &self.owner.pages {
-            let original = self.owner.frames[frame]
-                .as_ref()
-                .unwrap()
-                .backing
-                .as_ref()
-                .is_some_and(|backing| {
-                    identities.contains(&(Arc::as_ptr(&backing.object) as *const () as usize))
-                });
-            if original {
-                if let Some((_, end)) = ranges.last_mut().filter(|(_, end)| *end == base) {
-                    *end += PAGE_SIZE;
-                } else {
-                    ranges.push((base, base + PAGE_SIZE));
-                }
-            }
-        }
-        for (start, end) in ranges {
-            self.unmap(start, end - start)?;
-        }
-        Ok(())
     }
 }
 

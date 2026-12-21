@@ -567,7 +567,7 @@ impl<C: Cpu> Process<C> {
         // Most retained waits are pipes or Unix sockets. Their eligibility
         // never depends on scanning every native TCP socket.
         trames_linux::DirectSyscalls::new(self.linux.vfs.direct_descriptors())
-            .with_aio(self.linux.aio.clone(), self.linux.vfs.native_events())
+            .with_task_aio(&self.linux)
             .supports_call(number, args)
             || matches!(number, 63..=66) && self.linux.vfs.direct_tcp_fd(args[0] as u32).is_some()
     }
@@ -3104,7 +3104,7 @@ impl<C: Cpu> Kernel<C> {
             || matches!(number, 182 | 183 | 185..=193)
         {
             let direct = trames_linux::DirectSyscalls::new(p.linux.vfs.direct_descriptors())
-                .with_aio(p.linux.aio.clone(), p.linux.vfs.native_events())
+                .with_task_aio(&p.linux)
                 .with_resources(p.linux.vfs.descriptor_factory())
                 .with_task_signal(p.signals.io.clone())
                 .with_paths(p.linux.vfs.path_queries())

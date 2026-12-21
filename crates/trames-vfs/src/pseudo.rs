@@ -1113,6 +1113,7 @@ pub(super) struct PseudoFs {
     pub(super) keys: Arc<KeyRegistry>,
     pub(super) mount_policy: Arc<mounts::MountPolicy>,
     pub(super) nr_open: DescriptorCeiling,
+    pub(super) aio: AioLimits,
     pub(super) map_count: trames_memory::MapCount,
     pub(super) boot_id: Arc<trames_shared::Published<Result<Vec<u8>>>>,
     pub(super) video_device: Arc<core::sync::atomic::AtomicBool>,
@@ -2404,6 +2405,8 @@ impl Vfs {
                 return Ok(Some((file(format!("{value}\n").into_bytes()), 0o100644)));
             }
             epoll::quota::PATH => return Ok(Some((file(format!("{}\n", self.next_open.epoll_limits.get()).into_bytes()), 0o100644))),
+            b"/proc/sys/fs/aio-nr" => return Ok(regular(format!("{}\n", self.aio_limits().used()).into_bytes())),
+            b"/proc/sys/fs/aio-max-nr" => return Ok(Some((file(format!("{}\n", self.aio_limits().maximum()).into_bytes()), 0o100644))),
             b"/proc/sys/fs/nr_open" => return Ok(Some((file(format!("{}\n", self.descriptor_ceiling().get()).into_bytes()), 0o100644))),
             b"/proc/sys/fs/suid_dumpable" => return Ok(regular(b"0\n".to_vec())),
             b"/proc/sys/fs/file-max" => return Ok(regular(format!("{}\n", task_limit * MAX_FDS as usize).into_bytes())),
@@ -3281,6 +3284,8 @@ impl Vfs {
                 b"pipe-max-size".to_vec(),
                 b"pipe-user-pages-soft".to_vec(),
                 b"pipe-user-pages-hard".to_vec(),
+                b"aio-nr".to_vec(),
+                b"aio-max-nr".to_vec(),
                 b"nr_open".to_vec(),
                 b"file-max".to_vec(),
                 b"file-nr".to_vec(),

@@ -48,6 +48,9 @@ impl Limits {
         vfs.bind_resource_limits(self.file_size.clone(), self.nofile.clone());
         vfs.bind_memory_resource_limits(self.vm.clone());
     }
+    pub fn stack_limit(&self) -> u64 {
+        self.vm.stack()
+    }
     pub fn snapshot(&self) -> MutableLimits {
         self.policy.snapshot()
     }

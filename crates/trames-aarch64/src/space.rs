@@ -234,7 +234,9 @@ impl<V: Transport> ExecutionState for SharedSpace<V> {
         if self.has_writes.load(Relaxed) {
             let mut writes = self.writes.write();
             for range in ranges {
-                writes.remove_range(range.clone());
+                writes
+                    .withdraw_conservative(range.clone())
+                    .inspect_err(|_| self.poison())?;
             }
             self.has_writes.store(!writes.is_empty(), Relaxed);
         }

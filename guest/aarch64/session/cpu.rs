@@ -51,12 +51,12 @@ const READ_ONLY: u64 = 1 << 7;
 // No dependency on hardware dirty management. Only the first write fault
 // grants a tracked writable descriptor. After quiescence restore AP[2] so
 // the next store re-enters normal admission, including all COW checks.
+pub(crate) fn removed_dirty(leaf: u64) -> Option<bool> {
+    (leaf & 3 == 3).then_some(leaf & READ_ONLY == 0)
+}
 pub(crate) fn take_dirty(pte: &AtomicU64) -> Option<bool> {
     let leaf = pte.load(Relaxed);
-    if leaf & 3 != 3 {
-        return None;
-    }
-    if leaf & READ_ONLY != 0 {
+    if !removed_dirty(leaf)? {
         return Some(false);
     }
     pte.store(leaf | READ_ONLY, Relaxed);
@@ -117,7 +117,10 @@ pub fn sync_code() {
 const USER_ASID: u64 = 1 << 48;
 fn invalidate_user() {
     #[cfg(session_write_probe)]
-    super::session::local().translations.asid.fetch_add(1, Relaxed);
+    super::session::local()
+        .translations
+        .asid
+        .fetch_add(1, Relaxed);
     // SAFETY: user accesses are excluded. All EL0 entries are non-global.
     unsafe {
         asm!("dsb ishst", "tlbi aside1, {}", "dsb ish", "isb", in(reg)USER_ASID, options(nostack))
@@ -143,7 +146,10 @@ pub fn revoke() {
         return;
     }
     #[cfg(session_write_probe)]
-    super::session::local().translations.asid.fetch_add(1, Relaxed);
+    super::session::local()
+        .translations
+        .asid
+        .fetch_add(1, Relaxed);
     // SAFETY: the mm writer excludes PTE installers. Complete
     // break-before-make on every PE before repurposing any subordinate
     // table or changing the output address. ASID 0 remains untouched.
@@ -184,7 +190,9 @@ impl Tables {
         } else {
             unsafe { asm!("dsb ishst", "isb", options(nostack)) };
         }
-        if execute { sync_code(); }
+        if execute {
+            sync_code();
+        }
     }
 }
 pub(super) fn refresh(va: u64) {

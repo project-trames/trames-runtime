@@ -199,15 +199,29 @@ impl Mm {
             let page = index.fault_slot(self, slot, base, None).ok()??;
             page.charge().resident().then_some(page)
         } else {
-            crate::anonymous::Physical::existing(base, &index.lookup(base)?)
+            let range = index.lookup(base)?;
+            if range.template.page.backing.is_some() {
+                crate::anonymous::Physical::file_resident(self, base, &range)
+                    .filter(|p| p.charge().resident())
+            } else {
+                crate::anonymous::Physical::existing(base, &range)
+            }
         }
     }
 
     fn retained_writer(&self, base: u64) -> Result<HardwareWriteFrame, MemoryError> {
-        self.retained(base)
-            .filter(|p| p.writable())
-            .ok_or(MemoryError::InvalidRange)?
-            .token(self)
+        let page = self.retained(base).ok_or(MemoryError::InvalidRange)?;
+        if !page.writable() {
+            // Preserve the device's Linux error on an explicitly denied
+            // write. A read-only file loan has no grant to rebind.
+            if let Some((_, provider, crate::anonymous::FileAccess::Denied)) = page.provider() {
+                if let Some(error) = provider.write_fault(base) {
+                    return Err(error);
+                }
+            }
+            return Err(MemoryError::InvalidRange);
+        }
+        page.token(self)
     }
 
     /// Transfer bytes to the hardware storage owner. A first promotion
@@ -321,7 +335,7 @@ impl crate::anonymous::Physical {
             } else {
                 WriteGrant::shared(provider, Some(&self.bytes), false, source)
             };
-            return HardwareWriteFrame::issue(
+            let mut frame = HardwareWriteFrame::issue(
                 mm,
                 self.base,
                 self.slot(),
@@ -329,7 +343,9 @@ impl crate::anonymous::Physical {
                 Some(&self.bytes),
                 self.bytes.identity,
                 grant,
-            );
+            )?;
+            frame.direct = self.direct_write().cloned();
+            return Ok(frame);
         }
         Ok(HardwareWriteFrame {
             vm: mm.identity,
@@ -339,6 +355,7 @@ impl crate::anonymous::Physical {
             binding: Weak::new(),
             issued: 0,
             physical: Weak::new(),
+            direct: None,
             grant: WriteGrant::Private,
         })
     }
@@ -392,7 +409,13 @@ impl crate::anonymous::Physical {
         let info = self.describe(writable);
         let write = if writable {
             let token = self.token(mm)?;
-            token.mark(mm, None)?;
+            // A sparse versioned file lease has no slot to arm. Only a
+            // successful installation can issue stores. The backend retains
+            // its grant until dirty harvest or live withdrawal. An untracked
+            // backend publishes on capture and on removal before capture.
+            if token.direct.is_none() || token.writers().is_none() {
+                token.mark(mm, None)?;
+            }
             Some(token)
         } else {
             None
@@ -461,7 +484,7 @@ impl RootRead<'_> {
             journal.mark(slot, false);
             withdraw(base);
         } else {
-            page.split_range(split.clone(), || withdraw(base));
+            page.split_range(split.clone(), || withdraw(base))?;
         }
         page.bytes = split;
         page.fork_shared = false;
@@ -557,6 +580,8 @@ impl RootRead<'_> {
     ///
     /// # Safety
     /// Keep this reader through PTE installation on the faulting CPU.
+    /// Register the returned write grant before making a writable leaf
+    /// visible. Publish it on exit and harvest it before live withdrawal.
     /// The actor set must cover the same mm through withdrawal. Revoke old
     /// dormant aliases synchronously on split. Allocation and import obey
     /// SharedPage::export_hardware_with_mapping and stay live with the PTE.
@@ -714,22 +739,23 @@ impl WriteGrant {
         observes_code: bool,
         source: Option<WriteSource>,
     ) -> Self {
-        if let Some(epoch) = provider.hardware_write_epoch() {
-            Self::Allocation(epoch)
-        } else if let Some(page) = bytes.filter(|p| {
-            !observes_code
-                && !p.observed_code()
-                && !p.has_external_revision()
-                && provider.hardware_writer_versions()
-        }) {
-            Self::Versioned(
-                page.hardware_writers
-                    .get_or_publish(Default::default)
-                    .clone(),
-                source,
-            )
-        } else {
-            Self::Exact(None, source)
+        match provider.write_tracking() {
+            WriteTracking::Allocation(epoch) => return Self::Allocation(epoch),
+            WriteTracking::Exact => return Self::Exact(None, source),
+            WriteTracking::File | WriteTracking::Ram => (),
+        }
+        match bytes {
+            Some(page)
+                if !observes_code && !page.observed_code() && !page.has_external_revision() =>
+            {
+                Self::Versioned(
+                    page.hardware_writers
+                        .get_or_publish(Default::default)
+                        .clone(),
+                    source,
+                )
+            }
+            _ => Self::Exact(None, source),
         }
     }
     pub(crate) fn same(&self, other: &Self) -> bool {
@@ -760,6 +786,7 @@ pub struct HardwareWriteFrame {
     // The dirty publication's slot membership can predate a fork.
     pub(crate) issued: u64,
     pub(crate) physical: Weak<SharedPage>,
+    pub(crate) direct: Option<Arc<crate::writeback::FileWrite>>,
     pub(crate) grant: WriteGrant,
 }
 impl HardwareWriteFrame {
@@ -788,6 +815,7 @@ impl HardwareWriteFrame {
             storage: bytes.map_or(identity, |page| page.identity),
             binding,
             physical,
+            direct: None,
             issued,
             grant,
         })
@@ -803,6 +831,11 @@ impl HardwareWriteFrame {
             && self.storage == other.storage
             && self.binding.ptr_eq(&other.binding)
             && self.physical.ptr_eq(&other.physical)
+            && match (&self.direct, &other.direct) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
             && self.grant.same(&other.grant)
     }
     // The caller has synchronized the translation root and excludes edits.
@@ -845,7 +878,11 @@ impl HardwareWriteFrame {
             let charge = self.binding.upgrade().ok_or(MemoryError::InvalidRange)?;
             charge.hold_write(&bytes, source);
         }
-        bytes.dirty.store(u64::MAX, Ordering::Relaxed);
+        if let Some(writer) = &self.direct {
+            writer.mark(u64::MAX)?;
+        } else if self.root != usize::MAX {
+            bytes.dirty.store(u64::MAX, Ordering::Relaxed);
+        }
         Ok(bytes)
     }
     pub(crate) fn arm(&self, journal: &DirtyPages, aliased: bool) -> Result<(), MemoryError> {
@@ -879,6 +916,9 @@ impl HardwareWriteFrame {
         if let Some(epoch) = self.publication_epoch() {
             epoch.fetch_add(1, Ordering::Relaxed);
         } else if self.needs_publication() {
+            if self.direct.is_some() {
+                return self.mark_page();
+            }
             if self.root != usize::MAX {
                 let current;
                 let journal = if let Some(journal) = journal {
@@ -904,9 +944,17 @@ impl HardwareWriteFrame {
     pub fn needs_publication(&self) -> bool {
         !matches!(self.grant, WriteGrant::Private)
     }
+    /// Shared RAM retains only its live writer clock. A persistent
+    /// destination is either an explicit slot or a sparse file link.
+    pub(crate) fn tracks_dirty(&self) -> bool {
+        self.writers().is_some() && (self.root != usize::MAX || self.direct.is_some())
+    }
     /// Compact publication membership, retained only while the executor's
     /// original mapping validation keeps this writable binding current.
     pub fn publication_word(&self) -> Option<(usize, u64)> {
+        if self.root == usize::MAX {
+            return None;
+        }
         match self.grant {
             WriteGrant::Exact(..) | WriteGrant::Versioned(..) => {
                 Some((self.root / 64, 1 << (self.root % 64)))

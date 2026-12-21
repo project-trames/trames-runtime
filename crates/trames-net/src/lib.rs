@@ -1501,18 +1501,6 @@ impl Socket {
     delegate!(read_recursive, local_addr() -> Result<SocketAddr>);
     delegate!(read_recursive, peer_addr() -> Result<SocketAddr>);
     delegate!(write, shutdown(how: u32) -> Result<()>);
-    pub fn packet_ring_pages(
-        &self,
-        owner: Arc<dyn Send + Sync>,
-        offset: u64,
-        len: u64,
-        shared: bool,
-    ) -> Result<Vec<Arc<dyn trames_memory::PageBacking>>> {
-        let SocketBackend::Packet(s) = &self.backend else {
-            return Err(NetError(19));
-        };
-        s.ring_pages(false, owner, offset, len, shared)
-    }
     pub fn packet_ring_source(
         &self,
         owner: Arc<dyn Send + Sync>,
@@ -1523,9 +1511,7 @@ impl Socket {
         let SocketBackend::Packet(s) = &self.backend else {
             return Err(NetError(19));
         };
-        s.ring_pages(true, owner, offset, len, shared)?
-            .pop()
-            .ok_or(NetError(22))
+        s.ring_source(owner, offset, len, shared)
     }
     pub fn packet_statistics(&self) -> Result<[u8; 8]> {
         let SocketBackend::Packet(s) = &self.backend else {

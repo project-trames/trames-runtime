@@ -39,12 +39,6 @@ impl MapCount {
     }
 }
 
-/// Contiguous file or shmem mappings can retain their original page provider.
-/// The cutoff only selects a representation. Both have identical admission.
-pub const fn sparse_backing(len: u64) -> bool {
-    len > 2 * 1024 * 1024
-}
-
 /// Canonical pages of a fixed-size object, indexed independently of its
 /// virtual mappings. Cold lookups publish one canonical winner.
 pub struct SparsePages<T> {

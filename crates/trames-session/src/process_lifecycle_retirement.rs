@@ -548,7 +548,7 @@ impl<C: Cpu> Lifecycle<C> {
                 {
                     let source =
                         trames_linux::DirectSyscalls::new(p.linux.vfs.direct_descriptors())
-                            .with_aio(p.linux.aio.clone(), p.linux.vfs.native_events())
+                            .with_task_aio(&p.linux)
                             .with_file_executor(self.layouts.file_executor())
                             .with_file_layouts(self.layouts.clone())
                             .with_paths(p.linux.vfs.path_queries())

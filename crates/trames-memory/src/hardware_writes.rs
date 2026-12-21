@@ -47,6 +47,8 @@ impl HardwareWriteEntry {
 struct Batch {
     clock: Arc<Clock>,
     count: usize,
+    slots: usize,
+    direct: usize,
     aliased: usize,
     previous: u64,
     stamp: Published<u64>,
@@ -94,7 +96,11 @@ impl Drop for HardwareWrites {
     fn drop(&mut self) {
         for token in self.bindings.values() {
             if let Some(writers) = token.writers() {
-                writers.unbind(&self.batch.clock, token.root, self.tracked.is_none());
+                writers.unbind(
+                    &self.batch.clock,
+                    token.root,
+                    self.tracked.is_none() && token.root != usize::MAX,
+                );
             }
         }
     }
@@ -113,10 +119,44 @@ impl HardwareWrites {
         assert!(self.tracked.is_some());
         HardwareWriteEntry(self.batch.clock.clone())
     }
+    /// Only a sparse file grant can have a pending hardware store at live
+    /// withdrawal. Device slots are retired by their joined resource owner.
+    pub fn tracks_files(&self) -> bool {
+        self.tracked.is_some() && self.batch.direct != 0
+    }
+    /// Under the mapping writer after atomically disconnecting a dirty
+    /// leaf, before dropping its store and its grant. No lookup by new VA.
+    pub fn removed_dirty(&self, va: u64) {
+        if let Some(writer) = self.bindings.get(&va).and_then(|t| t.direct.as_ref()) {
+            writer.mark(u64::MAX).expect("retiring file owner");
+        }
+    }
+    /// Disconnect only actual writable file leaves in a detached table.
+    pub fn remove_file_leaves(&self, range: Range<u64>, mut take_dirty: impl FnMut(u64) -> bool) {
+        for (&va, frame) in self.bindings.range(range) {
+            if let Some(writer) = &frame.direct {
+                if frame.writers().is_some() && take_dirty(va) {
+                    writer.mark(u64::MAX).expect("detached file owner");
+                }
+            }
+        }
+    }
     pub fn tracked_chunks(&self) -> impl Iterator<Item = (u64, &[u64; 8])> {
         self.tracked
             .iter()
             .flat_map(|m| m.iter().map(|(&base, mask)| (base, mask)))
+    }
+    /// Called by a dirty-bit backend under the same lock which retains
+    /// the writable PTE. Harvest the actual issued binding. Never look up
+    /// a replacement file at the same VA or create a slot for a sparse VMA.
+    pub fn record_dirty(&self, va: u64, explicit: &mut dyn FnMut(u64)) {
+        if self.batch.direct != 0 {
+            if let Some(link) = self.bindings[&va].direct.as_ref() {
+                link.mark(u64::MAX).expect("live dirty file binding");
+                return;
+            }
+        }
+        explicit(va);
     }
     pub fn addresses(&self) -> impl ExactSizeIterator<Item = u64> + '_ {
         self.bindings.keys().copied()
@@ -133,6 +173,22 @@ impl HardwareWrites {
                 .flat_map(|r| self.bindings.range(r.clone()).map(|(&va, _)| va))
                 .collect(),
         }
+    }
+    /// A backend without dirty bits can lose its writable PTE to another
+    /// CPU before the first capture. Publish only those actual grants which
+    /// are being withdrawn, while their original provider is still pinned.
+    pub fn withdraw_conservative(&mut self, range: Range<u64>) -> Result<(), MemoryError> {
+        debug_assert!(self.tracked.is_none());
+        if range.is_empty() {
+            return Ok(());
+        }
+        while let Some((&va, frame)) = self.bindings.range(range.clone()).next() {
+            if let Some(link) = &frame.direct {
+                link.mark(u64::MAX)?;
+            }
+            self.replace(va, None);
+        }
+        Ok(())
     }
     /// Withdraw through replace so writer clocks, epochs and dirty work follow
     /// exactly the same lifetime as on a single page fault.
@@ -185,8 +241,10 @@ impl HardwareWrites {
         }
         let previous = self.bindings.remove(&va);
         if let Some(tracked) = &mut self.tracked {
-            let old = previous.as_ref().is_some_and(|t| t.writers().is_some());
-            let new = write.as_ref().is_some_and(|t| t.writers().is_some());
+            let old = previous
+                .as_ref()
+                .is_some_and(HardwareWriteFrame::tracks_dirty);
+            let new = write.as_ref().is_some_and(HardwareWriteFrame::tracks_dirty);
             if old != new {
                 let base = va & !0x1f_ffff;
                 let index = ((va >> 12) & 511) as usize;
@@ -202,35 +260,39 @@ impl HardwareWrites {
                 }
             }
         }
-        if let Some(HardwareWriteFrame {
-            grant: WriteGrant::Versioned(writers, _),
-            root,
-            ..
-        }) = &previous
-        {
-            self.batch.change();
-            self.batch.aliased -=
-                usize::from(writers.unbind(&self.batch.clock, *root, self.tracked.is_none()));
-            self.batch.count -= 1;
-            if self.batch.count == 0 {
-                self.batch.added.clear();
-                if self.tracked.is_none() {
-                    drop(self.batch.clock.publication.replace(Publication::default()));
+        let conservative = self.tracked.is_none();
+        let batch = &mut self.batch;
+        if let Some(old) = &previous {
+            if let Some(writers) = old.writers() {
+                let slot = old.root != usize::MAX;
+                batch.aliased -=
+                    usize::from(writers.unbind(&batch.clock, old.root, conservative && slot));
+                batch.count -= 1;
+                if old.tracks_dirty() {
+                    batch.change();
+                    batch.direct -= usize::from(!slot);
+                    batch.slots -= usize::from(slot);
+                    if conservative && batch.slots == 0 && batch.direct == 0 {
+                        batch.added.clear();
+                        drop(batch.clock.publication.replace(Publication::default()));
+                    }
                 }
             }
         }
-        if let Some(HardwareWriteFrame {
-            grant: WriteGrant::Versioned(writers, _),
-            root,
-            ..
-        }) = &write
-        {
-            self.batch.change();
-            self.batch.aliased +=
-                usize::from(writers.bind(&self.batch.clock, *root, self.tracked.is_none()));
-            self.batch.count += 1;
-            if self.tracked.is_none() {
-                self.batch.added.push(va);
+        if let Some(new) = &write {
+            if let Some(writers) = new.writers() {
+                let slot = new.root != usize::MAX;
+                batch.aliased +=
+                    usize::from(writers.bind(&batch.clock, new.root, conservative && slot));
+                batch.count += 1;
+                if new.tracks_dirty() {
+                    batch.change();
+                    batch.direct += usize::from(!slot);
+                    batch.slots += usize::from(slot);
+                    if conservative {
+                        batch.added.push(va);
+                    }
+                }
             }
         }
         self.track(
@@ -311,11 +373,28 @@ impl HardwareWrites {
             self.words.entry(new.root / 64).or_default().push(va);
         }
     }
+    fn observe_journal(&self, journal: &Arc<DirtyPages>) {
+        // The physical writer observes this mm's grants even for a scalar
+        // publish or an accepted prefix followed by a stale token.
+        let old = self.batch.clock.publication.with(|p| {
+            if p.journal.as_ptr() == Arc::as_ptr(journal) {
+                return None;
+            }
+            Some(core::mem::replace(
+                p,
+                Publication {
+                    journal: Arc::downgrade(journal),
+                    replay: None,
+                },
+            ))
+        });
+        drop(old);
+    }
     fn arm_batch(&self, mm: &Mm, journal: &Arc<DirtyPages>, stamp: u64) -> Result<(), MemoryError> {
         let schema = mm.hardware_publication().identity();
         // Multiple grants to one physical page use the shared dirty mask.
         // Read-only aliases and unrelated pages need no registration here.
-        let pack = self.batch.count >= 8 && self.batch.aliased == 0;
+        let pack = self.batch.slots >= 8 && self.batch.aliased == 0;
         #[cfg(test)]
         let pack = pack && !self.force_scalar;
         if pack {
@@ -339,25 +418,10 @@ impl HardwareWrites {
             }
         }
 
-        // The physical writer observes this mm's grants even for a scalar
-        // publish or an accepted prefix followed by a stale token.
-        let old = self.batch.clock.publication.with(|p| {
-            if p.journal.as_ptr() == Arc::as_ptr(journal) {
-                return None;
-            }
-            Some(core::mem::replace(
-                p,
-                Publication {
-                    journal: Arc::downgrade(journal),
-                    replay: None,
-                },
-            ))
-        });
-        drop(old);
         // Validate the exact token/frame pairs before caching root slots.
         // Keep accepted prefixes armed if a later token is stale.
         let mut words = Vec::<(usize, u64)>::new();
-        for token in self.bindings.values().filter(|t| t.writers().is_some()) {
+        for token in self.bindings.values().filter(|t| t.tracks_dirty()) {
             token.arm(journal, self.has_write_aliases())?;
             if pack {
                 let word = token.root / 64;
@@ -422,7 +486,9 @@ impl HardwareWrites {
     pub fn publish(&self, mm: &Mm) -> Result<(), MemoryError> {
         self.validate(mm)?;
         let batch = &self.batch;
-        let need_journal = (batch.count != 0 && self.tracked.is_none()) || !self.words.is_empty();
+        let slots = batch.slots != 0 && self.tracked.is_none();
+        let need_journal =
+            slots || self.words.len() > usize::from(self.words.contains_key(&(usize::MAX / 64)));
         let journal = if need_journal {
             Some(mm.writes.load().ok_or(MemoryError::InvalidRange)?)
         } else {
@@ -434,30 +500,58 @@ impl HardwareWrites {
             // persistence journal is driven by hardware dirty bits.
             batch.clock.sequence.fetch_add(1, Relaxed);
         }
-        if batch.count != 0 && self.tracked.is_none() {
+        if self.tracked.is_none() && (slots || batch.direct != 0) {
             let stamp = *batch.stamp.get_or_publish(crate::new_backing_identity);
-            let journal = journal.as_ref().expect("conservative publication");
-            let seen = journal.stamp();
+            let journal = journal.as_ref().filter(|_| slots);
+            let direct = (batch.direct != 0).then_some(&mm.file_writes.stamp);
+            let seen = match (journal, direct) {
+                (Some(j), Some(d)) if j.stamp() != d.load(Relaxed) => 0,
+                (Some(j), _) => j.stamp(),
+                (_, Some(d)) => d.load(Relaxed),
+                _ => unreachable!(),
+            };
             if seen != stamp {
-                if self.has_write_aliases() {
-                    journal.require_coalescing();
-                }
-                if seen != 0 && seen == batch.previous {
-                    for va in &batch.added {
-                        if let Some(token) = self.bindings.get(va).filter(|t| t.writers().is_some())
-                        {
-                            token
-                                .arm(journal, self.has_write_aliases())
-                                .inspect_err(|_| journal.require_coalescing())?;
-                        }
-                    }
-                } else {
-                    self.arm_batch(mm, journal, stamp).inspect_err(|_| {
-                        // A checked prefix can outlive a stale suffix.
+                let aliased = self.has_write_aliases();
+                if let Some(journal) = journal {
+                    self.observe_journal(journal);
+                    if aliased {
                         journal.require_coalescing();
-                    })?;
+                    }
                 }
-                journal.set_stamp(stamp);
+                let arm = |token: &HardwareWriteFrame| {
+                    if !token.tracks_dirty() {
+                        return Ok(());
+                    }
+                    if let Some(link) = &token.direct {
+                        link.mark(u64::MAX)
+                    } else {
+                        token.arm(journal.expect("slot writer"), aliased)
+                    }
+                };
+                let result = if seen != 0 && seen == batch.previous {
+                    batch
+                        .added
+                        .iter()
+                        .filter_map(|va| self.bindings.get(va))
+                        .try_for_each(arm)
+                } else if batch.direct == 0 {
+                    self.arm_batch(mm, journal.unwrap(), stamp)
+                } else {
+                    // A slot bitmap has no meaning for a file binding.
+                    // Only conservative roots need this once per drain.
+                    self.bindings.values().try_for_each(arm)
+                };
+                result.inspect_err(|_| {
+                    if let Some(j) = journal {
+                        j.require_coalescing();
+                    }
+                })?;
+                if let Some(j) = journal {
+                    j.set_stamp(stamp);
+                }
+                if let Some(d) = direct {
+                    d.store(stamp, Relaxed);
+                }
             }
         }
         // Private canonical RAM still needs the joined dirty bit above, even
@@ -469,6 +563,12 @@ impl HardwareWrites {
             epoch.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
         for (&word, members) in &self.words {
+            if word == usize::MAX / 64 {
+                for va in members {
+                    self.bindings[va].mark_exact()?;
+                }
+                continue;
+            }
             let journal = journal.as_ref().expect("explicit publication");
             if word >= journal.word_count() {
                 return Err(MemoryError::InvalidRange);
@@ -554,6 +654,7 @@ mod tests {
                     storage: base,
                     binding: alloc::sync::Weak::new(),
                     physical: alloc::sync::Weak::new(),
+                    direct: None,
                     issued: 0,
                     grant: WriteGrant::Allocation(epoch.clone()),
                 }),

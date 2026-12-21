@@ -2,6 +2,7 @@
 // Numbers in the shared freestanding probes use Linux asm-generic.
 // Bind constants at compile time so an unmapped syscall fails the build.
 enum {
+    nr_0 = 206, nr_1 = 207, // io_setup, io_destroy
     nr_17 = 79, nr_34 = 258, nr_35 = 263, nr_38 = 264, // getcwd, mkdirat, unlinkat, renameat
     nr_39 = 166, nr_40 = 165, nr_50 = 81, // umount2, mount, fchdir
     nr_19 = 290, nr_20 = 291, nr_21 = 233, nr_22 = 281, // eventfd2, epoll
@@ -23,6 +24,10 @@ enum {
     nr_131 = 234, nr_136 = 127, nr_137 = 128, // tgkill, rt_sigpending, rt_sigtimedwait
     nr_140 = 141, nr_141 = 140, nr_146 = 105, nr_154 = 109,
     nr_160 = 63, nr_164 = 160, nr_166 = 95, nr_173 = 110, nr_178 = 186,
+    nr_167 = 157, nr_277 = 317, // prctl, seccomp
+    nr_194 = 29, nr_195 = 31, nr_196 = 30, nr_197 = 67, // SysV shmem
+    nr_228 = 149, nr_229 = 150, nr_230 = 151, nr_231 = 152, nr_284 = 325,
+    nr_235 = 237, // mbind
     nr_168 = 309, // getcpu
     nr_179 = 99, // sysinfo
     nr_129 = 62, nr_134 = 13, nr_135 = 14, nr_172 = 39, // kill, rt_sigaction, rt_sigprocmask, getpid
@@ -32,7 +37,7 @@ enum {
     nr_211 = 46, nr_212 = 47, // sendmsg, recvmsg
     nr_219 = 250, // keyctl
     nr_214 = 12, nr_215 = 11, nr_216 = 25, // brk, munmap, mremap
-    nr_220 = 56, nr_222 = 9, nr_226 = 10, nr_232 = 27, nr_233 = 28,
+    nr_220 = 56, nr_222 = 9, nr_226 = 10, nr_227 = 26, nr_232 = 27, nr_233 = 28,
     nr_221 = 59, nr_274 = 314, nr_275 = 315, // execve, sched_setattr, sched_getattr
     nr_260 = 61, nr_261 = 302, nr_278 = 318, nr_279 = 319, // wait4, prlimit64, getrandom, memfd_create
     nr_282 = 323, // userfaultfd

@@ -10,7 +10,7 @@ use trames_shared::{
 /// One entry per writing address space, shared by all writable aliases of
 /// these bytes. Only version observers and binding edits visit this list.
 #[derive(Default)]
-pub(crate) struct PageWriters(Catalog<Writers>);
+pub(crate) struct PageWriters(Catalog<Writers>, core::sync::atomic::AtomicUsize);
 #[derive(Default, Clone)]
 struct Writers {
     retired: u64,
@@ -49,7 +49,7 @@ impl Writer {
         self.clock.sequence.load(Relaxed).wrapping_sub(self.start)
     }
     fn journal(&self) -> Option<Arc<DirtyPages>> {
-        if self.aliases != 1 {
+        if self.aliases != 1 || self.root_xor == usize::MAX {
             return None;
         }
         let journal = self.clock.publication.with(|p| p.journal.upgrade())?;
@@ -133,6 +133,11 @@ impl PageWriters {
                 w.root_xor ^= root;
                 w.aliases == 2
             } else {
+                // A single writing mm covers all its aliases. Do not
+                // provision a vector of unused peer roots on every page.
+                if writers.origins.is_empty() {
+                    writers.origins.reserve_exact(1);
+                }
                 writers.origins.push(Origin::Live(Writer {
                     clock: clock.clone(),
                     start: clock.sequence.load(Relaxed),
@@ -162,9 +167,17 @@ impl PageWriters {
     }
     /// smaps can be queried through another mm sharing the same physical
     /// page. Each unique grant lives in the originating mm's journal.
+    pub(crate) fn enqueue(&self) {
+        self.1.fetch_add(1, Relaxed);
+    }
+    pub(crate) fn dequeue(&self) -> bool {
+        self.1.fetch_sub(1, Relaxed) > 1
+    }
     pub(crate) fn pending(&self) -> bool {
-        self.0
-            .inspect(|writers| writers.origins.iter().any(Origin::pending))
+        self.1.load(Relaxed) != 0
+            || self
+                .0
+                .inspect(|writers| writers.origins.iter().any(Origin::pending))
     }
     pub(crate) fn revision(&self) -> u64 {
         self.0.inspect(|writers| {

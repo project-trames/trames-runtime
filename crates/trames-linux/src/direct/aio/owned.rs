@@ -4,7 +4,7 @@ use super::*;
 
 pub(super) struct Fsync {
     context: Arc<Context>,
-    inner: Mutex<Inner>,
+    inner: ControlMutex<Inner>,
     executor: Weak<dyn FileExecutor>,
     layouts: Weak<crate::FileLayouts>,
     actor: Option<Arc<trames_vfs::FileActorSnapshot>>,
@@ -67,7 +67,7 @@ pub(super) fn start(
     let actor = request.actor.clone();
     let pending = Arc::new_cyclic(|me| Fsync {
         context: context.clone(),
-        inner: Mutex::new(Inner {
+        inner: ControlMutex::new(Inner {
             request: Some(request),
             waiting: None,
             subscriptions: Vec::new(),

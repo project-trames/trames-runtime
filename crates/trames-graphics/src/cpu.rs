@@ -3,6 +3,7 @@
 use alloc::sync::Arc;
 #[cfg(not(target_os = "none"))]
 use alloc::sync::Weak;
+#[cfg(not(target_os = "none"))]
 use alloc::vec::Vec;
 use core::{sync::atomic::AtomicU64, sync::atomic::Ordering};
 #[cfg(not(target_os = "none"))]
@@ -88,67 +89,60 @@ impl Plane {
             epoch: Arc::default(),
         })
     }
-    pub(super) fn pages(
+    pub(super) fn source(
         self: &Arc<Self>,
         offset: u64,
         length: u64,
-    ) -> io::Result<Vec<Arc<dyn PageBacking>>> {
+    ) -> io::Result<Arc<dyn PageBacking>> {
         let end = offset
             .checked_add(length)
             .ok_or_else(|| io::Error::from_raw_os_error(22))?;
-        if !offset.is_multiple_of(PAGE_SIZE)
+        if length == 0
+            || !offset.is_multiple_of(PAGE_SIZE)
             || !length.is_multiple_of(PAGE_SIZE)
             || end > self.size.div_ceil(PAGE_SIZE as usize) as u64 * PAGE_SIZE
         {
             return Err(io::Error::from_raw_os_error(22));
         }
-        let mut result = Vec::new();
-        result
-            .try_reserve_exact((length / PAGE_SIZE) as usize)
-            .map_err(|_| io::Error::from_raw_os_error(12))?;
+        #[cfg(target_os = "none")]
+        let page = {
+            let mapping = self.file.map(offset as usize, PAGE_SIZE as usize)?;
+            // SAFETY: a private, fixed-length memory inode owns the whole
+            // aligned page. Every alias resolves the same resident page.
+            unsafe { SharedPage::from_file_mapping(mapping) }
+        };
         #[cfg(not(target_os = "none"))]
-        let mut cache = self.pages.lock().unwrap();
-        for offset in (offset..end).step_by(PAGE_SIZE as usize) {
-            #[cfg(target_os = "none")]
-            let page = {
-                let mapping = self.file.map(offset as usize, PAGE_SIZE as usize)?;
-                // SAFETY: a private, fixed-length memory inode owns the whole
-                // aligned page. Every alias resolves the same resident page.
-                unsafe { SharedPage::from_file_mapping(mapping) }
-            };
-            #[cfg(not(target_os = "none"))]
-            let page = {
-                let slot = &mut cache[(offset / PAGE_SIZE) as usize];
+        let page = {
+            let mut cache = self.pages.lock().unwrap();
+            let slot = &mut cache[(offset / PAGE_SIZE) as usize];
 
-                slot.upgrade().unwrap_or_else(|| {
-                    // SAFETY: the native allocation and plane geometry were checked
-                    // at adoption; all aliases use this one canonical page cache.
-                    let page = if let Some(mapping) = &self.mapping {
-                        mapping
-                            .with_offset(self.offset + offset as usize)
-                            .unwrap()
-                            .shared_page()
-                    } else {
-                        Arc::new(unsafe {
-                            SharedPage::from_shared_mapping(
-                                self.address as *mut u8,
-                                self.length,
-                                self.offset + offset as usize,
-                                self.owner.clone(),
-                            )
-                        })
-                    };
-                    *slot = Arc::downgrade(&page);
-                    page
-                })
-            };
-            result.push(Arc::new(Page {
-                plane: self.clone(),
-                page,
-                offset,
-            }) as Arc<dyn PageBacking>);
-        }
-        Ok(result)
+            slot.upgrade().unwrap_or_else(|| {
+                // SAFETY: the native allocation and plane geometry were checked
+                // at adoption; all aliases use this one canonical page cache.
+                let page = if let Some(mapping) = &self.mapping {
+                    mapping
+                        .with_offset(self.offset + offset as usize)
+                        .unwrap()
+                        .shared_page()
+                } else {
+                    Arc::new(unsafe {
+                        SharedPage::from_shared_mapping(
+                            self.address as *mut u8,
+                            self.length,
+                            self.offset + offset as usize,
+                            self.owner.clone(),
+                        )
+                    })
+                };
+                *slot = Arc::downgrade(&page);
+                page
+            })
+        };
+        Ok(Arc::new(Page {
+            plane: self.clone(),
+            page,
+            offset,
+        }))
     }
 }
 struct Page {
@@ -157,6 +151,12 @@ struct Page {
     offset: u64,
 }
 impl PageBacking for Page {
+    fn linear_mapping(&self) -> bool {
+        true
+    }
+    fn fixed_storage(&self) -> bool {
+        true
+    }
     fn cpu_borrow_safe(&self) -> bool {
         true
     }
@@ -181,8 +181,8 @@ impl PageBacking for Page {
     fn parallel_domain_offset(&self) -> Option<u64> {
         Some(self.offset)
     }
-    fn hardware_write_epoch(&self) -> Option<Arc<AtomicU64>> {
-        Some(self.plane.epoch.clone())
+    fn write_tracking(&self) -> trames_memory::WriteTracking {
+        trames_memory::WriteTracking::Allocation(self.plane.epoch.clone())
     }
     fn check(&self, _: u64) -> Result<(), MemoryError> {
         Ok(())
@@ -241,9 +241,7 @@ impl PageBacking for Page {
             .and_then(|n| self.offset.checked_add(n))
             .ok_or(MemoryError::BackingIo(22))?;
         self.plane
-            .pages(offset, PAGE_SIZE)
-            .map_err(|e| MemoryError::BackingIo(e.raw_os_error().unwrap_or(5) as u32))?
-            .pop()
-            .ok_or(MemoryError::BackingIo(22))
+            .source(offset, PAGE_SIZE)
+            .map_err(|e| MemoryError::BackingIo(e.raw_os_error().unwrap_or(5) as u32))
     }
 }

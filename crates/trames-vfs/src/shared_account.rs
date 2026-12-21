@@ -56,15 +56,27 @@ impl Page {
             }
         });
     }
-    fn changed(&self) {
-        let observers: Vec<_> = self.observers.inspect(|observers| {
-            observers
-                .iter()
-                .filter_map(alloc::sync::Weak::upgrade)
-                .collect()
-        });
-        for observer in observers {
-            observer.changed(None);
+    // Cells are indexed in the original SharedFile, including for FDs
+    // imported by another inode. Coalesce the actual changed pages of
+    // each observer without widening a discarded suffix to the whole mm.
+    fn publish_replacements(pages: Vec<(u64, Arc<Page>)>) {
+        use trames_shared::intervals::Ranges;
+        let mut affected = alloc::collections::BTreeMap::new();
+        for (index, cell) in pages {
+            let start = index * PAGE_SIZE;
+            cell.observers.with_snapshot(|watchers| {
+                for state in watchers.iter().filter_map(alloc::sync::Weak::upgrade) {
+                    let (_, bytes) = affected
+                        .entry(Arc::as_ptr(&state))
+                        .or_insert_with(|| (state, Ranges::default()));
+                    bytes.insert(start, start.saturating_add(PAGE_SIZE));
+                }
+            });
+        }
+        for (state, bytes) in affected.into_values() {
+            for (&lo, &hi) in bytes.spans() {
+                state.replaced(lo..hi);
+            }
         }
     }
     pub fn load(&self, file: &SharedFile, offset: u64) -> Result<Arc<trames_memory::SharedPage>> {
@@ -344,7 +356,7 @@ impl SharedFileAccounting for Account {
                 if Arc::strong_count(cell) == 1 && Arc::strong_count(&cell.owners) == 1 {
                     remove.push(index);
                 }
-                changed.push(cell.clone());
+                changed.push((index, cell.clone()));
             }
             for index in remove {
                 state.pages.remove(&index);
@@ -366,9 +378,7 @@ impl SharedFileAccounting for Account {
         if !changed.is_empty() {
             trames_memory::backing_invalidated();
         }
-        for cell in changed {
-            cell.changed();
-        }
+        Page::publish_replacements(changed);
     }
 }
 impl SharedFileCharge for Loan {
@@ -411,10 +421,10 @@ impl Loan {
                     if keep == end {
                         continue;
                     }
-                    for (_, cell) in state.pages.range(keep..end) {
+                    for (&index, cell) in state.pages.range(keep..end) {
                         cell.owners.invalidate_cache();
                         cell.generation.fetch_add(1, Relaxed);
-                        changed.push(cell.clone());
+                        changed.push((index, cell.clone()));
                     }
                     resource.allocation.truncate((keep - *base) as usize);
                     if keep == *base {
@@ -425,9 +435,7 @@ impl Loan {
                 }
             }
         });
-        for cell in changed {
-            cell.changed();
-        }
+        Page::publish_replacements(changed);
     }
 }
 impl Drop for Loan {

@@ -92,7 +92,6 @@ pub struct TaskMemory {
     mm: Arc<Mm>,
     pub(super) stack_limits: Option<Arc<regions::MemoryPolicy>>,
     pub(super) nodes: vma_policy::NodePolicies,
-    publication: Option<Arc<layout::Publication>>,
     pub(super) va_limit: u64,
     pub(super) image: (u64, u64),
     domains: providers::Domains,
@@ -104,7 +103,6 @@ impl Clone for TaskMemory {
             mm: self.mm.clone(),
             stack_limits: self.stack_limits.clone(),
             nodes: self.nodes.clone(),
-            publication: self.publication.clone(),
             va_limit: self.va_limit,
             image: self.image,
             domains: self.domains.clone(),
@@ -135,7 +133,6 @@ impl TaskMemory {
             mm: origin.mm.clone(),
             stack_limits: None,
             nodes: origin.vma_policy.nodes.clone(),
-            publication: origin.layout_publication.clone(),
             va_limit: memory.va_limit(),
             image: (origin.code_identity, origin.code_revision),
             domains: origin.providers.domains.clone(),
@@ -166,7 +163,14 @@ impl TaskAccess for TaskMemory {
             || !memory.has_accessors()
             || memory.mapping_cleanup_pending()
             || o.mm.writes.load().is_some_and(|j| j.retry_required())
-            || o.layout_publication.as_ref().is_some_and(|p| p.pending())
+            || o.mm.file_writes.retry_required()
+            || o.mm.file_mappings.pending()
+            || o.mm.file_mappings.changed()
+            || o.mm
+                .layout_publication
+                .load()
+                .as_ref()
+                .is_some_and(|p| p.pending())
             || o.mm.mappings.load().is_none()
         {
             return None;
@@ -183,12 +187,21 @@ impl TaskAccess for TaskMemory {
             .collect()
     }
     fn subscribe_layouts(&self, signal: &Arc<IoSignal>) -> Vec<IoSubscription> {
-        self.publication
-            .as_ref()
-            .map_or_else(Vec::new, |p| p.subscribe(signal))
+        let mut subscriptions = self
+            .mm
+            .layout_publication
+            .load()
+            .map_or_else(Vec::new, |p| p.subscribe(signal));
+        subscriptions.push(self.mm.file_mappings.subscribe(signal));
+        subscriptions
     }
     fn layout_requested(&self) -> bool {
-        self.publication.as_ref().is_some_and(|p| p.pending())
+        self.mm.file_mappings.pending()
+            || self
+                .mm
+                .layout_publication
+                .load()
+                .is_some_and(|p| p.pending())
     }
     fn mm(&self) -> &Mm {
         &self.mm
@@ -215,21 +228,31 @@ impl Memory {
         if let Some(root) = self.owner.shared() {
             return root.borrow().attach_hardware();
         }
-        let o = &*self.owner;
         if self.has_accessors() {
             return TaskMemory::retained(self);
         }
-        if o.projected()
-            || o.has_arena()
-            || o.mm.mappings.load().is_none()
-            || !o.edits.explicit.is_empty()
-            || o.edits.sparse
-            || !o.edits.ranges.is_empty()
-            || o.layout_publication.as_ref().is_some_and(|p| p.pending())
-        {
-            return None;
-        }
-        Some(TaskMemory::attach(self))
+        self.hardware_root_ready().then(|| TaskMemory::attach(self))
+    }
+
+    // A root stays installed while idle. A pending provider event, layout
+    // writer or structural delta requires reconciliation before new users.
+    fn hardware_root_ready(&self) -> bool {
+        let o = &*self.owner;
+        !o.projected()
+            && !o.has_arena()
+            && o.mm
+                .mappings
+                .with(|m| m.as_ref().is_some_and(|m| m.hardware))
+            && o.edits.explicit.is_empty()
+            && !o.edits.sparse
+            && o.edits.ranges.is_empty()
+            && !o.mm.file_writes.retry_required()
+            && !o.mm.file_mappings.pending()
+            && !o.mm.file_mappings.changed()
+            && !o
+                .mm
+                .layout_publication
+                .with(|p| p.as_ref().is_some_and(|p| p.pending()))
     }
 
     pub(super) fn service_faults(&mut self) {
@@ -353,18 +376,31 @@ impl Memory {
         self.prepare_parallel_layouts().is_some()
     }
     pub(crate) fn prepare_parallel_layouts(&mut self) -> Option<Option<Arc<layout::Publication>>> {
-        self.owner.layout_wait.clear();
+        let idle = !self.has_accessors();
+        let original = &mut *self.owner;
+        original.layout_wait.clear();
+        if idle {
+            original
+                .mm
+                .file_mappings
+                .pause(Some(&mut original.layout_wait));
+        } else if original.mm.file_mappings.pending() {
+            return None;
+        }
+        if !original.layout_wait.is_empty() {
+            return None;
+        }
         if !self.owner.has_backings {
             return Some(None);
         }
-        if self.owner.layout_cold_revision == Some(self.owner.revision)
-            && self
-                .owner
-                .layout_publication
-                .as_ref()
-                .is_none_or(|p| !p.pending())
+        let previous = self.owner.mm.layout_publication.load();
+        if (self.owner.layout_cold_revision == Some(self.owner.revision)
+            || self.owner.layout_cold_revision.is_some()
+                && self.hardware_mappings()
+                && self.owner.edits.explicit.is_empty())
+            && previous.as_ref().is_none_or(|p| !p.pending())
         {
-            return Some(self.owner.layout_publication.clone());
+            return Some(previous);
         }
         // Only file layout ownership is indexed. No PTE, page descriptor,
         // software translation or address-space image is retained here.
@@ -389,24 +425,29 @@ impl Memory {
             }
         }
         if inventory.is_empty() {
-            self.owner.layout_publication = None;
+            drop(self.owner.mm.layout_publication.take());
             self.owner.layout_cold_revision = Some(self.owner.revision);
             return Some(None);
         }
         let owner = self.memory_report();
-        let mut publication = layout::Publication::default();
+        let mut publication = layout::Publication {
+            stops: previous
+                .as_ref()
+                .map(|old| old.stops.clone())
+                .unwrap_or_default(),
+            ..Default::default()
+        };
         let original = &mut *self.owner;
         for (identity, layout) in original.layout_index.as_ref().unwrap().entries() {
             if layout.pending() {
                 original.layout_wait.push(layout.clone());
                 return None;
             }
-            let lease = original
-                .layout_publication
+            let lease = previous
                 .as_ref()
                 .and_then(|old| old.leases.get(&identity))
                 .cloned()
-                .or_else(|| layout.try_read(owner.clone()));
+                .or_else(|| layout.try_read_for(owner.clone(), publication.stops.clone()));
             let Some(lease) = lease else {
                 original.layout_wait.push(layout.clone());
                 return None;
@@ -414,7 +455,12 @@ impl Memory {
             publication.leases.insert(identity, lease);
         }
         let publication = Arc::new(publication);
-        self.owner.layout_publication = Some(publication.clone());
+        drop(
+            self.owner
+                .mm
+                .layout_publication
+                .replace(Some(publication.clone())),
+        );
         self.owner.layout_cold_revision = Some(self.owner.revision);
         Some(Some(publication))
     }
@@ -443,10 +489,23 @@ impl Memory {
             return 0;
         }
         let generation = backing::private_invalidation_revision();
+        self.owner.withdraw_file_changes();
         let mut invalidated = BTreeSet::new();
         let original = &mut *self.owner;
         if original.has_backings && original.private_invalidation_revision != generation {
-            for (&base, &index) in &original.pages {
+            // Software-only address spaces have no hardware registrations.
+            // Newly edited slots may not yet be in the reverse index.
+            let candidates = if original.providers.registered() {
+                let mut affected = original.providers.private_candidates();
+                affected.extend(original.edits.explicit.iter().copied());
+                affected
+            } else {
+                original.pages.iter().map(|(&base, _)| base).collect()
+            };
+            for base in candidates {
+                let Some(&index) = original.pages.get(&base) else {
+                    continue;
+                };
                 if original.frames[index]
                     .as_mut()
                     .unwrap()
@@ -558,20 +617,33 @@ impl Memory {
     // Projections observe the result of an original page write. They are
     // disposable. The original mapping supplies the bytes and provider.
     pub(crate) fn release_layout_publication(&mut self) {
-        if !self.has_accessors()
-            && self
-                .owner
-                .layout_publication
-                .as_ref()
-                .is_some_and(|p| p.pending())
+        if self.has_accessors() {
+            return;
+        }
+        let original = &mut *self.owner;
+        for identity in core::mem::take(&mut original.retiring_layouts) {
+            original.mm.file_mappings.published(identity);
+        }
+        original.withdraw_file_changes();
+        original.mm.file_mappings.pause(None);
+        if original
+            .mm
+            .layout_publication
+            .load()
+            .is_some_and(|p| p.pending())
         {
-            self.owner.layout_publication = None;
+            drop(self.owner.mm.layout_publication.take());
             self.owner.layout_cold_revision = None;
         }
     }
 }
 
 impl Original {
+    pub(super) fn withdraw_file_changes(&mut self) {
+        self.mm
+            .file_mappings
+            .withdraw(&self.anonymous, &mut self.edits.ranges);
+    }
     #[inline]
     pub(super) fn has_arena(&self) -> bool {
         #[cfg(any(feature = "software-execution", test))]
@@ -608,28 +680,6 @@ impl Original {
 }
 
 impl Memory {
-    /// Cold filesystem-layout ownership only. This walks mapped provider
-    /// metadata, never guest bytes or an ordinary CPU/data path.
-    pub fn uses_backing_domains(&self, domains: &alloc::collections::BTreeSet<u64>) -> bool {
-        if domains.is_empty() {
-            return false;
-        }
-        if let Some(shared) = self.owner.shared() {
-            return shared.borrow().uses_backing_domains(domains);
-        }
-        self.owner.frames.iter().flatten().any(|page| {
-            page.backing.as_ref().is_some_and(|backing| {
-                backing
-                    .object
-                    .parallel_change_domain()
-                    .is_some_and(|(id, _)| domains.contains(&id))
-                    || backing
-                        .object
-                        .parallel_metadata_domain()
-                        .is_some_and(|(id, _)| domains.contains(&id))
-            })
-        })
-    }
     pub fn prepare_hardware(&mut self) -> Result<(), MemoryError> {
         self.try_prepare_hardware()?
             .then_some(())
@@ -651,6 +701,21 @@ impl Memory {
             return Ok(false);
         }
         self.service_faults();
+        // CPU reentry alone changes neither the write journal nor the
+        // original page table. Keep backend preparation (including TLB
+        // generation checks) independent of this cold mapping work.
+        let original = &*self.owner;
+        if original.mm.tracking_mappings()
+            && original.layout_wait.is_empty()
+            && (!original.has_backings || original.layout_cold_revision.is_some())
+            && !original.providers.needs_refresh()
+            && !self.mapping_retirements_pending()
+            && self.hardware_root_ready()
+        {
+            let original = &mut *self.owner;
+            original.frames.resume(&original.mm);
+            return Ok(true);
+        }
         if self.prepare_parallel_layouts().is_none() {
             return Ok(false);
         }

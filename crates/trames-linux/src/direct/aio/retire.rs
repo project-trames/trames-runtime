@@ -8,7 +8,7 @@ mod tests;
 
 pub(super) struct FinalClose {
     aio: Aio,
-    waits: Mutex<Waits>,
+    waits: ControlMutex<Waits>,
 }
 #[derive(Default)]
 struct Waits {
@@ -19,51 +19,48 @@ impl FinalClose {
     pub(super) fn new(aio: Aio) -> Self {
         Self {
             aio,
-            waits: Mutex::default(),
+            waits: Default::default(),
         }
     }
 }
 pub(super) struct CloseWait {
-    state: Mutex<(usize, Option<Box<dyn SyncCompletion>>)>,
+    state: trames_shared::state::Slot<(usize, Option<Box<dyn SyncCompletion>>)>,
 }
 impl CloseWait {
     fn failed(&self, error: MemoryError) {
-        let completion = self.state.lock().unwrap().1.take();
+        let completion = self.state.with(|s| s.1.take());
         if let Some(completion) = completion {
             completion.complete(Err(error));
         }
     }
     fn add(&self) {
-        self.state.lock().unwrap().0 += 1;
+        self.state.with(|s| s.0 += 1);
     }
     pub(super) fn done(&self) {
-        let completion = {
-            let mut state = self.state.lock().unwrap();
-            state.0 -= 1;
-            if state.0 == 0 {
-                state.1.take()
-            } else {
-                None
-            }
-        };
+        let completion = self.state.with(|s| {
+            s.0 -= 1;
+            (s.0 == 0).then(|| s.1.take()).flatten()
+        });
         if let Some(completion) = completion {
             completion.complete(Ok(()));
         }
     }
 }
 impl Context {
+    fn drained(&self, state: &State) -> bool {
+        state.active.is_empty()
+            && state.users == 0
+            && state.destroyers == 0
+            && !state.reaping
+            && self
+                .mapping_close
+                .get()
+                .is_none_or(|close| close.finished())
+    }
     pub(super) fn notify(&self) {
         let closing = {
             let mut state = self.state.lock().unwrap();
-            if state.active.is_empty()
-                && state.users == 0
-                && state.destroyers == 0
-                && !state.reaping
-                && self
-                    .mapping_close
-                    .get()
-                    .is_none_or(|close| close.finished())
-            {
+            if self.drained(&state) {
                 core::mem::take(&mut state.closing)
             } else {
                 Vec::new()
@@ -97,7 +94,7 @@ impl SyncResource for FinalClose {
         completion: Box<dyn SyncCompletion>,
     ) -> Result<(), Box<dyn SyncCompletion>> {
         let wait = Arc::new(CloseWait {
-            state: Mutex::new((1, Some(completion))),
+            state: trames_shared::state::Slot::new((1, Some(completion))),
         });
         let error = {
             let mut waits = self.waits.lock().unwrap();
@@ -111,35 +108,28 @@ impl SyncResource for FinalClose {
             wait.failed(error);
             return Ok(());
         }
-        let (contexts, registered) = {
-            let mut contexts = self.aio.0.contexts.lock().unwrap();
-            self.aio
-                .0
-                .closed
-                .store(true, core::sync::atomic::Ordering::Relaxed);
-            let mut retiring = self.aio.0.retiring.lock().unwrap();
-            retiring.retain(|context| context.strong_count() != 0);
-            retiring.extend(contexts.values().map(Arc::downgrade));
-            let active = retiring
+        let contexts = {
+            let mut index = self.aio.0.contexts.lock().unwrap();
+            index.closed = true;
+            let registered = core::mem::take(&mut index.live);
+            index.retiring.retain(|context| context.strong_count() != 0);
+            let mut active = index
+                .retiring
                 .iter()
                 .filter_map(Weak::upgrade)
                 .collect::<Vec<_>>();
-            (active, core::mem::take(&mut *contexts))
+            for context in registered.into_values().flatten() {
+                index.retiring.push(Arc::downgrade(&context));
+                active.push(context);
+            }
+            active
         };
-        drop(registered);
         for context in contexts {
             {
                 let mut state = context.state.lock().unwrap();
                 state.dead = true;
-                if !state.active.is_empty()
-                    || state.users != 0
-                    || state.destroyers != 0
-                    || state.reaping
-                    || context
-                        .mapping_close
-                        .get()
-                        .is_some_and(|close| !close.finished())
-                {
+                state.reservation.take();
+                if !context.drained(&state) {
                     wait.add();
                     state.closing.push(wait.clone());
                 }

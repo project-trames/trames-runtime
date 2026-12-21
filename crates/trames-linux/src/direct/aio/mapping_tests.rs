@@ -61,9 +61,10 @@ fn moved_ring_uses_recorded_address_and_user_slot_without_backing_identity_check
         .protect(0x9000, PAGE_SIZE, Permissions::RX)
         .is_err());
     f.memory
-        .map_backed(
+        .map_linear(
             0xb000,
-            f.context.mappings.clone(),
+            f.context.mapping.length,
+            f.context.ring.page(0),
             true,
             Permissions::RW,
             false,
@@ -164,7 +165,7 @@ fn fork_inherits_ring_bytes_without_a_context_and_failed_file_move_restores_sour
 }
 #[test]
 fn moving_a_partial_ring_records_that_vma_start_and_destroy_uses_the_original_mmap_size() {
-    let mut f = Fixture::new(128);
+    let mut f = Fixture::new(64);
     assert_eq!(f.context.mapping.length, 2 * PAGE_SIZE);
     f.memory
         .remap(f.id + PAGE_SIZE, PAGE_SIZE, 0x9000, PAGE_SIZE, false)
@@ -195,4 +196,38 @@ fn moving_a_partial_ring_records_that_vma_start_and_destroy_uses_the_original_mm
         f.memory.validate_mapped(f.id, PAGE_SIZE).is_ok(),
         "native destroy does not search every surviving file alias"
     );
+}
+
+#[test]
+fn context_slots_grow_past_the_old_table_and_reuse_only_released_slots() {
+    let mut f = Fixture::new(1);
+    for i in 1..=129 {
+        let output = 0x1000 + i * 8;
+        f.aio.setup([1, output, 0, 0, 0, 0], &mut f.memory).unwrap();
+        let address = f.memory.read_u64(output).unwrap();
+        let context = f.aio.context(address, &f.memory).unwrap();
+        assert_eq!(context.slot, i as u32);
+    }
+    assert!(f.aio.kill(&f.context));
+    assert!(!f.aio.kill(&f.context));
+    f.aio.setup([1, 0x2000, 0, 0, 0, 0], &mut f.memory).unwrap();
+    let new = f
+        .aio
+        .context(f.memory.read_u64(0x2000).unwrap(), &f.memory)
+        .unwrap();
+    assert_eq!(new.slot, f.context.slot);
+    assert!(!f.aio.kill(&f.context));
+    assert!(Arc::ptr_eq(
+        f.aio
+            .0
+            .contexts
+            .lock()
+            .unwrap()
+            .live
+            .get(&new.slot)
+            .unwrap()
+            .as_ref()
+            .unwrap(),
+        &new
+    ));
 }

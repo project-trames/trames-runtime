@@ -244,7 +244,7 @@ def pack(kernel, user, memory=None):
 
 def build(directory, amd64=False, cpus=1, *, scatter_probe=False, write_probe=False,
           register_probe=False, display_probe=False, exit_probe=False, exit_bench=False,
-          handoff_probe=False):
+          handoff_probe=False, file_probe=False):
     if cpus < 1:
         raise ValueError("unsupported CPU topology")
     # The original Session affinity and CPU-time arrays still support 32.
@@ -260,6 +260,8 @@ def build(directory, amd64=False, cpus=1, *, scatter_probe=False, write_probe=Fa
                             ['--features', features], full=True)
     if handoff_probe:
         args.extend(['--cfg', 'session_handoff_probe'])
+    if file_probe:
+        args.extend(['--cfg', 'session_file_probe'])
     if scatter_probe:
         args.extend(['--cfg', 'session_scatter_probe'])
     if write_probe:

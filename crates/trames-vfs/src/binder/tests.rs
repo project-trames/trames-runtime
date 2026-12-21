@@ -18,12 +18,13 @@ impl Client {
         memory.map(0x1000, 0x30000, Permissions::RW).unwrap();
         let file = vfs.mapping_file(fd).unwrap();
         let pages = file
-            .binder_pages(0x100000, 0, 0x10000, false)
+            .binder_source(0x100000, 0, 0x10000, false)
             .unwrap()
             .unwrap();
         memory
-            .map_backed(
+            .map_linear(
                 0x100000,
+                0x10000,
                 pages,
                 true,
                 Permissions {
@@ -257,14 +258,15 @@ fn worker_path_views_retain_original_context_and_mmap_release_not_physical_snaps
     root.epoll_ctl(epoll, 1, fd2, 0x80000001, 42).unwrap();
     let mapping = root.mapping_file(fd).unwrap();
     let pages = mapping
-        .binder_pages(0x100000, 0, PAGE_SIZE, false)
+        .binder_source(0x100000, 0, PAGE_SIZE, false)
         .unwrap()
         .unwrap();
     let retained = pages.clone();
     let mut memory = Memory::default();
     memory
-        .map_backed(
+        .map_linear(
             0x100000,
+            PAGE_SIZE,
             pages,
             true,
             Permissions {

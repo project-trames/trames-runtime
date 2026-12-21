@@ -193,11 +193,15 @@ fn device_wait_distinguishes_ordinary_kicks_from_cpu_exit() {
     let cpu = client();
     let sender = client();
     let events = [bell.as_fd(), console.as_fd()];
-    for target in [&bell, &console] {
+    // The gateway may wake immediately for protocol work. Establish
+    // descriptor readiness before asking which kind of wake it is.
+    for (target, shutdown) in [(&bell, false), (&console, false), (&cpu, true)] {
         sender.send_to(&[1], target.local_addr().unwrap()).unwrap();
-        assert!(!gateway.wait_device(&events, Some(cpu.as_fd())).unwrap());
+        assert_eq!(target.peek_from(&mut [0]).unwrap().0, 1);
+        assert_eq!(
+            gateway.wait_device(&events, Some(cpu.as_fd())).unwrap(),
+            shutdown
+        );
         assert_eq!(target.recv(&mut [0]).unwrap(), 1);
     }
-    sender.send_to(&[1], cpu.local_addr().unwrap()).unwrap();
-    assert!(gateway.wait_device(&events, Some(cpu.as_fd())).unwrap());
 }

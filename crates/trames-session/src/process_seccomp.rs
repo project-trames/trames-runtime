@@ -1516,7 +1516,13 @@ mod tests {
             k.processes.insert(1, foreign);
             k.processes.insert(2, subject);
             k.processes.insert(3, peer);
-            for _ in 0..4 {
+            // The instruction budget belongs to all three tasks. A host
+            // preemption can let the independent loop spend an entire epoch
+            // before the filtered thread first runs. Bound delivery after
+            // its actual entry, and retain a timeout for starvation.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut delivery_epochs = 0;
+            loop {
                 assert!(k
                     .parallel_epoch(
                         &mut trames_linux::CapturedOutput::default(),
@@ -1524,11 +1530,23 @@ mod tests {
                         true
                     )
                     .unwrap());
-                if matches!(k.processes.read(&2).state, State::Zombie(_)) {
+                let target = k.processes.read(&2);
+                if matches!(target.state, State::Zombie(_)) {
                     break;
                 }
+                if target.seccomp.evaluations() != 0 {
+                    delivery_epochs += 1;
+                }
+                assert!(delivery_epochs < 4 && Instant::now() < deadline,
+                        "action={action:x} strict={strict} decisions={} delivery_epochs={delivery_epochs}",
+                        target.seccomp.evaluations());
             }
             let signal = if strict { 9 } else { 31 };
+            assert_eq!(
+                k.processes.read(&2).seccomp.evaluations(),
+                1,
+                "action={action:x} strict={strict}"
+            );
             assert!(
                 matches!(k.processes.read(&2).state,State::Zombie(s) if s==signal),
                 "action={action:x} strict={strict}"

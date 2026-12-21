@@ -57,7 +57,9 @@ pub use allocation::{
 };
 mod storage;
 pub use storage::*;
+mod change_source;
 mod custody;
+pub use change_source::{ChangeListener, ChangeSource};
 mod logical_size;
 pub use custody::{
     try_or_wait, Admission, Custody, CustodyRead, CustodyWrite, OwnedRead, OwnedWrite,

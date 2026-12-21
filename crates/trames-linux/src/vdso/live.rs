@@ -102,6 +102,12 @@ impl trames_shared::monotonic::ClockObserver for Clock {
     }
 }
 impl PageBacking for Clock {
+    fn linear_mapping(&self) -> bool {
+        true
+    }
+    fn fixed_storage(&self) -> bool {
+        true
+    }
     fn check(&self, _: u64) -> Result<(), MemoryError> {
         Ok(())
     }
@@ -205,7 +211,14 @@ pub fn bind(
         identity: trames_memory::new_backing_identity(),
     });
     clock.refresh();
-    memory.map_backed(address, vec![clock.clone()], true, Permissions::R, true)?;
+    memory.map_linear(
+        address,
+        PAGE_SIZE,
+        clock.clone(),
+        true,
+        Permissions::R,
+        true,
+    )?;
     memory.identify_vdso(base);
     Ok(Some(clock))
 }

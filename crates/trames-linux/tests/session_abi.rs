@@ -399,3 +399,42 @@ fn native_file_transfers_preserve_explicit_offsets_and_reject_tagged_pointers() 
     assert_eq!(linux.vfs.seek(output_fd, 0, 1).unwrap(), 3);
     assert_eq!(linux.vfs.pread(output_fd, 8, 0).unwrap(), b"fde");
 }
+
+#[test]
+fn mmap_keeps_accepted_file_when_live_root_needs_publication() {
+    let mut linux = Linux::new(0);
+    let mut memory = trames_memory::Memory::default();
+    let mut output = trames_linux::CapturedOutput::default();
+    let fd = linux
+        .vfs
+        .open_at(trames_vfs::AT_FDCWD, b"/old", 0x42, 0o600)
+        .unwrap();
+    linux.vfs.write(fd, b"old").unwrap();
+    drop(memory.task_memory().unwrap());
+    memory
+        .map(0x1000, 4096, trames_memory::Permissions::RW)
+        .unwrap();
+    assert!(memory.hardware_mappings());
+    let args = [0, 4096, 1, 2, u64::from(fd), 0];
+    assert!(linux
+        .mapping_live_for::<Aarch64Abi>(222, args, &mut memory)
+        .is_none());
+    assert!(linux.has_pending_mmap());
+    linux.vfs.close(fd).unwrap();
+    let new = linux
+        .vfs
+        .open_at(trames_vfs::AT_FDCWD, b"/new", 0x42, 0o600)
+        .unwrap();
+    assert_eq!(new, fd);
+    linux.vfs.write(new, b"new").unwrap();
+    memory.publish_joined().unwrap();
+    assert!(linux.admit_mmap(args, &memory).is_ok());
+    let entry = SyscallEntry::<Aarch64Abi>::new(222, args, 0, 4);
+    let SyscallReturn::Return(base) =
+        linux.dispatch_session_entry_untraced(1, entry, &mut memory, &mut output)
+    else {
+        panic!("original mapping must complete");
+    };
+    assert_eq!(memory.read_array::<3>(base), Ok(*b"old"));
+    assert!(!linux.has_pending_mmap());
+}

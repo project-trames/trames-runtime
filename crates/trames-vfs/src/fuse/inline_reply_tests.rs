@@ -7,12 +7,12 @@ fn mapped_layout_survives_independent_aliases_and_invalidation_until_the_last_vi
     let _actor = actor(&v, &executor);
     assert!(file.mapped_layout().is_none());
     let first = file
-        .mapping_pages(original.clone(), 0, 2 * PAGE_SIZE, true, false)
+        .mapping_source(original.clone(), 0, 2 * PAGE_SIZE, true, false)
         .unwrap();
     let second = file
-        .mapping_pages(original, 0, PAGE_SIZE, true, false)
+        .mapping_source(original, 0, PAGE_SIZE, true, false)
         .unwrap();
-    let retained = first[1].clone();
+    let retained = first.next_page(1).unwrap();
     assert!(file.mapped_layout().is_some());
     file.attr.cache.invalidate_all();
     drop(first);
@@ -30,9 +30,9 @@ fn read_publication_uses_existing_executor_only_while_the_original_mapping_is_re
     let c = dev.connection().unwrap();
     let _actor = actor(&v, &executor);
     let mappings = file
-        .mapping_pages(original.clone(), 0, PAGE_SIZE, true, false)
+        .mapping_source(original.clone(), 0, PAGE_SIZE, true, false)
         .unwrap();
-    let retained = mappings[0].clone();
+    let retained = mappings.clone();
     drop(mappings);
     let read = file.read_page(&original, 0).unwrap();
     answer(c, &receive(c, 15, 10), b"mapped");

@@ -122,12 +122,7 @@ impl Memory {
                 frames.try_push(None)?;
                 continue;
             };
-            if excluded.contains(&frames.len())
-                || source
-                    .backing
-                    .as_ref()
-                    .is_some_and(|b| !b.object.inherit_on_fork())
-            {
+            if excluded.contains(&frames.len()) || !source.inherit_on_fork() {
                 excluded.insert(frames.len());
                 frames.try_push(None)?;
                 continue;
@@ -163,15 +158,18 @@ impl Memory {
         for &slot in self.owner.free_frames.iter() {
             free_frames.try_push(slot)?;
         }
-        let anonymous = self.owner.anonymous.try_fork(&account, view.as_ref())?;
+        let mut layout = self.owner.mm.region_layout.read().clone();
+        let mut vma_policy = self.owner.vma_policy.clone();
+        let anonymous =
+            self.owner
+                .anonymous
+                .try_fork(&account, view.as_ref(), &mut layout, &mut vma_policy)?;
         let child = Original {
             providers: Default::default(),
             mm: try_arc(Mm::new(
                 identity,
                 account,
-                try_arc(trames_shared::state::SingleWriter::new(
-                    self.owner.mm.region_layout.read().clone(),
-                ))?,
+                try_arc(trames_shared::state::SingleWriter::new(layout))?,
                 self.owner.mm.has_async_providers(),
             ))?,
             va_limit: self.owner.va_limit,
@@ -182,8 +180,9 @@ impl Memory {
             anonymous,
             edits: Default::default(),
             anonymous_retired: Vec::new(),
+            retiring_layouts: Default::default(),
             attachments: Default::default(),
-            vma_policy: self.owner.vma_policy.clone(),
+            vma_policy,
             future_lock: None,
             frames: slots::Pages::from_table(frames)?,
             free_frames,
@@ -202,7 +201,6 @@ impl Memory {
             task_users: Default::default(),
             #[cfg(any(feature = "software-execution", test))]
             software_cache: None,
-            layout_publication: None,
             layout_cold_revision: None,
             layout_index: None,
             layout_wait: Vec::new(),
@@ -268,6 +266,9 @@ impl Memory {
                 .expect("populated VMA")
                 .1
                 .template;
+            if !source.page.inherit_on_fork() {
+                continue;
+            }
             let isolate = retained
                 || (source.page.backing.is_none()
                     && source
@@ -301,6 +302,40 @@ impl Memory {
                 // Explicit file descriptors and isolated copies retain
                 // their original provider/immutable storage contract.
                 let owner = self.sparse_descriptor(base)?;
+                // An inherited private copy needs EOF notifications even
+                // before the child installs its first leaf. Register before
+                // sampling validity. The unpublished child has no active
+                // translations to block a concurrent layout writer.
+                if let Some(b) = owner
+                    .page
+                    .backing
+                    .as_ref()
+                    .filter(|b| b.private_copy && !cloned.owner.has_arena())
+                {
+                    let mm = &cloned.owner.mm;
+                    if let (Some(layout), Some((_, events))) =
+                        (b.object.layout(), b.object.mapping_events())
+                    {
+                        mm.file_mappings.admit(
+                            mm,
+                            &layout,
+                            events,
+                            base,
+                            b.file_offset(base),
+                            true,
+                        )?;
+                        if !b.private_current() {
+                            mm.file_mappings.forget(
+                                layout.identity(),
+                                base,
+                                base + PAGE_SIZE,
+                                b.file_offset(base),
+                                false,
+                            );
+                            continue;
+                        }
+                    }
+                }
                 let page = inherit(
                     &owner.page,
                     &cloned.owner.mm.account,
@@ -312,8 +347,19 @@ impl Memory {
                         owners.try_push(parent)?;
                     }
                 }
-                cloned.owner.anonymous.remove(base, base + PAGE_SIZE);
-                cloned.try_insert_owned_page(base, page)?;
+                if source.page.backing.is_some() && !cloned.owner.has_arena() {
+                    let range = cloned
+                        .owner
+                        .anonymous
+                        .containing(base)
+                        .expect("inherited file VMA")
+                        .1;
+                    range.template.store.inherit_file(base, page)?;
+                    cloned.owner.fork_epoch.set(1);
+                } else {
+                    cloned.owner.anonymous.remove(base, base + PAGE_SIZE);
+                    cloned.try_insert_owned_page(base, page)?;
+                }
             }
         }
         if let Some(v) = &mut view {

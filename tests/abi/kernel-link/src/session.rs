@@ -71,6 +71,9 @@ impl Cpu<Abi> for Traps {
     const FEATURES: trames_execution::X86_64Features = trames_execution::X86_64Features;
     const FEATURE_NAMES: &'static str = "session fixture";
     const EXACT_INSTRUCTIONS: bool = true;
+    fn initialize_mm(memory: &mut trames_memory::Memory) -> Result<(), trames_memory::MemoryError> {
+        memory.prepare_hardware()
+    }
     fn new(pc: u64, sp: u64) -> Self {
         Self(Abi::initial_state(pc, sp))
     }

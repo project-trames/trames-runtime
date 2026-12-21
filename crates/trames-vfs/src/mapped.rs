@@ -468,6 +468,23 @@ impl MappingState {
     pub(super) fn changed(&self, bytes: Option<Range<u64>>) {
         self.record_change(bytes, true);
     }
+    pub(super) fn replaced(&self, bytes: Range<u64>) {
+        self.metadata_generation.fetch_add(1, Ordering::Relaxed);
+        self.metadata_length.changes().notify_range(bytes.clone());
+        self.changed(Some(bytes));
+    }
+    fn resized(&self, old: u64, new: u64) {
+        // Some live lower projections have an independent size source.
+        // Notify it even when changing the underlying file did not update
+        // the scalar observed by this particular projection.
+        if old != new {
+            self.metadata_generation.fetch_add(1, Ordering::Relaxed);
+            self.metadata_length.changes().resized(old, new);
+            self.changed(Some(old.min(new)..old.max(new)));
+        }
+    }
+    // Only software projections cache whether native bytes are available.
+    // Never signal the physical mapping source for first residency.
     fn admitted(&self, bytes: Range<u64>) {
         self.record_change(Some(bytes), false);
     }
@@ -478,6 +495,7 @@ impl MappingState {
         let changes = &mut history.ranges;
         if bytes.is_none() {
             self.metadata_generation.fetch_add(1, Ordering::Relaxed);
+            self.metadata_length.changes().notify();
         }
         // Only metadata publication uses this object lock. CPU/native ordinary
         // stores keep their original byte-access path and hardware ordering.
@@ -652,9 +670,6 @@ impl MappedData {
     pub(super) fn len(&self) -> u64 {
         self.data.len()
     }
-    fn changed(&self) {
-        self.state.changed(None);
-    }
     pub(super) fn begin_validation(
         &self,
     ) -> Result<core::result::Result<storage::Validation, Arc<dyn trames_shared::ResourceWait>>>
@@ -722,17 +737,16 @@ impl MappedData {
             .filter_map(|(&at, weak)| Some((at, weak.upgrade()?)))
             .collect()
     }
-    fn refresh_shared_pages(&self) -> bool {
+    fn refresh_shared_pages(&self, start: u64, end: u64) {
         let Some(file) = self.shared_file() else {
-            return false;
+            return;
         };
         if file.accounting::<shared_account::Account>().is_some() {
             // Resource-backed pages fault lazily and observe the original
             // shared inode's generation; writes must not map untouched holes.
-            return false;
+            return;
         }
-        let mut replaced = false;
-        for (offset, page) in self.live_pages(0, u64::MAX) {
+        for (offset, page) in self.live_pages(start, end) {
             if !page.dirty.load(Ordering::Relaxed) && !page.bytes.load().is_shared() {
                 // This optional upgrade must not displace a newer dirty prefix
                 // or leak a failed mapping's wait into the enclosing mutation.
@@ -745,14 +759,14 @@ impl MappedData {
                     if let PageStorage::Published { bytes, .. } = &*page.bytes.load() {
                         page.owners.bind_cache(bytes);
                     }
-                    replaced = true;
+                    self.state
+                        .replaced(offset..offset.saturating_add(PAGE_SIZE));
                     // Snapshot versions cover physical identity, including
                     // untouched pages upgraded when an inode gains SHM storage.
                     page.changed();
                 }
             }
         }
-        replaced
     }
     fn page(&self, offset: u64) -> Result<Arc<FilePage>> {
         if let Some(p) = self
@@ -798,52 +812,10 @@ impl MappedData {
         Ok(page)
     }
     fn batch(&self, offset: u64, len: u64) -> Result<Vec<Arc<FilePage>>> {
-        self.pages.borrow_mut().retain(|_, p| p.strong_count() != 0);
-        if self.shared_file().is_some() || matches!(self.data.as_ref(), FileData::Plain(_)) {
-            return (offset..offset + len)
-                .step_by(PAGE_SIZE as usize)
-                .map(|at| self.page(at))
-                .collect();
-        }
-        let mut result = Vec::new();
-        for batch in (0..len).step_by(storage::MAX_TRANSFER) {
-            let size = (len - batch).min(storage::MAX_TRANSFER as u64);
-            let bytes = self.data.read_at(offset + batch, size as usize)?;
-            for inside in (0..size).step_by(PAGE_SIZE as usize) {
-                let at = offset + batch + inside;
-                let existing = self
-                    .pages
-                    .borrow()
-                    .get(&at)
-                    .and_then(alloc::sync::Weak::upgrade);
-                let page = if let Some(page) = existing {
-                    page
-                } else {
-                    let available = bytes
-                        .len()
-                        .saturating_sub(inside as usize)
-                        .min(PAGE_SIZE as usize);
-                    let storage = if available != 0 {
-                        let mut data = Box::new([0; PAGE_SIZE as usize]);
-                        data[..available]
-                            .copy_from_slice(&bytes[inside as usize..inside as usize + available]);
-                        PageStorage::heap(data)
-                    } else {
-                        PageStorage::zero()
-                    };
-                    let page = FilePage::new(storage)?;
-                    let mut pages = self.pages.borrow_mut();
-                    if let Some(existing) = pages.get(&at).and_then(alloc::sync::Weak::upgrade) {
-                        existing
-                    } else {
-                        pages.insert(at, Arc::downgrade(&page));
-                        page
-                    }
-                };
-                result.push(page);
-            }
-        }
-        Ok(result)
+        (offset..offset + len)
+            .step_by(PAGE_SIZE as usize)
+            .map(|at| self.page(at))
+            .collect()
     }
     pub(super) fn read_at(&self, offset: u64, count: usize) -> Result<Vec<u8>> {
         let mut out = Vec::new();
@@ -869,8 +841,11 @@ impl MappedData {
     pub(super) fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<usize> {
         let old_len = self.len();
         let count = self.data.write_at(offset, bytes)?;
-        let replaced = self.refresh_shared_pages();
+        if count == 0 {
+            return Ok(0);
+        }
         let end = offset + count as u64;
+        self.refresh_shared_pages(offset & !(PAGE_SIZE - 1), end - 1);
         for (&base, p) in self.pages.borrow().range((offset & !(PAGE_SIZE - 1))..end) {
             if let Some(p) = p.upgrade() {
                 let start = base.max(offset);
@@ -897,8 +872,8 @@ impl MappedData {
                 p.changed();
             }
         }
-        self.state
-            .changed((!replaced && old_len == self.len() && count != 0).then_some(offset..end));
+        self.state.resized(old_len, self.len());
+        self.state.changed(Some(offset..end));
         Ok(count)
     }
     pub(super) fn flush(&self, offset: u64, page: &FilePage) -> Result<()> {
@@ -1036,10 +1011,11 @@ impl MappedData {
         }
         // No fallible page-in follows the EOF change. Writeback preserved the
         // existing prefix; resize only clears bytes which no longer exist.
-        self.changed();
-        self.refresh_shared_pages();
+        self.state.resized(previous_length, length);
+        let first = length.min(previous_length) & !(PAGE_SIZE - 1);
+        self.refresh_shared_pages(first, u64::MAX);
         let source = self.plain_file();
-        for (base, page) in self.live_pages(0, u64::MAX) {
+        for (base, page) in self.live_pages(first, u64::MAX) {
             if length < previous_length && base / PAGE_SIZE >= length.div_ceil(PAGE_SIZE) {
                 page.owners.invalidate_cache();
                 page.invalidation_generation.fetch_add(1, Ordering::Relaxed);
@@ -1386,6 +1362,14 @@ impl PageBacking for FileMapping {
         }
         Some(self.state.domain())
     }
+    fn mapping_events(&self) -> Option<(u64, &trames_shared::ChangeSource)> {
+        self.state.stable.then(|| {
+            (
+                self.state.metadata_identity,
+                self.state.metadata_length.changes(),
+            )
+        })
+    }
     fn parallel_metadata_domain(&self) -> Option<(u64, u64)> {
         if self.state.stable && (!self.page.deferred() || self.page.external_generation.is_some()) {
             // Resident data already shares its canonical physical bytes. Only
@@ -1440,8 +1424,8 @@ impl PageBacking for FileMapping {
     fn native_resident(&self) -> bool {
         !self.page.deferred()
     }
-    fn hardware_writer_versions(&self) -> bool {
-        true
+    fn write_tracking(&self) -> trames_memory::WriteTracking {
+        trames_memory::WriteTracking::File
     }
     fn parallel_key(&self) -> Option<(u64, u64)> {
         Some((self.page.identity, 0))
@@ -1560,7 +1544,10 @@ impl PageBacking for FileMapping {
                     .ok_or(MemoryError::InvalidRange)?,
             )
             .ok_or(MemoryError::InvalidRange)?;
-        Self::resolve(
+        // Resolving a shmem offset can wait for the allocation owner even
+        // before FilePage::load_from. Keep that wait attached to this fault.
+        let scope = resource_io::Scope::enter();
+        let page = Self::resolve(
             self.open.clone(),
             self.node.clone(),
             self.mount.clone(),
@@ -1568,9 +1555,8 @@ impl PageBacking for FileMapping {
             self.writable,
             self.executable,
             self.writer.as_ref(),
-        )
-        .map(|page| page as Arc<dyn PageBacking>)
-        .map_err(|e| MemoryError::BackingIo(e.0))
+        );
+        resource_io::memory_result(scope.finish(), page).map(|page| page as Arc<dyn PageBacking>)
     }
 }
 impl Drop for FileMapping {
@@ -1662,13 +1648,13 @@ impl MappingFile {
     }
     /// Binder receive mappings carry their selected original-mm address. Other
     /// files keep the ordinary offset-only mapping path unchanged.
-    pub fn binder_pages(
+    pub fn binder_source(
         &self,
         address: u64,
         offset: u64,
         len: u64,
         writable: bool,
-    ) -> Option<Result<Vec<Arc<dyn PageBacking>>>> {
+    ) -> Option<Result<Arc<dyn PageBacking>>> {
         let open = self.0.open.borrow();
         let events::SharedControl::Binder(process) = open.control.as_ref()? else {
             return None;
@@ -1704,77 +1690,32 @@ impl MappingFile {
         shared: bool,
         writable: bool,
     ) -> Result<Vec<Arc<dyn PageBacking>>> {
-        self.pages_inner(offset, len, shared, writable, None)
+        self.source(offset, len, shared, writable, None)?
+            .pages(len)
+            .map_err(resource_io::memory_error)
     }
-    /// Perf pinned accounting belongs to the original mm, including all its
-    /// thread aliases. Ordinary mappings retain their existing resource path.
-    pub fn pages_for_memory(
+    /// Admit the entire VMA once. Even fixed device pages are resolved by
+    /// offset from the exact region selected here, never by a later fd lookup.
+    pub fn source_for_memory(
         &self,
         offset: u64,
         len: u64,
         shared: bool,
         writable: bool,
         memory: &trames_memory::Memory,
-    ) -> Result<Vec<Arc<dyn PageBacking>>> {
-        if self.1.is_none() {
-            return self.pages(offset, len, shared, writable);
-        }
+    ) -> Result<Arc<dyn PageBacking>> {
         use trames_memory::CpuMemory;
-        self.pages_inner(offset, len, shared, writable, memory.proc_address_space())
+        let context = self.1.as_ref().and_then(|_| memory.proc_address_space());
+        self.source(offset, len, shared, writable, context)
     }
-    /// Regular, FUSE and private HostFS providers can resolve arbitrary
-    /// offsets. Device mappings validate and retain their complete geometry.
-    pub fn linear_source(
-        &self,
-        offset: u64,
-        len: u64,
-        shared: bool,
-        writable: bool,
-        memory: &trames_memory::Memory,
-    ) -> Result<Option<Arc<dyn PageBacking>>> {
-        if !memory.prefers_linear_source(len) {
-            return Ok(None);
-        }
-        let o = self.0.open.borrow();
-        if let Some(socket) = &o.socket {
-            if o.flags.get() & O_PATH != 0 {
-                return Err(Errno(9));
-            }
-            if !fd_can_read(o.flags.get()) || (shared && writable && o.flags.get() & 3 != 2) {
-                return Err(Errno(13));
-            }
-            return socket
-                .packet_ring_source(o.shared.clone(), offset, len, shared)
-                .map(Some)
-                .map_err(|e| Errno(e.0));
-        }
-        if o.native_image.is_some()
-            || matches!(o.anonymous, Some(events::Anonymous::Uring(_)))
-            || matches!(
-                o.control,
-                Some(events::SharedControl::Perf(_) | events::SharedControl::Binder(_))
-            )
-        {
-            return Ok(None);
-        }
-        drop(o);
-        offset
-            .checked_add(len)
-            .filter(|v| *v <= i64::MAX as u64)
-            .ok_or(Errno(75))?;
-        self.pages(offset, PAGE_SIZE, shared, writable)?
-            .pop()
-            .map(Some)
-            .ok_or(Errno(19))
-    }
-    fn pages_inner(
+    fn source(
         &self,
         offset: u64,
         len: u64,
         shared: bool,
         writable: bool,
         context: Option<u64>,
-    ) -> Result<Vec<Arc<dyn PageBacking>>> {
+    ) -> Result<Arc<dyn PageBacking>> {
         let o = self.0.open.borrow();
         if o.flags.get() & O_PATH != 0 {
             return Err(Errno(9));
@@ -1787,12 +1728,12 @@ impl MappingFile {
             let open = o.shared.clone();
             drop(o);
             if let Some(id) = trames_kernel_files::uring::buffers::mapping_id(offset)? {
-                return ring.descriptor_pages(open, id, len);
+                return ring.descriptor_source(open, id, len);
             }
-            return ring.map_queue(open, offset, len, shared);
+            return ring.queue_source(open, offset, len, shared);
         }
         if let Some(events::SharedControl::Perf(event)) = &o.control {
-            return event.pages(
+            return event.source(
                 o.shared.clone(),
                 (offset, len),
                 shared,
@@ -1806,7 +1747,7 @@ impl MappingFile {
         }
         if let Some(socket) = &o.socket {
             return socket
-                .packet_ring_pages(o.shared.clone(), offset, len, shared)
+                .packet_ring_source(o.shared.clone(), offset, len, shared)
                 .map_err(|e| Errno(e.0));
         }
         if o.oom.is_some()
@@ -1818,7 +1759,7 @@ impl MappingFile {
         }
         if let Some(image) = &o.native_image {
             return image
-                .cpu_pages(offset, len)
+                .cpu_source(offset, len)
                 .map_err(|e| Errno(e.raw_os_error().unwrap_or(5) as u32));
         }
         if let Some(events::SharedControl::FuseFile(file)) = &o.control {
@@ -1827,7 +1768,7 @@ impl MappingFile {
                 open: o.shared.clone(),
             };
             drop(o);
-            return file.mapping_pages(original, offset, len, shared, writable);
+            return file.mapping_source(original, offset, len, shared, writable);
         }
         let node = overlay::mapping_node(o.data_node().ok_or(Errno(19))?);
         let readonly = o.mount.as_ref().is_some_and(|m| m.readonly());
@@ -1851,10 +1792,11 @@ impl MappingFile {
                 .as_ref()
                 .is_none_or(|m| m.flags.get() & mounts::MS_NOEXEC == 0);
             let host = node.host.get().ok_or(Errno(19))?.clone();
-            return hostfs::private_pages(
+            return hostfs::private_source(
                 o.shared.clone(),
                 file.clone(),
                 host,
+                node.layout.get_or_publish(Default::default).clone(),
                 offset,
                 len,
                 executable,
@@ -1870,47 +1812,16 @@ impl MappingFile {
         };
         MappedData::install(data, stable, length)?;
         offset.checked_add(len).ok_or(Errno(22))?;
-        let (buffers, state, writers, pressure) = if let FileData::Mapped(data) = data {
-            (
-                data.batch(offset, len)?,
-                data.state.clone(),
-                data.writers.clone(),
-                data.pressure
-                    .get_or_publish(|| pressure::Provider::new(data, &node))
-                    .clone(),
-            )
-        } else {
-            unreachable!("mapped data")
-        };
         drop(n);
         let mount = o.mount.as_ref().map(MappingMount::new);
-        let executable = !matches!(o.anonymous, Some(events::Anonymous::Uring(_)))
-            && mount
-                .as_ref()
-                .is_none_or(|m| m.identity().flags.get() & mounts::MS_NOEXEC == 0);
-        let open = o.shared.clone();
+        let executable = mount
+            .as_ref()
+            .is_none_or(|m| m.identity().flags.get() & mounts::MS_NOEXEC == 0);
+        let open = MappingOpen::Descriptor(o.shared.clone());
         drop(o);
-        pressure.observe(open.clone());
-        let resource: Arc<dyn trames_memory::CgroupReclaim> = pressure;
-        let writer = may_write
-            .then(|| MappingWriter::new(&open, &node, &writers, mount.as_ref()))
-            .transpose()?;
-        let mut pages: Vec<Arc<dyn PageBacking>> = Vec::new();
-        for (i, page) in buffers.into_iter().enumerate() {
-            page.owners.register_reclaimer(&resource);
-            pages.push(Arc::new(FileMapping {
-                open: MappingOpen::Descriptor(open.clone()),
-                mount: mount.clone(),
-                node: node.clone(),
-                page,
-                state: state.clone(),
-                offset: offset + i as u64 * PAGE_SIZE,
-                writable: may_write,
-                writer: writer.clone(),
-                executable,
-            }));
-        }
-        Ok(pages)
+        Ok(FileMapping::resolve(
+            open, node, mount, offset, may_write, executable, None,
+        )?)
     }
 }
 impl Vfs {
@@ -3389,6 +3300,143 @@ mod tests {
         memory.publish_joined().unwrap();
         assert_eq!(memory.read_array::<1>(0x10000).unwrap(), [71]);
         assert_eq!(v.pread(fd, 1, 0).unwrap(), [71]);
+    }
+
+    #[test]
+    fn relocated_cow_tracks_its_original_file_offset_without_a_destination_fault() {
+        use trames_memory::CpuMemory;
+        let mut vfs = Vfs::default();
+        let fd = vfs.memfd_create(b"moved-cow", 0).unwrap();
+        let p = PAGE_SIZE;
+        for (source, dest) in [(16 * p, 8 * p), (16 * p, 16 * p), (16 * p, 32 * p)] {
+            vfs.truncate_fd(fd, 5 * p).unwrap();
+            let mut memory = Memory::unprojected(1 << 26);
+            let page = vfs
+                .mapping_pages(fd, p, p, false, true)
+                .unwrap()
+                .pop()
+                .unwrap();
+            memory
+                .map_linear(source, 4 * p, page, false, Permissions::RW, false)
+                .unwrap();
+            let mut task = memory.task_memory().unwrap();
+            task.write_array(source + p, [63]).unwrap();
+            task.write_array(source + 3 * p, [52]).unwrap();
+            drop(task);
+            memory.publish_joined().unwrap();
+            memory
+                .remap(source + p, 3 * p, dest + p, 4 * p, false)
+                .unwrap();
+            // The relocation must preserve the registration even while no
+            // task owns a hardware translation at the destination.
+            vfs.truncate_fd(fd, 4 * p).unwrap();
+            vfs.truncate_fd(fd, 6 * p).unwrap();
+            let task = memory.task_memory().unwrap();
+            assert_eq!(task.read_array::<1>(dest + p), Ok([63]));
+            assert_eq!(task.read_array::<1>(dest + 3 * p), Ok([0]));
+            assert_eq!(task.read_array::<1>(dest + 4 * p), Ok([0]));
+        }
+    }
+
+    #[test]
+    fn linear_file_writes_preserve_unaffected_aliases_and_fork_invalidates_private_copies() {
+        use trames_memory::CpuMemory;
+        let mut v = Vfs::default();
+        let fd = v.memfd_create(b"linear-alias", 0).unwrap();
+        v.truncate_fd(fd, 4 * PAGE_SIZE).unwrap();
+        let mut m = Memory::unprojected(1 << 26);
+        for (address, offset, shared) in [
+            (0x10000, 0, true),
+            (0x20000, PAGE_SIZE, true),
+            (0x30000, PAGE_SIZE, false),
+        ] {
+            let first = v
+                .mapping_pages(fd, offset, PAGE_SIZE, shared, true)
+                .unwrap()
+                .pop()
+                .unwrap();
+            m.map_linear(
+                address,
+                PAGE_SIZE * 3,
+                first,
+                shared,
+                Permissions::RW,
+                false,
+            )
+            .unwrap();
+        }
+        let mut t = m.task_memory().unwrap();
+        for (address, byte) in [(0x10000, 41), (0x12000, 42), (0x22000, 43)] {
+            t.write_array(address, [byte]).unwrap();
+        }
+        assert_eq!(t.read_array::<1>(0x21000), Ok([42]));
+        assert_eq!(t.read_array::<1>(0x31000), Ok([42]));
+        t.write_array(0x31000, [51]).unwrap();
+        t.write_array(0x32000, [52]).unwrap();
+        drop(t);
+        m.publish_joined().unwrap();
+        assert_eq!(v.pread(fd, 1, PAGE_SIZE * 2).unwrap(), [42]);
+        let mut child = m.try_fork().unwrap();
+        // Evicting the underlying file page changes the shared loan only.
+        // The child's private copy has no active CPU to register it again.
+        let generation = m.task_memory().unwrap().mm().hardware_generation();
+        let source = v
+            .mapping_pages(fd, PAGE_SIZE * 3, PAGE_SIZE, true, true)
+            .unwrap()
+            .pop()
+            .unwrap();
+        source
+            .mapping_events()
+            .unwrap()
+            .1
+            .notify_range(PAGE_SIZE * 3..PAGE_SIZE * 4);
+        child.reclaim_unused();
+        let task = m.task_memory().unwrap();
+        assert_eq!(
+            task.mm()
+                .hardware_mapping_changes(generation)
+                .unwrap()
+                .collect::<Vec<_>>(),
+            [0x22000]
+        );
+        assert_eq!(task.read_array::<1>(0x22000), Ok([43]));
+        drop(task);
+        let before = m.task_memory().unwrap().mm().hardware_generation();
+        v.truncate_fd(fd, 5 * PAGE_SIZE).unwrap();
+        let t = m.task_memory().unwrap();
+        assert_eq!(
+            t.mm().hardware_generation(),
+            before,
+            "no reached page was replaced"
+        );
+        drop(t);
+        v.truncate_fd(fd, 3 * PAGE_SIZE).unwrap();
+        let t = m.task_memory().unwrap();
+        assert_eq!(
+            t.mm()
+                .hardware_mapping_changes(before)
+                .unwrap()
+                .collect::<Vec<_>>(),
+            [0x22000, 0x32000]
+        );
+        assert_eq!(t.read_array::<1>(0x31000), Ok([51]));
+        assert_eq!(t.read_array::<1>(0x10000), Ok([41]));
+        assert_eq!(t.read_array::<1>(0x22000), Err(MemoryError::Bus(0x22000)));
+        drop(t);
+        let charged = child.resident_bytes();
+        child.reclaim_unused();
+        assert!(child.resident_bytes() < charged);
+        v.truncate_fd(fd, 4 * PAGE_SIZE).unwrap();
+        let mut c = child.task_memory().unwrap();
+        assert_eq!(c.read_array::<1>(0x32000), Ok([0]));
+        assert_eq!(c.read_array::<1>(0x31000), Ok([51]));
+        c.write_array(0x31000, [81]).unwrap();
+        drop(c);
+        child.publish_joined().unwrap();
+        let parent = m.task_memory().unwrap();
+        assert_eq!(parent.read_array::<1>(0x31000), Ok([51]));
+        assert_eq!(parent.read_array::<1>(0x32000), Ok([0]));
+        assert_eq!(v.pread(fd, 1, PAGE_SIZE * 2).unwrap(), [42]);
     }
 
     #[test]

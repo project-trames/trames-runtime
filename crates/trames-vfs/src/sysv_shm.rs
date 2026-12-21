@@ -4,7 +4,7 @@
 use super::sysv_ipc::Directory;
 use super::*;
 use crate::sysv_ipc::{now, Permissions};
-use trames_memory::{MemoryError, PageBacking, SegmentAttachment, SharedAnonymousPages, PAGE_SIZE};
+use trames_memory::{PageBacking, SegmentAttachment, SharedAnonymousPages, PAGE_SIZE};
 use trames_shared::state::Catalog;
 
 pub(super) const MAX_SEGMENTS: u64 = 4096;
@@ -51,10 +51,11 @@ impl Attachment {
     pub fn size(&self) -> u64 {
         self.segment.size
     }
-    pub fn pages(&self) -> Vec<Arc<dyn PageBacking>> {
+    pub fn first_page(&self) -> Arc<dyn PageBacking> {
         self.segment
             .pages
-            .mapping(self.size().div_ceil(PAGE_SIZE) as usize)
+            .first(self.size().div_ceil(PAGE_SIZE))
+            .expect("non-empty segment")
     }
     /// Publish once, after the mm has accepted the mapping. Dropping a pending
     /// attach releases its pin without changing the guest-visible timestamps.
@@ -96,16 +97,6 @@ impl SegmentAttachment for Attachment {
             pid: pid.into(),
             active: true,
         })
-    }
-    fn page(&self, offset: u64) -> core::result::Result<Arc<dyn PageBacking>, MemoryError> {
-        let index = offset / PAGE_SIZE;
-        if index >= self.size().div_ceil(PAGE_SIZE) {
-            return Err(MemoryError::InvalidRange);
-        }
-        self.segment
-            .pages
-            .page(index as usize)
-            .ok_or(MemoryError::InvalidRange)
     }
 }
 impl Drop for Attachment {
@@ -328,20 +319,23 @@ mod tests {
         f.shm_control(id, 0, None).unwrap();
         assert_eq!(f.shm_get(52, 0, 0, 9), Err(Errno(2)));
         let new = f.shm_get(52, 4096, 0o1600, 9).unwrap();
-        let pages = pending.pages();
+        let pages = pending.first_page().pages(pending.size()).unwrap();
         assert_eq!(pages.len(), 2);
         let active = pending.commit();
         let inherited = active.fork(10);
         let late = f.shm_attach(id, 4, 11).unwrap();
-        assert!(Arc::ptr_eq(&late.pages()[1], &pages[1]));
+        assert!(Arc::ptr_eq(
+            &late.first_page().next_page(1).unwrap(),
+            &pages[1]
+        ));
         let late = late.commit();
         let count = || {
             let stat = f.shm_control(id, 2, None).unwrap().1;
             u64::from_le_bytes(stat[88..96].try_into().unwrap())
         };
         assert_eq!(count(), 3);
-        let a = active.page(4096).unwrap();
-        let b = late.page(4096).unwrap();
+        let a = active.first_page().next_page(1).unwrap();
+        let b = late.first_page().next_page(1).unwrap();
         assert!(Arc::ptr_eq(&a, &b));
         f.shm_control(id, 0, None).unwrap();
         drop((active, inherited));

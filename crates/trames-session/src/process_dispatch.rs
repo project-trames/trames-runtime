@@ -297,7 +297,7 @@ impl Dispatch {
                 direct: trames_linux::DirectSyscalls::new(p.linux.vfs.direct_descriptors())
                     .with_guest_shutdown(self.shutdown.clone())
                     .with_statistics(self.statistics.clone())
-                    .with_aio(p.linux.aio.clone(), p.linux.vfs.native_events())
+                    .with_task_aio(&p.linux)
                     .with_task_signal(p.signals.io.clone())
                     .with_local_identity([
                         p.tgid,
@@ -450,9 +450,6 @@ pub(super) fn attach_tasks<C: Cpu>(
                 }
             }
         }
-        if !p.memory.admit_parallel_layouts() {
-            return None;
-        }
         let mut view = if let Some(&index) = published.get(&identity) {
             // CLONE_VM installs the same original mm. Software engines
             // alone may also reuse an admitted translation generation.
@@ -468,7 +465,17 @@ pub(super) fn attach_tasks<C: Cpu>(
             published.insert(identity, views.len());
             view
         } else {
+            // Hardware initialization admits the actual mm once, even
+            // for CLONE_VM cohorts. A layout conflict remains a wait.
+            if C::Access::SOFTWARE && !p.memory.admit_parallel_layouts() {
+                return None;
+            }
             if let Err(error) = C::initialize_mm(&mut p.memory) {
+                if matches!(error, trames_memory::MemoryError::BackingIo(11))
+                    && !p.memory.parallel_layout_waits().is_empty()
+                {
+                    return None;
+                }
                 *backend_error = Some(error.to_string());
                 return None;
             }

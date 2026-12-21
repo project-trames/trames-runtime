@@ -34,22 +34,33 @@ mod retire;
 #[path = "aio/submit_tests.rs"]
 mod submit_tests;
 use alloc::{collections::BTreeMap, collections::VecDeque};
-use trames_shared::sync::Mutex;
+use trames_shared::sync::{ControlMutex, Mutex};
 
 #[derive(Clone, Default)]
 pub struct Aio(Arc<Registry>);
+#[derive(Clone)]
+struct System {
+    limits: trames_vfs::AioLimits,
+    cpus: usize,
+}
 struct Registry {
-    contexts: Mutex<BTreeMap<u32, Arc<Context>>>,
-    retiring: Mutex<Vec<Weak<Context>>>,
-    closed: core::sync::atomic::AtomicBool,
+    system: trames_shared::Published<System>,
+    contexts: ControlMutex<Contexts>,
     close_key: u64,
+}
+// Registry membership and close are one transaction. A reserved slot is
+// invisible to lookup while its owner installs the VMA outside the index.
+#[derive(Default)]
+struct Contexts {
+    live: BTreeMap<u32, Option<Arc<Context>>>,
+    retiring: Vec<Weak<Context>>,
+    closed: bool,
 }
 impl Default for Registry {
     fn default() -> Self {
         Self {
-            contexts: Mutex::default(),
-            retiring: Mutex::default(),
-            closed: false.into(),
+            contexts: Default::default(),
+            system: Default::default(),
             close_key: trames_memory::new_backing_identity(),
         }
     }
@@ -138,15 +149,19 @@ impl RetainedAio {
 struct Context {
     slot: u32,
     mapping: Arc<mapping::Mapping>,
-    ring: Vec<Arc<trames_memory::SharedPage>>,
-    mappings: Vec<Arc<dyn trames_memory::PageBacking>>,
+    ring: Arc<trames_memory::SharedQueue>,
     slots: u32,
-    state: Mutex<State>,
+    // Only synchronous queue bookkeeping is shared between submitters,
+    // completion callbacks and reapers. User copies and all waits use
+    // the individual retained call, without holding this guard.
+    state: ControlMutex<State>,
     readiness: Arc<trames_vfs::Readiness>,
     mapping_close: trames_shared::Published<Arc<FileResult>>,
+    withdrawal: trames_shared::Published<Arc<trames_memory::PageWait>>,
 }
 struct State {
     capacity: usize,
+    reservation: Option<trames_vfs::AioReservation>,
     dead: bool,
     active: Active,
     tail: u32,
@@ -336,7 +351,18 @@ impl Context {
 }
 impl Aio {
     pub fn fork(&self) -> Self {
-        Self::default()
+        let child = Self::default();
+        if let Some(system) = self.0.system.get() {
+            let _ = child.0.system.set(system.clone());
+        }
+        child
+    }
+
+    fn system(&self) -> &System {
+        self.0.system.get_or_publish(|| System {
+            limits: Default::default(),
+            cpus: 1,
+        })
     }
 
     #[cfg(test)]
@@ -353,30 +379,39 @@ impl Aio {
             .contexts
             .lock()
             .unwrap()
+            .live
             .get(&slot)
-            .cloned()
+            .and_then(Clone::clone)
             .ok_or(Errno(22))?;
         if context.mapping.address() != id {
             return Err(Errno(22));
         }
         Ok(context)
     }
-    fn setup_count(count: u32) -> Result<(), Errno> {
+    // The Linux request budget counts the user value. The physical ring
+    // additionally accommodates per-CPU batching, a header and two entries.
+    fn setup_count(&self, count: u32) -> Result<usize, Errno> {
         if count == 0 {
             return Err(Errno(22));
         }
-        if count > 65536 {
+        let system = self.system();
+        let events = (count as usize)
+            .max(system.cpus.saturating_mul(4))
+            .saturating_mul(2);
+        if events > 0x1000_0000 / 32 {
+            return Err(Errno(22));
+        }
+        if u64::from(count) > system.limits.maximum() {
             return Err(Errno(11));
         }
-        Ok(())
+        Ok(((events + 3) * 32).div_ceil(4096))
     }
     #[cfg(test)]
     fn setup(&self, a: [u64; 6], memory: &mut trames_memory::Memory) -> Result<u64, Errno> {
         if u64::from_le_bytes(memory.read_array(a[1]).map_err(|_| Errno(14))?) != 0 {
             return Err(Errno(22));
         }
-        Self::setup_count(a[0] as u32)?;
-        let mut allocation = self.allocate(a[0] as u32, a[1], memory)?;
+        let mut allocation = self.allocate(a[0] as u32, a[1], memory)?.ok_or(Errno(12))?;
         if allocation.copy.progress(memory).is_err() {
             allocation.cancel(memory)?;
             return Err(Errno(14));
@@ -389,29 +424,32 @@ impl Aio {
         count: u32,
         output: u64,
         memory: &mut trames_memory::Memory,
-    ) -> Result<setup::Allocation, Errno> {
+    ) -> Result<Option<setup::Allocation>, Errno> {
+        // Original mm custody serializes setup, remap and destruction. Do not
+        // hold the context index over ring page allocation or user copyout.
+        let pages = self.setup_count(count)?;
+        let length = (pages * 4096) as u64;
+        let upper = memory.va_limit().saturating_sub(0x400_0000);
+        let id = memory
+            .find_free(0x7fff_fc00_0000.min(upper).max(0x10000), length)
+            .or_else(|| memory.find_free(0x10000, length))
+            .ok_or(Errno(12))?;
+        let reservation = self.system().limits.reserve(count)?;
+        let ring = trames_memory::SharedQueue::new(pages);
         let mut contexts = self.0.contexts.lock().unwrap();
-        if self.0.closed.load(core::sync::atomic::Ordering::Relaxed) {
+        if contexts.closed {
             return Err(Errno(22));
         }
-        let slot = (0..128)
-            .find(|id| !contexts.contains_key(id))
-            .ok_or(Errno(11))?;
-        // The header occupies one event; a spare slot distinguishes full and empty.
-        let pages = ((count as usize + 2) * 32).div_ceil(4096);
-        let length = (pages * 4096) as u64;
-        let id = memory
-            .find_free(0x7fff_fc00_0000.min(memory.va_limit() - 0x400_0000), length)
-            .ok_or(Errno(12))?;
-        let backing = trames_memory::SharedAnonymousPages::fixed_mapping(pages);
-        let ring: Vec<_> = backing.iter().map(|b| b.shared_page().unwrap()).collect();
-        let slots = (length / 32 - 1) as u32;
-        for (i, word) in [slot, slots, 0, 0, 0xa10a10a1, 1, 0, 32]
-            .into_iter()
-            .enumerate()
-        {
-            ring[0].copy_write(i * 4, &word.to_le_bytes());
+        let mut slot = 0u32;
+        for &used in contexts.live.keys() {
+            if used != slot {
+                break;
+            }
+            slot = slot.checked_add(1).ok_or(Errno(11))?;
         }
+        contexts.live.insert(slot, None);
+        drop(contexts);
+        let slots = (length / 32 - 1) as u32;
         let context = Arc::new_cyclic(|context| {
             let mapping = mapping::Mapping::new(
                 memory.proc_address_space().unwrap(),
@@ -419,14 +457,21 @@ impl Aio {
                 length,
                 context.clone(),
             );
+            let ring = ring.bind(mapping.clone());
+            for (i, word) in [slot, slots, 0, 0, 0xa10a10a1, 1, 0, 32]
+                .into_iter()
+                .enumerate()
+            {
+                ring[0].copy_write(i * 4, &word.to_le_bytes());
+            }
             Context {
                 slot,
-                mappings: mapping.pages(&backing),
                 mapping,
                 ring,
                 slots,
-                state: Mutex::new(State {
-                    capacity: count as usize,
+                state: ControlMutex::new(State {
+                    capacity: (slots - 1) as usize,
+                    reservation: Some(reservation),
                     dead: false,
                     active: Active::default(),
                     tail: 0,
@@ -438,28 +483,83 @@ impl Aio {
                 }),
                 readiness: Arc::default(),
                 mapping_close: Default::default(),
+                withdrawal: Default::default(),
             }
         });
-        memory
-            .map_backed(
+        let install = |mm: &mut trames_memory::Memory| {
+            mm.map_linear(
                 id,
-                context.mappings.clone(),
+                length,
+                context.ring.page(0),
                 true,
                 trames_memory::Permissions::RW,
                 false,
             )
-            .map_err(Linux::memory_errno)?;
+        };
+        let installed = if memory.tasks_idle() {
+            Some(install(memory))
+        } else {
+            memory.insert_sparse_live(id, length, install)
+        };
+        if !matches!(installed, Some(Ok(()))) {
+            self.0.contexts.lock().unwrap().live.remove(&slot);
+            return installed
+                .transpose()
+                .map(|_| None)
+                .map_err(Linux::memory_errno);
+        }
         let mapping = memory.mapping_cleanup_lease(context.mapping.clone());
         let allocation = setup::Allocation::new(self.clone(), context.clone(), mapping, output, id);
-        contexts.insert(slot, context);
+        {
+            let mut contexts = self.0.contexts.lock().unwrap();
+            // A racing final close drains reservations too. The original
+            // allocation then owns rollback and cannot resurrect the slot.
+            let entry = contexts.live.get_mut(&slot).ok_or(Errno(22))?;
+            *entry = Some(context);
+        }
         memory.retain_mm_close_resource(
             self.0.close_key,
             Arc::new(retire::FinalClose::new(self.clone())),
         );
-        Ok(allocation)
+        Ok(Some(allocation))
+    }
+
+    // Setup rollback and io_destroy compete for the same one-shot unmap.
+    // A reused numeric slot belongs to its new context, even while old
+    // completions still hold the original ring.
+    fn kill(&self, context: &Arc<Context>) -> bool {
+        {
+            let mut state = context.state.lock().unwrap();
+            if state.dead {
+                return false;
+            }
+            state.dead = true;
+            state.reservation.take();
+        }
+        let mut contexts = self.0.contexts.lock().unwrap();
+        if contexts
+            .live
+            .get(&context.slot)
+            .and_then(Option::as_ref)
+            .is_some_and(|current| Arc::ptr_eq(current, context))
+        {
+            contexts.retiring.retain(|entry| entry.strong_count() != 0);
+            contexts.retiring.push(Arc::downgrade(context));
+            contexts.live.remove(&context.slot);
+        }
+        drop(contexts);
+        context.notify();
+        true
     }
 }
 impl DirectSyscalls {
+    pub fn with_task_aio(self, linux: &Linux) -> Self {
+        linux.aio.0.system.get_or_publish(|| System {
+            limits: linux.vfs.aio_limits(),
+            cpus: linux.vfs.possible_cpus(),
+        });
+        self.with_aio(linux.aio.clone(), linux.vfs.native_events())
+    }
     pub fn with_aio(mut self, aio: Aio, events: trames_vfs::NativeEvents) -> Self {
         self.aio = Some((aio, events));
         self
@@ -709,27 +809,9 @@ impl DirectSyscalls {
                         file::FileBoundary::Aio(call),
                     )));
                 };
-                {
-                    let mut state = context.state.lock().unwrap();
-                    if state.dead {
-                        return Err(Errno(22));
-                    }
-                    state.dead = true;
+                if !aio.kill(&context) {
+                    return Err(Errno(22));
                 }
-                let mut contexts = aio.0.contexts.lock().unwrap();
-                if contexts
-                    .get(&context.slot)
-                    .is_some_and(|current| Arc::ptr_eq(current, &context))
-                {
-                    aio.0
-                        .retiring
-                        .lock()
-                        .unwrap()
-                        .push(Arc::downgrade(&context));
-                    contexts.remove(&context.slot);
-                }
-                drop(contexts);
-                context.notify();
                 let _ = mm.unmap(context.mapping.address(), context.mapping.length);
                 call.destroyed = true;
             }
@@ -744,6 +826,9 @@ impl DirectSyscalls {
             if number == 1 {
                 if let Some(close) = context.mapping_close.get() {
                     subscriptions.push(close.subscribe(&signal));
+                }
+                if let Some(wait) = context.withdrawal.get() {
+                    subscriptions.extend(wait.subscribe_changes(&signal));
                 }
             }
             let deadline = if matches!(number, 4 | 292) {
@@ -1118,6 +1203,7 @@ impl DirectSyscalls {
                         .mapping_close
                         .get()
                         .is_none_or(|close| close.ready())
+                    && context.withdrawal.get().is_none_or(|wait| wait.ready())
                 {
                     return Ok(IoAttempt::Complete(Ok(0)));
                 }
@@ -1417,11 +1503,11 @@ mod tests {
         else {
             panic!("setup input waits without a context or VMA allocation")
         };
-        assert!(aio.0.contexts.lock().unwrap().is_empty());
+        assert!(aio.0.contexts.lock().unwrap().live.is_empty());
         memory.write_array(0x2ffc, 7u32.to_le_bytes()).unwrap();
         page.finish();
         assert_eq!(value(direct.resume(wait, &mut memory)), Ok(0));
-        assert_eq!(aio.0.contexts.lock().unwrap().len(), 1);
+        assert_eq!(aio.0.contexts.lock().unwrap().live.len(), 1);
         assert!(aio
             .context(memory.read_u64(0x2ffc).unwrap(), &memory)
             .is_ok());

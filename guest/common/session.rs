@@ -1041,11 +1041,28 @@ extern "C" fn start_session() -> ! {
                     finish(0xbad8)
                 });
             }
-            (
-                status,
-                output.capture.stdout.snapshot(),
-                output.capture.stderr.snapshot(),
-            )
+            let stdout = output.capture.stdout.snapshot();
+            // Test-only trailer, emitted after the workload. Never repurpose
+            // the monitor's write, TLB, or exit-probe counters.
+            #[cfg(session_file_probe)]
+            let stdout = {
+                let mut bytes = stdout;
+                bytes.extend_from_slice(b"TRMMAP02");
+                for count in [
+                    session
+                        .metrics
+                        .vm_checkpoint_calls
+                        .iter()
+                        .copied()
+                        .sum::<u64>(),
+                    session.metrics.vm_checkpoint_groups,
+                    session.metrics.vm_local_syscalls,
+                ] {
+                    bytes.extend_from_slice(&count.to_le_bytes());
+                }
+                bytes
+            };
+            (status, stdout, output.capture.stderr.snapshot())
         })
         .unwrap();
     let (code, stdout, stderr) = status;

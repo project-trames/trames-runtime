@@ -29,6 +29,9 @@ macro_rules! contract_cpu {
             const FEATURES: <$abi as ExecutionArchitecture>::Features = $features;
             const FEATURE_NAMES: &'static str = "contract fixture";
             const EXACT_INSTRUCTIONS: bool = false;
+            fn initialize_mm(memory: &mut Memory) -> Result<(), MemoryError> {
+                memory.prepare_hardware()
+            }
             fn new(pc: u64, sp: u64) -> Self {
                 Self {
                     state: <$abi>::initial_state(pc, sp),

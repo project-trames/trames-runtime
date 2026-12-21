@@ -132,6 +132,11 @@ enum PhysicalOwner {
     Range(Arc<Resident>),
     Slot(usize, Arc<Charge>),
     File(usize, Arc<Charge>, Arc<dyn PageBacking>, FileAccess),
+    Mapped(
+        Arc<Page>,
+        FileAccess,
+        Option<Arc<crate::writeback::FileWrite>>,
+    ),
 }
 #[derive(Clone, Copy)]
 pub(super) enum FileAccess {
@@ -331,20 +336,38 @@ impl Physical {
     pub(super) fn charge(&self) -> &Arc<Charge> {
         match &self.owner {
             PhysicalOwner::Range(page) => &page.charge,
+            PhysicalOwner::Mapped(page, ..) => &page.charge,
             PhysicalOwner::Slot(_, charge) | PhysicalOwner::File(_, charge, ..) => charge,
         }
     }
     pub(super) fn slot(&self) -> usize {
         match &self.owner {
-            PhysicalOwner::Range(_) => usize::MAX,
+            PhysicalOwner::Range(_) | PhysicalOwner::Mapped(..) => usize::MAX,
             PhysicalOwner::Slot(n, _) | PhysicalOwner::File(n, ..) => *n,
         }
     }
     pub(super) fn provider(&self) -> Option<(&Arc<Charge>, &dyn PageBacking, FileAccess)> {
         match &self.owner {
+            PhysicalOwner::Mapped(page, access, _) => {
+                Some((&page.charge, &*page.backing.as_ref()?.object, *access))
+            }
             PhysicalOwner::File(_, charge, provider, access) => {
                 Some((charge, &**provider, *access))
             }
+            _ => None,
+        }
+    }
+    // Only explicit file bindings have a slot in the joined journal.
+    // Linear mappings publish through their physical owner instead.
+    pub(super) fn file_slot(&self) -> Option<(usize, &Arc<Charge>, FileAccess)> {
+        match &self.owner {
+            PhysicalOwner::File(slot, charge, _, access) => Some((*slot, charge, *access)),
+            _ => None,
+        }
+    }
+    pub(super) fn direct_write(&self) -> Option<&Arc<crate::writeback::FileWrite>> {
+        match &self.owner {
+            PhysicalOwner::Mapped(_, FileAccess::Shared, link) => link.as_ref(),
             _ => None,
         }
     }
@@ -357,6 +380,7 @@ impl Physical {
             && !matches!(
                 self.owner,
                 PhysicalOwner::File(_, _, _, FileAccess::Denied | FileAccess::Borrowed)
+                    | PhysicalOwner::Mapped(_, FileAccess::Denied | FileAccess::Borrowed, _)
             )
             && self.charge().write_ready()
             && !self.awaiting_fork()
@@ -365,12 +389,24 @@ impl Physical {
         matches!(
             self.owner,
             PhysicalOwner::File(_, _, _, FileAccess::Borrowed)
+                | PhysicalOwner::Mapped(_, FileAccess::Borrowed, _)
         )
     }
     // The caller excludes installations and user readers of an old
     // physical mapping. Validate the source again under this custody. A
     // reader may have released its permit while a different fork won.
     pub(super) fn split_file(&mut self, mm: &Mm) -> Result<(), MemoryError> {
+        if let PhysicalOwner::Mapped(page, FileAccess::Borrowed, _) = &self.owner {
+            let resident = mm
+                .mappings
+                .load()
+                .and_then(|index| index.lookup(self.base))
+                .and_then(|range| range.template.store.lookup(self.base))
+                .ok_or(MemoryError::InvalidRange)?;
+            self.bytes = resident.detach_file(page, &self.bytes)?;
+            self.owner = PhysicalOwner::Range(resident);
+            return Ok(());
+        }
         let PhysicalOwner::File(slot, charge, _, mode) = &mut self.owner else {
             return Err(MemoryError::InvalidRange);
         };
@@ -406,7 +442,11 @@ impl Physical {
         *mode = FileAccess::Private;
         Ok(())
     }
-    pub(super) fn split_range(&self, bytes: Arc<SharedPage>, withdraw: impl FnOnce()) {
+    pub(super) fn split_range(
+        &self,
+        bytes: Arc<SharedPage>,
+        withdraw: impl FnOnce(),
+    ) -> Result<(), MemoryError> {
         let PhysicalOwner::Range(resident) = &self.owner else {
             unreachable!()
         };
@@ -453,6 +493,115 @@ impl Physical {
             owner: PhysicalOwner::Range(resident),
         }
     }
+    // A read fault never pays for a write link or detaches a private
+    // mapping. A retained writer can find its original link without
+    // allocating a descriptor or turning a read into a write.
+    fn file_page(
+        mm: &Mm,
+        base: u64,
+        range: &Range,
+        page: Arc<Page>,
+        bytes: Arc<SharedPage>,
+        access: Option<Access>,
+    ) -> Result<Self, MemoryError> {
+        let backing = page.backing.as_ref().ok_or(MemoryError::InvalidRange)?;
+        let permissions = range.template.page.permissions;
+        let writing = backing.shared
+            && permissions.write
+            && match access {
+                Some(kind) => kind == Access::Write,
+                // Revalidating a resident page must not confer write access to
+                // the read-only data pages of a writable control mapping.
+                None => backing.object.write_fault(base).is_none(),
+            };
+        let mut writer = None;
+        let policy = if writing {
+            let canonical = match backing.object.write_tracking() {
+                WriteTracking::Ram => true,
+                WriteTracking::Allocation(_) => !permissions.execute,
+                _ => false,
+            };
+            if !canonical {
+                writer = backing.writer(mm, &bytes, access.is_some())?;
+            }
+            if canonical || writer.is_some() {
+                FileAccess::Shared
+            } else {
+                FileAccess::Denied
+            }
+        } else if !backing.shared && permissions.write {
+            FileAccess::Borrowed
+        } else {
+            FileAccess::Denied
+        };
+        Ok(Self {
+            base,
+            permissions,
+            code_revision: range.template.page.instruction_revision,
+            bytes,
+            owner: PhysicalOwner::Mapped(page, policy, writer),
+            fork_shared: false,
+            can_split: false,
+        })
+    }
+
+    pub(super) fn file_resident(mm: &Mm, base: u64, range: &Range) -> Option<Self> {
+        let resident = range.template.store.lookup(base)?;
+        let page = resident.descriptor()?;
+        let backing = page.backing.as_ref()?;
+        if page.mapping != range.template.page.mapping {
+            return None;
+        }
+        if backing.private_copy {
+            return backing
+                .private_current()
+                .then(|| Self::new(base, range, resident, None));
+        }
+        backing.object.check(base).ok()?;
+        let bytes = backing.object.shared_page()?;
+        Self::file_page(mm, base, range, page, bytes, None).ok()
+    }
+
+    fn file_fault(mm: &Mm, base: u64, range: &Range, access: Access) -> Result<Self, MemoryError> {
+        let template = &range.template;
+        let store = &template.store;
+        let (resident, page) = store.file_owner(base, &template.page)?;
+        let backing = page.backing.as_ref().ok_or(MemoryError::InvalidRange)?;
+        if access == Access::Write && !backing.shared {
+            backing.take_copy_error()?;
+        }
+        if backing.private_current() {
+            return Ok(Self::new(base, range, resident, Some(access)));
+        }
+        let provider = &backing.object;
+        provider.check(base)?;
+        if access == Access::Write && backing.shared {
+            if let Some(error) = provider.write_fault(base) {
+                return Err(error);
+            }
+        }
+        let bytes = if let Some(bytes) = provider.shared_page() {
+            bytes
+        } else {
+            let source = provider
+                .page_source()
+                .ok_or_else(|| mm.demand(base, page.mapping))?;
+            if provider.charge_reads() {
+                page.charge.check_available()?;
+            }
+            if source.requires_io() {
+                page.charge.major_fault();
+            }
+            let bytes = source.load()?;
+            provider.check(base)?;
+            bytes
+        };
+        if template.page.permissions.execute {
+            provider.watch_instruction_epoch(&mm.ic_epoch);
+        }
+        Self::file_page(mm, base, range, page, bytes, Some(access))
+    }
+
     // Only return an already published page. Never instantiate a native
     // extent, trigger a provider or allocate a descriptor for speculation.
     pub(super) fn existing(base: u64, range: &Range) -> Option<Self> {
@@ -528,13 +677,61 @@ impl Resident {
     // A complete mm cohort and exclusive mapping custody exclude competing
     // access. Keep the old COW share until even dormant PTEs are revoked:
     // the last sibling can reuse the physical bytes as soon as we drop it.
-    pub(super) fn split(&self, bytes: Arc<SharedPage>, withdraw: impl FnOnce()) {
-        let old = self.owner.replace(Owner::Private(bytes));
+    pub(super) fn split(
+        &self,
+        bytes: Arc<SharedPage>,
+        withdraw: impl FnOnce(),
+    ) -> Result<(), MemoryError> {
+        let next = if let Some(page) = self.descriptor().filter(|p| p.backing.is_some()) {
+            let mut copy = (*page).clone();
+            copy.bytes = crate::fork::try_arc(PageBytes::Concurrent(bytes))?;
+            Owner::Described(crate::fork::try_arc(copy)?)
+        } else {
+            Owner::Private(bytes)
+        };
+        let old = self.owner.replace(next);
         withdraw();
         drop(old);
+        Ok(())
     }
 
-    #[cfg(test)]
+    // Called with exclusive custody of this mapping, including a joined
+    // fault. Keep the file identity for later EOF invalidation and fork.
+    fn detach_file(
+        &self,
+        page: &Arc<Page>,
+        bytes: &Arc<SharedPage>,
+    ) -> Result<Arc<SharedPage>, MemoryError> {
+        let current = self.descriptor().ok_or(MemoryError::InvalidRange)?;
+        if !Arc::ptr_eq(page, &current) {
+            return current
+                .bytes
+                .shared()
+                .filter(|_| {
+                    current
+                        .backing
+                        .as_ref()
+                        .is_some_and(|b| b.private_current())
+                })
+                .cloned()
+                .ok_or(MemoryError::InvalidRange);
+        }
+        let mut replacement = self.charge.prepare_fork_storage(|| {
+            let mut copy = (**page).clone();
+            let storage = crate::fork::try_arc(SharedPage::new(bytes.snapshot()))?;
+            copy.bytes = crate::fork::try_arc(PageBytes::Concurrent(storage))?;
+            crate::fork::try_arc(copy)
+        })?;
+        let copy = Arc::get_mut(&mut replacement).expect("unpublished COW");
+        copy.backing
+            .as_mut()
+            .expect("private file")
+            .detached_copy(&self.charge);
+        let storage = copy.bytes.shared().unwrap().clone();
+        drop(self.owner.replace(Owner::Described(replacement)));
+        Ok(storage)
+    }
+
     pub(super) fn descriptor(&self) -> Option<Arc<Page>> {
         self.owner.with(|owner| match owner {
             Owner::Described(page) => Some(page.clone()),
@@ -707,6 +904,58 @@ impl Store {
         };
         ((index ^ (index >> 6)) as usize) & 63
     }
+    // The shard is the one owner of a reached file page. Resolve the
+    // provider outside it. A losing fault uses the winner's charge and
+    // storage, even across a truncate followed by a fresh extension.
+    pub(super) fn file_owner(
+        &self,
+        base: u64,
+        template: &Page,
+    ) -> Result<(Arc<Resident>, Arc<Page>), MemoryError> {
+        loop {
+            let before = self.lookup(base);
+            let old = before.as_ref().and_then(|r| r.descriptor());
+            if let Some(page) = &old {
+                let backing = page.backing.as_ref().ok_or(MemoryError::InvalidRange)?;
+                if page.mapping == template.mapping
+                    && (!backing.private_copy || backing.private_current())
+                {
+                    return Ok((before.unwrap(), page.clone()));
+                }
+            }
+            if let Some(actor) = CgroupMemoryTarget::pressure_task() {
+                actor.admit_provider()?;
+            }
+            let mut page = template.clone();
+            page.backing.as_mut().unwrap().try_resolve(base)?;
+            page.charge = if let Some(old) = old.as_ref().filter(|p| p.mapping == template.mapping)
+            {
+                old.access_charge().into_owned()
+            } else {
+                Charge::try_new(&self.account)?
+            };
+            page.register_backing();
+            let page = crate::fork::try_arc(page)?;
+            let candidate = crate::fork::try_arc(Resident {
+                owner: Owner::Described(page.clone()).into(),
+                charge: page.charge.clone(),
+            })?;
+            let won = self.shard(base).edit(|s| {
+                let same = match (s.pages.get(&base), &before) {
+                    (Some(current), Some(prior)) => Arc::ptr_eq(current, prior),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if same {
+                    s.pages.insert(base, candidate.clone());
+                }
+                same
+            });
+            if won {
+                return Ok((candidate, page));
+            }
+        }
+    }
     pub fn get(&self, base: u64) -> Arc<Resident> {
         self.get_or_create(base, || Arc::new(SharedPage::zero()))
     }
@@ -788,6 +1037,14 @@ impl Store {
         let resident = crate::fork::try_arc(Resident {
             charge,
             owner: Owner::Forked(bytes).into(),
+        })?;
+        self.install(base, resident);
+        Ok(())
+    }
+    pub(super) fn inherit_file(&self, base: u64, page: Page) -> Result<(), MemoryError> {
+        let resident = crate::fork::try_arc(Resident {
+            charge: page.charge.clone(),
+            owner: Owner::Described(crate::fork::try_arc(page)?).into(),
         })?;
         self.install(base, resident);
         Ok(())
@@ -1188,7 +1445,26 @@ impl Template {
             // the exact same instruction identity.
             && (!self.page.permissions.execute || self.page.instruction_revision == other.page.instruction_revision)
             && Arc::ptr_eq(&self.store, &other.store)
+            && match (&self.page.backing, &other.page.backing) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.same_origin(b),
+                _ => false,
+            }
     }
+}
+
+// A linear provider owns the sync and close authority for its extent.
+// Capture the original open resource once, including across VMA splits,
+// without allocating or first-touching unmapped file pages.
+pub(super) fn shared_sources(
+    ranges: &Index<Range>,
+    start: u64,
+    end: u64,
+) -> impl Iterator<Item = &Arc<dyn PageBacking>> {
+    spans(ranges, start, end).filter_map(|(_, r)| {
+        let backing = r.template.page.backing.as_ref()?;
+        backing.shared.then_some(&backing.object)
+    })
 }
 
 pub(super) fn spans(
@@ -1261,6 +1537,7 @@ pub(super) struct Mappings {
     // Software actors can subscribe to the same code changes. An mm
     // running without a software cache needs no observer.
     pub(super) code: Option<Arc<core::sync::atomic::AtomicU64>>,
+    pub(super) hardware: bool,
     roots: SingleWriter<Roots>,
 }
 /// A sparse page owns a physical reference. An explicit slot is only
@@ -1280,14 +1557,37 @@ impl crate::RootRead<'_> {
         if let Some(&slot) = index.pages.get(&base) {
             return Ok(Some(FaultPage::Explicit(slot, index)));
         }
-        index.resolve_sparse(self.mm(), address, access, |range, base| {
-            FaultPage::Sparse(Physical::new(
-                base,
-                range,
-                range.template.store.get(base),
-                access,
-            ))
-        })
+        let mm = self.mm();
+        let Some(range) = index.checked_range(mm, address, access)? else {
+            return Ok(None);
+        };
+        if let Some(backing) = &range.template.page.backing {
+            if index.hardware {
+                let layout = backing.object.layout().zip(backing.object.mapping_events());
+                if layout.is_some() || backing.object.fixed_storage() {
+                    let Some(access) = access else {
+                        return Ok(Physical::file_resident(mm, base, &range).map(FaultPage::Sparse));
+                    };
+                    if let Some((layout, (_, events))) = layout {
+                        mm.file_mappings
+                            .admit(mm, &layout, events, base, backing.file_offset(base), false)
+                            .map_err(|e| e.at_access(address))?;
+                    }
+                    return Physical::file_fault(mm, base, &range, access)
+                        .map(|p| Some(FaultPage::Sparse(p)))
+                        .map_err(|e| e.at_access(address));
+                }
+            }
+            // A software operand or an unversioned provider must enter
+            // its existing storage protocol before granting access.
+            return Err(mm.demand(address, range.template.page.mapping));
+        }
+        Ok(Some(FaultPage::Sparse(Physical::new(
+            base,
+            &range,
+            range.template.store.get(base),
+            access,
+        ))))
     }
 }
 impl Mappings {
@@ -1469,13 +1769,12 @@ impl Mappings {
         }
         page
     }
-    pub(super) fn resolve_sparse<T>(
+    fn checked_range(
         &self,
         mm: &Mm,
         address: u64,
         access: Option<Access>,
-        acquire: impl FnOnce(&Range, u64) -> T,
-    ) -> Result<Option<T>, MemoryError> {
+    ) -> Result<Option<Range>, MemoryError> {
         // Retain the stable range under admission, but release the index
         // read guard before a cold provider, allocation or callback.
         let Some(r) = self.resolve(address, access)? else {
@@ -1490,6 +1789,20 @@ impl Mappings {
             // not instantiate the physical owner or publish an operand.
             mm.check_userfault(address, access)?;
         }
+        Ok(Some(r))
+    }
+
+    #[cfg(any(feature = "software-execution", test))]
+    pub(super) fn resolve_sparse<T>(
+        &self,
+        mm: &Mm,
+        address: u64,
+        access: Option<Access>,
+        acquire: impl FnOnce(&Range, u64) -> T,
+    ) -> Result<Option<T>, MemoryError> {
+        let Some(r) = self.checked_range(mm, address, access)? else {
+            return Ok(None);
+        };
         if r.template.page.backing.is_some() {
             return Err(mm.demand(address, r.template.page.mapping));
         }
@@ -1559,11 +1872,13 @@ impl Original {
     pub(super) fn observe_mappings(
         &self,
         code: Option<Arc<core::sync::atomic::AtomicU64>>,
+        hardware: bool,
     ) -> Arc<Mappings> {
         let mappings = Arc::new(Mappings {
             pages: self.pages.clone(),
             slots: (!self.pages.is_empty()).then(Default::default),
             code,
+            hardware,
             roots: SingleWriter::new(self.anonymous.roots(&self.mm.region_layout)),
         });
         self.frames.expose(mappings.slots.as_ref());
@@ -1678,6 +1993,42 @@ impl Anonymous {
             end = self.take(end).end;
         }
         self.put(start, Range { end, template });
+    }
+    // Replacing a cached file page does not discard an existing private
+    // copy. A later truncate must still find that copy, even in an idle
+    // child which has never faulted the inherited page.
+    pub(super) fn retire_invalidated(
+        &self,
+        changes: &[core::ops::Range<u64>],
+    ) -> Vec<(u64, Option<u64>)> {
+        let mut keep = Vec::new();
+        for change in changes {
+            for (at, range) in self.overlapping(change.start, change.end) {
+                let template = &range.template;
+                if template.page.backing.as_ref().is_none_or(|b| b.shared) {
+                    continue;
+                }
+                let first = at.max(change.start);
+                let end = range.end.min(change.end);
+                for shard in template.store.snapshots(first, end) {
+                    for (&base, resident) in shard.pages.range(first..end) {
+                        let Some(page) = resident.descriptor() else {
+                            continue;
+                        };
+                        let Some(b) = page.backing.as_ref().filter(|b| b.private_copy) else {
+                            continue;
+                        };
+                        if b.private_current() {
+                            keep.push((base, b.file_offset(base)));
+                        } else {
+                            resident.charge.retire_mapping();
+                            template.store.remove(base);
+                        }
+                    }
+                }
+            }
+        }
+        keep
     }
     /// Count live resident pages directly. The VMA's template charge never
     /// represents the individually faulted pages. Split VMAs can share one
@@ -1921,11 +2272,20 @@ impl Anonymous {
         &self,
         account: &Arc<Account>,
         view: Option<&pressure::ForkView>,
+        layout: &mut region_layout::RegionLayout,
+        policy: &mut vma_policy::Policy,
     ) -> Result<Self, MemoryError> {
         let mut child = Self::default();
         for (&a, range) in &self.ranges {
             if let Some(view) = view {
                 view.check()?;
+            }
+            if !range.template.page.inherit_on_fork() {
+                // Exclude the VMA at construction. Unmapping a copy would
+                // close the parent's device while it is still in use.
+                layout.replace(a, range.end, None);
+                policy.remove(a, range.end);
+                continue;
             }
             let mut page = range.template.page.clone();
             page.charge = Charge::try_new(account)?;
@@ -1944,6 +2304,35 @@ impl Anonymous {
     }
 }
 impl Memory {
+    /// Original task/mm custody serializes address selection and insertion.
+    /// No previous PTE can name this hole. Keep earlier retirements intact,
+    /// including an old mapping at the same VA whose shootdown is in flight.
+    /// The caller must only install a sparse VMA, without eager population.
+    pub fn insert_sparse_live<T, E>(
+        &mut self,
+        address: u64,
+        len: u64,
+        insert: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Option<Result<T, E>> {
+        if let Some(shared) = self.owner.shared() {
+            return shared.borrow_mut().insert_sparse_live(address, len, insert);
+        }
+        if !self.hardware_mappings() || !self.is_free(address, len) {
+            return None;
+        }
+        let root = self.owner.live_mappings()?;
+        let pending = self.owner.edits.sparse;
+        let ranges = core::mem::take(&mut self.owner.edits.ranges);
+        let result = insert(self);
+        self.owner.edits.ranges = ranges;
+        self.owner.edits.sparse = pending;
+        if result.is_ok() {
+            debug_assert!(root.pages.shares_root(&self.owner.pages));
+            self.owner.anonymous.publish(&root, &self.owner.mm);
+        }
+        Some(result)
+    }
+
     /// Publish a new RW anonymous range to existing execution Views. No old
     /// address, permission, byte owner, software alias or cached TLB is edited.
     /// As for protect_additive, false requests the original joined operation
@@ -1990,10 +2379,54 @@ impl Memory {
         self.owner.edits.ranges.push(start..end);
     }
     pub(super) fn retire_anonymous_range(&mut self, start: u64, end: u64) {
+        self.retire_anonymous_move(start, end, None);
+    }
+    pub(super) fn retire_anonymous_move(
+        &mut self,
+        start: u64,
+        end: u64,
+        moved: Option<&core::ops::Range<u64>>,
+    ) {
+        let active = self.has_accessors();
         let original = &mut *self.owner;
         for (base, r) in original.anonymous.overlapping(start, end) {
             let a = base.max(start);
             let b = r.end.min(end);
+            if let Some((backing, layout)) = r
+                .template
+                .page
+                .backing
+                .as_ref()
+                .and_then(|p| Some((p, p.object.layout()?)))
+            {
+                let mut retired = a;
+                if let Some(dest) = moved {
+                    let keep = b.min(start + (dest.end - dest.start));
+                    if a < keep {
+                        if dest.start != start {
+                            original.mm.file_mappings.relocate(
+                                layout.identity(),
+                                a..keep,
+                                backing.file_offset(a),
+                                dest.start + (a - start),
+                            );
+                        }
+                        retired = keep;
+                    }
+                }
+                if retired < b {
+                    original.mm.file_mappings.forget(
+                        layout.identity(),
+                        retired,
+                        b,
+                        backing.file_offset(retired),
+                        active,
+                    );
+                    if active {
+                        original.retiring_layouts.insert(layout.identity());
+                    }
+                }
+            }
             if let Some(last) = original.anonymous_retired.last_mut() {
                 if Arc::ptr_eq(&last.store, &r.template.store) && a >= last.start && a <= last.end {
                     last.end = last.end.max(b);
@@ -2083,15 +2516,59 @@ impl Memory {
                 self.invalidate_translations();
                 self.owner.revision = self.owner.revision.wrapping_add(1);
             }
-        } else if self.owner.anonymous.containing(base).is_some_and(|(_, r)| {
-            r.template.page.permissions.write
-                && r.template.page.backing.is_none()
-                && r.template
-                    .store
-                    .lookup(base)
-                    .is_some_and(|p| matches(&p.charge))
-        }) {
-            self.materialize_descriptors(base, PAGE_SIZE as usize);
+        } else if let Some((_, range)) = self.owner.anonymous.containing(base) {
+            let template = &range.template;
+            let Some(resident) = template
+                .store
+                .lookup(base)
+                .filter(|r| template.page.permissions.write && matches(&r.charge))
+            else {
+                return;
+            };
+            if template.page.backing.is_none() {
+                self.materialize_descriptors(base, PAGE_SIZE as usize);
+                return;
+            }
+            let Some(page) = resident.descriptor() else {
+                return;
+            };
+            let Some(backing) = page.backing.as_ref().filter(|b| !b.shared) else {
+                return;
+            };
+            if page.mapping != template.page.mapping || backing.object.check(base).is_err() {
+                return;
+            }
+            // Only a real COW waits for the last reader. No new file IO
+            // here. A replaced source is resolved by the retrying fault.
+            let split = if backing.private_current() {
+                if Arc::strong_count(&page.bytes) == 1 {
+                    return;
+                }
+                let Some(bytes) = page.bytes.shared() else {
+                    return;
+                };
+                resident
+                    .charge
+                    .prepare_fork_storage(|| {
+                        crate::fork::try_arc(SharedPage::new(bytes.snapshot()))
+                    })
+                    .and_then(|fresh| resident.split(fresh, || {}))
+            } else if !backing.private_copy {
+                let Some(bytes) = backing.object.shared_page() else {
+                    return;
+                };
+                resident.detach_file(&page, &bytes).map(drop)
+            } else {
+                return;
+            };
+            if let Err(error) = split {
+                backing.copy_failed(error);
+                return;
+            }
+            resident.charge.finish_joined_fork();
+            self.note_anonymous_change(base, base + PAGE_SIZE);
+            self.invalidate_translations();
+            self.owner.revision = self.owner.revision.wrapping_add(1);
         }
     }
     /// Resolve isolated misses one at a time. Once an adjacent descriptor
@@ -2298,8 +2775,18 @@ impl Memory {
         let mut page = template.clone();
         page.charge = resident.charge.clone();
         if let Some(backing) = &mut page.backing {
-            backing.resolve(base);
-            page.register_backing();
+            if let Owner::Described(old) = &previous {
+                if old.mapping == template.mapping {
+                    page.bytes = old.bytes.clone();
+                    page.backing = old.backing.clone();
+                } else {
+                    backing.resolve(base);
+                    page.register_backing();
+                }
+            } else {
+                backing.resolve(base);
+                page.register_backing();
+            }
         } else {
             // A new VMA revision may change rights or move this page,
             // but cannot sever an existing COW share.

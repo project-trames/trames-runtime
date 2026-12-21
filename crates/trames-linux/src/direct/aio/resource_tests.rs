@@ -123,7 +123,7 @@ fn setup_input_fault_preserves_output_allocation_origin_including_native_absence
                 .start(0, [8, 0x2ffc, 0, 0, 0, 0], &mut memory, pid, &target, None)
                 .unwrap(),
         );
-        assert_eq!(aio.0.contexts.lock().unwrap().len(), 1);
+        assert_eq!(aio.0.contexts.lock().unwrap().live.len(), 1);
         write(&mut v, b"/sys/fs/cgroup/b/cgroup.procs", b"1");
         let task = v.cgroup_task(1).unwrap();
         let _other = task.resource_scope();
@@ -132,7 +132,7 @@ fn setup_input_fault_preserves_output_allocation_origin_including_native_absence
             source.resume(wait, &mut memory),
             IoAttempt::Complete(Ok(0))
         ));
-        assert_eq!(aio.0.contexts.lock().unwrap().len(), 2);
+        assert_eq!(aio.0.contexts.lock().unwrap().live.len(), 2);
         assert_eq!(snapshot.read_array::<4>(0x2ffc), Ok([0; 4]));
         assert_eq!(text(&mut v, b"/sys/fs/cgroup/b/memory.current"), "0\n");
         let charged = text(&mut v, b"/sys/fs/cgroup/a/memory.current")

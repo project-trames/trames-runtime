@@ -1115,8 +1115,26 @@ impl<C: Cpu> Starter<C> {
                                     |memory| job.io.resume(&snapshot.direct, memory, work.pid,
                                         epoch.as_ref().map(|e| &e.io_target)),
                                 );
-                                if let Some(began) = began { syscall_time += began.elapsed(); }
                                 use trames_linux::{IoAttempt, IoCall};
+                                let result = match result {
+                                    IoAttempt::FileCheckpoint(file) if !C::Access::SOFTWARE
+                                        && matches!(number, 0 | 1) && epoch.as_ref().is_some_and(|e| e.local_vm) => {
+                                        match crate::process::lifecycle::mapping::concurrent_aio(
+                                            work.task.as_ref().expect("AIO mapping task"), work.pid,
+                                            file, &snapshot.direct, work.memory.as_deref_mut().unwrap(),
+                                            &epoch.as_ref().unwrap().io_target,
+                                        ) {
+                                            Ok(result) => result,
+                                            Err((file, wait)) => {
+                                                job.io = crate::run_queue::Io::Retry(IoCall::from_file_checkpoint(file, number, args));
+                                                parked = Some(crate::run_queue::WaitState::Custody(Arc::new(wait)));
+                                                break SliceOutcome::Yield { instructions: 0 };
+                                            }
+                                        }
+                                    }
+                                    other => other,
+                                };
+                                if let Some(began) = began { syscall_time += began.elapsed(); }
                                 let retry = match result {
                                     IoAttempt::HostError(error) => {
                                         epoch.as_ref().unwrap().fail_host_io(error);
@@ -1388,6 +1406,14 @@ impl<C: Cpu> Starter<C> {
                                 maintenance = step.maintenance;
                                 yielded = step.yielded;
                                 vm_checkpoint = step.scoped;
+                                // An accepted AIO import resumes in the same path as a
+                                // woken copy. It never re-enters syscall policy or lookup.
+                                if !C::Access::SOFTWARE && epoch.as_ref().is_some_and(|e| e.local_vm)
+                                    && matches!(&step.outcome, Some(SliceOutcome::Syscall { .. }))
+                                    && job.io.retry().is_some_and(|call| matches!(call.number, 0 | 1) && call.held.file_checkpoint.is_some()) {
+                                    vm_checkpoint = false;
+                                    continue;
+                                }
                                 if let Some(outcome) = step.outcome { break outcome; }
                                 continue;
                             }

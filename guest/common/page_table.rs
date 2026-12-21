@@ -179,15 +179,29 @@ impl<'a> Table<'a> {
     // Both ISAs ignore the remaining bits when bit zero is clear. Leave
     // a reversible *invalid* marker until the writer completes the barrier.
     // No user PFN is left as the address of a non-present translation.
-    pub(super) fn clear(self, base: u64, ranges: &[Range<u64>], changed: &mut bool) -> bool {
+    pub(super) fn clear(
+        self,
+        base: u64,
+        ranges: &[Range<u64>],
+        changed: &mut bool,
+        writes: Option<&trames_memory::HardwareWrites>,
+    ) -> bool {
         self.visit(base, ranges, |va, slot| {
             let word = slot.load(Relaxed);
             if word == 0 {
                 return;
             }
             let pa = arch::descriptor_pa(word, self.shift);
-            if self.shift == 12 || self.child(pa).clear(va, ranges, changed) {
-                slot.store((!pa & !4095) | 2, Relaxed);
+            if self.shift == 12 || self.child(pa).clear(va, ranges, changed, writes) {
+                let marker = (!pa & !4095) | 2;
+                if let Some(writes) = writes.filter(|_| self.shift == 12) {
+                    let old = slot.swap(marker, Relaxed);
+                    if arch::removed_dirty(old) == Some(true) {
+                        writes.removed_dirty(va);
+                    }
+                } else {
+                    slot.store(marker, Relaxed);
+                }
                 self.decrement();
                 *changed = true;
             }

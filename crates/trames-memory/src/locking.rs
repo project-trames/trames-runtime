@@ -203,13 +203,42 @@ impl Memory {
         }
         Ok(())
     }
-    /// Fault accessible pages without changing the VMA's locking policy.
+    /// Stop on the first failed population. mlock reports it after marking the
+    /// VMA, while mmap and mlockall perform best-effort population.
     pub fn populate_range(&self, start: u64, len: u64) -> Result<(), MemoryError> {
         if let Some(s) = self.owner.shared() {
             return s.borrow().populate_range(start, len);
         }
         let end = Self::mapping_end(start, len)?;
+        let hardware = self.hardware_mappings();
         for base in (start..end).step_by(PAGE_SIZE as usize) {
+            // Population owns no PTE and requests no write grant. Resolve
+            // the resident under its normal VMA owner. In particular, never
+            // replace a descriptor a concurrent fault may be installing.
+            if hardware && !self.owner.pages.contains_key(&base) {
+                if let Some((_, range)) = self.owner.anonymous.containing(base) {
+                    let template = &range.template;
+                    if template.page.permissions == Permissions::NONE {
+                        return Err(MemoryError::Permission {
+                            address: base,
+                            access: Access::Read,
+                        });
+                    }
+                    if template.page.backing.is_some() {
+                        let (_, page) = template.store.file_owner(base, &template.page)?;
+                        page.check_backing(base)?;
+                        page.prepare_source(base)?;
+                        page.access_charge().ensure()?;
+                        page.read_bytes(0, &mut [0])
+                            .map_err(|e| e.at_access(base))?;
+                    } else {
+                        let resident = template.store.get(base);
+                        resident.charge.ensure()?;
+                        resident.charge.read_anonymous()?;
+                    }
+                    continue;
+                }
+            }
             let desc = self
                 .page_for_access_unchecked(base)
                 .ok_or(MemoryError::Unmapped(base))?;
@@ -250,6 +279,42 @@ impl Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn eager_lock_stops_at_inaccessible_vma_and_preserves_lock_policy() {
+        let a = 0x10000;
+        let guard = a + PAGE_SIZE;
+        let after = guard + PAGE_SIZE;
+        for hardware in [false, true] {
+            for reservation in [false, true] {
+                let mut m = if hardware {
+                    let mut mm = Memory::unprojected(1 << 24);
+                    mm.prepare_hardware().unwrap();
+                    mm
+                } else {
+                    Memory::default()
+                };
+                m.map(a, PAGE_SIZE, Permissions::R).unwrap();
+                if reservation {
+                    m.reserve(guard, PAGE_SIZE, false).unwrap();
+                } else {
+                    m.map(guard, PAGE_SIZE, Permissions::NONE).unwrap();
+                }
+                m.map(after, PAGE_SIZE, Permissions::RW).unwrap();
+                assert!(m.set_range_lock(a, 3 * PAGE_SIZE, Some(false)).is_err());
+                assert_eq!(m.locked_bytes_in(a, 3 * PAGE_SIZE), 3 * PAGE_SIZE);
+                assert_eq!(m.resident(a, PAGE_SIZE).unwrap(), [1]);
+                assert_eq!(m.resident(after, PAGE_SIZE).unwrap(), [0]);
+                m.set_range_lock(a, 3 * PAGE_SIZE, None).unwrap();
+                m.set_range_lock(guard, PAGE_SIZE, Some(true)).unwrap();
+                assert_eq!(m.lock_mode_at(guard), Some(true));
+                m.set_all_locks(true, false, false);
+                assert_eq!(m.lock_mode_at(guard), Some(false));
+                assert_eq!(m.resident(after, PAGE_SIZE).unwrap(), [1]);
+                m.set_all_locks(false, false, false);
+                assert_eq!(m.locked_bytes_in(a, 3 * PAGE_SIZE), 0);
+            }
+        }
+    }
     #[test]
     fn live_hardware_and_software_users_observe_one_residency_policy() {
         for hardware in [false, true] {

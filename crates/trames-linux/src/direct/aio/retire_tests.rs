@@ -127,6 +127,32 @@ fn last_mm_waits_for_native_requests_even_after_io_destroy_detaches_original_con
     assert_eq!(memory.read_array::<4>(0x3000).unwrap(), [0; 4]);
 }
 #[test]
+fn destroy_racing_last_close_cannot_hide_accepted_work_or_reopen_the_registry() {
+    let (aio, _source, mut memory, disk, wait, context, _, _wake) = fixture(false);
+    wait.cancel_copies();
+    let resource = memory.close_resources().pop().unwrap();
+    let receipt = Arc::new(Completed::default());
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            aio.kill(&context);
+        });
+        start.wait();
+        assert!(resource
+            .sync_async(Box::new(Completion(receipt.clone())))
+            .is_ok());
+    });
+    assert!(receipt.0.lock().unwrap().is_empty());
+    assert_eq!(
+        aio.setup([8, 0x1100, 0, 0, 0, 0], &mut memory),
+        Err(Errno(22))
+    );
+    disk.complete();
+    assert_eq!(*receipt.0.lock().unwrap(), vec![Ok(())]);
+}
+
+#[test]
 fn final_context_teardown_wakes_original_pipe_caller_and_finishes_on_its_existing_slot() {
     let (aio, source, mut memory, _disk, wait, context, _id, wake) = fixture(true);
     let resource = memory.close_resources().pop().unwrap();

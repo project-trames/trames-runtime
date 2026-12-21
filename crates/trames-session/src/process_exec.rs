@@ -42,23 +42,10 @@ impl<C: Cpu> Kernel<C> {
         budget: usize,
         clock_origin: Instant,
     ) -> Result<(), Errno> {
-        Self::exec_at(p, AT_FDCWD, a, 0, budget, clock_origin)
-    }
-    #[cfg(all(test, trames_interpreter_conformance))]
-    fn exec_at(
-        p: &mut Process<C>,
-        dirfd: i32,
-        a: [u64; 6],
-        flags: u32,
-        budget: usize,
-        clock_origin: Instant,
-    ) -> Result<(), Errno> {
-        let ExecInputs { path, argv, envp } = exec_inputs(
-            &mut p.memory,
-            a,
-            p.linux.vfs.memory_resource_limits().stack(),
-        )?;
-        Self::exec_strings(p, dirfd, path, argv, envp, flags, budget, clock_origin)
+        let Some(ExecInputs { path, argv, envp }) = Self::exec_inputs(p, 221, a)? else {
+            return Ok(());
+        };
+        Self::exec_strings(p, AT_FDCWD, path, argv, envp, 0, budget, clock_origin)
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     #[allow(clippy::too_many_arguments)]
@@ -83,6 +70,29 @@ impl<C: Cpu> Kernel<C> {
         drop(Self::install_exec(p, image, clock_origin));
         Ok(())
     }
+    fn exec_inputs(
+        p: &mut Process<C>,
+        number: u32,
+        a: [u64; 6],
+    ) -> Result<Option<ExecInputs>, Errno> {
+        let result = Input::take(
+            &mut p.entry,
+            &mut p.memory,
+            number,
+            a,
+            p.linux.vfs.memory_resource_limits().stack(),
+        );
+        if let Err(InputError::Page(fault)) = result {
+            p.entry.outcome = Some(SliceOutcome::Syscall { instructions: 0 });
+            p.state = State::Page(crate::run_queue::PageWait::new(fault.wait));
+            return Ok(None);
+        }
+        p.entry.import = None;
+        result.map(Some).map_err(|e| match e {
+            InputError::Error(errno) => Errno(errno),
+            InputError::Page(_) => unreachable!(),
+        })
+    }
     pub(super) fn prepare_exec_request(
         p: &mut Process<C>,
         number: u32,
@@ -105,16 +115,10 @@ impl<C: Cpu> Kernel<C> {
         let image = if let Some(pending) = p.exec_pending.take() {
             pending.take()
         } else {
-            let (dirfd, a, flags) = if number == 221 {
-                (AT_FDCWD, a, 0)
-            } else {
-                (a[0] as i32, [a[1], a[2], a[3], 0, 0, 0], a[4] as u32)
+            let (dirfd, _, flags) = arguments(number, a);
+            let Some(ExecInputs { path, argv, envp }) = Self::exec_inputs(p, number, a)? else {
+                return Ok(None);
             };
-            let ExecInputs { path, argv, envp } = exec_inputs(
-                &mut p.memory,
-                a,
-                p.linux.vfs.memory_resource_limits().stack(),
-            )?;
             Self::prepare_exec_strings(p, dirfd, path, argv, envp, flags, budget, clock_origin)
         };
         // A remote prlimit may have changed the issuing task's policy
@@ -483,7 +487,10 @@ mod tests {
         }
         b
     }
-    struct Backing(Mutex<[u8; PAGE_SIZE as usize]>);
+    struct Backing(
+        Mutex<[u8; PAGE_SIZE as usize]>,
+        Option<Arc<trames_memory::PageWait>>,
+    );
     impl trames_memory::PageBacking for Backing {
         fn parallel_key(&self) -> Option<(u64, u64)> {
             Some((self as *const Self as usize as u64, 0))
@@ -492,6 +499,9 @@ mod tests {
             Ok(())
         }
         fn read(&self, offset: usize, out: &mut [u8]) -> Result<(), trames_memory::MemoryError> {
+            if let Some(wait) = self.1.as_ref().filter(|w| !w.ready()) {
+                return Err(wait.fault(0));
+            }
             out.copy_from_slice(&self.0.lock().unwrap()[offset..offset + out.len()]);
             Ok(())
         }
@@ -513,6 +523,75 @@ mod tests {
             _: u64,
         ) -> Result<Arc<dyn trames_memory::PageBacking>, trames_memory::MemoryError> {
             Err(trames_memory::MemoryError::InvalidRange)
+        }
+    }
+    #[test]
+    fn exec_input_wait_keeps_user_prefix_without_requesting_a_group_stop() {
+        use crate::{run_queue::Epoch, workers::Control};
+        for number in [221, 281] {
+            let mut k = super::super::tests::kernel();
+            k.processes
+                .insert(1, super::super::tests::admitted_process(&k));
+            k.publish_io_tasks(None);
+            let epoch = Epoch::with_events(Arc::new(Control::new(1000)), k.workers.events(), true);
+            let mut job = k.capture_worker(
+                1,
+                None,
+                &epoch.control,
+                &mut Default::default(),
+                &mut Default::default(),
+                &mut Default::default(),
+            );
+            let wait = Arc::new(trames_memory::PageWait::default());
+            let mut memory = Memory::unprojected(16 * PAGE_SIZE as usize);
+            memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+            memory
+                .map_backed(
+                    0x2000,
+                    vec![Arc::new(Backing(
+                        Mutex::new([0; PAGE_SIZE as usize]),
+                        Some(wait.clone()),
+                    ))],
+                    true,
+                    Permissions::R,
+                    false,
+                )
+                .unwrap();
+            memory.write(0x1000, b"/image\0").unwrap();
+            memory.write_array(0x1100, 0x1ffdu64.to_le_bytes()).unwrap();
+            memory.write(0x1ffd, b"A=B").unwrap();
+            let args = if number == 221 {
+                [0x1000, 0, 0x1100, 0, 0, 0]
+            } else {
+                [9, 0x1000, 0, 0x1100, 0x1000, 0]
+            };
+            job.work.cpu.set_x(8, number as u64);
+            put_args(&mut *job.work.cpu, args);
+            let step = crate::syscall_dispatch::execute(
+                &mut job,
+                &mut memory,
+                Some(&epoch),
+                0,
+                SliceOutcome::Syscall { instructions: 0 },
+            );
+            assert!(matches!(
+                step.parked,
+                Some(crate::run_queue::WaitState::Page(..))
+            ));
+            assert!(!step.scoped && step.syscalls == 0 && job.entry.decision.is_some());
+            memory.unmap(0x1000, PAGE_SIZE).unwrap();
+            wait.finish();
+            let exit = job.entry.outcome.take().unwrap();
+            let step =
+                crate::syscall_dispatch::execute(&mut job, &mut memory, Some(&epoch), 0, exit);
+            assert!(step.scoped && step.parked.is_none());
+            memory.unmap(0x2000, PAGE_SIZE).unwrap();
+            let inputs = Input::take(&mut job.entry, &mut memory, number, args, 0).unwrap();
+            assert_eq!(inputs.path, b"/image");
+            assert_eq!(inputs.argv, [Vec::<u8>::new()]);
+            assert_eq!(inputs.envp, [b"A=B"]);
+            // The same accepted trap may return after an image or peer wait.
+            Input::progress(&mut job.entry, &memory, number, args, || unreachable!()).unwrap();
         }
     }
     #[test]
@@ -923,7 +1002,7 @@ mod tests {
     #[test]
     fn detached_exec_memory_commits_late_backed_writes_without_a_kernel() {
         let retired = Arc::new(crate::retired_memory::RetiredMemory::default());
-        let backing = Arc::new(Backing(Mutex::new([0; PAGE_SIZE as usize])));
+        let backing = Arc::new(Backing(Mutex::new([0; PAGE_SIZE as usize]), None));
         let mut memory = Memory::default();
         memory
             .map_backed(0x6000, vec![backing.clone()], true, Permissions::RW, false)
@@ -1233,7 +1312,7 @@ mod tests {
                 k.profile_syscalls = true;
                 let mut root = super::super::tests::process();
                 root.signals.io.scheduling.set_affinity(7);
-                let backing = Arc::new(Backing(Mutex::new([0; PAGE_SIZE as usize])));
+                let backing = Arc::new(Backing(Mutex::new([0; PAGE_SIZE as usize]), None));
                 if mode == 5 {
                     root.memory.unmap(0x6000, PAGE_SIZE).unwrap();
                     root.memory
@@ -1633,25 +1712,25 @@ impl Request {
     }
     pub(super) fn capture<C: Cpu>(
         p: &mut Process<C>,
+        entry: &mut crate::entry::Entry,
         number: u32,
         a: [u64; 6],
         budget: usize,
         clock_origin: Instant,
-    ) -> Result<Self, Errno> {
-        let (dirfd, a, flags) = if number == 221 {
-            (AT_FDCWD, a, 0)
-        } else {
-            (a[0] as i32, [a[1], a[2], a[3], 0, 0, 0], a[4] as u32)
-        };
-        let ExecInputs { path, argv, envp } = exec_inputs(
+    ) -> Result<Self, InputError> {
+        let (dirfd, _, flags) = arguments(number, a);
+        let ExecInputs { path, argv, envp } = Input::take(
+            entry,
             &mut p.memory,
+            number,
             a,
             p.linux.vfs.memory_resource_limits().stack(),
         )?;
         let file = p
             .linux
             .vfs
-            .executable_file_from_resident_namespace(dirfd, &path, flags)?;
+            .executable_file_from_resident_namespace(dirfd, &path, flags)
+            .map_err(|e| InputError::Error(e.0))?;
         let mut request = Self::new(p, dirfd, path, argv, envp, flags, budget, clock_origin);
         request.file = file;
         Ok(request)
@@ -2073,37 +2152,110 @@ impl<C: Cpu> Pending<C> {
 }
 
 // Reuse the native copy view on the original memory for cold image inputs too.
+type InputError = trames_kernel::user_access::Failure<trames_memory::PageFault>;
+
+/// Retained by the accepted syscall, including on migration. File lookup
+/// and image I/O start only after all three user inputs have completed.
+#[derive(Default)]
+pub(crate) struct Input {
+    cursor: trames_kernel::image::Import,
+    soft: u64,
+    path: Option<Vec<u8>>,
+    argv: Vec<Vec<u8>>,
+    envp: Vec<Vec<u8>>,
+}
+
+fn arguments(number: u32, a: [u64; 6]) -> (i32, [u64; 3], u32) {
+    if number == 221 {
+        (AT_FDCWD, [a[0], a[1], a[2]], 0)
+    } else {
+        (a[0] as i32, [a[1], a[2], a[3]], a[4] as u32)
+    }
+}
+
+impl Input {
+    pub(crate) fn progress(
+        entry: &mut crate::entry::Entry,
+        memory: &impl trames_memory::CpuMemory,
+        number: u32,
+        a: [u64; 6],
+        stack: impl FnOnce() -> u64,
+    ) -> Result<(), InputError> {
+        use crate::PendingEntry;
+        let slot = entry.import.get_or_insert_with(|| {
+            Box::new(PendingEntry::Exec(Some(Self {
+                soft: stack(),
+                ..Self::default()
+            })))
+        });
+        let PendingEntry::Exec(input) = &mut **slot else {
+            unreachable!("one import per accepted entry")
+        };
+        // Peer exit or image completion can resume the same accepted trap.
+        let Some(input) = input else { return Ok(()) };
+        let (_, [path, argv, envp], _) = arguments(number, a);
+        let read = |at, out: &mut [u8]| {
+            memory.read(at, out).map_err(|e| match e {
+                trames_memory::MemoryError::Pending(fault) => InputError::Page(fault),
+                _ => InputError::Error(14),
+            })
+        };
+        if input.path.is_none() {
+            input.path = Some(input.cursor.string(path, trames_vfs::MAX_PATH, 36, read)?);
+        }
+        input.cursor.vectors(
+            [argv, envp],
+            input.soft,
+            input.path.as_deref().unwrap(),
+            read,
+            |env, value| {
+                let out = if env {
+                    &mut input.envp
+                } else {
+                    &mut input.argv
+                };
+                out.try_reserve(1).map_err(|_| 12u32)?;
+                out.push(value);
+                Ok(())
+            },
+        )?;
+        Ok(())
+    }
+
+    fn take(
+        entry: &mut crate::entry::Entry,
+        memory: &mut Memory,
+        number: u32,
+        a: [u64; 6],
+        soft: u64,
+    ) -> Result<ExecInputs, InputError> {
+        use trames_memory::UserAbi;
+        // A cold entry (e.g. after returning to the session owner) uses the
+        // identical cursor with the original mm. A ready cursor does no I/O.
+        crate::profile::GuestAbi::with_user(memory, |memory| {
+            Self::progress(entry, memory, number, a, || soft)
+        })?;
+        let Some(crate::PendingEntry::Exec(input)) = entry.import.as_deref_mut() else {
+            unreachable!()
+        };
+        let Self {
+            path,
+            mut argv,
+            mut envp,
+            ..
+        } = input.take().expect("exec input already transferred");
+        argv.reverse();
+        envp.reverse();
+        Ok(ExecInputs {
+            path: path.unwrap(),
+            argv,
+            envp,
+        })
+    }
+}
+
 struct ExecInputs {
     path: Vec<u8>,
     argv: Vec<Vec<u8>>,
     envp: Vec<Vec<u8>>,
-}
-fn exec_inputs(memory: &mut Memory, a: [u64; 6], soft: u64) -> Result<ExecInputs, Errno> {
-    use trames_memory::{CpuMemory, UserAbi};
-    crate::profile::GuestAbi::with_user(memory, |memory| {
-        let path = Linux::path(memory, a[0])?;
-        let (mut argv, mut envp) = (Vec::new(), Vec::new());
-        trames_kernel::image::import(
-            [a[1], a[2]],
-            soft,
-            &path,
-            |at| CpuMemory::read_u64(memory, at).map_err(|_| Errno(14)),
-            |at, limit| {
-                CpuMemory::read_c_string(memory, at, limit).map_err(|e| match e {
-                    trames_memory::MemoryError::Limit => Errno(7),
-                    _ => Errno(14),
-                })
-            },
-            |env, value| {
-                let out = if env { &mut envp } else { &mut argv };
-                out.try_reserve(1).map_err(|_| Errno(12))?;
-                out.push(value);
-                Ok(())
-            },
-            Errno,
-        )?;
-        argv.reverse();
-        envp.reverse();
-        Ok(ExecInputs { path, argv, envp })
-    })
 }

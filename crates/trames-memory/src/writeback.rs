@@ -1,18 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The address space owns obligations by original mapping slot. Each
+//! Writes belong to the original file page or explicit mapping slot. Each
 //! physical page owns its changed cache lines. Neither requires a live
 //! execution projection, including during an I/O failure or final release.
 use super::*;
+mod file;
+#[cfg(test)]
+mod tests;
 use crate::residency::WriteSource;
 use core::sync::atomic::Ordering::Relaxed;
+pub(crate) use file::{FileWrite, FileWrites};
 use trames_execution::memory::dirty::DirtyPages;
-use trames_shared::collections::HashSet;
+use trames_shared::collections::HashMap;
 
 #[derive(Default)]
 struct Batch {
     joined: JoinedWrites,
     coalesce: bool,
-    published: HashSet<PublicationKey>,
+    published: HashMap<PublicationKey, u64>,
 }
 #[derive(Eq, PartialEq, Hash)]
 enum PublicationKey {
@@ -37,10 +41,12 @@ impl Page {
 }
 impl Memory {
     pub(crate) fn has_uncommitted(&self) -> bool {
-        self.owner
-            .mm
-            .writes
-            .with(|j| j.as_ref().is_some_and(|j| j.pending()))
+        self.owner.mm.file_writes.pending()
+            || self
+                .owner
+                .mm
+                .writes
+                .with(|j| j.as_ref().is_some_and(|j| j.pending()))
     }
     pub(super) fn write_set(&mut self) -> Option<Arc<DirtyPages>> {
         let words = self.owner.frames.len().div_ceil(64);
@@ -66,7 +72,18 @@ impl Memory {
     /// Workers journal mapped writes before the next original-mm commit. Aliases
     /// of the same file page share the physical frame's dirty fragments.
     pub(crate) fn worker_dirty_backing(&self, base: u64) -> Option<bool> {
-        let index = *self.owner.pages.get(&base)?;
+        let Some(&index) = self.owner.pages.get(&base) else {
+            let (_, range) = self.owner.anonymous.containing(base)?;
+            let page = range.template.store.lookup(base)?.descriptor()?;
+            let backing = page.backing.as_ref()?;
+            if backing.private_current() {
+                return Some(true);
+            }
+            let bytes = backing.object.shared_page()?;
+            return (bytes.dirty.load(Relaxed) != 0
+                || bytes.hardware_writers.get().is_some_and(|w| w.pending()))
+            .then_some(false);
+        };
         let page = self.owner.frames[index].as_ref()?;
         let backing = page.backing.as_ref()?;
         let pending = self
@@ -105,20 +122,18 @@ impl Memory {
             return shared.borrow_mut().publish_writes(retain);
         }
         self.publish_private_writes();
-        let Some(journal) = self.owner.mm.writes.load() else {
-            self.release_layout_publication();
-            return Ok(());
-        };
+        let journal = self.owner.mm.writes.load();
         let mut batch = Batch {
-            coalesce: journal.may_alias(),
+            coalesce: journal.as_ref().is_some_and(|j| j.may_alias()),
             ..Default::default()
         };
         if let Some(state) = &self.owner.mm.state {
             // Harvest every leaf first. After a fault in the provider the
             // backend has cleared its bits, but the entire suffix survives.
-            let conservative = journal.stamp() != 0;
+            let conservative = journal.as_ref().is_some_and(|j| j.stamp() != 0);
             let aliases = state.harvest_hardware_writes(&mut |va| {
                 batch.coalesce |= conservative;
+                let journal = journal.as_ref().expect("dirty explicit binding");
                 let root = self.owner.pages[&va];
                 if retain {
                     journal.arm(root);
@@ -128,9 +143,10 @@ impl Memory {
             });
             batch.coalesce |= aliases;
         }
-        let result = if journal.finish_empty() {
-            Ok(())
-        } else {
+        if self.owner.mm.file_writes.commit(&mut batch)? {
+            self.owner.revision = self.owner.revision.wrapping_add(1);
+        }
+        let result = if let Some(journal) = journal.filter(|j| !j.finish_empty()) {
             // Content joins may modify page metadata in place. Restore
             // only a loan valid on entry, including after a partial error.
             // A mapping edit that already withdrew its slots stays retired.
@@ -151,12 +167,12 @@ impl Memory {
                         .written()
                         .map(|(_, p)| p)
                         .or_else(|| page.shared_write_storage());
-                    batch
-                        .published
-                        .contains(&page.publication_key(bytes.as_deref()))
+                    batch.published.get(&page.publication_key(bytes.as_deref())) == Some(&u64::MAX)
                 });
             }
             result
+        } else {
+            Ok(())
         };
         drop(batch);
         #[cfg(any(feature = "software-execution", test))]
@@ -200,12 +216,11 @@ impl Memory {
             .or_else(|| if fragments { page.bytes.shared() } else { None });
         let key = (armed && batch.coalesce).then(|| page.publication_key(storage.map(Arc::as_ref)));
         let mut mask = storage.map_or(0, |m| m.dirty.swap(0, Relaxed));
-        if armed
-            && !key
-                .as_ref()
-                .is_some_and(|key| batch.published.contains(key))
-        {
+        if armed {
             mask = u64::MAX;
+        }
+        if let Some(key) = &key {
+            mask &= !batch.published.get(key).copied().unwrap_or(0);
         }
         if mask != 0 {
             #[cfg(any(feature = "software-execution", test))]
@@ -265,7 +280,7 @@ impl Memory {
             #[cfg(any(feature = "software-execution", test))]
             self.observe_page_write(root, split);
             if let Some(key) = key {
-                batch.published.insert(key);
+                batch.published.insert(key, u64::MAX);
             }
         }
         if let Some(charge) = temporary.filter(|_| !retain) {

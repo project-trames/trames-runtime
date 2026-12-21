@@ -30,6 +30,12 @@ impl Writers {
         writers.replace(va, token);
         self.present.store(!writers.is_empty(), Relaxed);
     }
+    pub(super) fn file_writers(&self) -> Option<parking_lot::RwLockReadGuard<'_, HardwareWrites>> {
+        self.present
+            .load(Relaxed)
+            .then(|| self.bindings.read())
+            .filter(|w| w.tracks_files())
+    }
     pub(super) fn remove(&self, range: Range<u64>) {
         if self.present.load(Relaxed) {
             let mut writers = self.bindings.write();
@@ -85,7 +91,9 @@ impl<P: TablePage + Send + Sync> SharedTables<P> {
             return false;
         }
         let writers = self.writers.bindings.read();
-        self.harvest_dirty(writers.tracked_chunks(), mark);
+        self.harvest_dirty(writers.tracked_chunks(), &mut |va| {
+            writers.record_dirty(va, mark)
+        });
         writers.has_write_aliases()
     }
 

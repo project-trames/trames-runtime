@@ -160,7 +160,7 @@ impl Anonymous {
     }
     pub(super) fn freeze(memory: &mut Memory, epoch: Arc<AtomicU64>) -> Self {
         Self {
-            mappings: memory.owner.observe_mappings(Some(epoch)),
+            mappings: memory.owner.observe_mappings(Some(epoch), false),
             pages: Default::default(),
         }
     }

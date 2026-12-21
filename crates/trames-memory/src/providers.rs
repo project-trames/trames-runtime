@@ -7,6 +7,10 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::Range;
+use trames_shared::{
+    intervals::{Index, Ranges},
+    state::Catalog,
+};
 
 /// Runs index virtual addresses. The key can include a wrapping offset
 /// difference so that consecutive file offsets coalesce, but aliases do not.
@@ -86,21 +90,136 @@ struct Provider {
 /// with the dispatch queue. Neither a service reference to Mm nor an
 /// installed translation borrows the structural provider index.
 pub(super) type Domains = Option<Arc<BTreeMap<(u8, u64), usize>>>;
+// Identify the subscription as well as the source. A callback holding
+// an obsolete listener cannot invalidate a later mapping of the same file.
+type Events = BTreeMap<(u64, u64), Ranges>;
+type Pending = Catalog<Events>;
+fn take_pending(pending: &Pending) -> Events {
+    if pending.inspect(BTreeMap::is_empty) {
+        BTreeMap::new()
+    } else {
+        pending.edit(core::mem::take)
+    }
+}
+struct Listener {
+    pending: Arc<Pending>,
+    key: (u64, u64),
+}
+impl Listener {
+    fn register(
+        pending: &Arc<Pending>,
+        identity: u64,
+        events: &trames_shared::ChangeSource,
+    ) -> Arc<Self> {
+        let listener = Arc::new(Self {
+            pending: pending.clone(),
+            key: (identity, crate::new_backing_identity()),
+        });
+        let sink: Arc<dyn trames_shared::ChangeListener> = listener.clone();
+        events.subscribe(&sink);
+        listener
+    }
+}
+impl trames_shared::ChangeListener for Listener {
+    fn changed(&self) {
+        self.changed_range(0..u64::MAX);
+    }
+    fn resized(&self, old: u64, new: u64) {
+        // The retained partial EOF page is zeroed in place. Only complete
+        // pages which crossed EOF gained or lost a possible translation.
+        let first = old.min(new).div_ceil(PAGE_SIZE);
+        let last = old.max(new).div_ceil(PAGE_SIZE);
+        if first < last {
+            self.changed_range(first.saturating_mul(PAGE_SIZE)..last.saturating_mul(PAGE_SIZE));
+        }
+    }
+    fn changed_range(&self, bytes: Range<u64>) {
+        self.pending.edit(|set| {
+            set.entry(self.key)
+                .or_default()
+                .insert(bytes.start, bytes.end);
+        });
+    }
+}
+
+fn affected(
+    run: Range<u64>,
+    delta: Option<u64>,
+    changes: &Ranges,
+    mut visit: impl FnMut(Range<u64>),
+) {
+    let Some(offset) = delta else {
+        visit(run);
+        return;
+    };
+    let first = run.start.wrapping_add(offset);
+    let limit = first.saturating_add(run.end - run.start);
+    for (lo, hi) in changes.pieces(first, limit) {
+        let begin = run.start + ((lo - first) & !(PAGE_SIZE - 1));
+        let stop = run.start + (hi - first).next_multiple_of(PAGE_SIZE);
+        visit(begin..stop);
+    }
+}
+
+struct Group {
+    listener: Arc<Listener>,
+    // Source events carry the effect itself. Sampling a later generation
+    // after draining the queue could swallow a different range still pending.
+    runs: Runs<Option<u64>>,
+}
+
 #[derive(Default)]
 pub(super) struct Providers {
     pub(super) domains: Domains,
+    registered: bool,
+    pending: Arc<Pending>,
+    by_address: Runs<u64>,
+    by_source: BTreeMap<u64, Group>,
+    // Only providers without a notification contract need polling.
     runs: Runs<Provider>,
-    // The registration belongs to the original explicit slots. Replacing
-    // a sparse root or withdrawing a reader does not replace those slots.
-    // Zero is a valid first revision for a purely anonymous mm.
-    revision: Option<u64>,
-    unversioned: usize,
 }
 impl Providers {
+    // Only providers with no reliable event source need a joined poll.
+    // Event subscriptions remain attached across ordinary CPU reentry.
+    pub(super) fn needs_refresh(&self) -> bool {
+        !self.registered || !self.runs.0.is_empty() || !self.pending.inspect(BTreeMap::is_empty)
+    }
     pub(super) fn registered(&self) -> bool {
-        self.revision.is_some()
+        self.registered
     }
     pub(super) fn update(&mut self, base: u64, slot: Option<&Page>) {
+        let event = slot.and_then(|page| {
+            let object = &page.backing.as_ref()?.object;
+            let (id, source) = object.mapping_events()?;
+            debug_assert!(object.parallel_commit_isolated());
+            Some((id, source, object))
+        });
+        let id = event.map(|e| e.0);
+        if let Some(old) = self
+            .by_address
+            .replace(base, id)
+            .filter(|old| Some(*old) != id)
+        {
+            let group = self
+                .by_source
+                .get_mut(&old)
+                .expect("registered mapping source");
+            group.runs.replace(base, None);
+            if group.runs.0.is_empty() {
+                self.by_source.remove(&old);
+            }
+        }
+        if let Some((identity, source, object)) = event {
+            let group = self.by_source.entry(identity).or_insert_with(|| Group {
+                listener: Listener::register(&self.pending, identity, source),
+                runs: Runs::default(),
+            });
+            let offset = object
+                .parallel_domain_offset()
+                .map(|p| p.wrapping_sub(base));
+            group.runs.replace(base, Some(offset));
+        }
+        let slot = slot.filter(|_| id.is_none());
         let next = slot.and_then(|page| {
             let backing = page.backing.as_ref()?;
             let object = &backing.object;
@@ -135,11 +254,7 @@ impl Providers {
             };
             Some(Provider { watch, coupled })
         });
-        let unknown =
-            |p: Option<Provider>| usize::from(p.is_some_and(|p| p.watch == Watch::Unknown));
-        self.unversioned += unknown(next);
         let old = self.runs.replace(base, next);
-        self.unversioned -= unknown(old);
         let previous = old.and_then(|p| p.coupled);
         let current = next.and_then(|p| p.coupled);
         if previous == current {
@@ -162,11 +277,29 @@ impl Providers {
                 .or_default() += 1;
         }
     }
-    pub(super) fn due(&self, revision: u64) -> bool {
-        self.unversioned != 0 || (!self.runs.0.is_empty() && self.revision != Some(revision))
+    pub(super) fn finish_registration(&mut self) {
+        self.registered = true;
     }
-    pub(super) fn advance(&mut self, revision: u64) {
-        self.revision = Some(revision);
+
+    // Never call a provider with the notification queue locked. A racing
+    // publication belongs to this pass or stays pending for the next one.
+    pub(super) fn private_candidates(&self) -> BTreeSet<u64> {
+        let mut addresses = BTreeSet::new();
+        let pending = self.pending.inspect(Clone::clone);
+        for (key, changes) in pending {
+            let Some(group) = self.by_source.get(&key.0).filter(|g| g.listener.key == key) else {
+                continue;
+            };
+            for (&start, &(end, offset)) in &group.runs.0 {
+                affected(start..end, offset, &changes, |va| {
+                    addresses.extend(va.step_by(PAGE_SIZE as usize));
+                });
+            }
+        }
+        for (&start, &(end, _)) in &self.runs.0 {
+            addresses.extend((start..end).step_by(PAGE_SIZE as usize));
+        }
+        addresses
     }
 
     // Updates to the actual slots have already split or removed the
@@ -177,6 +310,14 @@ impl Providers {
         changed: &mut BTreeSet<u64>,
         ranges: &mut Vec<Range<u64>>,
     ) {
+        for (key, changes) in take_pending(&self.pending) {
+            let Some(group) = self.by_source.get(&key.0).filter(|g| g.listener.key == key) else {
+                continue;
+            };
+            for (&start, &(end, offset)) in &group.runs.0 {
+                affected(start..end, offset, &changes, |va| ranges.push(va));
+            }
+        }
         for (&start, (end, provider)) in &mut self.runs.0 {
             match &mut provider.watch {
                 Watch::Permanent => continue,
@@ -242,5 +383,130 @@ mod tests {
         assert_eq!(runs.replace(10 * PAGE_SIZE, Some(7)), Some(9));
         assert_eq!(runs.0.get(&0), Some(&(1024 * PAGE_SIZE, 7)));
         assert_eq!(runs.0.len(), 1);
+    }
+}
+
+// A sparse file fault retains the actual inode layout until a conflicting
+// writer requests it. No task owns this registration. Intervals are reverse
+// mappings for withdrawal only, never a second VA -> physical page index.
+#[derive(Default)]
+pub(super) struct FileMappings {
+    files: Catalog<Index<Arc<FileAliases>>>,
+    stops: Arc<crate::layout::Stops>,
+    pending: Arc<Pending>,
+}
+struct FileAliases {
+    lease: crate::layout::LayoutRead,
+    listener: Arc<Listener>,
+}
+
+impl FileMappings {
+    pub(super) fn admit(
+        &self,
+        mm: &crate::Mm,
+        layout: &Arc<crate::layout::Layout>,
+        events: &trames_shared::ChangeSource,
+        base: u64,
+        at: Option<u64>,
+        inherited: bool,
+    ) -> Result<(), crate::MemoryError> {
+        let identity = layout.identity();
+        // The root loan excludes removal. Other CPUs can publish a first
+        // alias concurrently. Allocate and drop losing leases outside gates.
+        let existing = self.files.inspect(|files| files.get(&identity).cloned());
+        let file = if let Some(file) = existing {
+            file
+        } else {
+            let owner = mm.service().ok_or(crate::MemoryError::Unmapped(base))?;
+            let lease = layout
+                .try_read_page(owner.clone(), base, at, inherited, self.stops.clone())
+                .ok_or_else(|| layout.conflict(base, at))?;
+            let candidate = Arc::new(FileAliases {
+                lease,
+                listener: Listener::register(&self.pending, identity, events),
+            });
+            self.files.edit(|files| {
+                if let Some(file) = files.get(&identity) {
+                    return file.clone();
+                }
+                files.insert(identity, candidate.clone());
+                candidate.clone()
+            })
+        };
+        if file.lease.admit(base, at, inherited) {
+            Ok(())
+        } else {
+            Err(layout.conflict(base, at))
+        }
+    }
+
+    pub(super) fn subscribe(
+        &self,
+        signal: &Arc<trames_shared::IoSignal>,
+    ) -> trames_shared::IoSubscription {
+        self.stops.subscribe(signal)
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        self.stops.pending()
+    }
+    pub(super) fn relocate(&self, identity: u64, va: Range<u64>, at: Option<u64>, dest: u64) {
+        if let Some(file) = self.files.inspect(|files| files.get(&identity).cloned()) {
+            file.lease.relocate(va, at, dest);
+        }
+    }
+
+    pub(super) fn forget(
+        &self,
+        identity: u64,
+        start: u64,
+        end: u64,
+        at: Option<u64>,
+        active: bool,
+    ) {
+        let Some(file) = self.files.inspect(|files| files.get(&identity).cloned()) else {
+            return;
+        };
+        if file.lease.forget(start..end, at, active) {
+            drop(self.files.edit(|files| files.remove(&identity)));
+        }
+    }
+
+    pub(super) fn published(&self, identity: u64) {
+        if let Some(file) = self.files.inspect(|files| files.get(&identity).cloned()) {
+            if file.lease.published() {
+                drop(self.files.edit(|files| files.remove(&identity)));
+            }
+        }
+    }
+
+    // Quiescent publication and a real PTE change are different events.
+    // Keep the old reverse mappings through failed operations and sync.
+    pub(super) fn pause(&self, waits: Option<&mut Vec<Arc<crate::layout::Layout>>>) {
+        self.stops.pause(waits);
+    }
+    pub(super) fn changed(&self) -> bool {
+        !self.pending.inspect(BTreeMap::is_empty)
+    }
+    pub(super) fn withdraw(
+        &self,
+        anonymous: &crate::anonymous::Anonymous,
+        ranges: &mut Vec<Range<u64>>,
+    ) {
+        for (key, changes) in take_pending(&self.pending) {
+            let id = key.0;
+            if let Some(file) = self
+                .files
+                .inspect(|files| files.get(&id).filter(|f| f.listener.key == key).cloned())
+            {
+                let (empty, revoked) = file
+                    .lease
+                    .withdraw(&changes, |ranges| anonymous.retire_invalidated(ranges));
+                ranges.extend(revoked);
+                if empty {
+                    drop(self.files.edit(|files| files.remove(&id)));
+                }
+            }
+        }
     }
 }

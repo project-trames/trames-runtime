@@ -86,18 +86,38 @@ impl Call {
             Self::Exec { at: true } => 281,
         }
     }
-    /// Pinning requires original Memory before effects. Other registration
-    /// commands keep their normal direct path; a genuine admission miss can
-    /// still use this same original-resource structural route afterwards.
+    /// Only a software executor must relinquish operand rows before importing
+    /// these arguments. Hardware tasks retain a reference to the original mm.
     pub fn preflight(self) -> bool {
         match self {
             Self::Memory(register @ Memory::Register { .. }) => register.pins_user_pages(),
-            _ => true,
+            Self::Memory(Memory::AioSetup | Memory::AioDestroy) => true,
+            _ => false,
         }
     }
 }
 impl Memory {
-    /// Pinning must start and resume on the same original-mm route.
+    /// ABI classification selects the Linux operation. Its actual ranges,
+    /// provider capabilities and effects decide whether anything must stop.
+    pub fn original_mm(self) -> bool {
+        matches!(
+            self,
+            Self::Attach
+                | Self::Detach
+                | Self::Break
+                | Self::Unmap
+                | Self::Remap
+                | Self::Map
+                | Self::Protect
+                | Self::Lock { .. }
+                | Self::NameVma
+                | Self::BindPolicy
+                | Self::HomeNode
+                | Self::Advice { .. }
+                | Self::Userfault
+        )
+    }
+    /// Registration operations that may pin user pages.
     pub fn pins_user_pages(self) -> bool {
         matches!(
             self,

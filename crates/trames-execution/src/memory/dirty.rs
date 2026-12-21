@@ -34,20 +34,21 @@ pub fn harvest_chunk(
     changed
 }
 
-/// amd64 Hosted and Guest share the same present/writable/D test. Only the
-/// owner of the detached or joined page table may consume the hardware bit.
+/// Inspect the word obtained when an amd64 leaf was atomically removed.
+/// The exchange, not an earlier load, orders us against the final D update.
+#[inline]
+pub fn x86_dirty(flags: u64) -> Option<bool> {
+    (flags & 3 == 3).then_some(flags & (1 << 6) != 0)
+}
+
+/// Only the owner of the joined page table may clear the hardware bit.
 #[inline]
 pub fn take_x86_dirty(pte: &AtomicU64) -> Option<bool> {
-    const DIRTY: u64 = 1 << 6;
-    let flags = pte.load(Relaxed);
-    if flags & 3 != 3 {
-        return None;
+    let dirty = x86_dirty(pte.load(Relaxed))?;
+    if dirty {
+        pte.fetch_and(!(1 << 6), Relaxed);
     }
-    if flags & DIRTY == 0 {
-        return Some(false);
-    }
-    pte.fetch_and(!DIRTY, Relaxed);
-    Some(true)
+    Some(dirty)
 }
 
 pub struct DirtyPages {

@@ -512,6 +512,12 @@ impl Vfs {
     pub fn map_count_limit(&self) -> trames_memory::MapCount {
         self.pseudo.borrow().map_count.clone()
     }
+    pub fn aio_limits(&self) -> AioLimits {
+        self.pseudo.borrow().aio.clone()
+    }
+    pub fn possible_cpus(&self) -> usize {
+        self.pseudo.borrow().runtime.cpu_count.max(1)
+    }
     pub fn descriptor_ceiling(&self) -> DescriptorCeiling {
         self.pseudo.borrow().nr_open.clone()
     }

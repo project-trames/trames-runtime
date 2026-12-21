@@ -7,6 +7,7 @@ use super::*;
 pub(crate) struct Committed {
     pub value: u64,
     pub completion: trames_memory::MappingCompletion,
+    pub closed: Vec<Arc<dyn trames_memory::SyncResource>>,
 }
 
 pub(crate) fn concurrent<C: Cpu>(
@@ -14,26 +15,32 @@ pub(crate) fn concurrent<C: Cpu>(
     pid: u32,
     number: u32,
     args: [u64; 6],
+    user: &impl trames_memory::CpuMemory,
     target: &alloc::sync::Weak<dyn trames_shared::IoWake>,
 ) -> Result<Option<Committed>, tasks::AdmissionWait> {
     use trames_memory::MappingProgress;
-    let result = {
+    let (result, closed) = {
         let _permit =
             tasks::admit_one(task, pid, target)?.expect("original concurrent mapping task");
         let p = &mut *task.write();
         p.linux.vfs.sync_task_namespaces();
         p.linux.vfs.set_process_context(pid);
         p.linux.vfs.set_lock_owner(p.tgid);
-        let Some(result) =
-            p.linux
-                .mapping_live_for::<crate::profile::GuestAbi>(number, args, &mut p.memory)
-        else {
+        let Some(result) = p.linux.mapping_from_task::<crate::profile::GuestAbi>(
+            number,
+            args,
+            user,
+            &mut p.memory,
+        ) else {
             return Ok(None);
         };
-        if !matches!(&result, MappingProgress::Retry(_)) {
+        let closed = if matches!(&result, MappingProgress::Retry(_)) {
+            Vec::new()
+        } else {
             p.memory.memory_report();
-        }
-        result
+            p.memory.take_closed_resources()
+        };
+        (result, closed)
     };
     Ok(Some(match result {
         MappingProgress::Retry(wait) => {
@@ -52,8 +59,40 @@ pub(crate) fn concurrent<C: Cpu>(
         MappingProgress::Committed { value, completion } => Committed {
             value: value.unwrap_or_else(super::super::error),
             completion,
+            closed,
         },
     }))
+}
+
+/// AIO imports have already passed seccomp and own their lookup/input.
+pub(crate) fn concurrent_aio<C: Cpu>(
+    task: &tasks::Handle<C>,
+    pid: u32,
+    mut file: trames_linux::FileCheckpoint,
+    source: &trames_linux::DirectSyscalls,
+    memory: &mut impl trames_memory::CpuMemory,
+    target: &alloc::sync::Weak<dyn trames_shared::IoWake>,
+) -> Result<trames_linux::IoAttempt, (trames_linux::FileCheckpoint, tasks::AdmissionWait)> {
+    use trames_linux::IoAttempt;
+    loop {
+        let edit = {
+            let _permit = match tasks::admit_one(task, pid, target) {
+                Ok(Some(permit)) => permit,
+                Ok(None) => return Ok(IoAttempt::FileCheckpoint(file)),
+                Err(wait) => return Err((file, wait)),
+            };
+            match source.edit_aio_mapping(file, &mut task.write().memory) {
+                Ok(edit) => edit,
+                Err(original) => return Ok(IoAttempt::FileCheckpoint(original)),
+            }
+        };
+        // The only second edit is rollback after the accepted output failed.
+        // All waits return a real PendingIo and relinquish this worker.
+        match crate::profile::user(memory, |user| edit.resume(source, user, pid, target)) {
+            IoAttempt::FileCheckpoint(rollback) => file = rollback,
+            result => return Ok(result),
+        }
+    }
 }
 
 impl<C: Cpu> Lifecycle<C> {

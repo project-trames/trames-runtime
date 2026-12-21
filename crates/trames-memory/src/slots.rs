@@ -82,6 +82,14 @@ impl Pages {
         debug_assert!(previous.is_none());
         self.readers.set(Some(next.clone()));
     }
+    // Joined copyout can borrow the table mutably without changing the
+    // VA index. Return it to the *current* root before running another task.
+    pub(super) fn resume(&mut self, mm: &crate::Mm) {
+        if self.readers.get_mut().is_none() && !self.is_empty() {
+            let readers = mm.mappings.with(|root| root.as_ref()?.slots.clone());
+            self.expose(readers.as_ref());
+        }
+    }
     fn withdraw(&mut self) {
         if let Some(readers) = self.readers.get_mut().take() {
             drop(readers.0.take());

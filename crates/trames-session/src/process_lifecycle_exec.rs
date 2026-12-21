@@ -30,9 +30,11 @@ impl<C: Cpu> Lifecycle<C> {
                 p.linux.vfs.sync_task_namespaces();
                 p.linux.vfs.set_process_context(job.work.pid);
                 p.linux.vfs.set_lock_owner(p.tgid);
+                let number = job.structural_call().expect("accepted exec").number();
                 let request = exec::Request::capture(
                     p,
-                    job.structural_call().expect("accepted exec").number(),
+                    &mut job.entry,
+                    number,
                     args(&*job.work.cpu),
                     self.birth.memory_limits.per_process,
                     self.birth.started,
@@ -51,7 +53,15 @@ impl<C: Cpu> Lifecycle<C> {
                     }
                     // A resident lookup error neither queues work nor wakes an
                     // owner. Keep its accepted errno inline until source commit.
-                    Err(error) => p.exec_pending = Some(exec::Preparation::Error(error)),
+                    Err(trames_kernel::user_access::Failure::Error(errno)) => {
+                        p.exec_pending = Some(exec::Preparation::Error(Errno(errno)));
+                    }
+                    Err(trames_kernel::user_access::Failure::Page(fault)) => {
+                        job.release_checkpoint();
+                        job.waiting = Some(crate::run_queue::WaitState::page(
+                            crate::run_queue::PageWait::new(fault.wait),
+                        ));
+                    }
                 }
             }
             if let Some(result) = &p.exec_pending {

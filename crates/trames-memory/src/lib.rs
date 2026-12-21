@@ -14,7 +14,7 @@ mod anonymous;
 mod attachments;
 mod backing;
 pub use attachments::SegmentAttachment;
-pub use backing::SharedAnonymousPages;
+pub use backing::{SharedAnonymousPages, SharedQueue};
 pub use trames_execution::memory::mapping::AnonymousEdit;
 mod atomic;
 #[cfg(feature = "bench-internals")]
@@ -153,6 +153,7 @@ use backing::Backed;
 pub use backing::{
     backing_changed, backing_invalidated, external_memory_changed, JoinedWrites, MappingRemap,
     PageBacking, PageSource, SyncCompletion, SyncExecutor, SyncRange, SyncResource, WriteDomain,
+    WriteTracking,
 };
 use core::{cell::Cell, fmt, sync::atomic::AtomicU64, sync::atomic::Ordering};
 pub use cpu_memory::{
@@ -533,6 +534,7 @@ struct Original {
     anonymous: anonymous::Anonymous,
     edits: MappingEdits,
     anonymous_retired: Vec<anonymous::Retirement>,
+    retiring_layouts: BTreeSet<u64>,
     frames: slots::Pages,
     free_frames: Slots<usize>,
     limit: usize,
@@ -556,7 +558,6 @@ struct Original {
     task_users: core::cell::OnceCell<Arc<parallel::Users>>,
     #[cfg(any(feature = "software-execution", test))]
     software_cache: Option<parallel::SnapshotCache>,
-    layout_publication: Option<Arc<layout::Publication>>,
     layout_cold_revision: Option<u64>,
     layout_index: Option<layout::Inventory>,
     layout_wait: Vec<Arc<layout::Layout>>,
@@ -746,6 +747,7 @@ impl Memory {
             anonymous: anonymous::Anonymous::default(),
             edits: Default::default(),
             anonymous_retired: Vec::new(),
+            retiring_layouts: Default::default(),
             frames: slots::Pages::new(),
             free_frames: Slots::new(),
             limit,
@@ -763,7 +765,6 @@ impl Memory {
             task_users: Default::default(),
             #[cfg(any(feature = "software-execution", test))]
             software_cache: None,
-            layout_publication: None,
             layout_cold_revision: None,
             layout_index: None,
             layout_wait: Vec::new(),
@@ -957,6 +958,15 @@ impl Memory {
             return Err(MemoryError::Permission { address, access });
         }
         Ok(entry)
+    }
+
+    // VMA attributes never require a physical page, a charge or provider I/O.
+    fn mapping_attributes(&self, address: u64) -> Option<&Page> {
+        let base = address & !(PAGE_SIZE - 1);
+        if let Some(&slot) = self.owner.pages.get(&base) {
+            return self.owner.frames[slot].as_ref();
+        }
+        self.owner.anonymous.page(base)
     }
 
     #[inline]
@@ -1223,6 +1233,14 @@ impl Memory {
     }
 
     fn unmap_inner(&mut self, address: u64, end: u64) -> Result<(), MemoryError> {
+        self.remove_mapping(address, end, None)
+    }
+    fn remove_mapping(
+        &mut self,
+        address: u64,
+        end: u64,
+        moved: Option<core::ops::Range<u64>>,
+    ) -> Result<(), MemoryError> {
         #[cfg(any(feature = "software-execution", test))]
         let len = end - address;
         self.check_mapping_boundary(address)?;
@@ -1233,7 +1251,20 @@ impl Memory {
         self.owner.mm.locks.remove(address, end);
         self.invalidate_proc_reads(address, end);
         self.invalidate_sparse_translations();
-        self.retire_anonymous_range(address, end);
+        {
+            let original = &mut *self.owner;
+            for (_, range) in original.anonymous.overlapping(address, end) {
+                if let Some(b) = &range.template.page.backing {
+                    if b.shared {
+                        backing::capture_close(&mut original.closed_resources, &b.object);
+                    }
+                    if moved.is_none() {
+                        b.object.unmapped();
+                    }
+                }
+            }
+        }
+        self.retire_anonymous_move(address, end, moved.as_ref());
         if self.owner.anonymous.overlaps(address, end) {
             self.note_anonymous_change(address, end);
             self.owner.anonymous.remove(address, end);
@@ -1255,20 +1286,11 @@ impl Memory {
                 if let Some(backing) = &p.backing {
                     backing.detach(&p.charge);
                     if backing.shared {
-                        let key = backing.object.sync_key();
-                        if key.is_none_or(|key| !original.closed_resources.contains_key(&key)) {
-                            if let Some(resource) = backing.object.close_resource() {
-                                original.closed_resources.insert(
-                                    key.unwrap_or_else(new_backing_identity),
-                                    Arc::new(backing::BackingClose {
-                                        resource,
-                                        _backing: backing.object.clone(),
-                                    }),
-                                );
-                            }
-                        }
+                        backing::capture_close(&mut original.closed_resources, &backing.object);
                     }
-                    backing.object.unmapped();
+                    if moved.is_none() {
+                        backing.object.unmapped();
+                    }
                 }
             }
             original.frames[frame] = None;
@@ -1502,7 +1524,7 @@ impl Memory {
         // boundaries must still pass its may_split policy before any effects.
         for boundary in [address, end] {
             if self
-                .page_for_access_unchecked(boundary)
+                .mapping_attributes(boundary)
                 .is_none_or(|page| page.permissions != permissions)
             {
                 self.check_mapping_boundary(boundary)?;
@@ -1511,22 +1533,19 @@ impl Memory {
         self.owner
             .attachments
             .check_protect(address, end, permissions)?;
+        let mut external_code = false;
         for (base, p) in self.mapping_descriptors(address, end) {
-            if permissions.execute && p.backing.as_ref().is_some_and(|b| !b.object.executable()) {
-                return Err(MemoryError::Permission {
-                    address: base,
-                    access: Access::Execute,
-                });
+            let Some(b) = &p.backing else { continue };
+            if permissions.execute {
+                if !b.object.executable() {
+                    return Err(MemoryError::Permission {
+                        address: base,
+                        access: Access::Execute,
+                    });
+                }
+                external_code |= b.object.external_code_updates();
             }
-            if permissions.write
-                && p.backing.as_ref().is_some_and(|b| {
-                    if b.shared {
-                        !b.object.writable()
-                    } else {
-                        !b.object.private_writable()
-                    }
-                })
-            {
+            if permissions.write && !b.object.may_write(b.shared) {
                 return Err(MemoryError::Permission {
                     address: base,
                     access: Access::Write,
@@ -1573,12 +1592,8 @@ impl Memory {
             let page = original.frames[frame].as_mut().expect("validated page");
             page.permissions = permissions;
             page.instruction_revision = original.code_revision;
-            original.has_external_code |= permissions.execute
-                && page
-                    .backing
-                    .as_ref()
-                    .is_some_and(|b| b.object.external_code_updates());
         }
+        original.has_external_code |= external_code;
         original.revision = original.revision.wrapping_add(1);
         #[cfg(any(feature = "software-execution", test))]
         self.refresh_mapping_mmu(address, len);

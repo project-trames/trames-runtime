@@ -552,14 +552,13 @@ impl Socket {
         s.dropped = 0;
         Ok((out, size))
     }
-    pub fn ring_pages(
+    pub fn ring_source(
         &self,
-        source_only: bool,
         owner: Arc<dyn Send + Sync>,
         offset: u64,
         len: u64,
         shared: bool,
-    ) -> Result<Vec<Arc<dyn trames_memory::PageBacking>>> {
+    ) -> Result<Arc<dyn trames_memory::PageBacking>> {
         if offset != 0 || !shared {
             return Err(NetError(22));
         }
@@ -567,7 +566,7 @@ impl Socket {
             .ring
             .as_ref()
             .ok_or(NetError(22))?
-            .pages(owner, len, source_only)
+            .source(owner, len)
     }
     pub fn set_option_bytes(&self, level: u32, name: u32, bytes: &[u8]) -> Result<()> {
         if (level, name) == (1, 13) {

@@ -333,9 +333,8 @@ impl ExecutionState for Space {
     }
 
     fn invalidate_mappings(&self, ranges: &[Range<u64>]) -> Result<MappingWithdrawal, MemoryError> {
-        // Only private anonymous mappings are admitted here. The writer
-        // excludes installs and explicit publication. Active user CPUs may
-        // still use old translations until the architecture barrier completes.
+        // The mm writer excludes installation. Running peers can still
+        // finish a store until the descriptor is broken and acknowledged.
         #[cfg(session_write_probe)]
         session::local().mapping_edits.fetch_add(1, Relaxed);
         let mut slot = self.tables.try_write().expect("exclusive mapping edit");
@@ -343,24 +342,38 @@ impl ExecutionState for Space {
             return Ok(0.into());
         };
         assert!(!tables.admission.has_readers());
+        let mut retired = Vec::new();
+        let mut defer = false;
+        let delayed = &mut defer;
+        let held = &mut retired;
+        let removed = tables.remove(ranges, true, move || {
+            if arch::BROADCAST_REVOKE {
+                return None;
+            }
+            // The issuer is in the kernel and can no longer use an old
+            // user address. Force revalidation of its resident root without
+            // making it a peer in its own acknowledgement barrier.
+            let cpu = session::trames_guest_cpu();
+            if self.users.current(cpu) {
+                self.users.leave(cpu);
+            }
+            *delayed = self.users.revoke_parked(None);
+            (*delayed).then_some(held)
+        });
         for range in ranges {
             tables.writes.remove_range(range.clone());
-        }
-        let mut retired = Vec::new();
-        let defer = !arch::BROADCAST_REVOKE && self.users.revoke_parked(None);
-        let removed = tables.remove(ranges, defer.then_some(&mut retired));
-        if !defer {
-            return Ok(0.into());
         }
         let generation = tables.root.generation();
         drop(slot);
         if !removed {
-            // Another writer may still be waiting for this same translation.
-            // Join its barrier without invalidating or kicking a new user.
+            // A second edit may still depend on a prior translation.
             return Ok(MappingWithdrawal {
                 generation: 0,
                 wait: self.users.pending(),
             });
+        }
+        if !defer {
+            return Ok(0.into());
         }
         let wait = self.users.withdraw(retired);
         Ok(MappingWithdrawal {
@@ -434,6 +447,7 @@ impl Tables {
     fn harvest(&self, mark: &mut dyn FnMut(u64)) {
         use core::sync::atomic::AtomicU64;
         let mut changed = false;
+        let mark = &mut |va| self.writes.record_dirty(va, mark);
         for (base, mask) in self.writes.tracked_chunks() {
             #[cfg(session_write_probe)]
             let mark = &mut {
@@ -466,12 +480,19 @@ impl Tables {
             self.root.revoke();
         }
     }
-    fn remove(&mut self, ranges: &[Range<u64>], mut held: Option<&mut Vec<Retired>>) -> bool {
+    fn remove<'a>(
+        &mut self,
+        ranges: &[Range<u64>],
+        live: bool,
+        after_break: impl FnOnce() -> Option<&'a mut Vec<Retired>>,
+    ) -> bool {
         let root = Table::root(&self.root);
         let mut changed = false;
-        root.clear(0, ranges, &mut changed);
+        let writes = (live && self.writes.tracks_files()).then_some(&self.writes);
+        root.clear(0, ranges, &mut changed, writes);
         if changed {
             self.root.revoke();
+            let mut held = after_break();
             root.prune(0, ranges, &self.root, &mut held);
         }
         changed
@@ -480,7 +501,7 @@ impl Tables {
         for range in ranges {
             if !range.is_empty() {
                 self.writes.remove_range(range.clone());
-                self.remove(core::slice::from_ref(&range), None);
+                self.remove(core::slice::from_ref(&range), false, || None);
             }
         }
     }
@@ -616,7 +637,7 @@ impl Drop for Tables {
         // Dormant CPUs hold only the physical root, never the mm. Leave the
         // supervisor half intact and break the user half before returning
         // any subordinate storage, including on failed full revalidation.
-        self.remove(&[0..arch::USER_END], None);
+        self.remove(&[0..arch::USER_END], false, || None);
     }
 }
 
@@ -647,7 +668,7 @@ impl Active {
     }
 
     pub(super) fn matches(&self, mm: &Mm, resident: &Resident) -> bool {
-        !self.space.users.stale(self.cpu)
+        self.space.users.current(self.cpu)
             && mm.uses_execution_state(self.space.as_ref())
             && resident.matches(mm)
     }

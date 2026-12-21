@@ -392,7 +392,7 @@ impl Memory {
         {
             snapshot.anonymous.mappings = self
                 .owner
-                .observe_mappings(Some(registry.code_epoch.clone()));
+                .observe_mappings(Some(registry.code_epoch.clone()), false);
         }
         let mut previous = removed.iter().peekable();
         for &base in &changed {
@@ -846,6 +846,8 @@ mod tests {
             memory
                 .map_shared_anonymous(0x10000, 64 * PAGE_SIZE, Permissions::RW, false)
                 .unwrap();
+            // Exercise refresh of 64 existing frames, independent of mmap policy.
+            memory.materialize_descriptors(0x10000, 64 * PAGE_SIZE as usize);
             let object = memory.owner.frames[memory.owner.pages[&0x10000]]
                 .as_ref()
                 .unwrap()
@@ -1079,6 +1081,7 @@ mod tests {
         let far = base + (1 << 30);
         m.map_shared_anonymous(base, PAGE_SIZE, Permissions::RW, false)
             .unwrap();
+        m.materialize_descriptors(base, PAGE_SIZE as usize);
         m.map(far, 1 << 28, Permissions::RW).unwrap();
         let mut registry = Registry::default();
         registry.use_fastmem();
@@ -1120,6 +1123,7 @@ mod tests {
         let base = 1 << 35;
         m.map_shared_anonymous(base, PAGE_SIZE, Permissions::RW, false)
             .unwrap();
+        m.materialize_descriptors(base, PAGE_SIZE as usize);
         let slot = m.owner.pages.get(&base).copied().unwrap();
         let mut registry = Registry::default();
         registry.use_fastmem();
@@ -1128,6 +1132,7 @@ mod tests {
         m.unmap(base, PAGE_SIZE).unwrap();
         m.map_shared_anonymous(base, PAGE_SIZE, Permissions::R, false)
             .unwrap();
+        m.materialize_descriptors(base, PAGE_SIZE as usize);
         assert_eq!(m.owner.pages.get(&base), Some(&slot));
         let mut current = m.parallel_view(&mut registry).unwrap();
         current.enable_fastmem();

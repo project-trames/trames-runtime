@@ -544,6 +544,7 @@ impl Arena {
 
 // Eager direct indexing is a software CPU policy, independent of
 // whether a particular execution has started, yielded or dropped its cache.
+#[cfg(any(feature = "software-execution", test))]
 pub(super) const DIRECT_MAPPING_BYTES: u64 = 64 * 1024;
 
 impl Memory {

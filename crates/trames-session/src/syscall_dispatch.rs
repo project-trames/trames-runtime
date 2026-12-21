@@ -6,7 +6,7 @@ use crate::run_queue::{Epoch, Job, WaitState};
 use crate::PendingEntry;
 use alloc::sync::Arc;
 use core::time::Duration;
-use trames_memory::CpuMemory;
+use trames_memory::{CpuMemory, TaskAccess as _};
 use trames_shared::prelude::*;
 use trames_shared::time::Instant;
 
@@ -915,26 +915,78 @@ fn execute_user<C: Cpu>(
             }
             job.entry.decision = Some(entry);
         }
-        // Decide before custody: pure policy errors need
-        // neither mm quiescence nor an owner callback.
-        // Carry an allowed/deferred decision exactly once.
-        if epoch.as_ref().is_some_and(|epoch| epoch.local_vm)
-            && work.syscalls.as_ref().is_some_and(|snapshot| {
-                snapshot.seccomp.mode() != 0 || matches!(crate::profile::number(cpu), 0 | 1 | 427)
-            })
-            && crate::structural::Call::from_cpu(cpu).is_some_and(|call| call.preflight())
-            && !(crate::profile::number(cpu) == 214 && crate::profile::argument(cpu, 0) == 0)
-        {
-            let snapshot = work.syscalls.as_ref().expect("custody task");
-            if snapshot.seccomp.mode() != 0 {
-                let entry = snapshot.seccomp.entry_cpu(cpu);
-                if let Some(value) = entry.completed() {
-                    work.trace.finish(cpu, value);
-                    syscalls += 1;
-                    break 'entry None;
+        // dispatch_entry already evaluated the policy and resolved denials.
+        // Carry its decision through custody waits or a structural handoff.
+        if let Some(snapshot) = &work.syscalls {
+            if epoch.as_ref().is_some_and(|epoch| epoch.local_vm)
+                && crate::structural::Call::from_cpu(cpu)
+                    .and_then(crate::structural::Call::memory)
+                    .is_some_and(crate::structural::Memory::original_mm)
+            {
+                let number = crate::profile::number(cpu);
+                let args = core::array::from_fn(|i| crate::profile::argument(cpu, i));
+                if !(number == 214 && args[0] == 0) {
+                    let task = work.task.as_ref().expect("original local mapping task");
+                    let began = Instant::now();
+                    match crate::process::lifecycle::mapping::concurrent(
+                        task,
+                        work.pid,
+                        number,
+                        args,
+                        &*memory,
+                        &epoch.as_ref().unwrap().io_target,
+                    ) {
+                        Ok(None) => {
+                            job.entry.decision = Some(snapshot.seccomp.entry_cpu(cpu));
+                            vm_checkpoint = true;
+                            break 'entry Some(result);
+                        }
+                        Ok(Some(committed)) => {
+                            // An accepted operation has exactly one result. Hardware
+                            // retains the pins, software retires its operand rows.
+                            // Neither wait is permission to replay the call.
+                            let value = committed.value;
+                            let completion = committed
+                                .completion
+                                .or_else(|| memory.request_mapping_completion());
+                            let completion = snapshot
+                                .direct
+                                .finish_mapping_close(committed.closed, completion);
+                            let elapsed = began.elapsed();
+                            job.stats.live_mapping_edits += 1;
+                            job.stats.live_mapping_time += elapsed;
+                            if snapshot.profile {
+                                syscall_time += elapsed;
+                            }
+                            syscalls += 1;
+                            if let Some(wait) = completion {
+                                parked = Some(crate::run_queue::WaitState::page(
+                                    crate::run_queue::PageWait::with_result(wait, Some(value)),
+                                ));
+                                break 'entry Some(SliceOutcome::Yield { instructions: 0 });
+                            }
+                            work.trace.finish(cpu, value);
+                            break 'entry None;
+                        }
+                        Err(wait) => {
+                            job.entry.decision = Some(snapshot.seccomp.entry_cpu(cpu));
+                            job.entry.outcome = Some(result);
+                            parked = Some(crate::run_queue::WaitState::Custody(Arc::new(wait)));
+                            break 'entry Some(SliceOutcome::Yield { instructions: 0 });
+                        }
+                    }
                 }
-                job.entry.decision = Some(entry);
             }
+        }
+        // Software operand rows require original custody before pinning.
+        // Hardware imports through the current task. Only an accepted AIO
+        // allocation or removal needs a short original-mm transaction.
+        if let Some(snapshot) = work.syscalls.as_ref().filter(|_| {
+            C::Access::SOFTWARE
+                && epoch.as_ref().is_some_and(|epoch| epoch.local_vm)
+                && crate::structural::Call::from_cpu(cpu).is_some_and(|call| call.preflight())
+        }) {
+            job.entry.decision = Some(snapshot.seccomp.entry_cpu(cpu));
             vm_checkpoint = true;
             break 'entry Some(result);
         }
@@ -1860,67 +1912,42 @@ fn execute_user<C: Cpu>(
                     }
                 }
             }
-            // Release this CPU's old translation rights before requesting
-            // a change to its own mm. Only the issuer can wait for the
-            // resulting acknowledgement. The syscall is accepted once.
-            if epoch.as_ref().is_some_and(|epoch| epoch.local_vm)
-                && snapshot.seccomp.mode() == 0
-                && matches!(
-                    crate::profile::number(cpu),
-                    214 | 215 | 216 | 222 | 226 | 233
-                )
+            if let Some(call) = epoch
+                .as_ref()
+                .filter(|e| e.local_vm)
+                .and_then(|_| crate::structural::Call::from_cpu(cpu))
             {
-                let number = crate::profile::number(cpu);
-                let args = core::array::from_fn(|i| crate::profile::argument(cpu, i));
-                if number != 233 || args[2] as u32 == 4 {
-                    if let Some(engine) = engine {
-                        C::detach_user_mappings(engine);
+                if let Some(limits) = snapshot.limits.as_ref().filter(|_| call.exec()) {
+                    use trames_kernel::user_access::Failure;
+                    // Stay on the issuing task and its current mm until all
+                    // arguments are owned. No group stop for a page wait.
+                    let began = snapshot.profile.then(Instant::now);
+                    let imported = crate::process::exec::Input::progress(
+                        &mut job.entry,
+                        memory,
+                        call.number(),
+                        crate::profile::arguments(cpu),
+                        || limits.limits.stack_limit(),
+                    );
+                    if let Some(began) = began {
+                        syscall_time += began.elapsed();
                     }
-                    let task = work.task.as_ref().expect("original local mapping task");
-                    let began = Instant::now();
-                    match crate::process::lifecycle::mapping::concurrent(
-                        task,
-                        work.pid,
-                        number,
-                        args,
-                        &epoch.as_ref().unwrap().io_target,
-                    ) {
-                        Ok(None) => {}
-                        Ok(Some(committed)) => {
-                            // An accepted operation has exactly one result. Hardware
-                            // retains the pins, software retires its operand rows.
-                            // Neither wait is permission to replay the call.
-                            let value = committed.value;
-                            let completion = committed
-                                .completion
-                                .or_else(|| memory.request_mapping_completion());
-                            let elapsed = began.elapsed();
-                            job.stats.live_mapping_edits += 1;
-                            job.stats.live_mapping_time += elapsed;
-                            if snapshot.profile {
-                                syscall_time += elapsed;
-                            }
-                            syscalls += 1;
-                            if let Some(wait) = completion {
-                                parked = Some(crate::run_queue::WaitState::page(
-                                    crate::run_queue::PageWait::with_result(wait, Some(value)),
-                                ));
-                                break 'entry Some(SliceOutcome::Yield { instructions: 0 });
-                            }
-                            work.trace.finish(cpu, value);
-                            break 'entry None;
-                        }
-                        Err(wait) => {
+                    match imported {
+                        Ok(()) => {}
+                        Err(Failure::Page(fault)) => {
                             job.entry.outcome = Some(result);
-                            parked = Some(crate::run_queue::WaitState::Custody(Arc::new(wait)));
+                            parked =
+                                Some(WaitState::page(crate::run_queue::PageWait::new(fault.wait)));
                             break 'entry Some(SliceOutcome::Yield { instructions: 0 });
+                        }
+                        Err(Failure::Error(errno)) => {
+                            job.entry.import = None;
+                            work.trace.finish(cpu, 0u64.wrapping_sub(errno as u64));
+                            syscalls += 1;
+                            break 'entry None;
                         }
                     }
                 }
-            }
-            if epoch.as_ref().is_some_and(|epoch| epoch.local_vm)
-                && crate::structural::Call::from_cpu(cpu).is_some()
-            {
                 if snapshot.seccomp.mode() != 0 {
                     job.entry.decision = Some(snapshot.seccomp.entry_cpu(cpu));
                 }

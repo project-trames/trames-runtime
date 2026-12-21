@@ -66,6 +66,10 @@ pub struct Mm {
     // installs this registry. A descriptor probe needs no fault service.
     pub(super) userfaults: Option<Arc<crate::userfault::Faults>>,
     pub(super) ic_epoch: Arc<AtomicU64>,
+    pub(super) layout_publication:
+        trames_shared::state::Slot<Option<Arc<crate::layout::Publication>>>,
+    pub(super) file_mappings: crate::providers::FileMappings,
+    pub(super) file_writes: Arc<crate::writeback::FileWrites>,
     // Private bytes are already canonical. A change in any actor survives
     // retirement of that actor and replacement of its translation caches.
     private_dirty: AtomicBool,
@@ -107,6 +111,9 @@ impl Mm {
             userfaults: Default::default(),
             locks: Default::default(),
             ic_epoch: Arc::default(),
+            layout_publication: Default::default(),
+            file_mappings: Default::default(),
+            file_writes: Default::default(),
             private_dirty: AtomicBool::new(false),
             writes: Default::default(),
             async_providers: AtomicBool::new(async_providers),
@@ -467,11 +474,11 @@ impl Memory {
         if self.mapping_retirements_pending() {
             self.reclaim_unused();
         }
-        let epoch = self.backing_epoch();
         let original = &mut *self.owner;
+        original.withdraw_file_changes();
         let mut edits = core::mem::take(&mut original.edits);
         let edited = !edits.explicit.is_empty();
-        if cold || edited || original.providers.due(epoch) {
+        {
             let providers = &mut original.providers;
             if cold {
                 for (&base, &slot) in &original.pages {
@@ -485,7 +492,7 @@ impl Memory {
                         providers.update(base, None);
                     }
                 }
-                if providers.due(epoch) {
+                {
                     let mut replaced = alloc::collections::BTreeSet::new();
                     providers.changes(
                         |base| {
@@ -502,17 +509,18 @@ impl Memory {
                     }
                 }
             }
-            providers.advance(epoch);
+            providers.finish_registration();
         }
         Mm::publish_mappings(&mut original.mm, edits.explicit.into_iter(), edits.ranges);
         if let Some(root) = original.live_mappings().filter(|_| !edited && !cold) {
             original.frames.expose(root.slots.as_ref());
         } else {
-            original.observe_mappings(Some(original.mm.ic_epoch.clone()));
+            original.observe_mappings(Some(original.mm.ic_epoch.clone()), true);
         }
     }
     pub(super) fn mapping_retirements_pending(&self) -> bool {
         !self.owner.anonymous_retired.is_empty()
+            || self.owner.mm.file_mappings.changed()
             || self.owner.has_backings
                 && self.owner.private_invalidation_revision
                     != crate::backing::private_invalidation_revision()
@@ -598,8 +606,16 @@ mod tests {
         assert!(m.owner.pages.is_empty());
         expect(&mut m, &installed, core::slice::from_ref(&(base..end)));
         assert!(m.owner.mm.hardware_publication_matches(&sparse_token));
-        m.map_shared_anonymous(low, p, Permissions::RW, false)
-            .unwrap();
+        // Shared anonymous mappings now stay sparse even for one page.
+        // Explicit fixed storage must still invalidate the slot publication.
+        m.map_backed(
+            low,
+            crate::SharedAnonymousPages::fixed_mapping(1),
+            true,
+            Permissions::RW,
+            false,
+        )
+        .unwrap();
         assert_eq!(m.owner.pages.len(), 1);
         expect(&mut m, &installed, core::slice::from_ref(&(low..low + p)));
         assert!(!m.owner.mm.hardware_publication_matches(&sparse_token));
@@ -624,6 +640,29 @@ mod tests {
         expect(&mut m, &installed, &[]);
         assert_eq!(m.resident_bytes(), 0);
         assert!(m.owner.anonymous_retired.is_empty());
+    }
+
+    #[test]
+    fn joined_copyout_restores_explicit_slots_without_a_provider_poll() {
+        let mut m = Memory::unprojected(1 << 24);
+        let p = PAGE_SIZE;
+        m.map(p, p * 2, Permissions::RW).unwrap();
+        m.write_array(p, [1u8; 4]).unwrap();
+        m.write_array(2 * p, [2u8; 4]).unwrap();
+        m.prepare_hardware().unwrap();
+        let root = m.owner.mm.mappings.load().unwrap();
+        let token = m.owner.mm.hardware_publication();
+        assert!(!m.owner.providers.needs_refresh());
+        for value in [3, 4] {
+            // A joined copyout such as CLONE_PARENT_SETTID takes exclusive
+            // slot custody, but doesn't edit either mapping.
+            m.write_array(p, [value; 4]).unwrap();
+            let task = m.task_memory().unwrap();
+            assert!(Arc::ptr_eq(&root, &task.mm().mappings.load().unwrap()));
+            assert!(task.mm().hardware_publication_matches(&token));
+            assert_eq!(task.read_array::<4>(p), Ok([value; 4]));
+            assert_eq!(task.read_array::<4>(2 * p), Ok([2; 4]));
+        }
     }
 
     #[test]

@@ -146,6 +146,19 @@ pub(crate) fn bind_for<A: crate::LinuxMemoryAbi>(
     a: [u64; 6],
     can_move_all: bool,
 ) -> Result<u64, Errno> {
+    let plan = prepare_bind::<A>(memory, a, can_move_all)?;
+    apply_bind(memory.owner_mut(), plan)
+}
+pub(crate) struct Binding {
+    start: u64,
+    end: u64,
+    mode: u32,
+}
+pub(crate) fn prepare_bind<A: crate::LinuxMemoryAbi>(
+    memory: &impl CpuMemory,
+    a: [u64; 6],
+    can_move_all: bool,
+) -> Result<Option<Binding>, Errno> {
     let (mode, has_node) = arguments(memory, a[2], a[3], a[4])?;
     let flags = a[5] as u32;
     if flags & !7 != 0 {
@@ -156,14 +169,19 @@ pub(crate) fn bind_for<A: crate::LinuxMemoryAbi>(
     }
     let (start, end) = range::<A>(a[0], a[1])?;
     if start == end {
-        return Ok(0);
+        return Ok(None);
     }
     let mode = normalize(mode, has_node)?;
     if end > A::ADDRESS_LIMIT {
         return Err(Errno(14));
     }
+    Ok(Some(Binding { start, end, mode }))
+}
+pub(crate) fn apply_bind(memory: &mut Memory, plan: Option<Binding>) -> Result<u64, Errno> {
+    let Some(Binding { start, end, mode }) = plan else {
+        return Ok(0);
+    };
     memory
-        .owner_mut()
         .bind_numa_policy(start, end - start, mode)
         .map_err(|e| match e {
             MemoryError::Unmapped(_) => Errno(14),

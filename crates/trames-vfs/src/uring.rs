@@ -520,9 +520,6 @@ impl Uring {
         )
     }
 
-    pub fn queue_pages(&self) -> Vec<Arc<trames_memory::SharedPage>> {
-        self.pages.clone()
-    }
     pub fn read_queue<const N: usize>(&self, offset: usize) -> [u8; N] {
         let mut bytes = [0; N];
         self.pages[offset / PAGE_SIZE as usize].copy_read(offset % PAGE_SIZE as usize, &mut bytes);
@@ -677,16 +674,6 @@ impl Vfs {
         let mut rings = Vec::new();
         visit(&self.descriptor(fd).ok()?.open.borrow(), &mut rings)?;
         Some(rings)
-    }
-    /// Retain the exact CPU byte domain of both ring mappings for one frozen
-    /// cohort. Providers retain original OFDs; queue access shares their canonical
-    /// SharedPage allocation. Even malformed concurrent guest writes remain under
-    /// the interpreter's existing region guards, never bare Mapping copies.
-    pub fn uring_queue_pages(&self, fd: u32) -> Result<Vec<Arc<dyn trames_memory::PageBacking>>> {
-        let ring = self.uring(fd)?;
-        let mut pages = self.mapping_pages(fd, 0, ring.ring_bytes, true, true)?;
-        pages.extend(self.mapping_pages(fd, 0x1000_0000, ring.sqe_bytes, true, true)?);
-        Ok(pages)
     }
     pub fn uring_descriptors(&self) -> Vec<(u32, Arc<Uring>)> {
         // Reuse the lazy ring index to avoid scanning unrelated FD tables.

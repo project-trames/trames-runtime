@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Original-mm anonymous edits; complex mappings keep joined custody.
+//! Original-mm edits and completion of hardware or software withdrawal.
 use super::*;
 
 #[cfg(any(feature = "software-execution", test))]
@@ -98,9 +98,8 @@ impl Memory {
         }
     }
 
-    /// None declines before effects. File/custom mappings, pins materialized
-    /// into explicit descriptors, userfaults and older retained generations
-    /// continue through the original complete checkpoint.
+    /// None declines before effects. An immutable software projection,
+    /// explicit device slot or non-local callback needs its original owner.
     pub fn edit_anonymous_live(
         &mut self,
         address: u64,
@@ -111,7 +110,7 @@ impl Memory {
             return root.borrow_mut().edit_anonymous_live(address, len, edit);
         }
         let end = Self::mapping_end(address, len).ok()?;
-        self.edit_private_ranges(core::slice::from_ref(&(address..end)), Some(edit), |m| {
+        self.edit_live_ranges(core::slice::from_ref(&(address..end)), Some(edit), |m| {
             m.apply_anonymous_edit(address, len, edit)
         })
     }
@@ -135,15 +134,25 @@ impl Memory {
                 target,
             }))));
         }
-        // A zero-size source creates a shared alias. File/provider aliases
-        // remain with their original layout admission and callbacks.
-        if source.is_empty()
-            || target.is_empty()
-            || Self::mapping_end(source.start, source.end - source.start).is_err()
-            || Self::mapping_end(target.start, target.end - target.start).is_err()
+        // A zero-size source is inspected, never revoked. Linux still
+        // removes a fixed target before rechecking the source.
+        if target.is_empty() || Self::mapping_end(target.start, target.end - target.start).is_err()
         {
             return None;
         }
+        if source.is_empty() {
+            if !self.hardware_mappings() || source.start != source.end {
+                return None;
+            }
+            return self.edit_live_ranges(core::slice::from_ref(&target.clone()), None, |memory| {
+                Ok(run(Remap {
+                    memory,
+                    source,
+                    target,
+                }))
+            });
+        }
+        Self::mapping_end(source.start, source.end - source.start).ok()?;
         let mut ranges = [source.clone(), target.clone()];
         let count = if source.start == target.start {
             ranges[0].end = source.end.max(target.end);
@@ -154,7 +163,7 @@ impl Memory {
             }
             2
         };
-        self.edit_private_ranges(&ranges[..count], None, |memory| {
+        self.edit_live_ranges(&ranges[..count], None, |memory| {
             Ok(run(Remap {
                 memory,
                 source,
@@ -163,7 +172,28 @@ impl Memory {
         })
     }
 
-    fn edit_private_ranges<T>(
+    /// An accepted sparse file mapping or locked/populated placement can
+    /// replace an occupied range. The caller owns the checked Linux plan.
+    /// Keep its result, including a post-commit errno, through withdrawal.
+    pub fn replace_sparse_live<T>(
+        &mut self,
+        address: u64,
+        len: u64,
+        apply: impl FnOnce(&mut Memory) -> T,
+    ) -> Option<Result<MappingProgress<T>, MemoryError>> {
+        if let Some(root) = self.owner.shared() {
+            return root.borrow_mut().replace_sparse_live(address, len, apply);
+        }
+        if !self.hardware_mappings() {
+            return None;
+        }
+        let end = Self::mapping_end(address, len).ok()?;
+        self.edit_live_ranges(core::slice::from_ref(&(address..end)), None, |mm| {
+            Ok(apply(mm))
+        })
+    }
+
+    pub(crate) fn edit_live_ranges<T>(
         &mut self,
         ranges: &[core::ops::Range<u64>],
         edit: Option<AnonymousEdit>,
@@ -203,21 +233,30 @@ impl Memory {
                 return None;
             }
         }
+        let hardware = self.hardware_mappings() && !state.software_mappings();
         if state.software_mappings() && !self.owner.projected()
-            || self.owner.mm.userfaults_active()
+            || !hardware && self.owner.mm.userfaults_active()
             || self.mapping_cleanup_pending()
             || !self.owner.edits.explicit.is_empty()
-            || matches!(edit, Some(AnonymousEdit::Protect(p)) if p.execute)
-            || matches!(edit, Some(AnonymousEdit::Map { permissions, .. }) if permissions.execute)
+            || !hardware && matches!(edit, Some(AnonymousEdit::Protect(p)) if p.execute)
+            || !hardware
+                && matches!(edit, Some(AnonymousEdit::Map { permissions, .. }) if permissions.execute)
         {
             return None;
         }
         let mut layout_only = matches!(edit, Some(AnonymousEdit::Reserve { .. }));
         for region in ranges {
             let (address, end) = (region.start, region.end);
-            if self.owner.pages.range(address..end).next().is_some()
-                || self.owner.mm.locks.overlaps(address, end)
-            {
+            if self.owner.pages.range(address..end).next().is_some() {
+                return None;
+            }
+            if hardware {
+                // Every sparse leaf is already covered by the mm gate and
+                // its withdrawal. Source admission belongs to the fault.
+                layout_only = layout_only && !self.owner.anonymous.overlaps(address, end);
+                continue;
+            }
+            if self.owner.mm.locks.overlaps(address, end) {
                 return None;
             }
             // Unmapping a placement-bound VMA changes the old View's immutable
@@ -237,10 +276,10 @@ impl Memory {
                 && matches!(edit, Some(AnonymousEdit::Protect(p)) if p.write);
             for (_, r) in self.owner.anonymous.overlapping(address, end) {
                 layout_only = false;
-                // Upgrading a still-immutable software loan requires a join.
-                if r.template.page.permissions.execute
-                    || r.template.page.backing.is_some()
-                    || (enabling_write && !r.template.writable_aliases)
+                let page = &r.template.page;
+                if page.permissions.execute
+                    || page.backing.is_some()
+                    || enabling_write && !r.template.writable_aliases
                 {
                     return None;
                 }
@@ -561,7 +600,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_and_unsupported_replacements_keep_the_current_mapping() {
+    fn failed_replacement_preserves_bytes_and_executable_replacement_retires_them() {
         let (mut memory, _, backend) = source();
         let mut view = memory.task_memory().unwrap();
         view.write_array(BASE, 17u64.to_le_bytes()).unwrap();
@@ -576,18 +615,30 @@ mod tests {
             ),
             Some(Err(MemoryError::Overlap(BASE)))
         ));
-        assert!(memory
-            .edit_anonymous_live(
+        assert_eq!(view.read_u64(BASE), Ok(17));
+        assert_eq!(backend.edits.load(Ordering::Relaxed), 0);
+        assert!(matches!(
+            memory.edit_anonymous_live(
                 BASE,
                 PAGE_SIZE,
                 AnonymousEdit::Map {
                     permissions: Permissions::RX,
-                    replace: true
+                    replace: true,
                 }
-            )
-            .is_none());
-        assert_eq!(view.read_u64(BASE), Ok(17));
-        assert_eq!(backend.edits.load(Ordering::Relaxed), 0);
+            ),
+            Some(Ok(MappingProgress::Committed {
+                completion: None,
+                ..
+            }))
+        ));
+        view.refresh_mappings();
+        assert_eq!(view.read_u64(BASE), Ok(0));
+        assert_eq!(view.check(BASE, 1, Access::Execute), Ok(()));
+        assert!(matches!(
+            view.write_array(BASE, [17]),
+            Err(MemoryError::Permission { .. })
+        ));
+        assert_eq!(backend.edits.load(Ordering::Relaxed), 1);
     }
 
     #[test]

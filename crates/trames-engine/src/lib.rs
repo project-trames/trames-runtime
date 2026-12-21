@@ -285,9 +285,6 @@ pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + '
     /// parking, switching tasks, returning a fault, or completing a caught panic.
     /// Called even when entry/binding failed; default backends compile to a no-op.
     fn finish_execution(_: &mut Self::Engine) {}
-    /// End any installed user mapping scope before an in-place mm edit.
-    /// The current worker and its execution budget remain assigned.
-    fn detach_user_mappings(_: &mut Self::Engine) {}
     /// Complete any worker-local deferred register state before observing or
     /// replacing architectural state, cloning/migrating this task, or leaving
     /// the assignment (including a caught panic). Ordinary execution methods
@@ -400,9 +397,9 @@ pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + '
     fn image_memory(limit: usize) -> Memory {
         Memory::unprojected(limit)
     }
-    fn initialize_mm(_: &mut Memory) -> Result<(), MemoryError> {
-        Ok(())
-    }
+    /// Establish the backend's root before TaskAccess::attach_prepared.
+    /// A CPU that only supplies traps still needs a usable address space.
+    fn initialize_mm(memory: &mut Memory) -> Result<(), MemoryError>;
     fn bind_access(_: &mut Self::Access) {}
     fn take_hardware_wait(
         _: &mut Self::Engine,
