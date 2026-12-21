@@ -351,7 +351,7 @@ impl Backend {
     }
     pub(crate) fn poll(
         &mut self,
-        memory: &mut impl CpuMemory,
+        memory: &mut dyn Buffers,
         id: u64,
     ) -> Result<Option<u64>, MemoryError> {
         let Some(job) = self.jobs.get(id) else {

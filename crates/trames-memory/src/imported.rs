@@ -208,6 +208,7 @@ impl Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hardware_shared::tests::ImportedStorage;
     use alloc::{alloc::alloc_zeroed, alloc::dealloc};
     use core::{alloc::Layout, sync::atomic::AtomicUsize, sync::atomic::Ordering};
     struct Owner {
@@ -623,5 +624,358 @@ mod tests {
         assert_ne!(view.instruction_page_identity(0x10000).unwrap(), worker);
         assert_eq!(view.fetch_u32(0x10000).unwrap(), 0xd65f03c0);
         assert!(!view.exclusive_write(0x10000, &old, Some(token)).unwrap());
+    }
+
+    fn resolve_imported_pages(
+        task: &TaskMemory,
+        base: u64,
+        pages: u64,
+    ) -> (Vec<Arc<dyn HardwareStorage>>, Vec<HardwareWriteFrame>) {
+        let mut owners = Vec::with_capacity(pages as usize);
+        let mut writes = Vec::with_capacity(pages as usize);
+        for index in 0..pages {
+            let va = base + index * PAGE_SIZE;
+            // SAFETY: single test hardware root; imported mapping owns the bytes.
+            let admission = unsafe {
+                task.mm().hosted_root().resolve_hosted(
+                    &task.fault(),
+                    va,
+                    Access::Write,
+                    |_| panic!("imported mapping must not allocate private storage"),
+                    |mapping| Ok(ImportedStorage::new(mapping)),
+                )
+            }
+            .unwrap();
+            owners.push(admission.owner);
+            writes.push(admission.write.expect("writable imported page grant"));
+        }
+        (owners, writes)
+    }
+
+    #[derive(Clone, Copy)]
+    enum ReleaseOrder {
+        DeviceFirst,
+        CpusFirst,
+        WaitCancelledFirst,
+    }
+
+    fn check_imported_lifecycle(mut memory: Memory, order: ReleaseOrder) {
+        let base = 0x10000;
+        let pages = 4;
+        let len = pages * PAGE_SIZE;
+
+        // 1. Import a 4-page SharedMapping at 0x10000 with independent revision & drop counters.
+        let old_drops = Arc::new(AtomicUsize::new(0));
+        let old_revision = Arc::new(core::sync::atomic::AtomicU64::new(0));
+        let old_mapping = mapping(old_drops.clone()).with_external_revision(old_revision.clone());
+        let old_device = old_mapping.clone();
+        let lease = memory
+            .map_imported_resource(base, len, old_mapping)
+            .unwrap();
+
+        // 2. Resolve all 4 pages via TaskMemory and hosted hardware fault resolution.
+        let task = memory.task_memory().unwrap();
+        let (old_owners, old_writes) = resolve_imported_pages(&task, base, pages);
+        for write in &old_writes {
+            assert!(write.needs_publication());
+            assert!(Arc::ptr_eq(
+                write.publication_epoch().unwrap(),
+                &old_revision
+            ));
+        }
+
+        // 3. Register two CPUs on HardwareUsers and hand old physical storages to withdrawal.
+        let users = HardwareUsers::<Arc<dyn HardwareStorage>, 2>::default();
+        users.enter(0);
+        users.enter(1);
+        let wait = users.withdraw(old_owners).unwrap();
+        assert!(!wait.ready());
+        assert!(users.stale(0) && users.stale(1));
+        assert_eq!(old_drops.load(Ordering::Relaxed), 0);
+
+        // 4. Publish dirty writes, finish task access, partially protect/replace/move, cancel lease & reap.
+        let rev_before = old_revision.load(Ordering::Relaxed);
+        task.mm()
+            .hosted_root()
+            .publish_dirty(&old_writes[0])
+            .unwrap();
+        assert_eq!(old_revision.load(Ordering::Relaxed), rev_before + 1);
+        drop(task);
+        memory.publish_joined().unwrap();
+
+        memory.protect(base, PAGE_SIZE, Permissions::R).unwrap();
+        memory
+            .map_fixed(base + PAGE_SIZE, PAGE_SIZE, Permissions::RW)
+            .unwrap();
+        memory.write(base + PAGE_SIZE, &[0x5a]).unwrap();
+        memory
+            .remap(
+                base + 2 * PAGE_SIZE,
+                2 * PAGE_SIZE,
+                0x20000,
+                2 * PAGE_SIZE,
+                false,
+            )
+            .unwrap();
+
+        drop(lease);
+        assert!(memory.mapping_cleanup_pending());
+        assert!(memory.reap_mapping_cleanup().unwrap());
+        assert!(memory.is_free(base, PAGE_SIZE));
+        assert!(memory.is_free(0x20000, 2 * PAGE_SIZE));
+        assert_eq!(memory.read_array::<1>(base + PAGE_SIZE).unwrap(), [0x5a]);
+        assert_eq!(old_drops.load(Ordering::Relaxed), 0);
+
+        // 5. Reimport an independent 4-page SharedMapping at 0x10000, write known bytes, get new write grants.
+        memory.unmap(base + PAGE_SIZE, PAGE_SIZE).unwrap();
+        let new_drops = Arc::new(AtomicUsize::new(0));
+        let new_revision = Arc::new(core::sync::atomic::AtomicU64::new(0));
+        let new_mapping = mapping(new_drops.clone()).with_external_revision(new_revision.clone());
+        let new_lease = memory
+            .map_imported_resource(base, len, new_mapping)
+            .unwrap();
+        new_lease.commit();
+        for index in 0..pages {
+            let marker = [0x40 + index as u8; 8];
+            memory.write(base + index * PAGE_SIZE, &marker).unwrap();
+        }
+
+        let mut task = memory.task_memory().unwrap();
+        let (new_owners, new_writes) = resolve_imported_pages(&task, base, pages);
+        for write in &new_writes {
+            assert!(Arc::ptr_eq(
+                write.publication_epoch().unwrap(),
+                &new_revision
+            ));
+        }
+
+        // 6. Publishing dirty with any old HardwareWriteFrame must fail with InvalidRange
+        // without affecting the new allocation's revision, bytes, or exclusive write state.
+        let new_rev_before = new_revision.load(Ordering::Relaxed);
+        let old_rev_before = old_revision.load(Ordering::Relaxed);
+        let mut expected = [0u8; 8];
+        let excl_token = task.exclusive_read(base, &mut expected).unwrap();
+        assert_eq!(expected, [0x40; 8]);
+        for old_write in &old_writes {
+            assert_eq!(
+                task.mm().hosted_root().publish_dirty(old_write),
+                Err(MemoryError::InvalidRange)
+            );
+        }
+        assert_eq!(new_revision.load(Ordering::Relaxed), new_rev_before);
+        assert_eq!(old_revision.load(Ordering::Relaxed), old_rev_before);
+        for index in 0..pages {
+            assert_eq!(
+                task.read_array::<8>(base + index * PAGE_SIZE).unwrap(),
+                [0x40 + index as u8; 8]
+            );
+        }
+        assert!(task
+            .exclusive_write(base, &expected, Some(excl_token))
+            .unwrap());
+
+        // 7. Simulated device writes to the cancelled old allocation after cleanup;
+        // the new mapping must remain completely unaffected.
+        for index in 0..pages {
+            unsafe {
+                old_device
+                    .pointer()
+                    .add(index as usize * PAGE_SIZE as usize)
+                    .write_volatile(0xee);
+            }
+        }
+        old_revision.fetch_add(1, Ordering::Relaxed);
+        external_memory_changed();
+        assert_eq!(new_revision.load(Ordering::Relaxed), new_rev_before);
+        for index in 0..pages {
+            assert_eq!(
+                task.read_array::<8>(base + index * PAGE_SIZE).unwrap(),
+                [0x40 + index as u8; 8]
+            );
+        }
+
+        // 8. Verify release ordering: old allocation must never drop before the last
+        // live holder releases it, and must drop exactly once afterward.
+        match order {
+            ReleaseOrder::DeviceFirst => {
+                drop(old_device);
+                assert_eq!(old_drops.load(Ordering::Relaxed), 0);
+                assert!(!wait.ready());
+                users.leave(0);
+                assert_eq!(old_drops.load(Ordering::Relaxed), 0);
+                assert!(!wait.ready());
+                users.leave(1);
+                assert!(wait.ready());
+                assert_eq!(old_drops.load(Ordering::Relaxed), 1);
+            }
+            ReleaseOrder::CpusFirst => {
+                users.leave(0);
+                assert_eq!(old_drops.load(Ordering::Relaxed), 0);
+                assert!(!wait.ready());
+                users.leave(1);
+                assert!(wait.ready());
+                assert_eq!(old_drops.load(Ordering::Relaxed), 0);
+                drop(old_device);
+                assert_eq!(old_drops.load(Ordering::Relaxed), 1);
+            }
+            ReleaseOrder::WaitCancelledFirst => {
+                struct NoopWake;
+                impl trames_shared::IoWake for NoopWake {
+                    fn wake_io(&self, _: &Arc<trames_shared::IoSignal>) {}
+                }
+                let target: Arc<dyn trames_shared::IoWake> = Arc::new(NoopWake);
+                let signal = trames_shared::IoSignal::new(1, Arc::downgrade(&target));
+                let subs = wait.subscribe(&signal);
+                drop(subs);
+                drop(wait);
+                drop(signal);
+                drop(target);
+                assert_eq!(old_drops.load(Ordering::Relaxed), 0);
+                users.leave(0);
+                assert_eq!(old_drops.load(Ordering::Relaxed), 0);
+                drop(old_device);
+                assert_eq!(old_drops.load(Ordering::Relaxed), 0);
+                users.leave(1);
+                assert_eq!(old_drops.load(Ordering::Relaxed), 1);
+            }
+        }
+
+        // 9. New mapping remains fully readable/writable and drops cleanly on unmap.
+        task.write_array(base, [0x99u8; 4]).unwrap();
+        assert_eq!(unsafe { new_owners[0].pointer().read_volatile() }, 0x99);
+        task.mm()
+            .hosted_root()
+            .publish_dirty(&new_writes[0])
+            .unwrap();
+        assert_eq!(new_revision.load(Ordering::Relaxed), new_rev_before + 1);
+        drop(new_owners);
+        drop(task);
+        memory.publish_joined().unwrap();
+        assert_eq!(memory.read_array::<4>(base).unwrap(), [0x99u8; 4]);
+        memory.write(base, &[0x77u8; 4]).unwrap();
+        assert_eq!(memory.read_array::<4>(base).unwrap(), [0x77u8; 4]);
+        assert_eq!(new_drops.load(Ordering::Relaxed), 0);
+        memory.unmap(base, len).unwrap();
+        assert!(memory.is_free(base, len));
+        assert_eq!(new_drops.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn imported_lifecycle_withdrawal_reimport_and_release_orders() {
+        for order in [
+            ReleaseOrder::DeviceFirst,
+            ReleaseOrder::CpusFirst,
+            ReleaseOrder::WaitCancelledFirst,
+        ] {
+            check_imported_lifecycle(Memory::default(), order);
+            check_imported_lifecycle(Memory::unprojected(DEFAULT_MEMORY_LIMIT), order);
+        }
+    }
+
+    fn check_same_allocation_reimport_invalidates_old_grant(mut memory: Memory) {
+        let base = 0x10000;
+        let pages = 4;
+        let len = pages * PAGE_SIZE;
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let revision = Arc::new(core::sync::atomic::AtomicU64::new(0));
+        let shared = mapping(drops.clone()).with_external_revision(revision.clone());
+        let device = shared.clone();
+        // Retain the interned SharedPage so re-importing the same physical
+        // allocation reuses the exact same SharedPage identity and pointer,
+        // isolating mapping-identity (Charge) invalidation.
+        let retained_page = shared.shared_page();
+
+        let lease = memory
+            .map_imported_resource(base, len, shared.clone())
+            .unwrap();
+        let task = memory.task_memory().unwrap();
+        let (old_owners, old_writes) = resolve_imported_pages(&task, base, pages);
+        let old_pointer = old_owners[0].pointer();
+        let users = HardwareUsers::<Arc<dyn HardwareStorage>, 2>::default();
+        users.enter(0);
+        users.enter(1);
+        let wait = users.withdraw(old_owners).unwrap();
+        task.mm()
+            .hosted_root()
+            .publish_dirty(&old_writes[0])
+            .unwrap();
+        drop(task);
+        memory.publish_joined().unwrap();
+
+        memory.protect(base, PAGE_SIZE, Permissions::R).unwrap();
+        memory
+            .map_fixed(base + PAGE_SIZE, PAGE_SIZE, Permissions::RW)
+            .unwrap();
+        memory
+            .remap(
+                base + 2 * PAGE_SIZE,
+                2 * PAGE_SIZE,
+                0x20000,
+                2 * PAGE_SIZE,
+                false,
+            )
+            .unwrap();
+        drop(lease);
+        assert!(memory.reap_mapping_cleanup().unwrap());
+        memory.unmap(base + PAGE_SIZE, PAGE_SIZE).unwrap();
+
+        // Remap the exact same physical allocation at the exact same virtual address 0x10000.
+        let new_lease = memory.map_imported_resource(base, len, shared).unwrap();
+        new_lease.commit();
+        memory.write(base, &[0x2a; 8]).unwrap();
+
+        let mut task = memory.task_memory().unwrap();
+        let (new_owners, new_writes) = resolve_imported_pages(&task, base, pages);
+        assert_eq!(old_pointer, new_owners[0].pointer());
+        assert_eq!(old_writes[0].base, new_writes[0].base);
+        assert_eq!(old_writes[0].storage, new_writes[0].storage);
+        assert!(old_writes[0].physical.ptr_eq(&new_writes[0].physical));
+        assert!(old_writes[0].grant.same(&new_writes[0].grant));
+        assert!(!old_writes[0].binding.ptr_eq(&new_writes[0].binding));
+
+        let rev_before = revision.load(Ordering::Relaxed);
+        let mut expected = [0u8; 8];
+        let excl_token = task.exclusive_read(base, &mut expected).unwrap();
+        assert_eq!(expected, [0x2a; 8]);
+        for old_write in &old_writes {
+            assert_eq!(
+                task.mm().hosted_root().publish_dirty(old_write),
+                Err(MemoryError::InvalidRange)
+            );
+        }
+        assert_eq!(revision.load(Ordering::Relaxed), rev_before);
+        assert!(task
+            .exclusive_write(base, &expected, Some(excl_token))
+            .unwrap());
+
+        task.mm()
+            .hosted_root()
+            .publish_dirty(&new_writes[0])
+            .unwrap();
+        assert_eq!(revision.load(Ordering::Relaxed), rev_before + 1);
+
+        drop(new_owners);
+        drop(task);
+        memory.publish_joined().unwrap();
+        memory.unmap(base, len).unwrap();
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        users.leave(0);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        users.leave(1);
+        assert!(wait.ready());
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        drop(retained_page);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        drop(device);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn reimporting_same_physical_allocation_at_same_va_invalidates_old_write_grant() {
+        check_same_allocation_reimport_invalidates_old_grant(Memory::default());
+        check_same_allocation_reimport_invalidates_old_grant(Memory::unprojected(
+            DEFAULT_MEMORY_LIMIT,
+        ));
     }
 }

@@ -14,14 +14,22 @@ mod acceleration;
 mod backend;
 mod protocol;
 pub use protocol::{Invocation, TransferMetrics};
-#[cfg(target_os = "none")]
-#[path = "resident.rs"]
-mod backend;
+#[cfg(any(test, target_os = "none"))]
+#[cfg_attr(
+    test,
+    expect(
+        dead_code,
+        reason = "Hosted tests drive Guest jobs without the Guest display and recording entry points"
+    )
+)]
+mod resident;
 pub use backend::Backend;
 #[cfg(target_os = "none")]
 pub use backend::{
     Device, Display, DisplaySession, Graph, Job, Recording, Request, Submission, SurfaceLease,
 };
+#[cfg(target_os = "none")]
+use resident as backend;
 #[cfg(not(target_os = "none"))]
 pub type DisplaySession = trames_wayland::Server;
 mod context;

@@ -17,13 +17,13 @@ mod events;
 mod fences;
 #[cfg(any(test, target_os = "none"))]
 pub use events::{Events, Routes};
-#[cfg(target_os = "none")]
+#[cfg(any(test, target_os = "none"))]
 mod guest;
 #[cfg(any(test, target_os = "none"))]
 mod reply;
 #[cfg(any(test, target_os = "none"))]
 mod snapshot;
-#[cfg(target_os = "none")]
+#[cfg(any(test, target_os = "none"))]
 pub use guest::{Channel, Connector};
 
 pub const VERSION: u64 = 0x54524d53564b3032;

@@ -239,14 +239,17 @@ impl Pending {
         }
         self.arm(pid, target);
         let compile = self.compile.unwrap();
-        self.deadline = lease.job_deadline(compile.job);
         // Subscription and the deciding result check share the same context
         // lease; publish/disconnect also wakes on panic or owner cancellation.
         self.task_subscription = lease.subscribe_compile(compile.job, self.signal());
         let (value, transfers) = lease.poll_with_transfers(memory, compile.job);
         stats.transfers.merge(transfers);
         match value {
-            Ok(None) => Attempt::Blocked(self),
+            Ok(None) => {
+                // The deciding poll can rearm the job with a new deadline.
+                self.deadline = lease.job_deadline(compile.job);
+                Attempt::Blocked(self)
+            }
             Err(trames_memory::MemoryError::Pending(page))
                 if lease.retains_page_wait(compile.job) =>
             {

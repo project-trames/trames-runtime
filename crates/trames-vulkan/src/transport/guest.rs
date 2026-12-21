@@ -5,10 +5,8 @@ use super::{
     snapshot::{Mapping, Snapshot},
     *,
 };
-use crate::{
-    Budget, Buffers, Device, Graph, Job, JobSubscription, Request, Submission, SurfaceLease,
-    TransferMetrics,
-};
+use crate::resident::{Device, DisplaySession, Graph, Job, Request, Submission, SurfaceLease};
+use crate::{Budget, Buffers, JobSubscription, TransferMetrics};
 use alloc::{borrow::Cow, collections::BTreeMap, sync::Arc};
 use core::{
     sync::atomic::{AtomicU64, Ordering},
@@ -34,6 +32,10 @@ pub trait Channel: Send + Sync {
 }
 use super::events::Bell;
 
+#[cfg(test)]
+#[path = "guest_tests.rs"]
+mod tests;
+
 #[derive(Clone)]
 pub struct Connector {
     channel: Arc<dyn Channel>,
@@ -55,7 +57,7 @@ impl Connector {
     pub fn events(&self) -> &Arc<Events> {
         &self.events
     }
-    pub fn bind_display(&self, session: crate::DisplaySession) -> bool {
+    pub fn bind_display(&self, session: DisplaySession) -> bool {
         self.display.set(Arc::downgrade(&session)).is_ok()
     }
     pub fn display(
@@ -1199,15 +1201,20 @@ impl Graph for Remote {
                 None if pending => Wake::Legacy,
                 _ => Wake::Writeback(Bell::default()),
             },
-            observed: AtomicU64::new(observed),
             session: self.0.clone(),
             op: p.operation,
             args: p.args,
-            id: AtomicU64::new(if pending { p.job } else { 0 }),
             compile: pending && p.value != 0,
-            started: Instant::now(),
-            delay: AtomicU64::new(if pending { p.deadline_ns } else { u64::MAX }),
-            output: deferred.into(),
+            progress: Slot::new(Some(Progress {
+                id: if pending { p.job } else { 0 },
+                observed,
+                deadline: if pending {
+                    deadline(p.deadline_ns)
+                } else {
+                    None
+                },
+                output: deferred,
+            })),
         })))
     }
 }
@@ -1220,15 +1227,27 @@ enum Wake {
 struct Ticket {
     targets: Vec<fences::Generation>,
     wake: Wake,
-    observed: AtomicU64,
     op: u64,
     args: [u64; 16],
     session: Arc<Session>,
-    id: AtomicU64,
     compile: bool,
-    started: Instant,
-    delay: AtomicU64,
-    output: trames_shared::state::Slot<Option<Reply>>,
+    progress: Slot<Option<Progress>>,
+}
+
+// Only the context lease can poll. It takes the entire operation, including
+// responsibility for cancelling a rearmed host job. Closing the slot is final.
+#[derive(Default)]
+struct Progress {
+    id: u64,
+    observed: u64,
+    deadline: Option<Instant>,
+    output: Option<Reply>,
+}
+fn deadline(ns: u64) -> Option<Instant> {
+    if ns == u64::MAX {
+        return None;
+    }
+    Instant::now().checked_add(Duration::from_nanos(ns))
 }
 impl Ticket {
     fn bell(&self) -> &Bell {
@@ -1238,39 +1257,41 @@ impl Ticket {
             Wake::Legacy => self.session.bell(),
         }
     }
-    fn publish(&self, mut output: Reply, m: &mut dyn Buffers) -> Result<Option<u64>, MemoryError> {
+    fn publish(
+        &self,
+        current: &mut Progress,
+        mut output: Reply,
+        m: &mut dyn Buffers,
+    ) -> Result<Option<u64>, MemoryError> {
         // Only the context lease may poll. Take ownership before accessing
         // user memory, so cancellation never waits on a page under the gate.
         let result = output.copy(m);
         if matches!(result, Err(MemoryError::Pending(_))) {
             output.suspend(&self.session.fences, self.args[0]);
-            drop(self.output.replace(Some(output)));
+            current.output = Some(output);
         }
         result
     }
-}
-impl Job for Ticket {
-    fn subscribe(&self, signal: &Arc<IoSignal>) -> JobSubscription {
-        (self.bell().ready.subscribe(signal), None)
-    }
-    fn poll(
+    fn advance(
         &self,
+        current: &mut Progress,
         m: &mut dyn Buffers,
         metrics: &mut TransferMetrics,
     ) -> Result<Option<u64>, MemoryError> {
-        if let Some(output) = self.output.take() {
-            if let Some(value) = self.publish(output, m)? {
+        if let Some(output) = current.output.take() {
+            if let Some(value) = self.publish(current, output, m)? {
                 return Ok(Some(value));
             }
         }
-        let id = self.id.load(Ordering::Acquire);
+        let id = current.id;
         if id == 0 {
             return Ok(Some(LOST));
         }
         // If the shared wakeup ring already delivered a zero-output completion,
         // retire the ticket locally without an extra POLL VM exit.
         if let Some((value, clean_device)) = self.bell().take_completion() {
-            if self.id.swap(0, Ordering::AcqRel) == 0 {
+            current.id = 0;
+            if self.progress.with(|slot| slot.is_none()) {
                 return Ok(Some(LOST));
             }
             let mut p = Packet::new(POLL, self.session.id, 0);
@@ -1285,8 +1306,7 @@ impl Job for Ticket {
         // The host subscribed before its own deciding poll. Until this
         // job is signalled or its timer expires no new exit is needed.
         let generation = self.bell().generation();
-        if generation == self.observed.load(Ordering::Acquire)
-            && self.deadline().is_none_or(|end| Instant::now() < end)
+        if generation == current.observed && current.deadline.is_none_or(|end| Instant::now() < end)
         {
             return Ok(None);
         }
@@ -1346,7 +1366,6 @@ impl Job for Ticket {
             metrics.download_bytes += reply.len() as u64;
             self.session
                 .apply_plan(&mut snapshot, self.op, &self.args, &reply)?;
-            self.observed.store(generation, Ordering::Release);
             p = Packet::new(POLL, self.session.id, id);
             p.input = snapshot.data.len() as u64;
             metrics.upload_bytes += p.input;
@@ -1355,30 +1374,24 @@ impl Job for Ticket {
                 return Ok(Some(LOST));
             };
             reply = data;
-        } else {
-            self.observed.store(generation, Ordering::Release);
         }
-        if p.status == PENDING {
-            // Cancellation may have overtaken the rearm on another CPU.
-            if self.id.load(Ordering::Acquire) == 0 {
-                self.session.release(CANCEL, id);
-                return Ok(Some(LOST));
-            }
-            let elapsed = Instant::now()
-                .saturating_duration_since(self.started)
-                .as_nanos() as u64;
-            self.delay
-                .store(elapsed.saturating_add(p.deadline_ns), Ordering::Release);
-            return self.publish(Reply::new(reply, None, metrics), m);
+        current.observed = generation;
+        if p.status != PENDING {
+            current.id = 0;
         }
-        if self.id.swap(0, Ordering::AcqRel) == 0 || p.status != DONE {
+        if self.progress.with(|slot| slot.is_none()) || !matches!(p.status, PENDING | DONE) {
             self.session.fences.forget(self.args[0]);
             return Ok(Some(LOST));
         }
+        if p.status == PENDING {
+            current.deadline = deadline(p.deadline_ns);
+            return self.publish(current, Reply::new(reply, None, metrics), m);
+        }
+        current.deadline = None;
         if p.value == 0 {
             self.session.committed(self.op, &self.args, &reply)
         }
-        let result = self.publish(Reply::new(reply, Some(p.value), metrics), m);
+        let result = self.publish(current, Reply::new(reply, Some(p.value), metrics), m);
         self.session.fences.response(
             (self.op, &self.args),
             &p,
@@ -1389,22 +1402,53 @@ impl Job for Ticket {
         );
         result
     }
-    fn cancel(&self) {
-        let id = self.id.swap(0, Ordering::AcqRel);
-        if id != 0 {
-            self.session.release(CANCEL, id);
+    fn release(&self, current: Progress) {
+        if current.id != 0 {
+            self.session.release(CANCEL, current.id);
         }
-        // The last device reply can be in a poller's hands (id already
-        // zero). Wake that subscriber even when the slot is empty.
-        drop(self.output.take());
-        self.bell().signal();
+    }
+}
+impl Job for Ticket {
+    fn subscribe(&self, signal: &Arc<IoSignal>) -> JobSubscription {
+        (self.bell().ready.subscribe(signal), None)
+    }
+    fn poll(
+        &self,
+        m: &mut dyn Buffers,
+        metrics: &mut TransferMetrics,
+    ) -> Result<Option<u64>, MemoryError> {
+        let Some(mut current) = self
+            .progress
+            .with(|slot| slot.as_mut().map(core::mem::take))
+        else {
+            return Ok(Some(LOST));
+        };
+        let result = self.advance(&mut current, m, metrics);
+        // No user access, exchange, notification or reply destructor under the
+        // gate. Cancellation while polling must also win against a page wait.
+        let waiting = matches!(result, Ok(None) | Err(MemoryError::Pending(_)));
+        let active = self.progress.with(|slot| {
+            if slot.is_none() {
+                return false;
+            }
+            *slot = waiting.then(|| core::mem::take(&mut current));
+            true
+        });
+        self.release(current);
+        if waiting && !active {
+            Ok(Some(LOST))
+        } else {
+            result
+        }
+    }
+    fn cancel(&self) {
+        if let Some(current) = self.progress.take() {
+            self.bell().signal();
+            self.release(current);
+        }
     }
     fn deadline(&self) -> Option<Instant> {
-        let delay = self.delay.load(Ordering::Acquire);
-        if delay == u64::MAX {
-            return None;
-        }
-        self.started.checked_add(Duration::from_nanos(delay))
+        self.progress.with(|slot| slot.as_ref()?.deadline)
     }
     fn is_compile(&self) -> bool {
         self.compile
@@ -1412,10 +1456,8 @@ impl Job for Ticket {
 }
 impl Drop for Ticket {
     fn drop(&mut self) {
-        // An ordinary completed job has no remote id or live subscribers.
-        let id = *self.id.get_mut();
-        if id != 0 {
-            self.session.release(CANCEL, id);
+        if let Some(current) = self.progress.get_mut().take() {
+            self.release(current);
         }
     }
 }

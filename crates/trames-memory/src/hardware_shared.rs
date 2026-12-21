@@ -2418,29 +2418,40 @@ pub(crate) mod tests {
             assert!(self.borrows.fetch_sub(1, Ordering::Relaxed) != 0);
         }
     }
+    pub(crate) struct ImportedStorage {
+        mapping: SharedMapping,
+        borrows: AtomicUsize,
+    }
+    impl ImportedStorage {
+        pub(crate) fn new(mapping: SharedMapping) -> Arc<Self> {
+            Arc::new(Self {
+                mapping,
+                borrows: AtomicUsize::new(0),
+            })
+        }
+    }
+    // SAFETY: SharedMapping retains the underlying allocation and pointer validity
+    // for the lifetime of this HardwareStorage; host borrows are balanced.
+    unsafe impl HardwareStorage for ImportedStorage {
+        fn pointer(&self) -> *mut u8 {
+            self.mapping.pointer()
+        }
+        fn physical_address(&self) -> u64 {
+            0
+        }
+        fn shared_mapping(&self) -> Option<SharedMapping> {
+            Some(self.mapping.clone())
+        }
+        fn begin_host_access(&self) {
+            self.borrows.fetch_add(1, Ordering::Relaxed);
+        }
+        fn end_host_access(&self) {
+            assert!(self.borrows.fetch_sub(1, Ordering::Relaxed) > 0);
+        }
+    }
+
     #[test]
     fn explicit_shared_mapping_keeps_external_aliases_and_opaque_exports_refused() {
-        struct Imported {
-            mapping: SharedMapping,
-            borrows: AtomicUsize,
-        }
-        unsafe impl HardwareStorage for Imported {
-            fn pointer(&self) -> *mut u8 {
-                self.mapping.pointer()
-            }
-            fn physical_address(&self) -> u64 {
-                0
-            }
-            fn shared_mapping(&self) -> Option<SharedMapping> {
-                Some(self.mapping.clone())
-            }
-            fn begin_host_access(&self) {
-                self.borrows.fetch_add(1, Ordering::Relaxed);
-            }
-            fn end_host_access(&self) {
-                assert!(self.borrows.fetch_sub(1, Ordering::Relaxed) > 0);
-            }
-        }
         let file = trames_shared::SharedFile::anonymous().unwrap();
         file.set_len(16384).unwrap();
         let owner = Arc::new(file.map(0, 16384).unwrap());
@@ -2460,10 +2471,7 @@ pub(crate) mod tests {
                 |mapping| {
                     assert_eq!(mapping.allocation_len(), 16384);
                     assert_eq!(mapping.allocation_offset(), 4096);
-                    let physical = Arc::new(Imported {
-                        mapping,
-                        borrows: AtomicUsize::new(0),
-                    });
+                    let physical = ImportedStorage::new(mapping);
                     *imported.lock().unwrap() = Some(physical.clone());
                     Ok(physical)
                 },

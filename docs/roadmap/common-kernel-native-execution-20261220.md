@@ -20,7 +20,7 @@
 
 ### R2aw · 常驻 mm 与定向撤销
 
-先读[调查与交付验证](../validation/common-kernel-mm-lifetime-20261221.md)和[完整切换计划](common-kernel-mm-lifetime-20261221.md)。从 Runtime `8d43a85f` 出发，普通文件与特殊映射已改用原 mm 的区间和按需后备。实测的重复访问、无关文件和普通映射同伴反例已消失。验收范围限已回放的输入。后续按同一计划核对在途授权、最后释放、无稳定通知的来源及真实撤销。保留 HVF 的 fork 交接回退和 Firefox 的退出超时。按项目所有者要求暂停 Windows 性能测试，允许必要的无窗口正确性回放。R3 的错误和恢复差分可独立开展。暂缓独立的调度策略和设备调优。
+先读[调查与交付验证](../validation/common-kernel-mm-lifetime-20261221.md)和[完整切换计划](common-kernel-mm-lifetime-20261221.md)。从 Runtime `8d43a85f` 出发，普通文件与特殊映射已改用原 mm 的区间和按需后备。实测的重复访问、无关文件和普通映射同伴反例已消失。验收范围限已回放的输入。后续按同一计划核对在途授权、最后释放、无稳定通知的来源及真实撤销。保留 HVF 的 fork 交接回退和 Firefox 的退出超时。2026-12-22 项目所有者恢复 Windows Dev 使用。按常驻 mm 计划第 7.2 节重放 WHPX 交接与 Alpine、Debian Firefox，分开计时和采样。R3 的错误和恢复差分可独立开展。暂缓独立的调度策略和设备调优。
 
 ### R2av 已完成的切换 · 历史起点与保留条件
 
@@ -444,4 +444,4 @@ R0 到 R7 均执行。首次进入、准备结束、切换到独立工作、恢�
 
 ### 上下文恢复短文
 
-> R1 起使用 `feat/kernelv2`，Runtime 与五端引用配对。每阶段进入、退出、转向和上下文恢复时重读 common-kernel-native-execution-20261220.md 全文，核对 Git、镜像、批次和验证记录，审视 R0–R7 并更新 common-kernel-native-progress.md。复用一套 Rust Linux 内核与 Hosted 测试。按 CPU、Task、mm 和事件设计，补偿留给相应后端。Guest 内部不主动跨 VM，复用宿主 API 与驱动。保留 Hosted 解释器、JIT、HVF、KVM、WHPX 和现有网络，延后 Tramix 与网络 v2。R2av 已删除硬件视图。R2aw 的文件首读、无关文件、同伴及特殊映射已回放。重读[常驻 mm 计划](common-kernel-mm-lifetime-20261221.md)和[交付验证](../validation/common-kernel-mm-lifetime-20261221.md)。优先处理在途授权、撤销与最后释放。核对 HVF fork 回退和 Firefox 退出。按原要求暂停 Windows 性能测试。关联迁移和删除一次做完，再集中验证。每批交付一个完整行为，接管即删旧路，局部阻塞继续独立项。每 20 批自省。R7 核验原生、历史与当前 Hosted、Guest，缺测不放行。
+> R1 起使用 `feat/kernelv2`，Runtime 与五端引用配对。每阶段进入、退出、转向和上下文恢复时重读 common-kernel-native-execution-20261220.md 全文，核对 Git、镜像、批次和验证记录，审视 R0–R7 并更新 common-kernel-native-progress.md。复用一套 Rust Linux 内核与 Hosted 测试。按 CPU、Task、mm 和事件设计，补偿留给相应后端。Guest 内部不主动跨 VM，复用宿主 API 与驱动。保留 Hosted 解释器、JIT、HVF、KVM、WHPX 和现有网络，延后 Tramix 与网络 v2。R2av 已删除硬件视图。R2aw 的文件首读、无关文件、同伴及特殊映射已回放。重读[常驻 mm 计划](common-kernel-mm-lifetime-20261221.md)和[交付验证](../validation/common-kernel-mm-lifetime-20261221.md)。优先处理在途授权、撤销与最后释放。核对 HVF fork 回退和 Firefox 退出。Windows Dev 已恢复。分发行版记录同机配对和全部失败。关联迁移和删除一次做完，再集中验证。每批交付一个完整行为，接管即删旧路，局部阻塞继续独立项。每 20 批自省。R7 核验原生、历史与当前 Hosted、Guest，缺测不放行。
