@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Indexed metadata in small allocations, independent of host VA contiguity.
-use core::ops::{Index, IndexMut};
+use alloc::sync::Arc;
+use core::{
+    cell::Cell,
+    ops::{Deref, DerefMut, Index, IndexMut},
+};
 use trames_shared::prelude::*;
 
 // Hosted allocators can back contiguous virtual ranges with unrelated pages.
@@ -10,6 +14,101 @@ use trames_shared::prelude::*;
 const PAGE: usize = crate::PAGE_SIZE as usize;
 const LEAVES: usize = PAGE / core::mem::size_of::<Vec<usize>>();
 pub(super) type Slots<T> = Table<T, { cfg!(target_os = "none") }>;
+
+// The original mapping owns the only slot array. A reader may copy
+// physical references under a short loan, but cannot keep a reference to
+// the array, its Page records or the PageBytes COW owners. There is no
+// second VA index, page walk, allocation or byte access under this lock.
+type TablePages = Slots<Option<crate::Page>>;
+
+#[derive(Default)]
+pub(super) struct Readers(trames_shared::state::Slot<Option<Arc<TablePages>>>);
+
+impl Readers {
+    pub(super) fn inspect<R>(
+        &self,
+        slot: usize,
+        read: impl FnOnce(&crate::Page) -> R,
+    ) -> Option<R> {
+        self.0
+            .with(|pages| pages.as_ref()?.get(slot)?.as_ref().map(read))
+    }
+}
+
+pub(super) struct Pages {
+    table: Option<Arc<TablePages>>,
+    readers: Cell<Option<Arc<Readers>>>,
+}
+impl Pages {
+    pub(super) fn new() -> Self {
+        Self {
+            table: None,
+            readers: Cell::new(None),
+        }
+    }
+    pub(super) fn from_table(table: TablePages) -> Result<Self, crate::MemoryError> {
+        if table.is_empty() {
+            return Ok(Self::new());
+        }
+        Ok(Self {
+            table: Some(crate::fork::try_arc(table)?),
+            readers: Cell::new(None),
+        })
+    }
+    pub(super) fn try_push(
+        &mut self,
+        value: Option<crate::Page>,
+    ) -> Result<(), crate::MemoryError> {
+        if self.table.is_none() {
+            self.table = Some(crate::fork::try_arc(TablePages::new())?);
+        }
+        self.deref_mut().try_push(value)
+    }
+    pub(super) fn readers(&mut self) -> Option<Arc<Readers>> {
+        self.readers.get_mut().clone()
+    }
+    pub(super) fn expose(&self, next: Option<&Arc<Readers>>) {
+        let Some(next) = next else {
+            return;
+        };
+        if let Some(old) = self.readers.take() {
+            if Arc::ptr_eq(&old, next) {
+                self.readers.set(Some(old));
+                return;
+            }
+            drop(old.0.take());
+        }
+        let previous = next.0.replace(self.table.clone());
+        debug_assert!(previous.is_none());
+        self.readers.set(Some(next.clone()));
+    }
+    fn withdraw(&mut self) {
+        if let Some(readers) = self.readers.get_mut().take() {
+            drop(readers.0.take());
+        }
+    }
+}
+impl Drop for Pages {
+    fn drop(&mut self) {
+        self.withdraw();
+    }
+}
+impl Deref for Pages {
+    type Target = TablePages;
+    fn deref(&self) -> &Self::Target {
+        static EMPTY: TablePages = TablePages::new();
+        self.table.as_deref().unwrap_or(&EMPTY)
+    }
+}
+impl DerefMut for Pages {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.withdraw();
+        let table = self
+            .table
+            .get_or_insert_with(|| Arc::new(TablePages::new()));
+        Arc::get_mut(table).expect("exclusive original slots")
+    }
+}
 
 pub(super) struct Table<T, const PAGED: bool> {
     first: Vec<Vec<T>>,
@@ -29,7 +128,7 @@ impl<T, const PAGED: bool> Table<T, PAGED> {
         }
     };
 
-    pub(super) fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             first: Vec::new(),
             more: Vec::new(),

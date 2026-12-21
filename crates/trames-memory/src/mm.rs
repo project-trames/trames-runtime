@@ -425,9 +425,37 @@ impl Memory {
             }
             let slots = core::mem::take(&mut self.owner.parallel_mappings);
             let ranges = core::mem::take(&mut self.owner.parallel_anonymous_changes);
-            Mm::publish_mappings(&mut self.owner.mm, slots.into_iter(), ranges);
-            if self.owner.live_mappings().is_none() {
-                self.owner.observe_mappings();
+            // Consume each edit once. A joined COW has already acquired
+            // the physical charge. Materialize its new allocation before
+            // publishing this slot to hardware, without a second walk.
+            let edited = !slots.is_empty();
+            let original = &mut *self.owner;
+            let slots = slots.into_iter().inspect(|base| {
+                let Some(&index) = original.pages.get(base) else {
+                    return;
+                };
+                let page = original.frames[index].as_ref().unwrap();
+                if page.permissions.write
+                    && page.charge.write_ready()
+                    && page
+                        .backing
+                        .as_ref()
+                        .is_none_or(|b| !b.shared && b.private_current())
+                    && (page.bytes.shared().is_none() || Arc::strong_count(&page.bytes) != 1)
+                {
+                    original.frames[index]
+                        .as_mut()
+                        .unwrap()
+                        .physical_bytes(false, |bytes, _| {
+                            crate::SharedPage::from_owned(bytes, None)
+                        });
+                }
+            });
+            Mm::publish_mappings(&mut original.mm, slots, ranges);
+            if let Some(root) = self.owner.live_mappings().filter(|_| !edited) {
+                self.owner.frames.expose(root.slots.as_ref());
+            } else {
+                self.owner.observe_mappings(None);
             }
         }
     }

@@ -131,10 +131,15 @@ impl Memory {
         let result = if journal.finish_empty() {
             Ok(())
         } else {
+            // Content joins may modify page metadata in place. Restore
+            // only a loan valid on entry, including after a partial error.
+            // A mapping edit that already withdrew its slots stays retired.
+            let readers = self.owner.frames.readers();
             let result = journal.commit(retain, |root, armed| {
                 let fragments = !armed || batch.coalesce || journal.has_fragments(root);
                 self.publish_page(root, armed, fragments, retain, &mut batch)
             });
+            self.owner.frames.expose(readers.as_ref());
             if result.is_err() && !batch.published.is_empty() {
                 // An already published alias can occur beyond an unrelated failed slot.
                 // Keep remaining software fragments, but never replay a

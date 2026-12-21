@@ -5,11 +5,20 @@ use core::{fmt, sync::atomic::AtomicBool, sync::atomic::Ordering};
 use trames_shared::prelude::*;
 use trames_shared::{IoSignal, IoSubscription, Readiness};
 
+#[derive(Clone, Default)]
+pub(super) enum Demand {
+    #[default]
+    Provider,
+    Stack(Arc<crate::regions::MemoryPolicy>),
+    // Uniquely identify the mapping without retaining quota or an mm.
+    Fork(Weak<crate::Charge>),
+}
+
 /// Completion belongs to the original page request. All faulting actors may
 /// subscribe independently; cancelling one actor removes only its subscription.
 #[derive(Default)]
 pub struct PageWait {
-    pub(super) stack: Option<Arc<crate::regions::MemoryPolicy>>,
+    pub(super) mapping: Demand,
     // Demand queues are weak so the last cancelled actor can abandon a
     // request. A parked actor may keep only the subscription (e.g. file
     // input), not the PageFault that originally described the request.
@@ -19,9 +28,9 @@ pub struct PageWait {
     resource: Option<Arc<dyn trames_shared::ResourceWait>>,
 }
 impl PageWait {
-    pub(super) fn demand(stack: Option<Arc<crate::regions::MemoryPolicy>>) -> Arc<Self> {
+    pub(super) fn demand(mapping: Demand) -> Arc<Self> {
         Arc::new_cyclic(|weak| Self {
-            stack,
+            mapping,
             demand: weak.clone(),
             ..Default::default()
         })

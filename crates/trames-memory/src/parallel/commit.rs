@@ -133,35 +133,24 @@ pub(super) fn prepare_frame(
             registry.code_epoch.clone(),
         ))
     } else if direct_owned {
-        let shared = if page.bytes.shared().is_some()
-            && (fork_cow || Arc::strong_count(&page.bytes) == 1 || !page.permissions.write)
-        {
-            page.bytes.shared().unwrap().clone()
-        } else {
-            let old = core::mem::replace(&mut page.bytes, Arc::new(PageBytes::Zero));
-            let owned = Arc::try_unwrap(old).unwrap_or_else(|old| {
-                if !page.charge.retains_contents() {
-                    return PageBytes::Zero;
-                }
-                if !old.is_zero() {
-                    registry.metrics.cow_detach_bytes += PAGE_SIZE;
-                }
-                (*old).clone()
-            });
-            let slot = (owned.is_zero() && page.charge.resident())
+        let (shared, copied) = page.physical_bytes(fork_cow, |bytes, resident_zero| {
+            let slot = resident_zero
                 .then(|| {
                     registry
                         .interpreter_pool()
                         .and_then(|pool| pool.slot(space, base))
                 })
                 .flatten();
-            let shared = SharedPage::from_owned(owned, slot);
-            page.bytes = Arc::new(PageBytes::Concurrent(shared.clone()));
-            shared
-        };
+            SharedPage::from_owned(bytes, slot)
+        });
+        registry.metrics.cow_detach_bytes += copied;
         registry.metrics.shared_frames += 1;
         if fork_cow {
-            Arc::new(ConcurrentPage::forked(shared, registry.code_epoch.clone()))
+            Arc::new(ConcurrentPage::forked(
+                shared,
+                registry.code_epoch.clone(),
+                Some(page.charge.fork_storage().ok()?),
+            ))
         } else if let Some(previous) = previous.filter(|f| {
             // A fork wrapper still identifies and pins the read-only source.
             f.target.fork().is_none()
@@ -239,7 +228,7 @@ pub(super) fn prepare_frame(
         {
             backing.object.watch_instruction_epoch(&registry.code_epoch);
         }
-        bytes.executable.store(true, Ordering::Relaxed);
+        bytes.observe_code();
     }
 
     let private_unique = direct_owned
@@ -301,54 +290,6 @@ pub(super) fn prepare_frame(
                     .as_ref()
                     .is_some_and(|b| b.shared || !b.private_copy)),
     })
-}
-
-impl Memory {
-    /// Re-enter through the original mapping journal. The first writer
-    /// already paid for its physical owner. A changed mapping or a newer
-    /// fork must retry against the new generation instead.
-    pub(crate) fn activate_fork_write(&mut self, base: u64, identity: u64) {
-        let Some(snapshot) = self.owner.parallel_cache.as_ref().map(|c| &c.snapshot) else {
-            return;
-        };
-        let Some(old) = snapshot.explicit(base) else {
-            // A joined write that cannot replace a live PTE uses the
-            // original mm's ordinary single-page write path. Never charge
-            // or move a replacement mapping on behalf of a stale waiter.
-            let Some(range) = self.owner.anonymous.containing(base).map(|(_, r)| r) else {
-                return;
-            };
-            if range.template.page.permissions.write
-                && range.template.page.backing.is_none()
-                && range.template.store.lookup(base).is_some_and(|p| {
-                    p.with_anonymous(|bytes, _| bytes.identity == identity)
-                        && p.charge.write_ready()
-                })
-            {
-                self.materialize_descriptors(base, PAGE_SIZE as usize);
-            }
-            return;
-        };
-        if old.target.fork().is_none()
-            || old.bytes.identity != identity
-            || !old.charge.write_ready()
-        {
-            return;
-        }
-        let Some(&index) = self.owner.pages.get(&base) else {
-            return;
-        };
-        let page = self.owner.frames[index].as_ref().unwrap();
-        if !Arc::ptr_eq(&page.charge, &old.charge) || !page.permissions.write {
-            return;
-        }
-        // Frozen readers keep the old storage until they all leave. The
-        // next prepare_frame can take sole ownership or detach one page.
-        if self.owner.parallel_mappings.insert(base) {
-            self.invalidate_translations();
-            self.owner.revision = self.owner.revision.wrapping_add(1);
-        }
-    }
 }
 
 impl Memory {
@@ -511,6 +452,13 @@ impl Memory {
         if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().parallel_view(registry);
         }
+        let view = self.prepare_view(registry)?;
+        self.owner
+            .frames
+            .expose(view.snapshot.anonymous.index().slots.as_ref());
+        Some(view)
+    }
+    fn prepare_view(&mut self, registry: &mut Registry) -> Option<View> {
         if !self.reap_mapping_cleanup().ok()? {
             return None;
         }
@@ -569,7 +517,7 @@ impl Memory {
             c.snapshot.hardware() != registry.hardware
                 || c.snapshot.hardware_cow != registry.hardware_cow
                 || c.snapshot.va_limit != self.va_limit()
-                || !Arc::ptr_eq(&c.snapshot.code_epoch, &registry.code_epoch)
+                || !Arc::ptr_eq(c.snapshot.anonymous.code_epoch(), &registry.code_epoch)
                 || c.source_fork_epoch != self.owner.fork_epoch.get()
         }) {
             self.owner.parallel_cache = None;
@@ -752,7 +700,6 @@ impl Memory {
             code_revision: self.owner.code_revision,
             dirty_pages: self.write_set()?,
             frames,
-            code_epoch: registry.code_epoch.clone(),
             users: Generation::new(self.owner.parallel_users.get_or_init(Default::default)),
         };
         snapshot.refresh_mmu_all();

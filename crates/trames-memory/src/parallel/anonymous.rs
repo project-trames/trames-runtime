@@ -14,7 +14,6 @@ pub(crate) struct Anonymous {
     // No page table or array of locks per VMA. A stripe exists only
     // after the first reference to one of its anonymous pages.
     pages: Shards<Table<Arc<Frame>>>,
-    code_epoch: Arc<AtomicU64>,
 }
 
 /// Window projections and the pending list belong to the interpreter only.
@@ -30,6 +29,12 @@ pub(super) struct SoftwareFrames {
     cpu: mmu::Lazy,
 }
 impl Anonymous {
+    pub(super) fn code_epoch(&self) -> &Arc<AtomicU64> {
+        self.mappings
+            .code
+            .as_ref()
+            .expect("active instruction observer")
+    }
     pub(super) fn index(&self) -> &Arc<Mappings> {
         &self.mappings
     }
@@ -157,9 +162,8 @@ impl Anonymous {
     }
     pub(super) fn freeze(memory: &mut Memory, epoch: Arc<AtomicU64>) -> Self {
         Self {
-            mappings: memory.owner.observe_mappings(),
+            mappings: memory.owner.observe_mappings(Some(epoch)),
             pages: Default::default(),
-            code_epoch: epoch,
         }
     }
 }
@@ -417,13 +421,13 @@ impl Anonymous {
         });
         let private = unique && storage.owns_private_storage();
         let bytes = Arc::new(if fork_source.is_some() {
-            ConcurrentPage::forked(storage, self.code_epoch.clone())
+            ConcurrentPage::forked(storage, self.code_epoch().clone(), None)
         } else {
-            ConcurrentPage::shared(storage, self.code_epoch.clone())
+            ConcurrentPage::shared(storage, self.code_epoch().clone())
         });
-        bytes
-            .executable
-            .store(r.template.page.permissions.execute, Ordering::Relaxed);
+        if r.template.page.permissions.execute {
+            bytes.observe_code();
+        }
         let frame = Arc::new(Frame {
             #[cfg(feature = "native-code")]
             lazy_cpu: trames_shared::Published::new(),

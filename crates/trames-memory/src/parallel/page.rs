@@ -174,6 +174,9 @@ pub struct MutablePage {
 }
 
 struct Observation {
+    // A concurrent executable alias keeps versioned write grants off
+    // this allocation for the lifetime of its instruction observation.
+    code_readers: AtomicU32,
     enabled: AtomicBool,
     dirty: AtomicBool,
     epoch: AtomicU64,
@@ -970,6 +973,21 @@ impl MutablePage {
             .map_or(0, |v| v.load(Ordering::Relaxed))
             .wrapping_add(self.hardware_writers.get().map_or(0, |w| w.revision()))
     }
+    pub(super) fn watch_code(&self) {
+        self.observation
+            .code_readers
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub(super) fn unwatch_code(&self) {
+        let old = self
+            .observation
+            .code_readers
+            .fetch_sub(1, Ordering::Relaxed);
+        debug_assert_ne!(old, 0);
+    }
+    pub(crate) fn observed_code(&self) -> bool {
+        self.observation.code_readers.load(Ordering::Relaxed) != 0
+    }
     pub(crate) fn has_external_revision(&self) -> bool {
         self.external_revision.is_some()
     }
@@ -1062,6 +1080,7 @@ impl MutablePage {
             writers: AtomicU32::new(0),
             identity: crate::new_backing_identity(),
             observation: Observation {
+                code_readers: AtomicU32::new(0),
                 enabled: AtomicBool::new(false),
                 dirty: AtomicBool::new(false),
                 epoch: AtomicU64::new(0),

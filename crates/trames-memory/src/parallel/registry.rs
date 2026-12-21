@@ -146,7 +146,7 @@ mod tests {
             &canonical
         ));
         assert!(Arc::ptr_eq(
-            &resumed.snapshot.code_epoch,
+            resumed.snapshot.anonymous.code_epoch(),
             &registry.code_epoch
         ));
         assert_eq!(resumed.read_u64(0x40000).unwrap(), 42);

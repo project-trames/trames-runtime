@@ -307,7 +307,7 @@ impl View {
     }
     #[inline]
     pub(super) fn fork_write_source<'a>(&self, frame: &'a Frame) -> Option<&'a Arc<SharedPage>> {
-        frame.bytes.hardware_constant.get().filter(|_| {
+        frame.bytes.loaded.original().filter(|_| {
             self.hardware_actors != HardwareActors::Unverified
                 && !self.mm().userfaults_active()
                 && !frame.permissions.execute
@@ -456,9 +456,9 @@ impl View {
                 .fork_write_source(frame)
                 .filter(|_| frame.target.fork().unwrap().strong_count() == 1)
             {
-                frame.bytes.loaded.get_or_publish(|| page.clone());
+                frame.bytes.loaded.publish_original(page);
             } else {
-                return Err(self.mm().request_fork_write(address, frame.bytes.identity));
+                return Err(self.mm().request_fork_write(address, &frame.charge));
             }
         }
         let Some(operands) = &self.operands else {
@@ -1585,7 +1585,7 @@ impl CpuMemory for View {
         Some(crate::InstructionEpochs([
             self.snapshot
                 .dynamic_code
-                .then_some(&*self.snapshot.code_epoch),
+                .then_some(self.snapshot.anonymous.code_epoch().as_ref()),
             Some(&self.mm().ic_epoch), // address-space-local IC publication
             self.snapshot.external_code.then(backing::external_epoch),
         ]))
@@ -1629,7 +1629,7 @@ impl CpuMemory for View {
             self.snapshot.code_identity,
             self.snapshot.code_revision,
             (if self.snapshot.dynamic_code {
-                self.snapshot.code_epoch.load(Ordering::Acquire)
+                self.snapshot.anonymous.code_epoch().load(Ordering::Acquire)
             } else {
                 0
             })

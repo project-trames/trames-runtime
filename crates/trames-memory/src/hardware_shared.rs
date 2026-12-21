@@ -1999,12 +1999,13 @@ mod tests {
     #[test]
     fn hardware_fork_local_split_is_private_and_publishes_exactly_the_granted_page() {
         for sparse in [false, true] {
-            check_local_split(sparse, 0);
-            check_local_split(sparse, 2);
+            check_local_split(sparse, 0, false);
+            check_local_split(sparse, 2, false);
+            check_local_split(sparse, 0, true);
         }
     }
 
-    fn check_local_split(sparse: bool, readers: usize) {
+    fn check_local_split(sparse: bool, readers: usize, retire_parent: bool) {
         use crate::{parallel::Registry, Access, CpuMemory, Memory, MemoryError, Permissions};
         let target = Arc::new(crate::CgroupMemoryTarget::default());
         let _scope = target.scope();
@@ -2139,6 +2140,11 @@ mod tests {
         assert_eq!(parent.read_array::<1>(base).unwrap(), [8]);
         assert_eq!(view.read_array::<1>(base).unwrap(), [9]);
         view.write_array(base + 1, [4]).unwrap();
+        let parent = (!retire_parent).then_some(parent);
+        assert_eq!(
+            view.hardware_page_info(base).unwrap().storage_id,
+            grant.info.storage_id
+        );
         // SAFETY: still the same sole actor. Already split pages use the normal leaf path.
         let again = unsafe {
             view.try_with_mapping_read(|read| {
@@ -2174,6 +2180,9 @@ mod tests {
             next.hardware_page_info(base).unwrap().storage_id,
             grant.info.storage_id
         );
+        let Some(parent) = parent else {
+            return;
+        };
         assert_eq!(parent.read_array::<2>(base).unwrap(), [8, 0]);
         if sparse {
             assert!(child.owner.pages.is_empty() && child.owner.frames.is_empty());
@@ -2949,6 +2958,540 @@ mod tests {
         }))
     }
 
+    fn explicit_resident(
+        mm: &crate::Mm,
+        address: u64,
+        access: crate::Access,
+    ) -> Result<crate::HardwareAdmission, crate::MemoryError> {
+        let read = mm.read_root().ok().unwrap();
+        let Some(crate::anonymous::FaultPage::Explicit(slot, index)) =
+            read.fault_page(address, Some(access))?
+        else {
+            unreachable!()
+        };
+        let page = index
+            .fault_slot(mm, slot, address, Some(access))?
+            .expect("direct original owner");
+        // SAFETY: no running translations. Keep this admission until the
+        // simulated install, and never use the pointer across withdrawal.
+        unsafe {
+            read.admit_resident(
+                page,
+                address,
+                access,
+                crate::hardware::HardwareActors::One,
+                anonymous_storage,
+                |_| unreachable!(),
+                |_| unreachable!(),
+            )
+        }
+    }
+
+    #[test]
+    fn independent_fork_storage_still_pays_for_write_without_a_second_cow_wait() {
+        use crate::{Access, CpuMemory, Memory, MemoryError, Permissions};
+        for retained in [false, true] {
+            let base = 0x40000;
+            let target = Arc::new(crate::CgroupMemoryTarget::default());
+            let _scope = target.scope();
+            let paid = crate::MemoryCgroup::new(None);
+            let writer = crate::MemoryCgroup::new(None);
+            writer.set_limit(0);
+            target.set(Some(paid));
+            let mut parent = Memory::default();
+            parent.map(base, PAGE_SIZE, Permissions::RW).unwrap();
+            let mut registry = crate::parallel::Registry::default();
+            registry.use_hardware();
+            let mut initial = parent.parallel_view(&mut registry).unwrap();
+            initial.enable_hardware();
+            initial.write_array(base, [31]).unwrap();
+            let mut initial = Some(initial);
+            if !retained {
+                drop(initial.take());
+                parent.commit_parallel().unwrap();
+            }
+            let child = parent.try_fork().unwrap();
+            drop(initial);
+            parent.commit_parallel().unwrap();
+            let report = parent.memory_report();
+            report.bind_read_waker(Arc::new(|_| {}));
+            target.set(Some(writer.clone()));
+            let mut view = parent.parallel_view(&mut registry).unwrap();
+            view.enable_hardware();
+            // SAFETY: there is one stopped CPU and no installed PTE. The
+            // child has its own storage even though the charge is shared.
+            let store = || unsafe {
+                view.admit_hardware_page(base, Access::Write, anonymous_storage, |_| unreachable!())
+            };
+            assert_eq!(store().err(), Some(MemoryError::Limit));
+            assert_eq!(writer.current(), 0);
+            writer.set_limit(PAGE_SIZE as usize);
+            let grant = store().unwrap();
+            assert!(grant.info.writable && !report.has_requested_reads());
+            assert_eq!(writer.current(), PAGE_SIZE as usize);
+            // SAFETY: sole simulated CPU, no other outstanding byte loans.
+            unsafe {
+                grant.owner.pointer().write(39);
+            }
+            assert_eq!(child.read_array::<1>(base).unwrap(), [31]);
+            assert_eq!(view.read_array::<1>(base).unwrap(), [39]);
+        }
+    }
+
+    #[test]
+    fn last_private_page_waits_for_a_complete_hardware_cohort_before_upgrading() {
+        use crate::{Access, CpuMemory, Memory, MemoryError, Permissions};
+        let base = 0x40000;
+        let mut parent = Memory::default();
+        parent.map(base, PAGE_SIZE, Permissions::RW).unwrap();
+        let mut registry = crate::parallel::Registry::default();
+        registry.use_hardware_cow();
+        let mut original = parent.parallel_view(&mut registry).unwrap();
+        original.enable_hardware();
+        original.write_array(base, [19]).unwrap();
+        drop(original);
+        parent.commit_parallel().unwrap();
+        let sibling = parent.try_fork().unwrap();
+        let report = parent.memory_report();
+        report.bind_read_waker(Arc::new(|_| {}));
+        let mut view = parent.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        let reader = view.clone();
+        drop(sibling);
+        let mut fault = || {
+            // SAFETY: this stopped cohort may grant no new writable leaf
+            // while another, unregistered actor holds a guarded read.
+            let Err(MemoryError::Pending(fault)) = (unsafe {
+                view.try_with_mapping_read(|read| {
+                    read.admit_hardware_page(
+                        base,
+                        Access::Write,
+                        anonymous_storage,
+                        |_| unreachable!(),
+                        |_| unreachable!(),
+                    )
+                })
+                .ok()
+                .unwrap()
+            }) else {
+                panic!("unverified last owner must join")
+            };
+            fault.wait
+        };
+        let first = fault();
+        assert!(!reader.hardware_page_info(base).unwrap().writable);
+        assert!(Arc::ptr_eq(&first, &fault()));
+        drop((reader, view));
+        parent.commit_parallel().unwrap();
+        assert!(parent.activate_proc_reads() && first.ready());
+        let mut next = parent.parallel_view(&mut registry).unwrap();
+        next.enable_hardware();
+        assert_eq!(next.read_array::<1>(base).unwrap(), [19]);
+        assert!(next.hardware_page_info(base).unwrap().writable);
+    }
+
+    #[test]
+    fn unprojected_fork_wait_revalidates_the_original_binding_on_resume() {
+        use crate::{
+            anonymous::FaultPage, hardware::HardwareActors, Access, Memory, MemoryError,
+            Permissions,
+        };
+        let base = 0x3_0000_0000;
+        let mut parent = Memory::unprojected(1 << 25);
+        parent.map(base, PAGE_SIZE * 256, Permissions::RW).unwrap();
+        for i in 0..4 {
+            let pin = parent.pin_rw(base + i * PAGE_SIZE, 1).unwrap();
+            pin.write(0, &[13 + i as u8]).unwrap();
+        }
+        parent.prepare_hardware().unwrap();
+        let mut child = parent.try_fork().unwrap();
+        let report = child.memory_report();
+        report.bind_read_waker(Arc::new(|_| {}));
+        child.prepare_hardware().unwrap();
+        let mm = child.owner.mm.clone();
+        let fault = |addr| {
+            let read = mm.read_root().ok().unwrap();
+            let Some(FaultPage::Explicit(slot, index)) =
+                read.fault_page(addr, Some(Access::Write)).unwrap()
+            else {
+                unreachable!()
+            };
+            let page = index
+                .fault_slot(&mm, slot, addr, Some(Access::Write))
+                .unwrap()
+                .unwrap();
+            // SAFETY: No installed leaf. An unverified actor cannot copy
+            // while a dormant translation may still name the source.
+            let Err(MemoryError::Pending(fault)) = (unsafe {
+                read.admit_resident(
+                    page,
+                    addr,
+                    Access::Write,
+                    HardwareActors::Unverified,
+                    |_| unreachable!(),
+                    |_| unreachable!(),
+                    |_| unreachable!(),
+                )
+            }) else {
+                panic!("expected a joined request")
+            };
+            assert_eq!(fault.address, addr);
+            fault.wait
+        };
+        let first = fault(base + 3);
+        assert!(Arc::ptr_eq(&first, &fault(base + 11)));
+        let protected = fault(base + PAGE_SIZE);
+        let replaced = fault(base + PAGE_SIZE * 2);
+        drop(fault(base + PAGE_SIZE * 3));
+        child
+            .protect(base + PAGE_SIZE, PAGE_SIZE, Permissions::R)
+            .unwrap();
+        child
+            .map_fixed(base + 2 * PAGE_SIZE, PAGE_SIZE, Permissions::RW)
+            .unwrap();
+        let pin = child.pin_rw(base + 2 * PAGE_SIZE, 1).unwrap();
+        pin.write(0, &[99]).unwrap();
+        assert!(child.activate_proc_reads());
+        assert!(first.ready() && protected.ready() && replaced.ready());
+        child.prepare_hardware().unwrap();
+        assert_eq!(
+            explicit_resident(&mm, base + PAGE_SIZE, Access::Write).err(),
+            Some(MemoryError::Permission {
+                address: base + PAGE_SIZE,
+                access: Access::Write
+            })
+        );
+        let own = explicit_resident(&mm, base, Access::Write).unwrap();
+        let replacement = explicit_resident(&mm, base + PAGE_SIZE * 2, Access::Read).unwrap();
+        // SAFETY: only this stopped CPU observes the admitted storage.
+        unsafe {
+            assert_eq!(own.owner.pointer().read(), 13);
+            own.owner.pointer().write(66);
+            assert_eq!(replacement.owner.pointer().read(), 99);
+        }
+        assert_eq!(parent.read_array::<1>(base).unwrap(), [13]);
+        assert_eq!(child.read_array::<1>(base).unwrap(), [66]);
+        assert!(child.owner.parallel_cache.is_none());
+        drop(parent);
+        let cancelled = explicit_resident(&mm, base + 3 * PAGE_SIZE, Access::Read).unwrap();
+        assert!(!cancelled.info.writable);
+        let retry = fault(base + 3 * PAGE_SIZE);
+        assert!(!retry.ready());
+        assert!(child.activate_proc_reads() && retry.ready());
+        child.prepare_hardware().unwrap();
+        let last = explicit_resident(&mm, base + 3 * PAGE_SIZE, Access::Write).unwrap();
+        assert!(last.info.writable && Arc::ptr_eq(&last.owner, &cancelled.owner));
+    }
+
+    #[test]
+    fn original_explicit_cow_retries_splits_and_forks_again_without_a_projection() {
+        use crate::{
+            anonymous::FaultPage, hardware::HardwareActors, Access, Memory, MemoryError,
+            Permissions,
+        };
+        let base = 0x2_0000_0000;
+        let mut parent = Memory::unprojected(1 << 24);
+        parent.map(base, PAGE_SIZE * 256, Permissions::RW).unwrap();
+        let pin = parent.pin_rw(base, 1).unwrap();
+        pin.write(0, &[11]).unwrap();
+        drop(pin);
+        parent.prepare_hardware().unwrap();
+        let old = explicit_resident(&parent.owner.mm, base, Access::Read).unwrap();
+        let mut child = parent.try_fork().unwrap();
+        child.prepare_hardware().unwrap();
+        let mm = child.owner.mm.clone();
+        let original = explicit_resident(&mm, base, Access::Read).unwrap();
+        assert!(!original.info.writable && Arc::ptr_eq(&old.owner, &original.owner));
+        let split = |fail: bool| {
+            let read = mm.read_root().ok().unwrap();
+            let Some(FaultPage::Explicit(slot, index)) =
+                read.fault_page(base, Some(Access::Write)).unwrap()
+            else {
+                unreachable!()
+            };
+            let page = index
+                .fault_slot(&mm, slot, base, Some(Access::Write))
+                .unwrap()
+                .unwrap();
+            let mut count = 0;
+            // SAFETY: the single simulated CPU owns all translations of
+            // this mm. No pointer survives the synchronous invalidation.
+            let result = unsafe {
+                read.admit_resident(
+                    page,
+                    base,
+                    Access::Write,
+                    HardwareActors::One,
+                    |src| {
+                        if fail {
+                            Err(MemoryError::Limit)
+                        } else {
+                            anonymous_storage(src)
+                        }
+                    },
+                    |_| unreachable!(),
+                    |at| {
+                        assert_eq!(at, base);
+                        count += 1;
+                    },
+                )
+            };
+            assert_eq!(count, usize::from(!fail));
+            result
+        };
+        assert_eq!(split(true).err(), Some(MemoryError::Limit));
+        assert!(!child.has_uncommitted());
+        let grant = split(false).unwrap();
+        assert!(!Arc::ptr_eq(&old.owner, &grant.owner));
+        // SAFETY: exclusive hardware store, no active byte borrows.
+        unsafe {
+            grant.owner.pointer().write(77);
+        }
+        assert_eq!(parent.read_array::<1>(base).unwrap(), [11]);
+        drop(parent);
+        let read = explicit_resident(&mm, base, Access::Read).unwrap();
+        assert!(Arc::ptr_eq(&grant.owner, &read.owner));
+        child.publish_writes(false).unwrap();
+        assert_eq!(child.read_array::<1>(base).unwrap(), [77]);
+        let mut grandchild = child.try_fork().unwrap();
+        grandchild.prepare_hardware().unwrap();
+        drop(child);
+        let last = explicit_resident(&grandchild.owner.mm, base, Access::Write).unwrap();
+        assert!(last.info.writable && Arc::ptr_eq(&grant.owner, &last.owner));
+        assert!(
+            grandchild.owner.parallel_users.get().is_none()
+                && grandchild.owner.parallel_cache.is_none()
+        );
+    }
+
+    #[test]
+    fn original_shared_fault_handles_aliases_retry_and_reuse_without_a_registry() {
+        use crate::{Access, Memory, MemoryError, Permissions};
+        let mut m = Memory::unprojected(1 << 24);
+        let provider = PublishedPage::new();
+        let ro = PAGE_SIZE;
+        let rw = ro + PAGE_SIZE * 93;
+        m.map_backed(ro, vec![provider.clone()], true, Permissions::R, false)
+            .unwrap();
+        m.map_backed(rw, vec![provider.clone()], true, Permissions::RW, false)
+            .unwrap();
+        m.prepare_hardware().unwrap();
+        let mm = m.owner.mm.clone();
+        let read = explicit_resident(&mm, ro, Access::Read).unwrap();
+        let second = explicit_resident(&mm, rw, Access::Read).unwrap();
+        assert!(Arc::ptr_eq(&read.owner, &second.owner));
+        assert!(!read.info.writable && !second.info.writable && second.write.is_none());
+        assert_eq!(provider.grants.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            explicit_resident(&mm, ro + 39, Access::Write).err(),
+            Some(MemoryError::Permission {
+                address: ro + 39,
+                access: Access::Write
+            })
+        );
+        let grant = explicit_resident(&mm, rw + 39, Access::Write).unwrap();
+        assert!(grant.info.writable && Arc::ptr_eq(&read.owner, &grant.owner));
+        assert_eq!(provider.grants.load(Ordering::Relaxed), 1);
+        let token = grant.write.unwrap();
+        assert!(token.writers().is_some());
+        // SAFETY: the sole simulated hardware writer holds the allocation.
+        unsafe {
+            grant.owner.pointer().add(39).write(57);
+        }
+        provider.fail.store(true, Ordering::Relaxed);
+        assert_eq!(m.publish_writes(false), Err(MemoryError::BackingIo(5)));
+        assert!(m.has_uncommitted());
+        m.publish_writes(false).unwrap();
+        assert_eq!(provider.published.load(Ordering::Relaxed), 1);
+        assert_eq!(provider.bytes.lock(39, 1).read(39, 1), &[57]);
+        assert!(!m.has_uncommitted());
+        let again = explicit_resident(&mm, rw, Access::Write).unwrap();
+        assert!(Arc::ptr_eq(&read.owner, &again.owner));
+        m.publish_writes(false).unwrap();
+        assert_eq!(provider.published.load(Ordering::Relaxed), 2);
+        drop((again, read, second, grant.owner));
+        m.unmap(rw, PAGE_SIZE).unwrap();
+        m.map_backed(rw, vec![provider.clone()], true, Permissions::RW, false)
+            .unwrap();
+        m.prepare_hardware().unwrap();
+        let replacement = explicit_resident(&mm, rw, Access::Write)
+            .unwrap()
+            .write
+            .unwrap();
+        assert_eq!(replacement.root, token.root);
+        assert_eq!(replacement.storage, token.storage);
+        assert_eq!(token.validate(&mm), Err(MemoryError::InvalidRange));
+        replacement.validate(&mm).unwrap();
+        m.publish_writes(false).unwrap();
+        assert_eq!(provider.published.load(Ordering::Relaxed), 3);
+        assert!(
+            m.owner.parallel_users.get().is_none()
+                && m.owner.parallel_cache.is_none()
+                && m.owner.mmu.is_none()
+        );
+        drop(m);
+        assert_eq!(replacement.validate(&mm), Err(MemoryError::InvalidRange));
+    }
+
+    #[test]
+    fn sparse_executable_observation_ends_with_the_last_reader() {
+        use crate::{CpuMemory, Memory, Permissions};
+        let mut m = Memory::unprojected(1 << 25);
+        let base = 0x40000;
+        m.map(
+            base,
+            128 * PAGE_SIZE,
+            Permissions {
+                execute: true,
+                ..Permissions::RW
+            },
+        )
+        .unwrap();
+        let mut registry = Default::default();
+        let view = writer_view(&mut m, &mut registry);
+        assert_eq!(view.read_array::<1>(base).unwrap(), [0]);
+        let store = m
+            .owner
+            .anonymous
+            .containing(base)
+            .unwrap()
+            .1
+            .template
+            .store
+            .clone();
+        let page = store
+            .lookup(base)
+            .unwrap()
+            .with_anonymous(|bytes, _| bytes.clone());
+        assert!(page.observed_code());
+        drop(view);
+        drop(m);
+        drop(registry);
+        assert!(!page.observed_code());
+    }
+
+    #[test]
+    fn original_writers_honor_a_live_software_code_alias_and_release_it() {
+        use crate::{Access, Memory, Permissions};
+        let page = PublishedPage::new();
+        let mut m = Memory::unprojected(1 << 24);
+        m.map_backed(PAGE_SIZE, vec![page.clone()], true, Permissions::RW, false)
+            .unwrap();
+        m.prepare_hardware().unwrap();
+        let mm = m.owner.mm.clone();
+        let mut software = Memory::default();
+        software
+            .map_backed(
+                2 * PAGE_SIZE,
+                vec![page.clone()],
+                true,
+                Permissions {
+                    execute: true,
+                    ..Permissions::R
+                },
+                false,
+            )
+            .unwrap();
+        let mut registry = Default::default();
+        let observer = software.parallel_view(&mut registry).unwrap();
+        assert!(page.bytes.observed_code());
+        drop(software);
+        let before = page.bytes.revision();
+        let first = explicit_resident(&mm, PAGE_SIZE, Access::Write).unwrap();
+        assert!(first.write.as_ref().unwrap().writers().is_none());
+        assert_ne!(before, page.bytes.revision());
+        drop(first);
+        m.publish_writes(false).unwrap();
+        drop(observer);
+        assert!(!page.bytes.observed_code());
+        let second = explicit_resident(&mm, PAGE_SIZE, Access::Write).unwrap();
+        assert!(second.write.as_ref().unwrap().writers().is_some());
+        m.publish_writes(false).unwrap();
+    }
+
+    #[test]
+    fn pin_and_explicit_fault_use_the_original_slot_through_replacement_and_exit() {
+        use crate::{
+            anonymous::FaultPage, hardware::HardwareActors, Access, Memory, MemoryError,
+            Permissions,
+        };
+        let base = 1 << 36;
+        let mut m = Memory::unprojected(1 << 24);
+        m.map(base, 1 << 25, Permissions::RW).unwrap();
+        let pin = m.pin_rw(base, 1).unwrap();
+        pin.write(0, &[11]).unwrap();
+        m.prepare_hardware().unwrap();
+        let mm = m.owner.mm.clone();
+        let old = mm.mappings.load().unwrap();
+        let slot = old.pages[&base];
+        let grant = {
+            let read = mm.read_root().ok().unwrap();
+            let Some(FaultPage::Explicit(n, root)) =
+                read.fault_page(base, Some(Access::Write)).unwrap()
+            else {
+                unreachable!()
+            };
+            let page = root.private_slot(n, base).unwrap().unwrap();
+            assert_eq!(page.slot(), slot);
+            assert_eq!(
+                Arc::strong_count(&m.owner.frames[n].as_ref().unwrap().bytes),
+                1
+            );
+            // SAFETY: the pin uses the same byte gate as this sole installer.
+            unsafe {
+                read.admit_resident(
+                    page,
+                    base,
+                    Access::Write,
+                    HardwareActors::One,
+                    anonymous_storage,
+                    |_| unreachable!(),
+                    |_| unreachable!(),
+                )
+            }
+            .unwrap()
+        };
+        assert_eq!(grant.write.as_ref().unwrap().root, slot);
+        // SAFETY: the only CPU is stopped and the pin has no live borrow.
+        unsafe {
+            assert_eq!(grant.owner.pointer().read(), 11);
+            grant.owner.pointer().write(28);
+        }
+        assert_eq!(pin.read(0, 1).unwrap(), [28]);
+        assert!(
+            m.owner.parallel_users.get().is_none()
+                && m.owner.parallel_cache.is_none()
+                && m.owner.mmu.is_none()
+        );
+        let previous = Arc::downgrade(&grant.owner);
+        drop(grant);
+        m.unmap(base, PAGE_SIZE).unwrap();
+        assert!(matches!(
+            old.private_slot(slot, base),
+            Err(MemoryError::InvalidRange)
+        ));
+        m.map(base, PAGE_SIZE, Permissions::RW).unwrap();
+        let replacement = m.pin_rw(base, 1).unwrap();
+        replacement.write(0, &[53]).unwrap();
+        m.prepare_hardware().unwrap();
+        let live = mm.mappings.load().unwrap();
+        assert_eq!(live.pages[&base], slot);
+        assert!(matches!(
+            old.private_slot(slot, base),
+            Err(MemoryError::InvalidRange)
+        ));
+        assert!(previous.upgrade().is_some());
+        assert_eq!(pin.read(0, 1).unwrap(), [28]);
+        drop(pin);
+        assert!(previous.upgrade().is_none());
+        assert_eq!(m.read_array::<1>(base).unwrap(), [53]);
+        drop((replacement, m));
+        assert!(matches!(
+            live.private_slot(slot, base),
+            Err(MemoryError::InvalidRange)
+        ));
+    }
+
     #[test]
     fn original_root_installs_one_anonymous_owner_without_an_execution_projection() {
         use crate::{
@@ -2979,7 +3522,7 @@ mod tests {
                         // SAFETY: all installers share the original byte guard.
                         // The mock hardware does not run until all actors join.
                         unsafe {
-                            read.admit_anonymous(
+                            read.admit_resident(
                                 page,
                                 address,
                                 Access::Write,
@@ -3017,7 +3560,7 @@ mod tests {
             };
             // SAFETY: one stopped actor. Failure returns no physical handle.
             let result = unsafe {
-                read.admit_anonymous(
+                read.admit_resident(
                     page,
                     second,
                     Access::Read,
@@ -3074,7 +3617,7 @@ mod tests {
             // SAFETY: no other user. The write simulates the parent's CPU.
             unsafe {
                 let lease = read
-                    .admit_anonymous(
+                    .admit_resident(
                         page,
                         base,
                         Access::Write,
@@ -3096,12 +3639,12 @@ mod tests {
             else {
                 unreachable!()
             };
-            assert!(page.shared && page.can_split);
+            assert!(page.fork_shared && page.can_split);
             let original = page.bytes.identity;
             // SAFETY: the original is stable and the single mock CPU is
             // stopped through withdrawal of the inherited translation.
             let result = unsafe {
-                read.admit_anonymous(
+                read.admit_resident(
                     page,
                     base,
                     Access::Write,

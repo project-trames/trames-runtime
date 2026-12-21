@@ -332,19 +332,35 @@ struct Ownership {
     link: Link,
 }
 
-// A charge can refer to an anonymous extent or a page-cache alias. They
-// cannot be live together. This leaves room for a temporary write loan
-// without growing the original per-page accounting record.
+// An extent, a page-cache alias, and a detached private page awaiting
+// COW are mutually exclusive. Keep their identity here without growing the
+// per-page record. The unjoined writer pins its actual bytes separately.
+pub(super) type Resolution = trames_shared::Published<Arc<crate::SharedPage>>;
 type CacheLink = (Arc<crate::cgroup_memory::SharedCharge>, u64);
 #[derive(Clone, Default)]
 enum Link {
     #[default]
     None,
     Native(Arc<crate::cgroup_memory::NativeCharge>, usize),
+    Fork(Arc<Resolution>),
     // Virtual addresses are aligned. Preserve MAP_PRIVATE in the low bit.
     Cache(CacheLink),
 }
 impl Link {
+    fn fork(&self) -> Option<Arc<Resolution>> {
+        if let Self::Fork(page) = self {
+            Some(page.clone())
+        } else {
+            None
+        }
+    }
+    fn take_fork(&mut self) -> Self {
+        if matches!(self, Self::Fork(_)) {
+            core::mem::take(self)
+        } else {
+            Self::None
+        }
+    }
     fn cache(&self) -> Option<&CacheLink> {
         match self {
             Self::Cache(link) => Some(link),
@@ -397,8 +413,33 @@ impl Charge {
     pub(super) fn release_write(&self) {
         drop(self.ownership.edit(|o| {
             self.write.store(0, Ordering::Relaxed);
-            o.written.take()
+            (o.written.take(), o.link.take_fork())
         }));
+    }
+    // Paying for COW and publishing the new writable owner are separate.
+    // A paid, unresolved fault must not bypass an outstanding joined wait.
+    pub(super) fn awaiting_fork(&self) -> bool {
+        // FORK_SHARED alone describes who must pay. A retained writer
+        // may already have isolated the child's physical bytes at fork.
+        self.ownership
+            .read(|o| matches!(&o.link, Link::Fork(decision) if decision.get().is_none()))
+    }
+    pub(super) fn finish_joined_fork(&self) {
+        drop(self.ownership.edit(|o| o.link.take_fork()));
+    }
+    // The charge belongs to exactly one mapping. Its readers (including
+    // a software translation) must all see the same first private store.
+    pub(super) fn fork_storage(&self) -> Result<Arc<Resolution>, MemoryError> {
+        if let Some(owner) = self.ownership.read(|o| o.link.fork()) {
+            return Ok(owner);
+        }
+        let candidate = crate::fork::try_arc(Resolution::new())?;
+        self.ownership.edit(|o| {
+            if matches!(o.link, Link::None) {
+                o.link = Link::Fork(candidate.clone());
+            }
+            o.link.fork().ok_or(MemoryError::InvalidRange)
+        })
     }
 
     pub(super) fn fresh(&self) -> Arc<Self> {
@@ -474,7 +515,11 @@ impl Charge {
                 }
                 Ownership {
                     written: None,
-                    ..owner.clone()
+                    physical: owner.physical.clone(),
+                    link: match &owner.link {
+                        Link::Fork(_) => Link::None,
+                        link => link.clone(),
+                    },
                 }
             }) else {
                 continue;
@@ -511,14 +556,16 @@ impl Charge {
     }
     /// Called only after all child RSS admissions and fork policies succeeded.
     pub(super) fn commit_fork(&self) {
-        self.ownership.edit(|owner| {
+        drop(self.ownership.edit(|owner| {
             if owner.link.cache().is_none()
                 && owner.physical.is_some()
                 && self.state.load() == Residency::RESIDENT
             {
                 self.state.store(Residency::FORK_SHARED);
+                return owner.link.take_fork();
             }
-        });
+            Link::None
+        }));
     }
     pub(super) fn native(
         account: &Arc<Account>,

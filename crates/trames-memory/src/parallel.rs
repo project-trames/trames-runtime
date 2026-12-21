@@ -94,12 +94,54 @@ impl Metrics {
     }
 }
 
+// A descriptor holds at most one export, deferred source, or fork.
+// A slot fork borrows the original charge's one first-store decision.
+// A sparse fork uses the resident's existing withdrawal protocol.
+enum Loaded {
+    Source(crate::residency::Resolution),
+    Constant(crate::residency::Resolution),
+    Fork(Arc<SharedPage>, Arc<crate::residency::Resolution>),
+    Sparse(Arc<SharedPage>, crate::residency::Resolution),
+}
+impl Default for Loaded {
+    fn default() -> Self {
+        Self::Source(Default::default())
+    }
+}
+impl Loaded {
+    fn original(&self) -> Option<&Arc<SharedPage>> {
+        match self {
+            Self::Fork(original, _) | Self::Sparse(original, _) => Some(original),
+            _ => None,
+        }
+    }
+    fn get(&self) -> Option<&Arc<SharedPage>> {
+        match self {
+            Self::Constant(_) => None,
+            Self::Source(bytes) | Self::Sparse(_, bytes) => bytes.get(),
+            Self::Fork(_, bytes) => bytes.get(),
+        }
+    }
+    fn exported(&self) -> Option<&Arc<SharedPage>> {
+        match self {
+            Self::Constant(bytes) => bytes.get(),
+            _ => None,
+        }
+    }
+    fn publish_original(&self, bytes: &Arc<SharedPage>) {
+        let slot = match self {
+            Self::Fork(_, slot) => &**slot,
+            Self::Sparse(_, slot) => slot,
+            _ => unreachable!(),
+        };
+        slot.get_or_publish(|| bytes.clone());
+    }
+}
 pub(super) struct ConcurrentPage {
     identity: u64,
-    hardware_constant: trames_shared::Published<Arc<SharedPage>>,
     constant: Option<Arc<PageBytes>>,
     bytes: Option<Arc<page::MutablePage>>,
-    loaded: trames_shared::Published<Arc<page::MutablePage>>,
+    loaded: Loaded,
     source: Option<Arc<dyn PageSource>>,
     source_generation: u64,
     private_source: bool,
@@ -107,11 +149,26 @@ pub(super) struct ConcurrentPage {
     executable: core::sync::atomic::AtomicBool,
     code_epoch: Arc<AtomicU64>,
 }
+impl Drop for ConcurrentPage {
+    fn drop(&mut self) {
+        if *self.executable.get_mut() {
+            if let Some(storage) = self.bytes.as_ref() {
+                storage.unwatch_code();
+            }
+        }
+    }
+}
 impl ConcurrentPage {
+    fn observe_code(&self) {
+        if !self.executable.swap(true, Ordering::Relaxed) {
+            if let Some(storage) = self.bytes.as_ref() {
+                storage.watch_code();
+            }
+        }
+    }
     fn shared(bytes: Arc<SharedPage>, code_epoch: Arc<AtomicU64>) -> Self {
         Self {
             identity: bytes.identity,
-            hardware_constant: Default::default(),
             bytes: Some(bytes),
             loaded: Default::default(),
             source: None,
@@ -132,7 +189,6 @@ impl ConcurrentPage {
         let source_generation = source.generation();
         Self {
             identity,
-            hardware_constant: Default::default(),
             constant: None,
             bytes: None,
             loaded: Default::default(),
@@ -144,26 +200,26 @@ impl ConcurrentPage {
             code_epoch,
         }
     }
-    fn forked(original: Arc<SharedPage>, epoch: Arc<AtomicU64>) -> Self {
+    fn forked(
+        original: Arc<SharedPage>,
+        epoch: Arc<AtomicU64>,
+        resolution: Option<Arc<crate::residency::Resolution>>,
+    ) -> Self {
         // The read-only physical owner stays pinned, including across a
         // failing allocation. Only this mm can publish a private successor.
         let mut page = Self::from_storage(None, None, epoch);
         page.identity = original.identity;
-        assert!(page.hardware_constant.set(original).is_ok());
+        page.loaded = match resolution {
+            Some(split) => Loaded::Fork(original, split),
+            None => Loaded::Sparse(original, Default::default()),
+        };
         page
     }
     pub(super) fn mutable(&self) -> Option<&Arc<page::MutablePage>> {
         self.bytes
             .as_ref()
             .or_else(|| self.loaded.get())
-            .or_else(|| {
-                // An ordinary constant's hardware export is not mutable RAM.
-                if self.constant.is_none() && self.source.is_none() {
-                    self.hardware_constant.get()
-                } else {
-                    None
-                }
-            })
+            .or_else(|| self.loaded.original())
     }
     fn load(&self) -> Result<(), MemoryError> {
         if self.source.is_none() {
@@ -183,7 +239,10 @@ impl ConcurrentPage {
                 };
                 // One retained winner; losing first-access proposals are simply
                 // dropped. No coordinator or busy-wait service is introduced.
-                let _ = self.loaded.set(page);
+                let Loaded::Source(slot) = &self.loaded else {
+                    unreachable!()
+                };
+                let _ = slot.set(page);
             }
         }
         Ok(())
@@ -252,10 +311,13 @@ impl ConcurrentPage {
     ) -> Self {
         Self {
             identity: new_backing_identity(),
-            hardware_constant: Default::default(),
+            loaded: if immutable.is_some() {
+                Loaded::Constant(Default::default())
+            } else {
+                Loaded::default()
+            },
             constant: immutable,
             bytes: mutable,
-            loaded: Default::default(),
             source: None,
             source_generation: 0,
             private_source: false,
@@ -577,7 +639,6 @@ pub(super) struct Snapshot {
     // One bit per virtual frame, independent of the physical dirty fragments.
     // Workers mark reached frames; only the joined coordinator clears bits.
     dirty_pages: Arc<DirtyPages>,
-    code_epoch: Arc<AtomicU64>,
     translations: trames_shared::Published<Box<translation::Translations>>,
     // Last field: retire the generation after all its cached capabilities.
     users: Generation,
@@ -595,7 +656,7 @@ impl SnapshotCache {
     pub(super) fn instruction_epoch(&self) -> Option<&AtomicU64> {
         self.snapshot
             .dynamic_code
-            .then_some(&*self.snapshot.code_epoch)
+            .then_some(self.snapshot.anonymous.code_epoch().as_ref())
     }
 
     #[cfg(test)]
@@ -611,7 +672,7 @@ impl SnapshotCache {
     }
     pub(super) fn code_epoch(&self) -> u64 {
         if self.snapshot.dynamic_code {
-            self.snapshot.code_epoch.load(Ordering::Acquire)
+            self.snapshot.anonymous.code_epoch().load(Ordering::Acquire)
         } else {
             0
         }
@@ -1037,6 +1098,9 @@ impl Memory {
         // later pin access enters the existing HardwareStorage borrow gate.
         if !self.parallel_views_quiescent() {
             return Err(MemoryError::BackingIo(95));
+        }
+        if self.owner.parallel_cache.is_none() && !self.owner.pages.is_empty() {
+            self.write_set().ok_or(MemoryError::BackingIo(11))?;
         }
         // The original address space can prepare and reconcile an
         // installed hardware root without any execution projection.

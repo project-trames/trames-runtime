@@ -175,7 +175,7 @@ impl Memory {
             attachments: Default::default(),
             vma_policy: self.owner.vma_policy.clone(),
             future_lock: None,
-            frames,
+            frames: slots::Pages::from_table(frames)?,
             free_frames,
             limit: self.owner.limit,
             revision: self.owner.revision,

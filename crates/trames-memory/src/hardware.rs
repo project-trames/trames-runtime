@@ -75,6 +75,39 @@ impl Mm {
     }
 }
 
+impl Page {
+    // Only original PageBytes owners count for COW. An immutable owner
+    // can transfer its existing allocation if the last sibling just left.
+    pub(super) fn physical_bytes(
+        &mut self,
+        defer_cow: bool,
+        place: impl FnOnce(PageBytes, bool) -> Arc<SharedPage>,
+    ) -> (Arc<SharedPage>, u64) {
+        if let Some(shared) = self
+            .bytes
+            .shared()
+            .filter(|_| defer_cow || Arc::strong_count(&self.bytes) == 1 || !self.permissions.write)
+        {
+            return (shared.clone(), 0);
+        }
+        let mut copied = 0;
+        let old = core::mem::replace(&mut self.bytes, Arc::new(PageBytes::Zero));
+        let owned = Arc::try_unwrap(old).unwrap_or_else(|old| {
+            if !self.charge.retains_contents() {
+                return PageBytes::Zero;
+            }
+            if !old.is_zero() {
+                copied = PAGE_SIZE;
+            }
+            (*old).clone()
+        });
+        let resident_zero = owned.is_zero() && self.charge.resident();
+        let shared = place(owned, resident_zero);
+        self.bytes = Arc::new(PageBytes::Concurrent(shared.clone()));
+        (shared, copied)
+    }
+}
+
 impl crate::anonymous::Physical {
     pub(super) fn describe(&self, writable: bool) -> HardwarePageInfo {
         let bytes = &self.bytes;
@@ -86,45 +119,94 @@ impl crate::anonymous::Physical {
             } else {
                 (0, 0)
             },
-            backing_version: 0,
+            backing_version: self.provider().map_or(0, |(_, p)| p.version()),
             exclusive: bytes.has_hardware_reservations(),
             writable,
         }
     }
-    pub(super) fn token(&self, mm: &Mm) -> HardwareWriteFrame {
-        HardwareWriteFrame {
+    pub(super) fn token(&self, mm: &Mm) -> Result<HardwareWriteFrame, MemoryError> {
+        if let Some((charge, provider)) = self.provider() {
+            let grant = if self.permissions.execute {
+                let observer = mm
+                    .mappings
+                    .with(|m| m.as_ref().and_then(|m| m.code.clone()));
+                WriteGrant::Exact(observer, None)
+            } else {
+                WriteGrant::shared(provider, Some(&self.bytes), false, None)
+            };
+            return HardwareWriteFrame::issue(
+                mm,
+                self.base,
+                self.slot(),
+                charge,
+                Some(&self.bytes),
+                self.bytes.identity,
+                grant,
+            );
+        }
+        Ok(HardwareWriteFrame {
             vm: mm.identity,
             base: self.base,
-            root: usize::MAX,
+            root: self.slot(),
             storage: self.bytes.identity,
             binding: Weak::new(),
             issued: 0,
             physical: Weak::new(),
             grant: WriteGrant::Private,
-        }
+        })
     }
     pub(super) fn check_write(
         &self,
         mm: &Mm,
         address: u64,
         access: Access,
+        actors: HardwareActors,
     ) -> Result<(), MemoryError> {
-        if access == Access::Write && self.shared {
-            self.resident.charge.ensure_write()?;
-            return Err(mm.request_fork_write(address, self.bytes.identity));
+        if access != Access::Write {
+            return Ok(());
+        }
+        if self.fork_shared {
+            if self.slot() != usize::MAX {
+                // Keep the joined obligation visible even without a
+                // software observer, including if the last sibling exits.
+                self.charge().fork_storage()?;
+            }
+            self.charge().ensure_write()?;
+            return Err(mm.request_fork_write(address, self.charge()));
+        }
+        if self.awaiting_fork() {
+            // No sibling mm holds this page, but the same mm may still
+            // have a guarded reader. Do not infer custody from refcounts.
+            let link = self.charge().fork_storage()?;
+            self.charge()
+                .ensure_write()
+                .map_err(|e| e.at_access(address))?;
+            if actors == HardwareActors::Unverified
+                || self.permissions.execute
+                || mm.userfaults_active()
+            {
+                return Err(mm.request_fork_write(address, self.charge()));
+            }
+            link.get_or_publish(|| self.bytes.clone());
         }
         Ok(())
     }
-    pub(super) fn admit(&self, mm: &Mm, owner: Arc<dyn HardwareStorage>) -> HardwareAdmission {
-        let writable = self.permissions.write && self.resident.charge.write_ready() && !self.shared;
-        HardwareAdmission {
-            owner,
-            info: self.describe(writable),
-            write: writable.then(|| {
-                mm.mark_private_writes();
-                self.token(mm)
-            }),
-        }
+    pub(super) fn admit(
+        &self,
+        mm: &Mm,
+        owner: Arc<dyn HardwareStorage>,
+        access: Access,
+    ) -> Result<HardwareAdmission, MemoryError> {
+        let writable = self.writable() && (access == Access::Write || self.provider().is_none());
+        let info = self.describe(writable);
+        let write = if writable {
+            let token = self.token(mm)?;
+            token.mark(mm, None)?;
+            Some(token)
+        } else {
+            None
+        };
+        Ok(HardwareAdmission { owner, info, write })
     }
     /// # Safety
     /// Inherit the mm storage contract and retain the root through installation.
@@ -135,12 +217,12 @@ impl crate::anonymous::Physical {
         allocate: impl FnOnce(Option<&[u8]>) -> Result<Arc<dyn HardwareStorage>, MemoryError>,
         import: impl FnOnce(SharedMapping) -> Result<Arc<dyn HardwareStorage>, MemoryError>,
     ) -> Result<HardwareAdmission, MemoryError> {
-        let charge = &self.resident.charge;
+        let charge = self.charge();
         charge.admit_access(access)?;
         let code = self.permissions.execute && self.bytes.owns_private_storage();
         // SAFETY: inherited read loan and storage contract.
         let storage = unsafe { mm.export_storage(&self.bytes, charge, code, allocate, import) }?;
-        Ok(self.admit(mm, storage))
+        self.admit(mm, storage, access)
     }
 }
 
@@ -172,7 +254,7 @@ impl RootRead<'_> {
         })
         .unwrap_or(Ok(None))
     }
-    /// Install an anonymous resident directly from its original mapping.
+    /// Install a resident directly from its original mapping.
     /// No software frame is created or retained for this fault.
     ///
     /// # Safety
@@ -181,7 +263,7 @@ impl RootRead<'_> {
     /// synchronously on split and retain the loan until PTE publication.
     /// Allocation and import obey SharedPage::export_hardware_with_mapping.
     #[allow(clippy::too_many_arguments)]
-    pub(super) unsafe fn admit_anonymous(
+    pub(super) unsafe fn admit_resident(
         &self,
         mut page: crate::anonymous::Physical,
         address: u64,
@@ -194,26 +276,54 @@ impl RootRead<'_> {
         if page.can_split && !page.permissions.execute && !self.mm().userfaults_active() {
             let base = page.base;
             let copied = self.with_split_custody(actors, || {
+                // Acquire the original slot's write destination before
+                // charging. No error after the split may lose the new page.
+                let slot = page.slot();
+                let pending = if slot == usize::MAX {
+                    None
+                } else {
+                    let journal = self
+                        .mm()
+                        .writes
+                        .load()
+                        .filter(|j| slot / 64 < j.word_count())
+                        .ok_or(MemoryError::InvalidRange)?;
+                    Some((page.charge().fork_storage()?, journal))
+                };
                 let (owner, split) = page
-                    .resident
-                    .charge
+                    .charge()
                     .prepare_fork_storage(|| {
                         let owner = allocate(Some(&page.bytes.snapshot()))?;
                         let bytes = crate::fork::try_arc(SharedPage::from_hardware(owner.clone()))?;
                         Ok((owner, bytes))
                     })
                     .map_err(|error| error.at_access(address))?;
-                page.resident.split(split.clone(), || withdraw(base));
+                if let Some((winner, journal)) = pending {
+                    if winner.set(split.clone()).is_err() {
+                        // The last sibling went away during allocation. A
+                        // guarded software store has claimed the sole owner.
+                        page.bytes = winner.get().unwrap().clone();
+                        page.fork_shared = false;
+                        page.can_split = false;
+                        return Ok(None);
+                    }
+                    split.dirty.store(u64::MAX, Ordering::Relaxed);
+                    page.charge().hold_write(&split, WriteSource::Split);
+                    journal.mark(slot, false);
+                    withdraw(base);
+                } else {
+                    page.split_range(split.clone(), || withdraw(base));
+                }
                 page.bytes = split;
-                page.shared = false;
+                page.fork_shared = false;
                 page.can_split = false;
                 Ok(Some(owner))
             })?;
             if let Some(owner) = copied {
-                return Ok(page.admit(self.mm(), owner));
+                return page.admit(self.mm(), owner, access);
             }
         }
-        page.check_write(self.mm(), address, access)?;
+        page.check_write(self.mm(), address, access, actors)?;
         // SAFETY: same mapping and admission contract.
         unsafe { page.export(self.mm(), access, allocate, import) }
     }
@@ -244,6 +354,30 @@ pub(crate) enum WriteGrant {
     Allocation(Arc<core::sync::atomic::AtomicU64>),
 }
 impl WriteGrant {
+    pub(super) fn shared(
+        provider: &dyn PageBacking,
+        bytes: Option<&Arc<SharedPage>>,
+        observes_code: bool,
+        source: Option<WriteSource>,
+    ) -> Self {
+        if let Some(epoch) = provider.hardware_write_epoch() {
+            Self::Allocation(epoch)
+        } else if let Some(page) = bytes.filter(|p| {
+            !observes_code
+                && !p.observed_code()
+                && !p.has_external_revision()
+                && provider.hardware_writer_versions()
+        }) {
+            Self::Versioned(
+                page.hardware_writers
+                    .get_or_publish(Default::default)
+                    .clone(),
+                source,
+            )
+        } else {
+            Self::Exact(None, source)
+        }
+    }
     pub(crate) fn same(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Private, Self::Private) => true,
@@ -273,6 +407,35 @@ pub struct HardwareWriteFrame {
     pub(crate) grant: WriteGrant,
 }
 impl HardwareWriteFrame {
+    pub(super) fn issue(
+        mm: &Mm,
+        base: u64,
+        root: usize,
+        charge: &Arc<Charge>,
+        bytes: Option<&Arc<SharedPage>>,
+        identity: u64,
+        grant: WriteGrant,
+    ) -> Result<Self, MemoryError> {
+        let (issued, binding, physical) = if matches!(grant, WriteGrant::Private) {
+            (0, Weak::new(), Weak::new())
+        } else {
+            (
+                mm.write_generation(),
+                Arc::downgrade(charge),
+                Arc::downgrade(bytes.ok_or(MemoryError::InvalidRange)?),
+            )
+        };
+        Ok(Self {
+            vm: mm.identity,
+            base,
+            root,
+            storage: bytes.map_or(identity, |page| page.identity),
+            binding,
+            physical,
+            issued,
+            grant,
+        })
+    }
     pub(crate) fn matches(&self, charge: &Arc<Charge>) -> bool {
         !self.needs_publication() || self.binding.as_ptr() == Arc::as_ptr(charge)
     }
@@ -316,15 +479,44 @@ impl HardwareWriteFrame {
         journal.arm(self.root);
         Ok(())
     }
-    pub(crate) fn mark_exact(&self) -> Result<(), MemoryError> {
-        let WriteGrant::Exact(code, _) = &self.grant else {
-            return Err(MemoryError::InvalidRange);
-        };
+    fn mark_page(&self) -> Result<(), MemoryError> {
         let bytes = self.dirty()?;
         bytes.version.fetch_add(1, Ordering::Relaxed);
-        if let Some(epoch) = code {
+        if let WriteGrant::Exact(Some(epoch), _) = &self.grant {
             epoch.fetch_add(1, Ordering::Release);
         }
+        Ok(())
+    }
+    pub(crate) fn mark_exact(&self) -> Result<(), MemoryError> {
+        if !matches!(self.grant, WriteGrant::Exact(..)) {
+            return Err(MemoryError::InvalidRange);
+        }
+        self.mark_page()
+    }
+    // A software observer can retain its original journal. An admitted
+    // hardware writer uses the live one, under the same root as the slot.
+    pub(super) fn mark(&self, mm: &Mm, journal: Option<&DirtyPages>) -> Result<(), MemoryError> {
+        if let Some(epoch) = self.publication_epoch() {
+            epoch.fetch_add(1, Ordering::Relaxed);
+        } else if self.needs_publication() {
+            if self.root != usize::MAX {
+                let current;
+                let journal = if let Some(journal) = journal {
+                    journal
+                } else {
+                    current = mm.writes.load().ok_or(MemoryError::InvalidRange)?;
+                    &*current
+                };
+                if self.root / 64 >= journal.word_count() {
+                    return Err(MemoryError::InvalidRange);
+                }
+                self.mark_page()?;
+                journal.mark(self.root, false);
+                return Ok(());
+            }
+            self.mark_page()?;
+        }
+        mm.mark_private_writes();
         Ok(())
     }
     /// Canonical private RAM needs no joined provider/instruction publication.

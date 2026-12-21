@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Unreached anonymous addresses own range metadata, not page descriptors.
 use super::*;
+use crate::page_fault::Demand;
 use alloc::sync::Arc;
 use trames_shared::{
     intervals::{Index, Regions},
@@ -28,7 +29,11 @@ impl Mm {
         {
             return MemoryError::Unmapped(address);
         }
-        self.request_mapping(address, Arc::as_ptr(limits) as u64, STACK, Some(limits))
+        self.request_mapping(
+            address,
+            Arc::as_ptr(limits) as u64,
+            Demand::Stack(limits.clone()),
+        )
     }
 
     pub(super) fn demand(&self, address: u64, mapping: u64) -> MemoryError {
@@ -37,19 +42,19 @@ impl Mm {
                 return error.at_access(address);
             }
         }
-        self.request_mapping(address, mapping, 0, None)
+        self.request_mapping(address, mapping, Demand::Provider)
     }
 
-    pub(super) fn request_fork_write(&self, address: u64, identity: u64) -> MemoryError {
-        self.request_mapping(address, identity, FORK_WRITE, None)
+    pub(super) fn request_fork_write(&self, address: u64, charge: &Arc<Charge>) -> MemoryError {
+        // Keeping the weak handle alive prevents reuse of this address
+        // as a different charge while any actor can resume the old wait.
+        self.request_mapping(
+            address,
+            Arc::as_ptr(charge) as u64,
+            Demand::Fork(Arc::downgrade(charge)),
+        )
     }
-    fn request_mapping(
-        &self,
-        address: u64,
-        identity: u64,
-        kind: u64,
-        policy: Option<&Arc<regions::MemoryPolicy>>,
-    ) -> MemoryError {
+    fn request_mapping(&self, address: u64, identity: u64, demand: Demand) -> MemoryError {
         let Some(report) = self.service() else {
             return MemoryError::Unmapped(address);
         };
@@ -60,8 +65,13 @@ impl Mm {
         // A page-aligned address leaves low bits free for each
         // request namespace. The wait retains the policy, never a task or mm.
         let page = address & !(PAGE_SIZE - 1);
+        let kind = match demand {
+            Demand::Provider => 0,
+            Demand::Stack(_) => STACK,
+            Demand::Fork(_) => FORK_WRITE,
+        };
         let key = (u128::from(page | kind) << 64) | u128::from(identity);
-        let (wait, created) = requests.intern(key, |_| true, || PageWait::demand(policy.cloned()));
+        let (wait, created) = requests.intern(key, |_| true, || PageWait::demand(demand.clone()));
         // Retirement may have detached its batch just before installation.
         // A second actor can already hold the same wait.
         if !report.alive() {
@@ -88,13 +98,13 @@ impl MemoryReport {
             };
             if let Some(mm) = memory.as_deref_mut() {
                 let base = (key >> 64) as u64 & !(PAGE_SIZE - 1);
-                if (key >> 64) as u64 & FORK_WRITE != 0 {
-                    mm.activate_fork_write(base, key as u64);
-                } else if let Some(limits) = &wait.stack {
-                    let (soft, space) = limits.bounds();
-                    mm.expand_stack(base, soft, space);
-                } else {
-                    mm.activate_provider(base, key as u64);
+                match &wait.mapping {
+                    Demand::Fork(charge) => mm.activate_fork_write(base, charge),
+                    Demand::Stack(limits) => {
+                        let (soft, space) = limits.bounds();
+                        mm.expand_stack(base, soft, space);
+                    }
+                    Demand::Provider => mm.activate_provider(base, key as u64),
                 }
             }
             wait.finish();
@@ -108,12 +118,73 @@ pub(super) struct Physical {
     pub base: u64,
     pub permissions: Permissions,
     pub code_revision: u64,
-    pub resident: Arc<Resident>,
+    owner: PhysicalOwner,
     pub bytes: Arc<SharedPage>,
-    pub shared: bool,
+    pub fork_shared: bool,
     pub can_split: bool,
 }
+enum PhysicalOwner {
+    Range(Arc<Resident>),
+    Slot(usize, Arc<Charge>),
+    Shared(usize, Arc<Charge>, Arc<dyn PageBacking>, bool),
+}
+// A short loan copies only the references needed to fault. Never call a
+// provider, acquire a charge lock or dispose of an owner under Readers.
+enum SlotSource {
+    Local(Option<Physical>),
+    Shared(Arc<Charge>, Arc<dyn PageBacking>, Permissions, u64),
+}
 impl Physical {
+    pub(super) fn charge(&self) -> &Arc<Charge> {
+        match &self.owner {
+            PhysicalOwner::Range(page) => &page.charge,
+            PhysicalOwner::Slot(_, charge) | PhysicalOwner::Shared(_, charge, ..) => charge,
+        }
+    }
+    pub(super) fn slot(&self) -> usize {
+        match &self.owner {
+            PhysicalOwner::Range(_) => usize::MAX,
+            PhysicalOwner::Slot(n, _) | PhysicalOwner::Shared(n, ..) => *n,
+        }
+    }
+    pub(super) fn provider(&self) -> Option<(&Arc<Charge>, &dyn PageBacking)> {
+        match &self.owner {
+            PhysicalOwner::Shared(_, charge, provider, _) => Some((charge, &**provider)),
+            _ => None,
+        }
+    }
+    pub(super) fn awaiting_fork(&self) -> bool {
+        matches!(self.owner, PhysicalOwner::Slot(..)) && self.charge().awaiting_fork()
+    }
+    pub(super) fn writable(&self) -> bool {
+        self.permissions.write
+            && !self.fork_shared
+            && !matches!(self.owner, PhysicalOwner::Shared(_, _, _, false))
+            && self.charge().write_ready()
+            && !self.awaiting_fork()
+    }
+    pub(super) fn split_range(&self, bytes: Arc<SharedPage>, withdraw: impl FnOnce()) {
+        let PhysicalOwner::Range(resident) = &self.owner else {
+            unreachable!()
+        };
+        resident.split(bytes, withdraw)
+    }
+    // A direct private page has one original allocation. Do not retain
+    // its PageBytes or count translations toward Linux fork ownership.
+    fn materialized(page: &Page, slot: usize, base: u64) -> Option<Self> {
+        if page.backing.is_some() {
+            return None;
+        }
+        Some(Self {
+            base,
+            permissions: page.permissions,
+            code_revision: page.instruction_revision,
+            bytes: page.bytes.shared()?.clone(),
+            owner: PhysicalOwner::Slot(slot, page.charge.clone()),
+            fork_shared: Arc::strong_count(&page.bytes) > 1,
+            can_split: false,
+        })
+    }
     pub(super) fn new(
         base: u64,
         range: &Range,
@@ -129,14 +200,14 @@ impl Physical {
         });
         Self {
             bytes,
-            shared,
+            fork_shared: shared,
             can_split: shared
                 && access == Some(Access::Write)
                 && !range.template.store.native_contains(base),
             base,
             permissions: page.permissions,
             code_revision: page.instruction_revision,
-            resident,
+            owner: PhysicalOwner::Range(resident),
         }
     }
     // Only return an already published page. Never instantiate a native
@@ -943,6 +1014,10 @@ pub(super) struct Mappings {
     // The ordered index is the original immutable root. Slots change only
     // at a join. A live sparse edit never changes slot membership.
     pub(super) pages: Index<usize>,
+    pub(super) slots: Option<Arc<crate::slots::Readers>>,
+    // Software actors can subscribe to the same code changes. An mm
+    // running without a software cache needs no observer.
+    pub(super) code: Option<Arc<core::sync::atomic::AtomicU64>>,
     roots: SingleWriter<Roots>,
 }
 /// A sparse page owns a physical reference. An explicit slot is only
@@ -973,6 +1048,101 @@ impl crate::RootRead<'_> {
     }
 }
 impl Mappings {
+    // Never consult a provider on speculative neighbor installation.
+    pub(super) fn private_slot(
+        &self,
+        slot: usize,
+        base: u64,
+    ) -> Result<Option<Physical>, MemoryError> {
+        let original = self
+            .slots
+            .as_ref()
+            .and_then(|slots| slots.inspect(slot, |page| Physical::materialized(page, slot, base)))
+            .ok_or(MemoryError::InvalidRange)?;
+        Ok(Self::local_page(original))
+    }
+    pub(super) fn fault_slot(
+        &self,
+        mm: &Mm,
+        slot: usize,
+        address: u64,
+        access: Option<Access>,
+    ) -> Result<Option<Physical>, MemoryError> {
+        let base = address & !(PAGE_SIZE - 1);
+        let source = self
+            .slots
+            .as_ref()
+            .and_then(|slots| {
+                slots.inspect(slot, |page| {
+                    if let Some(backing) = page.backing.as_ref().filter(|b| b.shared) {
+                        SlotSource::Shared(
+                            page.charge.clone(),
+                            backing.object.clone(),
+                            page.permissions,
+                            page.instruction_revision,
+                        )
+                    } else {
+                        SlotSource::Local(Physical::materialized(page, slot, base))
+                    }
+                })
+            })
+            .ok_or(MemoryError::InvalidRange)?;
+        let check = |permissions: Permissions| {
+            if let Some(access) = access.filter(|&a| !permissions.allows(a)) {
+                return Err(MemoryError::Permission { address, access });
+            }
+            Ok(())
+        };
+        let page = match source {
+            SlotSource::Local(resident) => {
+                let Some(mut page) = Self::local_page(resident) else {
+                    return Ok(None);
+                };
+                check(page.permissions)?;
+                page.can_split = access == Some(Access::Write) && page.fork_shared;
+                page
+            }
+            SlotSource::Shared(charge, provider, permissions, code_revision) => {
+                check(permissions)?;
+                provider.check(base).map_err(|e| e.at_access(address))?;
+                let denied = provider.write_fault(base);
+                if access == Some(Access::Write) {
+                    if let Some(error) = denied {
+                        return Err(error.at_access(address));
+                    }
+                }
+                // A nonresident source still needs deferred activation. A
+                // resident provider owns the allocation even across aliases.
+                let Some(bytes) = provider.shared_page() else {
+                    return Ok(None);
+                };
+                Physical {
+                    base,
+                    permissions,
+                    bytes,
+                    code_revision,
+                    owner: PhysicalOwner::Shared(slot, charge, provider, denied.is_none()),
+                    fork_shared: false,
+                    can_split: false,
+                }
+            }
+        };
+        if let Some(access) = access {
+            mm.check_userfault(address, access)?;
+        }
+        Ok(Some(page))
+    }
+    fn local_page(resident: Option<Physical>) -> Option<Physical> {
+        let mut page = resident?;
+        // An installed split already owns the bytes even if the last
+        // sibling has since released the pre-split PageBytes. Inspect
+        // the charge only after dropping the slot loan.
+        if let Some((crate::residency::WriteSource::Split, bytes)) = page.charge().written() {
+            page.bytes = bytes;
+            page.fork_shared = false;
+        }
+        Some(page)
+    }
     pub(super) fn resolve_sparse<T>(
         &self,
         mm: &Mm,
@@ -1060,11 +1230,17 @@ impl Anonymous {
     }
 }
 impl Original {
-    pub(super) fn observe_mappings(&self) -> Arc<Mappings> {
+    pub(super) fn observe_mappings(
+        &self,
+        code: Option<Arc<core::sync::atomic::AtomicU64>>,
+    ) -> Arc<Mappings> {
         let mappings = Arc::new(Mappings {
             pages: self.pages.clone(),
+            slots: (!self.pages.is_empty()).then(Default::default),
+            code,
             roots: SingleWriter::new(self.anonymous.roots(&self.mm.region_layout)),
         });
+        self.frames.expose(mappings.slots.as_ref());
         drop(self.mm.mappings.replace(Some(mappings.clone())));
         mappings
     }
@@ -1544,6 +1720,39 @@ impl Memory {
     /// Resolve isolated misses one at a time. Once an adjacent descriptor
     /// proves a run, prepare a bounded cluster in that direction with one
     /// interval edit. Never cross a split, populate bytes or spend RSS here.
+    fn activate_fork_write(&mut self, base: u64, binding: &alloc::sync::Weak<Charge>) {
+        // A newer fork revokes the paid write. A remap replaces its charge.
+        // Neither can inherit the previous request. No execution descriptor
+        // is required even when the memory owner has not been projected.
+        let matches =
+            |charge: &Arc<Charge>| Arc::as_ptr(charge) == binding.as_ptr() && charge.write_ready();
+        if let Some(&index) = self.owner.pages.get(&base) {
+            let page = self.owner.frames[index].as_ref().unwrap();
+            if !matches(&page.charge)
+                || !page.permissions.write
+                || page
+                    .backing
+                    .as_ref()
+                    .is_some_and(|b| b.shared || !b.private_current())
+            {
+                return;
+            }
+            page.charge.finish_joined_fork();
+            if self.owner.parallel_mappings.insert(base) {
+                self.invalidate_translations();
+                self.owner.revision = self.owner.revision.wrapping_add(1);
+            }
+        } else if self.owner.anonymous.containing(base).is_some_and(|(_, r)| {
+            r.template.page.permissions.write
+                && r.template.page.backing.is_none()
+                && r.template
+                    .store
+                    .lookup(base)
+                    .is_some_and(|p| matches(&p.charge))
+        }) {
+            self.materialize_descriptors(base, PAGE_SIZE as usize);
+        }
+    }
     fn activate_provider(&mut self, base: u64, mapping: u64) {
         let Some((start, range)) = self.owner.anonymous.containing(base) else {
             return;

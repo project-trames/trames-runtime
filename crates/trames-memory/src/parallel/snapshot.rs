@@ -604,7 +604,9 @@ impl Memory {
             .pages
             .shares_root(&self.owner.pages)
         {
-            snapshot.anonymous.mappings = self.owner.observe_mappings();
+            snapshot.anonymous.mappings = self
+                .owner
+                .observe_mappings(Some(registry.code_epoch.clone()));
         }
         let can_refault = registry.hardware_cow
             && self
