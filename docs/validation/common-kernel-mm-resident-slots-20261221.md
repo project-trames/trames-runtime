@@ -116,6 +116,14 @@ R2as2 使用 128 MiB、生产 p1/p4 和诊断 d4。Runtime `git diff -- crates g
 
 WHPX 跨核两组分别快 33.4% 和 30.8%，仅 6/42 对更慢，成功等待次数中位同步从 3296.5 / 3377 减至 1991 / 1646.5。先到达哪一端会改变真正睡眠次数，这两组无法单独证明一次真实换线程或跨核唤醒快了三成。WHPX 同核慢 1.2% 和 0.4%，25/42 对更慢。共享映射两组方向相反。fork 快 0.3% 和 0.2%。本次没有重新测 Firefox、原生吞吐和全量 gVisor。不能由此推断产品获益，保持当前 Hosted 默认部署。
 
+## R2as3 · 编译检查修正
+
+提交 `b0321b72` 的 [Ubuntu 工作流](https://github.com/project-trames/trames-runtime/actions/runs/50721328691)在严格 Clippy 检查 `trames-engine` 测试目标时超出 `PageWait: Send` 递归深度，Mac 作业同时取消。软件 JIT 作业通过。Mac 独立运行 `cargo clippy --locked -p trames-engine --all-targets --all-features --no-deps -- -D warnings` 复现。
+
+先在本地尝试只消除等待对象指向自己的具体类型。该试验仍失败，诊断显示从 `Demand::Fork` 还会进入 Charge、Account、Budget、压力和进程报告。撤去试验。fork 唤醒只需识别同一物理计费对象，因此等待对象持有 `Weak<dyn Send + Sync>`，保留原分配身份，恢复时以 `addr_eq` 比较地址，重新从原 mm 查询并核对写入额度。该弱引用不阻止额度或文件引用释放，也不会让原分配地址在等待期间重用。没有增加编译器递归上限或关闭警告。
+
+修正的 `git diff -- crates guest tests` SHA-256 为 `a4e1630908aeacb8bb8baf90a29021b0f9ddbe2629aac3f9e61ab866e1a6d55a`。Mac 和 Linux ARM 的独立复现命令通过。Linux ARM 94 项 fork 和缺页、28 项 KVM 硬件用例通过。Mac 工作区格式与全特性、全目标严格 Clippy 通过，内存 620 项通过、忽略 6 项，执行器 4 项通过。ARM64 与 amd64 的 no_std 内存和引擎检查均通过。此修正没有重测上面的交接数据和正式镜像，相关数字仅代表 R2as2。下次切换文件缺页时一起回放三端。
+
 ## 下一项
 
 R2at 继续目标 7–9。延迟源的文件页、私有映射的首次写入、只读存储及实际邻页安装仍可通过软件 Frame 走向旧实现。先让原页的加载决策、权限和物理归属可直接使用，验证失败、等待、重新装入及软件同时观察。随后让正式缺页入口直接持有原 mm 的读取权。以同一输入记录普通交接仍需哪些准入和归还，在相应消费者删除后复测。R3–R7 的退出条件不变。

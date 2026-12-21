@@ -10,8 +10,9 @@ pub(super) enum Demand {
     #[default]
     Provider,
     Stack(Arc<crate::regions::MemoryPolicy>),
-    // Uniquely identify the mapping without retaining quota or an mm.
-    Fork(Weak<crate::Charge>),
+    // Only the allocation identity crosses a park. Never retain or
+    // upgrade a charge through its account, pressure and wait graph.
+    Fork(Weak<dyn Send + Sync>),
 }
 
 /// Completion belongs to the original page request. All faulting actors may

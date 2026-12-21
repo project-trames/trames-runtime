@@ -51,7 +51,7 @@ impl Mm {
         self.request_mapping(
             address,
             Arc::as_ptr(charge) as u64,
-            Demand::Fork(Arc::downgrade(charge)),
+            Demand::Fork(Arc::<Charge>::downgrade(charge)),
         )
     }
     fn request_mapping(&self, address: u64, identity: u64, demand: Demand) -> MemoryError {
@@ -1717,15 +1717,13 @@ impl Memory {
             parallel_dirty: false,
         }
     }
-    /// Resolve isolated misses one at a time. Once an adjacent descriptor
-    /// proves a run, prepare a bounded cluster in that direction with one
-    /// interval edit. Never cross a split, populate bytes or spend RSS here.
-    fn activate_fork_write(&mut self, base: u64, binding: &alloc::sync::Weak<Charge>) {
+    fn activate_fork_write(&mut self, base: u64, binding: &alloc::sync::Weak<dyn Send + Sync>) {
         // A newer fork revokes the paid write. A remap replaces its charge.
         // Neither can inherit the previous request. No execution descriptor
         // is required even when the memory owner has not been projected.
-        let matches =
-            |charge: &Arc<Charge>| Arc::as_ptr(charge) == binding.as_ptr() && charge.write_ready();
+        let matches = |charge: &Arc<Charge>| {
+            core::ptr::addr_eq(Arc::as_ptr(charge), binding.as_ptr()) && charge.write_ready()
+        };
         if let Some(&index) = self.owner.pages.get(&base) {
             let page = self.owner.frames[index].as_ref().unwrap();
             if !matches(&page.charge)
@@ -1753,6 +1751,9 @@ impl Memory {
             self.materialize_descriptors(base, PAGE_SIZE as usize);
         }
     }
+    /// Resolve isolated misses one at a time. Once an adjacent descriptor
+    /// proves a run, prepare a bounded cluster in that direction with one
+    /// interval edit. Never cross a split, populate bytes or spend RSS here.
     fn activate_provider(&mut self, base: u64, mapping: u64) {
         let Some((start, range)) = self.owner.anonymous.containing(base) else {
             return;
