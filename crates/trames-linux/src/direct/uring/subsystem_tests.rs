@@ -398,7 +398,7 @@ fn mapped_layout_sqe_uses_source_resource_and_cancels_before_host_restart() {
             d.urings.actor().cancel_task(m.instruction_identity().0, 7);
         }
         drop(view);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         let request = driver.take_ready().pop().unwrap();
         assert!(layouts.try_submit(request).is_ok());
         if !cancel {
@@ -1469,7 +1469,7 @@ fn layout_completion_without_driver_waits_on_original_backing_and_cancels_cleanl
                 assert_eq!(cq(&mut m, &ring), (991, -125));
             }
             drop(view);
-            m.commit_parallel().unwrap();
+            m.publish_joined().unwrap();
             if !cancel {
                 assert!(
                     background.signal.ready(),
@@ -1499,7 +1499,7 @@ fn layout_completion_without_driver_waits_on_original_backing_and_cancels_cleanl
                     .parallel_view(&mut Default::default())
                     .expect("native completion releases its original ticket");
                 drop(publication);
-                m.commit_parallel().unwrap();
+                m.publish_joined().unwrap();
             }
             let original = l.vfs.open_at(-100, b"/layout-original", 0, 0).unwrap();
             assert_eq!(

@@ -1286,6 +1286,7 @@ impl trames_engine::Cpu for Cpu {
         self.execution = parent.execution;
     }
 
+    type Access = trames_memory::parallel::View;
     type Engine = Engine;
     type Options = trames_engine::ExecutionOptions;
     const FEATURES: trames_execution::Features = trames_execution::Features {
@@ -1303,10 +1304,7 @@ impl trames_engine::Cpu for Cpu {
     fn image_memory(limit: usize) -> trames_memory::Memory {
         trames_memory::Memory::new(limit)
     }
-    fn prepare_hardware_memory(
-        memory: &mut trames_memory::Memory,
-        _: &mut trames_memory::parallel::Registry,
-    ) -> Result<(), trames_memory::MemoryError> {
+    fn initialize_mm(memory: &mut trames_memory::Memory) -> Result<(), trames_memory::MemoryError> {
         memory.prepare_interpreter_mappings()
     }
     fn new(pc: u64, sp: u64) -> Self {

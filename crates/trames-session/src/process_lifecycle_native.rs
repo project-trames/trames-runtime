@@ -330,7 +330,7 @@ mod tests {
         let epoch = Epoch::with_events(control.clone(), k.workers.events(), false);
         epoch.bind_lifecycle(Lifecycle::capture(k));
         let ids: Vec<_> = k.processes.iter().map(|(id, _)| (id, 0)).collect();
-        for (id, _, view) in k.prepare_parallel_views(&ids).unwrap() {
+        for (id, _, view) in k.attach_cohort(&ids).unwrap() {
             epoch.add(k.capture_worker(
                 id,
                 view,
@@ -615,7 +615,7 @@ mod tests {
                     ));
                     let task = k.processes.handle(&1).unwrap();
                     let p = &mut *task.write();
-                    p.memory.commit_parallel().unwrap();
+                    p.memory.publish_joined().unwrap();
                     assert_eq!(p.memory.read_array::<128>(0x2000).unwrap(), [0; 128]);
                 }
                 assert!(epoch.collect_lifecycle(&mut k).is_none());

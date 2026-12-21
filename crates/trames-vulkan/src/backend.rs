@@ -35,6 +35,7 @@ mod feedback;
 mod graphics;
 mod namespaces;
 pub(crate) use namespaces::SurfaceLease;
+mod delivery;
 mod object_table;
 #[cfg(test)]
 mod overhead_tests;
@@ -46,6 +47,7 @@ mod sync;
 mod textures;
 mod wayland;
 mod wsi;
+use delivery::{Delivery, Unpublished};
 mod zink;
 use graphics::{ImageShape, PassInfo, Recording};
 
@@ -619,6 +621,7 @@ pub struct Backend {
     completion: Arc<trames_shared::Readiness>,
     waits: BTreeMap<u64, completion::Wait>,
     acquires: BTreeMap<u64, wayland::Acquire>,
+    unpublished: BTreeMap<u64, Unpublished>,
     completion_notices: Vec<Arc<trames_shared::Readiness>>,
     budget: crate::Budget,
     domain: u64,
@@ -712,6 +715,7 @@ impl Backend {
             completion: Arc::default(),
             waits: BTreeMap::new(),
             acquires: BTreeMap::new(),
+            unpublished: BTreeMap::new(),
             completion_notices: Vec::new(),
             coherent_pending: Default::default(),
             submissions: Vec::new(),
@@ -1360,6 +1364,7 @@ impl Backend {
         }
         self.waits.clear();
         self.acquires.clear();
+        self.cancel_deliveries();
         for task in self.compiles.values_mut() {
             task.abandoned = true;
         }
@@ -1458,6 +1463,8 @@ impl Backend {
         }
         let result = if matches!(operation, 2 | 9) {
             self.start_teardown(operation, a[0])
+        } else if operation == 90 {
+            self.acquire_next(memory, a)
         } else if operation == 251 {
             self.start_acquire(memory, a)
         } else if matches!(operation, 201 | 202) {
@@ -1586,6 +1593,9 @@ impl Backend {
         }
         self.waits.remove(&job);
         self.acquires.remove(&job);
+        if let Some(result) = self.unpublished.remove(&job) {
+            self.discard_delivery(result.value);
+        }
         if let Some(teardown) = self.teardowns.get_mut(&job) {
             teardown.abandoned = true;
         }
@@ -1645,6 +1655,9 @@ impl Backend {
             }
             return result;
         }
+        if self.unpublished.contains_key(&job) {
+            return self.resume_delivery(m, job);
+        }
         if self.acquires.contains_key(&job) {
             return match self.poll_acquire(m, job) {
                 Ok(value) => Ok(value),
@@ -1680,12 +1693,9 @@ impl Backend {
             Err(()) => return Ok(Some(vk::Result::ERROR_DEVICE_LOST.as_raw() as i64 as u64)),
             Ok(None) => unreachable!(),
         };
-        // Mappings may have changed while another CLONE_VM thread ran. Check
-        // the live output before installing an ID; failure drops native output.
-        output(m, c.output, 8).map_err(|e| match e {
-            Failure::Memory(e) => e,
-            _ => unreachable!(),
-        })?;
+        // The submitted task has completed. Keep its real object across
+        // a late output wait. A terminal destination fault or cancellation
+        // removes the unpublished ID and releases the original resources.
         let id = self.put(
             Kind::Pipeline,
             pipeline.raw.as_raw(),
@@ -1713,14 +1723,7 @@ impl Backend {
         *self.objects[&id].vertex_inputs.borrow_mut() = c.vertex_inputs;
         self.objects[&id].static_states.set(c.static_states);
         pipeline.raw = vk::Pipeline::null();
-        if let Err(error) = m.write(c.output, &id.to_le_bytes()) {
-            // A live backing provider can still fail after permission preflight.
-            // Remove the unpublished object, releasing its native pipeline and
-            // dependencies; a consumed opaque ID is never reused.
-            self.objects.remove(&id);
-            return Err(error);
-        }
-        Ok(Some(0))
+        self.finish_delivery(m, job, c.output, Delivery::Pipeline(id))
     }
     fn call(&mut self, m: &mut impl CpuMemory, op: u64, a: [u64; 16]) -> Result<()> {
         if (272..=274).contains(&op) {
@@ -2348,6 +2351,7 @@ impl Backend {
         self.descriptor_scratch = Default::default();
         self.waits.clear();
         self.acquires.clear();
+        self.cancel_deliveries();
         self.coherent_pending = Default::default();
         self.address_resources.clear();
         self.objects.clear();
@@ -3253,7 +3257,7 @@ impl Backend {
             209..=211 | 213..=214 => self.core_command(m, op, a, dev)?,
             127..=128 => self.texel_view_call(m, op, a)?,
             92..=93 => self.sampler_call(m, op, a)?,
-            87..=91 => self.wsi_device(m, op, a)?,
+            87..=89 | 91 => self.wsi_device(m, op, a)?,
             116..=119 => self.zink_device(m, op, a, dev)?,
             138..=149 => self.feedback_call(m, op, a, dev)?,
             _ => return unsupported(),
@@ -3545,7 +3549,7 @@ mod tests {
         view.read(at, &mut current[..4096]).unwrap();
         assert_eq!(&current[..4096], &[42; 4096]);
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         memory.read(at, &mut current[..4096]).unwrap();
         assert_eq!(&current[..4096], &[42; 4096]);
         parent.read(at, &mut current).unwrap();

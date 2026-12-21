@@ -100,101 +100,31 @@ impl HardwarePage<'_> {
 }
 
 impl View {
-    /// Backing format and execution are independent. Only an actor
-    /// explicitly admitted here can participate in hardware COW.
-    pub fn enable_hardware(&mut self) {
-        self.select_hardware(false);
-    }
-    /// JIT fastmem shares the hardware page protocol, but still needs
-    /// software operand translation for instructions outside native blocks.
+    /// Only the JIT needs native RAM aliases in addition to software
+    /// operands. This never grants exclusive ownership of an mm.
     pub fn enable_fastmem(&mut self) {
-        self.select_hardware(true);
-    }
-    fn select_hardware(&mut self, software: bool) {
-        if self.hardware_mode && self.operands.is_some() == software {
+        if self.fastmem && self.operands.is_some() {
             return;
         }
-        if self.operands.is_some() || self.hardware_mode {
-            self.clear_tlb();
-        }
+        let switching = !self.fastmem;
         self.raw_enabled = false;
         self.private_mode = PrivateMode::Guarded;
-        self.hardware_mode = true;
-        if software {
-            // No software translation survived clear_tlb. Acquire the new
-            // reader before accepting any spare fastmem translations.
-            self.operands
-                .get_or_insert_with(|| translation::ActiveOperands::acquire(&self.snapshot));
-            self.refresh_mappings();
-        } else if let Some(active) = self.operands.take() {
-            self.snapshot
-                .translations()
-                .mapping
-                .unregister(&active.actor);
+        self.fastmem = true;
+        self.operands
+            .get_or_insert_with(|| translation::ActiveOperands::acquire(&self.snapshot));
+        // A spare table can come from an interpreter loan in the same
+        // snapshot. Clear after checkout, including on a cold transition.
+        if switching {
+            self.clear_tlb();
         }
-    }
-    fn fault_task(&self) -> HardwareFault<'_> {
-        HardwareFault {
-            mm: self.mm(),
-            actors: self.hardware_actors,
-            stack_limits: self.stack_limits.as_ref(),
-        }
-    }
-    /// End the previous guarded access before borrowing the task's mm.
-    /// Fault resolution and PTE installation require no software frame.
-    pub fn prepare_hardware_fault(&mut self) -> HardwareFault<'_> {
-        assert!(self.hardware_mode && self.operands.is_none());
         self.refresh_mappings();
-        self.fault_task()
     }
 
-    /// A software fastmem grant must rearm its writable loans after a join.
-    /// The hardware translation path has no use for this counter.
     pub fn fastmem_write_round(&self) -> u64 {
         self.snapshot.dirty_pages.grant_round()
     }
-    /// Next mapped metadata interval, without materializing bytes or querying
-    /// each page in an unmapped hole. Pure PROT_NONE reservations have no frame.
-    pub fn next_mapped_range(&self, start: u64, end: u64) -> Option<core::ops::Range<u64>> {
-        if start >= end {
-            return None;
-        }
-        let anonymous = self.snapshot.anonymous.next_mapped_range(start, end);
-        let mut pages = self.snapshot.entries((start & !(PAGE_SIZE - 1))..end);
-        let Some((base, _)) = pages.next() else {
-            return anonymous;
-        };
-        let lo = base.max(start);
-        if anonymous.as_ref().is_some_and(|r| r.start <= lo) {
-            return anonymous;
-        }
-        let mut stop = base + PAGE_SIZE;
-        for (next, _) in pages {
-            if next != stop || stop >= end {
-                break;
-            }
-            stop += PAGE_SIZE;
-        }
-        Some(lo..stop.min(end))
-    }
-    /// Test a table span without constructing the whole first contiguous run.
-    /// No bytes are populated, charged, or exported.
-    pub fn has_mapping_in(&self, start: u64, end: u64) -> bool {
-        start < end
-            && (self
-                .snapshot
-                .anonymous
-                .next_mapped_range(start, end)
-                .is_some()
-                || self
-                    .snapshot
-                    .entries((start & !(PAGE_SIZE - 1))..end)
-                    .next()
-                    .is_some())
-    }
-
     pub(super) fn cached_hardware_frame(&self, address: u64) -> Option<&Frame> {
-        if !self.hardware_mode {
+        if !self.fastmem {
             return None;
         }
         let entry = self.operands.as_ref()?.entry(address).get();
@@ -203,7 +133,7 @@ impl View {
             .then(|| self.snapshot.frame_token(entry.frame))
     }
     pub(super) fn remember_hardware_frame(&self, address: u64, frame: &Frame) {
-        if !self.hardware_mode || self.operands.is_none() {
+        if !self.fastmem || self.operands.is_none() {
             return;
         }
         let permissions = frame.permissions.admitted(frame.admits_write());
@@ -222,7 +152,7 @@ impl View {
         &self,
         address: u64,
     ) -> Option<(Arc<dyn crate::HardwareStorage>, HardwarePageInfo)> {
-        if !self.hardware_mode {
+        if !self.fastmem {
             return None;
         }
         let frame = if let Some(frame) = self.cached_hardware_frame(address) {
@@ -236,90 +166,6 @@ impl View {
         let retained = HardwarePage::Materialized(frame).retained()?;
         self.remember_hardware_frame(address, frame);
         Some(retained)
-    }
-    /// Retained neighbors in address order or reverse order, stopping at the
-    /// first absent/changed frame. Bounds are page-aligned backend intervals.
-    /// No IO, byte borrow, RAM charge or COW occurs.
-    /// Explicit frames use a BTree cursor; anonymous spans resolve their range
-    /// once. No range/cache lock is held across the hardware visitor.
-    pub fn retained_hardware_neighbors(
-        &self,
-        start: u64,
-        end: u64,
-        back: bool,
-        permissions: Permissions,
-        mut visit: impl FnMut(u64, &Arc<dyn crate::HardwareStorage>, HardwarePageInfo) -> bool,
-    ) {
-        if !self.hardware_mode {
-            return;
-        }
-        let mut cursor = if back { end } else { start };
-        while if back { cursor > start } else { cursor < end } {
-            let address = if back { cursor - PAGE_SIZE } else { cursor };
-            let mut pages = self
-                .snapshot
-                .entries(if back { start..cursor } else { cursor..end });
-            let mut next = if back {
-                pages.next_back()
-            } else {
-                pages.next()
-            };
-            if next.is_some_and(|(base, _)| base == address) {
-                while let Some((base, frame)) = next {
-                    let expected = if back { cursor - PAGE_SIZE } else { cursor };
-                    if base != expected {
-                        break;
-                    }
-                    if frame.permissions != permissions {
-                        return;
-                    }
-                    let Some((owner, info)) = HardwarePage::Materialized(frame).retained() else {
-                        return;
-                    };
-                    self.remember_hardware_frame(base, frame);
-                    if !visit(base, &owner, info) {
-                        return;
-                    }
-                    cursor = if back { base } else { base + PAGE_SIZE };
-                    next = if back {
-                        pages.next_back()
-                    } else {
-                        pages.next()
-                    };
-                }
-            } else {
-                // Explicit frames override anonymous metadata (e.g. original
-                // pins). Stop this anonymous span before the next such frame.
-                let limit = next.map_or(if back { start } else { end }, |(base, _)| {
-                    if back {
-                        base + PAGE_SIZE
-                    } else {
-                        base
-                    }
-                });
-                let (lo, hi) = if back {
-                    (limit, cursor)
-                } else {
-                    (cursor, limit)
-                };
-                if !self.snapshot.anonymous.retained_neighbors(
-                    self.mm(),
-                    lo,
-                    hi,
-                    back,
-                    permissions,
-                    &mut |base, page| {
-                        let Some((owner, info)) = HardwarePage::Resident(page).retained() else {
-                            return false;
-                        };
-                        visit(base, &owner, info)
-                    },
-                ) {
-                    return;
-                }
-                cursor = limit;
-            }
-        }
     }
     pub fn hardware_write_frame(
         &self,
@@ -447,13 +293,7 @@ impl View {
         address: u64,
         access: Access,
     ) -> Result<HardwarePage<'_>, MemoryError> {
-        if self.operands.is_some() || !self.hardware_mode {
-            return self.frame(address, access).map(HardwarePage::Materialized);
-        }
-        let root = self.mm().read_root().map_err(|wait| wait.fault(address))?;
-        let page = self.original_hardware_page(&root, address, Some(access))?;
-        self.check_hardware_access(&page, address, access)?;
-        Ok(page)
+        self.frame(address, access).map(HardwarePage::Materialized)
     }
 
     fn original_hardware_page(
@@ -486,24 +326,6 @@ impl View {
         }
     }
 
-    fn check_hardware_access(
-        &self,
-        source: &HardwarePage<'_>,
-        address: u64,
-        access: Access,
-    ) -> Result<(), MemoryError> {
-        match source {
-            HardwarePage::Materialized(frame) if self.operands.is_none() && self.hardware_mode => {
-                self.explicit_access(frame, address, access)?;
-            }
-            HardwarePage::Resident(page) => {
-                page.check_write(self.mm(), address, access, self.hardware_actors)?
-            }
-
-            _ => {}
-        }
-        Ok(())
-    }
     pub fn hardware_page_info(&self, address: u64) -> Result<HardwarePageInfo, MemoryError> {
         if !address.is_multiple_of(PAGE_SIZE) {
             return Err(MemoryError::InvalidRange);
@@ -554,60 +376,6 @@ impl View {
         self.hardware_access(address, Access::Write)?.grant(self)?;
         Ok(())
     }
-    /// Bind one untouched uniform anonymous chunk without creating its page
-    /// graph or touching its bytes. Unlimited host-managed accounting can admit
-    /// it, including cgroups without a finite ancestor limit. A returned extent
-    /// is uniform private RW and belongs to the current COW epoch, so backends
-    /// may install it directly as a block without a second metadata lookup.
-    ///
-    /// # Safety
-    /// Same hardware-only View/retained-storage contract as page exports. The
-    /// allocator supplies a fresh initialized demand-zero complete range.
-    pub unsafe fn export_hardware_range(
-        &self,
-        address: u64,
-        allocate: impl FnOnce() -> Result<Arc<dyn crate::HardwareRange>, MemoryError>,
-    ) -> Result<Option<Arc<dyn crate::HardwareRange>>, MemoryError> {
-        // SAFETY: identical admission and ownership contract.
-        unsafe {
-            self.export_hardware_extent(address, crate::HARDWARE_MAPPING_CHUNK_SIZE, allocate)
-        }
-    }
-    /// Bind an aligned power-of-two run inside one mapping chunk. Backends
-    /// may publish separate leaves for this owner, with the same RW/NX rights.
-    ///
-    /// # Safety
-    /// Same as [Self::export_hardware_range]. The allocation covers exactly
-    /// `len` demand-zero bytes and remains live until the last leaf retires.
-    pub unsafe fn export_hardware_extent(
-        &self,
-        address: u64,
-        len: u64,
-        allocate: impl FnOnce() -> Result<Arc<dyn crate::HardwareRange>, MemoryError>,
-    ) -> Result<Option<Arc<dyn crate::HardwareRange>>, MemoryError> {
-        assert!(self.hardware_mode);
-        if !len.is_power_of_two() || len <= PAGE_SIZE || len > crate::HARDWARE_MAPPING_CHUNK_SIZE {
-            return Err(MemoryError::InvalidRange);
-        }
-        let base = address & !(len - 1);
-        Memory::end(base, len)?;
-        self.snapshot
-            .anonymous
-            .export_range(base, len as usize, Access::Write, allocate)
-    }
-    /// Retain an already admitted, uniform private RW native extent for an
-    /// optional hardware block leaf. This creates/touches no guest page and
-    /// refuses bounded, userfault, cgroup and post-admission COW obligations.
-    pub fn hardware_block_range(&self, address: u64) -> Option<Arc<dyn crate::HardwareRange>> {
-        if !self.hardware_mode || !self.mm().hardware_ranges_enabled() {
-            return None;
-        }
-        let len = crate::HARDWARE_MAPPING_CHUNK_SIZE;
-        let base = address & !(len - 1);
-        self.snapshot
-            .anonymous
-            .hardware_block_range(base, len as usize)
-    }
     /// Export one admitted page from the same storage used by CPU/native/VFS.
     ///
     /// # Safety
@@ -650,58 +418,6 @@ impl View {
     }
 }
 
-impl MappingRead<'_> {
-    /// Admit one fault under the actual mapping permit. Resolve storage,
-    /// permissions and the fault byte just once. Only a real first store
-    /// on shared storage needs exclusive custody and a withdrawal.
-    ///
-    /// # Safety
-    /// Hold this permit through installation. The caller owns the faulting
-    /// CPU's tables. Other hardware actors must be covered by the mm's
-    /// sole_hardware_user contract. Revoke dormant aliases synchronously
-    /// in withdraw and replace the old leaf before resuming user code.
-    /// Allocation and import obey View::admit_hardware_page.
-    pub unsafe fn admit_hardware_page(
-        &self,
-        address: u64,
-        access: Access,
-        allocate: impl FnMut(Option<&[u8]>) -> Result<Arc<dyn crate::HardwareStorage>, MemoryError>,
-        import: impl FnOnce(
-            crate::SharedMapping,
-        ) -> Result<Arc<dyn crate::HardwareStorage>, MemoryError>,
-        withdraw: impl FnOnce(u64),
-    ) -> Result<HardwareAdmission, MemoryError> {
-        assert!(self.hardware_mode);
-        if self.operands.is_none() {
-            // Hosted callers still admit a particular projection. An
-            // earlier one must not bind a recycled slot in its successor.
-            if !self.mm().mappings.with(|index| {
-                index
-                    .as_ref()
-                    .is_some_and(|index| Arc::ptr_eq(index, self.snapshot.anonymous.index()))
-            }) {
-                return Err(MemoryError::InvalidRange);
-            }
-            // SAFETY: this reader and the caller own the leaf through
-            // publication and withdrawal. JIT keeps its operand adapter.
-            return unsafe {
-                self.root.resolve_fault(
-                    &self.fault_task(),
-                    address,
-                    access,
-                    allocate,
-                    import,
-                    withdraw,
-                )
-            };
-        }
-        Memory::end(address, 1)?;
-        let source = HardwarePage::Materialized(self.frame(address, access)?);
-        // SAFETY: the caller supplied the hardware admission contract.
-        unsafe { self.export_admitted(source, address, access, allocate, import) }
-    }
-}
-
 impl View {
     /// Resolve the actual fault byte once. The caller already normalized the
     /// ISA address. Keep the original offset for permission and source faults.
@@ -718,7 +434,13 @@ impl View {
             crate::SharedMapping,
         ) -> Result<Arc<dyn crate::HardwareStorage>, MemoryError>,
     ) -> Result<HardwareAdmission, MemoryError> {
-        assert!(self.hardware_mode);
+        assert!(self.fastmem);
+        if !self.mm().mappings.with(|root| {
+            root.as_ref()
+                .is_some_and(|r| Arc::ptr_eq(r, self.snapshot.anonymous.index()))
+        }) {
+            return Err(MemoryError::InvalidRange);
+        }
         Memory::end(address, 1)?;
         let source = self.hardware_access(address, access)?;
         // SAFETY: inherited hardware admission and storage contract.

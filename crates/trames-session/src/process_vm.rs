@@ -62,8 +62,8 @@ impl<C: Cpu> Kernel<C> {
                 let memory = &self.processes.read(&job.work.pid).memory;
                 if ids.insert(memory.coordinator_ownership().0) {
                     wait.subscriptions
-                        .push(memory.subscribe_parallel_idle(&wait.signal));
-                    pending |= !memory.parallel_views_quiescent();
+                        .push(memory.subscribe_last_task(&wait.signal));
+                    pending |= !memory.tasks_idle();
                 }
             }
             if pending {
@@ -86,11 +86,11 @@ impl<C: Cpu> Kernel<C> {
                 let p = &mut self.processes.get_mut(&job.work.pid).unwrap();
                 let id = p.memory.coordinator_ownership().0;
                 if committed.insert(id) {
-                    if !p.memory.parallel_views_quiescent() {
+                    if !p.memory.tasks_idle() {
                         if !lifecycle_only {
                             return Ok(false);
                         }
-                        p.memory.commit_retired_parallel()?;
+                        p.memory.publish_retiring()?;
                         if checkpoint.proc_reads {
                             // Clone/exec can proceed with an accepted external
                             // borrower. Preserve the original mm's pending read;
@@ -103,7 +103,7 @@ impl<C: Cpu> Kernel<C> {
                                 .request_read(p.memory.memory_report());
                         }
                     } else {
-                        p.memory.commit_parallel()?;
+                        p.memory.publish_joined()?;
                         if checkpoint.proc_reads {
                             assert!(p.memory.activate_proc_reads());
                         }
@@ -248,8 +248,8 @@ impl<C: Cpu> Kernel<C> {
                     .iter()
                     .map(|&(pid, slot)| {
                         let mut view =
-                            Box::new(self.processes.read(&pid).memory.current_parallel_view()?);
-                        C::prepare_hardware_view(&mut view);
+                            Box::new(C::Access::retained(&self.processes.read(&pid).memory)?);
+                        C::bind_access(&mut view);
                         Some((pid, slot, view))
                     })
                     .collect();
@@ -258,13 +258,13 @@ impl<C: Cpu> Kernel<C> {
                 };
                 views
             } else {
-                let Some(views) = self.prepare_views(&members, lifecycle_only) else {
+                let Some(views) = self.attach_tasks(&members, lifecycle_only) else {
                     return Ok(false); // changed to an excluded backing; join once
                 };
                 views
             };
-            let active: BTreeMap<_, _> = checkpoint.view_capabilities().collect();
-            self.admit_views(&mut views, |id| active.get(&id).copied().unwrap_or(false));
+            let active: BTreeMap<_, _> = checkpoint.access_capabilities().collect();
+            self.admit_software(&mut views, |id| active.get(&id).copied().unwrap_or(false));
             let mut files = trames_vfs::FileEpoch::default();
             let mut urings = trames_linux::UringEpoch::default();
             let mut network = trames_vfs::NetworkEpoch::default();
@@ -1172,10 +1172,7 @@ mod tests {
         assert_eq!(k.parallel_rounds, 1);
         assert_eq!(k.vm_checkpoint_groups, 0);
         assert_eq!(k.parallel_memory.metrics.full_rebuilds, 2);
-        assert!(k
-            .processes
-            .values()
-            .all(|p| p.memory.parallel_views_quiescent()));
+        assert!(k.processes.values().all(|p| p.memory.tasks_idle()));
         let limit = k.instructions + 1000;
         assert!(matches!(
             k.drive(&mut trames_linux::CapturedOutput::default(), limit),
@@ -1312,10 +1309,7 @@ mod tests {
             assert!(k.cohort_return_syscalls.is_empty());
             assert_eq!(k.service_requests, 0);
             assert_eq!(k.serviced_syscalls, 0);
-            assert!(k
-                .processes
-                .values()
-                .all(|p| p.memory.parallel_views_quiescent()));
+            assert!(k.processes.values().all(|p| p.memory.tasks_idle()));
         }
     }
     #[test]

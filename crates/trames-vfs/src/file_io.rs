@@ -1068,7 +1068,7 @@ mod tests {
         assert_eq!(file.seek(0, 1).unwrap().unwrap(), 0);
         assert_eq!(view.read_array::<6>(0x1000).unwrap(), *b"mapped");
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         epoch.finish();
         assert_eq!(vfs.read(fd, 6).unwrap(), b"mapped");
     }

@@ -54,7 +54,7 @@ fn fault_info_for<A: trames_execution::ExecutionArchitecture>(
 #[cfg(all(test, trames_interpreter_conformance))]
 use trames_linux::SyscallOutcome;
 use trames_linux::{execution_io::Output as GuestOutput, HostState, Linux};
-use trames_memory::{Access, Memory};
+use trames_memory::{Access, AccessContext as _, Memory, TaskAccess as _};
 use trames_vfs::capabilities;
 #[cfg(all(test, trames_interpreter_conformance))]
 use trames_vfs::FdKind;
@@ -75,6 +75,7 @@ mod birth;
 mod caps;
 #[path = "process_compat.rs"]
 mod compat;
+type TaskAttachments<C> = Vec<(u32, usize, Box<crate::profile::MemoryAccess<C>>)>;
 #[path = "process_dispatch.rs"]
 mod dispatch;
 #[path = "process_events.rs"]
@@ -821,7 +822,7 @@ pub(crate) struct Kernel<C: Cpu> {
     futexes: crate::futex::Futexes,
     #[cfg(all(test, trames_interpreter_conformance))]
     futex_ready: Vec<alloc::sync::Arc<crate::futex::Ticket>>,
-    parallel_memory: trames_memory::parallel::Registry,
+    parallel_memory: crate::profile::MemoryContext<C>,
     parallel_rounds: u64,
     cohort_return_syscalls: BTreeMap<u32, u64>,
     cohort_return_native: BTreeMap<(u64, u64), u64>,
@@ -2690,8 +2691,8 @@ impl<C: Cpu> Kernel<C> {
                         let signal =
                             trames_shared::IoSignal::new(pid, Arc::downgrade(&self.byte_target));
                         let mut subscriptions = vec![layout.subscribe(&signal)];
-                        subscriptions.push(p.memory.subscribe_parallel_idle(&signal));
-                        p.memory.commit_retired_parallel().map_err(|_| Errno(5))?;
+                        subscriptions.push(p.memory.subscribe_last_task(&signal));
+                        p.memory.publish_retiring().map_err(|_| Errno(5))?;
                         if p.linux.admit_mmap_for::<crate::profile::GuestAbi>(a, &p.memory).is_err() {
                             p.linux.retain_mmap_wait(signal, subscriptions);
                             return Ok(None);
@@ -3849,18 +3850,15 @@ impl<C: Cpu> Kernel<C> {
         }
         immediate_return
     }
-    fn prepare_parallel_views(
-        &mut self,
-        chosen: &[(u32, usize)],
-    ) -> Option<Vec<(u32, usize, Box<trames_memory::parallel::View>)>> {
-        self.prepare_views(chosen, false)
+    fn attach_cohort(&mut self, chosen: &[(u32, usize)]) -> Option<TaskAttachments<C>> {
+        self.attach_tasks(chosen, false)
     }
-    fn prepare_views(
+    fn attach_tasks(
         &mut self,
         chosen: &[(u32, usize)],
         reuse_retained: bool,
-    ) -> Option<Vec<(u32, usize, Box<trames_memory::parallel::View>)>> {
-        dispatch::prepare_views(
+    ) -> Option<TaskAttachments<C>> {
+        dispatch::attach_tasks(
             &self.processes.directory(),
             &mut self.parallel_memory,
             chosen,
@@ -3868,18 +3866,20 @@ impl<C: Cpu> Kernel<C> {
             &mut self.backend_error,
         )
     }
-    fn admit_private_views(
-        &mut self,
-        views: &mut [(u32, usize, Box<trames_memory::parallel::View>)],
-    ) {
-        self.admit_views(views, |_| unreachable!("initial dispatch holds all CPUs"));
+    fn admit_software_group(&mut self, views: &mut [(u32, usize, Box<C::Access>)]) {
+        self.admit_software(views, |_| unreachable!("initial dispatch holds all CPUs"));
     }
 
-    fn admit_views(
+    fn admit_software(
         &mut self,
-        views: &mut [(u32, usize, Box<trames_memory::parallel::View>)],
+        views: &mut [(u32, usize, Box<C::Access>)],
         dispatched_raw: impl Fn(u32) -> bool,
     ) {
+        // Native tasks reference only the mm. No cohort scan, software
+        // raw grants or per-task translation setup on this path.
+        if !C::Access::SOFTWARE {
+            return;
+        }
         // Count actual Memory roots, including blocked/zombie processes. vm_id
         // alone cannot detect a retired handle or an alias in a host callback.
         let mut spaces = BTreeMap::<u64, (usize, usize, bool)>::new();
@@ -3893,7 +3893,7 @@ impl<C: Cpu> Kernel<C> {
                 .local()
                 .map_or_else(|| dispatched_raw(id), |cpu| cpu.shared_raw_memory());
         }
-        let mut groups = BTreeMap::<u64, Vec<&mut trames_memory::parallel::View>>::new();
+        let mut groups = BTreeMap::<u64, Vec<&mut C::Access>>::new();
         for (id, _, view) in views {
             let (identity, _) = self.processes.read(id).memory.coordinator_ownership();
             groups.entry(identity).or_default().push(view.as_mut());
@@ -3903,31 +3903,9 @@ impl<C: Cpu> Kernel<C> {
             if local != owners {
                 continue;
             }
-            // SAFETY: all Views have been prepared before dispatch, this group
-            // contains every chosen CPU of this VM and every coordinate handle
-            // belongs to this Kernel. All runnable/parked cohort Views are
-            // prepared here; moving their owned Box does not clone a View.
-            // Maps/signals and coordinate byte access wait for the whole cohort
-            // to stop and release its Views. Worker futex reads use their own
-            // View and queue synchronization, never coordinate bytes. Services take
-            // this very View while its CPU is parked, never another byte owner;
-            // async disk jobs use host buffers only. Admission requires matching
-            // snapshots and no external View in any generation. Raw-capable CPUs use the admitted initialized anonymous RAM cohort;
-            // custom, backed, monitored and retained fork storage keep their
-            // original access protocol. CPU rollback selects legacy admission.
-            if unsafe {
-                if raw {
-                    trames_memory::parallel::View::try_shared_raw_epoch(&mut group)
-                } else {
-                    trames_memory::parallel::View::try_private_epoch(&mut group)
-                }
-            } {
-                if group.len() == 1 {
-                    self.parallel_memory.metrics.exclusive_private_views += 1;
-                } else {
-                    self.parallel_memory.metrics.readonly_private_views += group.len() as u64;
-                }
-            }
+            // SAFETY: every structural owner is represented and the
+            // caller is holding the original stopped tasks.
+            unsafe { C::Access::admit_group(&mut group, raw, &mut self.parallel_memory) };
         }
     }
     fn parallel_candidate(&self, host_events: bool) -> bool {
@@ -4356,7 +4334,7 @@ impl<C: Cpu> Kernel<C> {
             }));
         }
         let began = Instant::now();
-        let mut views = self.prepare_parallel_views(&prepare).unwrap_or_default();
+        let mut views = self.attach_cohort(&prepare).unwrap_or_default();
         if let Some(error) = self.backend_error.take() {
             return Err(RuntimeError::Backend(error));
         }
@@ -4368,7 +4346,7 @@ impl<C: Cpu> Kernel<C> {
         } else {
             Vec::new()
         };
-        self.admit_private_views(&mut views);
+        self.admit_software_group(&mut views);
         self.parallel_memory_time += began.elapsed();
         for &(_, slot) in chosen {
             self.workers
@@ -4781,7 +4759,7 @@ impl<C: Cpu> Kernel<C> {
                     && !self.exits.waiting(id)
                     && committed.insert(p.memory.coordinator_ownership().0)
                 {
-                    p.memory.commit_parallel()?;
+                    p.memory.publish_joined()?;
                 }
             }
             self.parallel_memory_time += began.elapsed();
@@ -5266,7 +5244,7 @@ pub(super) fn run<C: Cpu>(
         futexes: crate::futex::Futexes::with_clock(root.linux.vfs.monotonic.clone()),
         #[cfg(all(test, trames_interpreter_conformance))]
         futex_ready: Vec::new(),
-        parallel_memory: trames_memory::parallel::Registry::default(),
+        parallel_memory: C::memory_context(),
         parallel_rounds: 0,
         cohort_return_syscalls: BTreeMap::new(),
         cohort_return_native: BTreeMap::new(),
@@ -5388,7 +5366,7 @@ pub(super) fn run<C: Cpu>(
     };
     runtime.metrics = super::RuntimeMetrics {
         instructions: kernel.instructions,
-        parallel_snapshots: kernel.parallel_memory.metrics,
+        parallel_snapshots: kernel.parallel_memory.statistics(),
         cpu_count: kernel.cpu_count,
         parallel_rounds: kernel.parallel_rounds,
         cohort_return_syscalls: kernel.cohort_return_syscalls,

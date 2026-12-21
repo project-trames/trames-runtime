@@ -54,14 +54,14 @@ impl<C: Cpu> Kernel<C> {
             let mut wait = self.proc_read_wait();
             let p = &mut *self.processes.get_mut(&pid).unwrap();
             wait.subscriptions
-                .push(p.memory.subscribe_parallel_idle(&wait.signal));
-            if !p.memory.parallel_views_quiescent() {
+                .push(p.memory.subscribe_last_task(&wait.signal));
+            if !p.memory.tasks_idle() {
                 wait.report = Some(report);
                 waiting.push(wait);
                 continue;
             }
             p.cpu.clear_parked_reservation();
-            p.memory.commit_parallel()?;
+            p.memory.publish_joined()?;
             assert!(p.memory.activate_proc_reads());
         }
         Ok(())

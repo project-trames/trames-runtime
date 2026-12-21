@@ -485,7 +485,7 @@ impl Memory {
             });
         }
         page.check_backing(address)?;
-        self.prepare_mmu_write(address, len)?;
+        self.prepare_kernel_write(address, len)?;
         // Materialize MAP_PRIVATE before borrowing it. check_backing above still
         // enforces live EOF/SIGBUS even after a private copy has been made.
         let page = self.owner.frames[frame].as_mut().expect("checked page");
@@ -544,6 +544,7 @@ impl Memory {
     }
 
     pub(crate) fn mark_native_write(&mut self, frame: usize) {
+        #[cfg(any(feature = "software-execution", test))]
         self.note_parallel_write(frame);
         self.owner.revision = self.owner.revision.wrapping_add(1);
         if self.owner.frames[frame]
@@ -693,7 +694,7 @@ impl Memory {
                 (dst, src, count)
             };
             self.materialize_descriptors(src, count);
-            self.prepare_mmu_write(dst, count)?;
+            self.prepare_kernel_write(dst, count)?;
             let df = self
                 .frame(dst & !(PAGE_SIZE - 1))
                 .expect("checked destination");

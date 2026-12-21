@@ -291,6 +291,11 @@ pub trait PageBacking: Send + Sync {
     fn parallel_key(&self) -> Option<(u64, u64)> {
         None
     }
+    /// Linux shared waiters follow the object and byte offset. The physical
+    /// storage identity is sufficient unless the backing has its own extent.
+    fn futex_key(&self) -> Option<(u64, u64)> {
+        self.parallel_key()
+    }
     /// Share resident physical bytes with workers. Provider metadata has its own
     /// synchronization; byte access keeps the existing SharedPage protocol.
     fn shared_page(&self) -> Option<alloc::sync::Arc<SharedPage>> {
@@ -305,6 +310,13 @@ pub trait PageBacking: Send + Sync {
     /// well as byte changes; their native-span capabilities must remain stable.
     /// Unknown/custom providers retain full per-epoch preparation.
     fn parallel_versioned(&self) -> bool {
+        false
+    }
+    /// The allocation, bounds and access rights of this mapping cannot
+    /// change until the mapping itself is removed. Ordinary data stores
+    /// are directly visible to every alias. Files with a live EOF may
+    /// never opt into this even when they currently have resident bytes.
+    fn fixed_storage(&self) -> bool {
         false
     }
     /// Optional change domain for versioned providers at joined checkpoints.
@@ -631,12 +643,14 @@ impl FileInput {
     pub(super) fn requires_io(&self) -> bool {
         matches!(self,Self::Page(source) if source.requires_io())
     }
+    #[cfg(any(feature = "software-execution", test))]
     pub(super) fn instruction_revision(&self) -> u64 {
         match self {
             Self::Page(source) => source.instruction_revision(),
             Self::Private(provider) => provider.version(),
         }
     }
+    #[cfg(any(feature = "software-execution", test))]
     pub(super) fn matches(&self, original: &Arc<dyn PageSource>) -> bool {
         matches!(self,Self::Page(source) if Arc::ptr_eq(source,original))
     }
@@ -655,6 +669,11 @@ impl FileInput {
                 }
             }
             Self::Private(provider) => {
+                if !private {
+                    if let Some(bytes) = provider.shared_page() {
+                        return Ok(bytes);
+                    }
+                }
                 let mut bytes = [0; PAGE_SIZE as usize];
                 provider.read(0, &mut bytes)?;
                 Ok(Arc::new(SharedPage::new(bytes)))
@@ -679,6 +698,17 @@ impl FileFault {
             bytes: Default::default(),
             observers: Default::default(),
         })
+    }
+    pub(super) fn split(&self, bytes: Arc<SharedPage>) -> Result<Arc<Self>, MemoryError> {
+        let source = match &self.source {
+            FileInput::Page(page) => FileInput::Page(page.clone()),
+            FileInput::Private(provider) => FileInput::Private(provider.clone()),
+        };
+        let file = Self::new(source, true);
+        file.bytes
+            .set(bytes)
+            .map_err(|_| MemoryError::InvalidRange)?;
+        Ok(file)
     }
     pub(super) fn current(&self) -> bool {
         self.source.generation() == self.generation
@@ -708,6 +738,7 @@ impl FileFault {
         });
         Ok(self.bytes.get().expect("published file bytes"))
     }
+    #[cfg(any(feature = "software-execution", test))]
     pub(super) fn watch_code(&self) {
         self.observers.with(|readers| {
             if *readers == 0 {
@@ -718,6 +749,7 @@ impl FileFault {
             *readers += 1;
         });
     }
+    #[cfg(any(feature = "software-execution", test))]
     pub(super) fn unwatch_code(&self) {
         self.observers.with(|readers| {
             *readers -= 1;
@@ -1060,6 +1092,24 @@ impl Page {
         Ok(())
     }
 }
+// Only the anonymous mapping constructor owns the entire fixed-size
+// shmem extent. Arbitrary vectors of named pages need not be contiguous.
+#[derive(Clone, Copy)]
+enum Sharing {
+    Private,
+    Shared,
+    Shmem(u64),
+}
+impl From<bool> for Sharing {
+    fn from(shared: bool) -> Self {
+        if shared {
+            Self::Shared
+        } else {
+            Self::Private
+        }
+    }
+}
+
 impl Memory {
     pub fn mapping_expandable(&self, address: u64) -> bool {
         if let Some(shared) = self.owner.shared() {
@@ -1107,7 +1157,14 @@ impl Memory {
         let len = (objects.len() as u64)
             .checked_mul(PAGE_SIZE)
             .ok_or(MemoryError::Limit)?;
-        self.install_backed(address, len, objects, shared_mapping, permissions, fixed)
+        self.install_backed(
+            address,
+            len,
+            objects,
+            shared_mapping.into(),
+            permissions,
+            fixed,
+        )
     }
     pub fn map_linear(
         &mut self,
@@ -1125,7 +1182,7 @@ impl Memory {
             address,
             len,
             vec![source],
-            shared_mapping,
+            shared_mapping.into(),
             permissions,
             fixed,
         )
@@ -1135,7 +1192,7 @@ impl Memory {
         address: u64,
         len: u64,
         objects: Vec<Arc<dyn PageBacking>>,
-        shared_mapping: bool,
+        sharing: Sharing,
         permissions: Permissions,
         fixed: bool,
     ) -> Result<(), MemoryError> {
@@ -1144,11 +1201,12 @@ impl Memory {
                 address,
                 len,
                 objects,
-                shared_mapping,
+                sharing,
                 permissions,
                 fixed,
             );
         }
+        let shared_mapping = !matches!(sharing, Sharing::Private);
         Self::mapping_end(address, len)?;
         if permissions.execute && objects.iter().any(|backing| !backing.executable()) {
             return Err(MemoryError::Permission {
@@ -1176,10 +1234,12 @@ impl Memory {
         let async_sources = objects.iter().any(|object| object.page_source().is_some());
         self.check_backed_mapping(address, len, fixed)?;
         let source = &objects[0];
-        let origin = if let Some(info) = source.proc_file() {
+        let origin = if let Sharing::Shmem(inode) = sharing {
+            region_layout::Origin::SharedAnon(inode, Some(len))
+        } else if let Some(info) = source.proc_file() {
             region_layout::Origin::File(info)
         } else if let Some(id) = source.proc_shmem_inode() {
-            region_layout::Origin::SharedAnon(id)
+            region_layout::Origin::SharedAnon(id, None)
         } else {
             region_layout::Origin::Other
         };
@@ -1239,8 +1299,10 @@ impl Memory {
             },
         );
         if linear {
+            #[cfg(any(feature = "software-execution", test))]
             self.project_small_mapping(address, len);
         }
+        #[cfg(any(feature = "software-execution", test))]
         self.refresh_mapping_mmu(address, len);
         self.invalidate_translations();
         self.owner.has_backings = true;
@@ -1376,6 +1438,7 @@ impl Memory {
         }
         self.note_anonymous_change(address, end);
         let original = &mut *self.owner;
+        let track = original.projected() || original.mm.tracking_mappings();
         for (&base, &frame) in original.pages.range(address..end) {
             let page = original.frames[frame].as_mut().expect("page");
             if let Some(backing) = &mut page.backing {
@@ -1390,8 +1453,8 @@ impl Memory {
                     continue;
                 }
             }
-            if original.parallel_cache.is_some() || original.mm.tracking_mappings() {
-                original.parallel_mappings.insert(base);
+            if track {
+                original.edits.explicit.insert(base);
             }
             page.bytes = Arc::new(PageBytes::Zero);
             if page.backing.as_ref().is_none_or(|b| b.private_copy) {
@@ -1404,6 +1467,7 @@ impl Memory {
             }
             page.instruction_revision = original.code_revision;
         }
+        #[cfg(any(feature = "software-execution", test))]
         self.refresh_mapping_mmu(address, len);
         self.invalidate_translations();
         self.owner.revision = self.owner.revision.wrapping_add(1);
@@ -1740,11 +1804,14 @@ impl Memory {
                     mm.note_anonymous_change(new, new_end);
                 },
             );
+            #[cfg(any(feature = "software-execution", test))]
             self.project_small_mapping(new, new_len);
+            #[cfg(any(feature = "software-execution", test))]
             self.refresh_mapping_mmu(new, new_len);
             self.invalidate_translations();
             return Ok(());
         }
+        #[cfg(any(feature = "software-execution", test))]
         self.retire_cpu_aliases();
         let mut pages = Vec::new();
         for base in (old..old_end).step_by(PAGE_SIZE as usize) {
@@ -1824,6 +1891,7 @@ impl Memory {
                 }
             },
         );
+        #[cfg(any(feature = "software-execution", test))]
         self.refresh_mapping_mmu(new, new_len);
         self.invalidate_translations();
         Ok(())
@@ -2010,6 +2078,9 @@ impl PageSource for RetainedPageSource {
     }
 }
 impl PageBacking for AnonymousPage {
+    fn fixed_storage(&self) -> bool {
+        true
+    }
     fn hardware_writer_versions(&self) -> bool {
         // Shared anonymous mappings, SysV attachments and fixed queues use
         // the same canonical SharedPage. Version observers include its live
@@ -2055,6 +2126,12 @@ impl PageBacking for AnonymousPage {
     }
     fn parallel_key(&self) -> Option<(u64, u64)> {
         Some((self.identity, 0))
+    }
+    fn futex_key(&self) -> Option<(u64, u64)> {
+        match &self.extent {
+            Some(extent) => Some((extent.inode, self.index * PAGE_SIZE)),
+            None => self.parallel_key(),
+        }
     }
     fn shared_page(&self) -> Option<alloc::sync::Arc<SharedPage>> {
         Some(self.bytes.clone())
@@ -2192,14 +2269,14 @@ impl Memory {
         Self::mapping_end(address, len)?;
         self.check_backed_mapping(address, len, fixed)?;
         let source = AnonymousPage::first(len / PAGE_SIZE, may_write);
-        if trames_shared::memory::sparse_backing(len) {
-            return self.map_linear(address, len, source, true, permissions, fixed);
-        }
+        let sharing = Sharing::Shmem(source.identity);
         let mut objects: Vec<Arc<dyn PageBacking>> = vec![source.clone()];
-        for i in 1..len / PAGE_SIZE {
-            objects.push(source.next_page(i)?);
+        if !trames_shared::memory::sparse_backing(len) {
+            for i in 1..len / PAGE_SIZE {
+                objects.push(source.next_page(i)?);
+            }
         }
-        self.map_backed(address, objects, true, permissions, fixed)
+        self.install_backed(address, len, objects, sharing, permissions, fixed)
     }
 }
 
@@ -2243,7 +2320,7 @@ mod tests {
         let mut registry = crate::parallel::Registry::default();
         let previous = mm.memory_report();
         drop(mm.parallel_view(&mut registry).unwrap());
-        mm.commit_parallel().unwrap();
+        mm.publish_joined().unwrap();
         mm.retire_memory_report();
         mm.renew_memory_report().unwrap();
         let live = mm.memory_report();
@@ -2258,7 +2335,7 @@ mod tests {
         assert!(live.has_requested_reads());
         assert!(!previous.has_requested_reads());
         drop(view);
-        mm.commit_parallel().unwrap();
+        mm.publish_joined().unwrap();
         assert!(mm.activate_proc_reads());
         assert!(wait.ready());
         assert_eq!(mm.read_array::<1>(start), Ok([0]));
@@ -2292,7 +2369,7 @@ mod tests {
         assert!(report.has_requested_reads());
         assert!(!mm.activate_proc_reads());
         drop(view);
-        mm.commit_parallel().unwrap();
+        mm.publish_joined().unwrap();
         assert!(mm.activate_proc_reads());
         assert!(first.ready());
         assert_eq!(mm.owner.pages.len(), 1);
@@ -2302,7 +2379,7 @@ mod tests {
             panic!()
         };
         drop(view);
-        mm.commit_parallel().unwrap();
+        mm.publish_joined().unwrap();
         mm.map_shared_anonymous(start, len, Permissions::RW, true)
             .unwrap();
         assert!(mm.activate_proc_reads());
@@ -2326,7 +2403,7 @@ mod tests {
                 panic!()
             };
             drop(v);
-            mm.commit_parallel().unwrap();
+            mm.publish_joined().unwrap();
             assert!(mm.activate_proc_reads());
             assert!(f.wait.ready());
         }
@@ -2386,13 +2463,13 @@ mod tests {
         let peer = child.parallel_view(&mut registry).unwrap();
         assert!(peer.commit_domains().is_empty());
         drop(parent.parallel_view(&mut registry).unwrap());
-        parent.commit_parallel().unwrap();
+        parent.publish_joined().unwrap();
         parent.write(0x2000, &[42]).unwrap();
         let view = parent.parallel_view(&mut registry).unwrap();
         assert_eq!(view.read_array::<1>(0x2000).unwrap(), [42]);
         assert_eq!(peer.read_array::<1>(0x2000).unwrap(), [42]);
         drop(view);
-        parent.commit_parallel().unwrap();
+        parent.publish_joined().unwrap();
         parent.unmap(0x2000, PAGE_SIZE).unwrap();
         assert_eq!(peer.read_array::<1>(0x2000).unwrap(), [42]);
     }

@@ -134,7 +134,7 @@ fn deferred_pages_retry_the_same_resource_through_root_and_retained_worker_views
     assert_eq!(view.read_array::<1>(0x10017).unwrap(), [7]);
     view.write(0x10025, &[3]).unwrap();
     drop(view);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert_eq!(memory.read_array::<1>(0x10025).unwrap(), [3]);
 }
 #[test]
@@ -159,11 +159,12 @@ fn root_and_native_preflight_preserve_precise_pending_addresses_and_terminal_err
 fn a_pending_hardware_export_never_allocates_or_imports_a_shadow_page() {
     let page = Deferred::new();
     let mut memory = mapping(&page);
-    let mut view = memory.parallel_view(&mut Default::default()).unwrap();
-    view.enable_hardware();
-    // SAFETY: the isolated View has no byte aliases or active hardware actor.
+    let task = memory.task_memory().unwrap();
+    // SAFETY: the root read covers admission. A deferred provider
+    // must not reach either storage callback.
     let result = unsafe {
-        view.export_hardware_page_with_mapping(
+        task.mm().hosted_root().resolve_hosted(
+            &task.fault(),
             0x10000,
             Access::Read,
             |_| panic!("pending page cannot allocate a hardware shadow"),
@@ -208,7 +209,7 @@ fn sparse_demand_lives_with_parked_subscriptions_and_retires_on_last_cancel() {
     assert!(abandoned.upgrade().is_none());
     assert!(original.upgrade().is_some());
     drop(view);
-    mm.commit_parallel().unwrap();
+    mm.publish_joined().unwrap();
     assert!(mm.activate_proc_reads());
     assert!(!report.has_requested_reads());
     assert!(!first.ready() && peer.ready());
@@ -463,7 +464,7 @@ fn original_file_fault_retains_one_allocation_through_load_write_and_join() {
             )
             .unwrap();
         memory.prepare_hardware().unwrap();
-        assert!(memory.owner.parallel_cache.is_none());
+        assert!(memory.owner.software_cache.is_none());
         let mm = memory.owner.mm.clone();
         assert!(resolve_file(&mm, base, None).unwrap().is_none());
         assert_eq!(file.loads.load(Relaxed), 0);
@@ -476,9 +477,17 @@ fn original_file_fault_retains_one_allocation_through_load_write_and_join() {
         }
         let original = Arc::new(SharedPage::new([3; PAGE_SIZE as usize]));
         file.complete(Ok(original.clone()));
-        let page = resolve_file(&mm, base + 7, Some(Access::Write))
+        // A completed read may still share the file, including on a
+        // writable private mapping. The first write goes through the
+        // same admission and COW protocol as a real kernel copy.
+        let first = resolve_file(&mm, base + 7, Some(Access::Read))
             .unwrap()
             .unwrap();
+        assert!(Arc::ptr_eq(&first.bytes, &original));
+        assert_eq!(first.borrowed_file(), !shared);
+        let task = memory.attach_hardware().unwrap();
+        let page = task.writable(&mm.hosted_root(), base + 7).unwrap();
+        drop(task);
         assert_eq!(Arc::ptr_eq(&page.bytes, &original), shared);
         let peer = resolve_file(&mm, base, None).unwrap().unwrap();
         assert!(Arc::ptr_eq(&page.bytes, &peer.bytes));
@@ -487,7 +496,7 @@ fn original_file_fault_retains_one_allocation_through_load_write_and_join() {
         page.token(&mm).unwrap().mark(&mm, None).unwrap();
         page.bytes.copy_write(7, &[8]);
         memory.publish_writes(false).unwrap();
-        assert!(memory.owner.parallel_cache.is_none());
+        assert!(memory.owner.software_cache.is_none());
         assert_eq!(memory.read_array::<1>(base + 7).unwrap(), [8]);
         assert_eq!(original.snapshot()[7], if shared { 8 } else { 3 });
         let again = resolve_file(&mm, base, Some(Access::Read))
@@ -568,7 +577,7 @@ fn racing_first_private_file_reads_and_stores_resolve_one_winner_per_mapping() {
     let original = Arc::new(SharedPage::new([6; PAGE_SIZE as usize]));
     file.complete(Ok(original.clone()));
     let mut memory = Memory::default();
-    for base in [0x10000, 0x20000] {
+    for base in [0x10000, 0x20000, 0x30000, 0x40000] {
         memory
             .map_backed(
                 base,
@@ -581,37 +590,67 @@ fn racing_first_private_file_reads_and_stores_resolve_one_winner_per_mapping() {
     }
     memory.prepare_hardware().unwrap();
     let mm = &memory.owner.mm;
-    let gate = std::sync::Barrier::new(8);
-    let first = std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..8)
-            .map(|i| {
-                let gate = &gate;
-                scope.spawn(move || {
-                    gate.wait();
-                    let access = if i % 2 == 0 {
-                        Access::Read
-                    } else {
-                        Access::Write
-                    };
-                    resolve_file(mm, 0x10000 + i, Some(access))
-                        .unwrap()
-                        .unwrap()
-                        .bytes
-                })
-            })
-            .collect();
-        let mut pages = workers.into_iter().map(|worker| worker.join().unwrap());
-        let winner = pages.next().unwrap();
-        assert!(pages.all(|p| Arc::ptr_eq(&winner, &p)));
-        winner
-    });
-    let next = resolve_file(mm, 0x20000, Some(Access::Write))
+    let mut task = memory.attach_hardware().unwrap();
+    let next = resolve_file(mm, 0x40000, Some(Access::Write))
         .unwrap()
         .unwrap();
-    assert!(!Arc::ptr_eq(&first, &next.bytes));
-    first.copy_write(0, &[99]);
-    assert_eq!(original.snapshot()[0], 6);
-    assert_eq!(next.bytes.snapshot()[0], 6);
+    // Force each possible first fault in addition to the unordered race.
+    for (base, initial) in [
+        (0x10000, None),
+        (0x20000, Some(Access::Read)),
+        (0x30000, Some(Access::Write)),
+    ] {
+        if let Some(access) = initial {
+            let p = resolve_file(mm, base, Some(access)).unwrap().unwrap();
+            assert_eq!(p.borrowed_file(), access == Access::Read);
+        }
+        let gate = std::sync::Barrier::new(8);
+        let winner = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|i| {
+                    let gate = &gate;
+                    scope.spawn(move || {
+                        gate.wait();
+                        let access = if i % 2 == 0 {
+                            Access::Read
+                        } else {
+                            Access::Write
+                        };
+                        resolve_file(mm, base + i, Some(access))
+                            .unwrap()
+                            .unwrap()
+                            .bytes
+                    })
+                })
+                .collect();
+            let mut pages = workers.into_iter().map(|worker| worker.join().unwrap());
+            let winner = pages.next().unwrap();
+            assert!(pages.all(|p| Arc::ptr_eq(&winner, &p)));
+            winner
+        });
+        // A fault lookup returns the winning source. A borrowed source
+        // cannot grant a store, even when requested by a racing writer.
+        let source = resolve_file(mm, base, Some(Access::Write))
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&source.bytes, &winner));
+        if source.borrowed_file() {
+            assert!(Arc::ptr_eq(&original, &winner));
+            assert!(!source.writable());
+            assert!(matches!(source.token(mm), Err(MemoryError::InvalidRange)));
+        }
+        task.write(base, &[99]).unwrap();
+        let written = resolve_file(mm, base, None).unwrap().unwrap();
+        assert_eq!(
+            Arc::ptr_eq(&winner, &written.bytes),
+            !source.borrowed_file()
+        );
+        assert!(!Arc::ptr_eq(&written.bytes, &original));
+        assert!(!Arc::ptr_eq(&written.bytes, &next.bytes));
+        assert_eq!(written.bytes.snapshot()[0], 99);
+        assert_eq!(original.snapshot()[0], 6);
+        assert_eq!(next.bytes.snapshot()[0], 6);
+    }
 }
 
 #[test]
@@ -673,5 +712,5 @@ fn a_detached_file_pte_obeys_protection_truncation_and_regrowth() {
         .unwrap();
     assert_eq!(replacement.bytes.snapshot()[11], 37);
     assert_eq!(page.bytes.snapshot()[11], 99);
-    assert!(memory.owner.parallel_cache.is_none());
+    assert!(memory.owner.software_cache.is_none());
 }

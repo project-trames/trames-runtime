@@ -212,11 +212,133 @@ vector\n:
     push \n
     jmp stopped
 .endr
-.irp n,10,11,12,13,14,17
+.irp n,10,11,12,13,17
 vector\n:
     push \n
     jmp stopped
 .endr
+// CR0.WP is set at boot. The user half contains only user leaves.
+// Kernel code never sets DF or enables supervisor access to a high alias.
+// A normal user #PF takes exactly the original register capture path.
+vector14:
+    test byte ptr [rsp+16], 3
+    jz copy_page_fault
+    push 14
+    jmp stopped
+
+// Use a single user operand for scalar copies. A byte string move does
+// not guarantee a coherent futex word. Only the labelled user load or
+// store may recover from a missing translation or insufficient permission.
+.global trames_get_user
+trames_get_user:
+    cmp rdx, 4
+    je .Luload_dword
+    cmp rdx, 8
+    je .Luload_qword
+    cmp rdx, 2
+    je .Luload_word
+    mov rcx, rdx
+.Luload:
+    rep movsb
+    mov eax, 1
+    ret
+.Luload_dword:
+    mov eax, dword ptr [rsi]
+    mov dword ptr [rdi], eax
+    mov eax, 1
+    ret
+.Luload_qword:
+    mov rax, qword ptr [rsi]
+    mov qword ptr [rdi], rax
+    mov eax, 1
+    ret
+.Luload_word:
+    mov ax, word ptr [rsi]
+    mov word ptr [rdi], ax
+    mov eax, 1
+    ret
+.global trames_put_user
+trames_put_user:
+    cmp rdx, 4
+    je .Lustore_dword_copy
+    cmp rdx, 8
+    je .Lustore_qword_copy
+    cmp rdx, 2
+    je .Lustore_word_copy
+    mov rcx, rdx
+.Lustore:
+    rep movsb
+    mov eax, 1
+    ret
+.Lustore_dword_copy:
+    mov eax, dword ptr [rsi]
+.Lustore_dword:
+    mov dword ptr [rdi], eax
+    mov eax, 1
+    ret
+.Lustore_qword_copy:
+    mov rax, qword ptr [rsi]
+.Lustore_qword:
+    mov qword ptr [rdi], rax
+    mov eax, 1
+    ret
+.Lustore_word_copy:
+    mov ax, word ptr [rsi]
+.Lustore_word:
+    mov word ptr [rdi], ax
+    mov eax, 1
+    ret
+
+copy_page_fault:
+    // Only data translation/permission faults on the exact user operand.
+    // The kernel's stack, RIP and direction are trusted only after all
+    // checks. Do not touch user FS/GS or invoke a general exception path.
+    test qword ptr [rsp], -4
+    jnz fatal
+    mov rax, cr2
+    mov r8, rax
+    shr r8, 47
+    jnz fatal
+    test byte ptr [rsp], 2
+    jnz .Lustore_check
+    cmp rax, rsi
+    jne fatal
+    lea rax, [rip + .Luload_dword]
+    cmp [rsp+8], rax
+    je .Lucopy_resume
+    lea rax, [rip + .Luload_qword]
+    cmp [rsp+8], rax
+    je .Lucopy_resume
+    lea rax, [rip + .Luload_word]
+    cmp [rsp+8], rax
+    je .Lucopy_resume
+    lea rax, [rip + .Luload]
+    jmp .Lucopy_check
+.Lustore_check:
+    cmp rax, rdi
+    jne fatal
+    lea rax, [rip + .Lustore_dword]
+    cmp [rsp+8], rax
+    je .Lucopy_resume
+    lea rax, [rip + .Lustore_qword]
+    cmp [rsp+8], rax
+    je .Lucopy_resume
+    lea rax, [rip + .Lustore_word]
+    cmp [rsp+8], rax
+    je .Lucopy_resume
+    lea rax, [rip + .Lustore]
+.Lucopy_check:
+    cmp [rsp+8], rax
+    jne fatal
+.Lucopy_resume:
+    lea rax, [rip + .Lucopy_miss]
+    mov [rsp+8], rax
+    add rsp, 8
+    iretq
+.Lucopy_miss:
+    xor eax, eax
+    ret
+
 stopped:
     cld
     test byte ptr [rsp+24], 3

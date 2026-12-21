@@ -760,14 +760,20 @@ mod tests {
         });
         let mut memory = Memory::default();
         memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
-        let mut registry = trames_memory::parallel::Registry::default();
-        registry.use_hardware();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
-        // SAFETY: this test owns the root and sole frozen view; the initialized
-        // zero storage is retained until all exported aliases are dropped.
+
+        let mut view = memory.task_memory().unwrap();
+        // SAFETY: the test owns the mm and retains the storage until
+        // every byte loan and alias is dropped.
         unsafe {
-            view.export_hardware_page(0x1000, Access::Write, |_| Ok(storage.clone()))
+            view.mm()
+                .hosted_root()
+                .resolve_hosted(
+                    &view.fault(),
+                    0x1000,
+                    Access::Write,
+                    |_| Ok(storage.clone()),
+                    |_| panic!("anonymous page"),
+                )
                 .unwrap();
         }
         let mut baseline = [0; 64];

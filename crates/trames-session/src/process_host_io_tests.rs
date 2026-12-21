@@ -132,7 +132,7 @@ fn native_backend_failure_drains_source_read_poll_and_uring_without_owner_replay
             }
             k.publish_io_tasks(None);
             let members: Vec<_> = (1..=slots).map(|id| (id as u32, id - 1)).collect();
-            let views = k.prepare_parallel_views(&members).unwrap();
+            let views = k.attach_cohort(&members).unwrap();
             let control = Arc::new(crate::workers::Control::new(1_000_000_000));
             let epoch =
                 crate::run_queue::Epoch::with_events(control.clone(), k.workers.events(), true);

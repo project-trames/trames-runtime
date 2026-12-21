@@ -23,6 +23,7 @@ impl<A: ExecutionArchitecture> Default for ContextCpu<A> {
 macro_rules! contract_cpu {
     ($abi:ty, $features:expr) => {
         impl Cpu<$abi> for ContextCpu<$abi> {
+            type Access = trames_memory::TaskMemory;
             type Engine = LocalEngine;
             type Options = ();
             const FEATURES: <$abi as ExecutionArchitecture>::Features = $features;
@@ -69,7 +70,7 @@ macro_rules! contract_cpu {
             fn run_scheduled(
                 &mut self,
                 _: &mut Self::Engine,
-                _: &mut View,
+                _: &mut trames_memory::TaskMemory,
                 _: Option<u64>,
                 _: bool,
             ) -> SliceOutcome<$abi> {

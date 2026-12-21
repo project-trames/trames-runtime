@@ -81,6 +81,7 @@ enum Bytes {
         _owner: alloc::sync::Arc<dyn Send + Sync>,
         mapping: Option<(usize, usize)>,
     },
+    #[cfg(any(feature = "software-execution", test))]
     Mapped {
         owner: alloc::sync::Arc<crate::mmu::host::Mapping>,
         offset: usize,
@@ -88,6 +89,14 @@ enum Bytes {
     },
 }
 impl Bytes {
+    fn private_ram(&self) -> bool {
+        match self {
+            Self::Heap(_) | Self::Zero(_) => true,
+            #[cfg(any(feature = "software-execution", test))]
+            Self::Mapped { .. } => true,
+            _ => false,
+        }
+    }
     fn write_ptr(&self, unmaterialized: &AtomicBool) -> *mut u8 {
         match self {
             Self::Zero(bytes) => bytes
@@ -128,6 +137,7 @@ impl Bytes {
             Self::External { pointer, .. } | Self::ReadOnlyExternal { pointer, .. } => {
                 *pointer as *const UnsafeCell<u8>
             }
+            #[cfg(any(feature = "software-execution", test))]
             Self::Mapped { owner, offset, .. } => {
                 owner.kernel.as_ptr().wrapping_add(*offset).cast()
             }
@@ -158,6 +168,9 @@ pub struct MutablePage {
     bytes: UnsafeCell<Bytes>,
     // Keep cold hardware binding metadata between the scalar read path
     // and the contended region mask without padding every page.
+    // Registrations follow the allocation, including sparse residents. Fork
+    // consults this count only when choosing whether to share private bytes.
+    pub(crate) pins: core::sync::atomic::AtomicUsize,
     pub(crate) hardware_writers: Published<alloc::sync::Arc<crate::hardware_writes::PageWriters>>,
     reservations: Published<Box<ReservationRows>>,
     // Pending 64-byte writes belong to the physical bytes, including
@@ -213,7 +226,7 @@ unsafe impl Sync for MutablePage {}
 // Keep fixed-width interpreter/native accesses visible to the optimizer. The
 // same bounds and region checks remain at every original access boundary.
 #[inline(always)]
-fn mask(offset: usize, len: usize) -> u64 {
+pub(crate) fn mask(offset: usize, len: usize) -> u64 {
     assert!(offset <= PAGE && len <= PAGE - offset);
     if len == 0 {
         return 0;
@@ -293,6 +306,7 @@ impl core::fmt::Debug for ReadDescriptor {
 unsafe impl Send for ReadDescriptor {}
 unsafe impl Sync for ReadDescriptor {}
 impl ReadDescriptor {
+    #[cfg(any(feature = "software-execution", test))]
     pub(crate) fn pointer(&self) -> Option<*const u8> {
         let mut node = self;
         while !node.redirected.load(Ordering::Relaxed).is_null() {
@@ -314,6 +328,7 @@ impl MutablePage {
     /// Software geometry only. The caller proves frozen exclusive/read-only
     /// ownership OR a complete raw cohort with no overlapping Rust references.
     /// No hardware fault boundary or guest byte reference is exported.
+    #[cfg(any(feature = "software-execution", test))]
     pub(super) unsafe fn private_raw_base(&self, write: bool) -> Option<*mut u8> {
         match self.storage() {
             Bytes::Heap(bytes) => Some(bytes.as_ptr().cast::<u8>().cast_mut()),
@@ -342,10 +357,7 @@ impl MutablePage {
     // admission and proof that no external byte owner retains this page.
     pub(crate) fn owns_private_storage(&self) -> bool {
         let _regions = self.lock_regions(u64::MAX);
-        matches!(
-            self.storage(),
-            Bytes::Heap(_) | Bytes::Zero(_) | Bytes::Mapped { .. }
-        )
+        self.storage().private_ram()
     }
     /// Retain a previously exported owner without touching guest bytes, paging
     /// in a source or revoking hardware access. Cold translation reuse only.
@@ -570,7 +582,9 @@ impl MutablePage {
             return true;
         }
         match self.storage() {
-            Bytes::Heap(_) | Bytes::Zero(_) | Bytes::Mapped { .. } => true,
+            Bytes::Heap(_) | Bytes::Zero(_) => true,
+            #[cfg(any(feature = "software-execution", test))]
+            Bytes::Mapped { .. } => true,
             Bytes::Hardware(storage) => storage.relocatable(),
             _ => false,
         }
@@ -589,7 +603,9 @@ impl MutablePage {
             return Ok(original);
         }
         match self.storage() {
-            Bytes::Heap(_) | Bytes::Zero(_) | Bytes::Mapped { .. } => {}
+            Bytes::Heap(_) | Bytes::Zero(_) => {}
+            #[cfg(any(feature = "software-execution", test))]
+            Bytes::Mapped { .. } => {}
             Bytes::Hardware(storage) if storage.relocatable() => {}
             _ => return Err(crate::MemoryError::BackingIo(95)),
         }
@@ -711,13 +727,11 @@ impl MutablePage {
     /// A sibling may release its last PageBytes between inspecting the
     /// owner count and try_unwrap. If unwrap then transfers concurrent
     /// storage, retain its exact physical backing and reservation domain.
-    pub(crate) fn from_owned(
-        bytes: crate::mmu::PageBytes,
-        slot: Option<alloc::sync::Arc<crate::mmu::Slot>>,
-    ) -> alloc::sync::Arc<Self> {
+    pub(crate) fn from_owned(bytes: crate::mmu::PageBytes) -> alloc::sync::Arc<Self> {
         alloc::sync::Arc::new(match bytes {
-            crate::mmu::PageBytes::Zero => Self::new_zero(slot),
+            crate::mmu::PageBytes::Zero => Self::zero(),
             crate::mmu::PageBytes::Heap(bytes) => Self::from_box(bytes),
+            #[cfg(any(feature = "software-execution", test))]
             crate::mmu::PageBytes::Mapped {
                 owner,
                 offset,
@@ -733,13 +747,16 @@ impl MutablePage {
     /// Register after canonical permission/residency checks. Only ordinary raw
     /// observers use this capability; ordered and reference-borrowing operations
     /// retain their original guards. Registration never reads guest payload.
+    #[cfg(any(feature = "software-execution", test))]
     pub(crate) fn read_descriptor(&self) -> Option<alloc::sync::Arc<ReadDescriptor>> {
         if !cfg!(target_arch = "aarch64") {
             return None;
         }
         let _regions = self.lock_regions(u64::MAX);
         let pointer = match self.storage() {
-            Bytes::Heap(_) | Bytes::Mapped { .. } => self.storage().as_ptr().cast::<u8>(),
+            Bytes::Heap(_) => self.storage().as_ptr().cast::<u8>(),
+            #[cfg(any(feature = "software-execution", test))]
+            Bytes::Mapped { .. } => self.storage().as_ptr().cast::<u8>(),
             Bytes::Zero(zero) => zero.storage.get()?.pointer().cast::<u8>(),
             _ => return None, // hardware gates and opaque external owners
         };
@@ -861,23 +878,23 @@ impl MutablePage {
     // A logical zero is immutable static storage. A first writer may publish a
     // real allocation concurrently; observing the old zero is an ordinary read
     // race, while the static allocation itself can never be relocated/freed.
+    #[cfg(any(feature = "software-execution", test))]
     pub(crate) fn zero_read_pointer(&self) -> Option<*const u8> {
         self.unmaterialized_zero().then_some(ZERO.as_ptr())
     }
+    #[cfg(any(feature = "software-execution", test))]
     pub(super) fn supports_raw_read(&self) -> bool {
-        self.raw_compatible()
-            && !self.has_reservations()
-            && matches!(
-                self.storage(),
-                Bytes::Heap(_) | Bytes::Mapped { .. } | Bytes::Zero(_)
-            )
+        self.raw_compatible() && !self.has_reservations() && self.storage().private_ram()
     }
+    #[cfg(any(feature = "software-execution", test))]
     pub(super) fn supports_raw(&self) -> bool {
         self.supports_raw_geometry::<false>()
     }
+    #[cfg(any(feature = "software-execution", test))]
     pub(super) fn supports_raw_atomic(&self) -> bool {
         self.supports_raw_geometry::<true>()
     }
+    #[cfg(any(feature = "software-execution", test))]
     fn supports_raw_geometry<const PENDING_ZERO: bool>(&self) -> bool {
         // Byte loans require initialized storage. Typed atomics must select the
         // raw backend even before zero materialization: publishing storage may
@@ -895,24 +912,24 @@ impl MutablePage {
     }
     /// All byte actors are idle and no legacy atomic callback can execute in
     /// this admitted epoch. Permanent staging prevents future guest references.
+    #[cfg(any(feature = "software-execution", test))]
     pub(super) unsafe fn prepare_raw(&self) -> bool {
         if self.raw_compatible()
             || self.has_reservations()
             || (!self.unmaterialized_zero()
                 && !(self.storage().as_ptr() as usize).is_multiple_of(16))
-            || !matches!(
-                self.storage(),
-                Bytes::Heap(_) | Bytes::Mapped { .. } | Bytes::Zero(_)
-            )
+            || !self.storage().private_ram()
         {
             return false;
         }
         self.raw.store(true, Ordering::Relaxed);
         true
     }
+    #[cfg(any(feature = "software-execution", test))]
     pub(super) unsafe fn raw_read_borrow(&self, offset: usize, len: usize) -> Guard<'_> {
         Guard::new(self, mask(offset, len), 6)
     }
+    #[cfg(any(feature = "software-execution", test))]
     pub(super) unsafe fn raw_borrow(&self, offset: usize, len: usize) -> Guard<'_> {
         // The frozen epoch pins this allocation; this is a cold capability,
         // not a region lock or an ordinary access counter.
@@ -945,10 +962,7 @@ impl MutablePage {
         let _guard = regions.into_bytes();
         if self.writers.load(Ordering::Acquire) != 0
             || self.has_external_revision()
-            || !matches!(
-                self.storage(),
-                Bytes::Heap(_) | Bytes::Mapped { .. } | Bytes::Zero(_)
-            )
+            || !self.storage().private_ram()
         {
             return None;
         }
@@ -978,6 +992,7 @@ impl MutablePage {
             .code_readers
             .fetch_add(1, Ordering::Relaxed);
     }
+    #[cfg(any(feature = "software-execution", test))]
     pub(crate) fn unwatch_code(&self) {
         let old = self
             .observation
@@ -1022,6 +1037,7 @@ impl MutablePage {
     /// backend publication may occur until the whole cohort retires/invalidates.
     #[inline(always)]
     #[cfg(not(target_os = "none"))]
+    #[cfg(any(feature = "software-execution", test))]
     pub(super) unsafe fn raw_lock_cached(
         &self,
         offset: usize,
@@ -1071,6 +1087,7 @@ impl MutablePage {
         Self {
             resource: Published::new(),
             external_revision: None,
+            pins: core::sync::atomic::AtomicUsize::new(0),
             hardware_writers: Published::new(),
             unmaterialized: AtomicBool::new(unmaterialized),
             unmonitored: AtomicBool::new(true),
@@ -1097,6 +1114,7 @@ impl MutablePage {
             monitored_regions: AtomicU64::new(0),
         }
     }
+    #[cfg(any(feature = "software-execution", test))]
     pub(super) fn new_mapped(bytes: [u8; PAGE], slot: alloc::sync::Arc<crate::mmu::Slot>) -> Self {
         slot.initialize(&bytes);
         Self::with_storage(Bytes::Mapped {
@@ -1105,7 +1123,8 @@ impl MutablePage {
             _lease: Some(slot),
         })
     }
-    pub(super) fn new_zero(slot: Option<alloc::sync::Arc<crate::mmu::Slot>>) -> Self {
+    #[cfg(any(feature = "software-execution", test))]
+    pub(crate) fn new_zero(slot: Option<alloc::sync::Arc<crate::mmu::Slot>>) -> Self {
         #[cfg(feature = "native-code")]
         {
             // Bare physical slots have no lazy software CPU alias. A fresh
@@ -1132,6 +1151,7 @@ impl MutablePage {
             Self::zero()
         }
     }
+    #[cfg(any(feature = "software-execution", test))]
     pub(crate) fn physical(&self) -> Option<(&alloc::sync::Arc<crate::mmu::host::Mapping>, usize)> {
         match self.storage() {
             Bytes::Mapped { owner, offset, .. } => Some((owner, *offset)),
@@ -1151,11 +1171,13 @@ impl MutablePage {
     /// guard and derived slices end: either one exclusive actor, or read-only
     /// actors with no byte/monitor writers (initial publication is allowed).
     /// Read-only ownership never grants mutable access through this guard.
+    #[cfg(any(feature = "software-execution", test))]
     pub(crate) unsafe fn unlocked(&self, offset: usize, len: usize, readonly: bool) -> Guard<'_> {
         Guard::new(self, mask(offset, len), if readonly { 2 } else { 1 })
     }
     /// # Safety
     /// Same ownership contract as unlocked(), for the union of both ranges.
+    #[cfg(any(feature = "software-execution", test))]
     pub(crate) unsafe fn unlocked_pair(
         &self,
         a: usize,
@@ -1194,11 +1216,9 @@ impl MutablePage {
     /// Complete original VM private-epoch admission: no byte actor, monitor,
     /// native loan, retained pin or other VM may access this physical page.
     /// No old lock-domain operation can resume after publishing this backend.
+    #[cfg(any(feature = "software-execution", test))]
     pub(super) unsafe fn prepare_stripes(&self) -> bool {
-        if !matches!(
-            self.storage(),
-            Bytes::Heap(_) | Bytes::Zero(_) | Bytes::Mapped { .. }
-        ) {
+        if !self.storage().private_ram() {
             // Existing external/hardware actors have a separate lifetime gate;
             // never switch their currently published lock backend here.
             return false;
@@ -1229,6 +1249,7 @@ impl MutablePage {
             self.held.release(mask);
         }
     }
+    #[cfg(any(feature = "software-execution", test))]
     pub(super) fn is_striped(&self) -> bool {
         self.stripes().is_some()
     }
@@ -1304,6 +1325,19 @@ impl MutablePage {
     ) -> Result<Guard<'_>, crate::MemoryError> {
         Ok(self.request_mask(mask(offset, len), address)?.into_bytes())
     }
+    /// Claim all fragments referring to this same page together. On
+    /// contention the caller drops every earlier claim before returning.
+    #[cfg(any(test, target_os = "none"))]
+    pub(crate) fn request_raw_mask(
+        &self,
+        mask: u64,
+        address: u64,
+    ) -> Result<RawGuard<'_>, crate::MemoryError> {
+        self.request_regions(mask)
+            .map(Self::raw_regions)
+            .map_err(|wait| wait.fault(address))
+    }
+
     #[inline(always)]
     pub(crate) fn request_raw(
         &self,
@@ -1384,11 +1418,11 @@ impl Drop for Regions<'_> {
 /// Hardware and raw asm may race with ordinary ARM semantics. Existing host
 /// slice callbacks still acquire these regions AND their hardware gate.
 pub(crate) struct RawGuard<'a> {
-    pub(super) ownership: Guard<'a>,
+    pub(crate) ownership: Guard<'a>,
 }
 impl RawGuard<'_> {
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-    pub(super) fn atomic(
+    pub(crate) fn atomic(
         &mut self,
         offset: usize,
         len: usize,
@@ -1531,6 +1565,7 @@ impl RawGuard<'_> {
 // value at two words on supported 64-bit hosts. map_addr preserves provenance;
 // no tagged pointer is dereferenced or exposed outside this scoped guard.
 const _: () = assert!(core::mem::align_of::<MutablePage>() >= 8);
+#[cfg(any(feature = "software-execution", test))]
 pub(super) enum SoftwarePointer {
     Ready(*const u8),
     PendingZero,
@@ -1557,6 +1592,7 @@ impl<'a> Guard<'a> {
             _owner: core::marker::PhantomData,
         }
     }
+    #[cfg(any(feature = "software-execution", test))]
     fn new(page: &'a MutablePage, mask: u64, mut mode: usize) -> Self {
         if mode == 0 {
             if let Bytes::Hardware(storage) | Bytes::ReadOnlyHardware(storage) = page.storage() {
@@ -1577,6 +1613,7 @@ impl<'a> Guard<'a> {
         unsafe { &*self.page.map_addr(|at| at & !7) }
     }
     #[inline]
+    #[cfg(any(feature = "software-execution", test))]
     pub(super) fn has_reservations_in(&self, mask: u64) -> bool {
         self.page().monitored_regions.load(Ordering::Relaxed) & mask != 0
     }
@@ -1605,6 +1642,7 @@ impl<'a> Guard<'a> {
     /// Mapping geometry only; no byte reference crosses page allocations.
     /// Private epoch admission keeps all matching pages stable until the
     /// synchronous native call ends. Guarded/shared pages cannot use this API.
+    #[cfg(any(feature = "software-execution", test))]
     pub(crate) fn private_mapping(&self, offset: usize) -> Option<(*mut u8, usize, usize)> {
         if self.is_locked() {
             return None;
@@ -1640,6 +1678,7 @@ impl<'a> Guard<'a> {
     }
     /// Stable initialized RAM geometry under the current region ownership.
     /// No guest byte reference; external/hardware storage is never admitted.
+    #[cfg(any(feature = "software-execution", test))]
     pub(super) fn software_pointer(&self) -> SoftwarePointer {
         match self.page().storage() {
             Bytes::Heap(bytes) => SoftwarePointer::Ready(bytes.as_ptr().cast::<u8>()),
@@ -1655,6 +1694,7 @@ impl<'a> Guard<'a> {
             _ => SoftwarePointer::Unsupported,
         }
     }
+    #[cfg(any(feature = "software-execution", test))]
     pub(super) fn read_pointer(&self, offset: usize, len: usize) -> *const u8 {
         self.covers(offset, len);
         self.page()
@@ -1678,6 +1718,7 @@ impl<'a> Guard<'a> {
         };
     }
     #[inline]
+    #[cfg(any(feature = "software-execution", test, target_os = "none"))]
     pub(crate) fn copy_write_from(&mut self, offset: usize, input: &[u8]) {
         debug_assert!(!self.is_readonly(), "read-only guard cannot grant mutation");
         self.covers(offset, input.len());

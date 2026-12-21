@@ -705,12 +705,7 @@ mod tests {
         let epoch = Epoch::with_events(Arc::new(Control::new(10000)), k.workers.events(), true);
         epoch.bind_session(true);
         epoch.bind_lifecycle(Lifecycle::capture(k));
-        let view = k
-            .prepare_parallel_views(&[(1, 0)])
-            .unwrap()
-            .pop()
-            .unwrap()
-            .2;
+        let view = k.attach_cohort(&[(1, 0)]).unwrap().pop().unwrap().2;
         epoch.add(k.capture_worker(
             1,
             view,
@@ -749,7 +744,7 @@ mod tests {
             let (lifecycle, epoch, mut job) = cold_job(&mut k);
             let original = k.processes.handle(&1).unwrap();
             let mut p = original.write();
-            p.memory.commit_parallel().unwrap();
+            p.memory.publish_joined().unwrap();
             job.request_checkpoint(SliceOutcome::Syscall { instructions: 0 });
             assert!(lifecycle
                 .dispatch_call(&epoch, &mut job, &mut p, 64, args)
@@ -811,7 +806,7 @@ mod tests {
                 let (lifecycle, epoch, mut job) = cold_job(&mut k);
                 let original = k.processes.handle(&1).unwrap();
                 let mut p = original.write();
-                p.memory.commit_parallel().unwrap();
+                p.memory.publish_joined().unwrap();
                 job.request_checkpoint(SliceOutcome::Syscall { instructions: 0 });
                 let deadline = Instant::now() + Duration::from_secs(5);
                 loop {

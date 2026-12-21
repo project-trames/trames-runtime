@@ -2921,7 +2921,7 @@ mod tests {
                 .unwrap());
             assert_eq!(view.read_array::<8>(0x50008).unwrap(), *b"native!!");
             drop(view);
-            memory.commit_parallel().unwrap();
+            memory.publish_joined().unwrap();
             drop(memory.parallel_view(&mut registry).unwrap());
             assert_eq!(registry.metrics.copied_publish_bytes, 0);
             memory.sync_range(0x40000, PAGE_SIZE).unwrap();
@@ -2992,7 +2992,7 @@ mod tests {
         assert_eq!(grown.read_array::<1>(0x13000), Ok(*b"z"));
         grown.write_array(0x13000, *b"!").unwrap();
         drop(grown);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         v.seek(fd, (3 * PAGE_SIZE) as i64, 0).unwrap();
         assert_eq!(v.read(fd, 1).unwrap(), b"!");
     }
@@ -3157,8 +3157,8 @@ mod tests {
         writer.write_array(0x5008, 42u64.to_le_bytes()).unwrap();
         assert_eq!(reader.read_u64(0x1008).unwrap(), 42);
         drop((reader, writer));
-        memory.commit_parallel().unwrap();
-        child.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
+        child.publish_joined().unwrap();
         assert_eq!(memory.read_u64(0x1008).unwrap(), 42);
         v.seek(fd, 0, 0).unwrap();
         assert_eq!(
@@ -3301,7 +3301,7 @@ mod tests {
     }
     #[test]
     fn hardware_memfd_versions_reach_late_executable_peers_and_reject_reused_slots() {
-        use trames_memory::{parallel::Registry, CpuMemory, HardwareWrites};
+        use trames_memory::{CpuMemory, HardwareWrites};
         let mut v = Vfs::default();
         let fd = v.memfd_create(b"hardware-alias", 0).unwrap();
         v.truncate_fd(fd, PAGE_SIZE).unwrap();
@@ -3316,16 +3316,22 @@ mod tests {
             Permissions::RW,
         );
         writer.prepare_hardware().unwrap();
-        let mut registry = Registry::default();
-        registry.use_hardware();
-        let mut view = writer.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+
+        let mut view = writer.task_memory().unwrap();
         view.write_array(0x1000, [71]).unwrap();
         let mut writes = HardwareWrites::default();
-        writes.replace(0x1000, Some(view.hardware_write_frame(0x1000).unwrap()));
+        writes.replace(
+            0x1000,
+            Some(
+                view.mm()
+                    .hosted_root()
+                    .hardware_write_frame(0x1000)
+                    .unwrap(),
+            ),
+        );
         let mut peer = Memory::default();
         mapped(&v, &mut peer, fd, 0x9000, PAGE_SIZE, true, Permissions::RX);
-        let code = peer.parallel_view(&mut Registry::default()).unwrap();
+        let code = peer.task_memory().unwrap();
         assert_eq!(code.fetch_u32(0x9000).unwrap(), 71);
         for _ in 0..2 {
             let old = code.instruction_page_identity(0x9000).unwrap();
@@ -3333,21 +3339,21 @@ mod tests {
             assert_ne!(old, code.instruction_page_identity(0x9000).unwrap());
         }
         drop(view);
-        writer.commit_parallel().unwrap();
+        writer.publish_joined().unwrap();
         writer.unmap(0x1000, PAGE_SIZE).unwrap();
         writer.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
         writer.write_array(0x1000, [99]).unwrap();
-        let view = writer.parallel_view(&mut registry).unwrap();
+        let view = writer.task_memory().unwrap();
         assert!(writes.publish(view.mm()).is_err());
         drop(view);
-        writer.commit_parallel().unwrap();
+        writer.publish_joined().unwrap();
         assert_eq!(writer.read_array::<1>(0x1000).unwrap(), [99]);
         assert_eq!(v.pread(fd, 1, 0).unwrap(), [71]);
     }
 
     #[test]
     fn hardware_publication_keeps_resident_source_across_registry_rebuild() {
-        use trames_memory::{parallel::Registry, CpuMemory};
+        use trames_memory::CpuMemory;
         let mut v = Vfs::default();
         let fd = v.memfd_create(b"retained-hardware-source", 0).unwrap();
         v.truncate_fd(fd, PAGE_SIZE).unwrap();
@@ -3362,32 +3368,32 @@ mod tests {
             Permissions::RW,
         );
         memory.prepare_hardware().unwrap();
-        let mut registry = Registry::default();
-        registry.use_hardware();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+
+        let mut view = memory.task_memory().unwrap();
         view.write_array(0x10000, [71]).unwrap();
-        let retained = view.hardware_write_frame(0x10000).unwrap();
+        let retained = view
+            .mm()
+            .hosted_root()
+            .hardware_write_frame(0x10000)
+            .unwrap();
         assert!(retained.needs_publication());
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         // A parked hardware executor can retain its physical mapping while a
         // fresh registry replaces the old ConcurrentPage metadata. Publishing
         // that retained PTE must not require a new byte read/first-touch fault.
-        let mut registry = Registry::default();
-        registry.use_hardware();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
-        view.mark_hardware_frame_write(retained).unwrap();
+
+        let view = memory.task_memory().unwrap();
+        view.mm().hosted_root().publish_dirty(&retained).unwrap();
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         assert_eq!(memory.read_array::<1>(0x10000).unwrap(), [71]);
         assert_eq!(v.pread(fd, 1, 0).unwrap(), [71]);
     }
 
     #[test]
     fn direct_content_refresh_keeps_mapping_generation_but_eof_and_cow_still_change() {
-        use trames_memory::{parallel::Registry, CpuMemory};
+        use trames_memory::CpuMemory;
         let mut v = Vfs::default();
         let fd = v.memfd_create(b"direct-refresh", 0).unwrap();
         v.truncate_fd(fd, PAGE_SIZE * 2).unwrap();
@@ -3401,18 +3407,15 @@ mod tests {
             true,
             Permissions::RW,
         );
-        let mut registry = Registry::default();
-        registry.use_hardware();
+
         memory.prepare_hardware().unwrap();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+        let view = memory.task_memory().unwrap();
         let original = view.mm().hardware_generation();
         assert_eq!(view.read_array::<1>(0x10000).unwrap(), [0]);
         drop(view);
         for value in 1..=8u8 {
             v.pwrite(fd, &[value], 0).unwrap();
-            let mut view = memory.parallel_view(&mut registry).unwrap();
-            view.enable_hardware();
+            let view = memory.task_memory().unwrap();
             assert_eq!(
                 view.mm().hardware_generation(),
                 original,
@@ -3421,10 +3424,9 @@ mod tests {
             assert_eq!(view.read_array::<1>(0x10000).unwrap(), [value]);
             drop(view);
         }
-        assert_eq!(registry.metrics.direct_frame_refreshes, 0);
-        assert_eq!(registry.metrics.backing_page_checks, 0);
+        assert!(!memory.has_software_translations());
         v.truncate_fd(fd, 0).unwrap();
-        let view = memory.parallel_view(&mut registry).unwrap();
+        let view = memory.task_memory().unwrap();
         assert_ne!(view.mm().hardware_generation(), original);
         assert!(matches!(
             view.read_array::<1>(0x10000),
@@ -3441,15 +3443,13 @@ mod tests {
             false,
             Permissions::RW,
         );
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+        let mut view = memory.task_memory().unwrap();
         assert_eq!(view.read_array::<1>(0x10000).unwrap(), [0]);
         view.write_array(0x20000, [71]).unwrap();
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         v.pwrite(fd, &[99], 0).unwrap();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+        let view = memory.task_memory().unwrap();
         assert_eq!(view.read_array::<1>(0x10000).unwrap(), [99]);
         assert_eq!(view.read_array::<1>(0x20000).unwrap(), [71]);
     }
@@ -3546,7 +3546,7 @@ mod demand_page_tests {
         assert_eq!(loaded(), 1);
         assert_eq!(memory.resident_bytes(), PAGE_SIZE as usize);
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         memory
             .with_read_chunk(0x13000, 8, |bytes| assert_eq!(bytes, &[0; 8]))
             .unwrap();

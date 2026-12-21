@@ -434,7 +434,10 @@ impl UserfaultFile {
                 );
             });
             memory.invalidate_translations();
-            memory.owner.parallel_cache = None;
+            #[cfg(any(feature = "software-execution", test))]
+            {
+                memory.owner.software_cache = None;
+            }
             Ok(((1u64 << 2) | (1 << 3) | (1 << 4)).to_le_bytes().to_vec())
         })
     }
@@ -460,7 +463,10 @@ impl UserfaultFile {
             if let Some(faults) = &memory.owner.mm.userfaults {
                 faults.remove(start, end, true, None);
                 memory.invalidate_translations();
-                memory.owner.parallel_cache = None;
+                #[cfg(any(feature = "software-execution", test))]
+                {
+                    memory.owner.software_cache = None;
+                }
             }
             Ok(Vec::new())
         })

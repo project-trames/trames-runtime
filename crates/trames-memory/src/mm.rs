@@ -65,7 +65,7 @@ pub struct Mm {
     // Only the first successful registration under exclusive mm custody
     // installs this registry. A descriptor probe needs no fault service.
     pub(super) userfaults: Option<Arc<crate::userfault::Faults>>,
-    pub(super) ic_epoch: AtomicU64,
+    pub(super) ic_epoch: Arc<AtomicU64>,
     // Private bytes are already canonical. A change in any actor survives
     // retirement of that actor and replacement of its translation caches.
     private_dirty: AtomicBool,
@@ -87,6 +87,8 @@ pub struct Mm {
     generation: u64,
     membership: AtomicU64,
     history: HardwareHistory,
+    // File notifications and commit dependencies coalesce by mapping.
+    // Ordinary RAM and fixed shared storage require no provider entries.
 }
 
 impl Mm {
@@ -104,7 +106,7 @@ impl Mm {
             report: Default::default(),
             userfaults: Default::default(),
             locks: Default::default(),
-            ic_epoch: AtomicU64::new(0),
+            ic_epoch: Arc::default(),
             private_dirty: AtomicBool::new(false),
             writes: Default::default(),
             async_providers: AtomicBool::new(async_providers),
@@ -152,6 +154,20 @@ impl Mm {
                 .map_err(crate::PageWait::resource)?,
         })
     }
+    /// Hosted installation at a boundary allowed to wait. Keep the
+    /// permit through PTE publication, then release before TLB waits.
+    #[cfg(not(target_os = "none"))]
+    pub fn hosted_root(&self) -> RootRead<'_> {
+        RootRead {
+            mm: self,
+            permit: self.admission.read(),
+        }
+    }
+    /// End installation before entering a peer invalidation barrier.
+    #[cfg(not(target_os = "none"))]
+    pub fn with_hosted_root<R>(&self, install: impl FnOnce(&RootRead<'_>) -> R) -> R {
+        install(&self.hosted_root())
+    }
     pub fn execution_state<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
         let state: Arc<dyn Any + Send + Sync> = self.state.as_ref()?.clone();
         state.downcast().ok()
@@ -195,11 +211,16 @@ impl Memory {
             self.owner.revision = self.owner.revision.wrapping_add(1);
         }
     }
-    pub fn execution_state<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
+    /// Inspect the real owner even if this task holds a CLONE_VM handle.
+    /// The callback cannot return a borrow into the coordinator body.
+    pub fn with_mm<R>(&self, inspect: impl FnOnce(&Mm) -> R) -> R {
         if let Some(shared) = self.owner.shared() {
-            return shared.borrow().execution_state();
+            return shared.borrow().with_mm(inspect);
         }
-        self.owner.mm.execution_state()
+        inspect(&self.owner.mm)
+    }
+    pub fn execution_state<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        self.with_mm(Mm::execution_state)
     }
 
     /// CLONE_VM must perform both lookup and creation under the same custody.
@@ -215,7 +236,7 @@ impl Memory {
         if let Some(state) = self.owner.mm.execution_state() {
             return Ok(state);
         }
-        if self.has_parallel_users() || Arc::get_mut(&mut self.owner.mm).is_none() {
+        if self.has_accessors() || Arc::get_mut(&mut self.owner.mm).is_none() {
             return Err(MemoryError::BackingIo(95));
         }
         // Complete the previous backend's writes before replacing its root.
@@ -224,7 +245,7 @@ impl Memory {
         let state = init()?;
         // No new user can enter through this exclusive Memory.
         Arc::get_mut(&mut self.owner.mm).expect("joined mm").state = Some(state.clone());
-        self.owner.parallel_cache = None;
+        self.owner.discard_projection();
         self.reset_active_mappings(self.owner.mm.account.native_allowed());
         Ok(state)
     }
@@ -414,54 +435,80 @@ impl Mm {
     }
 }
 
+impl crate::providers::Providers {
+    fn attach_slot(&mut self, base: u64, page: &mut crate::Page) {
+        self.update(base, Some(page));
+        if let Some(backing) = &page.backing {
+            if backing.shared || !backing.private_current() {
+                return;
+            }
+        }
+        // A real fork retains its immutable original until a write. The
+        // last unique owner can transfer the allocation without copying.
+        let unique = Arc::strong_count(&page.bytes) == 1;
+        let joined = page.permissions.write && page.charge.write_ready();
+        if (page.bytes.shared().is_none() && (unique || !page.charge.retains_contents()))
+            || (joined && !unique)
+        {
+            page.physical_bytes(false, |bytes, _| crate::SharedPage::from_owned(bytes));
+        }
+    }
+}
+
 impl Memory {
-    // Standalone hardware consumers have no projection to refresh. Drain
-    // the original VMA edits at the same joined preparation boundary.
+    // The first attachment covers ELF and stack pages written before the
+    // translation domain existed. Later joins consume just the edited slots.
     pub(super) fn prepare_mappings(&mut self) {
+        // A mapping reader is withdrawn for mprotect, discard and munmap.
+        // Only the affected explicit slots enter edits. Reconstructing every
+        // provider here would make each anonymous edit scale with mapped files.
+        let cold = !self.owner.providers.registered();
         self.owner.mm.start_mapping_domain();
-        if self.owner.parallel_cache.is_none() {
-            if self.mapping_retirements_pending() {
-                self.reclaim_unused();
-            }
-            let slots = core::mem::take(&mut self.owner.parallel_mappings);
-            let ranges = core::mem::take(&mut self.owner.parallel_anonymous_changes);
-            // Consume each edit once. A joined COW has already acquired
-            // the physical charge. Materialize its new allocation before
-            // publishing this slot to hardware, without a second walk.
-            let edited = !slots.is_empty();
-            let original = &mut *self.owner;
-            let slots = slots.into_iter().inspect(|base| {
-                let Some(&index) = original.pages.get(base) else {
-                    return;
-                };
-                let page = original.frames[index].as_ref().unwrap();
-                // Transfer a uniquely owned heap or mapped page without
-                // copying it even if read-only. A fork origin is immutable
-                // until actual write admission and joined withdrawal.
-                let unique = Arc::strong_count(&page.bytes) == 1;
-                let joined = page.permissions.write && page.charge.write_ready();
-                if page
-                    .backing
-                    .as_ref()
-                    .is_none_or(|b| !b.shared && b.private_current())
-                    && ((page.bytes.shared().is_none()
-                        && (unique || !page.charge.retains_contents()))
-                        || (joined && !unique))
-                {
-                    original.frames[index]
-                        .as_mut()
-                        .unwrap()
-                        .physical_bytes(false, |bytes, _| {
-                            crate::SharedPage::from_owned(bytes, None)
-                        });
+        if self.mapping_retirements_pending() {
+            self.reclaim_unused();
+        }
+        let epoch = self.backing_epoch();
+        let original = &mut *self.owner;
+        let mut edits = core::mem::take(&mut original.edits);
+        let edited = !edits.explicit.is_empty();
+        if cold || edited || original.providers.due(epoch) {
+            let providers = &mut original.providers;
+            if cold {
+                for (&base, &slot) in &original.pages {
+                    providers.attach_slot(base, original.frames[slot].as_mut().unwrap());
                 }
-            });
-            Mm::publish_mappings(&mut original.mm, slots, ranges);
-            if let Some(root) = self.owner.live_mappings().filter(|_| !edited) {
-                self.owner.frames.expose(root.slots.as_ref());
             } else {
-                self.owner.observe_mappings(None);
+                for &base in &edits.explicit {
+                    if let Some(&slot) = original.pages.get(&base) {
+                        providers.attach_slot(base, original.frames[slot].as_mut().unwrap());
+                    } else {
+                        providers.update(base, None);
+                    }
+                }
+                if providers.due(epoch) {
+                    let mut replaced = alloc::collections::BTreeSet::new();
+                    providers.changes(
+                        |base| {
+                            original.frames[original.pages[&base]]
+                                .as_ref()
+                                .expect("live file mapping")
+                        },
+                        &mut replaced,
+                        &mut edits.ranges,
+                    );
+                    for base in replaced {
+                        providers.update(base, original.frames[original.pages[&base]].as_ref());
+                        edits.explicit.insert(base);
+                    }
+                }
             }
+            providers.advance(epoch);
+        }
+        Mm::publish_mappings(&mut original.mm, edits.explicit.into_iter(), edits.ranges);
+        if let Some(root) = original.live_mappings().filter(|_| !edited && !cold) {
+            original.frames.expose(root.slots.as_ref());
+        } else {
+            original.observe_mappings(Some(original.mm.ic_epoch.clone()));
         }
     }
     pub(super) fn mapping_retirements_pending(&self) -> bool {
@@ -505,10 +552,10 @@ mod tests {
         } else {
             assert_eq!(now, since);
         }
-        assert!(memory.owner.parallel_cache.is_none());
+        assert!(memory.owner.software_cache.is_none());
         assert!(memory.owner.mmu.is_none());
-        assert!(memory.owner.parallel_anonymous_changes.is_empty());
-        assert!(memory.owner.parallel_mappings.is_empty());
+        assert!(memory.owner.edits.ranges.is_empty());
+        assert!(memory.owner.edits.explicit.is_empty());
     }
 
     #[test]
@@ -528,8 +575,8 @@ mod tests {
         assert!(mm.read_root().is_err());
         drop(writer);
         assert!(mm.read_root().is_ok());
-        assert!(m.owner.parallel_cache.is_none() && m.owner.mmu.is_none());
-        assert!(m.owner.parallel_users.get().is_none());
+        assert!(m.owner.software_cache.is_none() && m.owner.mmu.is_none());
+        assert!(m.owner.task_users.get().is_none());
     }
 
     #[test]
@@ -608,7 +655,7 @@ mod tests {
         }
         let mut m = Memory::unprojected(1 << 24);
         let mut registry = crate::parallel::Registry::default();
-        registry.use_hardware();
+        registry.use_fastmem();
         m.map_shared_anonymous(PAGE_SIZE, PAGE_SIZE, Permissions::RW, false)
             .unwrap();
         m.prepare_hardware().unwrap();
@@ -625,7 +672,7 @@ mod tests {
         )
         .unwrap();
         assert!(m.parallel_view(&mut registry).is_none());
-        assert!(m.owner.parallel_cache.is_none());
+        assert!(m.owner.software_cache.is_none());
         m.prepare_hardware().unwrap();
         assert!(!m.owner.mm.hardware_publication_matches(&grants));
         assert!(m.owner.mm.hardware_mapping_delta(old).is_err());
@@ -733,7 +780,7 @@ mod tests {
         m.prepare_hardware().unwrap();
         let mm = m.owner.shared().unwrap().borrow();
         assert!(mm.owner.mm.hardware_generation() > before);
-        assert!(mm.owner.parallel_cache.is_none());
+        assert!(mm.owner.software_cache.is_none());
         assert!(mm.owner.mmu.is_none());
     }
 }

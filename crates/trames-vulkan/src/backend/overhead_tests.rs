@@ -314,7 +314,7 @@ fn hardware_shadow_clean_tokens_preserve_partial_upload_and_unsent_cpu_inputs() 
     b.coherent_sync_scope(&mut view, &scope, false).unwrap();
     assert_eq!(view.read_array::<2>(0x10080).unwrap(), [0xe3, 0xa7]);
     drop(view);
-    m.commit_parallel().unwrap();
+    m.publish_joined().unwrap();
     ok(&mut b, &mut m, 18, &[dev, memory]);
     assert_eq!(b.shadow_mappings, 0);
 }

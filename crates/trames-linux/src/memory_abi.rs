@@ -210,9 +210,7 @@ fn amd64_mmap_falls_back_below_the_normal_cursor_without_escaping_map32() {
 
 #[test]
 fn shared_mapping_commits_match_joined_abi_and_preserve_the_break_on_failure() {
-    use trames_memory::{
-        parallel::Registry, CpuMemory, ExecutionState, MappingWithdrawal, MemoryError,
-    };
+    use trames_memory::{CpuMemory, ExecutionState, MappingWithdrawal, MemoryError};
 
     struct Hardware(alloc::sync::Arc<trames_memory::PageWait>);
     impl ExecutionState for Hardware {
@@ -245,10 +243,8 @@ fn shared_mapping_commits_match_joined_abi_and_preserve_the_break_on_failure() {
         source
             .get_or_init_execution_state(|| Ok(alloc::sync::Arc::new(Hardware(ack.clone()))))
             .unwrap();
-        let mut registry = Registry::default();
-        registry.use_hardware();
-        let mut view = source.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+
+        let mut view = source.task_memory().unwrap();
         let mut run = |number, args, expected| {
             let result = match live
                 .mapping_live_for::<A>(number, args, &mut source)

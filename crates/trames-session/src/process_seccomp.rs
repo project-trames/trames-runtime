@@ -2366,7 +2366,7 @@ mod tests {
                     Some(crate::workers::Event::EpochStopped(0))
                 ));
                 let done = epoch.drain().pop().unwrap();
-                p.memory.commit_parallel().unwrap();
+                p.memory.publish_joined().unwrap();
                 p.cpu = done.cpu;
                 assert_eq!(p.seccomp.evaluations(), 1);
                 if decision == ALLOW {
@@ -2512,7 +2512,7 @@ mod tests {
                     Some(crate::workers::Event::EpochStopped(0))
                 ));
                 let done = epoch.drain().pop().unwrap();
-                p.memory.commit_parallel().unwrap();
+                p.memory.publish_joined().unwrap();
                 p.cpu = done.cpu;
                 assert_eq!(p.seccomp.evaluations(), 1);
                 if decision == ALLOW {
@@ -2640,7 +2640,7 @@ mod tests {
                 ));
                 let done = epoch.drain().pop().unwrap();
                 assert_eq!(p.seccomp.evaluations(), 1);
-                p.memory.commit_parallel().unwrap();
+                p.memory.publish_joined().unwrap();
                 p.cpu = done.cpu;
                 if decision == ALLOW {
                     assert_eq!((done.waits, done.resumes, done.syscalls), (1, 1, 1));
@@ -2770,7 +2770,7 @@ mod tests {
             pool.dispatch(0, work).unwrap();
             let done = pool.complete().unwrap();
             assert_eq!(p.seccomp.evaluations(), 1, "one entry decision");
-            p.memory.commit_parallel().unwrap();
+            p.memory.publish_joined().unwrap();
             p.cpu = done.cpu;
             if owner && decision == ALLOW {
                 assert!(matches!(

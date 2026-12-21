@@ -134,7 +134,7 @@ def verify(data, case, cpus, rounds, *, pages=512, baseline=False, product=False
             raise ValueError(('incomplete memory counters', ram))
         result['ram'] = ram
     if product:
-        if re.search(rb'^(WRITES|ROOTS|TLB|PUBLICATION|ADMISSION|IDLE|HANDOFF) ', header, re.M):
+        if re.search(rb'^(WRITES|ROOTS|TLB|PUBLICATION|ADMISSION|UACCESS|IDLE|HANDOFF) ', header, re.M):
             raise ValueError('instrumented kernel in production timing run')
         return result
     if re.search(rb'^IDLE ', header, re.M):
@@ -159,6 +159,12 @@ def verify(data, case, cpus, rounds, *, pages=512, baseline=False, product=False
     result['publication'] = counters(header, b'PUBLICATION')
     admission = counters(header, b'ADMISSION')
     result['admission'] = admission
+    if 'resumes' in admission or not baseline:
+        resumes = admission['resumes']
+        if resumes > tlb['hits'] + tlb['revoked']:
+            raise ValueError(('invalid parked root reuse', case, result))
+        if case == 'same' and tlb['hits'] and not resumes:
+            raise ValueError(('same-mm handoff never resumed the resident root', result))
     if admission['indexes'] < tlb['first'] + tlb['switches']:
         raise ValueError(('missing cold table lookup', case, result))
     if case in ('same', 'shared', 'cross'):

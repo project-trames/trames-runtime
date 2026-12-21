@@ -346,14 +346,14 @@ fn dormant_cancellation_preserves_original_waits_without_preparing_byte_views() 
             assert_eq!(k.futexes.wake((0, 3, 0x1000), 1, u32::MAX), 1);
         }
         epoch.add_dormant(job, identity);
-        assert!(k.processes.read(&3).memory.parallel_views_quiescent());
+        assert!(k.processes.read(&3).memory.tasks_idle());
         assert!(epoch.take_checkpoint().is_none());
         epoch.stop();
         let done = epoch.drain();
         assert_eq!(done.len(), 1);
         assert_eq!(done[0].instructions, 0);
         k.adopt_worker_return(done.into_iter().next().unwrap(), true);
-        assert!(k.processes.read(&3).memory.parallel_views_quiescent());
+        assert!(k.processes.read(&3).memory.tasks_idle());
         if already_woken {
             assert!(matches!(k.processes.read(&3).state, State::Ready));
         } else {
@@ -389,7 +389,7 @@ fn cold_task_custody_wait_releases_the_slot_and_wakes_on_its_original_resource()
     let control = Arc::new(crate::workers::Control::new(1000));
     let epoch = crate::run_queue::Epoch::new(control.clone());
     epoch.bind_lifecycle(lifecycle::Lifecycle::capture(&k));
-    let (_, _, view) = k.prepare_parallel_views(&[(1, 0)]).unwrap().pop().unwrap();
+    let (_, _, view) = k.attach_cohort(&[(1, 0)]).unwrap().pop().unwrap();
     epoch.add(k.capture_worker(
         1,
         view,
@@ -410,7 +410,7 @@ fn cold_task_custody_wait_releases_the_slot_and_wakes_on_its_original_resource()
         ),
         identity,
     );
-    assert!(original.read().memory.parallel_views_quiescent());
+    assert!(original.read().memory.tasks_idle());
     let (held, ready) = std::sync::mpsc::channel();
     let (release, wait) = std::sync::mpsc::channel();
     let borrowed = original.clone();
@@ -436,8 +436,8 @@ fn cold_task_custody_wait_releases_the_slot_and_wakes_on_its_original_resource()
     );
     release.send(()).unwrap();
     borrower.join().unwrap();
-    assert!(original.read().memory.parallel_views_quiescent());
-    assert!(!k.processes.read(&1).memory.parallel_views_quiescent());
+    assert!(original.read().memory.tasks_idle());
+    assert!(!k.processes.read(&1).memory.tasks_idle());
     assert!(
         epoch.take_checkpoint().is_none(),
         "original admission must not become owner work"
@@ -451,8 +451,8 @@ fn cold_task_custody_wait_releases_the_slot_and_wakes_on_its_original_resource()
     for done in epoch.drain() {
         k.adopt_worker_return(done, true);
     }
-    assert!(original.read().memory.parallel_views_quiescent());
-    assert!(k.processes.read(&1).memory.parallel_views_quiescent());
+    assert!(original.read().memory.tasks_idle());
+    assert!(k.processes.read(&1).memory.tasks_idle());
 }
 
 #[test]

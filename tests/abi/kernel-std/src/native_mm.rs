@@ -315,10 +315,9 @@ pub fn check(mode: &str) {
             let previous = fs::read_to_string(base).expect("read pre-change native mm inventory");
             check_reductions(&manifest(&previous), &old);
         }
-        old.retain(|key, _| {
-            let (file, _) = key.split_once('\t').unwrap();
-            roots.iter().any(|root| Path::new(file).starts_with(root))
-        });
+        // All hardware consumers have migrated. The inventory remains
+        // comparable to older bases but can no longer grant exceptions.
+        assert!(old.is_empty(), "native-mm.tsv must remain empty");
     }
     let errors = differences(old, &rows);
     assert!(errors.is_empty(), "native mm dependencies changed. Remove retired entries, never trade them for new callers:\n{}", errors.join("\n"));

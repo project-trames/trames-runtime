@@ -47,7 +47,7 @@ fn fork_shares_physical_ownership_and_only_cow_charges_the_writer() {
                     .unwrap();
                 view.write_array(BASE, [9]).unwrap();
                 drop(view);
-                child.commit_parallel().unwrap();
+                child.publish_joined().unwrap();
             }
         }
         assert_eq!(child.read_array::<1>(BASE), Ok([9]));
@@ -107,12 +107,10 @@ fn retained_paid_cpu_and_hardware_mappings_reenter_cow_admission() {
     let _scope = target.scope();
     target.set(Some(a.clone()));
     let mut parent = resident();
-    let mut registry = crate::parallel::Registry::default();
-    registry.use_hardware();
-    let mut held = parent.parallel_view(&mut registry).unwrap();
+
+    let mut held = parent.task_memory().unwrap();
     held.write_array(BASE, [7]).unwrap(); // prime the paid CPU translation
-    held.enable_hardware();
-    assert!(held.hardware_page_info(BASE).unwrap().writable);
+    assert!(held.mm().hosted_root().page_info(BASE).unwrap().writable);
     let before = held.mm().hardware_generation();
     let child = parent.try_fork().unwrap();
     assert_eq!(a.current(), PAGE);
@@ -122,8 +120,8 @@ fn retained_paid_cpu_and_hardware_mappings_reenter_cow_admission() {
         Err(crate::HardwareMappingReset::Cow)
     ));
     assert!(held.mm().hardware_mapping_ranges(before).is_none());
-    assert!(!held.hardware_page_info(BASE).unwrap().writable);
-    assert!(held.hardware_write_frame(BASE).is_err());
+    assert!(!held.mm().hosted_root().page_info(BASE).unwrap().writable);
+    assert!(held.mm().hosted_root().hardware_write_frame(BASE).is_err());
     target.set(Some(b.clone()));
     assert_eq!(held.write_array(BASE, [9]), Err(MemoryError::Limit));
     assert_eq!(child.read_array::<1>(BASE), Ok([7]));
@@ -133,7 +131,7 @@ fn retained_paid_cpu_and_hardware_mappings_reenter_cow_admission() {
     assert_eq!(held.read_array::<1>(BASE), Ok([9]));
     assert_eq!(child.read_array::<1>(BASE), Ok([7]));
     drop(held);
-    parent.commit_parallel().unwrap();
+    parent.publish_joined().unwrap();
     assert_eq!(parent.read_array::<1>(BASE), Ok([9]));
 }
 
@@ -147,17 +145,21 @@ fn failed_fork_does_not_revoke_retained_permissions_or_leak_tentative_leases() {
     let mut parent = resident();
     parent.write_array(BASE + PAGE_SIZE, [8]).unwrap();
     parent.set_total_limit(3 * PAGE).unwrap();
-    let mut registry = crate::parallel::Registry::default();
-    registry.use_hardware();
-    let mut held = parent.parallel_view(&mut registry).unwrap();
-    held.enable_hardware();
-    let before = (held.mm().hardware_generation(), held.fastmem_write_round());
+
+    let mut held = parent.task_memory().unwrap();
+    let before = (
+        held.mm().hardware_generation(),
+        held.mm().write_generation(),
+    );
     assert!(matches!(parent.try_fork(), Err(MemoryError::Limit)));
     assert_eq!(
-        (held.mm().hardware_generation(), held.fastmem_write_round()),
+        (
+            held.mm().hardware_generation(),
+            held.mm().write_generation()
+        ),
         before
     );
-    assert!(held.hardware_page_info(BASE).unwrap().writable);
+    assert!(held.mm().hosted_root().page_info(BASE).unwrap().writable);
     assert_eq!(parent.resident_bytes(), 2 * PAGE);
     assert_eq!(group.current(), 2 * PAGE);
     // The failed child's tentative physical lease must have gone away.
@@ -178,30 +180,38 @@ fn hardware_fork_charges_before_waking_and_retries_without_copying_unpaid_bytes(
     let report = child.memory_report();
     report.bind_read_waker(Arc::new(|_| {}));
     target.set(Some(b.clone()));
-    let mut registry = crate::parallel::Registry::default();
-    registry.use_hardware_cow();
-    let mut view = child.parallel_view(&mut registry).unwrap();
-    view.enable_hardware();
+    let mut view = child.task_memory().unwrap();
+    // Park on an actual immutable read export. A cold first store with
+    // no hardware translation can claim its own allocation immediately.
+    let read =
+        crate::hardware_shared::tests::explicit_resident(view.mm(), BASE, crate::Access::Read)
+            .unwrap();
+    assert!(!read.info.writable);
     assert_eq!(view.write_array(BASE, [8]), Err(MemoryError::Limit));
     assert_eq!(view.read_array::<1>(BASE).unwrap(), [7]);
     assert!(!report.has_requested_reads());
     assert_eq!((a.current(), b.current()), (PAGE, 0));
-    assert_eq!(registry.metrics.cow_detach_bytes, 0);
+    let slot = child.owner.pages[&BASE];
+    let page = child.owner.frames[slot].as_ref().unwrap();
+    assert!(page.charge.written().is_none());
+    assert!(page.charge.frozen_page(&page.bytes).is_some());
     b.set_limit(PAGE);
     let Err(MemoryError::Pending(fault)) = view.write_array(BASE, [9]) else {
         panic!("expected first store to park")
     };
     assert_eq!((a.current(), b.current()), (PAGE, PAGE));
     drop(view);
-    child.commit_parallel().unwrap();
+    child.publish_joined().unwrap();
     assert!(child.activate_proc_reads() && fault.wait.ready());
-    let mut next = child.parallel_view(&mut registry).unwrap();
-    next.enable_hardware();
+    let mut next = child.task_memory().unwrap();
     next.write_array(BASE, [9]).unwrap();
     drop(next);
-    child.commit_parallel().unwrap();
+    child.publish_joined().unwrap();
     assert_eq!(parent.read_array::<1>(BASE).unwrap(), [7]);
     assert_eq!(child.read_array::<1>(BASE).unwrap(), [9]);
+    // SAFETY: the stopped test CPU retains its original read-only storage.
+    assert_eq!(unsafe { *read.owner.pointer() }, 7);
+    drop(read);
     drop(child);
     assert_eq!((a.current(), b.current()), (PAGE, 0));
     drop(parent);

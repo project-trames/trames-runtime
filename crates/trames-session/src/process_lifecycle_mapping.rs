@@ -72,9 +72,7 @@ impl<C: Cpu> Lifecycle<C> {
                 .as_ref()
                 .expect("original mapping task")
                 .read();
-            if !ids.insert(task.memory.coordinator_ownership().0)
-                || task.memory.parallel_views_quiescent()
-            {
+            if !ids.insert(task.memory.coordinator_ownership().0) || task.memory.tasks_idle() {
                 continue;
             }
             let wait = wait.get_or_insert_with(|| tasks::AdmissionWait {
@@ -82,8 +80,8 @@ impl<C: Cpu> Lifecycle<C> {
                 subscriptions: Vec::new(),
             });
             wait.subscriptions
-                .push(task.memory.subscribe_parallel_idle(&wait.signal));
-            pending |= !task.memory.parallel_views_quiescent();
+                .push(task.memory.subscribe_last_task(&wait.signal));
+            pending |= !task.memory.tasks_idle();
         }
         pending.then_some(wait).flatten()
     }
@@ -93,7 +91,6 @@ impl<C: Cpu> Lifecycle<C> {
         &self,
         epoch: &Epoch<C>,
         checkpoint: &mut Checkpoint<C>,
-        registry: &mut trames_memory::parallel::Registry,
         report: &mut Report,
         slot: usize,
         engine: &mut C::Engine,
@@ -308,7 +305,7 @@ impl<C: Cpu> Lifecycle<C> {
                 let outcome = {
                     let _guest_access =
                         trames_memory::userfault::UserAccessScope::for_memory(&p.memory);
-                    enter(&mut *p.cpu, engine, &mut p.memory, registry, remaining)
+                    enter(&mut *p.cpu, engine, &mut p.memory, remaining)
                 };
                 report.time[6] += user.finish(&mut job.stats);
                 report.mapping_batch[0] += u64::from(!used_window);

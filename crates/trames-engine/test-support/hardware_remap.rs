@@ -4,8 +4,8 @@
 use super::Cpu;
 use trames_engine::{Cpu as _, SliceOutcome};
 use trames_memory::{
-    parallel::Registry, Access, AnonymousEdit, CpuMemory, MappingProgress, Memory, MemoryError,
-    Permissions, HARDWARE_MAPPING_CHUNK_SIZE as BLOCK, PAGE_SIZE as PAGE,
+    Access, AnonymousEdit, CpuMemory, MappingProgress, Memory, MemoryError, Permissions,
+    HARDWARE_MAPPING_CHUNK_SIZE as BLOCK, PAGE_SIZE as PAGE,
 };
 
 const CODE: u64 = 0x400000;
@@ -33,7 +33,7 @@ fn memory_with_increment() -> Memory {
     memory
 }
 
-fn incrementer() -> impl FnMut(&mut trames_memory::parallel::View, u64) -> SliceOutcome<Abi> {
+fn incrementer() -> impl FnMut(&mut trames_memory::TaskMemory, u64) -> SliceOutcome<Abi> {
     let mut cpu = Cpu::new(CODE, 0x7fff_ffff_e000);
     let mut engine = super::Engine::default();
     move |view, at| {
@@ -71,10 +71,8 @@ fn moving_two_populated_leaves_keeps_only_the_new_translation() {
     const DST: u64 = BASE + 2 * BLOCK - PAGE;
     memory.map(BASE, BLOCK, Permissions::RW).unwrap();
     memory.map(BASE + BLOCK, BLOCK, Permissions::RW).unwrap();
-    let mut registry = Registry::default();
-    Cpu::prepare_hardware_memory(&mut memory, &mut registry).unwrap();
-    let mut view = memory.parallel_view(&mut registry).unwrap();
-    Cpu::prepare_hardware_view(&mut view);
+    Cpu::initialize_mm(&mut memory).unwrap();
+    let mut view = memory.task_memory().unwrap();
     let mut increment = incrementer();
     for address in [SRC, SRC, DST] {
         assert!(matches!(
@@ -93,7 +91,6 @@ fn moving_two_populated_leaves_keeps_only_the_new_translation() {
             completion: None
         }))
     ));
-    view.refresh_mappings();
     assert!(matches!(
         increment(&mut view, DST),
         SliceOutcome::Syscall { .. }
@@ -124,7 +121,6 @@ fn moving_two_populated_leaves_keeps_only_the_new_translation() {
             ..
         }))
     ));
-    view.refresh_mappings();
     assert!(matches!(
         increment(&mut view, SRC),
         SliceOutcome::Syscall { .. }
@@ -132,7 +128,7 @@ fn moving_two_populated_leaves_keeps_only_the_new_translation() {
     assert_eq!(view.read_u64(SRC), Ok(1));
     assert_eq!(view.read_u64(DST), Ok(3));
     drop(view);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert_eq!(memory.read_u64(SRC), Ok(1));
     assert_eq!(memory.read_u64(DST), Ok(3));
 }
@@ -160,10 +156,8 @@ fn later_protection_edit_cannot_mask_cow_on_a_retained_writable_translation() {
     for base in [WORD, OTHER] {
         memory.map(base, PAGE, Permissions::RW).unwrap();
     }
-    let mut registry = Registry::default();
-    Cpu::prepare_hardware_memory(&mut memory, &mut registry).unwrap();
-    let mut view = memory.parallel_view(&mut registry).unwrap();
-    Cpu::prepare_hardware_view(&mut view);
+    Cpu::initialize_mm(&mut memory).unwrap();
+    let mut view = memory.task_memory().unwrap();
     let mut increment = incrementer();
     assert!(matches!(
         increment(&mut view, WORD),
@@ -177,12 +171,11 @@ fn later_protection_edit_cannot_mask_cow_on_a_retained_writable_translation() {
     assert_eq!(child.read_u64(WORD), Ok(1));
     assert_ne!(before, view.mm().hardware_generation());
     drop(view);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     memory.protect(OTHER, PAGE, Permissions::R).unwrap();
     target.set(Some(writer.clone()));
-    Cpu::prepare_hardware_memory(&mut memory, &mut registry).unwrap();
-    let mut view = memory.parallel_view(&mut registry).unwrap();
-    Cpu::prepare_hardware_view(&mut view);
+    Cpu::initialize_mm(&mut memory).unwrap();
+    let mut view = memory.task_memory().unwrap();
     assert_eq!(view.mm().hardware_publication().identity().0, domain);
     assert!(matches!(
         view.mm().hardware_mapping_delta(before),
@@ -208,7 +201,7 @@ fn later_protection_edit_cannot_mask_cow_on_a_retained_writable_translation() {
     ));
     assert_eq!(writer.current(), PAGE as usize);
     drop(view);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert_eq!(memory.read_u64(WORD), Ok(2));
     assert_eq!(child.read_u64(WORD), Ok(1));
 }

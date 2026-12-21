@@ -2,13 +2,14 @@
 //! Cold task/executor interface. Ordinary guest instructions and accesses stay
 //! inside each engine, with static dispatch and its existing memory model.
 #![no_std]
+#![cfg_attr(test, recursion_limit = "512")]
 extern crate alloc;
 use alloc::{boxed::Box, string::String};
 use core::fmt;
 use trames_execution::{
     Aarch64Abi, ArchitecturalException, ExecutionArchitecture, Registers, SmeConfig, SmeState,
 };
-use trames_memory::{parallel::View, Memory, MemoryError};
+use trames_memory::{Memory, MemoryError, TaskAccess};
 mod native;
 pub use native::{
     x86_64_media_slot, x86_64_media_trap, DeferredNative, NativeCall, NativeHandler, NativeReturn,
@@ -44,13 +45,8 @@ pub trait SliceControl {
 
 /// Enter a bounded hardware run while the mapping transaction owns this mm.
 /// The caller admits the window *only* if this capability is present.
-pub type Quiesced<C, A = Aarch64Abi> = fn(
-    &mut C,
-    &mut <C as Cpu<A>>::Engine,
-    &mut Memory,
-    &mut trames_memory::parallel::Registry,
-    core::time::Duration,
-) -> SliceOutcome<A>;
+pub type Quiesced<C, A = Aarch64Abi> =
+    fn(&mut C, &mut <C as Cpu<A>>::Engine, &mut Memory, core::time::Duration) -> SliceOutcome<A>;
 
 /// Only an executor that can stay parked on its original host thread may
 /// relinquish its mapping and later accept a replacement within one entry.
@@ -58,18 +54,18 @@ pub type Quiesced<C, A = Aarch64Abi> = fn(
 pub type Parkable<C, A = Aarch64Abi> = fn(
     &mut C,
     &mut <C as Cpu<A>>::Engine,
-    &mut Option<Box<View>>,
-    &mut dyn MemoryPause,
+    &mut Option<Box<<C as Cpu<A>>::Access>>,
+    &mut dyn MemoryPause<<C as Cpu<A>>::Access>,
 ) -> SliceOutcome<A>;
 
 /// Mapping rendezvous on the original worker. The caller has published writes
 /// and stopped its CPU; no guest byte borrow may survive this callback. A true
-/// return replaces the old View with an admitted new one. On cancellation the
-/// View may be absent: the backend must fully capture CPU state and yield, and
+/// return installs the newly authorized mm. On cancellation the
+/// access may be absent: the backend must fully capture CPU state and yield, and
 /// the worker must not access guest memory before ordinary redispatch.
 #[cfg(not(target_os = "none"))]
-pub trait MemoryPause {
-    fn pause(&mut self, view: &mut Option<Box<View>>) -> bool;
+pub trait MemoryPause<M: TaskAccess = trames_memory::TaskMemory> {
+    fn pause(&mut self, access: &mut Option<Box<M>>) -> bool;
     /// Only at the backend's existing quantum boundary. False preserves the
     /// ordinary handoff; true permits bounded same-worker user-mode renewal.
     fn can_extend_slice(&self) -> bool {
@@ -220,6 +216,12 @@ impl Default for ExecutionOptions {
 /// ```
 pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + 'static {
     type Engine: Default;
+    /// Fixed at build time. Hardware takes the original address space and
+    /// never instantiates the software translation or alias registry.
+    type Access: TaskAccess;
+    fn memory_context() -> <Self::Access as TaskAccess>::Context {
+        Default::default()
+    }
     /// Cold settings inherited by independent images. Hardware has no
     /// software execution settings and uses the zero-sized unit type.
     type Options: Copy + Default + Send + Sync;
@@ -356,7 +358,7 @@ pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + '
     /// slice. The caller has committed HLT and supplies remaining exact credit.
     /// Hardware keeps its architectural exception/BTI return path.
     #[cfg(not(target_os = "none"))]
-    fn native_return(&mut self, _: &mut View, _: u64) -> bool {
+    fn native_return(&mut self, _: &mut Self::Access, _: u64) -> bool {
         false
     }
     #[cfg(not(target_os = "none"))]
@@ -389,7 +391,7 @@ pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + '
     fn run_resident(
         &mut self,
         engine: &mut Self::Engine,
-        memory: &mut View,
+        memory: &mut Self::Access,
         precise: bool,
         control: &impl SliceControl,
     ) -> SliceOutcome<A>;
@@ -398,15 +400,10 @@ pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + '
     fn image_memory(limit: usize) -> Memory {
         Memory::unprojected(limit)
     }
-    fn prepare_hardware_memory(
-        _: &mut Memory,
-        _: &mut trames_memory::parallel::Registry,
-    ) -> Result<(), MemoryError> {
+    fn initialize_mm(_: &mut Memory) -> Result<(), MemoryError> {
         Ok(())
     }
-    fn prepare_hardware_view(view: &mut View) {
-        let _ = view;
-    }
+    fn bind_access(_: &mut Self::Access) {}
     fn take_hardware_wait(
         _: &mut Self::Engine,
     ) -> Option<alloc::sync::Arc<trames_memory::HardwareWait>> {
@@ -421,17 +418,17 @@ pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + '
     fn run_scheduled(
         &mut self,
         engine: &mut Self::Engine,
-        memory: &mut View,
+        memory: &mut Self::Access,
         instructions: Option<u64>,
         precise: bool,
     ) -> SliceOutcome<A>;
     /// Execute synchronous native calls inside the existing CPU entry. A
     /// deferred call returns the original pending HLT without retiring it.
     #[cfg(not(target_os = "none"))]
-    fn run_scheduled_native<H: NativeHandler<View>>(
+    fn run_scheduled_native<H: NativeHandler<Self::Access>>(
         &mut self,
         engine: &mut Self::Engine,
-        memory: &mut View,
+        memory: &mut Self::Access,
         budget: u64,
         precise: bool,
         _handler: &mut H,

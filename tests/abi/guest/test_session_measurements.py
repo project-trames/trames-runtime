@@ -25,12 +25,12 @@ class Measurements(unittest.TestCase):
         record = (b'KVM_RUN=1 exit=OUT\n'
                   b'ROOTS installs=516 returns=524\nMAPPINGS edits=0 kicks=0\n'
                   b'COW local_splits=0\nWRITES candidates=1024 marked=512\n'
-                  b'PUBLICATION explicit=0\nADMISSION indexes=2 drains=0\n'
+                  b'PUBLICATION explicit=0\nADMISSION indexes=2 drains=0 resumes=514\n'
                   b'TLB first=1 switches=0 revoked=1 hits=514 detach=1 asid=0 '
                   b'aliases=0 retired=0 freed=0 words=0 epochs=0\nCAPTURE 0 64 0\n' + body)
         verify_handoff(record, 'shared', 1, 256)
         for old, new in [(b'indexes=2', b'indexes=516'), (b'indexes=2', b'indexes=0'),
-                         (b'drains=0', b'drains=1'),
+                         (b'drains=0', b'drains=1'), (b'resumes=514', b'resumes=516'),
                          (b'explicit=0', b'explicit=1'), (b'words=0', b'words=9'),
                          (b'1024', b'1536'), (b'marked=512', b'marked=511'),
                          (b'revoked=1 hits=514', b'revoked=2 hits=513'),
@@ -365,6 +365,30 @@ class Measurements(unittest.TestCase):
             decode('scalar 0 64000000 1100')
         with self.assertRaises(ValueError):
             decode('scalar 0 64000000 1100\nscalar 0 64000000 1200')
+
+    def test_scroll_profile_keeps_idle_separate_and_clips_gaps(self):
+        from session_scroll_profile import read_samples, report
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'trace.csv'
+            path.write_text('9000,0,0,0,1\n10000,0,ff00,0,2\n12000,0,0,1,3\n'
+                            '15000,0,0,0,4\n20000,0,ff00,0,5\n330000,0,0,0,6\n'
+                            '350000,0,ff00,0,7\n360000,0,0,0,8\n')
+            samples = read_samples(path, lambda pc: 'fn', 1)
+            page = dict(valid=True, hidden=False, origin=10,
+                        passes=[dict(start=10, frames=[310, 320]),
+                                dict(start=340, frames=[10])])
+            phases = report(page, samples, 1, pre_ms=1)
+            self.assertEqual(phases['pre_origin']['counts'], dict(U=1))
+            with self.assertRaises(ValueError):
+                report(page, samples, 1, pre_ms=2)
+            self.assertEqual(phases['before_scroll']['counts'], dict(K=1, I=1, U=1))
+            self.assertEqual(phases['before_scroll']['kernel_active_pct'], 50)
+            self.assertEqual(phases['scroll1']['in_long_gaps']['counts'], dict(K=1))
+            self.assertEqual(phases['scroll2']['counts'], dict(K=1))
+            with self.assertRaises(ValueError):
+                report(page, samples[:-1], 1)
+            with self.assertRaises(ValueError):
+                read_samples(path, lambda pc: 'fn', 2)
 
     def test_sample_clock_and_symbol_boundaries(self):
         result = dict(burst=dict(host_clock_us=[[20000, 10, 20020], [1, 10, 40000]],

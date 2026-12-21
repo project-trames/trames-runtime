@@ -11,6 +11,7 @@ use core::sync::atomic::Ordering;
 struct Stripe(Word);
 pub(super) struct Stripes([Stripe; 8]);
 impl Stripes {
+    #[cfg(any(feature = "software-execution", test))]
     pub(super) fn new() -> Self {
         Self(core::array::from_fn(|_| Stripe(Word::default())))
     }

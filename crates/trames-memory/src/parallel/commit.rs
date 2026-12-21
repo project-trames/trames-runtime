@@ -8,7 +8,6 @@ pub(super) fn prepare_frame(
     base: u64,
     root_frame: usize,
     previous: Option<&Frame>,
-    can_refault: bool,
     registry: &mut Registry,
 ) -> Option<Frame> {
     page.refresh_private_backing();
@@ -46,16 +45,6 @@ pub(super) fn prepare_frame(
         .backing
         .as_ref()
         .is_none_or(|b| !b.shared && b.private_copy);
-    // A new, joined hardware cohort can keep the fork snapshot until
-    // a real write. External pins and retained writers already received
-    // isolated child storage in try_fork_for. Do not infer COW merely from
-    // an extra descriptor reference or an unfaulted zero.
-    let fork_cow = can_refault
-        && direct_owned
-        && page.permissions.write
-        && Arc::strong_count(&page.bytes) > 1
-        && page.charge.retains_contents()
-        && page.charge.fork_pending();
     let direct = direct_owned
         || resident_backing.is_some()
         || (source.is_some()
@@ -133,17 +122,8 @@ pub(super) fn prepare_frame(
         } else {
             make()
         }
-    } else if fork_cow && page.bytes.shared().is_none() {
-        // Heap and mapped storage have no concurrent writers. Retaining
-        // the exact PageBytes also forces any original-mm mutation to COW.
-        registry.metrics.shared_frames += 1;
-        Arc::new(ConcurrentPage::from_storage(
-            Some(page.bytes.clone()),
-            None,
-            registry.code_epoch.clone(),
-        ))
     } else if direct_owned {
-        let (shared, copied) = page.physical_bytes(fork_cow, |bytes, resident_zero| {
+        let (shared, copied) = page.physical_bytes(false, |bytes, resident_zero| {
             let slot = resident_zero
                 .then(|| {
                     registry
@@ -151,17 +131,15 @@ pub(super) fn prepare_frame(
                         .and_then(|pool| pool.slot(space, base))
                 })
                 .flatten();
-            SharedPage::from_owned(bytes, slot)
+            if bytes.is_zero() {
+                Arc::new(SharedPage::new_zero(slot))
+            } else {
+                SharedPage::from_owned(bytes)
+            }
         });
         registry.metrics.cow_detach_bytes += copied;
         registry.metrics.shared_frames += 1;
-        if fork_cow {
-            Arc::new(ConcurrentPage::forked(
-                shared,
-                registry.code_epoch.clone(),
-                Some(page.charge.fork_storage().ok()?),
-            ))
-        } else if let Some(previous) = previous.filter(|f| {
+        if let Some(previous) = previous.filter(|f| {
             // A fork wrapper still identifies and pins the read-only source.
             f.target.fork().is_none()
                 && f.direct
@@ -264,8 +242,6 @@ pub(super) fn prepare_frame(
         WriteTarget::Denied(error)
     } else if let Some(backing) = page.backing.as_ref().filter(|b| b.shared) {
         WriteTarget::Shared(Arc::downgrade(&backing.object))
-    } else if fork_cow {
-        WriteTarget::Fork(Arc::downgrade(&page.bytes))
     } else {
         WriteTarget::Private
     };
@@ -336,8 +312,14 @@ impl Memory {
         {
             return None;
         }
-        let cache = self.owner.parallel_cache.as_ref()?;
-        if self.owner.layout_publication.is_none() && cache.snapshot.backings.has_layouts() {
+        let cache = self.owner.software_cache.as_ref()?;
+        if self.owner.layout_publication.is_none()
+            && self
+                .owner
+                .layout_index
+                .as_ref()
+                .is_some_and(|index| !index.is_empty())
+        {
             return None;
         }
         Some(View::new(
@@ -353,69 +335,16 @@ impl Memory {
     /// before checking the last external borrower and never keep the view
     /// across a retry. The caller must have dropped its view and stopped
     /// private execution before entering this path.
-    pub fn subscribe_joined_fault(
-        &mut self,
-        registry: &mut Registry,
-        wait: &PageWait,
-        signal: &Arc<trames_shared::IoSignal>,
-    ) -> Result<Vec<trames_shared::IoSubscription>, MemoryError> {
-        let mut subscriptions = wait.subscribe(signal);
-        if wait.mapping_request() && !wait.ready() {
-            let idle = self.subscribe_parallel_idle(signal);
-            if self.parallel_views_quiescent() {
-                drop(idle);
-                self.commit_parallel()?;
-                // Publication drains local demands before layout admission.
-                // A blocked layout will be acquired by the normal view retry.
-                drop(self.parallel_view(registry));
-            } else {
-                subscriptions.push(idle);
-            }
-        }
-        if wait.ready() {
-            signal.notify();
-        }
-        Ok(subscriptions)
-    }
-
-    /// Subscribe before checking quiescence. This covers external retained
-    /// generations as well as jobs in the current execution queue.
-    pub fn subscribe_parallel_idle(
-        &self,
-        signal: &Arc<trames_shared::IoSignal>,
-    ) -> trames_shared::IoSubscription {
-        if let Some(memory) = self.owner.shared() {
-            return memory.borrow().subscribe_parallel_idle(signal);
-        }
-        self.owner
-            .parallel_users
-            .get_or_init(Default::default)
-            .idle
-            .get_or_publish(Default::default)
-            .subscribe(signal)
-    }
-    pub fn parallel_views_quiescent(&self) -> bool {
-        self.owner.shared().map_or_else(
-            || !self.has_parallel_users(),
-            |memory| memory.borrow().parallel_views_quiescent(),
-        )
-    }
     #[inline]
     pub(crate) fn note_parallel_write(&mut self, frame: usize) {
-        if self.owner.parallel_cache.is_some() {
+        if self.owner.software_cache.is_some() {
             let page = self.owner.frames[frame].as_mut().expect("written page");
-            if !page.parallel_dirty {
+            if !page.translation_dirty {
                 page.data_revision = page.data_revision.wrapping_add(1);
-                page.parallel_dirty = true;
-                self.owner.parallel_dirty.push(frame);
+                page.translation_dirty = true;
+                self.owner.translation_dirty.push(frame);
             }
         }
-    }
-    pub(crate) fn has_parallel_users(&self) -> bool {
-        self.owner
-            .parallel_users
-            .get()
-            .is_some_and(|users| users.count.load(Ordering::Acquire) != 0)
     }
     pub(crate) fn prepare_shared_storage(
         &mut self,
@@ -426,7 +355,7 @@ impl Memory {
         // prepare_frame already handles hardware canonical ownership and true
         // fork detachment. A temporary software MMU slot here would be copied
         // into hardware RAM and its protected CPU alias immediately retired.
-        if registry.hardware {
+        if registry.fastmem {
             return;
         }
         let page = self.owner.frames[frame].as_ref().expect("mapped frame");
@@ -461,17 +390,6 @@ impl Memory {
     }
     /// Shared futexes identify the backing page, including aliases at different
     /// virtual addresses and after fork. Private/anonymous addresses use mm+VA.
-    pub fn shared_futex_key(&self, address: u64) -> Result<Option<(u64, u64, u64)>, MemoryError> {
-        let address = address & 0x00ffffffffffffff;
-        if let Some(shared) = self.owner.shared() {
-            return shared.borrow().shared_futex_key(address);
-        }
-        let page = self.page_for_access(address, 4, Access::Read)?;
-        Ok(shared_futex_page_key(page)
-            .map(|(identity, offset)| (identity, offset, address % PAGE_SIZE)))
-    }
-    /// Freeze mapping metadata while retaining coherent shared bytes. The host
-    /// must join every view user before kernel operations or backing commit.
     pub fn parallel_view(&mut self, registry: &mut Registry) -> Option<View> {
         if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().parallel_view(registry);
@@ -491,66 +409,58 @@ impl Memory {
         // those effects with the original mm for an explicit joined retry.
         if self.owner.mm.writes.load().is_some_and(|j| {
             j.retry_required()
-                || (j.pending()
-                    && self.owner.parallel_cache.is_none()
-                    && !self.has_parallel_users())
+                || (j.pending() && self.owner.software_cache.is_none() && !self.has_accessors())
         }) {
             return None;
         }
         // Standalone View users may have no session read waker. A joined
         // retry services their pending descriptors through the same path.
-        if !self.has_parallel_users() {
-            let report = self
-                .owner
-                .mm
-                .observed()
-                .filter(|r| r.has_demands())
-                .cloned();
-            if let Some(report) = report {
-                report.finish_demands(Some(self));
-            }
+        if !self.has_accessors() {
+            self.service_faults();
         }
         // Acquire before any provider read or metadata refresh. A failed
         // admission retains the original mm and lets its caller park on the
         // original backing; no page access is used to probe a native mutation.
         let publication = self.prepare_parallel_layouts()?;
-        // A CPU which can fault on COW consumes the original sparse
-        // owners directly. Eager projections are confined to execution
-        // modes which cannot resume a write at the original instruction.
+        // The software executor consumes the same explicit edit log for
+        // its own frames. Relinquish the hardware registrations before
+        // consuming edits, including removals that have no surviving slot.
+        if self.owner.providers.registered() {
+            if self.has_accessors() {
+                return None;
+            }
+            self.owner.providers = Default::default();
+        }
+        // Interpreter and JIT writes require a stable software frame.
+        // All hardware COW decisions belong to the original mm fault.
         if self.owner.fork_epoch.get() != 0
-            && self.owner.parallel_cache.as_ref().is_none_or(|cache| {
-                cache.source_fork_epoch != self.owner.fork_epoch.get()
-                    || (cache.snapshot.hardware_cow && !registry.hardware_cow)
-            })
-            && !(registry.hardware_cow
-                && self
-                    .owner
-                    .mm
-                    .observed()
-                    .is_some_and(MemoryReport::supports_reads))
+            && self
+                .owner
+                .software_cache
+                .as_ref()
+                .is_none_or(|cache| cache.source_fork_epoch != self.owner.fork_epoch.get())
         {
             self.project_fork_shares();
         }
-        if !self.has_parallel_users() && self.mapping_retirements_pending() {
+        if !self.has_accessors() && self.mapping_retirements_pending() {
             self.reclaim_unused();
         }
         // A resumed runtime can construct a new coordinator registry. Cached
         // shared pages must join that registry's alias/code domain, not silently
         // retain an earlier one while fork peers allocate duplicate snapshots.
-        if self.owner.parallel_cache.as_ref().is_some_and(|c| {
-            c.snapshot.hardware() != registry.hardware
-                || c.snapshot.hardware_cow != registry.hardware_cow
+        if self.owner.software_cache.as_ref().is_some_and(|c| {
+            c.snapshot.fastmem() != registry.fastmem
                 || c.snapshot.va_limit != self.va_limit()
                 || !Arc::ptr_eq(c.snapshot.anonymous.code_epoch(), &registry.code_epoch)
                 || c.source_fork_epoch != self.owner.fork_epoch.get()
         }) {
-            self.owner.parallel_cache = None;
+            self.owner.software_cache = None;
         }
         let backing_revision = self.backing_epoch();
-        if let Some(c) = &self.owner.parallel_cache {
+        if let Some(c) = &self.owner.software_cache {
             if c.source_revision == self.owner.revision
                 && c.source_backing_revision == backing_revision
-                && !self.owner.parallel_anonymous_dirty
+                && !self.owner.edits.sparse
             {
                 registry.metrics.cache_hits += 1;
                 return Some(View::new(
@@ -564,26 +474,26 @@ impl Memory {
         // Data-only coordinator writes reuse the immutable mapping table and
         // refresh just dirty frames. No Arc/map rebuild or full page-table walk
         // for each libc call. Executable/mapping/EOF changes take the slow path.
-        if self.owner.parallel_cache.as_ref().is_some_and(|c| {
+        if self.owner.software_cache.as_ref().is_some_and(|c| {
             c.snapshot.code_revision == self.owner.code_revision
                 && c.source_backing_revision == backing_revision
                 && c.snapshot.code_identity == self.owner.code_identity
-                && self.owner.parallel_mappings.is_empty()
-                && !self.owner.parallel_anonymous_dirty
-                && self.owner.parallel_dirty.iter().all(|&index| {
+                && self.owner.edits.explicit.is_empty()
+                && !self.owner.edits.sparse
+                && self.owner.translation_dirty.iter().all(|&index| {
                     let frame = c.snapshot.frames.get(index).expect("dirty frame");
                     !frame.direct
                         || direct_matches(self.owner.frames[index].as_ref().unwrap(), frame)
                 })
         }) {
             registry.metrics.dirty_refreshes += 1;
-            let mut cache = self.owner.parallel_cache.take().expect("checked cache");
-            let dirty = core::mem::take(&mut self.owner.parallel_dirty);
+            let mut cache = self.owner.software_cache.take().expect("checked cache");
+            let dirty = core::mem::take(&mut self.owner.translation_dirty);
             for &index in &dirty {
                 self.owner.frames[index]
                     .as_mut()
                     .expect("same mapped frame")
-                    .parallel_dirty = false;
+                    .translation_dirty = false;
             }
             for index in dirty {
                 let page = self.owner.frames[index]
@@ -606,7 +516,7 @@ impl Memory {
                 publication,
                 self.owner.vma_policy.nodes.clone(),
             );
-            self.owner.parallel_cache = Some(cache);
+            self.owner.software_cache = Some(cache);
             return Some(view);
         }
         if self
@@ -619,7 +529,7 @@ impl Memory {
             // Never retire a live writer's slot bitmap to admit a larger mapping.
             return None;
         }
-        if self.owner.parallel_cache.as_ref().is_some_and(|cache| {
+        if self.owner.software_cache.as_ref().is_some_and(|cache| {
             Arc::strong_count(&cache.snapshot) == 1
                 && Arc::strong_count(&cache.snapshot.dirty_pages) == 2
         }) {
@@ -645,37 +555,31 @@ impl Memory {
         }
         registry.metrics.full_rebuilds += 1;
         registry.metrics.full_rebuild_pages += self.owner.pages.len() as u64;
-        if let Some(cache) = &self.owner.parallel_cache {
+        if let Some(cache) = &self.owner.software_cache {
             registry.metrics.backing_invalidations +=
                 u64::from(cache.source_backing_revision != backing_revision);
             registry.metrics.code_invalidations +=
                 u64::from(cache.snapshot.code_revision != self.owner.code_revision);
         }
-        let can_refault = registry.hardware_cow
-            && self
-                .owner
-                .mm
-                .observed()
-                .is_some_and(MemoryReport::supports_reads);
         // A complete admission may replace provider or slot identities.
         // Revoke previous grants even if a later admission fails.
-        if registry.hardware || self.owner.mm.tracking_mappings() {
+        if registry.fastmem || self.owner.mm.tracking_mappings() {
             let enabled = self.owner.mm.account.native_allowed();
             // A retained reader pins the original slots. Refreshing only
             // its translation cache must not invalidate an outstanding
             // store to the very same page and journal. Mapping edits,
             // lost storage and journal replacement revoke as usual.
-            let retained = self.has_parallel_users()
-                && self.owner.parallel_cache.is_some()
-                && self.owner.parallel_mappings.is_empty()
-                && !self.owner.parallel_anonymous_dirty
+            let retained = self.has_accessors()
+                && self.owner.software_cache.is_some()
+                && self.owner.edits.explicit.is_empty()
+                && !self.owner.edits.sparse
                 && self.owner.mm.writes.with(|j| {
                     j.as_ref()
                         .is_some_and(|j| j.word_count() >= self.owner.frames.len().div_ceil(64))
                 });
             Mm::reset_root(&mut self.owner.mm, enabled, retained);
         }
-        let old = self.owner.parallel_cache.take();
+        let old = self.owner.software_cache.take();
         let mut frames = crate::slots::Sparse::new();
         let source = self.owner.pages.clone();
         let mut backings = snapshot::BackingIndex::default();
@@ -690,7 +594,6 @@ impl Memory {
                 base,
                 root_frame,
                 previous,
-                can_refault,
                 registry,
             )?;
             if let Some(backing) = &page.backing {
@@ -714,7 +617,6 @@ impl Memory {
                 .interpreter_pool()
                 .map(|pool| operands::Interpreter::new(pool, self.owner.code_identity)),
             anonymous,
-            hardware_cow: registry.hardware_cow,
             dynamic_code: dynamic_code_pages != 0 || anonymous_executable,
             dynamic_code_pages,
             external_code: self.owner.has_external_code,
@@ -724,11 +626,11 @@ impl Memory {
             code_revision: self.owner.code_revision,
             dirty_pages: self.write_set()?,
             frames,
-            users: Generation::new(self.owner.parallel_users.get_or_init(Default::default)),
+            users: Generation::new(self.owner.task_users.get_or_init(Default::default)),
         };
         snapshot.refresh_mmu_all();
         let snapshot = Arc::new(snapshot);
-        self.owner.parallel_cache = Some(SnapshotCache {
+        self.owner.software_cache = Some(SnapshotCache {
             snapshot: snapshot.clone(),
             source_revision: self.owner.revision,
             source_fork_epoch: self.owner.fork_epoch.get(),
@@ -736,13 +638,13 @@ impl Memory {
         });
         // The child's first table is now accounted by the physical heap.
         self.owner.fork_view = None;
-        self.owner.parallel_mappings.clear();
-        self.owner.parallel_anonymous_dirty = false;
-        self.owner.parallel_anonymous_changes.clear();
+        self.owner.edits.explicit.clear();
+        self.owner.edits.sparse = false;
+        self.owner.edits.ranges.clear();
         let original = &mut *self.owner;
-        for index in original.parallel_dirty.drain(..) {
+        for index in original.translation_dirty.drain(..) {
             if let Some(page) = original.frames[index].as_mut() {
-                page.parallel_dirty = false;
+                page.translation_dirty = false;
             }
         }
         Some(View::new(
@@ -757,27 +659,10 @@ impl Memory {
     /// Resident
     /// source pages already contain the writes; only legacy/custom backings copy
     /// dirty fragments through the provider's write method.
-    pub fn commit_parallel(&mut self) -> Result<(), MemoryError> {
-        self.publish_writes(false)
-    }
-    /// Publish a retired task's writes while guarded external borrows remain.
-    /// No private execution actor may run: the unsafe private-epoch admission
-    /// contract still forbids concurrent coordinate access. Do not clear this
-    /// mm's dirty-word journal until every retained generation returns; a later
-    /// borrower can write another frame while a provider is publishing this one.
-    pub fn commit_retired_parallel(&mut self) -> Result<(), MemoryError> {
-        self.publish_writes(true)?;
-        if self.parallel_views_quiescent() {
-            self.publish_writes(false)?;
-        }
-        Ok(())
-    }
-    // Projections observe the result of an original page write. They are
-    // disposable. The original mapping supplies the bytes and provider.
     pub(crate) fn observe_page_write(&mut self, root: usize, split: bool) {
         let original = &mut *self.owner;
         let Some(frame) = original
-            .parallel_cache
+            .software_cache
             .as_ref()
             .and_then(|c| c.snapshot.frames.get(root))
         else {
@@ -792,36 +677,24 @@ impl Memory {
                     .as_ref()
                     .is_some_and(|b| !b.shared && b.private_copy))
         {
-            original.parallel_mappings.insert(frame.base);
+            original.edits.explicit.insert(frame.base);
         }
         frame.refresh_content_metadata(page);
     }
     pub(crate) fn observe_join(&mut self) {
         let original = &mut *self.owner;
-        if let Some(cache) = &mut original.parallel_cache {
+        if let Some(cache) = &mut original.software_cache {
             // Preserve the backing epoch so a peer still invalidates stale
             // private file translations. Layout/code edits require a refresh.
             cache.source_revision = if cache.snapshot.code_revision != original.code_revision
-                || !original.parallel_mappings.is_empty()
-                || original.parallel_anonymous_dirty
-                || !original.parallel_dirty.is_empty()
+                || !original.edits.explicit.is_empty()
+                || original.edits.sparse
+                || !original.translation_dirty.is_empty()
             {
                 original.revision.wrapping_sub(1)
             } else {
                 original.revision
             };
-        }
-    }
-    pub(crate) fn release_layout_publication(&mut self) {
-        if !self.has_parallel_users()
-            && self
-                .owner
-                .layout_publication
-                .as_ref()
-                .is_some_and(|p| p.pending())
-        {
-            self.owner.layout_publication = None;
-            self.owner.layout_cold_revision = None;
         }
     }
 }

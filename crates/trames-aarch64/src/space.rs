@@ -11,7 +11,6 @@ use std::sync::{
 };
 
 use trames_memory::{
-    parallel::{Registry, View},
     ExecutionState, HardwareStorage, HardwareWriteFrame, HardwareWrites, Memory, MemoryError, Mm,
     TlbDomain, TlbInterrupt,
 };
@@ -62,8 +61,7 @@ impl<V: Transport> SharedSpace<V> {
     pub fn version(&self) -> u64 {
         self.version.load(Relaxed)
     }
-    pub fn prepare(memory: &mut Memory, registry: &mut Registry) -> Result<(), MemoryError> {
-        registry.use_hardware();
+    pub fn prepare(memory: &mut Memory) -> Result<(), MemoryError> {
         memory.prepare_hardware()?;
         let space = memory.get_or_init_execution_state(|| {
             let vm = V::shared_vm().map_err(|_| MemoryError::BackingIo(5))?;
@@ -83,11 +81,9 @@ impl<V: Transport> SharedSpace<V> {
                 metrics: Default::default(),
             }))
         })?;
-        if let Some(mut view) = memory.parallel_view(registry) {
-            view.enable_hardware();
-            view.with_mapping_read(|view| space.ensure_prepared(view))
-                .map_err(|_| MemoryError::BackingIo(5))?;
-        }
+        memory
+            .with_mm(|mm| space.ensure_prepared(mm))
+            .map_err(|_| MemoryError::BackingIo(5))?;
         Ok(())
     }
     pub fn check(&self) -> Result<(), V::Error> {
@@ -108,18 +104,19 @@ impl<V: Transport> SharedSpace<V> {
             && self.publication[1].load(Relaxed) == publication.1
             && self.ranges_enabled.load(Relaxed) == mm.hardware_ranges_enabled()
     }
-    pub fn ensure_prepared(&self, memory: &View) -> Result<(), V::Error> {
+    pub fn ensure_prepared(&self, mm: &Mm) -> Result<(), V::Error> {
         self.check()?;
-        if self.current(memory.mm()) {
+        if self.current(mm) {
             return Ok(());
         }
+        let memory = &mm.hosted_root();
         let _prepare = self.prepared.lock();
-        if self.current(memory.mm()) {
+        if self.current(mm) {
             return Ok(());
         }
         let finish_sample = V::begin_sync();
         let since = self.version();
-        let refresh = memory.mm().hardware_table_refresh(
+        let refresh = mm.hardware_table_refresh(
             self,
             since,
             self.publication[0].load(Relaxed),
@@ -163,13 +160,12 @@ impl<V: Transport> SharedSpace<V> {
         // preentry barriers for dormant roots as well; only hardware walker
         // acknowledgement authorizes BBM make and physical/control retirement.
         self.complete(self.tables.generation())?;
-        let publication = memory.mm().hardware_publication().identity();
+        let publication = mm.hardware_publication().identity();
         self.publication[0].store(publication.0, Relaxed);
         self.publication[1].store(publication.1, Relaxed);
         self.ranges_enabled
-            .store(memory.mm().hardware_ranges_enabled(), Relaxed);
-        self.version
-            .store(memory.mm().hardware_generation(), Release);
+            .store(mm.hardware_ranges_enabled(), Relaxed);
+        self.version.store(mm.hardware_generation(), Release);
         finish_sample();
         Ok(())
     }

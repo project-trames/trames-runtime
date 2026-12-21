@@ -2,7 +2,7 @@
 //! Anonymous access to the original mm. Only software users need frame rows.
 //! Splits and merges do not duplicate the cache or create another range tree.
 use super::*;
-use crate::anonymous::{spans, Mappings, Physical, Range, Resident, Shards};
+use crate::anonymous::{Mappings, Physical, Range, Resident, Shards};
 use trames_shared::{intervals::Index as Table, state::Catalog};
 
 fn shard(base: u64) -> usize {
@@ -45,7 +45,6 @@ impl Anonymous {
     pub(super) fn replace_live(
         &self,
         current: &mut crate::anonymous::Anonymous,
-        mm: &Mm,
         changes: &[core::ops::Range<u64>],
         preserve_frames: bool,
     ) -> Vec<mapping::Owner> {
@@ -79,7 +78,6 @@ impl Anonymous {
                 }
             }
         }
-        current.publish(&self.mappings, mm);
         retired
     }
 }
@@ -188,39 +186,6 @@ impl Snapshot {
     }
 }
 impl Anonymous {
-    pub(super) fn hardware_block_range(
-        &self,
-        base: u64,
-        len: usize,
-    ) -> Option<Arc<dyn crate::HardwareRange>> {
-        let r = self.range(base)?;
-        if r.template.page.backing.is_some()
-            || base.checked_add(len as u64)? > r.end
-            || r.template.page.permissions != Permissions::RW
-        {
-            return None;
-        }
-        r.template.store.hardware_block_range(base, len)
-    }
-    pub(super) fn export_range(
-        &self,
-        base: u64,
-        len: usize,
-        access: Access,
-        allocate: impl FnOnce() -> Result<Arc<dyn crate::HardwareRange>, MemoryError>,
-    ) -> Result<Option<Arc<dyn crate::HardwareRange>>, MemoryError> {
-        let Some(r) = self.range(base) else {
-            return Ok(None);
-        };
-        if r.template.page.backing.is_some()
-            || base.checked_add(len as u64).is_none_or(|end| end > r.end)
-            || r.template.page.permissions != Permissions::RW
-            || access == Access::Execute
-        {
-            return Ok(None);
-        }
-        r.template.store.export_range(base, len, allocate)
-    }
     // The current Snapshot is unique before removing Frames. Cold/full rebuilds
     // create fresh frame caches, so other View generations never hold these
     // Frame addresses (only the separate canonical byte stores are shared).
@@ -270,13 +235,6 @@ impl Anonymous {
     fn range(&self, address: u64) -> Option<Range> {
         self.mappings.lookup(address)
     }
-    pub(super) fn next_mapped_range(&self, start: u64, end: u64) -> Option<core::ops::Range<u64>> {
-        let roots = self.mappings.read();
-        let next = spans(&roots.ranges, start, end)
-            .next()
-            .map(|(base, r)| base.max(start)..r.end.min(end));
-        next
-    }
     pub(super) fn retained(&self, mm: &Mm, address: u64) -> Option<Physical> {
         let _scope = mm.admission.enter()?;
         Physical::existing(address, &self.range(address)?)
@@ -296,57 +254,6 @@ impl Anonymous {
         Ok(())
     }
 
-    /// Visit one direction with one lookup per span. Keep the immutable
-    /// source handles across callbacks, never the publication lock. Stop on
-    /// an intervening edit before supplying any further page.
-    pub(super) fn retained_neighbors(
-        &self,
-        mm: &Mm,
-        mut start: u64,
-        mut end: u64,
-        back: bool,
-        permissions: Permissions,
-        visit: &mut impl FnMut(u64, Physical) -> bool,
-    ) -> bool {
-        while start < end {
-            let address = if back { end - PAGE_SIZE } else { start };
-            let ranges = self.mappings.read().ranges.clone();
-            let Some((base, range)) = crate::anonymous::covering(&ranges, address) else {
-                return false;
-            };
-            if range.template.page.permissions != permissions {
-                return false;
-            }
-            let lo = start.max(base);
-            let hi = end.min(range.end);
-            let mut at = if back { hi } else { lo };
-            while if back { at > lo } else { at < hi } {
-                let address = if back { at - PAGE_SIZE } else { at };
-                let page = {
-                    let Some(_scope) = mm.admission.enter() else {
-                        return false;
-                    };
-                    if !self.mappings.read().ranges.shares_root(&ranges) {
-                        return false;
-                    }
-                    let Some(page) = Physical::existing(address, range) else {
-                        return false;
-                    };
-                    page
-                };
-                if !visit(address, page) {
-                    return false;
-                }
-                at = if back { address } else { address + PAGE_SIZE };
-            }
-            if back {
-                end = lo;
-            } else {
-                start = hi;
-            }
-        }
-        true
-    }
     #[cfg(test)]
     pub(super) fn cached(&self, address: u64) -> Option<Arc<Frame>> {
         self.pages
@@ -650,10 +557,10 @@ mod tests {
         assert_eq!(software.pending_frames.inspect(Table::len), 1);
         drop(a);
         drop(b);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         memory.unmap(base, 256 * PAGE_SIZE).unwrap();
         memory.reclaim_unused();
-        if let Some(cache) = &memory.owner.parallel_cache {
+        if let Some(cache) = &memory.owner.software_cache {
             assert!(cache
                 .snapshot
                 .interpreter
@@ -675,7 +582,7 @@ mod tests {
             view.write_array(base + offset * PAGE_SIZE, [7]).unwrap();
         }
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         memory.unmap(base + 64 * PAGE_SIZE, PAGE_SIZE).unwrap();
         let view = memory.parallel_view(&mut registry).unwrap();
         let anonymous = &view.snapshot.anonymous;

@@ -244,7 +244,7 @@ def paired(rows, rounds, order):
     return summary
 
 
-def profile(kernel, trace, result, nm, cpus):
+def text_lookup(kernel, nm):
     # Resolve kernel text with the exact unstripped ELF. Skip alignment
     # gaps; attributing them to the preceding function biases the counts.
     symbols = {}
@@ -264,6 +264,11 @@ def profile(kernel, trace, result, nm, cpus):
         size, name = symbols[base]
         return name if base <= pc < base + size else '[unknown]'
 
+    return lookup
+
+
+def profile(kernel, trace, result, nm, cpus):
+    lookup = text_lookup(kernel, nm)
     burst = result['burst']
     before, elapsed, after = min(burst['host_clock_us'], key=lambda b: b[2] - b[0])
     if after < before or elapsed < burst['finish']:

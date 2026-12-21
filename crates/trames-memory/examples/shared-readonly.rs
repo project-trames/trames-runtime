@@ -56,7 +56,7 @@ fn sample(workers: usize, admitted: bool, kind: &'static str, count: usize) -> (
         .map(|j| j.join().unwrap())
         .fold(0u64, u64::wrapping_add);
     let seconds = began.elapsed().as_secs_f64();
-    source.commit_parallel().unwrap();
+    source.publish_joined().unwrap();
     (seconds, checksum)
 }
 fn work(view: &mut View, rank: usize, kind: &str, count: usize) -> u64 {

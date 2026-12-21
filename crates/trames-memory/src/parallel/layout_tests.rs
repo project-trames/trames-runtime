@@ -76,7 +76,7 @@ fn writeback_capture_retains_original_shared_backings_across_unmap_and_replaceme
         .unwrap();
     assert_eq!(original.syncs.load(Ordering::Relaxed), 0);
     drop(view);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     memory.unmap(0x1000, 3 * PAGE_SIZE).unwrap();
     replacement.map(&mut memory, 0x1000, true);
     work.run().unwrap();
@@ -132,7 +132,7 @@ fn layout_waits_for_commit_and_every_retained_view_generation() {
     let mut registry = Registry::default();
     let mut old = memory.parallel_view(&mut registry).unwrap();
     old.write_array(0x1000, [7]).unwrap();
-    memory.commit_retired_parallel().unwrap();
+    memory.publish_retiring().unwrap();
     let mut newer = memory.parallel_view(&mut registry).unwrap();
     let retained = newer.clone();
     let writer = file.layout.write();
@@ -144,7 +144,7 @@ fn layout_waits_for_commit_and_every_retained_view_generation() {
     old.write_array(0x1001, [8]).unwrap();
     newer.write_array(0x1002, [9]).unwrap();
     drop((old, newer));
-    memory.commit_retired_parallel().unwrap();
+    memory.publish_retiring().unwrap();
     assert!(
         !writer.ready(),
         "retained external generation still owns bytes"
@@ -154,7 +154,7 @@ fn layout_waits_for_commit_and_every_retained_view_generation() {
         !writer.ready(),
         "last View return does not replace final mm commit"
     );
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     let exclusive = writer.try_enter().ok().unwrap();
     assert_eq!(&file.bytes.lock().unwrap()[..3], &[7, 8, 9]);
     assert!(memory.parallel_view(&mut registry).is_none());
@@ -171,7 +171,7 @@ fn cold_aliases_forks_and_private_file_views_cannot_publish_during_mutation() {
         file.map(&mut original, 0x1000, shared);
         let mut registry = Registry::default();
         drop(original.parallel_view(&mut registry).unwrap());
-        original.commit_parallel().unwrap();
+        original.publish_joined().unwrap();
         let mut child = original.try_fork().unwrap();
         let mut cold = Memory::default();
         file.map(&mut cold, 0x8000, shared);
@@ -180,7 +180,7 @@ fn cold_aliases_forks_and_private_file_views_cannot_publish_during_mutation() {
         let writer = file.layout.write();
         assert_eq!(file.layout.readers().len(), 1);
         assert!(file.layout.readers()[0].same_resource(&original.memory_report()));
-        original.commit_parallel().unwrap();
+        original.publish_joined().unwrap();
         let exclusive = writer.try_enter().ok().unwrap();
         let reads = file.reads.load(Ordering::Relaxed);
         for memory in [&mut original, &mut child, &mut cold] {
@@ -209,16 +209,16 @@ fn incremental_unmap_and_replacement_update_backing_admission_membership() {
     first.map(&mut memory, 0x2000, true);
     let mut registry = Registry::default();
     drop(memory.parallel_view(&mut registry).unwrap());
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     memory.unmap(0x1000, PAGE_SIZE).unwrap();
     second.map(&mut memory, 0x1000, true);
     drop(memory.parallel_view(&mut registry).unwrap());
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert_eq!(first.layout.readers().len(), 1);
     assert_eq!(second.layout.readers().len(), 1);
     memory.unmap(0x2000, PAGE_SIZE).unwrap();
     drop(memory.parallel_view(&mut registry).unwrap());
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert!(first.layout.write().ready(), "last alias was unmapped");
     assert!(
         !second.layout.write().ready(),

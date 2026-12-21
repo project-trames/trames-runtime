@@ -14,7 +14,7 @@ cache-stats = ["trames-memory/interpreter-stats"]
 trames-shared = { path = "../trames-shared" }
 trames-engine = { path = "../trames-engine" }
 trames-execution = { path = "../trames-execution" }
-trames-memory = { path = "../trames-memory" }
+trames-memory = { path = "../trames-memory", features = ["software-execution"] }
 trames-compute = { package = "trames-host-compute", path = "../trames-host-compute" }
 
 [lints]

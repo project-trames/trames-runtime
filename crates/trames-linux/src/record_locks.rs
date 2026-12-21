@@ -199,7 +199,7 @@ mod tests {
                         .invoke_file(25, [fd as u64, command, 0x1000, 0, 0, 0], &mut view)
                         .unwrap();
                     drop(view);
-                    m.commit_parallel().unwrap();
+                    m.publish_joined().unwrap();
                     result
                 } else {
                     owner_call(&linux, &mut m, fd, command, 0x1000)

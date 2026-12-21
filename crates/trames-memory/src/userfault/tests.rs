@@ -105,7 +105,7 @@ fn original_hardware_read_and_userfault_wait_observe_fill_unregister_and_close()
     assert!(second.wait.ready() && !last.wait.ready());
     drop(file);
     assert!(last.wait.ready());
-    assert!(memory.owner.parallel_cache.is_none());
+    assert!(memory.owner.software_cache.is_none());
 }
 
 #[test]
@@ -478,12 +478,12 @@ fn probe_keeps_existing_translations_and_only_registration_introduces_waits() {
         let mut m = memory();
         let mut registry = parallel::Registry::default();
         if hardware {
-            registry.use_hardware();
+            registry.use_fastmem();
         }
         let view = m.parallel_view(&mut registry).unwrap();
         let file = m.userfaultfd(false);
         file.initialize().unwrap();
-        assert!(m.owner.parallel_cache.is_some());
+        assert!(m.owner.software_cache.is_some());
         assert!(!view.userfaults_active());
         assert!(!view.async_faults_possible());
         assert_eq!(view.read_array::<1>(0x10000), Ok([0]));
@@ -553,7 +553,7 @@ fn original_root_waits_without_instantiating_storage_and_never_resumes_into_an_o
         }
     );
     assert_eq!(m.resident_bytes(), 0);
-    assert!(m.owner.mmu.is_none() && m.owner.parallel_cache.is_none());
+    assert!(m.owner.mmu.is_none() && m.owner.software_cache.is_none());
 }
 #[test]
 fn missing_registration_precedes_sparse_storage_and_follows_vma_permissions() {
@@ -576,11 +576,11 @@ fn missing_registration_precedes_sparse_storage_and_follows_vma_permissions() {
         assert!(store.lookup(base).is_none());
         let mut registry = parallel::Registry::default();
         if hardware {
-            registry.use_hardware();
+            registry.use_fastmem();
         }
         let mut view = m.parallel_view(&mut registry).unwrap();
         let (denied, missing) = if hardware {
-            view.enable_hardware();
+            view.enable_fastmem();
             let fault = |access| {
                 // SAFETY: the sole hardware actor. Both faults must resolve
                 // before a physical allocation or byte alias is attempted.

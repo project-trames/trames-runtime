@@ -374,13 +374,11 @@ mod tests {
         let base = 1 << 32;
         let mut parent = Memory::unprojected(1 << 26);
         parent.map(base, 1 << 30, Permissions::RW).unwrap();
-        let mut registry = parallel::Registry::default();
-        registry.use_hardware();
-        let mut view = parent.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+
+        let mut view = parent.task_memory().unwrap();
         view.write_array(base, [11]).unwrap();
         drop(view);
-        parent.commit_parallel().unwrap();
+        parent.publish_joined().unwrap();
         let child = parent.try_fork().unwrap();
         parent.protect(base, PAGE_SIZE, Permissions::R).unwrap();
         for mm in [&parent, &child] {

@@ -32,9 +32,9 @@ impl Memory {
         if self.owner.mm.state.is_some()
             || self
                 .owner
-                .parallel_cache
+                .software_cache
                 .as_ref()
-                .is_some_and(|cache| cache.hardware())
+                .is_some_and(|cache| cache.fastmem())
         {
             return Ok(());
         }
@@ -372,14 +372,14 @@ mod tests {
             "retained actor must keep old admission"
         );
         assert_eq!(
-            Arc::as_ptr(&memory.owner.parallel_cache.as_ref().unwrap().snapshot),
+            Arc::as_ptr(&memory.owner.software_cache.as_ref().unwrap().snapshot),
             identity
         );
         drop(old);
         memory.prepare_interpreter_mappings().unwrap();
         assert!(memory.owner.mm.state.as_ref().unwrap().software_mappings());
         assert_eq!(
-            Arc::as_ptr(&memory.owner.parallel_cache.as_ref().unwrap().snapshot),
+            Arc::as_ptr(&memory.owner.software_cache.as_ref().unwrap().snapshot),
             identity
         );
         let view = memory.parallel_view(&mut Registry::default()).unwrap();
@@ -395,7 +395,7 @@ mod tests {
         memory.prepare_interpreter_mappings().unwrap();
         let mut issuer = memory.parallel_view(&mut Registry::default()).unwrap();
         let mut reader = issuer.clone();
-        assert!(!issuer.snapshot.hardware());
+        assert!(!issuer.snapshot.fastmem());
         reader.read_array::<8>(base).unwrap();
         let mut parked: Vec<_> = (0..20).map(|_| issuer.clone()).collect();
         for view in &mut parked {

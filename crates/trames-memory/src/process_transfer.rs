@@ -179,7 +179,7 @@ impl Memory {
                 let len = (data.len() - done).min((PAGE_SIZE - at % PAGE_SIZE) as usize);
                 let offset = (at % PAGE_SIZE) as usize;
                 if write {
-                    self.prepare_mmu_write(at, len)?;
+                    self.prepare_kernel_write(at, len)?;
                     let entry = self
                         .translation(at & !(PAGE_SIZE - 1))
                         .expect("retained mapping");
@@ -191,6 +191,7 @@ impl Memory {
                     if executable {
                         page.instruction_revision = revision;
                     }
+                    #[cfg(any(feature = "software-execution", test))]
                     self.note_parallel_write(entry.frame);
                     self.owner.revision = self.owner.revision.wrapping_add(1);
                     if executable {

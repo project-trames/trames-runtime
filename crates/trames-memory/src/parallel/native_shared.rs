@@ -16,7 +16,7 @@ fn regions(offset: usize, len: usize) -> u64 {
 
 impl View {
     pub(super) fn shared_native_available(&self) -> bool {
-        !self.hardware_mode
+        !self.fastmem
             && !self.mm().account.pressure_possible()
             && !crate::CgroupMemoryTarget::active()
             && !self.userfaults_active()

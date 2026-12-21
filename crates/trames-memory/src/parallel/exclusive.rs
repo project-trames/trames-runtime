@@ -112,7 +112,7 @@ fn private_cpu_native_and_exclusives_skip_locks_and_publish_on_handoff() {
     .unwrap();
     assert_eq!(locks(&view), before);
     drop(view);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert_eq!(memory.read_array::<8>(0x40000).unwrap(), [3; 8]);
     assert_eq!(memory.read_array::<8>(0x40010).unwrap(), [4; 8]);
     assert_eq!(memory.read_array::<8>(0x45000).unwrap(), [93; 8]);
@@ -203,8 +203,8 @@ fn shared_backings_remain_atomic_across_private_vm_epochs() {
     for join in joins {
         join.join().unwrap();
     }
-    parent.commit_parallel().unwrap();
-    child.commit_parallel().unwrap();
+    parent.publish_joined().unwrap();
+    child.publish_joined().unwrap();
     assert_eq!(parent.read_u64(0x50000).unwrap(), 2000);
     assert_eq!(parent.read_u64(0x40000).unwrap(), 1);
     assert_eq!(child.read_u64(0x40000).unwrap(), 2);
@@ -296,7 +296,7 @@ fn native_unwind_ends_private_borrows_and_keeps_dirty_and_monitor_effects() {
         .unwrap());
     assert_eq!(view.read_array::<8>(0x40000).unwrap(), [19; 8]);
     drop(view);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert_eq!(memory.read_array::<8>(0x40000).unwrap(), [19; 8]);
 }
 
@@ -368,7 +368,7 @@ fn raw_bulk_merges_real_mapping_runs_and_preserves_overlapping_moves() {
     assert!(output.iter().all(|&x| x == 0x53));
     assert_eq!(locks(&view), before);
     drop(view);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert_eq!(memory.read_array::<3>(0x40000).unwrap(), [0; 3]);
 }
 
@@ -391,7 +391,7 @@ fn fresh_zero_snapshots_are_private_without_publishing_mutable_bytes_to_the_root
         .unwrap();
     assert_eq!(locks(&view), before);
     drop(view);
-    child.commit_parallel().unwrap();
+    child.publish_joined().unwrap();
     assert_eq!(parent.read_array::<8>(0x40000).unwrap(), [0; 8]);
     assert_eq!(child.read_array::<8>(0x40000).unwrap(), [0x5a; 8]);
 }
@@ -419,7 +419,7 @@ fn lazy_private_pages_skip_region_locks_until_a_pin_or_peer_requires_them() {
         before
     );
     drop(view);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     let pin = memory.pin_rw(0x40000, 8).unwrap();
     let mut view = memory.parallel_view(&mut registry).unwrap();
     admit(&mut view);
@@ -446,7 +446,7 @@ fn lazy_private_admission_preserves_fork_isolation() {
     admit(&mut view);
     view.write_array(0x40000, [7; 8]).unwrap();
     drop(view);
-    parent.commit_parallel().unwrap();
+    parent.publish_joined().unwrap();
     let mut child = parent.clone();
     for (index, memory) in [&mut parent, &mut child].into_iter().enumerate() {
         let mut view = memory.parallel_view(&mut registry).unwrap();
@@ -454,7 +454,7 @@ fn lazy_private_admission_preserves_fork_isolation() {
         assert_eq!(view.read_array::<8>(0x40000).unwrap(), [7; 8]);
         view.write_array(0x41000, [index as u8 + 1; 8]).unwrap();
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
     }
     assert_eq!(parent.read_array::<8>(0x41000).unwrap(), [1; 8]);
     assert_eq!(child.read_array::<8>(0x41000).unwrap(), [2; 8]);
@@ -699,5 +699,5 @@ fn lazy_anonymous_raw_runs_coalesce_without_a_native_code_requirement() {
         );
     }
     drop(v);
-    m.commit_parallel().unwrap();
+    m.publish_joined().unwrap();
 }

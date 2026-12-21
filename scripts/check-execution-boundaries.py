@@ -61,6 +61,30 @@ for name in ['trames-net', 'trames-kernel']:
 if 'trames-kernel-net' in ids:
     assert closure('trames-kernel-net') == {'trames-kernel-net'}
 members = {names[i] for i in metadata['workspace_members']}
+# Resolve one package and one target at a time. The workspace has mixed
+# binaries and dev-dependencies intentionally enable the software executor.
+def check_memory_features(package, target, *, amd64=False, software=False):
+    if package not in members:
+        return
+    args = ['cargo', 'tree', '--locked', '-p', package, '--target', target,
+            '-e', 'features,no-dev', '--prefix', 'none', '--format', '{p} {f}']
+    if amd64:
+        args.extend(['--features', 'guest-amd64'])
+    rows = subprocess.check_output(args, text=True).splitlines()
+    selected = [row for row in rows if row.startswith('trames-memory v')]
+    assert selected, (package, target, 'missing common memory dependency')
+    active = any('software-execution' in row for row in selected)
+    assert active == software, (package, target, selected)
+
+check_memory_features('trames-session', 'aarch64-unknown-none-softfloat')
+check_memory_features('trames-session', 'x86_64-unknown-none', amd64=True)
+for target in ['aarch64-unknown-linux-gnu', 'x86_64-unknown-linux-gnu']:
+    check_memory_features('trames-kvm', target, amd64=target.startswith('x86_64-'))
+check_memory_features('trames-hvf', 'aarch64-apple-darwin')
+check_memory_features('trames-whpx', 'x86_64-pc-windows-msvc')
+for package in ['trames-interpreter', 'trames-jit-v2']:
+    check_memory_features(package, 'aarch64-unknown-linux-gnu', software=True)
+
 common = {'trames-platform', 'trames-engine', 'trames-session', 'trames-native', 'trames-accel', 'trames-vulkan', 'trames-video', 'trames-audio', 'trames-graphics', 'trames-execution', 'trames-kernel', 'trames-kernel-files', 'trames-kernel-net', 'trames-memory', 'trames-elf', 'trames-linux', 'trames-vfs', 'trames-net', 'trames-distro', 'trames-bridge', 'trames-shared', 'trames-wayland', 'trames-control', 'trames-host'}
 if 'trames-core' in members:
     assert not members & common

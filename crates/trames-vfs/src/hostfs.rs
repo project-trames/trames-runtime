@@ -1717,7 +1717,7 @@ mod tests {
         }
         assert_eq!(view.read_array::<1>(0x400000), Ok([7]));
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         // COW is still per page, not per change domain or alias.
         memory.write(0x17000, b"COW!").unwrap();
         assert_eq!(memory.read_array::<4>(0x400000), Ok([7; 4]));

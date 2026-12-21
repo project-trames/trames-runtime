@@ -168,8 +168,10 @@ static void report_memory(const uint64_t *h, size_t size) {
                (unsigned long long)h[113], (unsigned long long)h[114], (unsigned long long)h[115]);
     if (h[112] == UINT64_C(0x5452414d50554231)) {
         printf("PUBLICATION explicit=%llu\n", (unsigned long long)h[113]);
-        printf("ADMISSION indexes=%llu drains=%llu\n",
-               (unsigned long long)h[114], (unsigned long long)h[115]);
+        printf("ADMISSION indexes=%llu drains=%llu resumes=%llu\n",
+               (unsigned long long)h[114], (unsigned long long)h[115], (unsigned long long)h[77]);
+        printf("UACCESS from_user=%llu to_user=%llu\n",
+               (unsigned long long)h[78], (unsigned long long)h[79]);
     }
     if (h[116] == UINT64_C(0x5452414d544c4231))
         printf("TLB first=%llu switches=%llu revoked=%llu hits=%llu detach=%llu "

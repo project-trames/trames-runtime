@@ -543,18 +543,17 @@ fn data_page_stores_fault_in_cpu_native_worker_and_hardware_paths_and_fork_exclu
     assert_eq!(m.read_array::<1>(data), Ok([0])); // prime read translation
     assert_eq!(m.write_array(data, [1]), Err(MemoryError::Bus(data)));
     assert!(matches!(m.with_write_chunk(data, 1, |_| ()), Err(MemoryError::Bus(a)) if a == data));
-    let mut view = m
-        .parallel_view(&mut trames_memory::parallel::Registry::default())
-        .unwrap();
+    let mut view = m.task_memory().unwrap();
     view.read_array::<1>(data).unwrap();
     assert_eq!(view.write_array(data, [1]), Err(MemoryError::Bus(data)));
-    view.enable_hardware();
-    let info = view.hardware_page_info(data).unwrap();
+    let info = view.mm().hosted_root().page_info(data).unwrap();
     assert_eq!(info.permissions, Permissions::RW);
     assert!(!info.writable);
-    assert!(matches!(view.hardware_write_frame(data), Err(MemoryError::Bus(a)) if a == data));
+    assert!(
+        matches!(view.mm().hosted_root().hardware_write_frame(data), Err(MemoryError::Bus(a)) if a == data)
+    );
     drop(view);
-    m.commit_parallel().unwrap();
+    m.publish_joined().unwrap();
     m.write_array(MAP + 1032, [0u8; 8]).unwrap();
     let child = m.try_fork().unwrap();
     assert!(matches!(child.read_array::<1>(data), Err(MemoryError::Unmapped(a)) if a == data));

@@ -37,7 +37,7 @@ impl SharedPages {
 
 impl Registry {
     pub(super) fn interpreter_pool(&self) -> Option<&mmu::Pool> {
-        (!self.hardware).then(|| self.shared.0.interpreter.get_or_publish(Default::default))
+        (!self.fastmem).then(|| self.shared.0.interpreter.get_or_publish(Default::default))
     }
 
     /// New preparation cursor over the original session's frame, code and
@@ -45,8 +45,7 @@ impl Registry {
     /// not create a second memory/alias domain or retain any Memory root.
     pub fn share(&self) -> Self {
         Self {
-            hardware: self.hardware,
-            hardware_cow: self.hardware_cow,
+            fastmem: self.fastmem,
             shared: self.shared.clone(),
             code_epoch: self.code_epoch.clone(),
             metrics: Metrics::default(),
@@ -122,14 +121,14 @@ mod tests {
         let mut other = cursor.share();
         let before = memory
             .owner
-            .parallel_cache
+            .software_cache
             .as_ref()
             .unwrap()
             .source_backing_revision;
         let resumed = memory.parallel_view(&mut other).unwrap();
         let after = memory
             .owner
-            .parallel_cache
+            .software_cache
             .as_ref()
             .unwrap()
             .source_backing_revision;

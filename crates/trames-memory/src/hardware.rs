@@ -17,8 +17,8 @@ pub struct HardwareAdmission {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum HardwareActors {
     Unverified,
-    One,
-    Multiple,
+    #[cfg(any(test, target_os = "none"))]
+    Verified,
 }
 
 /// Per-task stack policy and the hardware execution epoch. This borrows
@@ -42,7 +42,142 @@ impl<'a> HardwareFault<'a> {
     }
 }
 
+#[cfg(not(target_os = "none"))]
+impl HardwareFault<'_> {
+    // A fault can reach this point only after the original charge admitted a
+    // private write. Never turn a provider wait, EOF or protection fault into
+    // a retry. Revalidate the mapping and charge after releasing its shard.
+    pub(super) fn complete_hosted_fork(
+        &self,
+        fault: &crate::PageFault,
+        sole: impl FnOnce() -> bool,
+        allocate: impl FnOnce(&[u8]) -> Result<Arc<dyn HardwareStorage>, MemoryError>,
+    ) -> Result<bool, MemoryError> {
+        use crate::anonymous::{FaultPage, PhysicalSource};
+        let crate::page_fault::Demand::Fork(identity) = &fault.wait.mapping else {
+            return Ok(false);
+        };
+        let mm = self.mm();
+        let Some(state) = mm
+            .state
+            .as_ref()
+            .filter(|s| s.concurrent_mappings() && !s.software_mappings())
+        else {
+            return Ok(false);
+        };
+        if mm.userfaults_active() {
+            return Ok(false);
+        }
+        let address = fault.address;
+        let root = mm.hosted_root();
+        let mut page = match root.fault_page(address, Some(Access::Write))? {
+            Some(FaultPage::Sparse(page)) => page,
+            Some(FaultPage::Explicit(slot, index)) => {
+                let Some(PhysicalSource::Ready(page)) =
+                    index.resolve_slot(mm, slot, address, None)?
+                else {
+                    return Ok(false);
+                };
+                page
+            }
+            None => return Ok(false),
+        };
+        if !page.permissions.write
+            || page.permissions.execute
+            || !core::ptr::addr_eq(Arc::as_ptr(page.charge()), identity.as_ptr())
+            || !page.charge().write_ready()
+        {
+            return Ok(false);
+        }
+        let mut generation = 0;
+        let result = root
+            .try_exclusive(|| {
+                if !sole() {
+                    return Ok(false);
+                }
+                if !page.fork_shared && !page.awaiting_fork() && !page.borrowed_file() {
+                    return Ok(page.writable());
+                }
+                // A native extent is no longer eligible for block installation
+                // after fork. Only split its already materialized subpage.
+                if page.fork_shared
+                    && page.slot() == usize::MAX
+                    && !page.can_split
+                    && root
+                        .hardware_block_range(page.base & !(HARDWARE_MAPPING_CHUNK_SIZE - 1))
+                        .is_some()
+                {
+                    return Ok(false);
+                }
+                let revoke = state.invalidate_mappings(core::slice::from_ref(
+                    &(page.base..page.base + PAGE_SIZE),
+                ))?;
+                generation = revoke.generation;
+                if revoke.wait.is_some() {
+                    return Ok(false);
+                }
+                if page.borrowed_file() {
+                    page.split_file(mm)?;
+                } else if page.fork_shared && page.charge().exported_origin(&page.bytes) {
+                    // A previous read retained its immutable allocation.
+                    // Keep that export untouched, even on allocation failure.
+                    let owner = allocate(&page.bytes.snapshot())?;
+                    let candidate = crate::fork::try_arc(SharedPage::from_hardware(owner))?;
+                    return Ok(page
+                        .charge()
+                        .adopt_origin(mm, page.slot(), Some(&page.bytes), candidate)?
+                        .is_some());
+                } else if page.fork_shared {
+                    root.copy_private(
+                        &mut page,
+                        address,
+                        |source| {
+                            let storage = allocate(source)?;
+                            let bytes = crate::fork::try_arc(SharedPage::from_hardware(storage))?;
+                            Ok(((), bytes))
+                        },
+                        |_| {},
+                    )?;
+                } else {
+                    page.charge()
+                        .fork_storage()?
+                        .get_or_publish(|| page.bytes.clone());
+                }
+                Ok(page.writable())
+            })
+            .unwrap_or(Ok(false));
+        drop(root);
+        // Even allocation failure after withdrawal owes a TLB barrier.
+        if generation != 0 {
+            state.complete_mapping_edit(generation)?;
+        }
+        if matches!(result, Ok(true)) {
+            fault.wait.finish();
+        }
+        result
+    }
+}
+
 impl Charge {
+    pub(super) fn adopt_origin(
+        &self,
+        mm: &Mm,
+        slot: usize,
+        previous: Option<&Arc<SharedPage>>,
+        candidate: Arc<SharedPage>,
+    ) -> Result<Option<Arc<SharedPage>>, MemoryError> {
+        let journal = mm
+            .writes
+            .load()
+            .filter(|j| slot / 64 < j.word_count())
+            .ok_or(MemoryError::InvalidRange)?;
+        let Some(winner) = self.split_origin(previous, candidate) else {
+            return Ok(None);
+        };
+        winner.dirty.store(u64::MAX, Ordering::Relaxed);
+        journal.mark(slot, false);
+        Ok(Some(winner))
+    }
     pub(super) fn admit_access(&self, access: Access) -> Result<(), MemoryError> {
         if access == Access::Write {
             self.ensure_write()
@@ -53,6 +188,28 @@ impl Charge {
 }
 
 impl Mm {
+    // Only for a root reader or the synchronized publication of an
+    // existing hardware grant. No fault, allocation or writable install.
+    fn retained(&self, base: u64) -> Option<crate::anonymous::Physical> {
+        if !base.is_multiple_of(PAGE_SIZE) {
+            return None;
+        }
+        let index = self.mappings.load()?;
+        if let Some(&slot) = index.pages.get(&base) {
+            let page = index.fault_slot(self, slot, base, None).ok()??;
+            page.charge().resident().then_some(page)
+        } else {
+            crate::anonymous::Physical::existing(base, &index.lookup(base)?)
+        }
+    }
+
+    fn retained_writer(&self, base: u64) -> Result<HardwareWriteFrame, MemoryError> {
+        self.retained(base)
+            .filter(|p| p.writable())
+            .ok_or(MemoryError::InvalidRange)?
+            .token(self)
+    }
+
     /// Transfer bytes to the hardware storage owner. A first promotion
     /// accounts for the physical grant, including externally imported RAM.
     ///
@@ -149,7 +306,7 @@ impl crate::anonymous::Physical {
         if let Some((charge, provider, access)) = self.provider() {
             use crate::anonymous::FileAccess;
             let source = match access {
-                FileAccess::Denied => return Err(MemoryError::InvalidRange),
+                FileAccess::Denied | FileAccess::Borrowed => return Err(MemoryError::InvalidRange),
                 FileAccess::Private => Some(WriteSource::Split),
                 FileAccess::Deferred => Some(WriteSource::Deferred),
                 FileAccess::Shared => None,
@@ -194,6 +351,10 @@ impl crate::anonymous::Physical {
     ) -> Result<(), MemoryError> {
         if access != Access::Write {
             return Ok(());
+        }
+        if self.borrowed_file() {
+            self.charge().ensure_write()?;
+            return Err(mm.request_fork_write(address, self.charge()));
         }
         if self.fork_shared {
             if self.slot() != usize::MAX {
@@ -257,6 +418,57 @@ impl crate::anonymous::Physical {
 }
 
 impl RootRead<'_> {
+    // Shared publication for a kernel byte loan and a hardware page fault.
+    // Callers hold continuous exclusive installation custody and either
+    // prove the old bytes never escaped or withdraw every live translation.
+    pub(super) fn copy_private<T>(
+        &self,
+        page: &mut crate::anonymous::Physical,
+        address: u64,
+        copy: impl FnOnce(&[u8; PAGE_SIZE as usize]) -> Result<(T, Arc<SharedPage>), MemoryError>,
+        withdraw: impl FnOnce(u64),
+    ) -> Result<Option<T>, MemoryError> {
+        let base = page.base;
+        // Acquire the original slot's write destination before
+        // charging. No error after the split may lose the new page.
+        let slot = page.slot();
+        let pending = if slot == usize::MAX {
+            None
+        } else {
+            let journal = self
+                .mm()
+                .writes
+                .load()
+                .filter(|j| slot / 64 < j.word_count())
+                .ok_or(MemoryError::InvalidRange)?;
+            Some((page.charge().fork_storage()?, journal))
+        };
+        let (owner, split) = page
+            .charge()
+            .prepare_fork_storage(|| copy(&page.bytes.snapshot()))
+            .map_err(|error| error.at_access(address))?;
+        if let Some((winner, journal)) = pending {
+            if winner.set(split.clone()).is_err() {
+                // The last sibling went away during allocation. A
+                // guarded software store has claimed the sole owner.
+                page.bytes = winner.get().unwrap().clone();
+                page.fork_shared = false;
+                page.can_split = false;
+                return Ok(None);
+            }
+            split.dirty.store(u64::MAX, Ordering::Relaxed);
+            page.charge().hold_write(&split, WriteSource::Split);
+            journal.mark(slot, false);
+            withdraw(base);
+        } else {
+            page.split_range(split.clone(), || withdraw(base));
+        }
+        page.bytes = split;
+        page.fork_shared = false;
+        page.can_split = false;
+        Ok(Some(owner))
+    }
+
     pub(super) fn with_split_custody<T>(
         &self,
         actors: HardwareActors,
@@ -264,9 +476,6 @@ impl RootRead<'_> {
     ) -> Result<Option<T>, MemoryError> {
         if actors == HardwareActors::Unverified {
             return Ok(None);
-        }
-        if actors == HardwareActors::One {
-            return copy();
         }
         // No other CPU can install an old leaf or reenter a dormant root
         // between publication and withdrawal. A busy reader falls back to
@@ -284,7 +493,7 @@ impl RootRead<'_> {
         })
         .unwrap_or(Ok(None))
     }
-    fn reached(
+    pub(super) fn reached(
         &self,
         task: &HardwareFault<'_>,
         address: u64,
@@ -364,6 +573,12 @@ impl RootRead<'_> {
         Memory::end(address, 1)?;
         let page = match self.reached(task, address, access)? {
             PhysicalSource::Ready(page) => page,
+            PhysicalSource::Immutable(frozen) if access == Access::Write => {
+                frozen.private(self.mm(), address, |bytes| {
+                    let owner = allocate(Some(bytes))?;
+                    crate::fork::try_arc(SharedPage::from_hardware(owner))
+                })?
+            }
             PhysicalSource::Immutable(frozen) => {
                 // Copy this immutable origin directly to the final allocation,
                 // without a second staging buffer or a speculative COW.
@@ -389,6 +604,25 @@ impl RootRead<'_> {
         }
     }
 
+    /// Hosted backends rejoin for COW. They cannot revoke a dormant
+    /// CPU's leaf synchronously and must never claim exclusive custody.
+    ///
+    /// # Safety
+    /// As for [Self::resolve_fault], with no in-place split or withdrawal.
+    #[cfg(not(target_os = "none"))]
+    pub unsafe fn resolve_hosted(
+        &self,
+        task: &HardwareFault<'_>,
+        address: u64,
+        access: Access,
+        allocate: impl FnMut(Option<&[u8]>) -> Result<Arc<dyn HardwareStorage>, MemoryError>,
+        import: impl FnOnce(SharedMapping) -> Result<Arc<dyn HardwareStorage>, MemoryError>,
+    ) -> Result<HardwareAdmission, MemoryError> {
+        let task = HardwareFault::new(task.mm(), task.stack_limits);
+        // SAFETY: the supplied unverified actor set always declines a split.
+        unsafe { self.resolve_fault(&task, address, access, allocate, import, |_| unreachable!()) }
+    }
+
     /// Install a resident directly from its original mapping.
     /// No software frame is created or retained for this fault.
     ///
@@ -408,55 +642,40 @@ impl RootRead<'_> {
         import: impl FnOnce(SharedMapping) -> Result<Arc<dyn HardwareStorage>, MemoryError>,
         withdraw: impl FnOnce(u64),
     ) -> Result<HardwareAdmission, MemoryError> {
-        if page.can_split && !page.permissions.execute && !self.mm().userfaults_active() {
-            let base = page.base;
+        if access == Access::Write && page.borrowed_file() && !self.mm().userfaults_active() {
+            self.with_split_custody(actors, || {
+                page.split_file(self.mm())?;
+                withdraw(page.base);
+                Ok(Some(()))
+            })?;
+        } else if page.can_split && !page.permissions.execute && !self.mm().userfaults_active() {
             let copied = self.with_split_custody(actors, || {
-                // Acquire the original slot's write destination before
-                // charging. No error after the split may lose the new page.
-                let slot = page.slot();
-                let pending = if slot == usize::MAX {
-                    None
-                } else {
-                    let journal = self
-                        .mm()
-                        .writes
-                        .load()
-                        .filter(|j| slot / 64 < j.word_count())
-                        .ok_or(MemoryError::InvalidRange)?;
-                    Some((page.charge().fork_storage()?, journal))
-                };
-                let (owner, split) = page
-                    .charge()
-                    .prepare_fork_storage(|| {
-                        let owner = allocate(Some(&page.bytes.snapshot()))?;
+                self.copy_private(
+                    &mut page,
+                    address,
+                    |source| {
+                        let owner = allocate(Some(source))?;
                         let bytes = crate::fork::try_arc(SharedPage::from_hardware(owner.clone()))?;
                         Ok((owner, bytes))
-                    })
-                    .map_err(|error| error.at_access(address))?;
-                if let Some((winner, journal)) = pending {
-                    if winner.set(split.clone()).is_err() {
-                        // The last sibling went away during allocation. A
-                        // guarded software store has claimed the sole owner.
-                        page.bytes = winner.get().unwrap().clone();
-                        page.fork_shared = false;
-                        page.can_split = false;
-                        return Ok(None);
-                    }
-                    split.dirty.store(u64::MAX, Ordering::Relaxed);
-                    page.charge().hold_write(&split, WriteSource::Split);
-                    journal.mark(slot, false);
-                    withdraw(base);
-                } else {
-                    page.split_range(split.clone(), || withdraw(base));
-                }
-                page.bytes = split;
-                page.fork_shared = false;
-                page.can_split = false;
-                Ok(Some(owner))
+                    },
+                    withdraw,
+                )
             })?;
             if let Some(owner) = copied {
                 return page.admit(self.mm(), owner, access);
             }
+        }
+        // An unverified hardware installer may not turn a previously
+        // shared leaf writable just because the last sibling disappeared.
+        // A guarded kernel byte store never grants a writable PTE.
+        if access == Access::Write
+            && actors == HardwareActors::Unverified
+            && page.provider().is_none()
+            && page.slot() != usize::MAX
+            && !page.fork_shared
+            && page.charge().fork_charge_pending()
+        {
+            page.charge().fork_storage()?;
         }
         page.check_write(self.mm(), address, access, actors)?;
         // SAFETY: same mapping and admission contract.
@@ -537,6 +756,8 @@ pub struct HardwareWriteFrame {
     // single physical allocation. A weak handle prevents address reuse of
     // the identity without holding RAM, quota, or the provider alive.
     pub(crate) binding: alloc::sync::Weak<Charge>,
+    // A cursor into the actual edit history, including the COW boundary.
+    // The dirty publication's slot membership can predate a fork.
     pub(crate) issued: u64,
     pub(crate) physical: Weak<SharedPage>,
     pub(crate) grant: WriteGrant,
@@ -555,7 +776,7 @@ impl HardwareWriteFrame {
             (0, Weak::new(), Weak::new())
         } else {
             (
-                mm.write_generation(),
+                mm.hardware_generation(),
                 Arc::downgrade(charge),
                 Arc::downgrade(bytes.ok_or(MemoryError::InvalidRange)?),
             )
@@ -571,23 +792,47 @@ impl HardwareWriteFrame {
             grant,
         })
     }
+    #[cfg(any(feature = "software-execution", test))]
     pub(crate) fn matches(&self, charge: &Arc<Charge>) -> bool {
         !self.needs_publication() || self.binding.as_ptr() == Arc::as_ptr(charge)
     }
-    // Called only after the root has reconciled its writable translations.
-    // An older grant is still usable if the mm's actual edits missed it.
+    pub(super) fn same_destination(&self, other: &Self) -> bool {
+        self.vm == other.vm
+            && self.base == other.base
+            && self.root == other.root
+            && self.storage == other.storage
+            && self.binding.ptr_eq(&other.binding)
+            && self.physical.ptr_eq(&other.physical)
+            && self.grant.same(&other.grant)
+    }
+    // The caller has synchronized the translation root and excludes edits.
+    // Expiring the interval history cannot revoke a surviving file mapping.
+    // Recheck its original slot and exact writable destination in that case.
     pub(crate) fn validate(&self, mm: &Mm) -> Result<(), MemoryError> {
         if self.vm != mm.identity
             || self.binding.strong_count() == 0
             || self.physical.strong_count() == 0
-            || (self.issued != mm.write_generation()
-                && !mm
-                    .hardware_mapping_ranges(self.issued)
-                    .is_some_and(|mut ranges| !ranges.any(|r| r.contains(&self.base))))
         {
             return Err(MemoryError::InvalidRange);
         }
-        Ok(())
+        if self.issued == mm.hardware_generation() {
+            return Ok(());
+        }
+        match mm.hardware_mapping_delta(self.issued) {
+            Ok(mut ranges) => {
+                if !ranges.any(|r| r.contains(&self.base)) {
+                    return Ok(());
+                }
+            }
+            Err(HardwareMappingReset::HistoryExpired | HardwareMappingReset::OversizedChange) => {
+                let current = mm.retained_writer(self.base)?;
+                if self.same_destination(&current) {
+                    return Ok(());
+                }
+            }
+            Err(_) => {}
+        }
+        Err(MemoryError::InvalidRange)
     }
     // Never access the data bytes here. The mapping reader and the backend
     // pin cover the store. Only the physical metadata and a pending loan
@@ -706,7 +951,9 @@ impl Memory {
         page.check_backing(base)?;
         // Shared providers need a common physical export, not a private shadow
         // that silently diverges from file I/O or another VM. Pins remain actors.
-        if page.backing.as_ref().is_some_and(|b| b.shared) || self.owner.page_pinned(page) {
+        if page.backing.as_ref().is_some_and(|b| b.shared)
+            || page.bytes.shared().is_some_and(|bytes| bytes.pinned())
+        {
             return Err(MemoryError::BackingIo(95));
         }
         Ok(HardwarePageInfo {
@@ -757,7 +1004,7 @@ impl Memory {
             };
         }
         self.hardware_page_info(base)?;
-        if !self.parallel_views_quiescent() {
+        if !self.tasks_idle() {
             return Err(MemoryError::InvalidRange);
         }
         self.flush_before_edit()?;
@@ -799,10 +1046,11 @@ impl Memory {
             }
         }
         page.bytes = Arc::new(PageBytes::Concurrent(storage));
-        self.owner.parallel_cache = None;
+        self.owner.discard_projection();
         if self.owner.mm.tracking_mappings() {
-            self.owner.parallel_mappings.insert(base);
+            self.owner.edits.explicit.insert(base);
         }
+        #[cfg(any(feature = "software-execution", test))]
         self.retire_cpu_aliases();
         self.owner.revision = self.owner.revision.wrapping_add(1);
         self.hardware_page_info(base)
@@ -853,56 +1101,264 @@ impl RootRead<'_> {
         {
             return 0;
         }
-        let mut base = address & !(PAGE_SIZE - 1);
-        // Pinned and other explicit overrides take precedence even inside
-        // a run. Walk their ordered positions once for the whole interval.
+        let base = address & !(PAGE_SIZE - 1);
         let end = base
             .saturating_add((output.len() as u64).saturating_mul(PAGE_SIZE))
             .min(ADDRESS_LIMIT);
-        let Some(index_root) = self.mm().mappings.load() else {
-            return 0;
-        };
-        let mut overrides = index_root.pages.range(base..end).peekable();
-        let mut range: Option<crate::anonymous::Range> = None;
-        for (index, slot) in output.iter_mut().enumerate() {
-            if base >= ADDRESS_LIMIT {
-                return index;
-            }
-            let source = if let Some((_, &root)) = overrides.next_if(|(at, _)| **at == base) {
-                // A direct page has no external permission or EOF
-                // check. Stop before a provider, even if the resource
-                // happened to be resident during an earlier fault.
-                let Ok(Some(page)) = index_root.private_slot(root, base) else {
-                    return index;
-                };
-                if !page.charge().resident() {
-                    return index;
+        let mut count = 0;
+        self.visit_present(
+            base,
+            end,
+            false,
+            |index, slot, base| index.private_slot(slot, base).ok().flatten(),
+            |base, source| {
+                if !source.permissions.allows(access) {
+                    return false;
                 }
-                page
-            } else {
-                if range.as_ref().is_none_or(|r| base >= r.end) {
-                    range = index_root.lookup(base);
-                }
-                let Some(page) = range
-                    .as_ref()
-                    .and_then(|r| crate::anonymous::Physical::existing(base, r))
-                else {
-                    return index;
+                let Some(storage) = source.bytes.existing_live_hardware() else {
+                    return false;
                 };
-                page
-            };
-            if !source.permissions.allows(access) {
-                return index;
-            }
-            let Some(storage) = source.bytes.existing_live_hardware() else {
-                return index;
-            };
-            let Ok(admission) = source.admit(self.mm(), storage, access) else {
-                return index;
-            };
-            *slot = Some((base, admission));
-            base += PAGE_SIZE;
+                let Ok(grant) = source.admit(self.mm(), storage, access) else {
+                    return false;
+                };
+                output[count] = Some((base, grant));
+                count += 1;
+                true
+            },
+        );
+        count
+    }
+
+    // One ordered cursor covers explicit overrides in either direction.
+    // Anonymous addresses share a single lookup per VMA. The caller holds
+    // this root loan, but no provider, slot or VMA lock spans a callback.
+    fn visit_present(
+        &self,
+        mut start: u64,
+        mut end: u64,
+        back: bool,
+        mut explicit: impl FnMut(
+            &crate::anonymous::Mappings,
+            usize,
+            u64,
+        ) -> Option<crate::anonymous::Physical>,
+        mut visit: impl FnMut(u64, crate::anonymous::Physical) -> bool,
+    ) {
+        use crate::anonymous::{covering, Physical, Range};
+        if start >= end
+            || end > ADDRESS_LIMIT
+            || !start.is_multiple_of(PAGE_SIZE)
+            || !end.is_multiple_of(PAGE_SIZE)
+        {
+            return;
         }
-        output.len()
+        let Some(index) = self.mm().mappings.load() else {
+            return;
+        };
+        let mut cursor = index.pages.range(start..end);
+        let mut next = || {
+            if back {
+                cursor.next_back()
+            } else {
+                cursor.next()
+            }
+        };
+        let mut override_slot = next();
+        let mut run: Option<(u64, Range)> = None;
+        while start < end {
+            let base = if back { end - PAGE_SIZE } else { start };
+            let page = if let Some((_, &slot)) = override_slot.filter(|(at, _)| **at == base) {
+                override_slot = next();
+                explicit(&index, slot, base)
+            } else {
+                if run.as_ref().is_none_or(|(a, r)| base < *a || base >= r.end) {
+                    run = covering(&index.read().ranges, base).map(|(a, r)| (a, r.clone()));
+                }
+                run.as_ref().and_then(|(_, r)| Physical::existing(base, r))
+            };
+            let Some(page) = page else {
+                return;
+            };
+            if !page.charge().resident() || !visit(base, page) {
+                return;
+            }
+            if back {
+                end = base;
+            } else {
+                start += PAGE_SIZE;
+            }
+        }
+    }
+
+    /// Bound the first mapped run without creating a descriptor, reading
+    /// a byte or expanding reservations into per-page entries.
+    pub fn next_mapped_range(&self, start: u64, end: u64) -> Option<core::ops::Range<u64>> {
+        if start >= end {
+            return None;
+        }
+        let index = self.mm().mappings.load()?;
+        let sparse = crate::anonymous::spans(&index.read().ranges, start, end)
+            .next()
+            .map(|(a, r)| a.max(start)..r.end.min(end));
+        let mut slots = index.pages.range((start & !(PAGE_SIZE - 1))..end);
+        let Some((&base, _)) = slots.next() else {
+            return sparse;
+        };
+        let lo = base.max(start);
+        if sparse.as_ref().is_some_and(|r| r.start <= lo) {
+            return sparse;
+        }
+        let mut stop = base + PAGE_SIZE;
+        for (&at, _) in slots {
+            if at != stop || stop >= end {
+                break;
+            }
+            stop += PAGE_SIZE;
+        }
+        Some(lo..stop.min(end))
+    }
+    /// A whole table can be retired on a single negative lookup.
+    pub fn has_mapping_in(&self, start: u64, end: u64) -> bool {
+        start < end
+            && self.mm().mappings.load().is_some_and(|index| {
+                index
+                    .pages
+                    .range((start & !(PAGE_SIZE - 1))..end)
+                    .next()
+                    .is_some()
+                    || crate::anonymous::spans(&index.read().ranges, start, end)
+                        .next()
+                        .is_some()
+            })
+    }
+
+    /// Query a resolved physical owner under this mapping loan. Do not
+    /// activate a deferred file source or acquire a write lease.
+    pub fn page_info(&self, base: u64) -> Result<HardwarePageInfo, MemoryError> {
+        use crate::anonymous::FaultPage;
+        if !base.is_multiple_of(PAGE_SIZE) {
+            return Err(MemoryError::InvalidRange);
+        }
+        let page = match self.fault_page(base, None)? {
+            Some(FaultPage::Sparse(page)) => page,
+            Some(FaultPage::Explicit(slot, index)) => index
+                .fault_slot(self.mm(), slot, base, None)?
+                .ok_or(MemoryError::InvalidRange)?,
+            None => return Err(MemoryError::Unmapped(base)),
+        };
+        Ok(page.describe(page.writable()))
+    }
+
+    /// Revalidate a retained PTE. Do not install a missing page or charge it.
+    pub fn retained_hardware_page(
+        &self,
+        base: u64,
+    ) -> Option<(Arc<dyn HardwareStorage>, HardwarePageInfo)> {
+        let page = self.mm().retained(base)?;
+        Some((
+            page.bytes.retained_hardware()?,
+            page.describe(page.writable()),
+        ))
+    }
+
+    /// Rebind a surviving writer to the existing physical allocation only.
+    pub fn hardware_write_frame(&self, base: u64) -> Result<HardwareWriteFrame, MemoryError> {
+        self.mm().retained_writer(base & !(PAGE_SIZE - 1))
+    }
+
+    /// Publish a dirty leaf recovered from a backend bitmap. A bitmap may
+    /// arrive late, so recheck the actual mapping and publication destination
+    /// before touching the current journal, including for private storage.
+    pub fn publish_dirty(&self, issued: &HardwareWriteFrame) -> Result<(), MemoryError> {
+        let active = self.hardware_write_frame(issued.base)?;
+        if !active.same_destination(issued) {
+            return Err(MemoryError::InvalidRange);
+        }
+        active.mark(self.mm(), None)
+    }
+
+    /// Stop at the first missing, cold or differently protected neighbor.
+    /// No loading, speculative charging, COW or byte borrows are allowed.
+    pub fn retained_hardware_neighbors(
+        &self,
+        start: u64,
+        end: u64,
+        back: bool,
+        permissions: Permissions,
+        mut visit: impl FnMut(u64, &Arc<dyn HardwareStorage>, HardwarePageInfo) -> bool,
+    ) {
+        if self.mm().userfaults_active() {
+            return;
+        }
+        self.visit_present(
+            start,
+            end,
+            back,
+            |index, slot, base| index.fault_slot(self.mm(), slot, base, None).ok().flatten(),
+            |base, page| {
+                if page.permissions != permissions {
+                    return false;
+                }
+                let Some(owner) = page.bytes.existing_live_hardware() else {
+                    return false;
+                };
+                visit(base, &owner, page.describe(page.writable()))
+            },
+        );
+    }
+    /// Bind one untouched uniform anonymous chunk without creating its page
+    /// graph or touching its bytes. Unlimited host-managed accounting can admit
+    /// it, including cgroups without a finite ancestor limit. A returned extent
+    /// is uniform private RW and belongs to the current COW epoch, so backends
+    /// may install it directly as a block without a second metadata lookup.
+    ///
+    /// # Safety
+    /// Hold this root through leaf installation. A range is unique and the
+    /// allocator supplies a fresh initialized demand-zero complete range.
+    pub unsafe fn export_hardware_range(
+        &self,
+        address: u64,
+        allocate: impl FnOnce() -> Result<Arc<dyn crate::HardwareRange>, MemoryError>,
+    ) -> Result<Option<Arc<dyn crate::HardwareRange>>, MemoryError> {
+        // SAFETY: identical admission and ownership contract.
+        unsafe {
+            self.export_hardware_extent(address, crate::HARDWARE_MAPPING_CHUNK_SIZE, allocate)
+        }
+    }
+    /// Bind an aligned power-of-two run inside one mapping chunk. Backends
+    /// may publish separate leaves for this owner, with the same RW/NX rights.
+    ///
+    /// # Safety
+    /// Same as [Self::export_hardware_range]. The allocation covers exactly
+    /// `len` demand-zero bytes and remains live until the last leaf retires.
+    pub unsafe fn export_hardware_extent(
+        &self,
+        address: u64,
+        len: u64,
+        allocate: impl FnOnce() -> Result<Arc<dyn crate::HardwareRange>, MemoryError>,
+    ) -> Result<Option<Arc<dyn crate::HardwareRange>>, MemoryError> {
+        if !len.is_power_of_two() || len <= PAGE_SIZE || len > crate::HARDWARE_MAPPING_CHUNK_SIZE {
+            return Err(MemoryError::InvalidRange);
+        }
+        let base = address & !(len - 1);
+        Memory::end(base, len)?;
+        let Some(index) = self.mm().mappings.load() else {
+            return Ok(None);
+        };
+        index.export_range(base, len as usize, Access::Write, allocate)
+    }
+    /// Retain an already admitted, uniform private RW native extent for an
+    /// optional hardware block leaf. This creates/touches no guest page and
+    /// refuses bounded, userfault, cgroup and post-admission COW obligations.
+    pub fn hardware_block_range(&self, address: u64) -> Option<Arc<dyn crate::HardwareRange>> {
+        if !self.mm().hardware_ranges_enabled() {
+            return None;
+        }
+        let len = crate::HARDWARE_MAPPING_CHUNK_SIZE;
+        let base = address & !(len - 1);
+        self.mm()
+            .mappings
+            .load()?
+            .hardware_block_range(base, len as usize)
     }
 }

@@ -713,7 +713,7 @@ fn mapped_file_layout_keeps_the_original_call_through_driver_replacement_and_fd_
         let replacement = replace.then(|| layouts.bind_reader(replacement_signal.clone()));
         drop(first);
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         let request = if let Some(replacement) = &replacement {
             assert!(replacement_signal.ready());
             assert!(

@@ -158,6 +158,7 @@ impl Registers for Cpu {
 }
 
 impl Backend for Cpu {
+    type Access = View;
     type Engine = Engine;
     type Options = trames_engine::ExecutionOptions;
     // Constants retain the reference ceiling; native runtime hooks use host caps.
@@ -190,13 +191,14 @@ impl Backend for Cpu {
         // Direct precise execution can still run through the interpreter.
         Memory::new(limit)
     }
-    fn prepare_hardware_memory(
-        memory: &mut Memory,
-        registry: &mut trames_memory::parallel::Registry,
-    ) -> Result<(), trames_memory::MemoryError> {
+    fn memory_context() -> trames_memory::parallel::Registry {
+        let mut context = trames_memory::parallel::Registry::default();
         if NATIVE_COMPILED {
-            registry.use_hardware();
+            context.use_fastmem();
         }
+        context
+    }
+    fn initialize_mm(memory: &mut Memory) -> Result<(), trames_memory::MemoryError> {
         #[cfg(all(
             feature = "native-aarch64",
             target_arch = "aarch64",
@@ -209,7 +211,7 @@ impl Backend for Cpu {
         let _ = memory;
         Ok(())
     }
-    fn prepare_hardware_view(view: &mut View) {
+    fn bind_access(view: &mut View) {
         if NATIVE_COMPILED {
             view.enable_fastmem();
         }

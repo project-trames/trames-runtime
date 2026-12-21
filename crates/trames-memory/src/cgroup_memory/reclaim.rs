@@ -310,8 +310,7 @@ impl Memory {
             // discarded worker frame metadata, before counting other indexes.
             let count = ((end - base) / PAGE_SIZE) as usize;
             if count
-                >= core::mem::size_of::<anonymous::Store>()
-                    .div_ceil(core::mem::size_of::<parallel::Frame>())
+                >= core::mem::size_of::<anonymous::Store>().div_ceil(core::mem::size_of::<Page>())
             {
                 let mut template = first.clone();
                 template.backing = Some(template.backing.take().unwrap().into_template(base));
@@ -319,7 +318,10 @@ impl Memory {
                     return;
                 };
                 template.charge = charge;
-                template.parallel_dirty = false;
+                #[cfg(any(feature = "software-execution", test))]
+                {
+                    template.translation_dirty = false;
+                }
                 let Ok(store) = anonymous::Store::try_new(self.owner.mm.account.clone()) else {
                     return;
                 };
@@ -362,13 +364,15 @@ impl Memory {
         let mut run: Option<core::ops::Range<u64>> = None;
         let mut cold = Slots::new();
         let compact = self.shares_physical_heap();
-        let reclaim = !self.has_parallel_users() && self.below_physical_low();
+        let reclaim = !self.has_accessors() && self.below_physical_low();
         let original = &mut *self.owner;
+        let track = original.projected() || original.mm.tracking_mappings();
         let mut retained = original.mm.state.as_ref();
         if reclaim && retained.is_some_and(|state| state.reclaim_joined_translations()) {
             retained = None;
-            if let Some(cache) = &mut original.parallel_cache {
-                cache.shrink_joined_hardware_cache();
+            #[cfg(any(feature = "software-execution", test))]
+            if let Some(cache) = &mut original.software_cache {
+                cache.shrink_fastmem_cache();
             }
         }
         let mut release = |range: core::ops::Range<u64>| {
@@ -411,8 +415,8 @@ impl Memory {
             page.bytes = Arc::new(PageBytes::Zero);
             page.data_revision = page.data_revision.wrapping_add(1);
             page.instruction_revision = page.instruction_revision.wrapping_add(1);
-            if original.parallel_cache.is_some() || original.mm.tracking_mappings() {
-                original.parallel_mappings.insert(base);
+            if track {
+                original.edits.explicit.insert(base);
             }
             if let Some(previous) = run.as_mut().filter(|r| r.end == base) {
                 previous.end += PAGE_SIZE;

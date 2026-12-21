@@ -6,6 +6,7 @@ mod aio_exit_tests;
 mod signal_delivery_tests;
 use core::sync::atomic::AtomicU64;
 use trames_cpu::Cpu;
+use trames_memory::parallel::View;
 type Pool = crate::workers::Pool<Cpu>;
 type Work = crate::workers::Work<Cpu>;
 
@@ -178,7 +179,7 @@ fn cohort_blocked_recvmsg_checkpoint_restores_original_arguments() {
     assert_eq!(core::array::from_fn::<_, 6, _>(|i| done.cpu.x(i)), args);
     assert_eq!((done.cpu.x(8), done.cpu.pc), (212, 0x1004));
     assert_eq!(done.instructions, 0);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     let received = vfs
         .local_socket(receiver)
         .unwrap()
@@ -468,7 +469,7 @@ fn child_waits_and_signal_restarts_share_one_slot_without_owner_requests() {
             done.iter().find(|d| d.pid == 2).unwrap().instructions > 0,
             "peer uses the released slot"
         );
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         assert_eq!(
             memory.read_u64(0x2000).unwrap(),
             if caught { 10 } else { 0 }
@@ -538,7 +539,7 @@ fn caught_io_signal_and_sigreturn_complete_on_the_source_worker() {
     assert_eq!(done.syscalls, 1, "sigreturn must retire on worker");
     assert_eq!(done.serviced_syscalls, 0);
     assert_eq!(signal_task.context.lock().unwrap().frames, 0);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert_eq!(u64::from_le_bytes(memory.read_array(0x2000).unwrap()), 29);
 }
 
@@ -869,7 +870,7 @@ fn cgroup_freeze_thaw_and_completed_events_use_existing_executor_slots() {
         assert!(results.iter().all(|d| d.serviced_syscalls == 0));
         assert!(!child.io.cgroup().unwrap().frozen());
         drop(results);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         assert!(memory.read_u64(0x2000).unwrap() > 0);
     }
 }
@@ -1024,7 +1025,7 @@ fn thread_group_stop_wait_continue_runs_on_one_slot_without_owner_requests() {
         assert_eq!((sender.cpu.x(0), sender.cpu.x(8)), (42, 93));
         assert!(!child.io.lifecycle().stopped());
         drop(results);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         assert_eq!(
             u32::from_le_bytes(memory.read_array(0x2000).unwrap()),
             (19 << 8) | 0x7f
@@ -1174,7 +1175,7 @@ fn guest_signal_send_wakes_all_signal_wait_apis_on_the_only_worker_slot() {
         assert!(results.iter().all(|d| d.serviced_syscalls == 0));
         assert_eq!(receiver.io.mask(), 1 << 9);
         drop(results);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         if number == 133 {
             assert_eq!(memory.read_u64(0x2400).unwrap(), 10);
         }
@@ -1301,7 +1302,7 @@ fn posix_timer_api_expiry_and_signal_return_use_the_only_worker_slot() {
     assert_eq!(done.syscalls, 5);
     assert!(timers.next_deadline().is_none());
     assert_eq!(task.context.lock().unwrap().frames, 0);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert_eq!(memory.read_u64(0x2000).unwrap(), 10);
 }
 #[test]
@@ -1402,7 +1403,7 @@ fn masked_event_wait_signal_and_sigreturn_need_no_owner_service() {
         assert_eq!(state.mask, 1 << 9);
         assert_eq!(state.wait_mask, None);
         assert_eq!(state.frames, 0);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         assert_eq!(memory.read_u64(0x2000).unwrap(), 10);
     }
 }
@@ -1480,7 +1481,7 @@ fn host_console_releases_only_slot_and_retains_original_output_across_stop_and_f
             bytes.is_empty(),
             "native write must not execute on the CPU worker"
         );
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         let pending = source
             .io
             .into_retry()
@@ -1619,7 +1620,7 @@ fn aio_releases_the_only_slot_and_retains_its_batch_across_cohort_handoff() {
     );
     assert!(source.io.retry().unwrap().held.aio.is_some());
     assert_eq!(source.serviced_syscalls, 0);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     let (work, result) = disk.0.lock().unwrap().take().unwrap();
     result.complete(work.run());
     let control = Arc::new(Control::new(1000));
@@ -1651,7 +1652,7 @@ fn aio_releases_the_only_slot_and_retains_its_batch_across_cohort_handoff() {
     assert_eq!(done.cpu.x(19), 1);
     assert_eq!(done.syscalls, 1);
     assert_eq!(done.serviced_syscalls, 0);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert_eq!(memory.read_array::<7>(0x3000).unwrap(), *b"payload");
 }
 
@@ -1814,7 +1815,7 @@ fn faulting_wait(number: u64) {
     assert!(source.entry.decision.is_some());
     assert_eq!(source.syscalls, 0);
     assert_eq!(table.wake((0, 7, 0x3000), 1, 1), 0);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     // Re-reading the accepted prefix would redirect the vector or
     // turn the zero-duration sleep into an invalid negative timespec.
     // A policy published while the import is parked applies only to the
@@ -1907,7 +1908,7 @@ fn faulting_wait(number: u64) {
     assert_eq!(source.cpu.x(19), 0);
     assert_eq!(source.syscalls, 1);
     assert!(source.entry.import.is_none());
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
 }
 
 #[test]
@@ -2068,7 +2069,7 @@ fn accepted_native_exit_enters_its_body_once_on_the_worker() {
         (1, 1, 3, 1)
     );
     assert_eq!(done.cpu.pc, 0x1018);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert_eq!(memory.read_array::<128>(0x2000).unwrap(), [0x6b; 128]);
 }
 #[test]
@@ -2327,7 +2328,7 @@ fn cohort_wait_wake_and_yield_release_one_host_slot_without_a_checkpoint() {
     assert!(results
         .iter()
         .all(|r| r.serviced_syscalls == 0 && r.waiting.is_none()));
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert_eq!(u32::from_le_bytes(memory.read_array(0x3000).unwrap()), 42);
 }
 
@@ -2454,7 +2455,7 @@ fn byte_resource_and_epoll_handoff_release_one_slot_and_retire_each_svc_once() {
         assert!(results
             .iter()
             .all(|r| r.serviced_syscalls == 0 && !r.io.active()));
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         if matches!(mode, 2 | 4) {
             assert_eq!(u64::from_le_bytes(memory.read_array(0x3208).unwrap()), 42);
         } else {
@@ -2600,7 +2601,7 @@ fn log_readers_park_and_resume_on_one_slot_without_services_or_svc_replay() {
         assert!(done
             .iter()
             .all(|d| d.serviced_syscalls == 0 && !d.io.active()));
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         let mut bytes = vec![0; done[0].cpu.x(0) as usize];
         memory.read(0x3100, &mut bytes).unwrap();
         assert!(bytes.windows(4).any(|w| w == b"wake"));
@@ -2754,7 +2755,7 @@ fn nanosleep_resumes_with_success_while_a_peer_uses_the_same_host_slot() {
     assert!(began.elapsed() >= Duration::from_millis(2));
     assert!(done.iter().find(|d| d.pid == 2).unwrap().cpu.x(20) > 0);
     assert!(done.iter().all(|d| d.serviced_syscalls == 0));
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert_eq!(memory.read_array::<16>(0x3020).unwrap(), [0xa5; 16]);
 }
 
@@ -2863,7 +2864,7 @@ fn timer_read_epoll_and_ppoll_rearm_and_wake_on_one_host_slot_without_services()
         ));
         let mut done = epoch.drain();
         done.sort_by_key(|d| d.pid);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         assert_eq!(done[0].cpu.x(0), if mode == 0 { 8 } else { 1 },
                 "mode={mode} first pc={:x} outcome={:?} peer pc={:x} outcome={:?} x0={} x8={} x19={} instructions={} remaining={} input={} timer={:?} io_waits={} resumes={}",
                 done[0].cpu.pc,done[0].entry.outcome,done[1].cpu.pc,done[1].entry.outcome,done[1].cpu.x(0),done[1].cpu.x(8),done[1].cpu.x(19),
@@ -2921,7 +2922,7 @@ fn native_notification_source_can_appear_after_park_and_fd_close_without_owner_s
         }
     }
     let done = epoch.drain().pop().unwrap();
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert_eq!(
         done.syscalls,
         1,
@@ -3017,7 +3018,7 @@ fn native_audio_open_and_video_surface_creation_use_live_notification_fds_on_wor
             assert_eq!(done.cpu.x(0), expected as u64);
             assert_eq!(done.instructions, 6);
             assert_eq!(done.native.checkpoint_retries, 0);
-            memory.commit_parallel().unwrap();
+            memory.publish_joined().unwrap();
             if !audio && candidate == fd {
                 assert!(vfs.has_native_event_sources());
                 memory.write_array(0x2000, 1u64.to_le_bytes()).unwrap();
@@ -3064,7 +3065,7 @@ fn actual_unbound_futex_wake_commits_without_stopping_the_producer() {
     assert_eq!(ready.len(), 1);
     assert!(Arc::ptr_eq(&ready[0], &wait.ticket));
     assert_eq!(table.wake((0, 7, 0x2000), 1, 1), 0);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
 }
 #[test]
 fn shared_pipe_read_finishes_without_any_coordinator_request() {
@@ -3083,7 +3084,7 @@ fn shared_pipe_read_finishes_without_any_coordinator_request() {
     assert_eq!(done.serviced_syscalls, 0);
     assert_eq!(done.cpu.x(0), 8);
     assert_eq!(done.instructions, 100);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert_eq!(memory.read_array::<8>(0x2000).unwrap(), *b"abcdefgh");
 }
 #[test]
@@ -3104,7 +3105,7 @@ fn blocking_local_io_returns_to_scheduler_without_a_failed_rpc() {
         done.entry.outcome,
         Some(SliceOutcome::Syscall { .. })
     ));
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert_eq!(memory.read_array::<8>(0x2000).unwrap(), [0; 8]);
 }
 
@@ -3117,7 +3118,7 @@ fn native_loop_work(calls: u64, enabled: bool) -> (Work, Memory) {
     );
     // RET goes to B entry; all six instructions retire each loop.
     drop(job.memory.take());
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     memory.protect(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
     memory.write(0x1014, &0x17fffffbu32.to_le_bytes()).unwrap();
     memory.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
@@ -3138,7 +3139,7 @@ fn inline_native_control_poll_keeps_finite_credit_across_many_calls() {
         assert_eq!(done.instructions, 65 * 6);
         assert_eq!(done.native.worker_calls, 65);
         assert_eq!(done.cpu.pc, 0x1000);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
     }
 }
 #[test]
@@ -3162,7 +3163,7 @@ fn phase5_native_slice_costs_manual() {
             assert_eq!(done.instructions, calls * 6);
             assert_eq!(done.native.worker_calls, calls);
             assert_eq!(done.cpu.pc, 0x1000);
-            memory.commit_parallel().unwrap();
+            memory.publish_joined().unwrap();
             std::println!(
                 "PHASE5_NATIVE fusion={enabled} cycle={cycle} calls={calls} ns_per_call={:.3}",
                 elapsed.as_nanos() as f64 / calls as f64
@@ -3191,7 +3192,7 @@ fn inline_native_return_preserves_all_finite_budgets() {
             );
             assert_eq!(done.cpu.pc, 0x1000 + budget * 4);
             assert_eq!(done.native.worker_calls, u64::from(budget >= 4));
-            bytes.commit_parallel().unwrap();
+            bytes.publish_joined().unwrap();
             assert_eq!(
                 bytes.read_array::<128>(0x2000).unwrap(),
                 [if budget >= 4 { 0x72 } else { 0 }; 128]
@@ -3214,7 +3215,7 @@ fn production_native_calls_do_not_update_global_overlap_instrumentation() {
     assert_eq!(done.native.worker_calls, 1);
     assert_eq!(pool.peak_native.load(Ordering::Relaxed), 0);
     assert_eq!(pool.active_native.load(Ordering::Relaxed), 0);
-    bytes.commit_parallel().unwrap();
+    bytes.publish_joined().unwrap();
     assert_eq!(bytes.read_array::<128>(0x2000).unwrap(), [0x72; 128]);
 }
 
@@ -3436,7 +3437,7 @@ fn gpu_calls_retire_once_on_the_calling_worker_and_owner_fallback_has_no_effects
             .unwrap();
         // Invalid transport faults before reserving/retiring the HLT.
         assert_eq!(control.budget.available(), u64::from(function == 2));
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         if operation == 79 && context && function == 1 {
             assert_eq!(done.instructions, 4);
             assert_eq!(done.cpu.pc, 0x1010);
@@ -3504,7 +3505,7 @@ fn gpu_loop_work(calls: u64, enabled: bool) -> (Work, Memory, Arc<crate::run_que
         control,
     );
     drop(job.memory.take());
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     memory.protect(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
     // mov x0,#79; mov x1,#0x2000; bl stub; b loop. Stub retires five.
     for (index, word) in [0xd28009e0u32, 0xd2840001, 0x97fffff6, 0x17fffffd]
@@ -3539,7 +3540,7 @@ fn inline_gpu_calls_keep_exact_credit_and_invoke_each_query_once() {
         assert_eq!(done.instructions, 65 * 9);
         assert_eq!(done.gpu.calls, 65);
         assert_eq!(done.cpu.pc, 0x1020);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
     }
 }
 #[test]
@@ -3563,7 +3564,7 @@ fn phase5_gpu_slice_costs_manual() {
             assert_eq!(done.instructions, calls * 9);
             assert_eq!(done.gpu.calls, calls);
             assert_eq!(done.cpu.pc, 0x1020);
-            memory.commit_parallel().unwrap();
+            memory.publish_joined().unwrap();
             std::println!(
                 "PHASE5_GPU fusion={enabled} cycle={cycle} calls={calls} ns_per_call={:.3}",
                 elapsed.as_nanos() as f64 / calls as f64
@@ -3608,7 +3609,7 @@ fn gpu_context_wait_releases_one_slot_and_unlock_wakes_an_otherwise_idle_cohort_
     assert_eq!(done.native.checkpoint_retries, 0);
     assert_eq!(control.budget.available(), 94);
     assert!(done.gpu_pending.is_none());
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert_eq!(memory.read_array::<24>(0x3000).unwrap(), [0; 24]);
 }
 #[test]
@@ -3663,7 +3664,7 @@ fn live_wayland_gpu_auth_case(operation: u64, bytes: u64) {
         }
         assert_eq!((done.gpu.calls, done.instructions), (1, 6));
         assert_eq!(done.native.checkpoint_retries, 0);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         assert_eq!(memory.read_array::<32>(0x3000).unwrap(), [0xa5; 32]);
     }
 }
@@ -3704,8 +3705,8 @@ fn a_native_peer_runs_while_gpu_lock_is_held_and_stop_cancels_only_the_unstarted
     assert!(gpu.gpu_pending.is_none());
     assert_eq!(peer.native.function_calls[2], 1);
     assert_eq!(control.budget.available(), 91);
-    memory.commit_parallel().unwrap();
-    peer_memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
+    peer_memory.publish_joined().unwrap();
     assert_eq!(memory.read_array::<32>(0x3000).unwrap(), [0xa5; 32]);
     assert_eq!(peer_memory.read_array::<128>(0x2000).unwrap(), [42; 128]);
     drop(lease);
@@ -3849,7 +3850,7 @@ fn deferred_native_reserves_hlt_before_effects_and_unstable_code_never_enters_bo
     assert_eq!((done.cpu.x(0), done.cpu.x(1)), (0x2000, 7));
     assert_eq!(done.native.checkpoint_retries, 1);
     assert_eq!(done.native.faults, 0);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert_eq!(memory.read_array::<128>(0x2000).unwrap(), [0; 128]);
     let mut registry = trames_accel::native::Registry::default();
     let value = registry
@@ -3972,7 +3973,7 @@ fn a_peer_completes_native_work_while_another_native_body_is_blocked_on_its_page
         assert_eq!(first.pid, 1);
         assert_eq!(first.native.worker_calls, 1);
         assert_eq!(pool.active_native.load(Ordering::Relaxed), 0);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         assert_eq!(memory.read_array::<128>(0x2000).unwrap(), [0x6b; 128]);
         assert_eq!(memory.read_array::<128>(peer_address).unwrap(), [0x52; 128]);
     }
@@ -3998,7 +3999,7 @@ fn native_returns_continue_locally_with_exact_retirement_and_guest_state() {
         assert_eq!(done.cpu.tpidr_el0, 0x5678);
         assert_eq!(done.cpu.fpcr, 0x400000);
         assert_eq!(done.cpu.fpsr, 17);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         if budget >= 4 {
             assert_eq!(done.native.worker_calls, 1);
             assert_eq!(done.native.calls, 1);
@@ -4043,7 +4044,7 @@ fn native_oversized_and_protection_faults_refund_their_credit_case(profile: bool
     assert_eq!(done.native.fallbacks, 0);
     assert_eq!(done.native.faults, 1);
     assert_eq!(control.budget.available(), 1);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert_eq!(memory.read_array::<128>(0x2000).unwrap(), [0; 128]);
     let control = Arc::new(Control::new(4));
     let (work, mut memory) = native_work(3, [0x2000, 7, 128], Permissions::R, control.clone());
@@ -4065,7 +4066,7 @@ fn native_oversized_and_protection_faults_refund_their_credit_case(profile: bool
             }
         }))
     ));
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert_eq!(memory.read_array::<128>(0x2000).unwrap(), [0; 128]);
 }
 

@@ -28,3 +28,6 @@ windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Syst
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+trames-memory = { path = "../trames-memory", default-features = false, features = ["software-execution"] }

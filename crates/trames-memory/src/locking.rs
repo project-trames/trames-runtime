@@ -259,7 +259,7 @@ mod tests {
             let mut peer = m.share();
             let mut registry = parallel::Registry::default();
             if hardware {
-                registry.use_hardware();
+                registry.use_fastmem();
                 peer.prepare_hardware().unwrap();
             }
             let view = peer.parallel_view(&mut registry).unwrap();

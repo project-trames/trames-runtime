@@ -62,6 +62,7 @@ pub struct InterpreterPage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InterpreterScope(u64);
 impl InterpreterScope {
+    #[cfg(any(feature = "software-execution", test))]
     pub(crate) fn new() -> Self {
         static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
         Self(
@@ -72,6 +73,7 @@ impl InterpreterScope {
         )
     }
 }
+#[cfg(any(feature = "software-execution", test))]
 static INTERPRETER_ZERO: [u8; PAGE_SIZE as usize] = [0; PAGE_SIZE as usize];
 
 pub enum CpuSlice<'a, M> {
@@ -276,6 +278,7 @@ pub trait CpuMemory {
     /// # Safety
     /// Same live slice/scope-revalidation contract as interpreter_page. No
     /// accessor may run after the provider lifetime or ownership scope changes.
+    #[cfg(any(feature = "software-execution", test))]
     unsafe fn interpreter_read(&mut self, _address: u64) -> Option<crate::InterpreterRead> {
         None
     }
@@ -821,6 +824,7 @@ pub trait CpuMemory {
 }
 
 impl Memory {
+    #[cfg(any(feature = "software-execution", test))]
     fn export_software_page<const PUBLISH: bool>(
         &mut self,
         address: u64,
@@ -862,6 +866,7 @@ impl Memory {
             let page = self.translated_page_mut(entry);
             page.data_revision = page.data_revision.wrapping_add(1);
             self.owner.revision = self.owner.revision.wrapping_add(1);
+            #[cfg(any(feature = "software-execution", test))]
             self.note_parallel_write(entry.frame);
         }
         Some(InterpreterPage {
@@ -921,6 +926,7 @@ impl Memory {
             let page = self.translated_page_mut(entry);
             page.data_revision = page.data_revision.wrapping_add(1);
             self.owner.revision = self.owner.revision.wrapping_add(1);
+            #[cfg(any(feature = "software-execution", test))]
             self.note_parallel_write(entry.frame);
         }
         Some(crate::NativePage {
@@ -973,6 +979,7 @@ impl Memory {
                 &mut page.bytes,
                 alloc::sync::Arc::new(crate::mmu::PageBytes::Zero),
             );
+            #[cfg_attr(not(any(feature = "software-execution", test)), allow(unused_mut))]
             let mut owned = alloc::sync::Arc::try_unwrap(old).unwrap_or_else(|old| {
                 if page.charge.retains_contents() {
                     (*old).clone()
@@ -980,17 +987,18 @@ impl Memory {
                     crate::mmu::PageBytes::Zero
                 }
             });
+            #[cfg(any(feature = "software-execution", test))]
             if owned.is_zero() {
                 if let Some(bytes) = self.owner.mmu.as_ref().and_then(|mmu| mmu.page(base)) {
                     owned = alloc::sync::Arc::try_unwrap(bytes)
                         .unwrap_or_else(|_| unreachable!("fresh MMU page"));
                 }
             }
-            let storage = crate::SharedPage::from_owned(owned, None);
+            let storage = crate::SharedPage::from_owned(owned);
             self.owner.frames[frame].as_mut().unwrap().bytes =
                 alloc::sync::Arc::new(crate::mmu::PageBytes::Concurrent(storage));
-            if self.owner.parallel_cache.is_some() || self.owner.mm.tracking_mappings() {
-                self.owner.parallel_mappings.insert(base);
+            if self.owner.projected() || self.owner.mm.tracking_mappings() {
+                self.owner.edits.explicit.insert(base);
             }
             self.owner.revision = self.owner.revision.wrapping_add(1);
             self.invalidate_translations();
@@ -1030,7 +1038,7 @@ impl Memory {
             return Ok((false, true));
         }
         self.check(a, len, Access::Write)?;
-        self.prepare_mmu_write(a, len)?;
+        self.prepare_kernel_write(a, len)?;
         let page = self.page_for_access(a, len, Access::Write)?;
         if let Some(storage) = page.shared_write_storage() {
             let offset = (a % crate::PAGE_SIZE) as usize;
@@ -1088,10 +1096,12 @@ impl CpuMemory for Memory {
     fn guest_va_limit(&self) -> u64 {
         self.va_limit()
     }
+    #[cfg(any(feature = "software-execution", test))]
     fn interpreter_available(&self) -> bool {
         self.owner.shared().is_none() && !self.userfaults_active()
     }
 
+    #[cfg(any(feature = "software-execution", test))]
     unsafe fn interpreter_page(&mut self, address: u64, write: bool) -> Option<InterpreterPage> {
         self.export_software_page::<false>(address, write)
     }
@@ -1399,8 +1409,11 @@ impl CpuMemory for Memory {
             return None;
         }
         Some(InstructionEpochs([
+            #[cfg(not(any(feature = "software-execution", test)))]
+            None,
+            #[cfg(any(feature = "software-execution", test))]
             self.owner
-                .parallel_cache
+                .software_cache
                 .as_ref()
                 .and_then(|cache| cache.instruction_epoch()),
             self.owner.has_backings.then(crate::backing::revision_epoch),
@@ -1445,7 +1458,7 @@ impl CpuMemory for Memory {
                 }
             };
             page.bytes = alloc::sync::Arc::new(crate::mmu::PageBytes::Concurrent(
-                crate::SharedPage::from_owned(owned, None),
+                crate::SharedPage::from_owned(owned),
             ));
         }
         self.translated_page(entry).bytes.shared()?.data_token()
@@ -1499,7 +1512,7 @@ impl CpuMemory for Memory {
         if n == 0 || n > 16 {
             return Err(MemoryError::InvalidRange);
         }
-        self.prepare_mmu_write(a, n)?;
+        self.prepare_kernel_write(a, n)?;
         let page = self.page_for_access(a, n, Access::Write)?;
         if let Some(storage) = page.shared_write_storage() {
             let offset = (a % crate::PAGE_SIZE) as usize;
@@ -1627,7 +1640,7 @@ mod tests {
                 })
             ));
         }
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         memory.protect(0x2000, PAGE_SIZE, Permissions::RX).unwrap();
         let view = memory.parallel_view(&mut registry).unwrap();
         assert!(view
@@ -1794,7 +1807,7 @@ mod tests {
         view.write_array(0x1003, [5]).unwrap();
         assert_ne!(Some(before), view.data_page_identity(0x1003));
         drop(view);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         assert_eq!(m.read_array::<1>(0x1003).unwrap(), [5]);
     }
     #[cfg(feature = "native-code")]
@@ -1824,7 +1837,7 @@ mod tests {
         }
         assert_ne!(Some(next), first.data_page_identity(0x1000));
         drop((first, second));
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         assert_eq!(m.read_array::<8>(0x1000).unwrap(), [7u8; 8]);
         assert_eq!(m.read_array::<1>(0x2000).unwrap(), [2]);
     }
@@ -1854,7 +1867,7 @@ mod tests {
             .cpu_read_chunk(0x1fff, 2, |_| panic!("cross-page callback"))
             .is_err());
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         assert_eq!(memory.read_array::<8>(0x1000).unwrap(), 9u64.to_le_bytes());
     }
 
@@ -1995,7 +2008,7 @@ mod interpreter_page_tests {
         assert!(unsafe { first.try_exclusive_private() });
         assert_ne!(before, first.interpreter_scope());
         assert!(first.clone().interpreter_scope().is_none());
-        first.enable_hardware();
+        first.enable_fastmem();
         assert!(first.interpreter_scope().is_none());
     }
     #[test]
@@ -2126,7 +2139,7 @@ mod direct_page_tests {
             assert!(unsafe { s.cpu_direct_span(0x2000, 33 * PAGE_SIZE as usize, true) }.is_none());
         }
         drop(v);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
     }
     #[test]
     fn zero_read_export_does_not_retain_a_stale_bias_after_materialization() {
@@ -2151,7 +2164,7 @@ mod direct_page_tests {
             assert_eq!(s.read_array::<8>(0x4000).unwrap(), 77u64.to_le_bytes());
         }
         drop(v);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
     }
     #[test]
     fn readonly_worker_direct_export_never_grants_write_permission() {
@@ -2171,6 +2184,6 @@ mod direct_page_tests {
         assert_eq!(p.write, 0);
         assert!(unsafe { a.cpu_direct_page(0x2000, true) }.is_none());
         drop((a, b));
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
     }
 }

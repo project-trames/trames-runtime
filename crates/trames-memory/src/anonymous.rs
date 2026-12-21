@@ -71,7 +71,11 @@ impl Mm {
             Demand::Fork(_) => FORK_WRITE,
         };
         let key = (u128::from(page | kind) << 64) | u128::from(identity);
-        let (wait, created) = requests.intern(key, |_| true, || PageWait::demand(demand.clone()));
+        let (wait, created) = requests.intern(
+            key,
+            |wait| !wait.ready(),
+            || PageWait::demand(demand.clone()),
+        );
         // Retirement may have detached its batch just before installation.
         // A second actor can already hold the same wait.
         if !report.alive() {
@@ -99,6 +103,7 @@ impl MemoryReport {
             if let Some(mm) = memory.as_deref_mut() {
                 let base = (key >> 64) as u64 & !(PAGE_SIZE - 1);
                 match &wait.mapping {
+                    Demand::Fork(_) if wait.ready() => continue,
                     Demand::Fork(charge) => mm.activate_fork_write(base, charge),
                     Demand::Stack(limits) => {
                         let (soft, space) = limits.bounds();
@@ -130,6 +135,9 @@ enum PhysicalOwner {
 }
 #[derive(Clone, Copy)]
 pub(super) enum FileAccess {
+    // The file cache is still the read owner of a writable private VMA.
+    // No writable translation may name these bytes.
+    Borrowed,
     Denied,
     Shared,
     Deferred,
@@ -159,9 +167,27 @@ pub(super) struct Frozen {
     slot: usize,
     base: u64,
     permissions: Permissions,
-    code_revision: u64,
+    pub(super) code_revision: u64,
 }
 impl Frozen {
+    pub(super) fn private(
+        self,
+        mm: &Mm,
+        address: u64,
+        copy: impl FnOnce(&[u8; PAGE_SIZE as usize]) -> Result<Arc<SharedPage>, MemoryError>,
+    ) -> Result<Physical, MemoryError> {
+        let candidate = self
+            .charge
+            .prepare_fork_storage(|| copy(&self.origin))
+            .map_err(|e| e.at_access(address))?;
+        let bytes = self
+            .charge
+            .adopt_origin(mm, self.slot, None, candidate)?
+            .ok_or_else(|| mm.request_fork_write(address, &self.charge))?;
+        let mut page = self.resident(bytes);
+        page.fork_shared = false;
+        Ok(page)
+    }
     pub(super) fn resident(self, bytes: Arc<SharedPage>) -> Physical {
         Physical {
             base: self.base,
@@ -199,14 +225,16 @@ impl FileSlot {
         if let Some(access) = access {
             mm.check_userfault(address, access)?;
         }
-        let private = !self.shared && self.permissions.write;
+        let may_copy = !self.shared && self.permissions.write;
+        // Entering a writable VMA for a read does not detach the file.
+        // If two first faults race, the winning slot decides the identity.
+        // A writer losing to a read must withdraw that read translation.
         let active = self
             .fault
             .as_ref()
-            .filter(|file| file.private == private && file.current());
-        // A software actor can already be using the same winning bytes
-        // even if the provider now reports a resident page.
-        let resident = if private || active.is_some() {
+            .filter(|file| file.current() || (file.private && self.charge.written().is_some()));
+        let private = may_copy && access == Some(Access::Write);
+        let resident = if may_copy || active.is_some() {
             None
         } else {
             self.provider.shared_page()
@@ -240,8 +268,10 @@ impl FileSlot {
                 }
                 file.load().map_err(|e| e.at_access(address))?
             };
-            let target = if private {
+            let target = if file.private {
                 FileAccess::Private
+            } else if may_copy {
+                FileAccess::Borrowed
             } else {
                 FileAccess::Deferred
             };
@@ -324,9 +354,57 @@ impl Physical {
     pub(super) fn writable(&self) -> bool {
         self.permissions.write
             && !self.fork_shared
-            && !matches!(self.owner, PhysicalOwner::File(_, _, _, FileAccess::Denied))
+            && !matches!(
+                self.owner,
+                PhysicalOwner::File(_, _, _, FileAccess::Denied | FileAccess::Borrowed)
+            )
             && self.charge().write_ready()
             && !self.awaiting_fork()
+    }
+    pub(super) fn borrowed_file(&self) -> bool {
+        matches!(
+            self.owner,
+            PhysicalOwner::File(_, _, _, FileAccess::Borrowed)
+        )
+    }
+    // The caller excludes installations and user readers of an old
+    // physical mapping. Validate the source again under this custody. A
+    // reader may have released its permit while a different fork won.
+    pub(super) fn split_file(&mut self, mm: &Mm) -> Result<(), MemoryError> {
+        let PhysicalOwner::File(slot, charge, _, mode) = &mut self.owner else {
+            return Err(MemoryError::InvalidRange);
+        };
+        let index = mm.mappings.load().ok_or(MemoryError::InvalidRange)?;
+        let slots = index.slots.as_ref().ok_or(MemoryError::InvalidRange)?;
+        let source = slots
+            .inspect(*slot, |p| p.backing.as_ref()?.file_fault())
+            .flatten()
+            .ok_or(MemoryError::InvalidRange)?;
+        let fresh = if source.private {
+            source
+        } else {
+            if !source.get().is_some_and(|b| Arc::ptr_eq(b, &self.bytes)) {
+                return Err(MemoryError::InvalidRange);
+            }
+            let copy = charge.prepare_fork_storage(|| {
+                let bytes = crate::fork::try_arc(SharedPage::new(self.bytes.snapshot()))?;
+                source.split(bytes)
+            })?;
+            slots
+                .inspect(*slot, |p| {
+                    let b = p.backing.as_ref()?;
+                    if b.install_file_fault(Some(&source), &copy) {
+                        Some(copy.clone())
+                    } else {
+                        b.file_fault().filter(|f| f.private)
+                    }
+                })
+                .flatten()
+                .ok_or(MemoryError::InvalidRange)?
+        };
+        self.bytes = fresh.get().cloned().ok_or(MemoryError::InvalidRange)?;
+        *mode = FileAccess::Private;
+        Ok(())
     }
     pub(super) fn split_range(&self, bytes: Arc<SharedPage>, withdraw: impl FnOnce()) {
         let PhysicalOwner::Range(resident) = &self.owner else {
@@ -630,7 +708,7 @@ impl Store {
         ((index ^ (index >> 6)) as usize) & 63
     }
     pub fn get(&self, base: u64) -> Arc<Resident> {
-        self.get_with_slot(base, || None)
+        self.get_or_create(base, || Arc::new(SharedPage::zero()))
     }
     fn subpage(&self, r: &NativeRange, offset: usize) -> Arc<Resident> {
         debug_assert!(offset + PAGE_SIZE as usize <= r.len);
@@ -644,13 +722,17 @@ impl Store {
             charge: Charge::native(&self.account, &r.charge, offset),
         })
     }
+    #[cfg(any(feature = "software-execution", test))]
     pub fn get_with_slot(
         &self,
         base: u64,
         slot: impl FnOnce() -> Option<Arc<crate::mmu::Slot>>,
     ) -> Arc<Resident> {
+        self.get_or_create(base, || Arc::new(SharedPage::new_zero(slot())))
+    }
+    fn get_or_create(&self, base: u64, create: impl FnOnce() -> Arc<SharedPage>) -> Arc<Resident> {
         let shard = self.shard(base);
-        let mut slot = Some(slot);
+        let mut create = Some(create);
         let mut zero = None;
         loop {
             let (existing, range) = shard.inspect(|s| {
@@ -670,11 +752,7 @@ impl Store {
                 None => zero
                     .get_or_insert_with(|| {
                         Arc::new(Resident {
-                            owner: Owner::Private(SharedPage::from_owned(
-                                PageBytes::Zero,
-                                slot.take().unwrap()(),
-                            ))
-                            .into(),
+                            owner: Owner::Private(create.take().unwrap()()).into(),
                             charge: Charge::new(&self.account),
                         })
                     })
@@ -1213,6 +1291,39 @@ impl crate::RootRead<'_> {
     }
 }
 impl Mappings {
+    pub(super) fn hardware_block_range(
+        &self,
+        base: u64,
+        len: usize,
+    ) -> Option<Arc<dyn crate::HardwareRange>> {
+        let r = self.lookup(base)?;
+        if r.template.page.backing.is_some()
+            || base.checked_add(len as u64)? > r.end
+            || r.template.page.permissions != Permissions::RW
+        {
+            return None;
+        }
+        r.template.store.hardware_block_range(base, len)
+    }
+    pub(super) fn export_range(
+        &self,
+        base: u64,
+        len: usize,
+        access: Access,
+        allocate: impl FnOnce() -> Result<Arc<dyn crate::HardwareRange>, MemoryError>,
+    ) -> Result<Option<Arc<dyn crate::HardwareRange>>, MemoryError> {
+        let Some(r) = self.lookup(base) else {
+            return Ok(None);
+        };
+        if r.template.page.backing.is_some()
+            || base.checked_add(len as u64).is_none_or(|end| end > r.end)
+            || r.template.page.permissions != Permissions::RW
+            || access == Access::Execute
+        {
+            return Ok(None);
+        }
+        r.template.store.export_range(base, len, allocate)
+    }
     // Never consult a provider on speculative neighbor installation.
     pub(super) fn private_slot(
         &self,
@@ -1319,19 +1430,32 @@ impl Mappings {
             }
             SlotSource::Local(PhysicalSource::Immutable(frozen), provider) => {
                 check(frozen.permissions, provider.as_ref())?;
-                // A borrowed immutable origin can never become writable
-                // in place, including if the last sibling has just left.
-                if access == Some(Access::Write) {
-                    frozen
-                        .charge
-                        .ensure_write()
-                        .map_err(|e| e.at_access(address))?;
-                    return Err(mm.request_fork_write(address, &frozen.charge));
+                // A staged split is authoritative until the original slot
+                // adopts it. No previous export or immutable byte may be
+                // granted as writable, even after the last sibling exits.
+                if let Some((crate::residency::WriteSource::Split, bytes)) = frozen.charge.written()
+                {
+                    let mut page = frozen.resident(bytes);
+                    page.fork_shared = false;
+                    page
+                } else {
+                    let previous = frozen.charge.frozen_page(&frozen.origin);
+                    if access == Some(Access::Write)
+                        && (previous.is_some()
+                            || frozen.permissions.execute
+                            || mm.userfaults_active())
+                    {
+                        frozen
+                            .charge
+                            .ensure_write()
+                            .map_err(|e| e.at_access(address))?;
+                        return Err(mm.request_fork_write(address, &frozen.charge));
+                    }
+                    let Some(bytes) = previous else {
+                        return Ok(Some(PhysicalSource::Immutable(frozen)));
+                    };
+                    frozen.resident(bytes)
                 }
-                let Some(bytes) = frozen.charge.frozen_page(&frozen.origin) else {
-                    return Ok(Some(PhysicalSource::Immutable(frozen)));
-                };
-                frozen.resident(bytes)
             }
         };
         Ok(Some(PhysicalSource::Ready(page)))
@@ -1460,6 +1584,7 @@ impl Original {
     }
 }
 impl Anonymous {
+    #[cfg(any(feature = "software-execution", test))]
     pub(super) fn executable(&self) -> bool {
         self.executable != 0
     }
@@ -1832,7 +1957,7 @@ impl Memory {
             return Err(MemoryError::Overlap(address));
         }
         let observing = self.owner.live_mappings();
-        if observing.is_none() && self.has_parallel_users() {
+        if observing.is_none() && self.has_accessors() {
             return Ok(false);
         }
         self.admit_region(address, end, Some(Permissions::RW), None)?;
@@ -1852,17 +1977,17 @@ impl Memory {
         Ok(true)
     }
     pub(super) fn note_anonymous_change(&mut self, start: u64, end: u64) {
-        self.owner.parallel_anonymous_dirty = true;
-        if self.owner.parallel_cache.is_none() && !self.owner.mm.tracking_mappings() {
+        self.owner.edits.sparse = true;
+        if !self.owner.projected() && !self.owner.mm.tracking_mappings() {
             return;
         }
-        if let Some(last) = self.owner.parallel_anonymous_changes.last_mut() {
+        if let Some(last) = self.owner.edits.ranges.last_mut() {
             if start >= last.start && start <= last.end {
                 last.end = last.end.max(end);
                 return;
             }
         }
-        self.owner.parallel_anonymous_changes.push(start..end);
+        self.owner.edits.ranges.push(start..end);
     }
     pub(super) fn retire_anonymous_range(&mut self, start: u64, end: u64) {
         let original = &mut *self.owner;
@@ -1882,12 +2007,14 @@ impl Memory {
             });
         }
     }
+    #[cfg(any(feature = "software-execution", test))]
     pub(super) fn anonymous_index_changes(&self) -> Vec<core::ops::Range<u64>> {
-        let mut ranges = self.owner.parallel_anonymous_changes.clone();
+        let mut ranges = self.owner.edits.ranges.clone();
         ranges.extend(self.owner.anonymous_retired.iter().map(|r| r.start..r.end));
         ranges.extend(
             self.owner
-                .parallel_mappings
+                .edits
+                .explicit
                 .iter()
                 .map(|&base| base..base + PAGE_SIZE),
         );
@@ -1916,7 +2043,8 @@ impl Memory {
             backing: None,
             mapping: self.owner.code_revision,
             data_revision: 0,
-            parallel_dirty: false,
+            #[cfg(any(feature = "software-execution", test))]
+            translation_dirty: false,
         }
     }
     fn activate_fork_write(&mut self, base: u64, binding: &alloc::sync::Weak<dyn Send + Sync>) {
@@ -1928,17 +2056,30 @@ impl Memory {
         };
         if let Some(&index) = self.owner.pages.get(&base) {
             let page = self.owner.frames[index].as_ref().unwrap();
-            if !matches(&page.charge)
-                || !page.permissions.write
-                || page
-                    .backing
-                    .as_ref()
-                    .is_some_and(|b| b.shared || !b.private_current())
-            {
+            if !matches(&page.charge) || !page.permissions.write {
                 return;
             }
+            if let Some(backing) = page.backing.as_ref() {
+                if backing.shared {
+                    return;
+                }
+                if !backing.private_current() {
+                    // The original slot remains charged and the old read
+                    // mapping is revoked even if the subsequent load parks.
+                    let Some(old) = backing.file_fault().filter(|f| !f.private) else {
+                        return;
+                    };
+                    let Some(input) = crate::backing::FileInput::new(&backing.object, false) else {
+                        return;
+                    };
+                    let copy = crate::backing::FileFault::new(input, true);
+                    if !backing.install_file_fault(Some(&old), &copy) {
+                        return;
+                    }
+                }
+            }
             page.charge.finish_joined_fork();
-            if self.owner.parallel_mappings.insert(base) {
+            if self.owner.edits.explicit.insert(base) {
                 self.invalidate_translations();
                 self.owner.revision = self.owner.revision.wrapping_add(1);
             }
@@ -2036,14 +2177,16 @@ impl Memory {
         }
         self.retire_anonymous_range(lo, hi);
         self.owner.anonymous.remove(lo, hi);
-        self.owner.parallel_anonymous_dirty = true;
+        self.owner.edits.sparse = true;
         self.owner.revision = self.owner.revision.wrapping_add(1);
     }
     pub(super) fn materialize_descriptors(&mut self, address: u64, len: usize) {
         if self.owner.anonymous.ranges.is_empty() || len == 0 {
             return;
         }
+        #[cfg(any(feature = "software-execution", test))]
         let base = address & !(PAGE_SIZE - 1);
+        #[cfg(any(feature = "software-execution", test))]
         if len <= (PAGE_SIZE - address % PAGE_SIZE) as usize
             && self.cached_translation(base).is_some_and(|entry| {
                 entry.matches(base, Translation::VALID) && entry.frame & TOKEN == 0
@@ -2058,7 +2201,7 @@ impl Memory {
             }
             let range = self.owner.anonymous.containing(base).unwrap().1;
             let mut page = if range.template.page.backing.is_none()
-                && !self.has_parallel_users()
+                && !self.has_accessors()
                 && range.template.store.lookup(base).is_none()
                 && !range.template.store.native_contains(base)
             {
@@ -2068,7 +2211,7 @@ impl Memory {
             } else {
                 self.take_sparse_page(base)
             };
-            if !self.has_parallel_users() {
+            if !self.has_accessors() {
                 let range = self.owner.anonymous.containing(base).unwrap().1;
                 range.template.store.remove(base);
                 if !page.charge.retains_contents() {
@@ -2080,7 +2223,7 @@ impl Memory {
             self.retire_anonymous_range(base, base + PAGE_SIZE);
             self.owner.anonymous.remove(base, base + PAGE_SIZE);
             self.insert_owned_page(base, page);
-            self.owner.parallel_anonymous_dirty = true;
+            self.owner.edits.sparse = true;
             self.owner.revision = self.owner.revision.wrapping_add(1);
         }
     }
@@ -2105,8 +2248,8 @@ impl Memory {
             };
             self.owner.pages.insert(base, frame);
         }
-        if self.owner.parallel_cache.is_some() || self.owner.mm.tracking_mappings() {
-            self.owner.parallel_mappings.insert(base);
+        if self.owner.projected() || self.owner.mm.tracking_mappings() {
+            self.owner.edits.explicit.insert(base);
         }
         Ok(())
     }
@@ -2176,7 +2319,7 @@ impl Memory {
         // Readers of a retired generation must not follow a new root.
         // Metadata refresh at the next access preserves physical ownership.
         drop(self.owner.mm.mappings.take());
-        self.owner.parallel_anonymous_dirty = true;
+        self.owner.edits.sparse = true;
         self.invalidate_translations();
     }
 }
@@ -2336,7 +2479,7 @@ mod tests {
         assert_eq!(first.read_array::<8>(base).unwrap(), 8u64.to_le_bytes());
         drop(first);
         drop(second);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         assert_eq!(m.read_u64(base).unwrap(), 8);
         assert!(
             m.owner.pages.is_empty(),
@@ -2364,15 +2507,15 @@ mod tests {
                     parent.map(base, 1 << 30, Permissions::RW).unwrap();
                     let mut registry = Registry::default();
                     if hardware {
-                        registry.use_hardware();
+                        registry.use_fastmem();
                     }
                     let mut view = parent.parallel_view(&mut registry).unwrap();
                     if hardware {
-                        view.enable_hardware();
+                        view.enable_fastmem();
                     }
                     view.write_array(base, [17; 8]).unwrap();
                     drop(view);
-                    parent.commit_parallel().unwrap();
+                    parent.publish_joined().unwrap();
                     assert!(parent.owner.pages.is_empty());
                     let child = parent.try_fork().unwrap();
                     if protect {
@@ -2382,11 +2525,11 @@ mod tests {
                     if worker {
                         let mut view = parent.parallel_view(&mut registry).unwrap();
                         if hardware {
-                            view.enable_hardware();
+                            view.enable_fastmem();
                         }
                         view.write_array(base, [29; 8]).unwrap();
                         drop(view);
-                        parent.commit_parallel().unwrap();
+                        parent.publish_joined().unwrap();
                     } else {
                         parent.write_array(base, [29; 8]).unwrap();
                     }
@@ -2410,17 +2553,15 @@ mod tests {
         let base = 1 << 32;
         let mut mm = Memory::unprojected(1 << 26);
         mm.map(base, 1 << 30, Permissions::RW).unwrap();
-        let mut registry = Registry::default();
-        registry.use_hardware_cow();
-        let mut writer = mm.parallel_view(&mut registry).unwrap();
-        writer.enable_hardware();
+
+        let mut writer = mm.task_memory().unwrap();
         for i in 0..64 {
             writer
                 .write_array(base + i * 7 * PAGE_SIZE, [i as u8 + 11])
                 .unwrap();
         }
         drop(writer);
-        mm.commit_parallel().unwrap();
+        mm.publish_joined().unwrap();
         assert!(mm.owner.frames.is_empty() && mm.owner.pages.is_empty());
         mm
     }
@@ -2553,13 +2694,11 @@ mod tests {
         mm.protect(base, 1 << 30, Permissions::RX).unwrap();
         let identity = mm.instruction_page_identity(inner).unwrap();
         mm.protect(inner, PAGE_SIZE, Permissions::RW).unwrap();
-        let mut registry = Registry::default();
-        registry.use_hardware_cow();
-        let mut writer = mm.parallel_view(&mut registry).unwrap();
-        writer.enable_hardware();
+
+        let mut writer = mm.task_memory().unwrap();
         writer.write_array(inner, [87]).unwrap();
         drop(writer);
-        mm.commit_parallel().unwrap();
+        mm.publish_joined().unwrap();
         assert!(mm.owner.pages.is_empty());
         mm.protect(inner, PAGE_SIZE, Permissions::RX).unwrap();
         assert_eq!(mm.owner.anonymous.ranges.len(), 3);
@@ -2572,9 +2711,8 @@ mod tests {
     #[test]
     fn sparse_budget_active_worker_does_not_allow_rebinding() {
         let mut mm = charged_sparse();
-        let mut registry = Registry::default();
-        registry.use_hardware_cow();
-        let view = mm.parallel_view(&mut registry).unwrap();
+
+        let view = mm.task_memory().unwrap();
         assert_eq!(mm.set_total_limit(1 << 20), Err(MemoryError::InvalidRange));
         assert_eq!(
             mm.set_cgroup_controlled(true),
@@ -2583,7 +2721,7 @@ mod tests {
         assert!(!mm.cgroup_controlled());
         assert_eq!(view.read_array::<1>(1 << 32), Ok([11]));
         drop(view);
-        mm.commit_parallel().unwrap();
+        mm.publish_joined().unwrap();
         mm.set_total_limit(1 << 20).unwrap();
         mm.set_cgroup_controlled(true).unwrap();
         assert!(mm.cgroup_controlled());
@@ -2631,61 +2769,68 @@ mod tests {
         let fresh = 1 << 34;
         let mut parent = Memory::unprojected(1 << 26);
         parent.map(base, 1 << 30, Permissions::RW).unwrap();
-        let mut registry = Registry::default();
-        registry.use_hardware_cow();
-        let mut init = parent.parallel_view(&mut registry).unwrap();
-        init.enable_hardware();
+        let registry = Registry::default();
+        let mut init = parent.task_memory().unwrap();
         for i in 0..64 {
             init.write_array(base + i * PAGE_SIZE, [i as u8 + 19])
                 .unwrap();
         }
         drop(init);
-        parent.commit_parallel().unwrap();
+        parent.publish_joined().unwrap();
         let mut child = parent.try_fork().unwrap();
         let mut second = child.try_fork().unwrap();
         for mm in [&mut parent, &mut child, &mut second] {
             mm.memory_report().bind_read_waker(Arc::new(|_| {}));
             mm.map(fresh, PAGE_SIZE, Permissions::RW).unwrap();
-            let mut v = mm.parallel_view(&mut registry).unwrap();
-            v.enable_hardware();
+            let mut v = mm.task_memory().unwrap();
             assert!(
                 mm.owner.pages.is_empty() && mm.owner.frames.is_empty(),
                 "eagerly promoted {} pages",
                 mm.owner.pages.len()
             );
-            assert!(!v.hardware_page_info(base).unwrap().writable);
+            assert!(!v.mm().hosted_root().page_info(base).unwrap().writable);
             assert_eq!(v.read_array::<1>(base + PAGE_SIZE).unwrap(), [20]);
             v.write_array(fresh, [9]).unwrap();
             drop(v);
-            mm.commit_parallel().unwrap();
+            mm.publish_joined().unwrap();
         }
-        let mut reader = parent.parallel_view(&mut registry).unwrap();
-        reader.enable_hardware();
+        let mut reader = parent.task_memory().unwrap();
         let mut writer = reader.clone();
-        let before = reader.hardware_page_info(base).unwrap();
+        let before = reader.mm().hosted_root().page_info(base).unwrap();
+        // Task existence alone does not hold a mapping read. Keep a real
+        // sibling installer active through both writes.
+        let peer = reader.clone();
+        let admission = peer.mm().hosted_root();
         let Err(MemoryError::Pending(first)) = writer.write_array(base, [221]) else {
             panic!("unguarded writer must rejoin");
         };
-        assert!(!reader.hardware_page_info(base).unwrap().writable);
+        assert!(!reader.mm().hosted_root().page_info(base).unwrap().writable);
         assert_eq!(reader.read_array::<1>(base).unwrap(), [19]);
         let Err(MemoryError::Pending(again)) = reader.write_array(base + 7, [241]) else {
             panic!("duplicate write must coalesce");
         };
         assert!(Arc::ptr_eq(&first.wait, &again.wait));
         assert!(!parent.activate_proc_reads());
-        drop((reader, writer));
-        parent.commit_parallel().unwrap();
+        drop(admission);
+        drop((reader, writer, peer));
+        parent.publish_joined().unwrap();
         assert!(parent.activate_proc_reads() && first.wait.ready());
-        let mut next = parent.parallel_view(&mut registry).unwrap();
-        next.enable_hardware();
+        let mut next = parent.task_memory().unwrap();
         next.write_array(base, [221]).unwrap();
         assert_ne!(
             before.storage_id,
-            next.hardware_page_info(base).unwrap().storage_id
+            next.mm().hosted_root().page_info(base).unwrap().storage_id
         );
-        assert!(!next.hardware_page_info(base + PAGE_SIZE).unwrap().writable);
+        assert!(
+            !next
+                .mm()
+                .hosted_root()
+                .page_info(base + PAGE_SIZE)
+                .unwrap()
+                .writable
+        );
         drop(next);
-        parent.commit_parallel().unwrap();
+        parent.publish_joined().unwrap();
         assert_eq!(child.read_array::<1>(base).unwrap(), [19]);
         assert_eq!(second.read_array::<1>(base).unwrap(), [19]);
         assert_eq!(parent.read_array::<1>(base).unwrap(), [221]);
@@ -2701,16 +2846,14 @@ mod tests {
         let size = 1 << 30;
         let mut parent = Memory::unprojected(1 << 26);
         parent.map(base, size, Permissions::RW).unwrap();
-        let mut registry = Registry::default();
-        registry.use_hardware_cow();
-        let mut view = parent.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+
+        let mut view = parent.task_memory().unwrap();
         for i in 0..3 {
             view.write_array(base + i * PAGE_SIZE, [i as u8 + 17])
                 .unwrap();
         }
         drop(view);
-        parent.commit_parallel().unwrap();
+        parent.publish_joined().unwrap();
         let original = Arc::downgrade(
             &parent
                 .owner
@@ -2766,7 +2909,7 @@ mod tests {
         child.write_array(base + 3 * PAGE_SIZE, [17]).unwrap();
         assert_eq!(view.read_array::<1>(base + 3 * PAGE_SIZE).unwrap(), [0]);
         drop(view);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         assert_eq!(m.read_array::<8>(base + PAGE_SIZE).unwrap(), [9; 8]);
     }
 
@@ -2797,7 +2940,7 @@ mod tests {
         for thread in threads {
             thread.join().unwrap();
         }
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         assert_eq!(m.read_u64(base).unwrap(), 8192);
         assert_ne!(m.revision(), before);
         assert!(m.owner.pages.is_empty());
@@ -2816,7 +2959,7 @@ mod tests {
                 .unwrap();
         }
         drop(view);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         assert!(m.owner.pages.is_empty());
         m.unmap(base + PAGE_SIZE, PAGE_SIZE).unwrap();
         assert_eq!(m.resident_bytes(), 3 * PAGE_SIZE as usize);
@@ -2824,7 +2967,7 @@ mod tests {
         let mut view = m.parallel_view(&mut registry).unwrap();
         view.write_array(base, [17]).unwrap();
         drop(view);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         assert_eq!(m.read_array::<1>(base).unwrap(), [17]);
         assert_eq!(child.read_array::<1>(base).unwrap(), [1]);
         assert_eq!(m.read_array::<1>(base + 2 * PAGE_SIZE).unwrap(), [3]);
@@ -2847,7 +2990,7 @@ mod tests {
             }
         }
         drop(view);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         assert!(m.owner.pages.is_empty());
         PRUNE_VISITS.set(0);
         m.unmap(a + PAGE_SIZE, PAGE_SIZE).unwrap();
@@ -2871,17 +3014,17 @@ mod tests {
         old.write_array(base + PAGE_SIZE, [9]).unwrap();
         backing::backing_changed();
         drop(m.parallel_view(&mut registry).unwrap());
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         let before = m.revision();
         old.write_array(base, [11]).unwrap();
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         assert_ne!(m.revision(), before);
         assert_eq!(m.read_array::<1>(base).unwrap(), [11]);
         m.unmap(base + PAGE_SIZE, PAGE_SIZE).unwrap();
         drop(m.parallel_view(&mut registry).unwrap());
         assert_eq!(m.resident_bytes(), 2 * PAGE_SIZE as usize);
         drop(old);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         m.reclaim_unused();
         assert_eq!(m.resident_bytes(), PAGE_SIZE as usize);
         assert_eq!(m.read_array::<1>(base).unwrap(), [11]);
@@ -2904,7 +3047,7 @@ mod tests {
         let target = first + 1000 * stride;
         view.write_array(target + PAGE_SIZE, [23]).unwrap();
         drop(view);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         PRUNE_SCOPES.set(0);
         INDEX_VISITS.set(0);
         REGION_LISTS.set(0);
@@ -2950,14 +3093,14 @@ mod tests {
         let view = m.parallel_view(&mut registry).unwrap();
         assert_eq!(view.read_array::<1>(b).unwrap(), [0]);
         drop(view);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         assert_eq!(m.read_array::<1>(b).unwrap(), [0]);
         m.write_array(a, [7]).unwrap();
         m.remap(a, len, c, len, false).unwrap();
         let mut view = m.parallel_view(&mut registry).unwrap();
         view.write_array(b, [17]).unwrap();
         drop(view);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         assert_eq!(m.read_array::<1>(b).unwrap(), [17]);
         assert_eq!(m.read_array::<1>(c).unwrap(), [7]);
     }
@@ -3010,7 +3153,7 @@ mod tests {
         assert_eq!(m.read_array::<1>(base).unwrap(), [0]);
         assert_eq!(view.read_array::<1>(base).unwrap(), [42]);
         drop(view);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         m.reclaim_unused();
         assert_eq!(m.resident_bytes(), 0);
         m.write_array(base + PAGE_SIZE, [7]).unwrap();
@@ -3090,14 +3233,17 @@ mod native_tests {
             Ok(())
         }
     }
-    fn setup(limit: usize) -> (Memory, Registry) {
+    fn setup(limit: usize) -> Memory {
         let mut m = Memory::new(limit);
         m.map(0x200000, HARDWARE_MAPPING_CHUNK_SIZE, Permissions::RW)
             .unwrap();
-        let mut r = Registry::default();
-        r.use_hardware();
         m.prepare_hardware().unwrap();
-        (m, r)
+        m
+    }
+    fn fastmem_setup(limit: usize) -> (Memory, Registry) {
+        let mut registry = Registry::default();
+        registry.use_fastmem();
+        (setup(limit), registry)
     }
     #[test]
     fn ordinary_page_can_win_while_extent_provider_runs_and_failed_claims_release() {
@@ -3172,19 +3318,30 @@ mod native_tests {
     #[test]
     fn native_extent_admission_respects_existing_owners_and_vma_boundaries() {
         const LEN: u64 = 65536;
-        let (mut m, mut r) = setup(ADDRESS_LIMIT as usize);
-        let mut v = m.parallel_view(&mut r).unwrap();
-        v.enable_hardware();
+        let (mut m, mut r) = fastmem_setup(ADDRESS_LIMIT as usize);
+        let v = m.parallel_view(&mut r).unwrap();
         let small = Native::with_len(LEN as usize);
         unsafe {
-            v.export_hardware_extent(0x21f000, LEN, || Ok(small.clone()))
+            v.mm()
+                .read_root()
+                .ok()
+                .unwrap()
+                .export_hardware_extent(0x21f000, LEN, || Ok(small.clone()))
                 .unwrap()
                 .unwrap();
             assert!(v
+                .mm()
+                .read_root()
+                .ok()
+                .unwrap()
                 .export_hardware_range(0x200000, || panic!())
                 .unwrap()
                 .is_none());
             assert!(v
+                .mm()
+                .read_root()
+                .ok()
+                .unwrap()
                 .export_hardware_extent(0x218000, LEN / 2, || panic!())
                 .unwrap()
                 .is_none());
@@ -3200,20 +3357,23 @@ mod native_tests {
         small.resident.store(PAGE_SIZE as usize, Ordering::Relaxed);
         assert_eq!(v.read_array::<8>(0x213000).unwrap(), 713u64.to_le_bytes());
         drop(v);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         m.protect(0x22f000, PAGE_SIZE, Permissions::R).unwrap();
         m.unmap(0x236000, PAGE_SIZE).unwrap();
-        let mut v = m.parallel_view(&mut r).unwrap();
-        v.enable_hardware();
+        let v = m.parallel_view(&mut r).unwrap();
         for address in [0x220000, 0x230000] {
-            assert!(
-                unsafe { v.export_hardware_extent(address, LEN, || panic!()) }
+            assert!(unsafe {
+                v.mm()
+                    .read_root()
+                    .ok()
                     .unwrap()
-                    .is_none()
-            );
+                    .export_hardware_extent(address, LEN, || panic!())
+            }
+            .unwrap()
+            .is_none());
         }
         drop(v);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         let mut child = m.clone();
         child.write_array(0x213000, 714u64.to_le_bytes()).unwrap();
         assert_eq!(m.read_array::<8>(0x213000).unwrap(), 713u64.to_le_bytes());
@@ -3225,28 +3385,38 @@ mod native_tests {
     }
     #[test]
     fn refused_block_does_not_poison_its_empty_prefix() {
-        let (mut m, mut r) = setup(ADDRESS_LIMIT as usize);
-        let mut v = m.parallel_view(&mut r).unwrap();
-        v.enable_hardware();
+        let (mut m, mut r) = fastmem_setup(ADDRESS_LIMIT as usize);
+        let v = m.parallel_view(&mut r).unwrap();
         v.read_array::<8>(0x218000).unwrap();
         unsafe {
             assert!(v
+                .mm()
+                .read_root()
+                .ok()
+                .unwrap()
                 .export_hardware_range(0x200000, || panic!())
                 .unwrap()
                 .is_none());
             assert!(v
+                .mm()
+                .read_root()
+                .ok()
+                .unwrap()
                 .export_hardware_extent(0x200000, 65536, || Ok(Native::with_len(65536)))
                 .unwrap()
                 .is_some());
         }
-        let (mut m, mut r) = setup(65536);
-        let mut v = m.parallel_view(&mut r).unwrap();
-        v.enable_hardware();
-        assert!(
-            unsafe { v.export_hardware_extent(0x200000, 65536, || panic!()) }
+        let (mut m, mut r) = fastmem_setup(65536);
+        let v = m.parallel_view(&mut r).unwrap();
+        assert!(unsafe {
+            v.mm()
+                .read_root()
+                .ok()
                 .unwrap()
-                .is_none()
-        );
+                .export_hardware_extent(0x200000, 65536, || panic!())
+        }
+        .unwrap()
+        .is_none());
     }
     #[test]
     fn native_peak_ceiling_skips_queries_but_current_and_growth_stay_fresh() {
@@ -3254,15 +3424,20 @@ mod native_tests {
         let target = Arc::new(crate::CgroupMemoryTarget::default());
         target.set(Some(group.clone()));
         let _scope = target.scope();
-        let (mut memory, mut registry) = setup(ADDRESS_LIMIT as usize);
+        let mut memory = setup(ADDRESS_LIMIT as usize);
         let native = Native::new();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
-        unsafe { view.export_hardware_range(0x200000, || Ok(native.clone())) }
-            .unwrap()
-            .unwrap();
+        let view = memory.task_memory().unwrap();
+        unsafe {
+            view.mm()
+                .read_root()
+                .ok()
+                .unwrap()
+                .export_hardware_range(0x200000, || Ok(native.clone()))
+        }
+        .unwrap()
+        .unwrap();
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         assert_eq!(memory.peak_resident_bytes(), 0);
         native.resident.store(PAGE_SIZE as usize, Ordering::Relaxed);
         assert_eq!(memory.peak_resident_bytes(), PAGE_SIZE as usize);
@@ -3282,13 +3457,18 @@ mod native_tests {
             .map(0x400000, HARDWARE_MAPPING_CHUNK_SIZE, Permissions::RW)
             .unwrap();
         let second = Native::new();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
-        unsafe { view.export_hardware_range(0x400000, || Ok(second.clone())) }
-            .unwrap()
-            .unwrap();
+        let view = memory.task_memory().unwrap();
+        unsafe {
+            view.mm()
+                .read_root()
+                .ok()
+                .unwrap()
+                .export_hardware_range(0x400000, || Ok(second.clone()))
+        }
+        .unwrap()
+        .unwrap();
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         native.resident.store(native.len(), Ordering::Relaxed);
         second.resident.store(second.len(), Ordering::Relaxed);
         assert_eq!(memory.peak_resident_bytes(), native.len() + second.len());
@@ -3317,29 +3497,31 @@ mod native_tests {
                 native
             })
             .collect();
-        let mut registry = Registry::default();
-        registry.use_hardware();
+
         memory.prepare_hardware().unwrap();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+        let view = memory.task_memory().unwrap();
         for (i, owner) in owners.iter().enumerate() {
             unsafe {
-                view.export_hardware_range(0x200000 + i as u64 * length, || Ok(owner.clone()))
+                view.mm()
+                    .read_root()
+                    .ok()
+                    .unwrap()
+                    .export_hardware_range(0x200000 + i as u64 * length, || Ok(owner.clone()))
             }
             .unwrap()
             .unwrap();
         }
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         if bulk {
             memory
                 .unmap(0x200000, owners.len() as u64 * length)
                 .unwrap();
-            memory.commit_parallel().unwrap();
+            memory.publish_joined().unwrap();
         } else {
             for i in 0..owners.len() {
                 memory.unmap(0x200000 + i as u64 * length, length).unwrap();
-                memory.commit_parallel().unwrap();
+                memory.publish_joined().unwrap();
             }
         }
         assert_eq!(memory.resident_bytes(), 0);
@@ -3360,22 +3542,27 @@ mod native_tests {
     #[test]
     fn last_native_extent_samples_unmap_but_not_unobserved_teardown() {
         for unmap in [true, false] {
-            let (mut memory, mut registry) = setup(ADDRESS_LIMIT as usize);
+            let mut memory = setup(ADDRESS_LIMIT as usize);
             let native = Native::new();
-            let mut view = memory.parallel_view(&mut registry).unwrap();
-            view.enable_hardware();
-            unsafe { view.export_hardware_range(0x200000, || Ok(native.clone())) }
-                .unwrap()
-                .unwrap();
+            let view = memory.task_memory().unwrap();
+            unsafe {
+                view.mm()
+                    .read_root()
+                    .ok()
+                    .unwrap()
+                    .export_hardware_range(0x200000, || Ok(native.clone()))
+            }
+            .unwrap()
+            .unwrap();
             unsafe {
                 native.pointer().cast::<u64>().write(117);
             }
             native.resident.store(PAGE_SIZE as usize, Ordering::Relaxed);
             drop(view);
-            memory.commit_parallel().unwrap();
+            memory.publish_joined().unwrap();
             if unmap {
                 memory.unmap(0x200000, HARDWARE_MAPPING_CHUNK_SIZE).unwrap();
-                memory.commit_parallel().unwrap();
+                memory.publish_joined().unwrap();
                 assert_eq!(memory.peak_resident_bytes(), PAGE_SIZE as usize);
                 assert_eq!(memory.resident_bytes(), 0);
             } else {
@@ -3400,20 +3587,22 @@ mod native_tests {
                 native
             })
             .collect();
-        let mut registry = Registry::default();
-        registry.use_hardware();
+
         memory.prepare_hardware().unwrap();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+        let view = memory.task_memory().unwrap();
         for (i, owner) in owners.iter().enumerate() {
             unsafe {
-                view.export_hardware_range(0x200000 + i as u64 * length, || Ok(owner.clone()))
+                view.mm()
+                    .read_root()
+                    .ok()
+                    .unwrap()
+                    .export_hardware_range(0x200000 + i as u64 * length, || Ok(owner.clone()))
             }
             .unwrap()
             .unwrap();
         }
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         let queries = || {
             owners
                 .iter()
@@ -3423,8 +3612,8 @@ mod native_tests {
         let before = queries();
         for i in 0..owners.len() {
             memory.unmap(0x200000 + i as u64 * length, length).unwrap();
-            drop(memory.parallel_view(&mut registry).unwrap());
-            memory.commit_parallel().unwrap();
+            drop(memory.task_memory().unwrap());
+            memory.publish_joined().unwrap();
         }
         assert_eq!(memory.peak_resident_bytes(), owners.len() * length as usize);
         assert_eq!(memory.resident_bytes(), 0);
@@ -3433,99 +3622,144 @@ mod native_tests {
             "one sample captures the peak before release"
         );
     }
-    fn cold_native_mapping() -> (Memory, Registry) {
-        let (mut m, mut registry) = setup(ADDRESS_LIMIT as usize);
-        let mut view = m.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+    // A previously exported native extent can still have dormant PTEs.
+    // Exercise the real mapping withdrawal and retry, without restoring
+    // an old View to perform the copy on the caller's behalf.
+    fn write_forked_extent(
+        memory: &mut Memory,
+        mut task: crate::TaskMemory,
+        address: u64,
+        value: u8,
+    ) {
+        let report = memory.memory_report();
+        report.bind_read_waker(Arc::new(|_| {}));
+        match task.write_array(address, [value]) {
+            Ok(()) => {}
+            Err(MemoryError::Pending(fault)) => {
+                assert_eq!(fault.address, address);
+                assert!(report.has_requested_reads());
+                drop(task);
+                memory.publish_joined().unwrap();
+                assert!(memory.activate_proc_reads() && fault.wait.ready());
+                let mut resumed = memory.task_memory().unwrap();
+                resumed.write_array(address, [value]).unwrap();
+            }
+            result => panic!("unexpected native COW result {result:?}"),
+        }
+    }
+
+    fn cold_native_mapping() -> Memory {
+        let mut m = setup(ADDRESS_LIMIT as usize);
+        let view = m.task_memory().unwrap();
         let native = Native::new();
         // SAFETY: only the stopped actor can access this original backing.
         // Simulate a dirty page which the host paged out: residency returns
         // zero but populated_pages still includes the modified bytes.
         unsafe {
-            view.export_hardware_range(0x200000, || Ok(native.clone()))
+            view.mm()
+                .read_root()
+                .ok()
+                .unwrap()
+                .export_hardware_range(0x200000, || Ok(native.clone()))
                 .unwrap()
                 .unwrap();
             native.pointer().add(3 * PAGE_SIZE as usize).write(73);
         }
         drop(view);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         assert_eq!(m.resident_bytes(), 0);
-        (m, registry)
+        m
     }
 
     #[test]
     fn sparse_budget_reopens_an_untouched_vma_created_at_a_lower_limit() {
         for control in [false, true] {
-            let (mut mm, mut registry) = setup(16 << 20);
+            let mut mm = setup(16 << 20);
             if control {
                 mm.set_cgroup_controlled(true).unwrap();
             }
             mm.set_limit(ADDRESS_LIMIT as usize).unwrap();
             if control {
-                let mut v = mm.parallel_view(&mut registry).unwrap();
-                v.enable_hardware();
+                let v = mm.task_memory().unwrap();
                 assert!(!v.mm().hardware_ranges_enabled());
                 drop(v);
-                mm.commit_parallel().unwrap();
+                mm.publish_joined().unwrap();
                 mm.set_cgroup_controlled(false).unwrap();
             }
-            let mut v = mm.parallel_view(&mut registry).unwrap();
-            v.enable_hardware();
+            let v = mm.task_memory().unwrap();
             assert!(v.mm().hardware_ranges_enabled());
             // SAFETY: the sole actor supplies an aligned, untouched allocation.
-            let block = unsafe { v.export_hardware_range(0x200000, || Ok(Native::new())) }.unwrap();
+            let block = unsafe {
+                v.mm()
+                    .read_root()
+                    .ok()
+                    .unwrap()
+                    .export_hardware_range(0x200000, || Ok(Native::new()))
+            }
+            .unwrap();
             assert!(block.is_some());
             drop(v);
-            mm.commit_parallel().unwrap();
+            mm.publish_joined().unwrap();
             assert!(mm.owner.pages.is_empty() && mm.owner.frames.is_empty());
         }
     }
 
     #[test]
     fn sparse_budget_rechecks_per_page_residency_before_withdrawing_a_native_run() {
-        let (mut mm, mut registry) = setup(ADDRESS_LIMIT as usize);
+        let mut mm = setup(ADDRESS_LIMIT as usize);
         let native = Native::new();
-        let mut v = mm.parallel_view(&mut registry).unwrap();
-        v.enable_hardware();
+        let v = mm.task_memory().unwrap();
         // SAFETY: this actor is the only user of the aligned range.
         unsafe {
-            v.export_hardware_range(0x200000, || Ok(native.clone()))
+            v.mm()
+                .read_root()
+                .ok()
+                .unwrap()
+                .export_hardware_range(0x200000, || Ok(native.clone()))
                 .unwrap()
                 .unwrap();
             native.pointer().add(3 * PAGE_SIZE as usize).write(97);
         }
         drop(v);
-        mm.commit_parallel().unwrap();
+        mm.publish_joined().unwrap();
         native.page_in_after_query.store(true, Ordering::Relaxed);
         assert_eq!(mm.set_limit(0), Err(MemoryError::Limit));
         assert_eq!(mm.limit(), ADDRESS_LIMIT as usize);
         assert_eq!(mm.resident_bytes(), PAGE_SIZE as usize);
-        let mut v = mm.parallel_view(&mut registry).unwrap();
-        v.enable_hardware();
-        assert!(v.hardware_block_range(0x200000).is_some());
+        let v = mm.task_memory().unwrap();
+        assert!(v
+            .mm()
+            .read_root()
+            .ok()
+            .unwrap()
+            .hardware_block_range(0x200000)
+            .is_some());
         drop(v);
-        mm.commit_parallel().unwrap();
+        mm.publish_joined().unwrap();
         mm.set_limit(PAGE_SIZE as usize).unwrap();
         assert_eq!(mm.read_array::<1>(0x203000), Ok([97]));
         assert_eq!(mm.resident_bytes(), PAGE_SIZE as usize);
     }
     #[test]
     fn sparse_budget_native_failed_transfer_leaves_whole_run_and_original_rss() {
-        let (mut mm, mut registry) = setup(ADDRESS_LIMIT as usize);
+        let mut mm = setup(ADDRESS_LIMIT as usize);
         let native = Native::new();
-        let mut v = mm.parallel_view(&mut registry).unwrap();
-        v.enable_hardware();
+        let v = mm.task_memory().unwrap();
         // SAFETY: the complete actor set is stopped; only this test owns
         // the original bytes. Page three is resident, earlier offsets cold.
         unsafe {
-            v.export_hardware_range(0x200000, || Ok(native.clone()))
+            v.mm()
+                .read_root()
+                .ok()
+                .unwrap()
+                .export_hardware_range(0x200000, || Ok(native.clone()))
                 .unwrap()
                 .unwrap();
             native.pointer().add(3 * PAGE_SIZE as usize).write(85);
         }
         native.resident.store(PAGE_SIZE as usize, Ordering::Relaxed);
         drop(v);
-        mm.commit_parallel().unwrap();
+        mm.publish_joined().unwrap();
         let account = mm.owner.mm.account.clone();
         let store = mm
             .owner
@@ -3543,11 +3777,16 @@ mod native_tests {
             assert!(store.lookup(0x200000).is_none());
             assert!(store.lookup(0x203000).is_none());
             assert!(mm.owner.frames.is_empty() && mm.owner.pages.is_empty());
-            let mut v = mm.parallel_view(&mut registry).unwrap();
-            v.enable_hardware();
-            assert!(v.hardware_block_range(0x200000).is_some());
+            let v = mm.task_memory().unwrap();
+            assert!(v
+                .mm()
+                .read_root()
+                .ok()
+                .unwrap()
+                .hardware_block_range(0x200000)
+                .is_some());
             drop(v);
-            mm.commit_parallel().unwrap();
+            mm.publish_joined().unwrap();
         }
         mm.set_total_limit(PAGE_SIZE as usize).unwrap();
         assert_eq!(mm.resident_bytes(), PAGE_SIZE as usize);
@@ -3559,7 +3798,7 @@ mod native_tests {
     #[test]
     fn sparse_budget_native_revoke_preserves_cold_bytes_without_explicit_slots() {
         for group in [true, false] {
-            let (mut mm, mut registry) = cold_native_mapping();
+            let mut mm = cold_native_mapping();
             if group {
                 mm.set_cgroup_controlled(true).unwrap();
             } else {
@@ -3567,20 +3806,25 @@ mod native_tests {
             }
             assert!(mm.owner.frames.is_empty() && mm.owner.pages.is_empty());
             assert_eq!(mm.resident_bytes(), 0);
-            let mut v = mm.parallel_view(&mut registry).unwrap();
-            v.enable_hardware();
-            assert!(v.hardware_block_range(0x200000).is_none());
+            let v = mm.task_memory().unwrap();
+            assert!(v
+                .mm()
+                .read_root()
+                .ok()
+                .unwrap()
+                .hardware_block_range(0x200000)
+                .is_none());
             assert_eq!(v.read_array::<1>(0x203000), Ok([73]));
             assert_eq!(mm.resident_bytes(), PAGE_SIZE as usize);
             drop(v);
-            mm.commit_parallel().unwrap();
+            mm.publish_joined().unwrap();
             assert!(mm.owner.frames.is_empty() && mm.owner.pages.is_empty());
         }
     }
 
     #[test]
     fn cold_native_storage_survives_repeated_fork_before_any_charge() {
-        let (mut parent, _) = cold_native_mapping();
+        let mut parent = cold_native_mapping();
         let mut child = parent.try_fork().unwrap();
         let grandchild = child.try_fork().unwrap();
         for mm in [&parent, &child, &grandchild] {
@@ -3598,18 +3842,16 @@ mod native_tests {
     #[test]
     fn cold_native_storage_survives_eager_backend_and_retained_writer() {
         for retained in [false, true] {
-            let (parent, mut registry) = cold_native_mapping();
+            let parent = cold_native_mapping();
             let mut child = parent.try_fork().unwrap();
             if retained {
-                let mut view = child.parallel_view(&mut registry).unwrap();
-                view.enable_hardware();
+                let view = child.task_memory().unwrap();
                 let next = child.try_fork().unwrap();
                 assert_eq!(next.read_array::<1>(0x203000), Ok([73]));
-                view.write_array(0x203000, [1]).unwrap();
+                write_forked_extent(&mut child, view, 0x203000, 1);
                 assert_eq!(next.read_array::<1>(0x203000), Ok([73]));
             } else {
-                let mut view = child.parallel_view(&mut registry).unwrap();
-                view.enable_hardware();
+                let view = child.task_memory().unwrap();
                 assert_eq!(view.read_array::<1>(0x203000), Ok([73]));
             }
         }
@@ -3618,7 +3860,7 @@ mod native_tests {
     #[test]
     fn cold_native_storage_fault_checks_quota_before_exposing_bytes() {
         for backend in 0..3 {
-            let (mut m, mut registry) = cold_native_mapping();
+            let mut m = cold_native_mapping();
             m.set_limit(0).unwrap();
             assert_eq!(m.resident_bytes(), 0);
             for budget in [0, PAGE_SIZE as usize] {
@@ -3627,17 +3869,19 @@ mod native_tests {
                 let result = if backend == 0 {
                     m.read(0x203000, &mut out)
                 } else {
-                    if backend == 1 {
-                        registry = Registry::default();
+                    fn check(task: &impl CpuMemory, out: &mut [u8; 1]) -> Result<(), MemoryError> {
+                        let result = task.read(0x203000, out);
+                        assert_eq!(task.read_array::<1>(0x203000), result.clone().map(|_| *out));
+                        result
                     }
-                    let mut view = m.parallel_view(&mut registry).unwrap();
-                    if backend == 2 {
-                        view.enable_hardware();
-                    }
-                    let read = view.read(0x203000, &mut out);
-                    assert_eq!(view.read_array::<1>(0x203000), read.clone().map(|_| out));
-                    drop(view);
-                    m.commit_parallel().unwrap();
+                    let read = if backend == 1 {
+                        let task = m.parallel_view(&mut Registry::default()).unwrap();
+                        check(&task, &mut out)
+                    } else {
+                        let task = m.task_memory().unwrap();
+                        check(&task, &mut out)
+                    };
+                    m.publish_joined().unwrap();
                     read
                 };
                 if budget == 0 {
@@ -3660,28 +3904,35 @@ mod native_tests {
         let target = Arc::new(crate::CgroupMemoryTarget::default());
         target.set(Some(group.clone()));
         let _scope = target.scope();
-        let (mut memory, mut registry) = setup(ADDRESS_LIMIT as usize);
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
-        unsafe { view.export_hardware_range(0x200000, || Ok(Native::new())) }
-            .unwrap()
-            .unwrap();
+        let mut memory = setup(ADDRESS_LIMIT as usize);
+        let view = memory.task_memory().unwrap();
+        unsafe {
+            view.mm()
+                .read_root()
+                .ok()
+                .unwrap()
+                .export_hardware_range(0x200000, || Ok(Native::new()))
+        }
+        .unwrap()
+        .unwrap();
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         let child = memory.clone();
         assert_eq!(memory.resident_bytes(), 0);
         assert_eq!(child.resident_bytes(), 0);
         assert_eq!(group.current(), 0);
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
-        assert!(
-            unsafe { view.export_hardware_range(0x200000, || panic!("forked zero extent")) }
+        let view = memory.task_memory().unwrap();
+        assert!(unsafe {
+            view.mm()
+                .read_root()
+                .ok()
                 .unwrap()
-                .is_none()
-        );
-        view.write_array(0x203000, [41]).unwrap();
-        drop(view);
-        memory.commit_parallel().unwrap();
+                .export_hardware_range(0x200000, || panic!("forked zero extent"))
+        }
+        .unwrap()
+        .is_none());
+        write_forked_extent(&mut memory, view, 0x203000, 41);
+        memory.publish_joined().unwrap();
         assert_eq!(child.read_array::<1>(0x203000).unwrap(), [0]);
         assert_eq!(memory.read_array::<1>(0x203000).unwrap(), [41]);
         drop(child);
@@ -3697,13 +3948,16 @@ mod native_tests {
         let target = Arc::new(crate::CgroupMemoryTarget::default());
         target.set(Some(original.clone()));
         let _scope = target.scope();
-        let (mut memory, mut registry) = setup(ADDRESS_LIMIT as usize);
+        let mut memory = setup(ADDRESS_LIMIT as usize);
         let native = Native::new();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+        let view = memory.task_memory().unwrap();
         assert!(view.mm().hardware_ranges_enabled());
         unsafe {
-            view.export_hardware_range(0x200000, || Ok(native.clone()))
+            view.mm()
+                .read_root()
+                .ok()
+                .unwrap()
+                .export_hardware_range(0x200000, || Ok(native.clone()))
                 .unwrap()
                 .unwrap();
             native
@@ -3725,7 +3979,7 @@ mod native_tests {
         );
         parent.set_high(PAGE_SIZE as usize);
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         memory.set_cgroup_controlled(true).unwrap();
         assert_eq!(
             memory.read_array::<8>(0x203000).unwrap(),
@@ -3758,12 +4012,15 @@ mod native_tests {
         let target = Arc::new(crate::CgroupMemoryTarget::default());
         target.set(Some(group.clone()));
         let _scope = target.scope();
-        let (mut memory, mut registry) = setup(ADDRESS_LIMIT as usize);
+        let mut memory = setup(ADDRESS_LIMIT as usize);
         let native = Native::new();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+        let view = memory.task_memory().unwrap();
         unsafe {
-            view.export_hardware_range(0x200000, || Ok(native.clone()))
+            view.mm()
+                .read_root()
+                .ok()
+                .unwrap()
+                .export_hardware_range(0x200000, || Ok(native.clone()))
                 .unwrap()
                 .unwrap();
             native
@@ -3774,18 +4031,21 @@ mod native_tests {
         }
         native.resident.store(PAGE_SIZE as usize, Ordering::Relaxed);
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         let mut child = memory.clone();
         assert_eq!(group.current(), PAGE_SIZE as usize);
         assert_eq!(memory.resident_bytes(), PAGE_SIZE as usize);
         assert_eq!(child.resident_bytes(), PAGE_SIZE as usize);
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
-        assert!(
-            unsafe { view.export_hardware_range(0x200000, || panic!("post-fork extent")) }
+        let view = memory.task_memory().unwrap();
+        assert!(unsafe {
+            view.mm()
+                .read_root()
+                .ok()
                 .unwrap()
-                .is_none()
-        );
+                .export_hardware_range(0x200000, || panic!("post-fork extent"))
+        }
+        .unwrap()
+        .is_none());
         drop(view);
         target.set(Some(other.clone()));
         child.write_array(0x203000, 919u64.to_le_bytes()).unwrap();
@@ -3807,13 +4067,16 @@ mod native_tests {
 
     #[test]
     fn cgroup_policy_preserves_populated_native_bytes_and_charges_only_new_pages() {
-        let (mut m, mut registry) = setup(ADDRESS_LIMIT as usize);
+        let mut m = setup(ADDRESS_LIMIT as usize);
         let native = Native::new();
-        let mut view = m.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+        let view = m.task_memory().unwrap();
         let old_version = view.mm().hardware_generation();
         unsafe {
-            view.export_hardware_range(0x200000, || Ok(native.clone()))
+            view.mm()
+                .read_root()
+                .ok()
+                .unwrap()
+                .export_hardware_range(0x200000, || Ok(native.clone()))
                 .unwrap()
                 .unwrap();
             native
@@ -3834,7 +4097,7 @@ mod native_tests {
             Err(MemoryError::InvalidRange)
         );
         drop(view);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         m.set_cgroup_controlled(true).unwrap();
         assert_eq!(m.read_array::<8>(0x203000).unwrap(), 713u64.to_le_bytes());
         assert_eq!(
@@ -3850,12 +4113,15 @@ mod native_tests {
         m.write_array(0x206000, [43]).unwrap();
         assert_eq!(group.current(), PAGE_SIZE as usize);
         assert_eq!(other.current(), PAGE_SIZE as usize);
-        let mut view = m.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+        let view = m.task_memory().unwrap();
         assert_ne!(view.mm().hardware_generation(), old_version);
         assert!(!view.mm().hardware_ranges_enabled());
         assert!(unsafe {
-            view.export_hardware_range(0x200000, || panic!("controlled coarse export"))
+            view.mm()
+                .read_root()
+                .ok()
+                .unwrap()
+                .export_hardware_range(0x200000, || panic!("controlled coarse export"))
         }
         .unwrap()
         .is_none());
@@ -3864,11 +4130,10 @@ mod native_tests {
             713u64.to_le_bytes()
         );
         drop(view);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         target.set(None);
         m.set_cgroup_controlled(false).unwrap();
-        let mut view = m.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+        let view = m.task_memory().unwrap();
         assert!(
             view.mm().hardware_ranges_enabled(),
             "root can admit untouched extents again"
@@ -3881,12 +4146,15 @@ mod native_tests {
     }
     #[test]
     fn native_ranges_share_late_bytes_and_never_charge_unreached_addresses() {
-        let (mut m, mut r) = setup(ADDRESS_LIMIT as usize);
+        let (mut m, mut r) = fastmem_setup(ADDRESS_LIMIT as usize);
         let native = Native::new();
-        let mut v = m.parallel_view(&mut r).unwrap();
-        v.enable_hardware();
+        let v = m.parallel_view(&mut r).unwrap();
         unsafe {
-            v.export_hardware_range(0x200000, || Ok(native.clone()))
+            v.mm()
+                .read_root()
+                .ok()
+                .unwrap()
+                .export_hardware_range(0x200000, || Ok(native.clone()))
                 .unwrap()
                 .unwrap();
         }
@@ -3916,7 +4184,7 @@ mod native_tests {
         assert_eq!(v.read_array::<8>(0x203000).unwrap(), 713u64.to_le_bytes());
         assert_eq!(m.resident_bytes(), PAGE_SIZE as usize);
         drop(v);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         assert_eq!(m.resident(0x203000, 2 * PAGE_SIZE).unwrap(), [1, 0]);
         native.resident.store(0, Ordering::Relaxed);
         assert_eq!(m.resident(0x203000, PAGE_SIZE).unwrap(), [0]);
@@ -3929,7 +4197,7 @@ mod native_tests {
             Some(Ok(vec![0]))
         );
         drop(view);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         assert_eq!(m.read_array::<8>(0x203000).unwrap(), 713u64.to_le_bytes());
         let mut child = m.clone();
         child.write_array(0x203000, 919u64.to_le_bytes()).unwrap();
@@ -3941,24 +4209,46 @@ mod native_tests {
     }
     #[test]
     fn blocks_track_forks_after_admission_and_withdraw_partial_permissions() {
-        let (mut m, mut r) = setup(ADDRESS_LIMIT as usize);
+        let (mut m, mut r) = fastmem_setup(ADDRESS_LIMIT as usize);
         // Exercise the same already-forked account inherited by later mappings.
         m.map(0x10000, PAGE_SIZE, Permissions::RW).unwrap();
         m.write_array(0x10000, [7u8]).unwrap();
         let old_child = m.clone();
         assert_ne!(m.owner.mm.account.cow_epoch(), 0);
-        let mut v = m.parallel_view(&mut r).unwrap();
-        v.enable_hardware();
-        assert!(v.hardware_block_range(0x200000).is_none());
-        unsafe { v.export_hardware_range(0x200000, || Ok(Native::new())) }
+        let v = m.parallel_view(&mut r).unwrap();
+        assert!(v
+            .mm()
+            .read_root()
+            .ok()
             .unwrap()
-            .unwrap();
-        assert!(v.hardware_block_range(0x201000).is_some());
+            .hardware_block_range(0x200000)
+            .is_none());
+        unsafe {
+            v.mm()
+                .read_root()
+                .ok()
+                .unwrap()
+                .export_hardware_range(0x200000, || Ok(Native::new()))
+        }
+        .unwrap()
+        .unwrap();
+        assert!(v
+            .mm()
+            .read_root()
+            .ok()
+            .unwrap()
+            .hardware_block_range(0x201000)
+            .is_some());
         drop(v);
         m.protect(0x203000, PAGE_SIZE, Permissions::R).unwrap();
-        let mut v = m.parallel_view(&mut r).unwrap();
-        v.enable_hardware();
-        assert!(v.hardware_block_range(0x200000).is_none());
+        let v = m.parallel_view(&mut r).unwrap();
+        assert!(v
+            .mm()
+            .read_root()
+            .ok()
+            .unwrap()
+            .hardware_block_range(0x200000)
+            .is_none());
         drop(v);
         m.protect(0x203000, PAGE_SIZE, Permissions::RW).unwrap();
         // Uniform VMAs may remain split; inspect the original admitted store to
@@ -3985,23 +4275,29 @@ mod native_tests {
     }
     #[test]
     fn native_range_admission_keeps_strict_quotas_and_existing_pages_authoritative() {
-        let (mut m, mut r) = setup(64 << 20);
-        let mut v = m.parallel_view(&mut r).unwrap();
-        v.enable_hardware();
+        let (mut m, mut r) = fastmem_setup(64 << 20);
+        let v = m.parallel_view(&mut r).unwrap();
         assert!(unsafe {
-            v.export_hardware_range(0x200000, || {
-                panic!("bounded quota cannot admit untracked hardware stores")
-            })
+            v.mm()
+                .read_root()
+                .ok()
+                .unwrap()
+                .export_hardware_range(0x200000, || {
+                    panic!("bounded quota cannot admit untracked hardware stores")
+                })
         }
         .unwrap()
         .is_none());
         drop(v);
-        let (mut m, mut r) = setup(ADDRESS_LIMIT as usize);
+        let (mut m, mut r) = fastmem_setup(ADDRESS_LIMIT as usize);
         m.write_array(0x203000, 713u64.to_le_bytes()).unwrap();
-        let mut v = m.parallel_view(&mut r).unwrap();
-        v.enable_hardware();
+        let v = m.parallel_view(&mut r).unwrap();
         assert!(unsafe {
-            v.export_hardware_range(0x200000, || panic!("never replace reached canonical bytes"))
+            v.mm()
+                .read_root()
+                .ok()
+                .unwrap()
+                .export_hardware_range(0x200000, || panic!("never replace reached canonical bytes"))
         }
         .unwrap()
         .is_none());
@@ -4009,21 +4305,23 @@ mod native_tests {
     }
     #[test]
     fn native_policy_withdrawal_requires_join_and_invalidates_snapshot_admission() {
-        let (mut m, mut r) = setup(ADDRESS_LIMIT as usize);
-        let mut v = m.parallel_view(&mut r).unwrap();
-        v.enable_hardware();
+        let (mut m, mut r) = fastmem_setup(ADDRESS_LIMIT as usize);
+        let v = m.parallel_view(&mut r).unwrap();
         assert!(v.mm().hardware_ranges_enabled());
         assert_eq!(m.set_limit(64 << 20), Err(MemoryError::InvalidRange));
         drop(v);
         m.set_limit(64 << 20).unwrap();
-        let mut v = m.parallel_view(&mut r).unwrap();
-        v.enable_hardware();
+        let v = m.parallel_view(&mut r).unwrap();
         assert!(!v.mm().hardware_ranges_enabled());
-        assert!(
-            unsafe { v.export_hardware_range(0x200000, || panic!("withdrawn native policy")) }
+        assert!(unsafe {
+            v.mm()
+                .read_root()
+                .ok()
                 .unwrap()
-                .is_none()
-        );
+                .export_hardware_range(0x200000, || panic!("withdrawn native policy"))
+        }
+        .unwrap()
+        .is_none());
     }
 
     #[test]
@@ -4032,13 +4330,16 @@ mod native_tests {
         const P: u64 = PAGE_SIZE;
         const OLD: u64 = BASE + 2 * P;
         const NEW: u64 = (1 << 34) - P;
-        let (mut m, mut r) = setup(ADDRESS_LIMIT as usize);
+        let (mut m, mut r) = fastmem_setup(ADDRESS_LIMIT as usize);
         let native = Native::new();
         let weak = Arc::downgrade(&native);
-        let mut v = m.parallel_view(&mut r).unwrap();
-        v.enable_hardware();
+        let v = m.parallel_view(&mut r).unwrap();
         unsafe {
-            v.export_hardware_range(BASE, || Ok(native.clone()))
+            v.mm()
+                .read_root()
+                .ok()
+                .unwrap()
+                .export_hardware_range(BASE, || Ok(native.clone()))
                 .unwrap()
                 .unwrap();
         }
@@ -4064,8 +4365,7 @@ mod native_tests {
                 .write(713);
         }
         native.resident.store(P as usize, Ordering::Relaxed);
-        let mut moved = m.parallel_view(&mut r).unwrap();
-        moved.enable_hardware();
+        let moved = m.parallel_view(&mut r).unwrap();
         assert_eq!(
             CpuMemory::resident(&moved, NEW, 2 * P),
             Some(Ok(vec![0, 1]))
@@ -4076,7 +4376,7 @@ mod native_tests {
         assert_eq!(moved.read_u64(OLD + 2 * P), Ok(0));
         assert_eq!(m.resident_bytes(), P as usize);
         drop((native, moved));
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         m.unmap(BASE, HARDWARE_MAPPING_CHUNK_SIZE).unwrap();
         assert!(weak.upgrade().is_some());
         assert_eq!(m.read_array::<8>(NEW + P).unwrap(), 713u64.to_le_bytes());
@@ -4093,13 +4393,16 @@ mod native_tests {
         const SIZE: u64 = HARDWARE_MAPPING_CHUNK_SIZE;
         const FULL: u64 = 1 << 34;
         const PART: u64 = 1 << 35;
-        let (mut m, mut r) = setup(ADDRESS_LIMIT as usize);
+        let (mut m, mut r) = fastmem_setup(ADDRESS_LIMIT as usize);
         let native = Native::new();
         let original: Arc<dyn HardwareRange> = native.clone();
-        let mut v = m.parallel_view(&mut r).unwrap();
-        v.enable_hardware();
+        let v = m.parallel_view(&mut r).unwrap();
         unsafe {
-            v.export_hardware_range(BASE, || Ok(original.clone()))
+            v.mm()
+                .read_root()
+                .ok()
+                .unwrap()
+                .export_hardware_range(BASE, || Ok(original.clone()))
                 .unwrap()
                 .unwrap();
             native.pointer().add(3 * P as usize).cast::<u64>().write(83);
@@ -4107,22 +4410,29 @@ mod native_tests {
         native.resident.store(P as usize, Ordering::Relaxed);
         drop(v);
         m.remap(BASE, SIZE, FULL, SIZE, false).unwrap();
-        let mut v = m.parallel_view(&mut r).unwrap();
-        v.enable_hardware();
+        let v = m.parallel_view(&mut r).unwrap();
         assert!(Arc::ptr_eq(
             &original,
-            &v.hardware_block_range(FULL).unwrap()
+            &v.mm()
+                .read_root()
+                .ok()
+                .unwrap()
+                .hardware_block_range(FULL)
+                .unwrap()
         ));
         assert_eq!(m.resident_bytes(), P as usize);
         drop(v);
         m.remap(FULL + 2 * P, 2 * P, PART, 2 * P, false).unwrap();
-        let mut v = m.parallel_view(&mut r).unwrap();
-        v.enable_hardware();
-        assert!(
-            unsafe { v.export_hardware_extent(PART, 2 * P, || panic!("overlapping extent")) }
+        let v = m.parallel_view(&mut r).unwrap();
+        assert!(unsafe {
+            v.mm()
+                .read_root()
+                .ok()
                 .unwrap()
-                .is_none()
-        );
+                .export_hardware_extent(PART, 2 * P, || panic!("overlapping extent"))
+        }
+        .unwrap()
+        .is_none());
         assert_eq!(CpuMemory::resident(&v, PART, 2 * P), Some(Ok(vec![0, 1])));
         assert!(m
             .owner
@@ -4136,7 +4446,7 @@ mod native_tests {
             .is_none());
         assert_eq!(v.read_u64(PART + P), Ok(83));
         drop(v);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         m.unmap(FULL, SIZE).unwrap();
         let mut child = m.clone();
         child.write_array(PART + P, 97u64.to_le_bytes()).unwrap();
@@ -4146,13 +4456,16 @@ mod native_tests {
 
     #[test]
     fn native_range_retirement_waits_for_retained_views_and_reuse_is_zero() {
-        let (mut m, mut r) = setup(ADDRESS_LIMIT as usize);
+        let (mut m, mut r) = fastmem_setup(ADDRESS_LIMIT as usize);
         let native = Native::new();
         let weak = Arc::downgrade(&native);
-        let mut v = m.parallel_view(&mut r).unwrap();
-        v.enable_hardware();
+        let v = m.parallel_view(&mut r).unwrap();
         unsafe {
-            v.export_hardware_range(0x200000, || Ok(native.clone()))
+            v.mm()
+                .read_root()
+                .ok()
+                .unwrap()
+                .export_hardware_range(0x200000, || Ok(native.clone()))
                 .unwrap()
                 .unwrap();
         }
@@ -4166,12 +4479,11 @@ mod native_tests {
         assert_eq!(v.read_array::<8>(0x200000).unwrap(), 117u64.to_le_bytes());
         m.map(0x200000, HARDWARE_MAPPING_CHUNK_SIZE, Permissions::RW)
             .unwrap();
-        let mut fresh = m.parallel_view(&mut r).unwrap();
-        fresh.enable_hardware();
+        let fresh = m.parallel_view(&mut r).unwrap();
         assert_eq!(fresh.read_array::<8>(0x200000).unwrap(), [0; 8]);
         drop(fresh);
         drop(v);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         m.reclaim_unused();
         assert!(weak.upgrade().is_none());
     }
@@ -4189,10 +4501,8 @@ mod live_tests {
             m.map(2 * i * unit, unit, Permissions::RW).unwrap();
         }
         assert_eq!(m.owner.anonymous.ranges.len(), 1024);
-        let mut registry = Registry::default();
-        registry.use_hardware();
-        let mut view = m.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+
+        let mut view = m.task_memory().unwrap();
         let count = |m: &Memory| {
             m.owner
                 .anonymous
@@ -4231,7 +4541,7 @@ mod live_tests {
         assert_eq!(count(&m), 1);
         assert_eq!(m.owner.anonymous.resident_count(), 1);
         drop(view);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         assert_eq!(m.read_array::<1>(last + unit - PAGE_SIZE), Ok([11]));
     }
 
@@ -4251,7 +4561,7 @@ mod live_tests {
         assert!(old.check(3 * span, 1, Access::Read).is_err());
         assert!(old.check(5 * span, 1, Access::Read).is_err());
         drop(old);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         let current = m.parallel_view(&mut registry).unwrap();
         assert!(m.map_anonymous_live(5 * span, span).unwrap());
         assert!(m.protect_additive(6 * span, span, Permissions::RW).unwrap());
@@ -4279,7 +4589,7 @@ mod live_tests {
         );
         assert_eq!(old.write_array(0x202000, [1]), Err(MemoryError::Limit));
         drop(old);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         let fresh = m.parallel_view(&mut r).unwrap();
         assert_eq!(
             fresh.read_array::<8>(0x201000).unwrap(),
@@ -4297,7 +4607,7 @@ mod live_tests {
         let mut original = m.parallel_view(&mut r).unwrap();
         original.write_array(0x100000, [17]).unwrap();
         drop(original);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
 
         // V8 trims inaccessible reservations before its next malloc. There
         // need not be any anonymous page in the removed address range.
@@ -4307,7 +4617,7 @@ mod live_tests {
         refreshed.write_array(0x200000, [37]).unwrap();
         assert_eq!(refreshed.read_array::<1>(0x100000).unwrap(), [17]);
         drop(refreshed);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         assert_eq!(m.read_array::<1>(0x200000).unwrap(), [37]);
     }
 
@@ -4332,7 +4642,7 @@ mod live_tests {
         drop(protected);
         drop(later);
         drop(old);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         m.unmap(0x200000, HARDWARE_MAPPING_CHUNK_SIZE).unwrap();
         let absent = m.parallel_view(&mut r).unwrap();
         assert_eq!(
@@ -4373,7 +4683,7 @@ mod live_tests {
             1600u64.to_le_bytes()
         );
         drop(original);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         assert_eq!(m.read_array::<8>(0x200000).unwrap(), 1600u64.to_le_bytes());
     }
 }

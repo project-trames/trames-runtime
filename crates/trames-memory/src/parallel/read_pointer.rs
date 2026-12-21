@@ -158,7 +158,7 @@ impl View {
         let checked = (self.private_mode as u64) << Translation::CHECK_SHIFT;
         let frame = self.snapshot.frame_token(entry.frame);
         if !self.snapshot.fast_reads()
-            || self.hardware_mode
+            || self.fastmem
             || self.userfaults_active()
             || frame.backed
             || frame.error.is_some()
@@ -216,7 +216,7 @@ mod tests {
             unsafe { entry.private_read::<8>(PrivateMode::Guarded, 0) },
             None
         );
-        v.enable_hardware();
+        v.retire_tlb();
         assert!(v.operands.is_none());
         v.enable_fastmem();
         let fresh = v.operands().entry(BASE).get();
@@ -272,7 +272,7 @@ mod tests {
         assert!(unsafe { v.try_exclusive_private() });
         assert_eq!(v.read_array::<8>(BASE), Ok([41; 8]));
         drop(v);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         m.protect(BASE, PAGE_SIZE, Permissions::NONE).unwrap();
         let mut v = m.parallel_view(&mut registry).unwrap();
         // SAFETY: same quiescent sole-owner admission after the mapping change.
@@ -296,7 +296,7 @@ mod tests {
         assert!(unsafe { v.try_exclusive_private() });
         assert_eq!(v.read_array::<8>(BASE), Ok([41; 8]));
         drop(v);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         let child = m.try_fork().unwrap();
         m.write_array(BASE, [73; 8]).unwrap();
         let mut v = m.parallel_view(&mut registry).unwrap();
@@ -335,9 +335,9 @@ mod tests {
         let v = m.parallel_view(&mut registry).unwrap();
         assert_eq!(v.operands().entry(BASE).get().read_data, 0);
         drop(v);
-        registry.use_hardware();
+        registry.use_fastmem();
         let mut v = m.parallel_view(&mut registry).unwrap();
-        v.enable_hardware();
+        v.enable_fastmem();
         let storage = Arc::new(Storage(core::cell::UnsafeCell::new(
             [0; PAGE_SIZE as usize],
         )));
@@ -590,7 +590,7 @@ mod canonical_tests {
         v.write_array(0x40003, [73; 16]).unwrap();
         assert_eq!(v.read_array::<16>(0x40003), Ok([73; 16]));
         drop(v);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         m.protect(0x40000, PAGE_SIZE, Permissions::RX).unwrap();
         let mut v = m.parallel_view(&mut Registry::default()).unwrap();
         assert!(v.write_array(0x40000, [0; 4]).is_err());

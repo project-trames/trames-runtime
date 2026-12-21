@@ -33,7 +33,7 @@ impl Reply {
         }
     }
 
-    // A View store can suspend only before its first byte. Advance the
+    // A task store can suspend only before its first byte. Advance the
     // record cursor after each successful store, including overlapping
     // outputs. No user borrow or device lease survives a scheduling point.
     pub(super) fn copy(&mut self, memory: &mut dyn Buffers) -> Result<Option<u64>, MemoryError> {

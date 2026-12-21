@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use trames_memory::{parallel::Registry, Memory, Permissions};
+use trames_memory::{Memory, Permissions};
 const CODE: u64 = 0x400000;
 const DATA: u64 = 0x1_0000_0000;
 fn memory(code: &[u8]) -> Memory {
@@ -9,17 +9,16 @@ fn memory(code: &[u8]) -> Memory {
     memory.write(CODE, code).unwrap();
     memory.protect(CODE, 4096, Permissions::RX).unwrap();
     memory.map(DATA, 4096, Permissions::RW).unwrap();
-    SharedSpace::prepare(&mut memory, &mut Registry::default()).unwrap();
+    SharedSpace::prepare(&mut memory).unwrap();
     memory
 }
 #[test]
 #[ignore = "requires real Linux/amd64 KVM and 4KiB host pages"]
 fn pending_hard_exceptions_finish_before_task_transfer() {
     let mut memory = memory(&[0x49, 0xff, 0xc4, 0xeb, 0xfb]);
-    let mut registry = Registry::default();
-    registry.use_hardware();
-    let mut view = memory.parallel_view(&mut registry).unwrap();
-    view.enable_hardware();
+
+    let mut view = memory.task_memory().unwrap();
+
     let mut e = Executor::new().unwrap();
     let mut state = X86_64UserState::for_exec(CODE, 0x7fff_ffff_e000);
     state.fs_base = DATA + 0x100;
@@ -79,10 +78,9 @@ fn pending_hard_exceptions_finish_before_task_transfer() {
 fn host_byte_lease_returns_wait_and_recovers_after_original_wakeup() {
     let mut memory = memory(&[0x48, 0x8b, 0x1f, 0x48, 0xc7, 0xc0, 39, 0, 0, 0, 0x0f, 0x05]);
     memory.write_array(DATA, 7u64.to_le_bytes()).unwrap();
-    let mut registry = Registry::default();
-    registry.use_hardware();
-    let mut view = memory.parallel_view(&mut registry).unwrap();
-    view.enable_hardware();
+
+    let mut view = memory.task_memory().unwrap();
+
     let mut state = X86_64UserState::for_exec(CODE, 0x7fff_ffff_e000);
     state.regs.rdi = DATA;
     let mut e = Executor::new().unwrap();
@@ -117,10 +115,9 @@ fn host_byte_lease_returns_wait_and_recovers_after_original_wakeup() {
 #[ignore = "requires real Linux/amd64 KVM and 4KiB host pages"]
 fn assignment_keeps_short_syscall_budget_and_rearms_shorter_deadline() {
     let mut memory = memory(&[0x0f, 0x05, 0xeb, 0xfc]);
-    let mut registry = Registry::default();
-    registry.use_hardware();
-    let mut view = memory.parallel_view(&mut registry).unwrap();
-    view.enable_hardware();
+
+    let mut view = memory.task_memory().unwrap();
+
     let mut state = X86_64UserState::for_exec(CODE, 0x7fff_ffff_e000);
     let mut e = Executor::new().unwrap();
     e.begin_assignment().unwrap();
@@ -168,10 +165,9 @@ fn hidden_software_breakpoint_is_replayed_only_by_its_original_task() {
     code.resize(0x80, 0x90);
     code.extend_from_slice(&[0x0f, 0x05]);
     let mut memory = memory(&code);
-    let mut registry = Registry::default();
-    registry.use_hardware();
-    let mut view = memory.parallel_view(&mut registry).unwrap();
-    view.enable_hardware();
+
+    let mut view = memory.task_memory().unwrap();
+
     let mut e = Executor::new().unwrap();
     let mut original = X86_64UserState::for_exec(CODE, 0x7fff_ffff_e000);
     assert!(matches!(
@@ -214,25 +210,20 @@ fn hidden_software_breakpoint_is_replayed_only_by_its_original_task() {
 
 // Load through the hardware MMU, then leave through the original syscall path.
 const LOAD: &[u8] = &[0x48, 0x8b, 0x1f, 0x0f, 0x05];
-fn execute(
-    e: &mut Executor,
-    memory: &mut Memory,
-    registry: &mut Registry,
-    pc: u64,
-) -> (Outcome, X86_64UserState) {
-    SharedSpace::prepare(memory, registry).unwrap();
-    let mut view = memory.parallel_view(registry).unwrap();
-    view.enable_hardware();
+fn execute(e: &mut Executor, memory: &mut Memory, pc: u64) -> (Outcome, X86_64UserState) {
+    SharedSpace::prepare(memory).unwrap();
+    let mut view = memory.task_memory().unwrap();
+
     let mut state = X86_64UserState::for_exec(pc, 0x7fff_ffff_e000);
     state.regs.rdi = DATA;
     state.regs.rbx = 73;
     let outcome = e.run(&mut state, &mut view, Duration::from_secs(1));
     drop(view);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     (outcome, state)
 }
-fn load(e: &mut Executor, memory: &mut Memory, registry: &mut Registry, expected: u64) {
-    let (outcome, state) = execute(e, memory, registry, CODE);
+fn load(e: &mut Executor, memory: &mut Memory, expected: u64) {
+    let (outcome, state) = execute(e, memory, CODE);
     assert!(matches!(outcome, Outcome::Syscall { .. }), "{outcome:?}");
     assert_eq!(state.regs.rbx, expected);
 }
@@ -243,13 +234,12 @@ fn private_root_is_stable_and_shared_mms_isolate_same_addresses() {
     a.write_array(DATA, 11u64.to_le_bytes()).unwrap();
     let mut b = a.clone();
     b.write_array(DATA, 22u64.to_le_bytes()).unwrap();
-    SharedSpace::prepare(&mut b, &mut Registry::default()).unwrap();
-    let mut registry = Registry::default();
-    registry.use_hardware();
+    SharedSpace::prepare(&mut b).unwrap();
+
     let mut e = Executor::new().unwrap();
-    load(&mut e, &mut a, &mut registry, 11);
+    load(&mut e, &mut a, 11);
     let first = e.machine.root_address();
-    load(&mut e, &mut b, &mut registry, 22);
+    load(&mut e, &mut b, 22);
     let second = e.machine.root_address();
     assert_eq!(
         first, second,
@@ -257,9 +247,9 @@ fn private_root_is_stable_and_shared_mms_isolate_same_addresses() {
     );
     let faults = e.shadow_faults;
     for _ in 0..16 {
-        load(&mut e, &mut a, &mut registry, 11);
+        load(&mut e, &mut a, 11);
         assert_eq!(e.machine.root_address(), first);
-        load(&mut e, &mut b, &mut registry, 22);
+        load(&mut e, &mut b, 22);
         assert_eq!(e.machine.root_address(), second);
     }
     assert_eq!(
@@ -278,49 +268,47 @@ fn cached_root_revalidates_inactive_protection_replacement_and_cow() {
     a.write_array(DATA, 11u64.to_le_bytes()).unwrap();
     let mut b = memory(LOAD);
     b.write_array(DATA, 22u64.to_le_bytes()).unwrap();
-    let mut registry = Registry::default();
-    registry.use_hardware();
+
     let mut e = Executor::new().unwrap();
-    load(&mut e, &mut a, &mut registry, 11);
-    load(&mut e, &mut b, &mut registry, 22);
+    load(&mut e, &mut a, 11);
+    load(&mut e, &mut b, 22);
     a.protect(DATA, PAGE as u64, Permissions::R).unwrap();
-    let (outcome, _) = execute(&mut e, &mut a, &mut registry, CODE + 16);
+    let (outcome, _) = execute(&mut e, &mut a, CODE + 16);
     assert!(
         matches!(outcome, Outcome::Fault(Fault::Memory { .. })),
         "{outcome:?}"
     );
-    load(&mut e, &mut b, &mut registry, 22);
+    load(&mut e, &mut b, 22);
     a.unmap(DATA, PAGE as u64).unwrap();
-    let (outcome, _) = execute(&mut e, &mut a, &mut registry, CODE);
+    let (outcome, _) = execute(&mut e, &mut a, CODE);
     assert!(
         matches!(outcome, Outcome::Fault(Fault::Memory { .. })),
         "{outcome:?}"
     );
-    load(&mut e, &mut b, &mut registry, 22);
+    load(&mut e, &mut b, 22);
     a.map(DATA, PAGE as u64, Permissions::RW).unwrap();
     a.write_array(DATA, 33u64.to_le_bytes()).unwrap();
-    load(&mut e, &mut a, &mut registry, 33);
-    load(&mut e, &mut b, &mut registry, 22);
+    load(&mut e, &mut a, 33);
+    load(&mut e, &mut b, 22);
     let mut child = a.clone();
-    SharedSpace::prepare(&mut child, &mut Registry::default()).unwrap();
-    let (outcome, _) = execute(&mut e, &mut a, &mut registry, CODE + 16);
+    SharedSpace::prepare(&mut child).unwrap();
+    let (outcome, _) = execute(&mut e, &mut a, CODE + 16);
     assert!(matches!(outcome, Outcome::Syscall { .. }), "{outcome:?}");
-    load(&mut e, &mut child, &mut registry, 33);
-    load(&mut e, &mut a, &mut registry, 73);
-    load(&mut e, &mut b, &mut registry, 22);
+    load(&mut e, &mut child, 33);
+    load(&mut e, &mut a, 73);
+    load(&mut e, &mut b, 22);
 }
 #[test]
 #[ignore = "requires real Linux/amd64 KVM and 4KiB host pages"]
 fn mm_owners_retire_after_detachment_without_a_worker_lru() {
     let mut e = Executor::new().unwrap();
-    let mut registry = Registry::default();
-    registry.use_hardware();
+
     let root = e.machine.root_address();
     let mut previous = std::sync::Weak::<SharedSpace>::new();
     for index in 0..68 {
         let mut m = memory(LOAD);
         m.write_array(DATA, (index as u64).to_le_bytes()).unwrap();
-        load(&mut e, &mut m, &mut registry, index as u64);
+        load(&mut e, &mut m, index as u64);
         assert_eq!(root, e.machine.root_address());
         assert!(
             previous.upgrade().is_none(),
@@ -342,13 +330,13 @@ fn mm_owners_retire_after_detachment_without_a_worker_lru() {
 
 const RANGE: u64 = trames_memory::HARDWARE_MAPPING_CHUNK_SIZE;
 fn space_register_probe(
-    view: &View,
+    view: &TaskMemory,
     interrupt: &Arc<Interrupt>,
 ) -> trames_memory::TlbLease<Interrupt> {
     view.mm()
         .execution_state::<SharedSpace>()
         .unwrap()
-        .register(4096, interrupt)
+        .register(view.mm(), 4096, interrupt)
 }
 #[test]
 #[ignore = "requires real Linux/amd64 KVM"]
@@ -357,10 +345,10 @@ fn live_anonymous_edits_without_present_ptes_do_not_cancel_native_cpus() {
     const LIVE: u64 = 0x2_0000_0000;
     let mut memory = memory(&[0xb8, 39, 0, 0, 0, 0x0f, 0x05]);
     memory.map(LIVE, RANGE, Permissions::RW).unwrap();
-    let mut registry = Registry::default();
-    SharedSpace::prepare(&mut memory, &mut registry).unwrap();
-    let mut view = memory.parallel_view(&mut registry).unwrap();
-    view.enable_hardware();
+
+    SharedSpace::prepare(&mut memory).unwrap();
+    let mut view = memory.task_memory().unwrap();
+
     let space = view.mm().execution_state::<SharedSpace>().unwrap();
     view.write_array(LIVE, 17u64.to_le_bytes()).unwrap();
     let generation = space.tables.tlb_generation();
@@ -374,13 +362,11 @@ fn live_anonymous_edits_without_present_ptes_do_not_cancel_native_cpus() {
         .edit_anonymous_live(LIVE, PAGE as u64, AnonymousEdit::Discard)
         .unwrap()
         .unwrap();
-    view.refresh_mappings();
     assert_eq!(view.read_array::<8>(LIVE).unwrap(), [0; 8]);
     memory
         .edit_anonymous_live(LIVE, PAGE as u64, AnonymousEdit::Unmap)
         .unwrap()
         .unwrap();
-    view.refresh_mappings();
     assert_eq!(view.read_array::<8>(LIVE), Err(MemoryError::Unmapped(LIVE)));
     assert_eq!(space.tables.tlb_generation(), generation);
     assert_eq!(
@@ -389,7 +375,7 @@ fn live_anonymous_edits_without_present_ptes_do_not_cancel_native_cpus() {
             .load(std::sync::atomic::Ordering::Relaxed),
         cancels
     );
-    assert_eq!(registry.metrics.full_rebuilds, 1);
+    assert!(!memory.has_software_translations());
 }
 
 #[test]
@@ -406,10 +392,10 @@ fn live_discard_splits_large_ptes_and_inactive_cpus_flush_before_reentry() {
     memory.protect(CODE, PAGE as u64, Permissions::RX).unwrap();
     memory.map(LIVE, RANGE, Permissions::RW).unwrap();
     memory.prepare_hardware().unwrap();
-    let mut registry = Registry::default();
-    SharedSpace::prepare(&mut memory, &mut registry).unwrap();
-    let mut view = memory.parallel_view(&mut registry).unwrap();
-    view.enable_hardware();
+
+    SharedSpace::prepare(&mut memory).unwrap();
+    let mut view = memory.task_memory().unwrap();
+
     let mut executor = Executor::new().unwrap();
     let mut state = X86_64UserState::for_exec(CODE, 0x7fff_ffff_e000);
     state.regs.rdi = LIVE;
@@ -455,7 +441,7 @@ fn live_discard_splits_large_ptes_and_inactive_cpus_flush_before_reentry() {
         cancels,
         "inactive VP only latches a reentry flush"
     );
-    assert_eq!(registry.metrics.full_rebuilds, 1);
+    assert!(!memory.has_software_translations());
     assert_eq!(executor.space().tables.retired_count(), 0);
 }
 
@@ -471,10 +457,10 @@ fn twenty_native_readers_fault_after_completed_unmap_and_atomic_notification() {
         39, 0, 0, 0, 0x0f, 0x05,
     ]);
     memory.map(LIVE, RANGE, Permissions::RW).unwrap();
-    let mut registry = Registry::default();
-    SharedSpace::prepare(&mut memory, &mut registry).unwrap();
-    let mut view = memory.parallel_view(&mut registry).unwrap();
-    view.enable_hardware();
+
+    SharedSpace::prepare(&mut memory).unwrap();
+    let mut view = memory.task_memory().unwrap();
+
     let space = view.mm().execution_state::<SharedSpace>().unwrap();
     // Allocate the controller's private monitor before freeing the old data
     // slot, so subsequent pressure exercises data reuse while all readers live.
@@ -533,7 +519,6 @@ fn twenty_native_readers_fault_after_completed_unmap_and_atomic_notification() {
             .unwrap()
             .unwrap();
         // Program order after successful munmap is the tested Linux guarantee.
-        view.refresh_mappings();
         let deadline = Instant::now() + Duration::from_secs(2);
         while old_owner.upgrade().is_some() {
             assert!(
@@ -583,7 +568,7 @@ fn twenty_native_readers_fault_after_completed_unmap_and_atomic_notification() {
 #[ignore = "requires real Linux/amd64 KVM"]
 fn stopped_vcpu_fd_is_reused_while_the_mm_keeps_its_vm_alive() {
     let mut memory = memory(LOAD);
-    let mut registry = Registry::default();
+
     memory.write_array(DATA, 91u64.to_le_bytes()).unwrap();
     let mut first_id = None;
     for _ in 0..128 {
@@ -592,7 +577,7 @@ fn stopped_vcpu_fd_is_reused_while_the_mm_keeps_its_vm_alive() {
             *first_id.get_or_insert(executor.machine.id),
             executor.machine.id
         );
-        load(&mut executor, &mut memory, &mut registry, 91);
+        load(&mut executor, &mut memory, 91);
         let mut events = executor.machine.events().unwrap();
         events.exception.injected = 1;
         events.exception.nr = 6;
@@ -605,10 +590,10 @@ fn stopped_vcpu_fd_is_reused_while_the_mm_keeps_its_vm_alive() {
 #[ignore = "requires real Linux/amd64 KVM"]
 fn twenty_native_cpus_share_one_mm_and_deduplicate_atomic_counter_faults() {
     let mut memory = memory(&[0xf0, 0xff, 0x07, 0xb8, 39, 0, 0, 0, 0x0f, 0x05]);
-    let mut registry = Registry::default();
-    SharedSpace::prepare(&mut memory, &mut registry).unwrap();
-    let mut view = memory.parallel_view(&mut registry).unwrap();
-    view.enable_hardware();
+
+    SharedSpace::prepare(&mut memory).unwrap();
+    let view = memory.task_memory().unwrap();
+
     let space = view.mm().execution_state::<SharedSpace>().unwrap();
     let barrier = Arc::new(std::sync::Barrier::new(20));
     std::thread::scope(|scope| {
@@ -652,10 +637,10 @@ fn active_peer_shootdowns_preserve_gprs_and_sse_without_full_handoffs() {
     memory.write(CODE, &[0xf3, 0x90, 0xeb, 0xfc]).unwrap();
     memory.protect(CODE, PAGE as u64, Permissions::RX).unwrap();
     memory.map(LIVE, RANGE, Permissions::RW).unwrap();
-    let mut registry = Registry::default();
-    SharedSpace::prepare(&mut memory, &mut registry).unwrap();
-    let mut view = memory.parallel_view(&mut registry).unwrap();
-    view.enable_hardware();
+
+    SharedSpace::prepare(&mut memory).unwrap();
+    let mut view = memory.task_memory().unwrap();
+
     let space = view.mm().execution_state::<SharedSpace>().unwrap();
     let mut controller = Executor::new().unwrap();
     controller.synchronize(&view).unwrap();

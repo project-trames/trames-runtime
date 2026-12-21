@@ -2982,14 +2982,14 @@ mod tests {
         ));
         assert_eq!(cpu.x(0), 1);
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         memory.protect(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
         let mut writer = memory.parallel_view(&mut registry).unwrap();
         writer
             .write_array(0x1000, 0xd2800120u32.to_le_bytes())
             .unwrap();
         drop(writer);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         memory.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
         let mut view = memory.parallel_view(&mut registry).unwrap();
         assert_ne!(view.instruction_page_identity(0x1000).unwrap(), before);

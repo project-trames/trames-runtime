@@ -32,7 +32,7 @@ pub(crate) struct Lifecycle<C: Cpu> {
     host_driver: trames_shared::Published<host::Driver<C>>,
     dispatch: dispatch::Dispatch,
     tasks: tasks::Directory<C>,
-    registry: trames_memory::parallel::Registry,
+    registry: crate::profile::MemoryContext<C>,
     report: Mutex<Report>,
     memory: Arc<crate::retired_memory::RetiredMemory>,
     memory_wake: trames_shared::Published<crate::retired_memory::Driver>,
@@ -58,7 +58,7 @@ struct Report {
     spaces: u64,
     time: [Duration; 7],
     waits: [u64; 8],
-    memory: trames_memory::parallel::Metrics,
+    memory: trames_memory::MemoryStats,
     error: Option<RuntimeError>,
     backend_error: Option<String>,
     workers: crate::run_queue::Stats,
@@ -186,7 +186,7 @@ impl<C: Cpu> Lifecycle<C> {
             host_driver: Default::default(),
             dispatch: dispatch::Dispatch::capture(kernel),
             tasks: kernel.processes.directory(),
-            registry: kernel.parallel_memory.share(),
+            registry: kernel.parallel_memory.worker(),
             report: Mutex::default(),
             memory,
             memory_wake: Default::default(),
@@ -331,7 +331,7 @@ impl<C: Cpu> Lifecycle<C> {
         {
             *target += value;
         }
-        kernel.parallel_memory.metrics.merge(report.memory);
+        kernel.parallel_memory.merge(report.memory);
         if report.backend_error.is_some() {
             kernel.backend_error = report.backend_error;
         }
@@ -384,7 +384,7 @@ impl<C: Cpu> Lifecycle<C> {
             job.work.cpu.clear_exclusive();
         }
         for peer in &checkpoint.peers {
-            peer.retire_view();
+            peer.retire_access();
         }
         if let Some(wait) = self.retire_checkpoint(epoch, &checkpoint.ids) {
             epoch.defer_checkpoint(checkpoint, wait.signal, wait.subscriptions);
@@ -401,7 +401,7 @@ impl<C: Cpu> Lifecycle<C> {
             }
         }
         let mut report = Report::default();
-        let mut registry = self.registry.share();
+        let mut registry = self.registry.worker();
         let wait = checkpoint
             .quiescent
             .saturating_duration_since(checkpoint.requested);
@@ -443,7 +443,7 @@ impl<C: Cpu> Lifecycle<C> {
             epoch.restore_checkpoint(checkpoint, matches!(result, Ok(true)));
         }
         report.time[5] += began.elapsed();
-        report.memory = registry.metrics;
+        report.memory = registry.statistics();
         if !matches!(result, Ok(true)) {
             report.error = result.err();
             epoch.fail();
@@ -481,7 +481,7 @@ impl<C: Cpu> Lifecycle<C> {
         &self,
         epoch: &Epoch<C>,
         checkpoint: &mut Checkpoint<C>,
-        registry: &mut trames_memory::parallel::Registry,
+        registry: &mut crate::profile::MemoryContext<C>,
         report: &mut Report,
         groups: &Groups<C>,
         slot: usize,
@@ -523,13 +523,13 @@ impl<C: Cpu> Lifecycle<C> {
             let task = job.work.task.as_ref().expect("original lifecycle task");
             let p = &mut *task.write();
             if committed.insert(p.memory.coordinator_ownership().0) {
-                if p.memory.parallel_views_quiescent() {
-                    p.memory.commit_parallel()?;
+                if p.memory.tasks_idle() {
+                    p.memory.publish_joined()?;
                     if checkpoint.proc_reads {
                         assert!(p.activate_memory_controls());
                     }
                 } else {
-                    p.memory.commit_retired_parallel()?;
+                    p.memory.publish_retiring()?;
                     if checkpoint.proc_reads {
                         self.birth.request_read(&p.memory);
                     }
@@ -559,7 +559,7 @@ impl<C: Cpu> Lifecycle<C> {
         let replaced = self.replace_images(epoch, checkpoint, groups, report, slot)?;
         self.capture_created(epoch, checkpoint, replaced);
         self.native_calls(epoch, checkpoint, report, slot);
-        *pending_image = self.edit_mappings(epoch, checkpoint, registry, report, slot, engine);
+        *pending_image = self.edit_mappings(epoch, checkpoint, report, slot, engine);
         if let Some(wait) = pending_image {
             self.commit_layout_roots(checkpoint, &wait.signal, &mut wait.subscriptions)?;
             checkpoint.source_retry = true;
@@ -651,8 +651,8 @@ impl<C: Cpu> Lifecycle<C> {
         // survives a backing-layout wait or cancellation with every child/image
         // already represented; no completed structural syscall can be replayed.
         self.capture_created(epoch, checkpoint, created);
-        let members = checkpoint.view_members();
-        let Some(mut views) = dispatch::prepare_views(
+        let members = checkpoint.access_members();
+        let Some(mut views) = dispatch::attach_tasks(
             &self.tasks,
             registry,
             &members,
@@ -668,8 +668,8 @@ impl<C: Cpu> Lifecycle<C> {
         };
         // A task has no register owner while dispatched. Ask each actual
         // CPU, in exactly the order in which its mapping will be installed.
-        self.admit_private_views(&mut views, registry, checkpoint.view_capabilities());
-        checkpoint.install_views(views);
+        self.admit_software_group(&mut views, registry, checkpoint.access_capabilities());
+        checkpoint.install_access(views);
         report.time[4] += began.elapsed();
         Ok(true)
     }
@@ -701,14 +701,16 @@ impl<C: Cpu> Lifecycle<C> {
         // allocation. Keep that order in the retained scope on every retry.
         checkpoint.jobs.rotate_right(count);
     }
-    fn admit_private_views(
+    fn admit_software_group(
         &self,
-        views: &mut [(u32, usize, Box<trames_memory::parallel::View>)],
-        registry: &mut trames_memory::parallel::Registry,
+        views: &mut [(u32, usize, Box<C::Access>)],
+        registry: &mut crate::profile::MemoryContext<C>,
         mut capabilities: impl Iterator<Item = (u32, bool)>,
     ) {
-        let mut groups =
-            BTreeMap::<u64, (usize, Vec<&mut trames_memory::parallel::View>, bool)>::new();
+        if !C::Access::SOFTWARE {
+            return;
+        }
+        let mut groups = BTreeMap::<u64, (usize, Vec<&mut C::Access>, bool)>::new();
         for (id, _, view) in views {
             let task = self.tasks.handle(id).expect("admitted task");
             let state = task.read();
@@ -728,27 +730,9 @@ impl<C: Cpu> Lifecycle<C> {
             if owners != views.len() {
                 continue;
             }
-            // SAFETY: task permits cover every root owner and all actors
-            // are stopped. Any retained or mismatched view disqualifies
-            // the whole cohort, even for a same-storage upgrade.
-            unsafe { trames_memory::parallel::View::admit_hardware_epoch(&mut views) };
-            // SAFETY: every actual root owner is in this admitted cohort. All
-            // its CPU/service actors are paused and original task/mm permits
-            // exclude metadata access. The View API rejects external borrows,
-            // mismatched snapshots and unsafe mutable/shared frame admission.
-            if unsafe {
-                if raw {
-                    trames_memory::parallel::View::try_shared_raw_epoch(&mut views)
-                } else {
-                    trames_memory::parallel::View::try_private_epoch(&mut views)
-                }
-            } {
-                if views.len() == 1 {
-                    registry.metrics.exclusive_private_views += 1;
-                } else {
-                    registry.metrics.readonly_private_views += views.len() as u64;
-                }
-            }
+            // SAFETY: all execution and metadata owners are paused. A
+            // retained software borrower will refuse this admission.
+            unsafe { C::Access::admit_group(&mut views, raw, registry) };
         }
     }
 }
@@ -788,7 +772,7 @@ mod tests {
         k.processes.insert(1, p);
         let epoch = Epoch::with_events(Arc::new(Control::new(10000)), k.workers.events(), true);
         epoch.bind_lifecycle(Lifecycle::capture(&k));
-        for (id, _, view) in k.prepare_parallel_views(&[(1, 0)]).unwrap() {
+        for (id, _, view) in k.attach_cohort(&[(1, 0)]).unwrap() {
             epoch.add(k.capture_worker(
                 id,
                 view,
@@ -866,7 +850,7 @@ mod tests {
         epoch.bind_lifecycle(Lifecycle::capture(&kernel));
         // The last controlled task left this mm. Its own directory handle
         // participates in the peer scan while coarse exports are restored.
-        for (id, _, view) in kernel.prepare_parallel_views(&[(1, 0)]).unwrap() {
+        for (id, _, view) in kernel.attach_cohort(&[(1, 0)]).unwrap() {
             epoch.add(kernel.capture_worker(
                 id,
                 view,
@@ -901,7 +885,7 @@ mod tests {
         let epoch =
             Epoch::with_events(Arc::new(Control::new(10000)), kernel.workers.events(), true);
         epoch.bind_lifecycle(Lifecycle::capture(&kernel));
-        for (id, _, view) in kernel.prepare_parallel_views(&[(1, 0), (4, 0)]).unwrap() {
+        for (id, _, view) in kernel.attach_cohort(&[(1, 0), (4, 0)]).unwrap() {
             epoch.add(kernel.capture_worker(
                 id,
                 view,
@@ -990,7 +974,7 @@ mod tests {
             let mut lifecycle = Lifecycle::capture(&k);
             lifecycle.images = Arc::new(Held(send));
             epoch.bind_lifecycle(lifecycle);
-            for (id, _, view) in k.prepare_parallel_views(&[(1, 0), (4, 0)]).unwrap() {
+            for (id, _, view) in k.attach_cohort(&[(1, 0), (4, 0)]).unwrap() {
                 epoch.add(k.capture_worker(
                     id,
                     view,
@@ -1138,7 +1122,7 @@ mod tests {
                 let control = Arc::new(Control::new(10000));
                 let epoch = Epoch::with_events(control.clone(), kernel.workers.events(), false);
                 epoch.bind_lifecycle(Lifecycle::capture(&kernel));
-                let views = kernel.prepare_parallel_views(&[(1, 0)]).unwrap();
+                let views = kernel.attach_cohort(&[(1, 0)]).unwrap();
                 for (id, _, view) in views {
                     epoch.add(kernel.capture_worker(
                         id,
@@ -1244,7 +1228,7 @@ mod tests {
                     true,
                 );
                 epoch.bind_lifecycle(Lifecycle::capture(&k));
-                for (id, _, view) in k.prepare_parallel_views(&[(1, 0), (4, 0)]).unwrap() {
+                for (id, _, view) in k.attach_cohort(&[(1, 0), (4, 0)]).unwrap() {
                     epoch.add(k.capture_worker(
                         id,
                         view,
@@ -1360,7 +1344,7 @@ mod tests {
                 true,
             );
             epoch.bind_lifecycle(Lifecycle::capture(&k));
-            for (id, _, view) in k.prepare_parallel_views(&[(1, 0), (2, 0), (9, 0)]).unwrap() {
+            for (id, _, view) in k.attach_cohort(&[(1, 0), (2, 0), (9, 0)]).unwrap() {
                 epoch.add(k.capture_worker(
                     id,
                     view,
@@ -1451,7 +1435,7 @@ mod tests {
                     true,
                 );
                 epoch.bind_lifecycle(Lifecycle::capture(&kernel));
-                for (id, _, view) in kernel.prepare_parallel_views(&[(1, 0), (4, 0)]).unwrap() {
+                for (id, _, view) in kernel.attach_cohort(&[(1, 0), (4, 0)]).unwrap() {
                     epoch.add(kernel.capture_worker(
                         id,
                         view,

@@ -53,7 +53,7 @@ impl<C: Cpu> Lifecycle<C> {
                 // invocation authority ends here, rather than in host-side Drop.
                 p.space.retire();
                 if committed.insert(p.memory.coordinator_ownership().0) {
-                    p.memory.commit_parallel()?;
+                    p.memory.publish_joined()?;
                 }
             }
         }

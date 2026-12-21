@@ -2194,15 +2194,19 @@ fn proc_residency_queries_each_real_owner_once_and_refreshes_live_values() {
     let mut p = process();
     p.memory = Memory::new(trames_memory::ADDRESS_LIMIT as usize);
     p.memory.map(0x200000, 1 << 21, Permissions::RW).unwrap();
-    let mut registry = trames_memory::parallel::Registry::default();
-    registry.use_hardware();
+
     p.memory.prepare_hardware().unwrap();
-    let mut view = p.memory.parallel_view(&mut registry).unwrap();
-    view.enable_hardware();
-    // SAFETY: only this test's hardware-mode View can export the fresh range.
-    unsafe { view.export_hardware_range(0x200000, || Ok(range.clone())) }
-        .unwrap()
-        .unwrap();
+    let view = p.memory.task_memory().unwrap();
+    // SAFETY: only this test's hardware task can export the fresh range.
+    unsafe {
+        view.mm()
+            .read_root()
+            .ok()
+            .unwrap()
+            .export_hardware_range(0x200000, || Ok(range.clone()))
+    }
+    .unwrap()
+    .unwrap();
     drop(view);
     p.linux.arguments = vec![b"probe".to_vec()];
     p.linux.argument_pointers = vec![0x200000];
@@ -2503,14 +2507,14 @@ fn private_epoch_admission_counts_real_vm_roots_and_external_aliases() {
             .enumerate()
             .map(|(slot, &id)| (id, slot))
             .collect::<Vec<_>>();
-        k.prepare_parallel_views(&chosen).unwrap()
+        k.attach_cohort(&chosen).unwrap()
     };
     let mut views = prepare(&mut k, &[1, 3]);
-    k.admit_private_views(&mut views);
+    k.admit_software_group(&mut views);
     assert!(views.iter().all(|(_, _, v)| v.exclusive_private_enabled()));
     drop(views);
     let mut views = prepare(&mut k, &[1, 2]);
-    k.admit_private_views(&mut views);
+    k.admit_software_group(&mut views);
     assert!(views.iter().all(|(_, _, v)| !v.exclusive_private_enabled()));
     assert!(views.iter().all(|(_, _, v)| v.readonly_private_enabled()));
     assert!(k.parallel_memory.metrics.cache_hits > 0);
@@ -2519,14 +2523,14 @@ fn private_epoch_admission_counts_real_vm_roots_and_external_aliases() {
     // unrelated VM's output. Its presence must disable the private fast path.
     let external = k.processes.get_mut(&1).unwrap().memory.share();
     let mut views = prepare(&mut k, &[1, 2]);
-    k.admit_private_views(&mut views);
+    k.admit_software_group(&mut views);
     assert!(views.iter().all(|(_, _, v)| !v.readonly_private_enabled()));
     drop(views);
     // A zombie may retain vm_id while its memory has already been retired.
     // Counting only vm_id would accidentally substitute it for `external`.
     k.processes.get_mut(&2).unwrap().memory = Memory::default();
     let mut views = prepare(&mut k, &[1, 3]);
-    k.admit_private_views(&mut views);
+    k.admit_software_group(&mut views);
     assert!(!views[0].2.exclusive_private_enabled());
     assert!(views[1].2.exclusive_private_enabled());
     drop(views);
@@ -2535,7 +2539,7 @@ fn private_epoch_admission_counts_real_vm_roots_and_external_aliases() {
     // coordinator Memory wrapper.
     let mut views = prepare(&mut k, &[1, 3]);
     let external = views[0].2.clone();
-    k.admit_private_views(&mut views);
+    k.admit_software_group(&mut views);
     assert!(!views[0].2.exclusive_private_enabled());
     drop(external);
     drop(views);
@@ -2719,7 +2723,7 @@ fn captured_task(
     control: &Arc<crate::workers::Control>,
 ) -> Box<crate::run_queue::Job<Cpu>> {
     k.publish_io_tasks(None);
-    let (_, _, view) = k.prepare_parallel_views(&[(1, 0)]).unwrap().pop().unwrap();
+    let (_, _, view) = k.attach_cohort(&[(1, 0)]).unwrap().pop().unwrap();
     k.capture_worker(
         1,
         view,
@@ -2806,7 +2810,7 @@ fn queued_task_retains_original_resources_through_checkpoint_and_cancellation() 
         drop(original);
         // The queue owns the original body through both a parked wait and
         // a VM checkpoint. Cancellation returns it after dropping the View.
-        assert!(retained.read().memory.parallel_views_quiescent());
+        assert!(retained.read().memory.tasks_idle());
         assert_eq!(retained.read().memory.coordinator_ownership(), memory);
         assert!(
             retained
@@ -2854,7 +2858,7 @@ fn original_birth_and_dispatch_feed_the_existing_queue_without_a_kernel() {
         assert_eq!(child.publish(&directory), Some(child_id as u64));
         let child = directory.handle(&child_id).expect("source-published task");
         let (_, _, view) =
-            dispatch::prepare_views(&directory, &mut registry, &[(child_id, 0)], true, &mut None)
+            dispatch::attach_tasks(&directory, &mut registry, &[(child_id, 0)], true, &mut None)
                 .unwrap()
                 .pop()
                 .unwrap();
@@ -2883,7 +2887,7 @@ fn original_birth_and_dispatch_feed_the_existing_queue_without_a_kernel() {
     assert_eq!(done.pid, child_id);
     assert_eq!(done.instructions, 20_000);
     assert_eq!(done.cpu.x(0), 10_000);
-    assert!(child.read().memory.parallel_views_quiescent());
+    assert!(child.read().memory.tasks_idle());
     assert_eq!(child.read().memory.coordinator_ownership().1, 1);
     assert!(Arc::ptr_eq(
         &child.read().signals.presence,
@@ -2902,7 +2906,7 @@ fn lifecycle_custody_parks_original_checkpoint_and_leaves_other_jobs_dispatchabl
             let control = Arc::new(crate::workers::Control::new(100_000));
             let epoch =
                 crate::run_queue::Epoch::with_events(control.clone(), k.workers.events(), true);
-            let views = k.prepare_parallel_views(&[(1, 0), (4, 0)]).unwrap();
+            let views = k.attach_cohort(&[(1, 0), (4, 0)]).unwrap();
             for (id, _, view) in views {
                 epoch.add(k.capture_worker(
                     id,
@@ -3000,7 +3004,7 @@ fn lifecycle_custody_parks_original_checkpoint_and_leaves_other_jobs_dispatchabl
                 epoch.stop();
                 assert_eq!(epoch.drain().len(), 3);
             }
-            assert!(original.read().memory.parallel_views_quiescent());
+            assert!(original.read().memory.tasks_idle());
         }
     }
 }

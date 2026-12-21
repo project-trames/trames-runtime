@@ -4,7 +4,7 @@
 use trames_engine::{Cpu as _, SliceOutcome};
 use trames_execution::Registers;
 use trames_kvm::kernel::{Cpu, Engine};
-use trames_memory::{parallel::Registry, Memory, Permissions};
+use trames_memory::{Memory, Permissions};
 const CODE: u64 = 0x7fff_0000_1000;
 const DATA: u64 = 0x20000;
 fn setup(words: &[u32]) -> (Cpu, Memory) {
@@ -215,11 +215,14 @@ fn byte_borrow_revokes_cached_stage_two_and_wakes_without_polling() {
         setup(&[0xf9400141, 0x91000421, 0xf9000141, 0xd4000001, 0x17fffffc]);
     let mut engine = Engine::default();
     syscall(&mut cpu, &mut engine, &mut memory);
-    let mut registry = Registry::default();
-    Cpu::prepare_hardware_memory(&mut memory, &mut registry).unwrap();
-    let mut view = memory.parallel_view(&mut registry).unwrap();
-    Cpu::prepare_hardware_view(&mut view);
-    let storage = view.retained_hardware_page(DATA).unwrap().0;
+    Cpu::initialize_mm(&mut memory).unwrap();
+    let mut view = memory.task_memory().unwrap();
+    let storage = view
+        .mm()
+        .hosted_root()
+        .retained_hardware_page(DATA)
+        .unwrap()
+        .0;
     storage.begin_host_access();
     let worker = std::thread::spawn(move || {
         let mut worker = Engine::default();
@@ -248,7 +251,7 @@ fn byte_borrow_revokes_cached_stage_two_and_wakes_without_polling() {
         }
     }
     drop(view);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert_eq!(word(&memory), 0xbef0);
 }
 
@@ -385,16 +388,22 @@ fn duplicate_fd_aliases_share_revoke_counts_and_neighbor_pages_stay_live() {
         .unwrap();
     let mut second_engine = Engine::default();
     syscall(&mut second_cpu, &mut second_engine, &mut second_memory);
-    let mut registry = Registry::default();
-    Cpu::prepare_hardware_memory(&mut memory, &mut registry).unwrap();
-    let mut view = memory.parallel_view(&mut registry).unwrap();
-    view.enable_hardware();
-    let a = view.retained_hardware_page(DATA).unwrap().0;
-    let mut registry2 = Registry::default();
-    Cpu::prepare_hardware_memory(&mut second_memory, &mut registry2).unwrap();
-    let mut view2 = second_memory.parallel_view(&mut registry2).unwrap();
-    view2.enable_hardware();
-    let b = view2.retained_hardware_page(DATA).unwrap().0;
+    Cpu::initialize_mm(&mut memory).unwrap();
+    let mut view = memory.task_memory().unwrap();
+    let a = view
+        .mm()
+        .hosted_root()
+        .retained_hardware_page(DATA)
+        .unwrap()
+        .0;
+    Cpu::initialize_mm(&mut second_memory).unwrap();
+    let view2 = second_memory.task_memory().unwrap();
+    let b = view2
+        .mm()
+        .hosted_root()
+        .retained_hardware_page(DATA)
+        .unwrap()
+        .0;
     assert_eq!(a.physical_address(), b.physical_address());
     assert_ne!(a.pointer(), b.pointer());
     a.begin_host_access();
@@ -490,11 +499,9 @@ fn retained_writes_republish_after_join_and_follow_original_address_space() {
         .unwrap();
     let (mut second, mut other) = setup(&code);
     let mut engine = Engine::default();
-    let mut registry = Registry::default();
     for round in 1..=4 {
-        Cpu::prepare_hardware_memory(&mut memory, &mut registry).unwrap();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+        Cpu::initialize_mm(&mut memory).unwrap();
+        let mut view = memory.task_memory().unwrap();
         for _ in 0..3 {
             let start = std::time::Instant::now();
             loop {
@@ -507,7 +514,7 @@ fn retained_writes_republish_after_join_and_follow_original_address_space() {
         }
         drop(view);
         let before = original.publications.load(Ordering::Relaxed);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         assert!(original.publications.load(Ordering::Relaxed) > before);
         assert_eq!(word(&memory), round * 3);
         syscall(&mut second, &mut engine, &mut other);

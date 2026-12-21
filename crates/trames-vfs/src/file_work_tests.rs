@@ -389,7 +389,7 @@ fn file_copy_keeps_imported_input_across_output_layout_changes_and_fd_reuse() {
     v.close(output).unwrap();
     let reused = v.open_at(AT_FDCWD, b"/source", 2, 0).unwrap();
     assert_eq!(reused, source);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert!(
         matches!(value(work.exclusive()), Ok(FileValue::Transfer { count, from, to: Some(to) }) if count == 2 * PAGE_SIZE && from == count && to == count)
     );
@@ -557,7 +557,7 @@ fn file_copy_resumes_after_a_committed_chunk_and_a_layout_wait() {
     .run() else {
         panic!("same-inode contender waits for original data transaction");
     };
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert!(
         matches!(value(work.exclusive()), Ok(FileValue::Transfer {count,from,to:Some(to)}) if count==(block+7) as u64 && from==count && to==count)
     );

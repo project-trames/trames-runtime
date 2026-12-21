@@ -13,10 +13,7 @@ use std::sync::{
     },
     Arc,
 };
-use trames_memory::{
-    parallel::{Registry, View},
-    Memory, MemoryError, Mm,
-};
+use trames_memory::{Memory, MemoryError, Mm};
 use trames_x86_64::shared_paging::SharedTables;
 
 pub(super) struct SharedSpace {
@@ -107,11 +104,7 @@ impl SharedSpace {
             Ok(())
         }
     }
-    pub fn prepare(
-        memory: &mut Memory,
-        registry: &mut Registry,
-    ) -> std::result::Result<(), MemoryError> {
-        registry.use_hardware();
+    pub fn prepare(memory: &mut Memory) -> std::result::Result<(), MemoryError> {
         memory.prepare_hardware()?;
         let space = memory.get_or_init_execution_state(|| {
             let vm = Vm::shared().map_err(|_| MemoryError::BackingIo(5))?;
@@ -134,12 +127,9 @@ impl SharedSpace {
         // Freeze/reconcile once under the original joined Memory custody. A
         // backing wait can decline the view; preserve its normal dispatch retry
         // behavior. Executor also checks the published token before native entry.
-        if let Some(mut view) = memory.parallel_view(registry) {
-            view.enable_hardware();
-            space
-                .ensure_prepared(&view)
-                .map_err(|_| MemoryError::BackingIo(5))?;
-        }
+        memory
+            .with_mm(|mm| space.ensure_prepared(mm))
+            .map_err(|_| MemoryError::BackingIo(5))?;
         Ok(())
     }
     fn current(&self, mm: &Mm) -> bool {
@@ -150,17 +140,18 @@ impl SharedSpace {
             && self.publication[0].load(Relaxed) == publication.0
             && self.publication[1].load(Relaxed) == publication.1
     }
-    pub fn ensure_prepared(&self, memory: &View) -> Result<()> {
+    pub fn ensure_prepared(&self, mm: &Mm) -> Result<()> {
         self.check()?;
-        if self.current(memory.mm()) {
+        if self.current(mm) {
             return Ok(());
         }
+        let memory = &mm.hosted_root();
         let _prepare = self.prepared.lock();
-        if self.current(memory.mm()) {
+        if self.current(mm) {
             return Ok(());
         }
         let since = self.version.load(Relaxed);
-        let refresh = memory.mm().hardware_table_refresh(
+        let refresh = mm.hardware_table_refresh(
             self,
             since,
             self.publication[0].load(Relaxed),
@@ -180,18 +171,17 @@ impl SharedSpace {
             .refresh_writes(memory, changes)
             .map_err(|e| Error(e.to_string()))?;
         // Mapping/cow/schema edits are still behind Runtime's original joined
-        // boundary. No old execution View can run. Every CPU compares the new
+        // boundary. No old execution TaskMemory can run. Every CPU compares the new
         // table generation and flushes before reentry, including inactive roots.
         unsafe {
             self.tables.reclaim_up_to(self.tables.tlb_generation());
         }
-        let publication = memory.mm().hardware_publication().identity();
+        let publication = mm.hardware_publication().identity();
         self.publication[0].store(publication.0, Relaxed);
         self.publication[1].store(publication.1, Relaxed);
         self.ranges_enabled
-            .store(memory.mm().hardware_ranges_enabled(), Relaxed);
-        self.version
-            .store(memory.mm().hardware_generation(), Release);
+            .store(mm.hardware_ranges_enabled(), Relaxed);
+        self.version.store(mm.hardware_generation(), Release);
         Ok(())
     }
     pub fn publish(&self, memory: &Mm) -> Result<()> {
@@ -201,10 +191,11 @@ impl SharedSpace {
     }
     pub fn register(
         &self,
+        mm: &Mm,
         slot: usize,
         interrupt: &Arc<Interrupt>,
     ) -> trames_memory::TlbLease<Interrupt> {
-        self.tlb.register(slot, interrupt)
+        self.tlb.register_mm(mm, slot, interrupt)
     }
     pub fn notify(&self) {
         self.tlb.notify();

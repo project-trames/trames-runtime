@@ -1172,6 +1172,7 @@ dependencies = [
  "libc",
  "parking_lot",
  "trames-execution",
+ "trames-memory",
  "trames-platform",
  "trames-shared",
  "windows-sys 0.61.2",

@@ -2,9 +2,9 @@
 //! Real guest PTE dirty bits, two retained CPUs, and independent file domains.
 use trames_engine::{Cpu, SliceOutcome};
 use trames_execution::{X86_64Abi, X86_64RegisterFile};
-use trames_memory::{parallel::Registry, Memory, Permissions, PAGE_SIZE};
+use trames_memory::{Memory, Permissions, PAGE_SIZE};
 
-pub fn run<C: Cpu<X86_64Abi> + X86_64RegisterFile>() {
+pub fn run<C: Cpu<X86_64Abi, Access = trames_memory::TaskMemory> + X86_64RegisterFile>() {
     const CODE: u64 = 0x10000;
     // The first two leaves straddle the boundary of a page-table chunk.
     const BASE: u64 = 0x3ff000;
@@ -38,7 +38,6 @@ pub fn run<C: Cpu<X86_64Abi> + X86_64RegisterFile>() {
         .map_backed(ALIAS, vec![files[0].clone()], true, Permissions::RW, false)
         .unwrap();
 
-    let mut registry = Registry::default();
     let mut engines = [C::Engine::default(), C::Engine::default()];
     let mut expected = [0u64; 2];
     let mut clean = 0;
@@ -67,9 +66,8 @@ pub fn run<C: Cpu<X86_64Abi> + X86_64RegisterFile>() {
             _ => (BASE, false),
         };
         let file = usize::from(address == BASE + PAGE_SIZE);
-        C::prepare_hardware_memory(&mut memory, &mut registry).unwrap();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        C::prepare_hardware_view(&mut view);
+        C::initialize_mm(&mut memory).unwrap();
+        let mut view = memory.task_memory().unwrap();
         let mut cpu = C::new(CODE + if write { 8 } else { 0 }, 0x80000);
         cpu.general_registers_mut().rdi = address;
         cpu.general_registers_mut().rax = 39;
@@ -97,7 +95,7 @@ pub fn run<C: Cpu<X86_64Abi> + X86_64RegisterFile>() {
                 .map(|f| f.parallel_change_domain().unwrap())
         };
         let before = domains();
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         let after = domains();
         for j in 0..2 {
             assert_eq!(

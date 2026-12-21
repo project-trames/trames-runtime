@@ -14,6 +14,9 @@ use trames_shared::state::Slot;
 const IDLE: u8 = 0;
 const RUNNING: u8 = 1;
 const LEAVING: u8 = 2;
+// No execution or borrowed memory. The CPU may still resume the exact
+// resident root. A writer takes this right away before dropping old PFNs.
+const PARKED: u8 = 3;
 
 /// The original operation may be cancelled. Each old user independently
 /// retains the affected storage until it has relinquished access.
@@ -64,8 +67,39 @@ impl<T, const N: usize> HardwareUsers<T, N> {
     /// installation reader. A later writer cannot overlook this CPU.
     pub fn enter(&self, cpu: usize) {
         let slot = &self.cpus[cpu];
-        debug_assert_eq!(slot.state.load(Acquire), IDLE);
+        // Switching back after a different mm can leave PARKED here. We
+        // hold the installer permit, so no withdrawal can race this store.
+        // The cold path validated the new root before making it current.
+        debug_assert!(matches!(slot.state.load(Acquire), IDLE | PARKED));
         slot.state.store(RUNNING, Release);
+    }
+
+    /// The worker has stopped all user access. A concurrent invalidator
+    /// either cancels our parked right or hands us its acknowledgement.
+    pub fn park(&self, cpu: usize) {
+        if self.cpus[cpu]
+            .state
+            .compare_exchange(RUNNING, PARKED, Release, Acquire)
+            .is_err()
+        {
+            self.leave(cpu);
+        }
+    }
+    /// Only the owner of the same physical slot can attempt this. Check
+    /// the retained binding and its generation before using any translation.
+    /// A successful CAS orders us against every withdrawal of this slot:
+    /// either it already cancelled PARKED, or it now sees a real user.
+    pub fn resume(&self, cpu: usize) -> bool {
+        self.cpus[cpu]
+            .state
+            .compare_exchange(PARKED, RUNNING, AcqRel, Acquire)
+            .is_ok()
+    }
+
+    /// Only on the executing CPU, before parking. A withdrawn slot
+    /// cannot use a dormant translation for a kernel access.
+    pub fn current(&self, cpu: usize) -> bool {
+        self.cpus[cpu].state.load(Acquire) == RUNNING
     }
 
     /// Check on return to userspace *after* publishing interruptibility.
@@ -77,10 +111,32 @@ impl<T, const N: usize> HardwareUsers<T, N> {
 
     /// Only an mm writer or a sole installer can rely on the negative result.
     pub fn any_except(&self, except: Option<usize>) -> bool {
-        self.cpus
-            .iter()
-            .enumerate()
-            .any(|(i, cpu)| Some(i) != except && cpu.state.load(Acquire) != IDLE)
+        self.cpus.iter().enumerate().any(|(i, cpu)| {
+            Some(i) != except && matches!(cpu.state.load(Acquire), RUNNING | LEAVING)
+        })
+    }
+
+    // The writer gate excludes cold installation. PARKED -> IDLE races
+    // only with this CPU's PARKED -> RUNNING. A negative result therefore
+    // excludes later entry until the gate reopens. Never invalidate a live
+    // CPU without letting the caller preserve pins or decline a COW split.
+    fn cancel(slot: &Cpu<T>) -> bool {
+        if slot.state.load(Acquire) == IDLE {
+            return false;
+        }
+        matches!(
+            slot.state.compare_exchange(PARKED, IDLE, AcqRel, Acquire),
+            Err(RUNNING | LEAVING)
+        )
+    }
+    pub fn revoke_parked(&self, except: Option<usize>) -> bool {
+        let mut running = false;
+        for (i, slot) in self.cpus.iter().enumerate() {
+            if Some(i) != except {
+                running |= Self::cancel(slot);
+            }
+        }
+        running
     }
 
     /// No future user access by this CPU is permitted until revalidation.
@@ -105,7 +161,7 @@ impl<T, const N: usize> HardwareUsers<T, N> {
         let mut batch = None;
         let mut storage = Some(pins);
         for cpu in &self.cpus {
-            if cpu.state.load(Acquire) == IDLE {
+            if !Self::cancel(cpu) {
                 continue;
             }
             let mut link = Some(Box::new(Link {
@@ -122,11 +178,12 @@ impl<T, const N: usize> HardwareUsers<T, N> {
             cpu.pending.with(|pending| {
                 // Never resurrect an already departed CPU. A concurrent exit
                 // that sees LEAVING will take the list after this scope.
-                if cpu
-                    .state
-                    .try_update(SeqCst, Acquire, |old| (old != IDLE).then_some(LEAVING))
-                    .is_ok()
-                {
+                let prior = cpu.state.try_update(SeqCst, Acquire, |old| match old {
+                    IDLE => None,
+                    PARKED => Some(IDLE),
+                    _ => Some(LEAVING),
+                });
+                if matches!(prior, Ok(RUNNING | LEAVING)) {
                     let mut entry = link.take().unwrap();
                     entry.next = pending.take();
                     *pending = Some(entry);
@@ -168,6 +225,50 @@ impl<T, const N: usize> HardwareUsers<T, N> {
 mod tests {
     use super::*;
     use std::{sync::Barrier, thread};
+
+    #[test]
+    fn dormant_registration_survives_turns_but_never_withdrawal() {
+        let users = HardwareUsers::<(), 2>::default();
+        users.enter(0);
+        for _ in 0..512 {
+            users.park(0);
+            assert!(!users.current(0));
+            assert!(!users.any_except(None));
+            assert!(users.resume(0));
+        }
+        users.park(0);
+        assert!(users.withdraw(Vec::new()).is_none());
+        assert!(!users.resume(0));
+        users.enter(0);
+        users.enter(1);
+        users.park(1);
+        assert!(!users.revoke_parked(Some(0)));
+        assert!(!users.resume(1));
+        let wait = users.withdraw(Vec::new()).unwrap();
+        assert!(!wait.ready());
+        users.park(0);
+        assert!(wait.ready());
+        assert!(!users.resume(0));
+    }
+
+    #[test]
+    fn switching_back_installs_over_a_dormant_slot_without_a_false_resume() {
+        let a = HardwareUsers::<(), 1>::default();
+        let b = HardwareUsers::<(), 1>::default();
+        a.enter(0);
+        a.park(0);
+        b.enter(0);
+        assert!(!a.current(0) && b.current(0));
+        b.park(0);
+        a.enter(0);
+        assert!(a.current(0) && !b.current(0));
+        assert!(b.withdraw(Vec::new()).is_none());
+        let wait = a.withdraw(Vec::new()).unwrap();
+        assert!(!wait.ready());
+        a.park(0);
+        assert!(wait.ready());
+        assert!(!a.resume(0) && !b.resume(0));
+    }
 
     #[test]
     fn old_users_own_pins_and_slot_reuse_does_not_extend_a_previous_wait() {
@@ -227,6 +328,39 @@ mod tests {
         users.leave(0);
         assert_eq!(Arc::strong_count(&pin), 1);
         assert!(!users.any_except(None));
+    }
+
+    #[test]
+    fn parked_cpus_cannot_reenter_after_withdrawal_races() {
+        let users = HardwareUsers::<Arc<u64>, 1>::default();
+        let start = Barrier::new(2);
+        let end = Barrier::new(2);
+        let pin = Arc::new(42);
+        thread::scope(|s| {
+            s.spawn(|| {
+                for round in 0..4096 {
+                    users.enter(0);
+                    if round % 2 == 1 {
+                        users.park(0);
+                    }
+                    start.wait();
+                    if round % 2 == 0 || users.resume(0) {
+                        users.park(0);
+                    }
+                    end.wait();
+                    start.wait();
+                }
+            });
+            for _ in 0..4096 {
+                start.wait();
+                let wait = users.withdraw(alloc::vec![pin.clone()]);
+                end.wait();
+                assert!(wait.is_none_or(|wait| wait.ready()));
+                assert!(!users.resume(0));
+                assert_eq!(Arc::strong_count(&pin), 1);
+                start.wait();
+            }
+        });
     }
 
     #[test]

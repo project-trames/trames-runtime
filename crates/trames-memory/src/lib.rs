@@ -8,6 +8,7 @@ extern crate alloc;
 #[cfg(not(target_os = "none"))]
 extern crate std;
 use trames_shared::prelude::*;
+#[cfg(any(feature = "software-execution", test))]
 mod acceleration;
 mod anonymous;
 mod attachments;
@@ -65,6 +66,7 @@ pub use mapping_cleanup::{MappingCleanup, MappingCleanupStatus, MappingLease};
 ))]
 mod fastmem;
 mod mm;
+mod providers;
 pub use mm::{Mm, RootRead};
 mod mmu;
 #[cfg(feature = "native-code")]
@@ -93,8 +95,13 @@ mod native_exclusive;
 #[cfg(feature = "native-code")]
 mod ordered;
 pub mod parallel;
+mod task;
+mod task_access;
 pub use parallel::page::MutablePage as SharedPage;
+#[cfg(any(feature = "software-execution", test))]
 pub use parallel::InterpreterRead;
+pub use parallel::Metrics as MemoryStats;
+pub use task::{AccessContext, TaskAccess, TaskMemory};
 mod pinned;
 pub use pinned::{PinnedBuffer, ReadBuffer};
 // CPU-visible file aliases are a host device import capability.
@@ -225,9 +232,11 @@ struct Page {
     backing: Option<Backed>,
     mapping: u64,
     data_revision: u64,
-    parallel_dirty: bool,
+    #[cfg(any(feature = "software-execution", test))]
+    translation_dirty: bool,
 }
 
+#[cfg(any(feature = "software-execution", test))]
 const TRANSLATION_SLOTS: usize = 256;
 /// Single-level direct-mapped page TLB: guest tag, stable frame ID, and an
 /// optional hardware-protected CPU page address. Local mapping/COW mutations
@@ -236,26 +245,37 @@ const TRANSLATION_SLOTS: usize = 256;
 struct Translation {
     tag: u64,
     frame: usize,
+    #[cfg(any(feature = "software-execution", test))]
     cpu: usize,
 }
 impl Translation {
     const VALID: u64 = 16;
     const BACKED: u64 = 8;
+    #[cfg(any(feature = "software-execution", test))]
     const RESIDENT: u64 = 32;
+    #[cfg(any(feature = "software-execution", test))]
     const EMPTY: Self = Self {
         tag: 0,
         frame: 0,
         cpu: 0,
     };
-    fn new(base: u64, frame: usize, permissions: Permissions, backed: bool, cpu: usize) -> Self {
+    fn new(
+        base: u64,
+        frame: usize,
+        permissions: Permissions,
+        backed: bool,
+        #[cfg(any(feature = "software-execution", test))] cpu: usize,
+    ) -> Self {
         debug_assert!(base < ADDRESS_LIMIT && base.is_multiple_of(PAGE_SIZE));
         Self {
             tag: base | Self::VALID | permissions.bits() | if backed { Self::BACKED } else { 0 },
             frame,
+            #[cfg(any(feature = "software-execution", test))]
             cpu,
         }
     }
     #[inline]
+    #[cfg(any(feature = "software-execution", test))]
     fn matches(self, base: u64, access_bit: u64) -> bool {
         self.tag & (!(PAGE_SIZE - 1) | access_bit) == base | access_bit
     }
@@ -264,6 +284,7 @@ impl Translation {
         access.bit()
     }
     #[inline]
+    #[cfg(any(feature = "software-execution", test))]
     fn slot(base: u64) -> usize {
         // Fold the next VPN bits into the set index: aligned buffers one MiB
         // apart must not evict each other on every access. Full tags and rights
@@ -275,6 +296,7 @@ impl Translation {
     /// This entry is from the caller's live TLB, and offset..offset+N is inside
     /// its guest page. Worker callers hold the same physical byte-region guard.
     #[inline(always)]
+    #[cfg(any(feature = "software-execution", test))]
     unsafe fn read<const N: usize>(self, offset: usize) -> Option<[u8; N]> {
         let mut bytes = [0; N];
         if self.cpu != 0
@@ -295,6 +317,7 @@ impl Translation {
     /// # Safety
     /// Same lifetime/range contract as read, with exclusive region ownership.
     #[inline(always)]
+    #[cfg(any(feature = "software-execution", test))]
     unsafe fn write<const N: usize>(self, offset: usize, mut bytes: [u8; N]) -> bool {
         self.cpu != 0
             && self.tag
@@ -362,6 +385,24 @@ impl From<u64> for MappingWithdrawal {
 /// Address-space backend ownership and architectural instruction-cache publication.
 /// The state must not own Memory or its execution snapshots.
 pub trait ExecutionState: core::any::Any + Send + Sync {
+    /// A short current-mm transfer. A successful result of false means
+    /// there was no active hardware context, and no byte was consumed.
+    /// The active CPU owns its translation until revocation. Ordinary
+    /// transfers use the CPU directly. Only a fault or a restartable
+    /// multi-page store needs to stabilize the mapping.
+    #[cfg(target_os = "none")]
+    fn read_current(
+        &self,
+        _: &HardwareFault<'_>,
+        _: u64,
+        _: &mut [u8],
+    ) -> Result<bool, MemoryError> {
+        Ok(false)
+    }
+    #[cfg(target_os = "none")]
+    fn write_current(&self, _: &HardwareFault<'_>, _: u64, _: &[u8]) -> Result<bool, MemoryError> {
+        Ok(false)
+    }
     fn invalidate_instructions(&self);
     /// At an mm join all hardware actors are stopped. Report dirty virtual
     /// pages for backends using HardwareWrites::with_dirty_tracking. They
@@ -459,14 +500,26 @@ impl core::ops::DerefMut for Owner {
 pub struct Memory {
     owner: Owner,
 }
+/// Structural edits are consumed once by the installed translation
+/// owner. In particular an anonymous range costs one interval regardless
+/// of its virtual length. No new replicas are made when spawning tasks.
+#[derive(Default)]
+struct MappingEdits {
+    explicit: BTreeSet<u64>,
+    ranges: Vec<core::ops::Range<u64>>,
+    sparse: bool,
+}
+
 struct Original {
     mm: Arc<Mm>,
+    providers: providers::Providers,
     // Placement policy for automatically allocated guest mappings. Fixed guest
     // addresses retain architectural validation and may use a checked backend.
     va_limit: u64,
     max_map_count: Option<MapCount>,
     // Only an address space with a software CPU owns translation rows
     // and protected process-local aliases. Shared handles have neither.
+    #[cfg(any(feature = "software-execution", test))]
     mmu: Option<Box<mmu::Arena>>,
     // Ordered mappings serve mmap and procfs; stable frame indices serve the
     // interpreter. The translation cache owns no bytes, so it cannot trigger
@@ -478,8 +531,7 @@ struct Original {
     vma_policy: vma_policy::Policy,
     future_lock: Option<bool>,
     anonymous: anonymous::Anonymous,
-    parallel_anonymous_dirty: bool,
-    parallel_anonymous_changes: Vec<core::ops::Range<u64>>,
+    edits: MappingEdits,
     anonymous_retired: Vec<anonymous::Retirement>,
     frames: slots::Pages,
     free_frames: Slots<usize>,
@@ -501,17 +553,17 @@ struct Original {
     cpu_borrow_safe: bool,
     // Lifetime of the remaining execution views, not the hardware roots.
     // Only the structural owner creates a counter or subscribes to it.
-    parallel_users: core::cell::OnceCell<Arc<parallel::Users>>,
-    parallel_cache: Option<parallel::SnapshotCache>,
+    task_users: core::cell::OnceCell<Arc<parallel::Users>>,
+    #[cfg(any(feature = "software-execution", test))]
+    software_cache: Option<parallel::SnapshotCache>,
     layout_publication: Option<Arc<layout::Publication>>,
     layout_cold_revision: Option<u64>,
+    layout_index: Option<layout::Inventory>,
     layout_wait: Vec<Arc<layout::Layout>>,
-    pinned: BTreeMap<u64, alloc::sync::Weak<pinned::PinnedPage>>,
-    next_pin_sweep: usize,
     fork_epoch: Cell<u64>,
     fork_view: Option<pressure::ForkView>,
-    parallel_dirty: Vec<usize>,
-    parallel_mappings: BTreeSet<u64>,
+    #[cfg(any(feature = "software-execution", test))]
+    translation_dirty: Vec<usize>,
 }
 impl Clone for Memory {
     fn clone(&self) -> Self {
@@ -562,7 +614,7 @@ impl SharedRoot {
         // would make a cleanup waiting for live Views continuously ready.
         let _permit = permit;
         let mut memory = root.borrow_mut();
-        subscriptions.push(memory.subscribe_parallel_idle(signal));
+        subscriptions.push(memory.subscribe_last_task(signal));
         let finished = memory.reap_mapping_cleanup()?;
         let resources = if finished {
             memory.take_closed_resources()
@@ -575,11 +627,11 @@ impl SharedRoot {
             resources,
         })
     }
-    /// The cohort's Views have returned; another original task/host owner may
+    /// The workers have returned. Another task or host owner may
     /// still retain the graph even when its dispatched task already exited.
-    pub fn commit_parallel(&self) -> Result<(), MemoryError> {
+    pub fn publish_joined(&self) -> Result<(), MemoryError> {
         if let Some(memory) = self.0.upgrade() {
-            memory.borrow_mut().commit_parallel()?;
+            memory.borrow_mut().publish_joined()?;
         }
         Ok(())
     }
@@ -639,7 +691,7 @@ impl Memory {
         }
         let native_policy_changed =
             (self.owner.limit >= ADDRESS_LIMIT as usize) != (limit >= ADDRESS_LIMIT as usize);
-        if native_policy_changed && self.has_parallel_users() {
+        if native_policy_changed && self.has_accessors() {
             return Err(MemoryError::InvalidRange);
         }
         if self.resident_bytes() > limit {
@@ -649,9 +701,14 @@ impl Memory {
     }
     /// Standalone software CPU embedding, including protected host aliases.
     pub fn new(limit: usize) -> Self {
-        let mut memory = Self::unprojected(limit);
-        memory.owner.mmu = Some(Box::default());
-        memory
+        #[cfg(any(feature = "software-execution", test))]
+        {
+            let mut memory = Self::unprojected(limit);
+            memory.owner.mmu = Some(Box::default());
+            memory
+        }
+        #[cfg(not(any(feature = "software-execution", test)))]
+        Self::unprojected(limit)
     }
     /// An mm before any software CPU has been selected. ELF construction,
     /// hardware execution and CLONE_VM handles need no CPU projection.
@@ -677,16 +734,17 @@ impl Memory {
         ));
         Box::new(Original {
             mm,
+            providers: Default::default(),
             va_limit: ADDRESS_LIMIT,
             max_map_count: None,
+            #[cfg(any(feature = "software-execution", test))]
             mmu: None,
             pages: Default::default(),
             attachments: Default::default(),
             vma_policy: Default::default(),
             future_lock: None,
             anonymous: anonymous::Anonymous::default(),
-            parallel_anonymous_dirty: false,
-            parallel_anonymous_changes: Vec::new(),
+            edits: Default::default(),
             anonymous_retired: Vec::new(),
             frames: slots::Pages::new(),
             free_frames: Slots::new(),
@@ -702,17 +760,17 @@ impl Memory {
             mm_close_resources: BTreeMap::new(),
             mapping_cleanup: None,
             cpu_borrow_safe: true,
-            parallel_users: Default::default(),
-            parallel_cache: None,
+            task_users: Default::default(),
+            #[cfg(any(feature = "software-execution", test))]
+            software_cache: None,
             layout_publication: None,
             layout_cold_revision: None,
+            layout_index: None,
             layout_wait: Vec::new(),
-            pinned: BTreeMap::new(),
-            next_pin_sweep: trames_shared::memory::next_weak_sweep(0),
             fork_epoch: Cell::new(0),
             fork_view: None,
-            parallel_dirty: Vec::new(),
-            parallel_mappings: BTreeSet::new(),
+            #[cfg(any(feature = "software-execution", test))]
+            translation_dirty: Vec::new(),
         })
     }
     pub fn invalidate_instruction_cache(&mut self) {
@@ -741,31 +799,40 @@ impl Memory {
     }
 
     fn invalidate_translations(&self) {
+        #[cfg(any(feature = "software-execution", test))]
         if let Some(mmu) = &self.owner.mmu {
             mmu.invalidate();
         }
     }
 
     #[inline]
+    #[cfg(any(feature = "software-execution", test))]
     fn cached_translation(&self, base: u64) -> Option<Translation> {
         Some(self.owner.mmu.as_ref()?.translations[Translation::slot(base)].get())
     }
 
     #[inline]
     fn frame(&self, base: u64) -> Option<usize> {
-        if self.owner.mmu.is_none() {
-            return self.owner.pages.get(&base).copied();
+        #[cfg(any(feature = "software-execution", test))]
+        if self.owner.mmu.is_some() {
+            return self
+                .translation(base)
+                .filter(|entry| entry.frame & anonymous::TOKEN == 0)
+                .map(|e| e.frame);
         }
-        self.translation(base)
-            .filter(|entry| entry.frame & anonymous::TOKEN == 0)
-            .map(|entry| entry.frame)
+        self.owner.pages.get(&base).copied()
     }
 
     #[inline]
     fn translation(&self, base: u64) -> Option<Translation> {
-        self.cached_translation(base)
-            .filter(|entry| entry.matches(base, Translation::VALID))
-            .or_else(|| self.fill_translation(base))
+        #[cfg(any(feature = "software-execution", test))]
+        if let Some(entry) = self
+            .cached_translation(base)
+            .filter(|e| e.matches(base, Translation::VALID))
+        {
+            return Some(entry);
+        }
+        self.fill_translation(base)
     }
 
     #[cold]
@@ -794,19 +861,24 @@ impl Memory {
             permissions = Permissions::NONE;
         }
         permissions = permissions.admitted(page.write_fault(base).is_none());
-        let mut entry = Translation::new(
+        let entry = Translation::new(
             base,
             frame,
             permissions,
             page.backing.is_some(),
+            #[cfg(any(feature = "software-execution", test))]
             self.owner
                 .mmu
                 .as_ref()
                 .map_or(0, |mmu| mmu.page_alias(base, &page.bytes)),
         );
+        #[cfg(any(feature = "software-execution", test))]
+        let mut entry = entry;
+        #[cfg(any(feature = "software-execution", test))]
         if page.charge.write_ready() {
             entry.tag |= Translation::RESIDENT;
         }
+        #[cfg(any(feature = "software-execution", test))]
         if let Some(mmu) = &self.owner.mmu {
             mmu.translations[Translation::slot(base)].set(entry);
         }
@@ -820,9 +892,11 @@ impl Memory {
         len: usize,
         access: Access,
     ) -> Result<Translation, MemoryError> {
+        #[cfg(any(feature = "software-execution", test))]
         let base = address & !(PAGE_SIZE - 1);
         // A matching mapped page proves the 48-bit range. Callers normally
         // already established the single-page bound, allowing LLVM to fold it.
+        #[cfg(any(feature = "software-execution", test))]
         if len <= (PAGE_SIZE - (address & (PAGE_SIZE - 1))) as usize {
             if let Some(entry) = self
                 .cached_translation(base)
@@ -859,6 +933,7 @@ impl Memory {
             .is_some_and(|p| p.permissions.allows(access))
         {
             self.owner.mm.check_userfault(address, access)?;
+            #[cfg(any(feature = "software-execution", test))]
             if let Some(mmu) = self
                 .owner
                 .mmu
@@ -991,12 +1066,19 @@ impl Memory {
             self.owner.code_revision,
             self.backing_epoch()
                 .wrapping_add(self.owner.mm.ic_epoch.load(Ordering::Acquire))
-                .wrapping_add(
-                    self.owner
-                        .parallel_cache
-                        .as_ref()
-                        .map_or(0, |c| c.code_epoch()),
-                )
+                .wrapping_add({
+                    #[cfg(any(feature = "software-execution", test))]
+                    {
+                        self.owner
+                            .software_cache
+                            .as_ref()
+                            .map_or(0, |c| c.code_epoch())
+                    }
+                    #[cfg(not(any(feature = "software-execution", test)))]
+                    {
+                        0
+                    }
+                })
                 .wrapping_add(if self.owner.has_external_code {
                     backing::external_revision()
                 } else {
@@ -1141,6 +1223,7 @@ impl Memory {
     }
 
     fn unmap_inner(&mut self, address: u64, end: u64) -> Result<(), MemoryError> {
+        #[cfg(any(feature = "software-execution", test))]
         let len = end - address;
         self.check_mapping_boundary(address)?;
         self.check_mapping_boundary(end)?;
@@ -1163,8 +1246,8 @@ impl Memory {
             .map(|(&base, _)| base)
             .collect();
         for base in keys {
-            if self.owner.parallel_cache.is_some() || self.owner.mm.tracking_mappings() {
-                self.owner.parallel_mappings.insert(base);
+            if self.owner.projected() || self.owner.mm.tracking_mappings() {
+                self.owner.edits.explicit.insert(base);
             }
             let frame = self.owner.pages.remove(&base).expect("mapped frame");
             let original = &mut *self.owner;
@@ -1196,6 +1279,7 @@ impl Memory {
         }
         self.owner.revision = self.owner.revision.wrapping_add(1);
         self.advance_mapping_revision(address, end, None);
+        #[cfg(any(feature = "software-execution", test))]
         self.refresh_mapping_mmu(address, len);
         self.invalidate_translations();
         self.reclaim_unused();
@@ -1261,8 +1345,11 @@ impl Memory {
                 .insert(address, end, page, &original.mm.account);
             mm.note_anonymous_change(address, end);
         });
+        #[cfg(any(feature = "software-execution", test))]
         let len = end - address;
+        #[cfg(any(feature = "software-execution", test))]
         if self.project_small_mapping(address, len) {
+            #[cfg(any(feature = "software-execution", test))]
             self.refresh_mapping_mmu(address, len);
         }
     }
@@ -1330,7 +1417,7 @@ impl Memory {
             .attachments
             .check_protect(address, end, permissions)?;
         let observing = self.owner.live_mappings();
-        if observing.is_none() && self.has_parallel_users() {
+        if observing.is_none() && self.has_accessors() {
             return Ok(false);
         }
         // Fork, dump and NUMA policy belongs to these original VMA addresses.
@@ -1408,6 +1495,7 @@ impl Memory {
         end: u64,
         permissions: Permissions,
     ) -> Result<(), MemoryError> {
+        #[cfg(any(feature = "software-execution", test))]
         let len = end - address;
         self.check_mapped_range(address, end)?;
         // An unchanged protection does not split a Linux VMA. Changed perf
@@ -1479,8 +1567,8 @@ impl Memory {
         self.note_anonymous_change(address, end);
         let original = &mut *self.owner;
         for (&base, &frame) in original.pages.range(address..end) {
-            if original.parallel_cache.is_some() || original.mm.tracking_mappings() {
-                original.parallel_mappings.insert(base);
+            if original.projected() || original.mm.tracking_mappings() {
+                original.edits.explicit.insert(base);
             }
             let page = original.frames[frame].as_mut().expect("validated page");
             page.permissions = permissions;
@@ -1492,6 +1580,7 @@ impl Memory {
                     .is_some_and(|b| b.object.external_code_updates());
         }
         original.revision = original.revision.wrapping_add(1);
+        #[cfg(any(feature = "software-execution", test))]
         self.refresh_mapping_mmu(address, len);
         self.invalidate_translations();
         Ok(())
@@ -1622,10 +1711,11 @@ impl Memory {
         let offset = (address & (PAGE_SIZE - 1)) as usize;
         if input.len() <= PAGE_SIZE as usize - offset {
             let mut entry = self.access_translation(address, input.len(), Access::Write)?;
-            self.prepare_mmu_write(address, input.len())?;
+            self.prepare_kernel_write(address, input.len())?;
             if entry.frame & anonymous::TOKEN != 0 {
                 entry = self.access_translation(address, input.len(), Access::Write)?;
             }
+            #[cfg(any(feature = "software-execution", test))]
             let frame = entry.frame;
             let next_code_revision = self.owner.code_revision.wrapping_add(1);
             let page = self.translated_page_mut(entry);
@@ -1642,6 +1732,7 @@ impl Memory {
             if executable {
                 self.advance_code_revision();
             }
+            #[cfg(any(feature = "software-execution", test))]
             self.note_parallel_write(frame);
             return Ok(());
         }
@@ -1649,7 +1740,7 @@ impl Memory {
         if !input.is_empty() {
             self.owner.revision = self.owner.revision.wrapping_add(1);
         }
-        self.prepare_mmu_write(address, input.len())?;
+        self.prepare_kernel_write(address, input.len())?;
         let mut executable = false;
         while !input.is_empty() {
             let base = address & !(PAGE_SIZE - 1);
@@ -1664,6 +1755,7 @@ impl Memory {
             }
             page.write_bytes(offset, &input[..len])
                 .map_err(|e| e.at_access(address))?;
+            #[cfg(any(feature = "software-execution", test))]
             self.note_parallel_write(frame);
             address += len as u64;
             input = &input[len..];
@@ -1736,6 +1828,7 @@ impl Memory {
         let offset = (address & (PAGE_SIZE - 1)) as usize;
         if N <= PAGE_SIZE as usize - offset {
             let entry = self.access_translation(address, N, Access::Read)?;
+            #[cfg(any(feature = "software-execution", test))]
             if entry.cpu != 0 && matches!(N, 1 | 2 | 4 | 8 | 16) {
                 // SAFETY: live owning TLB, page-contained operand, no callbacks
                 // or mutation before the guarded CPU load.
@@ -1779,6 +1872,7 @@ impl Memory {
         let entry = self.access_translation(address, N, Access::Write)?;
         // SAFETY: same owning-TLB/lifetime bound as read, exclusive coordinator
         // access and one guest page. Failed protected stores have no effects.
+        #[cfg(any(feature = "software-execution", test))]
         let stored = if entry.cpu != 0 && matches!(N, 1 | 2 | 4 | 8 | 16) {
             let page = self.translated_page(entry);
             let mut guard = page.bytes.shared().map(|b| b.lock(offset, N));
@@ -1792,16 +1886,18 @@ impl Memory {
         } else {
             false
         };
+        #[cfg(any(feature = "software-execution", test))]
         if stored {
             self.owner.revision = self.owner.revision.wrapping_add(1);
             self.note_parallel_write(entry.frame);
             return Ok(());
         }
         let mut entry = entry;
-        self.prepare_mmu_write(address, N)?;
+        self.prepare_kernel_write(address, N)?;
         if entry.frame & anonymous::TOKEN != 0 {
             entry = self.access_translation(address, N, Access::Write)?;
         }
+        #[cfg(any(feature = "software-execution", test))]
         let frame = entry.frame;
         let next_code_revision = self.owner.code_revision.wrapping_add(1);
         let page = self.translated_page_mut(entry);
@@ -1818,6 +1914,7 @@ impl Memory {
         if executable {
             self.advance_code_revision();
         }
+        #[cfg(any(feature = "software-execution", test))]
         self.note_parallel_write(frame);
         Ok(())
     }

@@ -2,7 +2,7 @@
 //! One publication domain per amd64 page-table root. Faults hold the leaf
 //! shard before touching membership. Joined refresh drops the membership
 //! lock before examining leaves. Only a hardware-quiescent join may harvest.
-use super::{Access, SharedTables, TablePage, View};
+use super::{Access, RootRead, SharedTables, TablePage};
 use parking_lot::RwLock;
 use std::{
     ops::Range,
@@ -44,7 +44,7 @@ impl<P: TablePage + Send + Sync> SharedTables<P> {
     /// custody. Return the previous membership and the affected subset sizes.
     pub fn refresh_writes(
         &self,
-        memory: &View,
+        memory: &RootRead<'_>,
         changes: Option<&[Range<u64>]>,
     ) -> Result<(usize, usize), MemoryError> {
         if !self.writers.present.load(Relaxed) {

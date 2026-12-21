@@ -8,8 +8,7 @@ use std::sync::{
 use trames_engine::{Cpu, CpuFault, SliceOutcome};
 use trames_execution::{ExecutionArchitecture, X86_64Abi, X86_64RegisterFile};
 use trames_memory::{
-    parallel::{Registry, View},
-    Access, Memory, MemoryError, Permissions, PAGE_SIZE,
+    Access, AccessContext, Memory, MemoryError, Permissions, TaskAccess, PAGE_SIZE,
 };
 use trames_memory::{CgroupMemoryTarget, MemoryCgroup, PageBacking, SharedPage};
 
@@ -342,10 +341,11 @@ fn shared_trace(
 // All workers fault on the same child page. Use disjoint words so no
 // particular ordering of real guest stores is required. Only the page lease
 // is shared: one quota slot must suffice even when all four arrive together.
-fn concurrent_cow<E: Default>(
+fn concurrent_cow<E: Default, M: TaskAccess>(
+    mut registry: M::Context,
     code: &[u8],
-    prepare: impl FnOnce(&mut Memory, &mut Registry) -> View,
-    store: impl Fn(&mut E, &mut View, u64) -> Result<u64, MemoryError> + Sync,
+    prepare: impl FnOnce(&mut Memory, &mut M::Context) -> M,
+    store: impl Fn(&mut E, &mut M, u64) -> Result<u64, MemoryError> + Sync,
 ) {
     const WORKERS: usize = 4;
     let parent = setup(code, 41);
@@ -354,7 +354,6 @@ fn concurrent_cow<E: Default>(
     group.set_limit(PAGE_SIZE as usize);
     let target = Arc::new(CgroupMemoryTarget::default());
     target.set(Some(group.clone()));
-    let mut registry = Registry::default();
     let view = prepare(&mut child, &mut registry);
     let start = Barrier::new(WORKERS);
     let words = std::array::from_fn::<_, WORKERS, _>(|i| WORD - 8 * i as u64);
@@ -371,7 +370,7 @@ fn concurrent_cow<E: Default>(
         }
     });
     drop(view);
-    child.commit_parallel().unwrap();
+    child.publish_joined().unwrap();
     assert_eq!(group.current(), PAGE_SIZE as usize);
     for address in words {
         assert_eq!(child.read_u64(address), Ok(STORED));
@@ -394,11 +393,12 @@ enum Custody<E> {
     },
 }
 
-fn concurrent_revocation<E: Default>(
+fn concurrent_revocation<E: Default, M: TaskAccess>(
+    mut registry: M::Context,
     code: &[u8],
     custody: Custody<E>,
-    prepare: impl Fn(&mut Memory, &mut Registry) -> View,
-    run: impl Fn(&mut E, &mut View, u64, bool) -> Result<u64, MemoryError> + Sync,
+    prepare: impl Fn(&mut Memory, &mut M::Context) -> M,
+    run: impl Fn(&mut E, &mut M, u64, bool) -> Result<u64, MemoryError> + Sync,
 ) {
     use std::{sync::mpsc, time::Duration};
     use trames_memory::AnonymousEdit::{self, Discard, Protect, Unmap};
@@ -409,7 +409,6 @@ fn concurrent_revocation<E: Default>(
     memory.map(BASE, LEN, Permissions::RW).unwrap();
     let live = matches!(custody, Custody::Live);
     let custody = &custody;
-    let mut registry = Registry::default();
     let issuer = prepare(&mut memory, &mut registry);
     let mut views: Vec<_> = (0..WORKERS).map(|_| Box::new(issuer.clone())).collect();
     let mut issuer = Some(issuer);
@@ -417,7 +416,7 @@ fn concurrent_revocation<E: Default>(
     std::thread::scope(|scope| {
         let workers: Vec<_> = (0..WORKERS)
             .map(|_| {
-                let (send, commands) = mpsc::channel::<(Box<View>, u64, bool)>();
+                let (send, commands) = mpsc::channel::<(Box<M>, u64, bool)>();
                 let (reply, receive) = mpsc::channel();
                 let (run, start) = (&run, &start);
                 scope.spawn(move || {
@@ -531,7 +530,7 @@ fn concurrent_revocation<E: Default>(
                 } else {
                     views.clear();
                     drop(issuer.take());
-                    memory.commit_parallel().unwrap();
+                    memory.publish_joined().unwrap();
                     match transition {
                         Race(change, _) => memory.apply_anonymous_edit(BASE, LEN, change),
                         Remap => memory.map(BASE, LEN, Permissions::RW),
@@ -547,11 +546,12 @@ fn concurrent_revocation<E: Default>(
     });
     drop(views);
     drop(issuer);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert_eq!(memory.read_u64(BASE), Ok(0));
     assert_eq!(memory.read_u64(NEIGHBOR), Ok(55));
     if live {
-        assert_eq!(registry.metrics.full_rebuilds, 1);
+        assert_eq!(registry.statistics().full_rebuilds, u64::from(M::SOFTWARE));
+        assert_eq!(memory.has_software_translations(), M::SOFTWARE);
     }
 }
 
@@ -562,13 +562,14 @@ fn scheduled<A: ExecutionArchitecture, C: Cpu<A>>(
     configure: impl Fn(&mut C, u64) + Sync,
     value: impl Fn(&C) -> u64 + Sync,
 ) {
-    let prepare = |memory: &mut Memory, registry: &mut Registry| {
-        C::prepare_hardware_memory(memory, registry).unwrap();
-        let mut view = memory.parallel_view(registry).unwrap();
-        C::prepare_hardware_view(&mut view);
-        view
+    let prepare = |memory: &mut Memory, registry: &mut <C::Access as TaskAccess>::Context| {
+        C::initialize_mm(memory).unwrap();
+        let mut access = C::Access::attach_prepared(memory, registry).unwrap();
+        C::bind_access(&mut access);
+        access
     };
-    let run = |engine: &mut C::Engine, view: &mut View, address, store| {
+    let mut registry = C::memory_context();
+    let run = |engine: &mut C::Engine, view: &mut C::Access, address, store| {
         let pc = CODE + if store { 8 } else { 0 };
         let mut cpu = C::new(pc, 0x80000);
         configure(&mut cpu, address);
@@ -588,12 +589,11 @@ fn scheduled<A: ExecutionArchitecture, C: Cpu<A>>(
             }
         }
     };
-    let mut registry = Registry::default();
     trace(code, |memory, address, store| {
         let mut view = prepare(memory, &mut registry);
         let result = run(engine, &mut view, address, store);
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         result
     });
     // A cold shared VMA must fault back to its original mm. A writable
@@ -610,7 +610,7 @@ fn scheduled<A: ExecutionArchitecture, C: Cpu<A>>(
             let mut view = prepare(mm, &mut registry);
             let result = run(engine, &mut view, at, write);
             drop(view);
-            mm.commit_parallel().unwrap();
+            mm.publish_joined().unwrap();
             let Err(MemoryError::Pending(fault)) = result else {
                 panic!("expected a shared mapping demand, got {result:?}")
             };
@@ -619,7 +619,7 @@ fn scheduled<A: ExecutionArchitecture, C: Cpu<A>>(
             let mut view = prepare(mm, &mut registry);
             assert_eq!(run(engine, &mut view, at, write), Ok(STORED));
             drop(view);
-            mm.commit_parallel().unwrap();
+            mm.publish_joined().unwrap();
         }
         sparse
             .protect(at - (PAGE_SIZE - 8), PAGE_SIZE, Permissions::NONE)
@@ -633,7 +633,7 @@ fn scheduled<A: ExecutionArchitecture, C: Cpu<A>>(
             })
         );
         drop(view);
-        sparse.commit_parallel().unwrap();
+        sparse.publish_joined().unwrap();
         drop((sparse, peer));
     };
     // Keep the original no-fallback contract inside the fastmem aperture.
@@ -650,10 +650,13 @@ fn scheduled<A: ExecutionArchitecture, C: Cpu<A>>(
     } else {
         sparse_trace(engine, DATA + len - 8);
     }
-    concurrent_revocation(code, custody, prepare, run);
-    concurrent_cow(code, prepare, |engine, view, address| {
-        run(engine, view, address, true)
-    });
+    concurrent_revocation(C::memory_context(), code, custody, prepare, run);
+    concurrent_cow(
+        C::memory_context(),
+        code,
+        prepare,
+        |engine, view, address| run(engine, view, address, true),
+    );
 }
 
 #[allow(dead_code)]
@@ -720,7 +723,7 @@ pub fn amd64<C: Cpu<X86_64Abi> + X86_64RegisterFile>(engine: &mut C::Engine) {
 }
 
 #[allow(dead_code)]
-pub fn native() {
+pub fn native<C: trames_engine::Aarch64Cpu>() {
     use trames_memory::{NativeAccessError, NativeMemory};
     fn run(memory: &mut impl NativeMemory, address: u64, store: bool) -> Result<u64, MemoryError> {
         let result = if store {
@@ -737,18 +740,20 @@ pub fn native() {
         })
     }
     trace(&[0], run);
-    concurrent_revocation::<()>(
+    let prepare = |m: &mut Memory, context: &mut <C::Access as TaskAccess>::Context| {
+        C::initialize_mm(m).unwrap();
+        let mut access = C::Access::attach_prepared(m, context).unwrap();
+        C::bind_access(&mut access);
+        access
+    };
+    concurrent_revocation::<(), C::Access>(
+        C::memory_context(),
         &[0],
         Custody::Live,
-        |m, r| {
-            m.prepare_interpreter_mappings().unwrap();
-            m.parallel_view(r).unwrap()
-        },
+        prepare,
         |_, view, address, store| run(view, address, store),
     );
-    concurrent_cow::<()>(
-        &[0],
-        |m, r| m.parallel_view(r).unwrap(),
-        |_, view, address| run(view, address, true),
-    );
+    concurrent_cow::<(), C::Access>(C::memory_context(), &[0], prepare, |_, view, address| {
+        run(view, address, true)
+    });
 }

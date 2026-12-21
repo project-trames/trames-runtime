@@ -121,20 +121,15 @@ fn public_cpu_interrupts_uncooperative_code_and_retires_handles() {
     cpu.state.orig_rax = 39;
     let mut engine = Engine::default();
     let interrupt = Cpu::begin_execution(&mut engine).unwrap().unwrap();
-    let mut registry = Registry::default();
+
     let begin = Instant::now();
     std::thread::scope(|scope| {
         let sender = scope.spawn(|| {
             std::thread::sleep(Duration::from_millis(5));
             interrupt.request_exit();
         });
-        let outcome = Cpu::QUIESCED.unwrap()(
-            &mut cpu,
-            &mut engine,
-            &mut memory,
-            &mut registry,
-            Duration::from_secs(2),
-        );
+        let outcome =
+            Cpu::QUIESCED.unwrap()(&mut cpu, &mut engine, &mut memory, Duration::from_secs(2));
         assert!(matches!(outcome, Outcome::Yield { .. }), "{outcome:?}");
         sender.join().unwrap();
     });
@@ -152,7 +147,6 @@ fn public_cpu_interrupts_uncooperative_code_and_retires_handles() {
             &mut cpu,
             &mut engine,
             &mut memory,
-            &mut registry,
             Duration::from_millis(20)
         ),
         Outcome::Yield { .. }

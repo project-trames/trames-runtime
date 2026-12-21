@@ -48,8 +48,8 @@ impl Memory {
             // A page-table edit can leave read-only observers holding
             // retired slot numbers. Do not let those name a new mapping.
             if current.word_count() >= words
-                && ((self.owner.parallel_mappings.is_empty()
-                    && !self.owner.parallel_anonymous_dirty)
+                && ((self.owner.edits.explicit.is_empty()
+                    && !self.owner.edits.sparse)
                     // The only owners may be the mm and this local pin.
                     || Arc::strong_count(&current) == 2)
             {
@@ -93,7 +93,7 @@ impl Memory {
     /// Live anonymous edits already exclude the affected physical writers.
     pub(super) fn flush_before_edit(&mut self) -> Result<(), MemoryError> {
         if (self.owner.mm.private_writes_pending() || self.has_uncommitted())
-            && !self.has_parallel_users()
+            && !self.has_accessors()
         {
             self.publish_writes(false)?;
         }
@@ -159,6 +159,7 @@ impl Memory {
             result
         };
         drop(batch);
+        #[cfg(any(feature = "software-execution", test))]
         self.observe_join();
         if result.is_ok() {
             self.release_layout_publication();
@@ -207,6 +208,7 @@ impl Memory {
             mask = u64::MAX;
         }
         if mask != 0 {
+            #[cfg(any(feature = "software-execution", test))]
             let mut split = false;
             if kind == Some(WriteSource::Copy) {
                 let address = page
@@ -247,7 +249,10 @@ impl Memory {
                             file.detached_copy(&page.charge);
                         }
                         page.bytes = Arc::new(PageBytes::Concurrent(new.clone()));
-                        split = true;
+                        #[cfg(any(feature = "software-execution", test))]
+                        {
+                            split = true;
+                        }
                     }
                 }
                 page.data_revision = page.data_revision.wrapping_add(1);
@@ -257,6 +262,7 @@ impl Memory {
                     self.advance_code_revision();
                 }
             }
+            #[cfg(any(feature = "software-execution", test))]
             self.observe_page_write(root, split);
             if let Some(key) = key {
                 batch.published.insert(key);

@@ -34,7 +34,7 @@ fn unmonitored_data_writes_keep_dirty_bytes_without_a_version_rmw() {
         .with_write(0, 8, |bytes| bytes.copy_from_slice(&128u64.to_le_bytes()));
     assert_ne!(frame.bytes.instruction_revision(), after);
     drop(v);
-    m.commit_parallel().unwrap();
+    m.publish_joined().unwrap();
     assert_eq!(m.read_u64(BASE).unwrap(), 128);
 }
 #[test]

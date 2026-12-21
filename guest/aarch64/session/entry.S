@@ -54,9 +54,14 @@ high_entry:
 
 .p2align 11
 vectors:
-    .rept 8
-        b unexpected
+    // Current EL synchronous vectors using SP0 or SPx.
+    .rept 2
+        b .Luaccess_abort
         .balign 128
+        .rept 3
+            b unexpected
+            .balign 128
+        .endr
     .endr
     b sync_entry
     .balign 128
@@ -66,6 +71,139 @@ vectors:
         b unexpected
         .balign 128
     .endr
+
+// Unprivileged user operands keep EL0 permission checks for reads
+// (including execute-only pages) and writes without changing PSTATE.PAN.
+// One natural-width user access for an aligned scalar, including futex
+// words. Byte assembly could observe a word that was never stored.
+.global trames_get_user
+trames_get_user:
+    cmp x2, #8
+    b.lo .Lget_tail
+.Lget_word:
+    ldtr x4, [x1]
+    str x4, [x0], #8
+    add x1, x1, #8
+    sub x2, x2, #8
+    cmp x2, #8
+    b.hs .Lget_word
+.Lget_tail:
+    cmp x2, #4
+    b.ne .Lget_not_int
+.Lget_int:
+    ldtr w4, [x1]
+    str w4, [x0]
+    b .Lcopy_ok
+.Lget_not_int:
+    cmp x2, #2
+    b.ne .Lget_not_half
+.Lget_half:
+    ldtrh w4, [x1]
+    strh w4, [x0]
+    b .Lcopy_ok
+.Lget_not_half:
+    cbz x2, .Lcopy_ok
+.Lget_byte:
+    ldtrb w4, [x1]
+    strb w4, [x0], #1
+    add x1, x1, #1
+    subs x2, x2, #1
+    b.ne .Lget_byte
+    b .Lcopy_ok
+
+.global trames_put_user
+trames_put_user:
+    cmp x2, #8
+    b.lo .Lput_tail
+.Lput_next:
+    ldr x4, [x1], #8
+.Lput_word:
+    sttr x4, [x0]
+    add x0, x0, #8
+    sub x2, x2, #8
+    cmp x2, #8
+    b.hs .Lput_next
+.Lput_tail:
+    cmp x2, #4
+    b.ne .Lput_not_int
+    ldr w4, [x1]
+.Lput_int:
+    sttr w4, [x0]
+    b .Lcopy_ok
+.Lput_not_int:
+    cmp x2, #2
+    b.ne .Lput_not_half
+    ldrh w4, [x1]
+.Lput_half:
+    sttrh w4, [x0]
+    b .Lcopy_ok
+.Lput_not_half:
+    cbz x2, .Lcopy_ok
+.Lput_last:
+    ldrb w4, [x1], #1
+.Lput_byte:
+    sttrb w4, [x0]
+    add x0, x0, #1
+    subs x2, x2, #1
+    b.ne .Lput_last
+.Lcopy_ok:
+    mov x0, #1
+    ret
+.Lcopy_miss:
+    mov x0, #0
+    ret
+
+.Luaccess_abort:
+    // EL1 data abort only. Fail closed for alignment, table walks,
+    // external aborts, and faults in a kernel source/destination.
+    mrs x9, esr_el1
+    lsr x10, x9, #26
+    and x10, x10, #63
+    cmp x10, #0x25
+    b.ne unexpected
+    tbnz x9, #7, unexpected
+    and x10, x9, #63
+    sub x10, x10, #4
+    cmp x10, #11
+    b.hi unexpected
+    mrs x10, far_el1
+    lsr x11, x10, #48
+    cbnz x11, unexpected
+    mrs x11, elr_el1
+    tbnz x9, #6, .Lput_abort
+    cmp x10, x1
+    b.ne unexpected
+    adr x10, .Lget_word
+    cmp x11, x10
+    b.eq .Luser_miss
+    adr x10, .Lget_int
+    cmp x11, x10
+    b.eq .Luser_miss
+    adr x10, .Lget_half
+    cmp x11, x10
+    b.eq .Luser_miss
+    adr x10, .Lget_byte
+    b .Llast_pc
+.Lput_abort:
+    cmp x10, x0
+    b.ne unexpected
+    adr x10, .Lput_word
+    cmp x11, x10
+    b.eq .Luser_miss
+    adr x10, .Lput_int
+    cmp x11, x10
+    b.eq .Luser_miss
+    adr x10, .Lput_half
+    cmp x11, x10
+    b.eq .Luser_miss
+    adr x10, .Lput_byte
+.Llast_pc:
+    cmp x11, x10
+    b.ne unexpected
+.Luser_miss:
+    adr x10, .Lcopy_miss
+    msr elr_el1, x10
+    eret
 
 unexpected:
     mrs x0, esr_el1

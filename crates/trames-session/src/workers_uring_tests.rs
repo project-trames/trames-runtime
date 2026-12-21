@@ -199,7 +199,7 @@ fn uring_background_does_not_retire_sleep_futex_or_lifecycle_waits_on_one_cpu_sl
         assert!(source.waiting.is_some());
         assert!(source.assignments >= 2);
         assert_eq!(source.serviced_syscalls, 0);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         assert_eq!(memory.read_array::<1>(0x1000).unwrap(), *b"q");
         assert_eq!(ring.cq_ready(), 1);
         assert_eq!(

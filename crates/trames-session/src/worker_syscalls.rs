@@ -2102,7 +2102,7 @@ mod tests {
         cpu.set_x(1, 0x1ffc);
         assert_eq!(snapshot.invoke(&cpu, &mut view), Some(0));
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         assert_eq!(
             memory.read_array::<8>(0x1ff8).unwrap(),
             [3, 0, 0, 0, 0, 0, 0, 0]

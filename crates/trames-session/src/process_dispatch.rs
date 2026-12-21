@@ -5,7 +5,7 @@ impl<C: Cpu> Kernel<C> {
     pub(super) fn capture_worker(
         &mut self,
         id: u32,
-        view: impl Into<Option<Box<trames_memory::parallel::View>>>,
+        view: impl Into<Option<Box<C::Access>>>,
         control: &Arc<crate::workers::Control>,
         file_epoch: &mut trames_vfs::FileEpoch,
         uring_epoch: &mut trames_linux::UringEpoch,
@@ -192,7 +192,7 @@ impl Dispatch {
     pub(super) fn job<C: Cpu>(
         &self,
         task: (u32, tasks::Handle<C>),
-        view: impl Into<Option<Box<trames_memory::parallel::View>>>,
+        view: impl Into<Option<Box<C::Access>>>,
         control: &Arc<crate::workers::Control>,
         file_epoch: &mut trames_vfs::FileEpoch,
         uring_epoch: &mut trames_linux::UringEpoch,
@@ -397,14 +397,14 @@ impl Dispatch {
 /// Prepare a complete quiescent cohort from original task and mapping resources.
 /// The joined caller currently supplies custody; source admission must acquire
 /// it without blocking a CPU slot before invoking this preparation path.
-pub(super) fn prepare_views<C: Cpu>(
+pub(super) fn attach_tasks<C: Cpu>(
     tasks: &tasks::Directory<C>,
-    registry: &mut trames_memory::parallel::Registry,
+    registry: &mut crate::profile::MemoryContext<C>,
     chosen: &[(u32, usize)],
     reuse_retained: bool,
     backend_error: &mut Option<String>,
-) -> Option<Vec<(u32, usize, Box<trames_memory::parallel::View>)>> {
-    // Decide a shared mm's policy before publishing its first View. A root
+) -> Option<TaskAttachments<C>> {
+    // Decide a shared mm's policy before attaching the first task. A root
     // peer must not publish coarse RW extents for a controlled peer selected
     // later in this same cohort. Normal root-only epochs do no peer-body scan.
     let controlled: alloc::collections::BTreeSet<_> = chosen
@@ -430,8 +430,7 @@ pub(super) fn prepare_views<C: Cpu>(
             controlled.then(|| p.memory.coordinator_ownership().0)
         })
         .collect();
-    let mut views: Vec<(u32, usize, Box<trames_memory::parallel::View>)> =
-        Vec::with_capacity(chosen.len());
+    let mut views: TaskAttachments<C> = Vec::with_capacity(chosen.len());
     let mut published = BTreeMap::<u64, usize>::new();
     for &(id, slot) in chosen {
         let task = tasks.handle(&id).expect("selected process");
@@ -442,7 +441,7 @@ pub(super) fn prepare_views<C: Cpu>(
             // the directory includes the current task itself.
             let controlled = controlled.contains(&identity);
             if p.memory.cgroup_controlled() != controlled {
-                if !p.memory.parallel_views_quiescent() {
+                if !p.memory.tasks_idle() {
                     return None;
                 }
                 if let Err(error) = p.memory.set_cgroup_controlled(controlled) {
@@ -455,27 +454,26 @@ pub(super) fn prepare_views<C: Cpu>(
             return None;
         }
         let mut view = if let Some(&index) = published.get(&identity) {
-            // Freeze one VM once per epoch. Backing checks of another VM
-            // may advance a global epoch between selected CPU preparations;
-            // they must not give this VM's peers different snapshots.
-            registry.metrics.cache_hits += 1;
+            // CLONE_VM installs the same original mm. Software engines
+            // alone may also reuse an admitted translation generation.
+            registry.reused();
             views[index].2.clone()
-        } else if reuse_retained && !p.memory.parallel_views_quiescent() {
+        } else if reuse_retained && !p.memory.tasks_idle() {
             // This is a task-lifecycle-only checkpoint. All private execution
             // actors returned; retained guarded borrows still use exactly
             // these parent bytes. Fork isolated its child, CLONE_VM introduced no parent mapping
             // change, and exec installed a different mm without editing this one.
-            let mut view = Box::new(p.memory.current_parallel_view()?);
-            C::prepare_hardware_view(&mut view);
+            let mut view = Box::new(C::Access::retained(&p.memory)?);
+            C::bind_access(&mut view);
             published.insert(identity, views.len());
             view
         } else {
-            if let Err(error) = C::prepare_hardware_memory(&mut p.memory, registry) {
+            if let Err(error) = C::initialize_mm(&mut p.memory) {
                 *backend_error = Some(error.to_string());
                 return None;
             }
-            let mut view = Box::new(p.memory.parallel_view(registry)?);
-            C::prepare_hardware_view(&mut view);
+            let mut view = Box::new(C::Access::attach_prepared(&mut p.memory, registry)?);
+            C::bind_access(&mut view);
             published.insert(identity, views.len());
             view
         };

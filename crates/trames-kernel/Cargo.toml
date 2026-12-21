@@ -34,6 +34,7 @@ trames-vfs = { path = "../trames-vfs", optional = true }
 workspace = true
 
 [dev-dependencies]
+trames-memory = { path = "../trames-memory", default-features = false, features = ["software-execution"] }
 # The freestanding unit tests also stress the real host lock adapters.
 trames-shared = { path = "../trames-shared", default-features = false, features = ["std-locks"] }
 trames-x86_64 = { path = "../trames-x86_64" }

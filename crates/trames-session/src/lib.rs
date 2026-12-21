@@ -271,7 +271,7 @@ pub struct Runtime<C: Cpu> {
 #[derive(Default, Debug)]
 pub struct RuntimeMetrics {
     pub instructions: u64,
-    pub parallel_snapshots: trames_memory::parallel::Metrics,
+    pub parallel_snapshots: trames_memory::MemoryStats,
     pub gpu_compiles: u64,
     pub gpu_peak_pending: usize,
     /// Sum over pending-call windows; overlapping waits may count retirement twice.
@@ -1627,10 +1627,8 @@ mod memory_policy_tests {
             )
             .unwrap();
         memory.prepare_hardware().unwrap();
-        let mut registry = trames_memory::parallel::Registry::default();
-        registry.use_hardware();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+
+        let view = memory.task_memory().unwrap();
         assert!(
             view.mm().hardware_ranges_enabled(),
             "the selected ABI must not disable native anonymous ranges"
@@ -1661,10 +1659,8 @@ mod memory_policy_tests {
             )
             .unwrap();
         memory.prepare_hardware().unwrap();
-        let mut registry = trames_memory::parallel::Registry::default();
-        registry.use_hardware();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+
+        let view = memory.task_memory().unwrap();
         assert!(!view.mm().hardware_ranges_enabled());
     }
 }

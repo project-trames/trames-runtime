@@ -186,7 +186,7 @@ mod tests {
                     Err(MemoryError::Permission { .. })
                 ));
                 drop(view);
-                mm.commit_parallel().unwrap();
+                mm.publish_joined().unwrap();
             }
         }
         assert_eq!(mm.virtual_bytes(), 65537 * 3 * P);

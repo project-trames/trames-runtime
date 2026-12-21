@@ -44,6 +44,15 @@ def verify_monitor_returns(header, cpus, *, reseed=False):
         raise ValueError(('unexpected monitor returns', expected, entries))
 
 
+def verify_uaccess(data, cpus):
+    header = verify_internal(data, cpus)
+    row, = re.findall(rb'^UACCESS from_user=(\d+) to_user=(\d+)$', header, re.M)
+    copied = tuple(map(int, row))
+    if not all(copied):
+        raise ValueError(('missing current-mm transfers', copied))
+    print(header.decode().strip())
+
+
 def verify_mm(data, cpus):
     header = verify_internal(data, cpus)
     concurrent, = re.findall(rb'^MM concurrent=(\d+)$', header, re.M)
@@ -80,6 +89,8 @@ def main():
     parser.add_argument('--amd64', action='store_true')
     parser.add_argument('--cpus', type=int, default=4)
     workload = parser.add_mutually_exclusive_group()
+    workload.add_argument('--uaccess', action='store_true',
+                          help='exercise bounded user copies, faults and revocation on the current mm')
     workload.add_argument('--shared-mm', action='store_true',
                           help='run CLONE_VM, COW and revocation without external services')
     workload.add_argument('--entropy', action='store_true',
@@ -95,6 +106,8 @@ def main():
     def check(data):
         if args.entropy or args.reseed:
             return print(verify_internal(data, args.cpus, reseed=args.reseed).decode().strip())
+        if args.uaccess:
+            return verify_uaccess(data, args.cpus)
         if args.shared_mm:
             return verify_mm(data, args.cpus)
         return verify(data)
@@ -105,6 +118,8 @@ def main():
         directory = Path(tmp)
         kernel = build(directory, args.amd64, args.cpus, write_probe=True)
         name = 'session_mm' if args.shared_mm else 'session_writes'
+        if args.uaccess:
+            name = 'session_uaccess'
         if args.entropy:
             name = 'session_entropy'
         if args.reseed:

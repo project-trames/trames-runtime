@@ -133,7 +133,7 @@ impl<C: Cpu> Kernel<C> {
             owner: std::thread::current(),
         });
         let signal = trames_vfs::IoSignal::new(pid, Arc::downgrade(&target));
-        let subscriptions = lifecycle::layouts::wait_view(&p.memory, &signal);
+        let subscriptions = lifecycle::layouts::wait_access(&p.memory, &signal);
         self.exits.waits.insert(
             pid,
             Wait {
@@ -170,23 +170,23 @@ impl<C: Cpu> Kernel<C> {
             if p.memory.coordinator_ownership().1 == 1 {
                 p.memory.retire_memory_report();
             }
-            p.memory.coordinator_ownership().1 == 1 && !p.memory.parallel_views_quiescent()
+            p.memory.coordinator_ownership().1 == 1 && !p.memory.tasks_idle()
         };
         self.exits.waits.remove(&pid);
         let mut custody = self.processes.get_mut(&pid).unwrap();
         let p = &mut *custody;
         if borrowed {
-            // All actual task Views have returned. Publish their writes without
+            // All task accesses have returned. Publish their writes without
             // losing later guarded-borrower marks, then detach physical mm
             // custody from PID/group completion (like an external mm reference).
             if pid != 1 {
                 let memory = p.memory.take_address_space();
                 self.memory_retirements().retire(memory)?;
             } else {
-                p.memory.commit_retired_parallel()?;
+                p.memory.publish_retiring()?;
             }
-        } else if p.memory.parallel_views_quiescent() {
-            p.memory.commit_parallel()?;
+        } else if p.memory.tasks_idle() {
+            p.memory.publish_joined()?;
         }
         if pid != 1 && !borrowed {
             drop(p.memory.take_address_space());
@@ -228,18 +228,19 @@ impl<C: Cpu> Kernel<C> {
         }
         // Private execution actors of this mm are quiescent. Guarded external
         // borrows may remain; use their ordinary permissions/backing model.
-        let mut view = p.memory.current_parallel_view().or_else(|| {
-            p.memory
-                .parallel_views_quiescent()
-                .then(|| p.memory.parallel_view(&mut self.parallel_memory))
-                .flatten()
-        });
+        let mut view = match C::Access::acquire(&mut p.memory, &mut self.parallel_memory) {
+            Ok(access) => access,
+            Err(error) => {
+                self.processes.insert(pid, p);
+                return Err(error.into());
+            }
+        };
         if view.is_none() {
             self.processes.insert(pid, p);
             self.wait_exit_memory(pid, status);
             return Ok(());
         }
-        C::prepare_hardware_view(view.as_mut().unwrap());
+        C::bind_access(view.as_mut().unwrap());
         if let Some(call) = p
             .held_io
             .aio
@@ -403,9 +404,7 @@ impl<C: Cpu> Kernel<C> {
                     continue;
                 };
                 let id = p.memory.coordinator_ownership().0;
-                if !p.memory.parallel_views_quiescent()
-                    && epoch.is_some_and(|epoch| !epoch.memory_owned(id))
-                {
+                if !p.memory.tasks_idle() && epoch.is_some_and(|epoch| !epoch.memory_owned(id)) {
                     // A terminating cold peer is not runnable while its actual
                     // mm completes. Its IoTask stays live until resources retire.
                     if !p.aio_must_finish_on_exit() {
@@ -414,7 +413,7 @@ impl<C: Cpu> Kernel<C> {
                     p.state = State::Zombie(status);
                     drop(p);
                     self.wait_exit_memory(pid, status);
-                    if self.processes.read(&pid).memory.parallel_views_quiescent() {
+                    if self.processes.read(&pid).memory.tasks_idle() {
                         self.exits.waits.remove(&pid);
                         self.retire_cold_task(pid, &task, status)?;
                     } else if let Some(epoch) = epoch {

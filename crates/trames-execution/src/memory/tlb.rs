@@ -82,6 +82,15 @@ impl<I: TlbInterrupt> Registry<I> {
         (Registration { slot, epoch }, replaced.is_some())
     }
 
+    /// A recycled slot must not give its predecessor exclusive custody.
+    pub fn sole_registration(&self, registration: &Registration) -> bool {
+        self.cpus.len() == 1
+            && self
+                .cpus
+                .get(&registration.slot)
+                .is_some_and(|w| Arc::ptr_eq(&w.epoch, &registration.epoch))
+    }
+
     /// Called only after native detachment. Late cleanup cannot remove a
     /// later attachment even when its interrupt handle is identical.
     pub fn unregister(&mut self, registration: &Registration) -> bool {

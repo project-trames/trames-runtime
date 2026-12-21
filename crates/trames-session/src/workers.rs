@@ -19,25 +19,26 @@ pub(crate) use mpsc::Sender;
 #[path = "workers/resident.rs"]
 mod resident;
 use trames_engine::DecodeStats;
-use trames_memory::parallel::View;
+use trames_memory::{CpuMemory as _, TaskAccess as _};
 use trames_shared::prelude::*;
 use trames_shared::time::Instant;
 
 #[cfg(not(target_os = "none"))]
 struct NativeContinuation<F>(F);
 // SAFETY: the read-only catalog contains only immutable guest byte reads; the
-// worker closure below preserves the frozen View and never executes guest code.
+// worker closure below preserves the task access scope and never executes guest code.
 #[cfg(not(target_os = "none"))]
-unsafe impl<F> trames_engine::NativeHandler<View> for NativeContinuation<F>
+unsafe impl<M: trames_memory::TaskAccess, F> trames_engine::NativeHandler<M>
+    for NativeContinuation<F>
 where
-    F: FnMut(&mut View, trames_engine::NativeCall) -> Option<trames_engine::NativeReturn>,
+    F: FnMut(&mut M, trames_engine::NativeCall) -> Option<trames_engine::NativeReturn>,
 {
     fn read_only(&self, call: trames_engine::NativeCall) -> bool {
         trames_accel::native::Registry::read_only(call.module, call.function)
     }
     fn invoke(
         &mut self,
-        memory: &mut View,
+        memory: &mut M,
         call: trames_engine::NativeCall,
     ) -> Option<trames_engine::NativeReturn> {
         (self.0)(memory, call)
@@ -92,7 +93,7 @@ pub(super) struct Work<C: Cpu> {
     pub cpu: crate::registers::Registers<C>,
     // Keep worker-local translation caches stationary through preparation,
     // queues and resource waits. Interpreter/native code still borrows the View itself.
-    pub memory: Option<Box<View>>,
+    pub memory: Option<Box<C::Access>>,
     pub control: Arc<Control>,
     pub syscalls: Option<crate::worker_syscalls::Snapshot>,
     pub trace: crate::syscall_trace::Trace,
@@ -1268,7 +1269,7 @@ impl<C: Cpu> Starter<C> {
                                     let mut calls = 0;
                                     let pid = work.pid;
                                     let gpu = &work.gpu;
-                                    let mut handler = NativeContinuation(|memory: &mut View, call: trames_engine::NativeCall| {
+                                    let mut handler = NativeContinuation(|memory: &mut C::Access, call: trames_engine::NativeCall| {
                                         let trames_engine::NativeCall { pc, module, function, args } = call;
                                         if matches!(module, trames_video::PROFILE | trames_audio::PROFILE) { return None; }
                                         let result = if module == trames_vulkan::PROFILE {

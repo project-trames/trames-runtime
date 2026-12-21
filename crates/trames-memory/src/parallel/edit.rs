@@ -2,19 +2,7 @@
 //! Original-mm anonymous edits; complex mappings keep joined custody.
 use super::*;
 
-/// A short loan covers index lookup and PTE installation, never user code.
-/// Only this fault reader can request a nonblocking storage split.
-pub struct MappingRead<'a> {
-    view: &'a View,
-    pub(crate) root: crate::RootRead<'a>,
-}
-impl core::ops::Deref for MappingRead<'_> {
-    type Target = View;
-    fn deref(&self) -> &View {
-        self.view
-    }
-}
-
+#[cfg(any(feature = "software-execution", test))]
 impl View {
     /// Covers cold metadata lookup and PTE installation. End the closure
     /// before waiting for any TLB acknowledgement.
@@ -29,13 +17,12 @@ impl View {
     /// the entire installation once the original domain is readable.
     pub fn try_with_mapping_read<R>(
         &mut self,
-        run: impl FnOnce(&MappingRead<'_>) -> R,
+        run: impl FnOnce(&Self) -> R,
     ) -> Result<R, Arc<PageWait>> {
         let mm = self.mm.as_ref().expect("live mm").clone();
-        let root = mm.read_root()?;
+        let _loan = mm.read_root()?;
         self.refresh_mappings();
-        let read = MappingRead { view: self, root };
-        Ok(run(&read))
+        Ok(run(self))
     }
 }
 
@@ -188,28 +175,40 @@ impl Memory {
             .state
             .clone()
             .filter(|state| state.concurrent_mappings())?;
-        let snapshot = self.owner.parallel_cache.as_ref()?.snapshot.clone();
-        let cache = self.owner.parallel_cache.as_ref()?;
-        if (!snapshot.hardware() && !state.software_mappings())
-            || !self
-                .owner
-                .live_mappings()
-                .is_some_and(|m| Arc::ptr_eq(&m, snapshot.anonymous.index()))
-            || !snapshot.users.sole()
+        let root = self.owner.live_mappings()?;
+        // The mm gate protects the VMA transaction and all real page table
+        // installers. Only a software execution cohort has cached frame loans.
+        #[cfg(any(feature = "software-execution", test))]
+        let snapshot = self
+            .owner
+            .software_cache
+            .as_ref()
+            .map(|cache| &cache.snapshot)
+            .cloned();
+        #[cfg(any(feature = "software-execution", test))]
+        if let Some(cache) = self.owner.software_cache.as_ref() {
+            let image = &cache.snapshot;
+            if (!image.fastmem() && !state.software_mappings())
+                || !Arc::ptr_eq(&root, image.anonymous.index())
+                || !image.users.sole()
+                || !self.owner.translation_dirty.is_empty()
+                || cache.source_fork_epoch != self.owner.fork_epoch.get()
+                || (cache.source_revision != self.owner.revision && !self.owner.edits.sparse)
+                || (!image.fastmem()
+                    && matches!(
+                        edit,
+                        None | Some(AnonymousEdit::Map { .. } | AnonymousEdit::Reserve { .. })
+                    ))
+            {
+                return None;
+            }
+        }
+        if state.software_mappings() && !self.owner.projected()
             || self.owner.mm.userfaults_active()
             || self.mapping_cleanup_pending()
-            || !self.owner.parallel_mappings.is_empty()
-            || !self.owner.parallel_dirty.is_empty()
-            || cache.source_fork_epoch != self.owner.fork_epoch.get()
-            || (cache.source_revision != self.owner.revision
-                && !self.owner.parallel_anonymous_dirty)
+            || !self.owner.edits.explicit.is_empty()
             || matches!(edit, Some(AnonymousEdit::Protect(p)) if p.execute)
             || matches!(edit, Some(AnonymousEdit::Map { permissions, .. }) if permissions.execute)
-            || (!snapshot.hardware()
-                && matches!(
-                    edit,
-                    None | Some(AnonymousEdit::Map { .. } | AnonymousEdit::Reserve { .. })
-                ))
         {
             return None;
         }
@@ -257,7 +256,7 @@ impl Memory {
         // once, including both ends of a remap. Losing or failing before
         // commit leaves every existing mapping and cache entry reachable.
         let before = self.owner.revision;
-        let pending = self.owner.parallel_anonymous_dirty;
+        let pending = self.owner.edits.sparse;
         let result = apply(self);
         let value = match result {
             Ok(value) => value,
@@ -271,57 +270,62 @@ impl Memory {
             // A reservation over a gap or another guard changes address
             // ownership without superseding any translation. Do not acknowledge
             // unrelated pending work here.
-            original
-                .anonymous
-                .publish(snapshot.anonymous.index(), &original.mm);
-            original.parallel_anonymous_dirty = pending;
-            original.parallel_cache.as_mut().unwrap().source_revision = original.revision;
+            original.anonymous.publish(&root, &original.mm);
+            original.edits.sparse = pending;
+            #[cfg(any(feature = "software-execution", test))]
+            if let Some(cache) = &mut original.software_cache {
+                cache.source_revision = original.revision;
+            }
             return Some(Ok(MappingProgress::ready(value)));
         }
-        let retired = snapshot.anonymous.replace_live(
-            &mut original.anonymous,
-            &original.mm,
-            ranges,
-            state.software_mappings() && matches!(edit, Some(AnonymousEdit::Protect(_))),
-        );
+        #[cfg(any(feature = "software-execution", test))]
+        let retired = snapshot.as_ref().map(|image| {
+            image.anonymous.replace_live(
+                &mut original.anonymous,
+                ranges,
+                state.software_mappings() && matches!(edit, Some(AnonymousEdit::Protect(_))),
+            )
+        });
+        original.anonymous.publish(&root, &original.mm);
         // Withdraw the old hardware mappings while export/install is excluded.
         // Their independent strong owners stay in the backend retirement queue.
         let withdrawal = state.invalidate_mappings(ranges);
-        // Actual kernel accesses hold their own Arc<Frame>. Hardware
-        // translations have an independent withdrawal/acknowledgement.
-        // Only software operand rows need a range and retirement journal.
-        // A first software actor which races this check has no spare
-        // translations. It must still enter mm admission after this writer
-        // before it can observe an anonymous mapping. Once published, the
-        // journal and its epoch outlive even the last parked/retired actor.
-        let observed = snapshot.translations.get().filter(|translations| {
-            !translations
-                .mapping
-                .advance_unobserved(&translations.tlb_epoch)
-        });
-        let physical = if let Some(translations) = observed {
-            // A software actor must acknowledge the last range before
-            // any of this edit's frames are reclaimed. Keep the gap intact.
+        // Old real PTEs retain their own PFN references until withdrawal.
+        // Only software operand rows can outlive their access permit.
+        #[cfg(any(feature = "software-execution", test))]
+        let observed = snapshot
+            .as_ref()
+            .and_then(|image| image.translations.get())
+            .filter(|t| !t.mapping.advance_unobserved(&t.tlb_epoch));
+        #[cfg(any(feature = "software-execution", test))]
+        let mut retired = retired;
+        #[cfg(any(feature = "software-execution", test))]
+        if let Some(translations) = observed {
             let (last, preceding) = ranges.split_last().expect("mapping edit");
             for change in preceding {
                 translations
                     .mapping
                     .publish(&translations.tlb_epoch, change.clone(), Vec::new());
             }
-            translations
-                .mapping
-                .publish(&translations.tlb_epoch, last.clone(), retired);
-            None
-        } else {
-            Some(retired)
-        };
+            translations.mapping.publish(
+                &translations.tlb_epoch,
+                last.clone(),
+                retired.take().expect("software retirement"),
+            );
+        }
         // Canonical residents may now leave the source index. Old software
         // Frames and hardware PTE owners still pin their physical allocations.
         self.owner.anonymous.prune(&self.owner.anonymous_retired);
         self.owner.anonymous_retired.clear();
-        self.owner.parallel_anonymous_dirty = false;
-        self.owner.parallel_anonymous_changes.clear();
-        self.owner.parallel_cache.as_mut().unwrap().source_revision = self.owner.revision;
+        self.owner.edits.sparse = false;
+        self.owner.edits.ranges.clear();
+        #[cfg(any(feature = "software-execution", test))]
+        {
+            let revision = self.owner.revision;
+            if let Some(cache) = &mut self.owner.software_cache {
+                cache.source_revision = revision;
+            }
+        }
         drop(writer);
         // Never wait with the writer held: an interrupted peer can be in its
         // original page-fault path and must acquire the read side to finish.
@@ -332,7 +336,9 @@ impl Memory {
                 completion: change.wait.filter(|wait| !wait.ready()),
             })
         });
-        drop(physical);
+        #[cfg(any(feature = "software-execution", test))]
+        drop(retired);
+        #[cfg(any(feature = "software-execution", test))]
         if let Some(translations) = observed {
             translations.mapping.reclaim();
         }
@@ -386,14 +392,22 @@ mod tests {
             })
             .unwrap();
         let mut registry = Registry::default();
-        registry.use_hardware();
+        registry.use_fastmem();
         (memory, registry, backend)
+    }
+    fn storage(task: &crate::TaskMemory, at: u64) -> Arc<SharedPage> {
+        let root = task.mm().hosted_root();
+        let crate::anonymous::PhysicalSource::Ready(p) =
+            root.reached(&task.fault(), at, Access::Read).unwrap()
+        else {
+            panic!("expected resident RAM")
+        };
+        p.bytes
     }
     #[test]
     fn guard_publication_retires_translations_only_for_replaced_backing() {
-        let (mut memory, mut registry, backend) = source();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+        let (mut memory, _, backend) = source();
+        let mut view = memory.task_memory().unwrap();
         let hole = BASE + (4 << 20);
         let reserve = |memory: &mut Memory, address, replace| {
             memory
@@ -414,11 +428,10 @@ mod tests {
             })
         );
         assert!(view.check_translation(hole).is_ok());
-        assert_eq!(view.observe_resident(hole, PAGE_SIZE).unwrap(), [0]);
+        assert_eq!(view.resident(hole, PAGE_SIZE).unwrap().unwrap(), [0]);
         assert_eq!(backend.edits.load(Ordering::Relaxed), 0);
         view.write_array(BASE, 79u64.to_le_bytes()).unwrap();
         reserve(&mut memory, BASE, true).unwrap();
-        view.refresh_mappings();
         assert_eq!(backend.edits.load(Ordering::Relaxed), 1);
         assert_eq!(backend.completions.load(Ordering::Relaxed), 1);
         assert_eq!(
@@ -432,10 +445,9 @@ mod tests {
     }
     #[test]
     fn private_replacement_publishes_the_same_mm_without_software_descriptors() {
-        let (mut memory, mut registry, backend) = source();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
-        let same = view.snapshot.clone();
+        let (mut memory, _, backend) = source();
+        let mut view = memory.task_memory().unwrap();
+        let same = view.mm().mappings.load().unwrap();
         let range = BASE + 4 * PAGE_SIZE;
         view.write_array(BASE, 77u64.to_le_bytes()).unwrap();
         let mut old = None;
@@ -460,7 +472,6 @@ mod tests {
                     ),
                     "{edit:?}"
                 );
-                view.refresh_mappings();
                 assert_eq!(view.read_u64(BASE), Ok(77));
                 assert!(memory
                     .owner
@@ -472,7 +483,7 @@ mod tests {
                     AnonymousEdit::Map { .. } | AnonymousEdit::Protect(Permissions::RW) => {
                         assert_eq!(view.read_u64(range), Ok(0));
                         view.write_array(range, i.to_le_bytes()).unwrap();
-                        old = Some(view.frame(range, Access::Read).unwrap().bytes.clone());
+                        old = Some(storage(&view, range));
                     }
                     AnonymousEdit::Protect(_) => {
                         assert_eq!(view.read_u64(range), Ok(i));
@@ -488,12 +499,12 @@ mod tests {
         // External file changes must not rebuild a purely anonymous mm
         // or hide the existing physical generation from later editors.
         backing::backing_changed();
-        let next = memory.parallel_view(&mut registry).unwrap();
-        assert!(Arc::ptr_eq(&same, &next.snapshot));
+        let next = memory.task_memory().unwrap();
+        assert!(Arc::ptr_eq(&same, &next.mm().mappings.load().unwrap()));
         // Each guard fills an unmapped gap. No PTE can require withdrawal.
         assert_eq!(backend.completions.load(Ordering::Relaxed), 160);
         drop((view, next, same, old));
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         let software = memory.parallel_view(&mut Registry::default()).unwrap();
         assert_eq!(software.read_u64(range), Ok(40));
         assert_eq!(software.read_u64(BASE), Ok(77));
@@ -503,16 +514,15 @@ mod tests {
     fn moving_part_of_a_sparse_vma_preserves_the_old_cpu_last_write_and_charge() {
         const P: u64 = PAGE_SIZE;
         let wait = Arc::new(PageWait::default());
-        let (mut memory, mut registry, backend) = source_with_wait(Some(wait.clone()));
+        let (mut memory, _, backend) = source_with_wait(Some(wait.clone()));
         let old = BASE + 2 * P;
         let new = (1u64 << 34) - P;
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+        let mut view = memory.task_memory().unwrap();
         for i in 0..4u64 {
             view.write_array(old - P + i * P, (i + 10).to_le_bytes())
                 .unwrap();
         }
-        let original = view.frame(old, Access::Read).unwrap().bytes.clone();
+        let original = storage(&view, old);
         let resident = memory.resident_bytes();
         let source = old..old + 2 * P;
         let destination = new..new + (1 << 30);
@@ -531,12 +541,8 @@ mod tests {
         assert_eq!(*backend.withdrawn.lock().unwrap(), [source, destination]);
         assert_eq!(memory.resident_bytes(), resident);
         assert!(memory.owner.pages.is_empty());
-        original
-            .mutable()
-            .unwrap()
-            .copy_write(0, &91u64.to_le_bytes());
+        original.copy_write(0, &91u64.to_le_bytes());
         wait.finish();
-        view.refresh_mappings();
         assert_eq!(view.read_u64(old), Err(MemoryError::Unmapped(old)));
         assert_eq!(view.read_u64(old + P), Err(MemoryError::Unmapped(old + P)));
         assert_eq!(view.read_u64(old - P), Ok(10));
@@ -547,7 +553,7 @@ mod tests {
         assert_eq!(view.read_u64(new + 2 * P), Ok(0));
         assert_eq!(view.read_u64(new + (1 << 30) - P), Ok(0));
         drop((view, original));
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         let software = memory.parallel_view(&mut Registry::default()).unwrap();
         assert_eq!(software.read_u64(new), Ok(91));
         assert_eq!(software.read_u64(new + P), Ok(12));
@@ -556,9 +562,8 @@ mod tests {
 
     #[test]
     fn failed_and_unsupported_replacements_keep_the_current_mapping() {
-        let (mut memory, mut registry, backend) = source();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+        let (mut memory, _, backend) = source();
+        let mut view = memory.task_memory().unwrap();
         view.write_array(BASE, 17u64.to_le_bytes()).unwrap();
         assert!(matches!(
             memory.edit_anonymous_live(
@@ -588,9 +593,8 @@ mod tests {
     #[test]
     fn committed_edit_can_wait_without_replaying_or_holding_the_installer() {
         let wait = Arc::new(PageWait::default());
-        let (mut memory, mut registry, backend) = source_with_wait(Some(wait.clone()));
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+        let (mut memory, _, backend) = source_with_wait(Some(wait.clone()));
+        let mut view = memory.task_memory().unwrap();
         view.write_array(BASE, 42u64.to_le_bytes()).unwrap();
         let MappingProgress::Committed {
             completion: Some(ack),
@@ -604,7 +608,6 @@ mod tests {
         };
         assert!(Arc::ptr_eq(&wait, &ack) && !ack.ready());
         assert!(view.mm().admission.edit().is_ok());
-        view.refresh_mappings();
         assert_eq!(view.read_u64(BASE), Ok(0));
         view.write_array(BASE, 19u64.to_le_bytes()).unwrap();
         drop(ack);
@@ -623,10 +626,9 @@ mod tests {
 
     #[test]
     fn destructive_edits_reuse_the_same_index_and_view_and_revoke_cached_frames() {
-        let (mut memory, mut registry, backend) = source();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
-        let original = view.snapshot.clone();
+        let (mut memory, _, backend) = source();
+        let mut view = memory.task_memory().unwrap();
+        let original = view.mm().mappings.load().unwrap();
         view.write_array(BASE, 73u64.to_le_bytes()).unwrap();
         view.write_array(BASE + PAGE_SIZE, 91u64.to_le_bytes())
             .unwrap();
@@ -634,7 +636,6 @@ mod tests {
             .edit_anonymous_live(BASE, PAGE_SIZE, AnonymousEdit::Protect(Permissions::R))
             .unwrap()
             .unwrap();
-        view.refresh_mappings();
         assert_eq!(view.read_u64(BASE), Ok(73));
         assert!(matches!(
             view.write_array(BASE, [0; 8]),
@@ -644,18 +645,19 @@ mod tests {
             .edit_anonymous_live(BASE, PAGE_SIZE, AnonymousEdit::Discard)
             .unwrap()
             .unwrap();
-        view.refresh_mappings();
         assert_eq!(view.read_u64(BASE), Ok(0));
         assert_eq!(view.read_u64(BASE + PAGE_SIZE), Ok(91));
         memory
             .edit_anonymous_live(BASE, PAGE_SIZE, AnonymousEdit::Unmap)
             .unwrap()
             .unwrap();
-        view.refresh_mappings();
         assert_eq!(view.read_u64(BASE), Err(MemoryError::Unmapped(BASE)));
-        let resumed = memory.parallel_view(&mut registry).unwrap();
-        assert!(Arc::ptr_eq(&original, &resumed.snapshot));
-        assert_eq!(registry.metrics.full_rebuilds, 1);
+        let resumed = memory.task_memory().unwrap();
+        assert!(Arc::ptr_eq(
+            &original,
+            &resumed.mm().mappings.load().unwrap()
+        ));
+        assert!(!memory.has_software_translations());
         assert_eq!(backend.edits.load(Ordering::Relaxed), 3);
         assert_eq!(backend.completions.load(Ordering::Relaxed), 3);
     }
@@ -663,7 +665,7 @@ mod tests {
     fn old_frame_owners_survive_until_every_access_scope_has_advanced() {
         let (mut memory, mut registry, _) = source();
         let mut a = memory.parallel_view(&mut registry).unwrap();
-        a.enable_hardware();
+        a.enable_fastmem();
         let mut b = a.clone();
         a.write_array(BASE, 17u64.to_le_bytes()).unwrap();
         assert_eq!(b.read_u64(BASE), Ok(17));
@@ -809,50 +811,54 @@ mod tests {
 
     #[test]
     fn physical_views_pin_only_the_pages_they_borrow_and_skip_software_retirement() {
-        let (mut memory, mut registry, backend) = source();
-        let mut owner = memory.parallel_view(&mut registry).unwrap();
-        owner.enable_hardware();
+        let (mut memory, _, backend) = source();
+        let mut owner = memory.task_memory().unwrap();
         let mut readers: Vec<_> = (0..96).map(|_| owner.clone()).collect();
-        let snapshot = owner.snapshot.clone();
-        assert!(snapshot.translations.get().is_none());
-        assert!(snapshot.users.sole());
+        let original = owner.mm().mappings.load().unwrap();
+        assert!(!memory.has_software_translations());
+        assert!(Arc::ptr_eq(&original, &owner.mm().mappings.load().unwrap()));
         for (i, reader) in readers.iter_mut().enumerate() {
             reader
                 .write_array(BASE + i as u64 * PAGE_SIZE, [42])
                 .unwrap();
         }
-        let pinned = Arc::downgrade(&readers[0].frame(BASE, Access::Read).unwrap().bytes);
+        let retained = storage(&readers[0], BASE);
+        let pinned = Arc::downgrade(&retained);
         for i in 0..readers.len() {
             let at = BASE + i as u64 * PAGE_SIZE;
             memory
                 .edit_anonymous_live(at, PAGE_SIZE, AnonymousEdit::Discard)
                 .unwrap()
                 .unwrap();
-            assert!(snapshot.translations.get().is_none());
+            assert!(!memory.has_software_translations());
             assert_eq!(owner.read_array::<1>(at).unwrap(), [0]);
             owner.park_mappings();
-            owner.refresh_mappings();
         }
         assert_eq!(backend.completions.load(Ordering::Relaxed), 96);
         assert!(pinned.upgrade().is_some());
-        assert_eq!(readers[0].read_array::<1>(BASE).unwrap(), [42]);
-        readers[0].park_mappings();
+        assert_eq!(retained.snapshot()[0], 42);
+        assert_eq!(readers[0].read_array::<1>(BASE).unwrap(), [0]);
+        drop(retained);
         // The 95 other live users refer to different pages. None may
         // delay the release of this frame or the next hardware admission.
         assert!(pinned.upgrade().is_none());
-        readers[0].refresh_mappings();
+
         assert_eq!(readers[0].read_array::<1>(BASE).unwrap(), [0]);
         drop(readers);
-        assert!(snapshot.users.sole());
-        assert!(snapshot.translations.get().is_none());
+        assert!(Arc::ptr_eq(&original, &owner.mm().mappings.load().unwrap()));
+        assert!(!memory.has_software_translations());
     }
 
     #[test]
     fn first_fastmem_readers_share_one_journal_and_cannot_bypass_a_writer() {
         let (mut memory, mut registry, _) = source();
+        let mut producer = memory.task_memory().unwrap();
+        producer.write_array(BASE, [42]).unwrap();
+        drop(producer);
+        memory.publish_joined().unwrap();
+        // Start from a cold JIT owner. Only readers about to execute
+        // acquire operand tables or instigate translation publication.
         let mut owner = memory.parallel_view(&mut registry).unwrap();
-        owner.enable_hardware();
-        owner.write_array(BASE, [42]).unwrap();
         owner.park_mappings();
         let gate = owner.mm().admission.clone();
         let writer = gate.write().unwrap();
@@ -908,24 +914,26 @@ mod tests {
     #[test]
     fn fastmem_registers_before_reusing_rows_and_retires_on_hardware_transition() {
         let (mut memory, mut registry, _) = source();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
-        let snapshot = view.snapshot.clone();
+        let owner = memory.parallel_view(&mut registry).unwrap();
+
+        let snapshot = owner.snapshot.clone();
         for i in 1..=32 {
+            let mut view = owner.clone();
             view.enable_fastmem();
             view.write_array(BASE, [i]).unwrap();
             let mut sibling = view.clone();
             assert_eq!(sibling.read_array::<1>(BASE).unwrap(), [i]);
             assert_eq!(snapshot.translations().mapping.software_work().0, 2);
             sibling.park_mappings();
-            sibling.enable_hardware();
+            drop(sibling);
             assert_eq!(snapshot.translations().mapping.software_work().0, 1);
             memory
                 .edit_anonymous_live(BASE, PAGE_SIZE, AnonymousEdit::Discard)
                 .unwrap()
                 .unwrap();
             assert_eq!(snapshot.translations().mapping.software_work().2, 1);
-            view.enable_hardware();
+
+            drop(view);
             assert_eq!(snapshot.translations().mapping.software_work().0, 0);
             assert_eq!(snapshot.translations().mapping.software_work().2, 0);
             assert!(snapshot.users.sole());
@@ -933,13 +941,15 @@ mod tests {
                 .edit_anonymous_live(BASE, PAGE_SIZE, AnonymousEdit::Protect(Permissions::R))
                 .unwrap()
                 .unwrap();
+            let mut view = owner.clone();
             view.enable_fastmem();
             assert_eq!(view.read_array::<1>(BASE).unwrap(), [0]);
             assert!(matches!(
                 view.write_array(BASE, [i]),
                 Err(MemoryError::Permission { .. })
             ));
-            view.enable_hardware();
+
+            drop(view);
             memory
                 .edit_anonymous_live(BASE, PAGE_SIZE, AnonymousEdit::Protect(Permissions::RW))
                 .unwrap()
@@ -949,20 +959,18 @@ mod tests {
 
     #[test]
     fn parked_hardware_actor_releases_the_last_access_pin() {
-        let (mut memory, mut registry, _) = source();
-        let mut parked = memory.parallel_view(&mut registry).unwrap();
-        parked.enable_hardware();
+        let (mut memory, _, _) = source();
+        let mut parked = memory.task_memory().unwrap();
         parked.write_array(BASE, [11u8; 8]).unwrap();
-        let old = Arc::downgrade(&parked.frame(BASE, Access::Read).unwrap().bytes);
+        let old = Arc::downgrade(&storage(&parked, BASE));
         parked.park_mappings();
         memory
             .edit_anonymous_live(BASE, PAGE_SIZE, AnonymousEdit::Discard)
             .unwrap()
             .unwrap();
         assert!(old.upgrade().is_none());
-        parked.refresh_mappings();
         assert_eq!(parked.read_u64(BASE), Ok(0));
-        assert!(parked.operands.is_none());
+        assert!(!memory.has_software_translations());
     }
     #[test]
     fn parked_fastmem_actor_pins_only_cached_frames_and_cold_reads_stay_owned_across_collisions() {

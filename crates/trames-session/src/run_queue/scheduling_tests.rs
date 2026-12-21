@@ -35,6 +35,7 @@ impl<const E: bool, const LOCAL: bool> trames_execution::X86_64RegisterFile for 
     }
 }
 impl<const E: bool, const LOCAL: bool> trames_engine::Cpu<Abi> for Fixture<E, LOCAL> {
+    type Access = trames_memory::TaskMemory;
     type Engine = ();
     type Options = ();
     #[cfg(not(feature = "guest-amd64"))]
@@ -88,7 +89,7 @@ impl<const E: bool, const LOCAL: bool> trames_engine::Cpu<Abi> for Fixture<E, LO
     fn run_scheduled(
         &mut self,
         _: &mut (),
-        _: &mut trames_memory::parallel::View,
+        _: &mut trames_memory::TaskMemory,
         instructions: Option<u64>,
         _: bool,
     ) -> SliceOutcome {
@@ -113,9 +114,7 @@ fn job<const E: bool, const LOCAL: bool>(
             gpu: None,
             pid,
             cpu: Fixture::default().into(),
-            memory: Some(Box::new(
-                memory.parallel_view(&mut Default::default()).unwrap(),
-            )),
+            memory: Some(Box::new(memory.task_memory().unwrap())),
             control: epoch.control.clone(),
             trace: Default::default(),
             syscalls: None,
@@ -154,7 +153,7 @@ fn physical_interrupt_never_claims_an_interpreter_poll() {
         assert_eq!(epoch.control.claims.load(Ordering::Relaxed), expected);
         drop(done);
         drop(workers);
-        assert!(memory.parallel_views_quiescent());
+        assert!(memory.tasks_idle());
     }
     check::<false>(0);
     check::<true>(1);

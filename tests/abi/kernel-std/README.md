@@ -190,17 +190,18 @@ audit="$PWD/target/std-audit/debug/kernel-std"
 ```
 
 `--native-mm` lists the current checkout's sites by source file, enclosing
-item or import, symbol and count. `--check-native-mm` compares them with the
-matching subset of [native-mm.tsv](native-mm.tsv) compiled into the tool.
-When retiring a dependency, remove or decrease the corresponding row in
-Runtime, rebuild and check the paired sources. Never overwrite the shared
-file from a single checkout. Runtime CI uses `TRAMES_NATIVE_MM_BASE` to
-compare the whole inventory with the previous revision when available.
-A deletion cannot offset a new caller. Runtime CI alone cannot check the
-product repositories' Rust sources.
+item or import, symbol and count. `--check-native-mm` and `--check` require
+an empty [native-mm.tsv](native-mm.tsv) and zero sites. Runtime CI can
+compare the inventory with an older revision via `TRAMES_NATIVE_MM_BASE`.
+`--native-mm-clean` checks the source directly without using that file.
+Run the same tool from the Runtime, Mac and Windows roots. Runtime CI
+alone cannot inspect the paired product sources.
 
-Use `--native-mm-clean` to require zero sites even if the inventory still
-allows them. This is expected to fail until the migration is complete.
+For the selected product and target use `cargo tree --locked -e features,no-dev`.
+Several test targets need software execution to compare both memory paths.
+The Guest linker also checks the features of the exact memory archive it
+receives from Cargo.
+
 The scan covers explicit parallel paths, selected methods and legacy fields
 in [the audited modules](src/native_mm.rs). It cannot resolve arbitrary
 reexports, expand macros or establish runtime reachability. Verify the

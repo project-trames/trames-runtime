@@ -212,6 +212,48 @@ impl Drop for LayoutWrite {
     }
 }
 
+/// Original VMA owners for providers whose layout can be changed by
+/// truncation. A read lease is shared by all aliases of one file. Update
+/// by the exact edits even when an earlier attempt had to suspend.
+#[derive(Default)]
+pub(super) struct Inventory {
+    aliases: crate::providers::Runs<u64>,
+    files: BTreeMap<u64, (Arc<Layout>, usize)>,
+}
+impl Inventory {
+    pub(super) fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+    pub(super) fn reset(&mut self) {
+        self.aliases.clear();
+        self.files.clear();
+    }
+    pub(super) fn entries(&self) -> impl Iterator<Item = (u64, &Arc<Layout>)> {
+        self.files.iter().map(|(&id, (layout, _))| (id, layout))
+    }
+    pub(super) fn update(&mut self, base: u64, page: Option<&crate::Page>) {
+        let layout = page
+            .and_then(|p| p.backing.as_ref())
+            .and_then(|b| b.object.layout());
+        let next = layout.as_ref().map(|l| l.identity());
+        let old = self.aliases.replace(base, next);
+        if old == next {
+            return;
+        }
+        if let Some(old) = old {
+            let entry = self.files.get_mut(&old).expect("live layout alias");
+            entry.1 -= 1;
+            if entry.1 == 0 {
+                self.files.remove(&old);
+            }
+        }
+        if let Some(layout) = layout {
+            let id = layout.identity();
+            self.files.entry(id).or_insert((layout, 0)).1 += 1;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

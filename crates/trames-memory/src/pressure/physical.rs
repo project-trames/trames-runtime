@@ -45,6 +45,8 @@ impl Physical {
 pub(crate) struct ForkView {
     domain: Arc<MemoryPressure>,
     bytes: usize,
+    #[cfg(any(feature = "software-execution", test))]
+    projected: bool,
 }
 
 impl ForkView {
@@ -63,6 +65,8 @@ impl ForkView {
         let view = Self {
             domain: domain.clone(),
             bytes: 0,
+            #[cfg(any(feature = "software-execution", test))]
+            projected: memory.owner.has_arena() || memory.owner.projected(),
         };
         view.check()?;
         Ok(Some(view))
@@ -70,24 +74,35 @@ impl ForkView {
     pub(crate) fn grow(&mut self, frames: usize, slots: usize) -> Result<(), MemoryError> {
         // One entry per descriptor actually inherited. Neither virtual
         // holes nor the length of an untouched mapping imply resident RAM.
-        use core::mem::size_of;
-        let record = size_of::<parallel::Frame>()
-            + size_of::<parallel::ConcurrentPage>()
-            + size_of::<(u64, usize)>();
-        let bytes = frames
-            .checked_mul(record)
-            .and_then(|b| b.checked_add(slots.checked_mul(size_of::<Option<usize>>())?))
-            .ok_or(MemoryError::Limit)?;
-        if let Some(delta) = bytes.checked_sub(self.bytes).filter(|&d| d != 0) {
-            let zone = self.domain.physical.as_ref().unwrap();
-            zone.fork_views
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                    n.checked_add(delta)
-                })
-                .map_err(|_| MemoryError::Limit)?;
-            self.bytes = bytes;
+        #[cfg(not(any(feature = "software-execution", test)))]
+        {
+            let _ = (frames, slots);
+            self.check()
         }
-        self.check()
+        #[cfg(any(feature = "software-execution", test))]
+        {
+            if !self.projected {
+                return self.check();
+            }
+            use core::mem::size_of;
+            let record = size_of::<parallel::Frame>()
+                + size_of::<parallel::ConcurrentPage>()
+                + size_of::<(u64, usize)>();
+            let bytes = frames
+                .checked_mul(record)
+                .and_then(|b| b.checked_add(slots.checked_mul(size_of::<Option<usize>>())?))
+                .ok_or(MemoryError::Limit)?;
+            if let Some(delta) = bytes.checked_sub(self.bytes).filter(|&d| d != 0) {
+                let zone = self.domain.physical.as_ref().unwrap();
+                zone.fork_views
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                        n.checked_add(delta)
+                    })
+                    .map_err(|_| MemoryError::Limit)?;
+                self.bytes = bytes;
+            }
+            self.check()
+        }
     }
     pub(crate) fn check(&self) -> Result<(), MemoryError> {
         self.domain.check_growth(false)
@@ -395,7 +410,7 @@ mod tests {
             panic!("expected provider demand")
         };
         drop(view);
-        mm.commit_parallel().unwrap();
+        mm.publish_joined().unwrap();
         assert!(mm.activate_proc_reads());
         assert!(next.wait.ready());
         assert_eq!(mm.read_array::<1>(address).unwrap(), [0]);
@@ -421,7 +436,7 @@ mod tests {
                 panic!("expected a demand at {base:#x}")
             };
             drop(view);
-            mm.commit_parallel().unwrap();
+            mm.publish_joined().unwrap();
             assert!(mm.activate_proc_reads());
             assert!(fault.wait.ready());
         };
@@ -442,13 +457,13 @@ mod tests {
             view.write_array(first, [41]).unwrap();
             view.write_array(at(1u64), [42]).unwrap();
             drop(view);
-            mm.commit_parallel().unwrap();
+            mm.publish_joined().unwrap();
             demand(&mut mm, &mut registry, at(2u64));
             assert_eq!(mm.owner.pages.len(), before + 5);
             let mut view = mm.parallel_view(&mut registry).unwrap();
             view.write_array(at(4u64), [43]).unwrap();
             drop(view);
-            mm.commit_parallel().unwrap();
+            mm.publish_joined().unwrap();
             free.store(domain.watermarks()[1] - 1, Ordering::Relaxed);
             demand(&mut mm, &mut registry, at(5u64));
             assert_eq!(mm.owner.pages.len(), before + 6);
@@ -471,7 +486,7 @@ mod tests {
                 .unwrap();
         }
         drop(view);
-        mm.commit_parallel().unwrap();
+        mm.publish_joined().unwrap();
         assert_eq!(mm.read_array::<1>(base).unwrap(), [1]);
         let store = mm
             .owner
@@ -526,16 +541,14 @@ mod tests {
         let page = PAGE_SIZE as usize;
         mm.map(base, PAGE_SIZE * 512, Permissions::RW).unwrap();
         mm.memory_report().bind_read_waker(Arc::new(|_| {}));
-        let mut registry = parallel::Registry::default();
-        registry.use_hardware_cow();
-        let mut view = mm.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+
+        let mut view = mm.task_memory().unwrap();
         for i in 0..512 {
             view.write_array(base + i * PAGE_SIZE, [(i % 251 + 1) as u8])
                 .unwrap();
         }
         drop(view);
-        mm.commit_parallel().unwrap();
+        mm.publish_joined().unwrap();
         let total = mm.owner.mm.account.total.as_ref().unwrap();
         let zone = domain.physical.as_ref().unwrap();
         let epoch = mm.owner.fork_epoch.get();
@@ -574,8 +587,7 @@ mod tests {
         drop(child);
         assert_eq!(total.used.load(Ordering::Relaxed), 512 * page);
         free.store(128 << 20, Ordering::Relaxed);
-        let mut resumed = mm.parallel_view(&mut registry).unwrap();
-        resumed.enable_hardware();
+        let mut resumed = mm.task_memory().unwrap();
         resumed.write_array(base, [9]).unwrap();
         assert_eq!(resumed.read_array::<1>(base).unwrap(), [9]);
         assert!(mm.owner.pages.is_empty() && mm.owner.frames.is_empty());

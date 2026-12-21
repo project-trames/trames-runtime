@@ -192,7 +192,7 @@ impl Memory {
                     Some((base, m))
                         if matches!(
                             m.origin,
-                            Origin::Private | Origin::Stack | Origin::SharedAnon(_)
+                            Origin::Private | Origin::Stack | Origin::SharedAnon(..)
                         ) =>
                     {
                         m.slice(base, lo, hi)
@@ -270,7 +270,7 @@ mod tests {
             origins.insert(
                 address,
                 Mapping {
-                    origin: Origin::SharedAnon(i),
+                    origin: Origin::SharedAnon(i, None),
                     shared: true,
                     ..Mapping::private(address + 4096)
                 },

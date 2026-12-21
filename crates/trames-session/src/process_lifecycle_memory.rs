@@ -40,13 +40,13 @@ impl<C: Cpu> Lifecycle<C> {
                 // No executing member of this mm remains. Only an external
                 // borrower can now keep the original views alive.
                 let signal = trames_shared::IoSignal::new(pid, target.clone());
-                let subscription = p.memory.subscribe_parallel_idle(&signal);
-                if !p.memory.parallel_views_quiescent() {
+                let subscription = p.memory.subscribe_last_task(&signal);
+                if !p.memory.tasks_idle() {
                     source.defer_read(report.clone(), signal, vec![subscription]);
                     break;
                 }
                 p.cpu.clear_parked_reservation();
-                if let Err(error) = p.memory.commit_parallel() {
+                if let Err(error) = p.memory.publish_joined() {
                     self.report.lock().unwrap().error = Some(error.into());
                     epoch.fail();
                     return;
@@ -240,7 +240,7 @@ mod tests {
             let control = Arc::new(Control::new(10000));
             let epoch = Epoch::with_events(control.clone(), k.workers.events(), false);
             epoch.bind_lifecycle(Lifecycle::capture(&k));
-            for (id, _, view) in k.prepare_parallel_views(&[(1, 0), (2, 0)]).unwrap() {
+            for (id, _, view) in k.attach_cohort(&[(1, 0), (2, 0)]).unwrap() {
                 epoch.add(k.capture_worker(
                     id,
                     view,

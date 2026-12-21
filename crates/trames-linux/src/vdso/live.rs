@@ -331,7 +331,7 @@ mod tests {
                 .is_err());
         }
         drop(parent_view);
-        parent.commit_parallel().unwrap();
+        parent.publish_joined().unwrap();
         parent.unmap(base + DATA, PAGE_SIZE).unwrap();
         parent.map(base + DATA, PAGE_SIZE, Permissions::RW).unwrap();
         parent.write(base + DATA, &[0xa7; 64]).unwrap();

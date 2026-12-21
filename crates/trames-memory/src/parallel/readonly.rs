@@ -132,7 +132,7 @@ fn concurrent_cpu_native_reads_and_monitors_need_no_region_lock_but_rw_stays_ato
     assert_eq!(code.acquisitions(), counts.0);
     assert_eq!(data.acquisitions(), counts.1);
     assert!(writable.acquisitions() > counts.2);
-    source.commit_parallel().unwrap();
+    source.publish_joined().unwrap();
     assert_eq!(source.read_u64(0x4f000).unwrap(), 4000);
     assert_eq!(source.read_array::<8>(0x44000).unwrap(), [0x37; 8]);
 }
@@ -208,7 +208,7 @@ fn readonly_native_unwind_and_joined_permission_changes_preserve_monitor_lifetim
     assert!(result.is_err());
     assert_eq!(readers[1].read_array::<8>(0x44000).unwrap(), [0x37; 8]);
     drop(readers);
-    source.commit_parallel().unwrap();
+    source.publish_joined().unwrap();
     source.protect(0x44000, PAGE_SIZE, Permissions::RW).unwrap();
     let mut writers = views(&mut source, &mut registry, 2);
     assert!(admit(&mut writers));
@@ -222,7 +222,7 @@ fn readonly_native_unwind_and_joined_permission_changes_preserve_monitor_lifetim
         .exclusive_write(0x44010, &[0x29; 8], Some(neighbor))
         .unwrap());
     drop(writers);
-    source.commit_parallel().unwrap();
+    source.publish_joined().unwrap();
     assert_eq!(source.read_array::<8>(0x44000).unwrap(), [0x17; 8]);
     assert_eq!(source.read_array::<8>(0x44010).unwrap(), [0x29; 8]);
 }

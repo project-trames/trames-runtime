@@ -264,7 +264,7 @@ impl Memory {
         if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().activate_proc_reads();
         }
-        if !self.parallel_views_quiescent() {
+        if !self.tasks_idle() {
             return false;
         }
         let report = self.owner.mm.observed().cloned();
@@ -418,7 +418,7 @@ mod tests {
         assert_eq!(view.proc_address_space(), identity);
         assert!(read.ready());
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         memory.retire_memory_report();
         memory.renew_memory_report().unwrap();
         assert!(!memory.has_memory_report(&report));
@@ -521,7 +521,7 @@ mod tests {
         assert_eq!(read.read_chunk(0x1000, &mut out), Some(Ok(4)));
         assert_eq!(&out, b"next");
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         memory.map(0x9000, PAGE_SIZE, Permissions::RW).unwrap();
         assert!(
             read.ready(),

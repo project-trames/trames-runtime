@@ -6,6 +6,8 @@ pub(crate) use trames_engine::Aarch64Cpu as Cpu;
 #[cfg(feature = "guest-amd64")]
 pub(crate) use trames_engine::X86_64Cpu as Cpu;
 pub(crate) use trames_kernel::GuestAbi;
+pub(crate) type MemoryAccess<C> = <C as trames_engine::Cpu<GuestAbi>>::Access;
+pub(crate) type MemoryContext<C> = <MemoryAccess<C> as trames_memory::TaskAccess>::Context;
 pub(crate) type CpuFault = trames_engine::CpuFault<GuestAbi>;
 pub(crate) type SliceOutcome = trames_engine::SliceOutcome<GuestAbi>;
 pub(crate) type LoadedElf = trames_elf::LoadedElfFor<GuestAbi>;

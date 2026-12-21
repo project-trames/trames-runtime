@@ -128,7 +128,7 @@ fn software_zero_publication_keeps_coordinator_reads_coherent() {
     view.write_array(base, [42u8; 8]).unwrap();
     assert_eq!(view.read_array::<8>(base).unwrap(), [42; 8]);
     drop(view);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert_eq!(memory.read_array::<8>(base).unwrap(), [42; 8]);
     memory.write_array(base + 8, [17u8; 8]).unwrap();
     let view = memory.parallel_view(&mut registry).unwrap();
@@ -160,7 +160,7 @@ fn untouched_worker_pages_release_physical_va_on_fork() {
     let view = parent.parallel_view(&mut registry).unwrap();
     assert_eq!(view.read_array::<8>(base).unwrap(), [0; 8]);
     drop(view);
-    parent.commit_parallel().unwrap();
+    parent.publish_joined().unwrap();
     let mut child = parent.clone();
     assert!(
         physical.iter().all(|owner| owner.upgrade().is_none()),
@@ -171,7 +171,7 @@ fn untouched_worker_pages_release_physical_va_on_fork() {
     let mut view = child.parallel_view(&mut registry).unwrap();
     view.write_array(base + PAGE_SIZE, [42u8; 8]).unwrap();
     drop(view);
-    child.commit_parallel().unwrap();
+    child.publish_joined().unwrap();
     assert_eq!(child.resident_bytes(), PAGE_SIZE as usize);
     assert_eq!(child.read_array::<8>(base + PAGE_SIZE).unwrap(), [42; 8]);
     assert_eq!(parent.read_array::<8>(base + PAGE_SIZE).unwrap(), [0; 8]);
@@ -188,7 +188,7 @@ fn forked_untouched_parallel_pages_stay_sparse_when_host_groups_relocate() {
     parent.map(base, len, Permissions::RW).unwrap();
     let mut registry = crate::parallel::Registry::default();
     drop(parent.parallel_view(&mut registry).unwrap());
-    parent.commit_parallel().unwrap();
+    parent.publish_joined().unwrap();
     assert_eq!(parent.resident_bytes(), 0);
     let mut child = parent.clone();
     child.owner.mmu.as_mut().unwrap().granule = 16384;
@@ -464,7 +464,7 @@ fn worker_cpu_aliases_native_bytes_and_dirty_publication_share_one_region_protoc
     assert_eq!(peer.mmu_read::<8>(0x40000), Some([9; 8]));
     drop(worker);
     drop(peer);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert_eq!(memory.read_array::<8>(0x40000), Ok([9; 8]));
     memory.protect(0x40000, 65536, Permissions::R).unwrap();
     let mut worker = memory.parallel_view(&mut registry).unwrap();
@@ -674,7 +674,7 @@ fn direct_mapped_pages_keep_conflicts_and_retained_worker_snapshots_separate() {
     }
     let retained = view.clone();
     drop(view);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     memory.protect(bases[39], 65536, Permissions::R).unwrap();
     let mut view = memory.parallel_view(&mut registry).unwrap();
     assert!(view.write_array(bases[39], [0; 8]).is_err());
@@ -739,7 +739,7 @@ fn host_group_relocation_refreshes_unchanged_parallel_neighbors() {
     let mut registry = parallel::Registry::default();
     let mut retained = memory.parallel_view(&mut registry).unwrap();
     retained.write_array(base, [11; 8]).unwrap();
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     // A retained view retires the coordinator's old CPU window. Rehoming one
     // guest page can move its whole 16 KiB host group, including untouched peers.
     memory.protect(base, PAGE_SIZE, Permissions::RW).unwrap();
@@ -751,7 +751,7 @@ fn host_group_relocation_refreshes_unchanged_parallel_neighbors() {
             .unwrap();
     }
     drop(next);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     for index in 0..granule / PAGE_SIZE as usize {
         assert_eq!(
             memory.read_array::<8>(base + index as u64 * PAGE_SIZE),
@@ -811,13 +811,11 @@ fn hardware_admission_keeps_software_cpu_windows_disabled_across_mapping_writes_
     }
     let mut child = parent.clone();
     assert!(child.owner.mmu.is_none());
-    let mut registry = crate::parallel::Registry::default();
-    registry.use_hardware();
-    let mut view = child.parallel_view(&mut registry).unwrap();
-    view.enable_hardware();
+
+    let mut view = child.task_memory().unwrap();
     view.write_array(0x40000, [0x72; 8]).unwrap();
     drop(view);
-    child.commit_parallel().unwrap();
+    child.publish_joined().unwrap();
     assert_eq!(child.read_array::<8>(0x40000).unwrap(), [0x72; 8]);
     assert_eq!(parent.read_array::<8>(0x40000).unwrap(), [0x31; 8]);
     assert!(child.owner.mmu.is_none());
@@ -882,7 +880,7 @@ fn fixed_operands_reject_cached_alias_permissions_without_host_fault() {
     assert_eq!(fault::WATCH_FAULTS.load(Ordering::Relaxed), before + 1);
     fault::WATCH_ADDRESS.store(0, Ordering::Relaxed);
     drop(view);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     memory
         .protect(
             base,
@@ -921,7 +919,7 @@ fn unprojected_vmas_never_need_execution_admission_to_stay_sparse() {
         assert_eq!(mm.owner.pages.len(), 0);
         assert_eq!(mm.owner.frames.len(), 0);
         assert_eq!(mm.resident_bytes(), 0);
-        assert!(mm.owner.parallel_cache.is_none());
+        assert!(mm.owner.software_cache.is_none());
         let mut child = mm.try_fork().unwrap();
         child.remap(BASE, p, OUT, p, false).unwrap();
         child.protect(OUT, p, Permissions::R).unwrap();
@@ -951,18 +949,22 @@ fn moving_an_explicit_or_mixed_vma_never_promotes_other_ranges() {
         };
         mm.map(a, 64 * p, Permissions::RW).unwrap();
         mm.map(b, 64 * p, Permissions::RW).unwrap();
-        let mut registry = crate::parallel::Registry::default();
-        if !software {
-            registry.use_hardware();
+
+        fn populate(view: &mut impl crate::CpuMemory, a: u64, b: u64, p: u64) {
+            view.write(a + 23 * p, &[44]).unwrap();
+            view.write(b + 9 * p, &[77]).unwrap();
         }
-        let mut view = mm.parallel_view(&mut registry).unwrap();
-        if !software {
-            view.enable_hardware();
+        if software {
+            populate(
+                &mut mm.parallel_view(&mut Default::default()).unwrap(),
+                a,
+                b,
+                p,
+            );
+        } else {
+            populate(&mut mm.task_memory().unwrap(), a, b, p);
         }
-        view.write_array(a + 23 * p, [44]).unwrap();
-        view.write_array(b + 9 * p, [77]).unwrap();
-        drop(view);
-        mm.commit_parallel().unwrap();
+        mm.publish_joined().unwrap();
         mm.write_array(a, [11]).unwrap();
         assert!(!mm.owner.pages.contains_key(&(b + 9 * p)));
         assert!(mm.owner.pages.contains_key(&a));

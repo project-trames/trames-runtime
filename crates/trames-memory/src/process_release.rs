@@ -12,7 +12,7 @@ impl Memory {
         if let Some(shared) = self.owner.shared() {
             return shared.borrow_mut().release_process_memory();
         }
-        if !self.parallel_views_quiescent() {
+        if !self.tasks_idle() {
             return Err(MemoryError::BackingIo(11));
         }
         let report = self.memory_report();
@@ -23,7 +23,7 @@ impl Memory {
         // before reporting completion; a separately accepted external pin still
         // owns its own lease, just as a Linux pinned page does.
         self.flush_before_edit()?;
-        drop(self.owner.parallel_cache.take());
+        self.owner.discard_projection();
         drop(self.owner.mm.mappings.take());
         drop(self.owner.mm.writes.take());
         let regions = self.regions();

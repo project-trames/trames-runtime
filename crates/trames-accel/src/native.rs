@@ -990,7 +990,7 @@ mod tests {
                 .unwrap();
             assert_eq!(actual, reference, "function {function}");
             drop(view);
-            parallel.commit_parallel().unwrap();
+            parallel.publish_joined().unwrap();
             let mut a = vec![0; PAGE_SIZE as usize * 4];
             let mut b = a.clone();
             owned.read(0x4000, &mut a).unwrap();

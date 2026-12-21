@@ -74,7 +74,7 @@ fn source(kind: u32) -> Memory {
         let mut registry = parallel::Registry::default();
         let view = memory.parallel_view(&mut registry).unwrap();
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         let frame = memory.frame(BASE).unwrap();
         assert!(memory.owner.frames[frame]
             .as_ref()
@@ -176,7 +176,7 @@ fn execution_views_never_inflate_fork_byte_ownership() {
         assert_eq!(peer.read_array::<64>(BASE).unwrap(), [97; 64]);
     }
     drop(view);
-    parent.commit_parallel().unwrap();
+    parent.publish_joined().unwrap();
     assert_eq!(parent.read_array::<64>(BASE).unwrap(), [97; 64]);
     assert_eq!(registry.metrics.cow_detach_bytes, 0);
 }
@@ -219,7 +219,7 @@ fn clone_vm_roots_share_structural_changes_after_executor_handoff() {
         let mut view = peer.parallel_view(&mut registry).unwrap();
         view.write_array(BASE, [91; 64]).unwrap();
         drop(view);
-        custody.commit_parallel().unwrap();
+        custody.publish_joined().unwrap();
         peer.map(BASE + 8 * PAGE_SIZE, PAGE_SIZE, Permissions::RW)
             .unwrap();
         peer.write_array(BASE + 8 * PAGE_SIZE, [113; 64]).unwrap();
@@ -263,17 +263,17 @@ fn shared_handles_do_not_pin_the_mm_during_rebind_or_outlive_the_last_user() {
     first.map(BASE, PAGE_SIZE, Permissions::RW).unwrap();
     first.write_array(BASE, [9u8]).unwrap();
     let mut registry = parallel::Registry::default();
-    registry.use_hardware();
+    registry.use_fastmem();
     parent.prepare_hardware().unwrap();
     let view = first.parallel_view(&mut registry).unwrap();
-    assert!(!parent.parallel_views_quiescent());
+    assert!(!parent.tasks_idle());
     assert_eq!(
         peer.set_cgroup_controlled(true),
         Err(MemoryError::InvalidRange)
     );
     assert!(!first.cgroup_controlled());
     drop(view);
-    assert!(peer.parallel_views_quiescent());
+    assert!(peer.tasks_idle());
     first.set_cgroup_controlled(true).unwrap();
     assert!(parent.cgroup_controlled());
     peer.set_limit(1 << 25).unwrap();
@@ -315,7 +315,7 @@ fn decoder_wrap_does_not_rekey_ownership_or_physical_writers() {
     assert_eq!(peer.instruction_identity().0, decoder);
     assert_eq!(peer.coordinator_ownership(), (id, 2));
     let mut registry = parallel::Registry::default();
-    registry.use_hardware();
+    registry.use_fastmem();
     peer.prepare_hardware().unwrap();
     let view = peer.parallel_view(&mut registry).unwrap();
     assert_eq!(view.instruction_identity().0, decoder);

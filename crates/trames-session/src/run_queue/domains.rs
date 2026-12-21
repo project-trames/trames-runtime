@@ -13,31 +13,40 @@ use trames_kernel::execution::{
     dependencies::Dependencies,
 };
 
-pub(crate) struct Domain {
+pub(crate) struct Domain<M> {
     pub id: u64,
     paused: AtomicBool,
     memory_pause: AtomicBool,
     host_pause: Arc<AtomicBool>,
     // The directory changes only when a CPU first executes this mm. Control
     // operations walk it in slot order. No active slot may take the directory.
-    interrupts: ControlLock<BTreeMap<usize, Arc<ExecutionSlot>>>,
+    interrupts: ControlLock<BTreeMap<usize, Arc<ExecutionSlot<M>>>>,
     membarrier_registered: Option<Arc<core::sync::atomic::AtomicU32>>,
 }
-type Active = trames_kernel::execution::Lease<
+type Active<M> = trames_kernel::execution::Lease<
     Arc<dyn trames_engine::ExecutionInterrupt>,
-    Paused,
+    Paused<M>,
     Arc<trames_vfs::Readiness>,
 >;
 
-type ExecutionSlot = ControlLock<Option<Active>>;
+type ExecutionSlot<M> = ControlLock<Option<Active<M>>>;
+type BoundSlot<M> = (Weak<Domain<M>>, usize, Arc<ExecutionSlot<M>>);
+type Restored<C> = (
+    Vec<Box<Job<C>>>,
+    Vec<Arc<Paused<crate::profile::MemoryAccess<C>>>>,
+);
 
 /// The worker owns one cache entry. An empty execution slot has no target,
 /// task, mapping or pending flag. A Weak pins the identity, not the mm.
-#[derive(Default)]
-pub(crate) struct CpuBinding(Option<(Weak<Domain>, usize, Arc<ExecutionSlot>)>);
+pub(crate) struct CpuBinding<M>(Option<BoundSlot<M>>);
 
-impl CpuBinding {
-    fn resolve(&mut self, domain: &Arc<Domain>, slot: usize) -> Arc<ExecutionSlot> {
+impl<M> Default for CpuBinding<M> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+impl<M> CpuBinding<M> {
+    fn resolve(&mut self, domain: &Arc<Domain<M>>, slot: usize) -> Arc<ExecutionSlot<M>> {
         if let Some((mm, cpu, current)) = &self.0 {
             if *cpu == slot && core::ptr::eq(mm.as_ptr(), Arc::as_ptr(domain)) {
                 return current.clone();
@@ -52,18 +61,18 @@ impl CpuBinding {
 /// Only this CPU and a real observer of the mm can change the lease. No
 /// slot guard crosses execution or a task transition. Retirement, including
 /// the final barrier completion, is outside both slot and directory locks.
-pub(crate) struct ExecutionGuard {
-    domain: Arc<Domain>,
-    slot: Arc<ExecutionSlot>,
+pub(crate) struct ExecutionGuard<M> {
+    domain: Arc<Domain<M>>,
+    slot: Arc<ExecutionSlot<M>>,
     pending: Arc<AtomicBool>,
 }
-impl Drop for ExecutionGuard {
+impl<M> Drop for ExecutionGuard<M> {
     fn drop(&mut self) {
         let active = self.slot.lock().take().expect("original execution lease");
         active.retire();
     }
 }
-impl ExecutionGuard {
+impl<M> ExecutionGuard<M> {
     pub fn pending(&self) -> bool {
         self.pending.load(Ordering::Relaxed)
     }
@@ -76,8 +85,8 @@ impl ExecutionGuard {
         ready
     }
 }
-impl Domain {
-    fn slot(&self, cpu: usize) -> Arc<ExecutionSlot> {
+impl<M> Domain<M> {
+    fn slot(&self, cpu: usize) -> Arc<ExecutionSlot<M>> {
         if let Some(slot) = self.interrupts.lock().get(&cpu) {
             return slot.clone();
         }
@@ -94,7 +103,7 @@ impl Domain {
         self: &Arc<Self>,
         slot: usize,
         interrupt: Arc<dyn trames_engine::ExecutionInterrupt>,
-    ) -> Option<ExecutionGuard> {
+    ) -> Option<ExecutionGuard<M>> {
         let guard = self.enter(slot, Arc::new(AtomicBool::new(false)))?;
         guard.bind_interrupt(interrupt).then_some(guard)
     }
@@ -103,19 +112,19 @@ impl Domain {
         self: &Arc<Self>,
         slot: usize,
         pending: Arc<AtomicBool>,
-    ) -> Option<ExecutionGuard> {
+    ) -> Option<ExecutionGuard<M>> {
         self.enter_inner(self.slot(slot), pending, false, None)
     }
     pub fn enter_with_interrupt(
         self: &Arc<Self>,
-        cache: &mut CpuBinding,
+        cache: &mut CpuBinding<M>,
         slot: usize,
         pending: Arc<AtomicBool>,
         interrupt: Option<Arc<dyn trames_engine::ExecutionInterrupt>>,
-    ) -> Option<ExecutionGuard> {
+    ) -> Option<ExecutionGuard<M>> {
         self.enter_inner(cache.resolve(self, slot), pending, false, interrupt)
     }
-    pub fn enter_scoped(self: &Arc<Self>, slot: usize) -> ExecutionGuard {
+    pub fn enter_scoped(self: &Arc<Self>, slot: usize) -> ExecutionGuard<M> {
         self.enter_inner(
             self.slot(slot),
             Arc::new(AtomicBool::new(false)),
@@ -126,11 +135,11 @@ impl Domain {
     }
     fn enter_inner(
         self: &Arc<Self>,
-        slot: Arc<ExecutionSlot>,
+        slot: Arc<ExecutionSlot<M>>,
         pending: Arc<AtomicBool>,
         scoped: bool,
         interrupt: Option<Arc<dyn trames_engine::ExecutionInterrupt>>,
-    ) -> Option<ExecutionGuard> {
+    ) -> Option<ExecutionGuard<M>> {
         // The pause bit is set before visiting slots. The visitor will
         // either see this lease or release this lock before we check it.
         // On first use the directory lock orders publication with that scan.
@@ -223,9 +232,9 @@ impl Domain {
     }
 }
 struct Entry<C: Cpu> {
-    domain: Arc<Domain>,
+    domain: Arc<Domain<C::Access>>,
     jobs: Vec<Box<Job<C>>>,
-    parked: BTreeMap<u32, Arc<Paused>>,
+    parked: BTreeMap<u32, Arc<Paused<C::Access>>>,
     running: usize,
     members: usize,
     publication: Publication,
@@ -240,7 +249,11 @@ impl<C: Cpu> Entry<C> {
     fn quiescent(&self) -> bool {
         Self::all_returned(&self.domain, self.running, &self.parked)
     }
-    fn all_returned(domain: &Domain, running: usize, parked: &BTreeMap<u32, Arc<Paused>>) -> bool {
+    fn all_returned(
+        domain: &Domain<C::Access>,
+        running: usize,
+        parked: &BTreeMap<u32, Arc<Paused<C::Access>>>,
+    ) -> bool {
         let paused = if domain.memory_pause_requested() {
             parked
                 .values()
@@ -293,7 +306,7 @@ pub(crate) struct Checkpoint<C: Cpu> {
     pub layout_only: bool,
     pub source_retry: bool,
     pub jobs: Vec<Box<Job<C>>>,
-    pub peers: Vec<Arc<Paused>>,
+    pub peers: Vec<Arc<Paused<C::Access>>>,
     pub requested: Instant,
     pub quiescent: Instant,
     pub taken: Instant,
@@ -301,14 +314,14 @@ pub(crate) struct Checkpoint<C: Cpu> {
     requesters: BTreeSet<u32>,
 }
 impl<C: Cpu> Checkpoint<C> {
-    pub(crate) fn view_capabilities(&self) -> impl Iterator<Item = (u32, bool)> + '_ {
+    pub(crate) fn access_capabilities(&self) -> impl Iterator<Item = (u32, bool)> + '_ {
         self.jobs
             .iter()
             .map(|j| (j.work.pid, j.work.cpu.shared_raw_memory()))
             .chain(self.peers.iter().map(|p| (p.pid, p.shared_raw)))
     }
 
-    pub(crate) fn view_members(&self) -> Vec<(u32, usize)> {
+    pub(crate) fn access_members(&self) -> Vec<(u32, usize)> {
         self.jobs
             .iter()
             .map(|j| (j.work.pid, j.stats.worker))
@@ -316,12 +329,9 @@ impl<C: Cpu> Checkpoint<C> {
             .collect()
     }
 
-    /// prepare_views preserves input order and private admission only borrows
+    /// attach_tasks preserves input order and private admission only borrows
     /// views in place. Match each original actor once, even in a large mm.
-    pub(crate) fn install_views(
-        &mut self,
-        views: Vec<(u32, usize, Box<trames_memory::parallel::View>)>,
-    ) {
+    pub(crate) fn install_access(&mut self, views: Vec<(u32, usize, Box<C::Access>)>) {
         assert_eq!(views.len(), self.jobs.len() + self.peers.len());
         let mut views = views.into_iter();
         for job in &mut self.jobs {
@@ -338,7 +348,11 @@ impl<C: Cpu> Checkpoint<C> {
 }
 
 impl<C: Cpu> Domains<C> {
-    pub fn barrier_domains(&self, original: u64, scope: crate::barrier::Scope) -> Vec<Arc<Domain>> {
+    pub fn barrier_domains(
+        &self,
+        original: u64,
+        scope: crate::barrier::Scope,
+    ) -> Vec<Arc<Domain<C::Access>>> {
         if matches!(scope, crate::barrier::Scope::Private) {
             return vec![self.entries[&original].domain.clone()];
         }
@@ -524,7 +538,7 @@ impl<C: Cpu> Domains<C> {
         let id = self.tasks[&pid];
         self.entries.get_mut(&id).unwrap()
     }
-    pub fn returned(&mut self, pid: u32) -> Option<Box<trames_memory::parallel::View>> {
+    pub fn returned(&mut self, pid: u32) -> Option<Box<C::Access>> {
         let entry = self.entry(pid);
         entry.running -= 1;
         let paused = entry.parked.get(&pid)?;
@@ -563,8 +577,8 @@ impl<C: Cpu> Domains<C> {
         pid: u32,
         slot: usize,
         shared_raw: bool,
-        view: &mut Option<Box<trames_memory::parallel::View>>,
-    ) -> Option<Arc<Paused>> {
+        view: &mut Option<Box<C::Access>>,
+    ) -> Option<Arc<Paused<C::Access>>> {
         if !self.source_lifecycle {
             return None;
         }
@@ -811,7 +825,7 @@ impl<C: Cpu> Domains<C> {
         checkpoint: Checkpoint<C>,
         resume: bool,
         exits: &mut ExitRequests,
-    ) -> (Vec<Box<Job<C>>>, Vec<Arc<Paused>>) {
+    ) -> Restored<C> {
         let Checkpoint::<C> {
             mut ids,
             jobs,
@@ -961,7 +975,7 @@ mod tests {
             self.0.fetch_add(1, Ordering::Relaxed);
         }
     }
-    fn domain(id: u64) -> Arc<Domain> {
+    fn domain(id: u64) -> Arc<Domain<crate::profile::MemoryAccess<Cpu>>> {
         Arc::new(Domain {
             id,
             membarrier_registered: None,
@@ -1223,7 +1237,7 @@ mod tests {
     }
     #[test]
     fn pause_closes_both_preentry_orders_and_guard_withdraws_the_cpu() {
-        let domain = Arc::new(Domain {
+        let domain = Arc::new(Domain::<trames_memory::TaskMemory> {
             membarrier_registered: None,
             id: 1,
             paused: AtomicBool::new(false),
@@ -1819,16 +1833,16 @@ mod tests {
         let mut checkpoint = domains.take(false).unwrap();
         assert_eq!(checkpoint.peers.len(), 1);
         assert_eq!(
-            checkpoint.view_capabilities().collect::<Vec<_>>(),
+            checkpoint.access_capabilities().collect::<Vec<_>>(),
             [(1, true), (2, false)]
         );
         assert_eq!(checkpoint.ids, BTreeSet::from([original.id]));
         drop(checkpoint.jobs[0].work.memory.take());
-        paused.retire_view();
-        assert!(memory.parallel_views_quiescent());
+        paused.retire_access();
+        assert!(memory.tasks_idle());
         memory.protect(0x1000, PAGE_SIZE, Permissions::R).unwrap();
-        memory.commit_parallel().unwrap();
-        let members = checkpoint.view_members();
+        memory.publish_joined().unwrap();
+        let members = checkpoint.access_members();
         assert_eq!(members, [(1, checkpoint.jobs[0].stats.worker), (2, 1)]);
         let views: Vec<_> = members
             .into_iter()
@@ -1842,7 +1856,7 @@ mod tests {
             .collect();
         let job_view = &*views[0].2 as *const _;
         let peer_view = &*views[1].2 as *const _;
-        checkpoint.install_views(views);
+        checkpoint.install_access(views);
         assert!(core::ptr::eq(
             checkpoint.jobs[0].work.memory.as_deref().unwrap(),
             job_view
@@ -1896,7 +1910,7 @@ mod tests {
                 .pause_memory_worker(1, 0, false, &mut peer.work.memory)
                 .unwrap();
             let checkpoint = domains.take(true).unwrap();
-            paused.retire_view();
+            paused.retire_access();
             paused.prepare(Box::new(memory.parallel_view(&mut registry).unwrap()));
             let mut request = None;
             match reason {
@@ -1970,7 +1984,7 @@ mod tests {
             assert!(!domains.notify_ready());
             assert!(domains.take(false).is_none());
             assert!(paused.wait().is_none());
-            assert!(memory.parallel_views_quiescent());
+            assert!(memory.tasks_idle());
             drop(guard); // CPU completed its ordinary architectural capture
             assert!(domains.returned(1).is_none());
             domains.hold(peer);
@@ -2013,7 +2027,7 @@ mod tests {
         assert_eq!(first.jobs.len(), 1);
         assert_eq!(first.jobs[0].work.pid, 1);
         drop(first.jobs[0].work.memory.take());
-        a.commit_parallel().unwrap();
+        a.publish_joined().unwrap();
         map(&mut a, 0x3000, shared);
         first.jobs[0].work.memory = Some(Box::new(a.parallel_view(&mut registry).unwrap()));
         first.jobs[0].take_checkpoint();
@@ -2076,7 +2090,7 @@ mod tests {
             drop(job.work.memory.take());
             job.take_checkpoint();
         }
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         m.protect(0x2000, PAGE_SIZE, Permissions::R).unwrap();
         let view = m.parallel_view(&mut registry).unwrap();
         let mut views = vec![view.clone(), view];

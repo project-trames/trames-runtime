@@ -23,7 +23,7 @@ use std::{
 use trames_execution::memory::changes::TableRefresh;
 use trames_execution::{GuestAbi, X86_64Abi};
 use trames_memory::HardwareAdmission;
-use trames_memory::{parallel::View, Access, HardwarePageInfo, HardwareRange, HardwareStorage};
+use trames_memory::{Access, HardwarePageInfo, HardwareRange, HardwareStorage, RootRead};
 const PHYSICAL: u64 = 0x000f_ffff_ffff_f000;
 const NX: u64 = 1 << 63;
 const LARGE: u64 = 1 << 7;
@@ -445,7 +445,7 @@ impl<P: TablePage + Send + Sync> SharedTables<P> {
     /// expired history/COW. No bytes are populated, charged or borrowed here.
     pub fn sync_changes<E>(
         &self,
-        memory: &View,
+        memory: &RootRead<'_>,
         refresh: &TableRefresh,
         mut alloc: impl FnMut() -> Result<P, E>,
     ) -> Result<SyncStats, MapError<E>> {
@@ -1095,15 +1095,13 @@ mod tests {
             .map_shared_anonymous(va, PAGE_SIZE, Permissions::RW, false)
             .unwrap();
         memory.prepare_hardware().unwrap();
-        let mut registry = trames_memory::parallel::Registry::default();
-        registry.use_hardware();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
-        let mut admit = || {
-            view.with_mapping_read(|memory| {
+        let view = memory.task_memory().unwrap();
+        let admit = || {
+            view.mm().with_hosted_root(|memory| {
                 // SAFETY: single hardware actor, no live competing byte users.
                 unsafe {
-                    memory.admit_hardware_page(
+                    memory.resolve_hosted(
+                        &view.fault(),
                         va,
                         Access::Write,
                         |bytes| {
@@ -1510,18 +1508,23 @@ mod tests {
         let mut memory = trames_memory::Memory::default();
         memory.map(BLOCK_SIZE, BLOCK_SIZE, Permissions::RW).unwrap();
         memory.prepare_hardware().unwrap();
-        let mut registry = trames_memory::parallel::Registry::default();
-        registry.use_hardware();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+        let view = memory.task_memory().unwrap();
         for i in 0..512u64 {
             let va = BLOCK_SIZE + i * PAGE_SIZE;
             // SAFETY: exclusive hardware-mode fixture, initialized retained RAM,
             // no native walker or concurrent byte actor exists in this test.
-            let (storage, metadata) = unsafe {
-                view.export_hardware_page(va, Access::Read, |_| {
-                    Ok(Ram::new(0x1000_0000 + i * PAGE_SIZE, 4096))
-                })
+            let trames_memory::HardwareAdmission {
+                owner: storage,
+                info: metadata,
+                ..
+            } = unsafe {
+                view.mm().hosted_root().resolve_hosted(
+                    &view.fault(),
+                    va,
+                    Access::Read,
+                    |_| Ok(Ram::new(0x1000_0000 + i * PAGE_SIZE, 4096)),
+                    |_| panic!("anonymous import"),
+                )
             }
             .unwrap();
             tables
@@ -1530,15 +1533,14 @@ mod tests {
                 .unwrap();
         }
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         memory
             .unmap(BLOCK_SIZE + 16 * PAGE_SIZE, 480 * PAGE_SIZE)
             .unwrap();
         memory.prepare_hardware().unwrap();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+        let view = memory.task_memory().unwrap();
         let stats = tables
-            .sync_changes(&view, &TableRefresh::All, || pool.page())
+            .sync_changes(&view.mm().hosted_root(), &TableRefresh::All, || pool.page())
             .unwrap();
         assert_eq!(stats.examined, 32);
         assert_eq!(tables.mapped_pages(), 32);

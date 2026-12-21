@@ -235,7 +235,7 @@ fn descriptor_regions_and_fixed_pins_share_user_budget_and_retain_mapped_aliases
         view.write(0x9000, b"two").unwrap();
         assert_eq!(view.read_array::<3>(0x6000).unwrap(), *b"one");
     }
-    m.commit_parallel().unwrap();
+    m.publish_joined().unwrap();
     assert_eq!(m.read_array::<3>(0x6000).unwrap(), *b"one");
     assert_eq!(m.read_array::<3>(0x9000).unwrap(), *b"two");
     let pages = l

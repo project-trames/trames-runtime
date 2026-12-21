@@ -177,12 +177,159 @@ impl Space {
     }
 }
 
+// Each leaf only names authorized user RAM. The processor accesses one
+// page at a time, with no Rust reference to the user's alias. The assembly
+// handlers recognize only the faulting user-side instructions, never the
+// kernel source or destination. No callback or wait occurs in a fixup.
+unsafe extern "C" {
+    fn trames_get_user(dst: *mut u8, user: u64, len: usize) -> u64;
+    fn trames_put_user(user: u64, src: *const u8, len: usize) -> u64;
+}
+impl Space {
+    // A restartable kernel store must not publish a prefix then park.
+    // Check the real PTEs under one mapping permit. Only an absent leaf or
+    // a write promotion needs the ordinary fault path. A fault may allocate
+    // or yield, so release the table reader before servicing it.
+    fn prepare_store(
+        &self,
+        root: &RootRead<'_>,
+        task: &HardwareFault<'_>,
+        mut at: u64,
+        end: u64,
+    ) -> Result<(), MemoryError> {
+        while at < end {
+            let held = self.tables.read_or_wait().map_err(busy(at))?;
+            let table = Table::root(&held.as_ref().expect("active root").root);
+            let leaves = table.walk(at);
+            // Bound this shared table loan to the current 2 MiB span.
+            let limit = end.min((at | ((1 << 21) - 1)) + 1);
+            if leaves.shift == 12 {
+                while at < limit {
+                    let pte = leaves.slot(at);
+                    // SAFETY: this reader pins the aligned leaf until drop.
+                    if pte.load(Relaxed) == 0 || !unsafe { Tables::writable(pte.as_ptr()) } {
+                        break;
+                    }
+                    at = (at | 4095) + 1;
+                }
+            }
+            drop(held);
+            if at < limit {
+                self.install_fault(root, task, at, Access::Write)?;
+                at = (at | 4095) + 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn transfer_current(
+        &self,
+        task: &HardwareFault<'_>,
+        va: u64,
+        len: usize,
+        access: Access,
+        mut transfer: impl FnMut() -> u64,
+    ) -> Result<bool, MemoryError> {
+        if len == 0 {
+            return Ok(true);
+        }
+        if va >= arch::USER_END || len as u64 > arch::USER_END - va {
+            return Err(MemoryError::InvalidRange);
+        }
+        // Dispatch came from task.mm().state. Only the local CPU's
+        // registration distinguishes this root from a remote address space.
+        if !self.users.current(session::trames_guest_cpu()) {
+            return Ok(false);
+        }
+        #[cfg(session_write_probe)]
+        let copied = || {
+            let stats = &session::local().translations;
+            let bytes = if access == Access::Write {
+                &stats.to_user
+            } else {
+                &stats.from_user
+            };
+            bytes.fetch_add(len, Relaxed);
+        };
+        if access == Access::Write && len > 4096 - (va as usize & 4095) {
+            // A partial store cannot be replayed after a provider wait.
+            let root = task.mm().read_root().map_err(|wait| wait.fault(va))?;
+            self.prepare_store(&root, task, va, va + len as u64)?;
+            if transfer() == 0 {
+                return Err(MemoryError::Permission {
+                    address: va,
+                    access,
+                });
+            }
+        } else if transfer() == 0 {
+            // A live CPU pins the translation through shootdown. Take the
+            // mapping reader only after the CPU reports a real fault.
+            let root = task.mm().read_root().map_err(|wait| wait.fault(va))?;
+            self.install_fault(&root, task, va, access)?;
+            if transfer() == 0 {
+                return Err(MemoryError::Permission {
+                    address: va,
+                    access,
+                });
+            }
+        }
+        #[cfg(session_write_probe)]
+        copied();
+        Ok(true)
+    }
+}
 impl ExecutionState for Space {
+    fn read_current(
+        &self,
+        task: &HardwareFault<'_>,
+        address: u64,
+        bytes: &mut [u8],
+    ) -> Result<bool, MemoryError> {
+        let mut at = address;
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let n = rest.len().min(4096 - (at as usize & 4095));
+            let (part, next) = rest.split_at_mut(n);
+            if !self.transfer_current(task, at, n, Access::Read, || {
+                // SAFETY: only the bounded user operand can fault. The
+                // destination is a kernel slice live through this call.
+                unsafe { trames_get_user(part.as_mut_ptr(), at, n) }
+            })? {
+                return Ok(false);
+            }
+            rest = next;
+            at += n as u64;
+        }
+        Ok(true)
+    }
+    fn write_current(
+        &self,
+        task: &HardwareFault<'_>,
+        address: u64,
+        bytes: &[u8],
+    ) -> Result<bool, MemoryError> {
+        self.transfer_current(task, address, bytes.len(), Access::Write, || {
+            // Keep each faultable operand within one translation even
+            // if the beginning of the user's buffer is unaligned.
+            let mut at = address;
+            let mut remaining = bytes;
+            while !remaining.is_empty() {
+                let n = remaining.len().min(4096 - (at as usize & 4095));
+                // SAFETY: as above, with a read-only kernel source.
+                if unsafe { trames_put_user(at, remaining.as_ptr(), n) } == 0 {
+                    return 0;
+                }
+                remaining = &remaining[n..];
+                at += n as u64;
+            }
+            1
+        })
+    }
     fn concurrent_mappings(&self) -> bool {
         true
     }
     fn sole_hardware_user(&self) -> bool {
-        !self.users.any_except(Some(session::trames_guest_cpu()))
+        !self.users.revoke_parked(Some(session::trames_guest_cpu()))
     }
 
     fn invalidate_mappings(&self, ranges: &[Range<u64>]) -> Result<MappingWithdrawal, MemoryError> {
@@ -200,7 +347,7 @@ impl ExecutionState for Space {
             tables.writes.remove_range(range.clone());
         }
         let mut retired = Vec::new();
-        let defer = !arch::BROADCAST_REVOKE && self.users.any_except(None);
+        let defer = !arch::BROADCAST_REVOKE && self.users.revoke_parked(None);
         let removed = tables.remove(ranges, defer.then_some(&mut retired));
         if !defer {
             return Ok(0.into());
@@ -490,7 +637,7 @@ impl Drop for Active {
             assert!(core::mem::replace(&mut w.active[cpu], false));
             w.count -= 1;
         });
-        self.space.users.leave(cpu);
+        self.space.users.park(cpu);
     }
 }
 
@@ -510,6 +657,20 @@ impl Active {
             .execution_state::<Space>()
             .ok_or(MemoryError::InvalidRange)?;
         let cpu = session::trames_guest_cpu();
+        // The original task reference protects this mm against joined
+        // replacement. The per-CPU CAS excludes live withdrawal without
+        // acquiring a shared installation reader or examining page tables.
+        // Dormant registrations can outlive a switch to another root.
+        // Never announce this CPU as a live user of that old translation.
+        if resident.installed(&space) && space.users.resume(cpu) {
+            if resident.resume(&space, mm) {
+                #[cfg(session_write_probe)]
+                session::local().translations.resumes.fetch_add(1, Relaxed);
+                Self::running(mm, &space, resident, cpu);
+                return Ok(Self { space, cpu });
+            }
+            space.users.leave(cpu);
+        }
         let result = {
             let read = mm.read_root().map_err(|wait| wait.fault(pc))?;
             Self::admit(&read, &space, pc, resident, cpu)
@@ -535,6 +696,13 @@ impl Active {
             session::local().translations.indexes.fetch_add(1, Relaxed);
             Self::install_tables(read, pc, space, resident)?;
         }
+        space.users.enter(cpu);
+        Self::running(read.mm(), space, resident, cpu);
+        Ok(())
+    }
+    fn running(mm: &Mm, space: &Space, resident: &Resident, cpu: usize) {
+        #[cfg(not(session_write_probe))]
+        let _ = (space, cpu);
         let pin = resident.pin();
         #[cfg(session_write_probe)]
         {
@@ -556,9 +724,7 @@ impl Active {
         if arch::HARDWARE_DIRTY && !pin.pending.load(Relaxed) {
             pin.pending.store(true, Relaxed);
         }
-        read.mm().mark_private_writes();
-        space.users.enter(cpu);
-        Ok(())
+        mm.mark_private_writes();
     }
 
     fn install_tables(

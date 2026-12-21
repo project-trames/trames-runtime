@@ -1091,7 +1091,7 @@ mod tests {
                     } else {
                         vec![(1, 0)]
                     };
-                    for (id, _, view) in k.prepare_parallel_views(&members).unwrap() {
+                    for (id, _, view) in k.attach_cohort(&members).unwrap() {
                         epoch.add(k.capture_worker(
                             id,
                             view,

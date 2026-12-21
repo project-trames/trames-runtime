@@ -2,28 +2,38 @@
 //! CPU/native views between quiescent kernel checkpoints. Scoped page guards
 //! stay on workers; mapping preparation shares original backing identities.
 //! Mutable byte cells have an audited region-guard Sync boundary in page.rs.
+#[cfg(any(feature = "software-execution", test))]
 mod access;
+#[cfg(any(feature = "software-execution", test))]
 pub(super) mod anonymous;
+#[cfg(any(feature = "software-execution", test))]
 mod commit;
 mod edit;
+#[cfg(any(feature = "software-execution", test))]
 use commit::prepare_frame;
-pub use edit::{MappingRead, Remap};
+pub use edit::Remap;
 #[cfg(test)]
 mod exclusive;
+#[cfg(any(feature = "software-execution", test))]
 mod hardware;
-use crate::hardware::HardwareActors;
+#[cfg(any(feature = "software-execution", test))]
 use crate::HardwareAdmission;
 #[cfg(test)]
 mod layout_tests;
+#[cfg(any(feature = "software-execution", test))]
 mod mapping;
+#[cfg(any(feature = "software-execution", test))]
 mod native;
 #[cfg(feature = "native-code")]
 mod native_shared;
+#[cfg(any(feature = "software-execution", test))]
 mod observation;
+#[cfg(any(feature = "software-execution", test))]
 mod operands;
 pub(super) mod page;
 #[cfg(test)]
 mod readonly;
+#[cfg(any(feature = "software-execution", test))]
 mod registry;
 #[cfg(test)]
 mod retirement;
@@ -31,18 +41,25 @@ mod retirement;
 mod scalar_tests;
 #[cfg(test)]
 mod sharing;
+#[cfg(any(feature = "software-execution", test))]
 mod snapshot;
+#[cfg(any(feature = "software-execution", test))]
 mod translation;
+#[cfg(any(feature = "software-execution", test))]
 use translation::Entry as Translation;
+#[cfg(any(feature = "software-execution", test))]
 mod raw_access;
+#[cfg(any(feature = "software-execution", test))]
 mod read_pointer;
 use super::*;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
+#[cfg(any(feature = "software-execution", test))]
+use alloc::sync::Weak;
 
 #[derive(Default)]
+#[cfg(any(feature = "software-execution", test))]
 pub struct Registry {
-    hardware: bool,
-    hardware_cow: bool,
+    fastmem: bool,
     shared: registry::SharedPages,
     code_epoch: Arc<AtomicU64>,
     pub metrics: Metrics,
@@ -98,6 +115,7 @@ impl Metrics {
 // A slot fork borrows the original charge's one first-store decision.
 // A sparse fork uses the resident's existing withdrawal protocol.
 #[derive(Default)]
+#[cfg(any(feature = "software-execution", test))]
 enum Loaded {
     #[default]
     None,
@@ -106,6 +124,7 @@ enum Loaded {
     Fork(Arc<SharedPage>, Arc<crate::residency::Resolution>),
     Sparse(Arc<SharedPage>, crate::residency::Resolution),
 }
+#[cfg(any(feature = "software-execution", test))]
 impl Loaded {
     fn original(&self) -> Option<&Arc<SharedPage>> {
         match self {
@@ -127,15 +146,8 @@ impl Loaded {
             _ => None,
         }
     }
-    fn publish_original(&self, bytes: &Arc<SharedPage>) {
-        let slot = match self {
-            Self::Fork(_, slot) => &**slot,
-            Self::Sparse(_, slot) => slot,
-            _ => unreachable!(),
-        };
-        slot.get_or_publish(|| bytes.clone());
-    }
 }
+#[cfg(any(feature = "software-execution", test))]
 pub(super) struct ConcurrentPage {
     identity: u64,
     constant: Option<Arc<PageBytes>>,
@@ -145,6 +157,7 @@ pub(super) struct ConcurrentPage {
     executable: core::sync::atomic::AtomicBool,
     code_epoch: Arc<AtomicU64>,
 }
+#[cfg(any(feature = "software-execution", test))]
 impl Drop for ConcurrentPage {
     fn drop(&mut self) {
         if *self.executable.get_mut() {
@@ -156,6 +169,7 @@ impl Drop for ConcurrentPage {
         }
     }
 }
+#[cfg(any(feature = "software-execution", test))]
 impl ConcurrentPage {
     fn observe_code(&self) {
         if !self.executable.swap(true, Ordering::Relaxed) {
@@ -381,12 +395,14 @@ impl ConcurrentPage {
 // COW owners. A shared alias names the actual provider without keeping it
 // mapped after withdrawal. Only a shared provider can reject a VMA write.
 #[derive(Clone)]
+#[cfg(any(feature = "software-execution", test))]
 enum WriteTarget {
     Private,
     Fork(Weak<PageBytes>),
     Shared(Weak<dyn PageBacking>),
     Denied(MemoryError),
 }
+#[cfg(any(feature = "software-execution", test))]
 impl WriteTarget {
     fn fork(&self) -> Option<&Weak<PageBytes>> {
         match self {
@@ -408,6 +424,7 @@ impl WriteTarget {
 // Keep actual access facts in the first cache line, independently of Rust's
 // default field reordering. No extra alignment/padding allocation is required.
 #[repr(C)]
+#[cfg(any(feature = "software-execution", test))]
 pub(super) struct Frame {
     pub(super) bytes: Arc<ConcurrentPage>,
     pub(super) charge: Arc<Charge>,
@@ -433,6 +450,7 @@ pub(super) struct Frame {
     lazy_cpu: trames_shared::Published<Option<mmu::LazyPage>>,
 }
 
+#[cfg(any(feature = "software-execution", test))]
 impl Frame {
     // The original page already owns ordinary anonymous and resident
     // shared bytes. Retain only a split or temporary write buffer which
@@ -560,12 +578,13 @@ impl Frame {
         );
     }
 }
-fn shared_futex_page_key(page: &Page) -> Option<(u64, u64)> {
+pub(crate) fn shared_futex_page_key(page: &Page) -> Option<(u64, u64)> {
     page.backing
         .as_ref()
         .filter(|b| b.shared)
-        .and_then(|b| b.object.parallel_key())
+        .and_then(|b| b.object.futex_key())
 }
+#[cfg(any(feature = "software-execution", test))]
 fn direct_matches(page: &Page, frame: &Frame) -> bool {
     let backing = page
         .backing
@@ -594,13 +613,14 @@ fn direct_matches(page: &Page, frame: &Frame) -> bool {
         .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
 }
 
+#[cfg(any(feature = "software-execution", test))]
 use trames_execution::memory::dirty::DirtyPages;
 
+#[cfg(any(feature = "software-execution", test))]
 pub(super) struct Snapshot {
     va_limit: u64,
     pub(super) anonymous: anonymous::Anonymous,
     interpreter: Option<Box<operands::Interpreter>>,
-    hardware_cow: bool,
     dynamic_code: bool,
     dynamic_code_pages: usize,
     external_code: bool,
@@ -616,15 +636,17 @@ pub(super) struct Snapshot {
     // Last field: retire the generation after all its cached capabilities.
     users: Generation,
 }
+#[cfg(any(feature = "software-execution", test))]
 pub(super) struct SnapshotCache {
     pub(super) snapshot: Arc<Snapshot>,
     source_revision: u64,
     source_fork_epoch: u64,
     source_backing_revision: u64,
 }
+#[cfg(any(feature = "software-execution", test))]
 impl SnapshotCache {
-    pub(super) fn hardware(&self) -> bool {
-        self.snapshot.hardware()
+    pub(super) fn fastmem(&self) -> bool {
+        self.snapshot.fastmem()
     }
     pub(super) fn instruction_epoch(&self) -> Option<&AtomicU64> {
         self.snapshot
@@ -636,8 +658,8 @@ impl SnapshotCache {
     pub(super) fn anonymous_frame_cached(&self, address: u64) -> bool {
         self.snapshot.anonymous.cached(address).is_some()
     }
-    pub(super) fn shrink_joined_hardware_cache(&mut self) {
-        if let Some(snapshot) = Arc::get_mut(&mut self.snapshot).filter(|s| s.hardware()) {
+    pub(super) fn shrink_fastmem_cache(&mut self) {
+        if let Some(snapshot) = Arc::get_mut(&mut self.snapshot).filter(|s| s.fastmem()) {
             debug_assert!(!snapshot.dirty_pages.pending());
             snapshot.invalidate_tlb_epoch();
             snapshot.anonymous.shrink_hardware_cache();
@@ -653,6 +675,7 @@ impl SnapshotCache {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
+#[cfg(any(feature = "software-execution", test))]
 enum PrivateMode {
     Guarded = 0,
     Exclusive = 1,
@@ -662,6 +685,7 @@ enum PrivateMode {
 /// A previously checked worker page, read through its original residency and
 /// byte-ownership rules. This is metadata, never a borrowed guest byte pointer.
 #[derive(Clone, Copy, Debug)]
+#[cfg(any(feature = "software-execution", test))]
 pub struct InterpreterRead {
     frame: core::ptr::NonNull<Frame>,
     mode: PrivateMode,
@@ -669,11 +693,13 @@ pub struct InterpreterRead {
     direct_read: Option<core::ptr::NonNull<ReadLease>>,
 }
 #[derive(Default)]
+#[cfg(any(feature = "software-execution", test))]
 struct ReadLease {
     // Worker-local, initialized only after the zero has materialized. None is a
     // permanent opaque/hardware decline, not an empty logical zero pointer.
     reader: core::cell::OnceCell<Option<Arc<page::ReadDescriptor>>>,
 }
+#[cfg(any(feature = "software-execution", test))]
 impl ReadLease {
     fn pointer(&self, storage: &page::MutablePage) -> Option<*const u8> {
         self.reader
@@ -682,20 +708,23 @@ impl ReadLease {
             .pointer()
     }
 }
-/// The original mm's all-generation View lifetime and optional idle waiters.
+/// The original mm's task lifetime and optional idle waiters.
 /// The readiness object is allocated only when a real retirement must wait.
 #[derive(Default)]
 pub(super) struct Users {
+    #[cfg(any(feature = "software-execution", test))]
     generations: core::sync::atomic::AtomicUsize,
-    count: core::sync::atomic::AtomicUsize,
-    idle: trames_shared::Published<Arc<trames_shared::Readiness>>,
+    pub(super) count: core::sync::atomic::AtomicUsize,
+    pub(super) idle: trames_shared::Published<Arc<trames_shared::Readiness>>,
 }
 /// One token per immutable execution generation, not per task. A live
 /// edit holds the current snapshot and the original Memory exclusively.
 /// Older snapshots can disappear concurrently, but a new one cannot
 /// appear until the original Memory is released. Two independent View
 /// counters could spuriously compare equal during a concurrent drop.
+#[cfg(any(feature = "software-execution", test))]
 struct Generation(Arc<Users>);
+#[cfg(any(feature = "software-execution", test))]
 impl Generation {
     fn new(users: &Arc<Users>) -> Self {
         users.generations.fetch_add(1, Ordering::Relaxed);
@@ -705,12 +734,14 @@ impl Generation {
         self.0.generations.load(Ordering::Acquire) == 1
     }
 }
+#[cfg(any(feature = "software-execution", test))]
 impl core::ops::Deref for Generation {
     type Target = Users;
     fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
+#[cfg(any(feature = "software-execution", test))]
 impl Drop for Generation {
     fn drop(&mut self) {
         self.0.generations.fetch_sub(1, Ordering::Release);
@@ -720,6 +751,7 @@ impl Drop for Generation {
 // caller crosses a mutable boundary. Metadata borrows can coexist across
 // revisions at the same address, so retain those by allocation identity.
 #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[cfg(any(feature = "software-execution", test))]
 enum Pin {
     Anonymous(u64),
     Metadata(usize),
@@ -730,13 +762,13 @@ enum Pin {
 // Place the snapshot, operand base and access modes together. Hardware
 // mapping tokens are never needed for a software operand hit.
 #[repr(C)]
+#[cfg(any(feature = "software-execution", test))]
 pub struct View {
     snapshot: Arc<Snapshot>,
     operands: Option<translation::ActiveOperands>,
     mm: Option<Arc<Mm>>,
     private_mode: PrivateMode,
-    hardware_mode: bool,
-    hardware_actors: HardwareActors,
+    fastmem: bool,
     raw_enabled: bool,
     stack_limits: Option<Arc<regions::MemoryPolicy>>,
     nodes: vma_policy::NodePolicies,
@@ -747,6 +779,7 @@ pub struct View {
 }
 /// Clone a worker-local view over the same frozen address space, with its own
 /// translation cells. This is a shared-VM view, not a process fork.
+#[cfg(any(feature = "software-execution", test))]
 impl Clone for View {
     fn clone(&self) -> Self {
         let mut view = Self::from_mapping(
@@ -757,10 +790,11 @@ impl Clone for View {
             self.operands.is_some(),
         );
         view.stack_limits.clone_from(&self.stack_limits);
-        view.hardware_mode = self.hardware_mode;
+        view.fastmem = self.fastmem;
         view
     }
 }
+#[cfg(any(feature = "software-execution", test))]
 impl Drop for View {
     fn drop(&mut self) {
         self.retire_raw_writes();
@@ -776,6 +810,7 @@ impl Drop for View {
         }
     }
 }
+#[cfg(any(feature = "software-execution", test))]
 impl View {
     pub fn mm(&self) -> &Mm {
         self.mm.as_deref().expect("live mm")
@@ -796,7 +831,7 @@ impl View {
         nodes: vma_policy::NodePolicies,
     ) -> Self {
         // The backing format alone does not grant CPU execution rights.
-        let software = !snapshot.hardware();
+        let software = !snapshot.fastmem();
         Self::from_mapping(mm, snapshot, publication, nodes, software)
     }
     fn from_mapping(
@@ -815,9 +850,8 @@ impl View {
             nodes,
             publication,
             private_mode: PrivateMode::Guarded,
-            hardware_mode: false,
+            fastmem: false,
             operands,
-            hardware_actors: HardwareActors::Unverified,
             raw_enabled: false,
             scoped_frames: Default::default(),
         }
@@ -834,33 +868,6 @@ impl View {
     }
     pub fn layout_requested(&self) -> bool {
         self.publication.as_ref().is_some_and(|p| p.pending())
-    }
-    /// A complete hardware cohort may restore write access to the same
-    /// physical page. Replacing the page still requires exclusive custody.
-    ///
-    /// # Safety
-    /// All original mm owners must be stopped and admitted together. Do
-    /// not fork, clone views or access the original mm until the cohort
-    /// rejoins. Views from earlier generations disqualify this admission.
-    pub unsafe fn admit_hardware_epoch(views: &mut [&mut Self]) {
-        let Some(first) = views.first() else { return };
-        if !first.hardware_mode || !first.snapshot.hardware_cow {
-            return;
-        }
-        let actors = if first.snapshot.users.count.load(Ordering::Acquire) != views.len()
-            || views
-                .iter()
-                .any(|v| !v.hardware_mode || !Arc::ptr_eq(&v.snapshot, &first.snapshot))
-        {
-            HardwareActors::Unverified
-        } else if views.len() == 1 {
-            HardwareActors::One
-        } else {
-            HardwareActors::Multiple
-        };
-        for view in views {
-            view.hardware_actors = actors;
-        }
     }
     /// Admit the private-page fast path for one joined runtime epoch.
     /// Returns false if any other View of this VM survives, across generations.
@@ -880,7 +887,7 @@ impl View {
             operands.loans.scope = None;
         }
         self.private_mode = PrivateMode::Guarded;
-        if self.operands.is_none() || self.hardware_mode {
+        if self.operands.is_none() || self.fastmem {
             return false;
         }
         if self.snapshot.users.count.load(Ordering::Acquire) != 1 {
@@ -930,9 +937,7 @@ impl View {
         let Some(first) = views.first() else {
             return false;
         };
-        if views
-            .iter()
-            .any(|v| v.operands.is_none() || v.hardware_mode)
+        if views.iter().any(|v| v.operands.is_none() || v.fastmem)
             || first.snapshot.users.count.load(Ordering::Acquire) != views.len()
             || views
                 .iter()
@@ -1028,81 +1033,19 @@ impl View {
     }
 }
 
+#[cfg(any(feature = "software-execution", test))]
 impl Registry {
-    pub fn use_hardware(&mut self) {
-        self.hardware = true;
-    }
-    /// The backend supports local fork faults and synchronous withdrawal
-    /// of inactive roots. All other backends keep their existing admission.
-    pub fn use_hardware_cow(&mut self) {
-        self.use_hardware();
-        self.hardware_cow = true;
+    pub fn use_fastmem(&mut self) {
+        self.fastmem = true;
     }
 }
-impl Memory {
-    /// Cold filesystem-layout ownership only. This walks mapped provider
-    /// metadata, never guest bytes or an ordinary CPU/data path.
-    pub fn uses_backing_domains(&self, domains: &alloc::collections::BTreeSet<u64>) -> bool {
-        if domains.is_empty() {
-            return false;
-        }
-        if let Some(shared) = self.owner.shared() {
-            return shared.borrow().uses_backing_domains(domains);
-        }
-        self.owner.frames.iter().flatten().any(|page| {
-            page.backing.as_ref().is_some_and(|backing| {
-                backing
-                    .object
-                    .parallel_change_domain()
-                    .is_some_and(|(id, _)| domains.contains(&id))
-                    || backing
-                        .object
-                        .parallel_metadata_domain()
-                        .is_some_and(|(id, _)| domains.contains(&id))
-            })
-        })
-    }
-    pub fn prepare_hardware(&mut self) -> Result<(), MemoryError> {
-        if let Some(shared) = self.owner.shared() {
-            return shared.borrow_mut().prepare_hardware();
-        }
-        // Pins retain the original SharedPage, never a cached byte pointer.
-        // Its complete region guard serializes cold storage transfer, and each
-        // later pin access enters the existing HardwareStorage borrow gate.
-        if !self.parallel_views_quiescent() {
-            return Err(MemoryError::BackingIo(95));
-        }
-        if self.owner.parallel_cache.is_none() && !self.owner.pages.is_empty() {
-            self.write_set().ok_or(MemoryError::BackingIo(11))?;
-        }
-        // The original address space can prepare and reconcile an
-        // installed hardware root without any execution projection.
-        self.prepare_mappings();
-        // No live views. Discard any software projection inherited from a
-        // standalone embedding before canonical storage can move to RAM.
-        self.owner.mmu = None;
-        if let Some(cache) = &mut self.owner.parallel_cache {
-            if let Some(snapshot) = Arc::get_mut(&mut cache.snapshot) {
-                // No live View: retire derived canonical read addresses before
-                // Heap -> Hardware can free their allocation. Keep spare table
-                // allocations; the next borrower clears their old-generation rows.
-                snapshot.invalidate_tlb_epoch();
-            } else if let Some(translations) = cache.snapshot.translations.get() {
-                // A retained non-View snapshot may still own metadata. At this
-                // quiescent boundary no worker can return another stale table.
-                drop(translations.tlbs.replace(Vec::new()));
-            }
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests;
 
 // Cold manual-benchmark controls. These change only this View's derived cache;
 // no production field, branch or per-access instrumentation is added.
 #[cfg(feature = "bench-internals")]
+#[cfg(any(feature = "software-execution", test))]
 impl View {
     pub fn benchmark_disable_cached_alias(&mut self, address: u64) -> Result<usize, MemoryError> {
         let base = address & !(PAGE_SIZE - 1);

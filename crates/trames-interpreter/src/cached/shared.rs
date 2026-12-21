@@ -377,14 +377,14 @@ mod tests {
         let physical = a.instruction_sharing_identity(base).unwrap();
         drop(a);
         drop(b);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         memory.protect(base, PAGE_SIZE, Permissions::RW).unwrap();
         let mut writer = memory.parallel_view(&mut registry).unwrap();
         writer
             .write_array(base + 3072, 0xd4000001u32.to_le_bytes())
             .unwrap();
         drop(writer);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         memory.protect(base, PAGE_SIZE, Permissions::RX).unwrap();
         let mut reader = memory.parallel_view(&mut registry).unwrap();
         assert_ne!(reader.instruction_sharing_identity(base), Some(physical));

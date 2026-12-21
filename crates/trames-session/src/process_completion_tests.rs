@@ -531,7 +531,7 @@ fn closing_preserves_an_accepted_cpu_trap_without_executing_it_on_the_waiting_ho
     let control = Arc::new(Control::new(10000));
     let epoch = crate::run_queue::Epoch::with_events(control.clone(), k.workers.events(), true);
     epoch.bind_lifecycle(lifecycle::Lifecycle::capture(&k));
-    let (_, _, view) = k.prepare_parallel_views(&[(1, 0)]).unwrap().pop().unwrap();
+    let (_, _, view) = k.attach_cohort(&[(1, 0)]).unwrap().pop().unwrap();
     epoch.add(k.capture_worker(
         1,
         view,
@@ -577,7 +577,7 @@ fn source_backend_fault_closes_without_returning_to_generic_dispatch() {
     let control = Arc::new(Control::new(10000));
     let epoch = crate::run_queue::Epoch::with_events(control.clone(), k.workers.events(), true);
     epoch.bind_lifecycle(lifecycle::Lifecycle::capture(&k));
-    let (_, _, view) = k.prepare_parallel_views(&[(1, 0)]).unwrap().pop().unwrap();
+    let (_, _, view) = k.attach_cohort(&[(1, 0)]).unwrap().pop().unwrap();
     epoch.add(k.capture_worker(
         1,
         view,
@@ -643,7 +643,7 @@ fn reserved_budget_waits_for_actual_source_cpu_quiescence_and_refunds_unused_cre
     let control = Arc::new(Control::with_budget(10, true));
     let epoch = crate::run_queue::Epoch::with_events(control.clone(), k.workers.events(), true);
     epoch.bind_lifecycle(lifecycle::Lifecycle::capture(&k));
-    for (pid, _, view) in k.prepare_parallel_views(&[(1, 0), (2, 0)]).unwrap() {
+    for (pid, _, view) in k.attach_cohort(&[(1, 0), (2, 0)]).unwrap() {
         epoch.add(k.capture_worker(
             pid,
             view,

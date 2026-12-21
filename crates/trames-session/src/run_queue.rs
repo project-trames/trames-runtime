@@ -35,6 +35,7 @@ type QueueLock<C> = ControlLock<Queues<C>>;
 type QueueGuard<'a, C> = Guard<'a, Queues<C>>;
 use trames_shared::time::Instant;
 use trames_shared::{queue::Gate, Published};
+use trames_memory::TaskAccess as _;
 mod accepted;
 pub(super) use accepted::{ChildWait, SignalWait};
 mod control;
@@ -465,7 +466,7 @@ pub(super) struct Job<C: Cpu> {
     pub uring: Option<trames_linux::UringBackground>,
     pub hardware_wait: Option<Arc<trames_memory::HardwareWait>>,
     pub gpu_pending: Option<crate::gpu::Pending>,
-    pub domain: Option<Arc<Domain>>,
+    pub domain: Option<Arc<Domain<C::Access>>>,
     scope: Scope,
     parked_interest: trames_kernel::parked::Interest,
     pub maintenance_scope: bool,
@@ -5257,7 +5258,7 @@ mod tests {
         for j in &mut checkpoint.jobs {
             drop(j.work.memory.take());
         }
-        assert!(memory.parallel_views_quiescent());
+        assert!(memory.tasks_idle());
         let fresh1 = memory.parallel_view(&mut registry).unwrap();
         let fresh2 = fresh1.clone();
         let mut views = vec![fresh1, fresh2];

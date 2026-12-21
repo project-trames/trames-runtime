@@ -134,7 +134,7 @@ impl ActiveOperands {
         // anonymous frame until it has also entered the mm read side.
         let translations = snapshot.translations.get_or_publish(Default::default);
         let actor = translations.mapping.register(&translations.tlb_epoch);
-        let mut rows = translations.take_operands(actor.epoch(), snapshot.hardware());
+        let mut rows = translations.take_operands(actor.epoch(), snapshot.fastmem());
         rows.loans.epoch = actor.epoch();
         Self { actor, rows }
     }
@@ -370,7 +370,7 @@ impl View {
         debug_assert!(operands.loans.raw_writes.get_mut().is_empty());
         operands.loans.scope = None;
         operands.loans.read_leases.get_mut().clear();
-        if self.hardware_mode {
+        if self.fastmem {
             operands.clear();
         }
         let translations = self.snapshot.translations();
@@ -493,7 +493,7 @@ mod tests {
         let mut view = memory.parallel_view(&mut registry).unwrap();
         view.write_array(base, [0x73; 8]).unwrap();
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         let view = memory.parallel_view(&mut registry).unwrap();
         view.read_array::<8>(base).unwrap();
         let snapshot = Arc::as_ptr(&view.snapshot) as usize;
@@ -525,7 +525,7 @@ mod tests {
         let mut view = memory.parallel_view(&mut registry).unwrap();
         view.write_array(base, [0x91; 8]).unwrap();
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         let view = memory.parallel_view(&mut registry).unwrap();
         view.read_array::<8>(base).unwrap();
         let epoch = view.operands().loans.epoch;
@@ -541,19 +541,14 @@ mod tests {
     }
     #[test]
     fn hardware_access_never_checks_out_or_recycles_operand_tables() {
-        for cow in [false, true] {
-            let (mut memory, mut registry, base) = source();
-            memory.prepare_hardware().unwrap();
-            if cow {
-                registry.use_hardware_cow();
-            } else {
-                registry.use_hardware();
-            }
-            let mut first = memory.parallel_view(&mut registry).unwrap();
-            first.enable_hardware();
+        for actor in [0, 1] {
+            let (mut memory, registry, base) = source();
+            let mut first = memory.task_memory().unwrap();
             let mut second = first.clone();
-            let snapshot = first.snapshot.clone();
-            assert!(first.operands.is_none() && second.operands.is_none());
+            if actor == 1 {
+                core::mem::swap(&mut first, &mut second);
+            }
+            assert!(!memory.has_software_translations());
             let cross = base + PAGE_SIZE - 2;
             first.write_array(base, [0xa5; 8]).unwrap();
             assert_eq!(second.read_array::<8>(base), Ok([0xa5; 8]));
@@ -561,11 +556,9 @@ mod tests {
             second.write_array(cross, [0x31; 4]).unwrap();
             assert_eq!(first.read_array::<4>(cross), Ok([0x31; 4]));
             drop((first, second));
-            assert!(snapshot.translations.get().is_none());
-            assert!(snapshot.interpreter.is_none());
             assert!(!registry.shared.has_interpreter_pool());
-            drop(snapshot);
-            memory.commit_parallel().unwrap();
+            assert!(!memory.has_software_translations());
+            memory.publish_joined().unwrap();
             assert_eq!(memory.read_array::<4>(cross), Ok([0x31; 4]));
         }
     }
@@ -573,62 +566,55 @@ mod tests {
     fn physical_actors_choose_operand_translation_independently() {
         let (mut memory, mut registry, base) = source();
         memory.prepare_hardware().unwrap();
-        registry.use_hardware();
+        registry.use_fastmem();
         let mut jit = memory.parallel_view(&mut registry).unwrap();
-        assert!(!jit.hardware_mode && jit.operands.is_none());
+        assert!(!jit.fastmem && jit.operands.is_none());
         assert!(jit.snapshot.translations.get().is_none());
         jit.enable_fastmem();
         assert!(jit.snapshot.translations.get().is_some());
         assert!(jit.snapshot.interpreter.is_none());
         assert!(!registry.shared.has_interpreter_pool());
-        let mut cpu = jit.clone();
-        assert!(cpu.operands.is_some());
-        cpu.enable_hardware();
-        assert!(cpu.operands.is_none());
-        jit.write_array(base, [31u8; 8]).unwrap();
-        assert_eq!(cpu.read_array::<8>(base), Ok([31; 8]));
-        let snapshot = cpu.snapshot.clone();
-        drop(jit);
-        assert_eq!(snapshot.translations().tlbs.with(|spare| spare.len()), 1);
-        let mut peer = memory.parallel_view(&mut registry).unwrap();
-        peer.enable_hardware();
-        assert!(peer.operands.is_none());
-        assert_eq!(snapshot.translations().tlbs.with(|spare| spare.len()), 1);
-        peer.enable_fastmem();
-        assert_eq!(snapshot.translations().tlbs.with(|spare| spare.len()), 0);
-        assert_eq!(peer.operands().entry(base).get().tag, 0);
-        cpu.write_array(base, [42u8; 8]).unwrap();
+        let peer = jit.clone();
+        assert!(peer.operands.is_some());
+        drop((jit, peer));
+        memory.publish_joined().unwrap();
+        let mut cpu = memory.task_memory().unwrap();
+        let peer = cpu.clone();
+        assert!(!memory.has_software_translations());
+        cpu.write_array(base, [42; 8]).unwrap();
         assert_eq!(peer.read_array::<8>(base), Ok([42; 8]));
     }
     #[test]
     fn physical_scalar_crossing_a_protected_page_cannot_write_a_prefix() {
-        let (mut memory, mut registry, base) = source();
+        let (mut memory, _, base) = source();
         memory
             .protect(base + PAGE_SIZE, PAGE_SIZE, Permissions::R)
             .unwrap();
         memory.prepare_hardware().unwrap();
-        registry.use_hardware();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+        let mut view = memory.task_memory().unwrap();
         let start = base + PAGE_SIZE - 2;
         view.write_array(start, [1, 2]).unwrap();
         assert!(matches!(view.write_array(start, [3; 4]),
             Err(MemoryError::Permission { address, access: Access::Write })
                 if address == base + PAGE_SIZE));
         assert_eq!(view.read_array::<4>(start), Ok([1, 2, 0, 0]));
-        assert!(view.operands.is_none());
+        assert!(!memory.has_software_translations());
     }
     #[test]
-    fn hardware_mode_transitions_erase_software_alias_rows() {
+    fn fastmem_transitions_erase_software_alias_rows() {
         let (mut memory, mut registry, base) = source();
         let mut view = memory.parallel_view(&mut registry).unwrap();
         view.read_array::<8>(base).unwrap();
         assert_ne!(view.operands().entry(base).get().tag, 0);
-        view.enable_hardware();
-        assert!(view.operands.is_none());
+        view.enable_fastmem();
+        assert_eq!(view.operands().entry(base).get().tag, 0);
         let peer = view.clone();
-        assert!(peer.hardware_mode && peer.operands.is_none());
+        assert!(peer.fastmem && peer.operands.is_some());
         assert_eq!(view.read_array::<8>(base), Ok([0; 8]));
+        drop((view, peer));
+        let task = memory.task_memory().unwrap();
+        assert!(!memory.has_software_translations());
+        assert_eq!(task.read_array::<8>(base), Ok([0; 8]));
     }
     #[test]
     fn concurrent_first_touch_keeps_one_insert_only_frame() {

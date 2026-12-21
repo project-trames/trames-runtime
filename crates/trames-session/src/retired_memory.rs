@@ -402,22 +402,22 @@ impl RetiredMemory {
         }
         memory.retire_memory_report();
         let mut closing = Closing::default();
-        let reaped = memory.parallel_views_quiescent();
+        let reaped = memory.tasks_idle();
         if reaped {
             memory.reap_mapping_cleanup()?;
-            memory.commit_parallel()?;
+            memory.publish_joined()?;
             closing.resources = memory.take_closed_resources();
             closing.resources.extend(memory.close_resources());
             if closing.resources.is_empty() {
                 return Ok(());
             }
         } else {
-            memory.commit_retired_parallel()?;
+            memory.publish_retiring()?;
         }
         let target: Arc<dyn IoWake> = self.clone();
         let signal = IoSignal::new(0, Arc::downgrade(&target));
-        let idle = memory.subscribe_parallel_idle(&signal);
-        if memory.parallel_views_quiescent() {
+        let idle = memory.subscribe_last_task(&signal);
+        if memory.tasks_idle() {
             // Release can precede publication. This latch survives an early
             // wake whose consumer finds no pending entry yet.
             signal.notify();
@@ -558,12 +558,12 @@ impl RetiredMemory {
                 continue;
             };
             pending.custody = None;
-            if pending.memory.parallel_views_quiescent() {
+            if pending.memory.tasks_idle() {
                 let result = (|| {
                     if !pending.memory.reap_mapping_cleanup()? {
                         return Ok(false);
                     }
-                    pending.memory.commit_parallel()?;
+                    pending.memory.publish_joined()?;
                     pending
                         .closing
                         .resources

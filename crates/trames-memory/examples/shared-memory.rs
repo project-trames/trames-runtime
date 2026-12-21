@@ -53,7 +53,7 @@ fn main() {
     drop((view, views));
     let stores = started.elapsed();
     let started = Instant::now();
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     let commit = started.elapsed();
     for address in (base..base + length).step_by(PAGE_SIZE as usize) {
         assert_eq!(memory.read_u64(address).unwrap(), 43);

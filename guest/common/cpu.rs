@@ -14,10 +14,7 @@ type SliceOutcome = trames_engine::SliceOutcome<Abi>;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use trames_engine::{Cpu, DecodeStats, SliceControl};
-use trames_memory::{
-    parallel::{Registry, View},
-    HardwareFault, Memory, MemoryError,
-};
+use trames_memory::{HardwareFault, Memory, MemoryError};
 
 use super::{session::deadline_ticks, time};
 use core::time::Duration;
@@ -231,6 +228,7 @@ fn preempt_ipi(cpu: usize) {
 }
 
 impl Cpu<Abi> for User {
+    type Access = trames_memory::TaskMemory;
     type Engine = Engine;
     type Options = ();
     const MAPPING_IPI: Option<fn(usize)> = if CPUS == 1 { None } else { Some(mapping_ipi) };
@@ -333,22 +331,15 @@ impl Cpu<Abi> for User {
     fn decode_stats(&self) -> DecodeStats {
         Default::default()
     }
-    fn prepare_hardware_memory(
-        memory: &mut Memory,
-        registry: &mut Registry,
-    ) -> Result<(), MemoryError> {
-        registry.use_hardware_cow();
+    fn initialize_mm(memory: &mut Memory) -> Result<(), MemoryError> {
         memory.prepare_hardware()?;
         memory.get_or_init_execution_state(|| Ok::<_, MemoryError>(Arc::new(Space::default())))?;
         Ok(())
     }
-    fn prepare_hardware_view(view: &mut View) {
-        view.enable_hardware()
-    }
     fn run_resident(
         &mut self,
         engine: &mut Engine,
-        view: &mut View,
+        view: &mut trames_memory::TaskMemory,
         precise: bool,
         control: &impl SliceControl,
     ) -> SliceOutcome {
@@ -356,7 +347,7 @@ impl Cpu<Abi> for User {
             let outcome = self.run_inner(engine, view, precise, control);
             // A timer yield has released its mapping permit before renew()
             // consults the scheduler. A syscall instead returns to the
-            // regular worker with complete registers and no View borrow.
+            // regular worker with complete registers and no active mapping reader.
             if precise
                 || !matches!(outcome, SliceOutcome::Yield { instructions: 0 })
                 || !engine.timer.renew(control)
@@ -370,7 +361,7 @@ impl User {
     fn run_inner(
         &mut self,
         engine: &mut Engine,
-        view: &mut View,
+        view: &mut trames_memory::TaskMemory,
         precise: bool,
         control: &impl SliceControl,
     ) -> SliceOutcome {
@@ -397,7 +388,7 @@ impl User {
         }
         // End the guarded kernel scope before user entry. The ISA loop
         // receives only the mm and this task's fault policy.
-        let result = self.enter(&view.prepare_hardware_fault(), engine);
+        let result = self.enter(&view.guest_fault(), engine);
         session::leave_exec_state();
         #[cfg(session_register_probe)]
         if matches!(

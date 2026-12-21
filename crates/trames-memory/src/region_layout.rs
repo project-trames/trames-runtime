@@ -37,7 +37,9 @@ pub(super) enum Origin {
     Stack,
     Vdso,
     Vvar,
-    SharedAnon(u64),
+    // proc inode, plus the immutable byte extent for ordinary shmem.
+    // Named/driver providers with unrelated pages resolve their own keys.
+    SharedAnon(u64, Option<u64>),
     File(MappingFileInfo),
     Other,
 }
@@ -217,7 +219,51 @@ pub struct RegionLayout {
     pub(super) index: trames_shared::intervals::Regions<Permissions>,
     pub(super) revision: u64,
 }
+pub(super) enum FutexBacking {
+    Private,
+    Shmem(u64, u64),
+    Provider,
+}
 impl RegionLayout {
+    /// Resolve a key at a single VMA publication. Nothing here pins bytes,
+    /// allocates an anonymous page or depends on residency. Replacing the VMA
+    /// changes its identity, while a split or move preserves the file offset.
+    pub(super) fn futex_backing(&self, at: u64) -> Result<FutexBacking, crate::MemoryError> {
+        use crate::{Access, MemoryError, PAGE_SIZE};
+        let permissions = self.index.at(at).ok_or(MemoryError::Unmapped(at))?;
+        if !permissions.read {
+            return Err(MemoryError::Permission {
+                address: at,
+                access: Access::Read,
+            });
+        }
+        let Some((&start, m)) = self
+            .origins
+            .spans()
+            .range(..=at)
+            .next_back()
+            .filter(|(_, m)| at < m.end)
+        else {
+            return Ok(FutexBacking::Private);
+        };
+        match m.origin {
+            Origin::SharedAnon(inode, Some(bytes)) if m.shared => {
+                let page = at & !(PAGE_SIZE - 1);
+                let offset = m
+                    .offset
+                    .checked_add(page - start)
+                    .ok_or(MemoryError::InvalidRange)?;
+                if offset >= bytes {
+                    return Err(MemoryError::Bus(at));
+                }
+                Ok(FutexBacking::Shmem(inode, offset))
+            }
+            Origin::Private | Origin::Stack | Origin::Vdso | Origin::Vvar => {
+                Ok(FutexBacking::Private)
+            }
+            _ => Ok(FutexBacking::Provider),
+        }
+    }
     pub(super) fn replace(&mut self, start: u64, end: u64, permissions: Option<Permissions>) {
         if permissions.is_none() {
             self.origins.remove(start, end);
@@ -261,7 +307,7 @@ impl RegionLayout {
                     let (dev, inode, offset) = match entry {
                         Some((base, m)) => match &m.origin {
                             Origin::File(f) => (f.device, f.inode, m.offset + (start - base)),
-                            Origin::SharedAnon(id) => (1, *id, m.offset + (start - base)),
+                            Origin::SharedAnon(id, _) => (1, *id, m.offset + (start - base)),
                             _ => (0, 0, 0),
                         },
                         None => (0, 0, 0),
@@ -280,12 +326,12 @@ impl RegionLayout {
                             ..
                         }) => b"[vdso]",
                         Some(Mapping {
-                            origin: Origin::SharedAnon(_),
+                            origin: Origin::SharedAnon(..),
                             name: None,
                             ..
                         }) => b"/dev/zero (deleted)",
                         Some(Mapping {
-                            origin: Origin::SharedAnon(_),
+                            origin: Origin::SharedAnon(..),
                             name: Some(_),
                             ..
                         }) => b"[anon_shmem:",
@@ -385,7 +431,7 @@ mod tests {
                 next = b;
                 for k in a / PAGE..b / PAGE {
                     let actual = entry.map(|(base, m)| {
-                        let Origin::SharedAnon(id) = m.origin else {
+                        let Origin::SharedAnon(id, _) = m.origin else {
                             panic!("unexpected origin")
                         };
                         (id, m.offset + (k * PAGE - base))
@@ -408,7 +454,7 @@ mod tests {
             origins.insert(
                 base,
                 Mapping {
-                    origin: Origin::SharedAnon(id),
+                    origin: Origin::SharedAnon(id, None),
                     shared: true,
                     offset: base,
                     ..Mapping::private(base + PAGE)
@@ -446,7 +492,7 @@ mod tests {
                     origins.insert(
                         base,
                         Mapping {
-                            origin: Origin::SharedAnon(id),
+                            origin: Origin::SharedAnon(id, None),
                             shared: true,
                             offset: base,
                             ..Mapping::private(stop)

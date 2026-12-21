@@ -274,6 +274,13 @@ impl Resident {
         self.0.as_ref().is_some_and(|active| active.matches(mm))
     }
 
+    // The CPU, not a parked bit in an old mm, owns the installed root.
+    pub(super) fn installed(&self, space: &Space) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|active| core::ptr::eq(active.space.as_ptr(), space))
+    }
+
     /// The caller has reentered the original mm admission. It excludes
     /// root replacement and mapping edits, but permits peer fault installs.
     /// Do not borrow the sparse page-table index on this path.

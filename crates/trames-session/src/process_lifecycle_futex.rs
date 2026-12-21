@@ -204,7 +204,7 @@ mod tests {
             .filter(|id| matches!(k.processes.read(id).state, State::Ready))
             .map(|id| (id, 0))
             .collect();
-        for (pid, _, view) in k.prepare_parallel_views(&members).unwrap() {
+        for (pid, _, view) in k.attach_cohort(&members).unwrap() {
             epoch.add(k.capture_worker(
                 pid,
                 view,
@@ -244,7 +244,7 @@ mod tests {
             _ => unreachable!(),
         };
         let epoch = Epoch::new(Arc::new(Control::new(100)));
-        let (_, _, view) = k.prepare_parallel_views(&[(3, 0)]).unwrap().pop().unwrap();
+        let (_, _, view) = k.attach_cohort(&[(3, 0)]).unwrap().pop().unwrap();
         let job = k.capture_worker(
             3,
             view,

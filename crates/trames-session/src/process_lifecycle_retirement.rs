@@ -47,7 +47,7 @@ mod tests {
                 let control = Arc::new(Control::new(10000));
                 let epoch = Epoch::with_events(control.clone(), k.workers.events(), false);
                 epoch.bind_lifecycle(Lifecycle::capture(&k));
-                let (pid, _, view) = k.prepare_parallel_views(&[(1, 0)]).unwrap().pop().unwrap();
+                let (pid, _, view) = k.attach_cohort(&[(1, 0)]).unwrap().pop().unwrap();
                 epoch.add(k.capture_worker(
                     pid,
                     view,
@@ -140,7 +140,7 @@ mod tests {
             let control = Arc::new(Control::new(10000));
             let epoch = Epoch::with_events(control.clone(), k.workers.events(), false);
             epoch.bind_lifecycle(Lifecycle::capture(&k));
-            for (id, _, view) in k.prepare_parallel_views(&[(1, 0), (3, 0)]).unwrap() {
+            for (id, _, view) in k.attach_cohort(&[(1, 0), (3, 0)]).unwrap() {
                 epoch.add(k.capture_worker(
                     id,
                     view,
@@ -165,7 +165,7 @@ mod tests {
                 .get_mut(&1)
                 .unwrap()
                 .memory
-                .commit_retired_parallel()
+                .publish_retiring()
                 .unwrap();
             assert_eq!(
                 k.processes.read(&1).memory.read_array::<4>(0x1300).unwrap(),
@@ -202,7 +202,7 @@ mod tests {
         k.processes.insert(1, root);
         let epoch = Epoch::with_events(Arc::new(Control::new(10000)), k.workers.events(), true);
         epoch.bind_lifecycle(Lifecycle::capture(&k));
-        for (id, _, view) in k.prepare_parallel_views(&[(1, 0), (2, 0)]).unwrap() {
+        for (id, _, view) in k.attach_cohort(&[(1, 0), (2, 0)]).unwrap() {
             epoch.add(k.capture_worker(
                 id,
                 view,
@@ -526,23 +526,18 @@ impl<C: Cpu> Lifecycle<C> {
                     p.state = State::Zombie(work.status);
                     return Ok(Some(Wait::Memory(id)));
                 }
-                let mut registry = self.registry.share();
-                let mut view = p.memory.current_parallel_view().or_else(|| {
-                    p.memory
-                        .parallel_views_quiescent()
-                        .then(|| p.memory.parallel_view(&mut registry))
-                        .flatten()
-                });
+                let mut registry = self.registry.worker();
+                let mut view = C::Access::acquire(&mut p.memory, &mut registry)?;
                 if view.is_none() {
                     let signal = trames_shared::IoSignal::new(work.pid, target);
-                    let subscriptions = layouts::wait_view(&p.memory, &signal);
+                    let subscriptions = layouts::wait_access(&p.memory, &signal);
                     return Ok(Some(Wait::Resource(tasks::AdmissionWait {
                         signal,
                         subscriptions,
                     })));
                 }
                 let view = view.as_mut().unwrap();
-                C::prepare_hardware_view(view);
+                C::bind_access(view);
                 if let Some(call) = p
                     .held_io
                     .aio
@@ -627,7 +622,7 @@ impl<C: Cpu> Lifecycle<C> {
                 for group in exit.groups {
                     self.exit_groups.watch(&group);
                 }
-                // The View is dropped by this block before final mm projection.
+                // Drop access before the final publication of this mm.
             }
             p.linux.vfs.set_lock_owner(p.tgid);
             p.linux.vfs.collect_retired_descriptors();
@@ -642,26 +637,21 @@ impl<C: Cpu> Lifecycle<C> {
         // without repeating robust-list, descriptor or family retirement.
         // Only the original addresses and a subscription survive a wait.
         if p.linux.clear_tid_address() != 0 {
-            // A fresh view needs the same mm custody as cold retirement.
+            // A deferred store needs the same mm custody as cold retirement.
             let id = p.memory.coordinator_ownership().0;
             if !owned.contains(&id) && epoch.contains_memory(id) {
                 return Ok(Some(Wait::Memory(id)));
             }
-            let mut registry = self.registry.share();
-            let Some(mut view) = p.memory.current_parallel_view().or_else(|| {
-                p.memory
-                    .parallel_views_quiescent()
-                    .then(|| p.memory.parallel_view(&mut registry))
-                    .flatten()
-            }) else {
+            let mut registry = self.registry.worker();
+            let Some(mut view) = C::Access::acquire(&mut p.memory, &mut registry)? else {
                 let signal = trames_shared::IoSignal::new(work.pid, target);
-                let subscriptions = layouts::wait_view(&p.memory, &signal);
+                let subscriptions = layouts::wait_access(&p.memory, &signal);
                 return Ok(Some(Wait::Resource(tasks::AdmissionWait {
                     signal,
                     subscriptions,
                 })));
             };
-            C::prepare_hardware_view(&mut view);
+            C::bind_access(&mut view);
             let futex = crate::futex::Authority::new(self.futexes.clone(), p.vm_id);
             let wait = crate::profile::user(&mut view, |memory| {
                 crate::worker_syscalls::clear_tid(p.linux.thread_addresses(), &futex, memory)
@@ -669,9 +659,7 @@ impl<C: Cpu> Lifecycle<C> {
             if let Some(wait) = wait {
                 drop(view);
                 let signal = trames_shared::IoSignal::new(work.pid, target);
-                let subscriptions =
-                    p.memory
-                        .subscribe_joined_fault(&mut registry, &wait, &signal)?;
+                let subscriptions = p.memory.subscribe_joined_fault(&wait, &signal)?;
                 return Ok(Some(Wait::Resource(tasks::AdmissionWait {
                     signal,
                     subscriptions,
@@ -684,7 +672,7 @@ impl<C: Cpu> Lifecycle<C> {
                 return Ok(Some(Wait::Memory(id)));
             }
             let signal = trames_shared::IoSignal::new(work.pid, target.clone());
-            let subscription = p.memory.subscribe_parallel_idle(&signal);
+            let subscription = p.memory.subscribe_last_task(&signal);
             if !p.memory.reap_mapping_cleanup()? {
                 return Ok(Some(Wait::Resource(tasks::AdmissionWait {
                     signal,
@@ -728,15 +716,15 @@ impl<C: Cpu> Lifecycle<C> {
         if last_mm {
             p.memory.retire_memory_report();
         }
-        let borrowed = last_mm && !p.memory.parallel_views_quiescent();
+        let borrowed = last_mm && !p.memory.tasks_idle();
         if borrowed {
             if work.pid != 1 {
                 self.memory.retire(p.memory.take_address_space())?;
             } else {
-                p.memory.commit_retired_parallel()?;
+                p.memory.publish_retiring()?;
             }
-        } else if p.memory.parallel_views_quiescent() {
-            p.memory.commit_parallel()?;
+        } else if p.memory.tasks_idle() {
+            p.memory.publish_joined()?;
         }
         if work.pid != 1 {
             p.linux.vfs.retire_task_namespace();
@@ -835,7 +823,7 @@ impl<C: Cpu> Lifecycle<C> {
                 .chain(&mut survivors)
                 .chain(self.terminal_tasks(epoch))
             {
-                // Every CPU View has drained; only actual foreign resource
+                // Each CPU has released its access. Only foreign resource
                 // custody/borrowers can defer this final source operation.
                 if let Some(wait) = self.retire_task(epoch, &mut work, &owned)? {
                     work.wait = Some(wait);

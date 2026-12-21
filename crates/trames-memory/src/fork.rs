@@ -66,7 +66,10 @@ fn inherit(
         cow_parents,
     )?;
     page.register_backing();
-    page.parallel_dirty = false;
+    #[cfg(any(feature = "software-execution", test))]
+    {
+        page.translation_dirty = false;
+    }
     Ok(page)
 }
 
@@ -86,7 +89,7 @@ impl Memory {
         // Retained guarded Views require an isolated child copy, not parent
         // COW aliases. Keep the parent's unchanged snapshot/dirty journal and
         // hardware tables. Capture this once: a borrower may finish mid-copy.
-        let retained = self.has_parallel_users();
+        let retained = self.has_accessors();
         let mut view = ForkView::begin(self)?;
         let mut inherited = 0usize;
         let account = self.fork_account();
@@ -134,10 +137,16 @@ impl Memory {
                 let mut page = source.clone();
                 page.bytes = try_arc(PageBytes::Zero)?;
                 page.charge = Charge::try_new(&account)?;
-                page.parallel_dirty = false;
+                #[cfg(any(feature = "software-execution", test))]
+                {
+                    page.translation_dirty = false;
+                }
                 page
             } else {
-                let pinned = !self.owner.pinned.is_empty() && self.owner.page_pinned(source);
+                let pinned = source
+                    .bytes
+                    .shared()
+                    .is_some_and(|storage| storage.pinned());
                 inherit(
                     source,
                     &account,
@@ -156,6 +165,7 @@ impl Memory {
         }
         let anonymous = self.owner.anonymous.try_fork(&account, view.as_ref())?;
         let child = Original {
+            providers: Default::default(),
             mm: try_arc(Mm::new(
                 identity,
                 account,
@@ -166,11 +176,11 @@ impl Memory {
             ))?,
             va_limit: self.owner.va_limit,
             max_map_count: self.owner.max_map_count.clone(),
+            #[cfg(any(feature = "software-execution", test))]
             mmu: self.owner.mmu.as_ref().map(|_| Box::default()),
             pages: self.owner.pages.clone(),
             anonymous,
-            parallel_anonymous_dirty: false,
-            parallel_anonymous_changes: Vec::new(),
+            edits: Default::default(),
             anonymous_retired: Vec::new(),
             attachments: Default::default(),
             vma_policy: self.owner.vma_policy.clone(),
@@ -189,17 +199,17 @@ impl Memory {
             mm_close_resources: BTreeMap::new(),
             mapping_cleanup: None,
             cpu_borrow_safe: self.owner.cpu_borrow_safe,
-            parallel_users: Default::default(),
-            parallel_cache: None,
+            task_users: Default::default(),
+            #[cfg(any(feature = "software-execution", test))]
+            software_cache: None,
             layout_publication: None,
             layout_cold_revision: None,
+            layout_index: None,
             layout_wait: Vec::new(),
-            pinned: BTreeMap::new(),
-            next_pin_sweep: trames_shared::memory::next_weak_sweep(0),
             fork_epoch: Cell::new(0),
             fork_view: None,
-            parallel_dirty: Vec::new(),
-            parallel_mappings: BTreeSet::new(),
+            #[cfg(any(feature = "software-execution", test))]
+            translation_dirty: Vec::new(),
         };
         #[cfg(target_os = "none")]
         let child = Box::try_new(child).map_err(|_| MemoryError::Limit)?;
@@ -258,7 +268,13 @@ impl Memory {
                 .expect("populated VMA")
                 .1
                 .template;
-            if !retained && source.page.backing.is_none() {
+            let isolate = retained
+                || (source.page.backing.is_none()
+                    && source
+                        .store
+                        .get(base)
+                        .with_anonymous(|bytes, _| bytes.pinned()));
+            if !isolate && source.page.backing.is_none() {
                 // Share the actual physical bytes. Neither mm needs a Page,
                 // a VMA hole or an execution slot for a sparse COW owner.
                 let resident = source.store.get(base);
@@ -280,7 +296,7 @@ impl Memory {
                     .1;
                 range.template.store.inherit(base, bytes, charge)?;
                 cloned.owner.fork_epoch.set(1);
-                projected += usize::from(cloned.owner.mmu.is_some());
+                projected += usize::from(cloned.owner.has_arena());
             } else {
                 // Explicit file descriptors and isolated copies retain
                 // their original provider/immutable storage contract.
@@ -288,10 +304,10 @@ impl Memory {
                 let page = inherit(
                     &owner.page,
                     &cloned.owner.mm.account,
-                    retained,
+                    isolate,
                     &mut cow_parents,
                 )?;
-                if !retained {
+                if !isolate {
                     if let Some(parent) = owner.into_pending() {
                         owners.try_push(parent)?;
                     }
@@ -329,6 +345,7 @@ impl Memory {
         if retained {
             self.invalidate_translations();
         } else {
+            #[cfg(any(feature = "software-execution", test))]
             self.retire_cpu_aliases();
             self.owner
                 .fork_epoch

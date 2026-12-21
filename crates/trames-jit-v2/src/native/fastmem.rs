@@ -453,7 +453,7 @@ mod tests {
         let mut memory = Memory::default();
         memory.map(page, page, Permissions::RW).unwrap();
         let mut registry = trames_memory::parallel::Registry::default();
-        registry.use_hardware();
+        registry.use_fastmem();
         let mut arena = Arena::new().unwrap();
         for (permissions, replace, readable) in [
             (Permissions::RW, false, Some(0)),
@@ -511,7 +511,7 @@ mod tests {
             .map(base, 64 * granule, trames_memory::Permissions::RW)
             .unwrap();
         let mut registry = trames_memory::parallel::Registry::default();
-        registry.use_hardware();
+        registry.use_fastmem();
         let mut arena = Arena::new().unwrap();
         {
             let mut view = memory.parallel_view(&mut registry).unwrap();
@@ -522,7 +522,7 @@ mod tests {
             }
             arena.sync(&mut view);
         }
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         // Repeated overlapping changes are one interval; a disjoint page is a
         // second interval. Neither operation should inspect the other 47 pages.
         memory
@@ -604,7 +604,7 @@ mod tests {
             .map(granule, granule, trames_memory::Permissions::RW)
             .unwrap();
         let mut registry = trames_memory::parallel::Registry::default();
-        registry.use_hardware();
+        registry.use_fastmem();
         let mut view = memory.parallel_view(&mut registry).unwrap();
         view.enable_fastmem();
         let mut arena = Arena::new().unwrap();

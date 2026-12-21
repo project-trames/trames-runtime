@@ -306,18 +306,6 @@ impl View {
         self.page_guard(&frame.bytes, frame.private_access, offset, len)
     }
     #[inline]
-    pub(super) fn fork_write_source<'a>(&self, frame: &'a Frame) -> Option<&'a Arc<SharedPage>> {
-        frame.bytes.loaded.original().filter(|_| {
-            self.hardware_actors != HardwareActors::Unverified
-                && !self.mm().userfaults_active()
-                && !frame.permissions.execute
-                && frame.direct
-                && !frame.target.shared()
-                && frame.bytes.constant.is_none()
-        })
-    }
-
-    #[inline]
     pub(super) fn frame(&self, address: u64, access: Access) -> Result<&Frame, MemoryError> {
         let base = address & !(PAGE_SIZE - 1);
         let Some(operands) = &self.operands else {
@@ -405,7 +393,7 @@ impl View {
                 if frame.bytes.mutable().is_some_and(|page| page.is_striped()) {
                     entry.tag |= Translation::STRIPED;
                 }
-                if self.snapshot.fast_reads() && !self.hardware_mode && !frame.backed {
+                if self.snapshot.fast_reads() && !self.fastmem && !frame.backed {
                     entry.tag |= Translation::SOFTWARE_READ;
                 }
                 self.install_translation(entry);
@@ -446,20 +434,7 @@ impl View {
             // The task owns its pressure/cgroup context here. On failure
             // leave the original physical sharing and translations intact.
             frame.charge.ensure_write()?;
-            // Complete admission keeps the original mm's PageBytes alive
-            // and excludes a new fork. Count original owners, not pins,
-            // execution views, translations or physical charge references.
-            // Another actor can win publication, but all actors publish
-            // the very same mutable storage. Old RO translations therefore
-            // keep reading the right bytes and upgrade on their own fault.
-            if let Some(page) = self
-                .fork_write_source(frame)
-                .filter(|_| frame.target.fork().unwrap().strong_count() == 1)
-            {
-                frame.bytes.loaded.publish_original(page);
-            } else {
-                return Err(self.mm().request_fork_write(address, &frame.charge));
-            }
+            return Err(self.mm().request_fork_write(address, &frame.charge));
         }
         let Some(operands) = &self.operands else {
             return Ok(frame);
@@ -472,7 +447,7 @@ impl View {
             frame,
             permissions,
             false,
-            if self.hardware_mode {
+            if self.fastmem {
                 0
             } else {
                 self.snapshot
@@ -487,7 +462,7 @@ impl View {
         if frame.bytes.mutable().is_some_and(|page| page.is_striped()) {
             entry.tag |= Translation::STRIPED;
         }
-        if self.snapshot.fast_reads() && !self.hardware_mode && !frame.backed {
+        if self.snapshot.fast_reads() && !self.fastmem && !frame.backed {
             entry.tag |= Translation::SOFTWARE_READ;
         }
         self.install_translation(entry);
@@ -525,7 +500,7 @@ impl View {
         if let Some(bytes) = &frame.bytes.constant {
             out.copy_from_slice(&bytes[offset..offset + out.len()]);
         } else {
-            if self.hardware_mode {
+            if self.fastmem {
                 frame
                     .bytes
                     .mutable()
@@ -551,7 +526,7 @@ impl View {
             state,
             offset,
             len,
-            frame.has_backing || self.snapshot.hardware() || self.hardware_mode,
+            frame.has_backing || self.snapshot.fastmem() || self.fastmem,
         );
         if len != 0 && frame.root_frame == usize::MAX {
             self.mm().mark_private_writes();
@@ -697,7 +672,7 @@ impl View {
                 }
             }
         }
-        if self.hardware_mode {
+        if self.fastmem {
             let page = frame.bytes.mutable().expect("hardware page");
             let mut raw = if can_defer {
                 page.request_raw(offset, input.len(), frame.base + offset as u64)?
@@ -832,7 +807,7 @@ impl CpuMemory for View {
         self.snapshot.va_limit
     }
     fn data_page_identity(&mut self, address: u64) -> Option<(u64, u64, u64)> {
-        if self.operands.is_none() || self.hardware_mode || self.userfaults_active() {
+        if self.operands.is_none() || self.fastmem || self.userfaults_active() {
             return None;
         }
         let frame = self
@@ -845,13 +820,11 @@ impl CpuMemory for View {
         frame.bytes.mutable()?.data_token()
     }
     fn interpreter_stable(&self) -> bool {
-        self.operands.is_some() && !self.hardware_mode && !self.userfaults_active()
+        self.operands.is_some() && !self.fastmem && !self.userfaults_active()
     }
 
     fn interpreter_available(&self) -> bool {
-        self.private_mode != PrivateMode::Guarded
-            && !self.hardware_mode
-            && !self.userfaults_active()
+        self.private_mode != PrivateMode::Guarded && !self.fastmem && !self.userfaults_active()
     }
 
     fn interpreter_scope(&self) -> Option<crate::InterpreterScope> {
@@ -866,7 +839,7 @@ impl CpuMemory for View {
     }
 
     unsafe fn interpreter_read(&mut self, address: u64) -> Option<crate::InterpreterRead> {
-        if self.operands.is_none() || self.hardware_mode || self.userfaults_active() {
+        if self.operands.is_none() || self.fastmem || self.userfaults_active() {
             return None;
         }
         let frame = self
@@ -885,7 +858,7 @@ impl CpuMemory for View {
                     .bytes
                     .mutable()
                     .is_some_and(|storage| storage.supports_raw()));
-        let direct_read = if !self.hardware_mode && !already_unlocked {
+        let direct_read = if !self.fastmem && !already_unlocked {
             frame.bytes.mutable().map(|storage| {
                 let key = Arc::as_ptr(storage) as usize;
                 let mut leases = self.operands().loans.read_leases.borrow_mut();
@@ -912,7 +885,7 @@ impl CpuMemory for View {
         address: u64,
         write: bool,
     ) -> Option<crate::InterpreterPage> {
-        if self.operands.is_none() || self.hardware_mode || self.userfaults_active() {
+        if self.operands.is_none() || self.fastmem || self.userfaults_active() {
             return None;
         }
         let base = address & 0x00ff_ffff_ffff_f000;
@@ -1043,7 +1016,7 @@ impl CpuMemory for View {
         operation: impl FnOnce(&[u8]) -> T,
     ) -> Result<(T, bool), MemoryError> {
         #[cfg(target_arch = "aarch64")]
-        if self.hardware_mode {
+        if self.fastmem {
             if !crate::ordered::valid(len) {
                 return Err(MemoryError::InvalidRange);
             }
@@ -1081,7 +1054,7 @@ impl CpuMemory for View {
         operation: impl FnOnce(&mut [u8]) -> T,
     ) -> Result<(T, bool), MemoryError> {
         #[cfg(target_arch = "aarch64")]
-        if self.hardware_mode {
+        if self.fastmem {
             if !crate::ordered::valid(len) {
                 return Err(MemoryError::InvalidRange);
             }
@@ -1121,7 +1094,7 @@ impl CpuMemory for View {
     #[cfg(feature = "native-code")]
     fn cpu_native_available(&self) -> bool {
         self.private_mode != PrivateMode::Guarded
-            && !self.hardware_mode
+            && !self.fastmem
             // Async file mappings elsewhere do not affect an exported resident
             // private page. cpu_native_page rejects backed/unpaid/error frames;
             // their misses still use the original checked Pending path.
@@ -1131,7 +1104,7 @@ impl CpuMemory for View {
     }
     #[cfg(feature = "native-code")]
     fn fastmem_view(&mut self) -> Option<&mut super::View> {
-        self.hardware_mode.then_some(self)
+        self.fastmem.then_some(self)
     }
     #[cfg(feature = "native-code")]
     fn cpu_native_stable(&self) -> bool {
@@ -1528,7 +1501,7 @@ impl CpuMemory for View {
         // A View has normalized even file-backed sources into complete page
         // storage; region contention can still defer this fetch before copying.
         let (frame, offset) = self.reached(address, 4, Access::Execute)?;
-        let hardware_bytes = self.hardware_mode
+        let hardware_bytes = self.fastmem
             && frame
                 .bytes
                 .mutable()
@@ -1681,7 +1654,7 @@ impl CpuMemory for View {
             return Err(MemoryError::Alignment(address));
         }
         #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-        if self.hardware_mode && (cfg!(target_arch = "aarch64") || len <= 8) {
+        if self.fastmem && (cfg!(target_arch = "aarch64") || len <= 8) {
             let address = self.user_pointer(address);
             self.check(address, len, Access::Read)?;
             let (frame, offset) = self.reached(address, len, Access::Write)?;

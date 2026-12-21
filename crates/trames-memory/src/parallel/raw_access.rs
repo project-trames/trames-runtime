@@ -337,7 +337,7 @@ mod tests {
         a.write_array(0x10000, 42u64.to_le_bytes()).unwrap();
         assert!(b.data_page_identity(0x10000).is_none());
         drop((a, b));
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         assert_eq!(m.read_array::<8>(0x10000).unwrap(), 42u64.to_le_bytes());
     }
     #[test]
@@ -402,7 +402,7 @@ mod tests {
         admit(&mut a, &mut b);
         a.write_array(0x10000, 7u64.to_le_bytes()).unwrap();
         drop((a, b));
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         let mut a = m.parallel_view(&mut registry).unwrap();
         let mut b = a.clone();
         assert!(!a.raw_concurrent(0x10000));

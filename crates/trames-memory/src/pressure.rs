@@ -1522,7 +1522,7 @@ mod tests {
             view.write_array(at, [7u8]).unwrap();
         }
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         assert_eq!(memory.scan_pressure_pages(), 3);
         memory.unmap(base + PAGE_SIZE, PAGE_SIZE).unwrap();
         assert_eq!(memory.scan_pressure_pages(), 2);

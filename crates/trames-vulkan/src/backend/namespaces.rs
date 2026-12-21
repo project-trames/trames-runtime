@@ -77,6 +77,7 @@ impl Backend {
             && self.submissions.is_empty()
             && self.waits.is_empty()
             && self.acquires.is_empty()
+            && self.unpublished.is_empty()
     }
     fn release_surface_copies(
         &mut self,

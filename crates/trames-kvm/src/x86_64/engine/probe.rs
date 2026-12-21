@@ -3,7 +3,7 @@
 use super::*;
 use crate::{Doctor, ProbeOptions, ProbeReport, Transport};
 use trames_execution::X86_64Registers;
-use trames_memory::{parallel::Registry, Memory, Permissions};
+use trames_memory::{Memory, Permissions};
 
 core::arch::global_asm!(include_str!("probe.S"), options(att_syntax));
 unsafe extern "C" {
@@ -57,7 +57,7 @@ fn image(start: *const u8, end: *const u8) -> Result<Memory> {
     memory
         .protect(DATA + PAGE as u64, PAGE as u64, Permissions::R)
         .map_err(memory_error)?;
-    SharedSpace::prepare(&mut memory, &mut Registry::default()).map_err(memory_error)?;
+    SharedSpace::prepare(&mut memory).map_err(memory_error)?;
     Ok(memory)
 }
 fn memory_error(error: MemoryError) -> Error {
@@ -109,13 +109,13 @@ fn step(
     e: &mut Executor,
     state: &mut X86_64UserState,
     memory: &mut Memory,
-    registry: &mut Registry,
+
     duration: Duration,
 ) -> Result<Outcome> {
     let mut view = memory
-        .parallel_view(registry)
+        .task_memory()
         .ok_or_else(|| Error("probe needs hardware memory".into()))?;
-    view.enable_hardware();
+
     Ok(e.run(state, &mut view, duration))
 }
 pub(crate) fn probe(host: Doctor, options: &ProbeOptions) -> Result<ProbeReport> {
@@ -124,8 +124,7 @@ pub(crate) fn probe(host: Doctor, options: &ProbeOptions) -> Result<ProbeReport>
         "select auto or out for amd64",
     )?;
     let mut executor = Executor::new()?;
-    let mut registry = Registry::default();
-    registry.use_hardware();
+
     let baseline = initial();
     let mut state = baseline.clone();
     let (elapsed, run_calls) = {
@@ -134,9 +133,9 @@ pub(crate) fn probe(host: Doctor, options: &ProbeOptions) -> Result<ProbeReport>
             &raw const trames_amd64_probe_end,
         )?;
         let mut view = memory
-            .parallel_view(&mut registry)
+            .task_memory()
             .ok_or_else(|| Error("probe needs hardware view".into()))?;
-        view.enable_hardware();
+
         executor.machine.restore(&state)?;
         executor.synchronize(&view).map_err(fault_error)?;
         executor
@@ -211,13 +210,7 @@ pub(crate) fn probe(host: Doctor, options: &ProbeOptions) -> Result<ProbeReport>
     state.regs.rbx = private;
     require(
         matches!(
-            step(
-                &mut executor,
-                &mut state,
-                &mut memory,
-                &mut registry,
-                options.deadline
-            )?,
+            step(&mut executor, &mut state, &mut memory, options.deadline)?,
             Outcome::Syscall { .. }
         ),
         "canonical store did not reach syscall",
@@ -226,13 +219,7 @@ pub(crate) fn probe(host: Doctor, options: &ProbeOptions) -> Result<ProbeReport>
         memory.read_u64(DATA).map_err(memory_error)? == VALUE + 1,
         "guest store did not reach canonical memory",
     )?;
-    let fault = step(
-        &mut executor,
-        &mut state,
-        &mut memory,
-        &mut registry,
-        options.deadline,
-    )?;
+    let fault = step(&mut executor, &mut state, &mut memory, options.deadline)?;
     require(
         matches!(fault, Outcome::Fault(Fault::Memory { error: MemoryError::Permission { address, access: Access::Write }, .. }) if address == DATA + PAGE as u64)
             && state.trap == 14
@@ -254,13 +241,7 @@ pub(crate) fn probe(host: Doctor, options: &ProbeOptions) -> Result<ProbeReport>
         .map_err(memory_error)?;
     require(
         matches!(
-            step(
-                &mut executor,
-                &mut state,
-                &mut memory,
-                &mut registry,
-                options.deadline
-            )?,
+            step(&mut executor, &mut state, &mut memory, options.deadline)?,
             Outcome::Syscall { .. }
         ),
         "permission update did not resume the original store",
@@ -271,13 +252,7 @@ pub(crate) fn probe(host: Doctor, options: &ProbeOptions) -> Result<ProbeReport>
         "neighbor update changed canonical bytes",
     )?;
     let hole = DATA + (2 * PAGE) as u64;
-    let fault = step(
-        &mut executor,
-        &mut state,
-        &mut memory,
-        &mut registry,
-        options.deadline,
-    )?;
+    let fault = step(&mut executor, &mut state, &mut memory, options.deadline)?;
     require(
         matches!(fault, Outcome::Fault(Fault::Memory { error: MemoryError::Unmapped(address), .. }) if address == hole)
             && state.trap == 14
@@ -296,13 +271,7 @@ pub(crate) fn probe(host: Doctor, options: &ProbeOptions) -> Result<ProbeReport>
             &raw const trames_amd64_memory_start,
             &raw const trames_amd64_memory_private,
         )? as u64;
-    let fault = step(
-        &mut executor,
-        &mut state,
-        &mut memory,
-        &mut registry,
-        options.deadline,
-    )?;
+    let fault = step(&mut executor, &mut state, &mut memory, options.deadline)?;
     require(
         matches!(fault, Outcome::Fault(_))
             && state.trap == 14
@@ -312,13 +281,7 @@ pub(crate) fn probe(host: Doctor, options: &ProbeOptions) -> Result<ProbeReport>
         "user read reached the private ring-0 mailbox",
     )?;
     state.regs.rip = DATA;
-    let fault = step(
-        &mut executor,
-        &mut state,
-        &mut memory,
-        &mut registry,
-        options.deadline,
-    )?;
+    let fault = step(&mut executor, &mut state, &mut memory, options.deadline)?;
     require(
         matches!(
             fault,
@@ -344,7 +307,6 @@ pub(crate) fn probe(host: Doctor, options: &ProbeOptions) -> Result<ProbeReport>
         &mut executor,
         &mut state,
         &mut memory,
-        &mut registry,
         options.deadline.min(Duration::from_millis(10)),
     )?;
     let deadline_elapsed_ns = begin.elapsed().as_nanos();

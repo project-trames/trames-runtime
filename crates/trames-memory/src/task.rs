@@ -1,0 +1,672 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The executor selects one access type at compile time. A hardware task
+//! references its actual mm. Only a software CPU owns translation caches.
+use super::*;
+use core::sync::atomic::Ordering;
+use trames_shared::{IoSignal, IoSubscription};
+
+pub trait AccessContext: Default + Send + Sync + 'static {
+    fn worker(&self) -> Self;
+    fn statistics(&self) -> MemoryStats;
+    fn merge(&mut self, changes: MemoryStats);
+    fn reused(&mut self);
+}
+
+impl AccessContext for () {
+    fn worker(&self) -> Self {}
+    fn statistics(&self) -> MemoryStats {
+        MemoryStats::default()
+    }
+    fn merge(&mut self, _: MemoryStats) {}
+    fn reused(&mut self) {}
+}
+
+/// Task-private policy and references used by the common syscall and
+/// scheduler code. No page reference or mapping reader outlives an access.
+pub trait TaskAccess: NativeMemory + Clone + Send + 'static {
+    type Context: AccessContext;
+    const SOFTWARE: bool;
+    /// Acquire the original task memory for an operation outside a running
+    /// cohort (exit, robust-list handoff or clear_child_tid). The caller has
+    /// mm custody. A predecessor may have dropped the last handle with
+    /// writes still pending. No other user can finish that publication now.
+    /// Only an actual borrower or a layout writer warrants subscription.
+    fn acquire(
+        memory: &mut Memory,
+        context: &mut Self::Context,
+    ) -> Result<Option<Self>, MemoryError> {
+        // Only a live cohort can lend its access. A cached software
+        // translation may outlive all borrowers across mprotect or unmap.
+        // Its generation is checked by normal idle admission below.
+        if !memory.tasks_idle() {
+            return Ok(Self::retained(memory));
+        }
+        memory.publish_joined()?;
+        Self::acquire_idle(memory, context)
+    }
+    fn acquire_idle(
+        memory: &mut Memory,
+        context: &mut Self::Context,
+    ) -> Result<Option<Self>, MemoryError>;
+    /// The executor already completed initialize_mm() under joined custody.
+    fn attach_prepared(memory: &mut Memory, context: &mut Self::Context) -> Option<Self>;
+    fn retained(memory: &Memory) -> Option<Self>;
+    fn bind_stack_limits(&mut self, limits: Arc<regions::MemoryPolicy>);
+    fn commit_domains(&self) -> BTreeSet<(u8, u64)>;
+    fn subscribe_layouts(&self, signal: &Arc<IoSignal>) -> Vec<IoSubscription>;
+    fn layout_requested(&self) -> bool;
+    fn mm(&self) -> &Mm;
+    fn park_mappings(&mut self) {}
+
+    /// # Safety
+    /// Every structural owner is stopped and covered by the caller. No
+    /// private byte access or new actor may bypass the resulting cohort.
+    unsafe fn admit_group(group: &mut [&mut Self], raw: bool, context: &mut Self::Context);
+}
+
+/// Drop this reference after the mm and all its policy/lease references.
+/// A woken writer can then immediately take exclusive ownership of the mm.
+struct TaskUse(Arc<parallel::Users>);
+impl TaskUse {
+    fn new(users: &Arc<parallel::Users>) -> Self {
+        users.count.fetch_add(1, Ordering::Relaxed);
+        Self(users.clone())
+    }
+}
+impl Clone for TaskUse {
+    fn clone(&self) -> Self {
+        Self::new(&self.0)
+    }
+}
+impl Drop for TaskUse {
+    fn drop(&mut self) {
+        if self.0.count.fetch_sub(1, Ordering::Release) == 1 {
+            if let Some(idle) = self.0.idle.get() {
+                idle.notify_atomic();
+            }
+        }
+    }
+}
+
+pub struct TaskMemory {
+    mm: Arc<Mm>,
+    pub(super) stack_limits: Option<Arc<regions::MemoryPolicy>>,
+    pub(super) nodes: vma_policy::NodePolicies,
+    publication: Option<Arc<layout::Publication>>,
+    pub(super) va_limit: u64,
+    pub(super) image: (u64, u64),
+    domains: providers::Domains,
+    users: TaskUse,
+}
+impl Clone for TaskMemory {
+    fn clone(&self) -> Self {
+        Self {
+            mm: self.mm.clone(),
+            stack_limits: self.stack_limits.clone(),
+            nodes: self.nodes.clone(),
+            publication: self.publication.clone(),
+            va_limit: self.va_limit,
+            image: self.image,
+            domains: self.domains.clone(),
+            users: self.users.clone(),
+        }
+    }
+}
+impl TaskMemory {
+    pub fn mm(&self) -> &Mm {
+        &self.mm
+    }
+    pub fn fault(&self) -> HardwareFault<'_> {
+        HardwareFault::new(&self.mm, self.stack_limits.as_ref())
+    }
+    /// The guest has a synchronous translation withdrawal primitive. Even
+    /// with one CPU, take exclusive split custody against other readers.
+    #[cfg(any(test, target_os = "none"))]
+    pub fn guest_fault(&self) -> HardwareFault<'_> {
+        HardwareFault {
+            mm: &self.mm,
+            stack_limits: self.stack_limits.as_ref(),
+            actors: hardware::HardwareActors::Verified,
+        }
+    }
+    fn attach(memory: &Memory) -> Self {
+        let origin = &*memory.owner;
+        Self {
+            mm: origin.mm.clone(),
+            stack_limits: None,
+            nodes: origin.vma_policy.nodes.clone(),
+            publication: origin.layout_publication.clone(),
+            va_limit: memory.va_limit(),
+            image: (origin.code_identity, origin.code_revision),
+            domains: origin.providers.domains.clone(),
+            users: TaskUse::new(origin.task_users.get_or_init(Default::default)),
+        }
+    }
+}
+
+impl TaskAccess for TaskMemory {
+    type Context = ();
+    const SOFTWARE: bool = false;
+    fn acquire_idle(memory: &mut Memory, _: &mut ()) -> Result<Option<Self>, MemoryError> {
+        if !memory.try_prepare_hardware()? {
+            return Ok(None);
+        }
+        Ok(memory.attach_hardware())
+    }
+    fn attach_prepared(memory: &mut Memory, _: &mut ()) -> Option<Self> {
+        memory.attach_hardware()
+    }
+    fn retained(memory: &Memory) -> Option<Self> {
+        if let Some(root) = memory.owner.shared() {
+            return Self::retained(&root.borrow());
+        }
+        let o = &*memory.owner;
+        if o.projected()
+            || o.has_arena()
+            || !memory.has_accessors()
+            || memory.mapping_cleanup_pending()
+            || o.mm.writes.load().is_some_and(|j| j.retry_required())
+            || o.layout_publication.as_ref().is_some_and(|p| p.pending())
+            || o.mm.mappings.load().is_none()
+        {
+            return None;
+        }
+        Some(Self::attach(memory))
+    }
+    fn bind_stack_limits(&mut self, limits: Arc<regions::MemoryPolicy>) {
+        self.stack_limits = Some(limits);
+    }
+    fn commit_domains(&self) -> BTreeSet<(u8, u64)> {
+        self.domains
+            .iter()
+            .flat_map(|d| d.keys().copied())
+            .collect()
+    }
+    fn subscribe_layouts(&self, signal: &Arc<IoSignal>) -> Vec<IoSubscription> {
+        self.publication
+            .as_ref()
+            .map_or_else(Vec::new, |p| p.subscribe(signal))
+    }
+    fn layout_requested(&self) -> bool {
+        self.publication.as_ref().is_some_and(|p| p.pending())
+    }
+    fn mm(&self) -> &Mm {
+        &self.mm
+    }
+    unsafe fn admit_group(_: &mut [&mut Self], _: bool, _: &mut ()) {}
+}
+
+impl Memory {
+    /// Attach a task once, independent of dispatch count. If another task
+    /// already references this root, only a retained borrower is possible.
+    pub fn task_memory(&mut self) -> Option<TaskMemory> {
+        if let Some(root) = self.owner.shared() {
+            return root.borrow_mut().task_memory();
+        }
+        if self.has_accessors() {
+            return TaskMemory::retained(self);
+        }
+        self.prepare_hardware().ok()?;
+        self.attach_hardware()
+    }
+    /// Attach under the same joined custody that prepared the hardware
+    /// backend. Never repeat layout, provider or mapping preparation here.
+    pub fn attach_hardware(&self) -> Option<TaskMemory> {
+        if let Some(root) = self.owner.shared() {
+            return root.borrow().attach_hardware();
+        }
+        let o = &*self.owner;
+        if self.has_accessors() {
+            return TaskMemory::retained(self);
+        }
+        if o.projected()
+            || o.has_arena()
+            || o.mm.mappings.load().is_none()
+            || !o.edits.explicit.is_empty()
+            || o.edits.sparse
+            || !o.edits.ranges.is_empty()
+            || o.layout_publication.as_ref().is_some_and(|p| p.pending())
+        {
+            return None;
+        }
+        Some(TaskMemory::attach(self))
+    }
+
+    pub(super) fn service_faults(&mut self) {
+        if let Some(report) = self
+            .owner
+            .mm
+            .observed()
+            .filter(|r| r.has_demands())
+            .cloned()
+        {
+            report.finish_demands(Some(self));
+        }
+    }
+}
+
+#[cfg(any(feature = "software-execution", test))]
+mod software {
+    use super::*;
+    use crate::parallel::{Registry, View};
+
+    impl AccessContext for Registry {
+        fn worker(&self) -> Self {
+            self.share()
+        }
+        fn statistics(&self) -> MemoryStats {
+            self.metrics
+        }
+        fn merge(&mut self, changes: MemoryStats) {
+            self.metrics.merge(changes);
+        }
+        fn reused(&mut self) {
+            self.metrics.cache_hits += 1;
+        }
+    }
+    impl TaskAccess for View {
+        type Context = Registry;
+        const SOFTWARE: bool = true;
+        fn acquire_idle(
+            memory: &mut Memory,
+            context: &mut Registry,
+        ) -> Result<Option<Self>, MemoryError> {
+            Ok(memory.parallel_view(context))
+        }
+        fn attach_prepared(memory: &mut Memory, context: &mut Registry) -> Option<Self> {
+            memory.parallel_view(context)
+        }
+        fn retained(memory: &Memory) -> Option<Self> {
+            memory.current_parallel_view()
+        }
+        fn bind_stack_limits(&mut self, limits: Arc<regions::MemoryPolicy>) {
+            View::bind_stack_limits(self, limits)
+        }
+        fn commit_domains(&self) -> BTreeSet<(u8, u64)> {
+            View::commit_domains(self)
+        }
+        fn subscribe_layouts(&self, signal: &Arc<IoSignal>) -> Vec<IoSubscription> {
+            View::subscribe_layouts(self, signal)
+        }
+        fn layout_requested(&self) -> bool {
+            View::layout_requested(self)
+        }
+        fn mm(&self) -> &Mm {
+            View::mm(self)
+        }
+        fn park_mappings(&mut self) {
+            View::park_mappings(self)
+        }
+        unsafe fn admit_group(group: &mut [&mut Self], raw: bool, context: &mut Registry) {
+            // SAFETY: the task cohort covers all owners; the software
+            // implementation additionally checks surviving translations.
+            if unsafe {
+                if raw {
+                    View::try_shared_raw_epoch(group)
+                } else {
+                    View::try_private_epoch(group)
+                }
+            } {
+                if group.len() == 1 {
+                    context.metrics.exclusive_private_views += 1;
+                } else {
+                    context.metrics.readonly_private_views += group.len() as u64;
+                }
+            }
+        }
+    }
+}
+
+impl Memory {
+    /// Report actual CPU projections, including in mixed products.
+    pub fn has_software_translations(&self) -> bool {
+        if let Some(root) = self.owner.shared() {
+            return root.borrow().has_software_translations();
+        }
+        #[cfg(any(feature = "software-execution", test))]
+        if self.owner.software_cache.is_some() {
+            return true;
+        }
+        self.owner.has_arena()
+    }
+    pub(super) fn detach_software(&mut self) -> Result<(), MemoryError> {
+        #[cfg(any(feature = "software-execution", test))]
+        if self.owner.software_cache.is_some() {
+            self.flush_before_edit()?;
+            self.owner.discard_projection();
+            let mut slots = BTreeSet::new();
+            slots.extend(self.owner.pages.iter().map(|(&base, _)| base));
+            self.owner.edits.explicit.extend(slots);
+            self.owner.edits.sparse = true;
+        }
+        Ok(())
+    }
+}
+
+impl Memory {
+    /// Cold preflight before backend mapping preparation can consult providers.
+    /// The root publication remains held until this mm's quiescent commit.
+    pub fn admit_parallel_layouts(&mut self) -> bool {
+        if let Some(shared) = self.owner.shared() {
+            return shared.borrow_mut().admit_parallel_layouts();
+        }
+        self.prepare_parallel_layouts().is_some()
+    }
+    pub(crate) fn prepare_parallel_layouts(&mut self) -> Option<Option<Arc<layout::Publication>>> {
+        self.owner.layout_wait.clear();
+        if !self.owner.has_backings {
+            return Some(None);
+        }
+        if self.owner.layout_cold_revision == Some(self.owner.revision)
+            && self
+                .owner
+                .layout_publication
+                .as_ref()
+                .is_none_or(|p| !p.pending())
+        {
+            return Some(self.owner.layout_publication.clone());
+        }
+        // Only file layout ownership is indexed. No PTE, page descriptor,
+        // software translation or address-space image is retained here.
+        let original = &mut *self.owner;
+        let cold = original.layout_index.is_none()
+            || (!original.mm.tracking_mappings() && !original.projected());
+        let inventory = original.layout_index.get_or_insert_with(Default::default);
+        if cold {
+            inventory.reset();
+            for (&base, &slot) in &original.pages {
+                inventory.update(base, original.frames[slot].as_ref());
+            }
+        } else {
+            for &base in &original.edits.explicit {
+                inventory.update(
+                    base,
+                    original
+                        .pages
+                        .get(&base)
+                        .and_then(|slot| original.frames[*slot].as_ref()),
+                );
+            }
+        }
+        if inventory.is_empty() {
+            self.owner.layout_publication = None;
+            self.owner.layout_cold_revision = Some(self.owner.revision);
+            return Some(None);
+        }
+        let owner = self.memory_report();
+        let mut publication = layout::Publication::default();
+        let original = &mut *self.owner;
+        for (identity, layout) in original.layout_index.as_ref().unwrap().entries() {
+            if layout.pending() {
+                original.layout_wait.push(layout.clone());
+                return None;
+            }
+            let lease = original
+                .layout_publication
+                .as_ref()
+                .and_then(|old| old.leases.get(&identity))
+                .cloned()
+                .or_else(|| layout.try_read(owner.clone()));
+            let Some(lease) = lease else {
+                original.layout_wait.push(layout.clone());
+                return None;
+            };
+            publication.leases.insert(identity, lease);
+        }
+        let publication = Arc::new(publication);
+        self.owner.layout_publication = Some(publication.clone());
+        self.owner.layout_cold_revision = Some(self.owner.revision);
+        Some(Some(publication))
+    }
+    /// Present only after publication admission yielded to a backing writer.
+    /// Subscribe before retrying parallel_view, which rechecks admission.
+    pub fn parallel_layout_waits(&self) -> Vec<Arc<layout::Layout>> {
+        if let Some(shared) = self.owner.shared() {
+            return shared.borrow().parallel_layout_waits();
+        }
+        self.owner.layout_wait.clone()
+    }
+}
+
+impl Memory {
+    /// Release obsolete cached byte owners without rebuilding the next View.
+    /// Retained Views/pins/fork peers keep their own legitimate storage leases.
+    /// The count is retired snapshot frames, not physical bytes or host RSS.
+    pub fn reclaim_unused(&mut self) -> usize {
+        if let Some(shared) = self.owner.shared() {
+            return shared.borrow_mut().reclaim_unused();
+        }
+        if self.has_accessors() {
+            return 0;
+        }
+        if self.has_uncommitted() {
+            return 0;
+        }
+        let generation = backing::private_invalidation_revision();
+        let mut invalidated = BTreeSet::new();
+        let original = &mut *self.owner;
+        if original.has_backings && original.private_invalidation_revision != generation {
+            for (&base, &index) in &original.pages {
+                if original.frames[index]
+                    .as_mut()
+                    .unwrap()
+                    .refresh_private_backing()
+                {
+                    invalidated.insert(base);
+                }
+            }
+        }
+        original.private_invalidation_revision = generation;
+        if !invalidated.is_empty() {
+            original.edits.explicit.extend(invalidated.iter().copied());
+            self.invalidate_translations();
+        }
+        let original = &mut *self.owner;
+        original.anonymous.prune(&original.anonymous_retired);
+        if !original.projected() {
+            original.anonymous_retired.clear();
+            return 0;
+        }
+        #[cfg(any(feature = "software-execution", test))]
+        return self.reclaim_translations(&invalidated);
+        #[cfg(not(any(feature = "software-execution", test)))]
+        0
+    }
+}
+
+impl Memory {
+    pub fn subscribe_joined_fault(
+        &mut self,
+        wait: &PageWait,
+        signal: &Arc<trames_shared::IoSignal>,
+    ) -> Result<Vec<trames_shared::IoSubscription>, MemoryError> {
+        let mut subscriptions = wait.subscribe(signal);
+        if wait.mapping_request() && !wait.ready() {
+            let idle = self.subscribe_last_task(signal);
+            if self.tasks_idle() {
+                drop(idle);
+                self.publish_joined()?;
+                if let Some(memory) = self.owner.shared() {
+                    memory.borrow_mut().service_faults();
+                } else {
+                    self.service_faults();
+                }
+            } else {
+                subscriptions.push(idle);
+            }
+        }
+        if wait.ready() {
+            signal.notify();
+        }
+        Ok(subscriptions)
+    }
+
+    /// Subscribe before checking quiescence. This covers external retained
+    /// generations as well as jobs in the current execution queue.
+    pub fn subscribe_last_task(
+        &self,
+        signal: &Arc<trames_shared::IoSignal>,
+    ) -> trames_shared::IoSubscription {
+        if let Some(memory) = self.owner.shared() {
+            return memory.borrow().subscribe_last_task(signal);
+        }
+        self.owner
+            .task_users
+            .get_or_init(Default::default)
+            .idle
+            .get_or_publish(Default::default)
+            .subscribe(signal)
+    }
+    pub fn tasks_idle(&self) -> bool {
+        self.owner.shared().map_or_else(
+            || !self.has_accessors(),
+            |memory| memory.borrow().tasks_idle(),
+        )
+    }
+    pub(crate) fn has_accessors(&self) -> bool {
+        self.owner
+            .task_users
+            .get()
+            .is_some_and(|users| users.count.load(Ordering::Acquire) != 0)
+    }
+    pub fn shared_futex_key(&self, address: u64) -> Result<Option<(u64, u64, u64)>, MemoryError> {
+        let address = address & 0x00ffffffffffffff;
+        if let Some(shared) = self.owner.shared() {
+            return shared.borrow().shared_futex_key(address);
+        }
+        let page = self.page_for_access(address, 4, Access::Read)?;
+        Ok(parallel::shared_futex_page_key(page)
+            .map(|(identity, offset)| (identity, offset, address % PAGE_SIZE)))
+    }
+    /// Complete writes against their original slot owners after all current
+    /// task accesses have returned. No translation is created by publication.
+    pub fn publish_joined(&mut self) -> Result<(), MemoryError> {
+        self.publish_writes(false)
+    }
+    /// Publish a retired task's writes while guarded external borrows remain.
+    /// No private execution actor may run: the unsafe private-epoch admission
+    /// contract still forbids concurrent coordinate access. Do not clear this
+    /// mm's dirty-word journal until every retained generation returns; a later
+    /// borrower can write another frame while a provider is publishing this one.
+    pub fn publish_retiring(&mut self) -> Result<(), MemoryError> {
+        self.publish_writes(true)?;
+        if self.tasks_idle() {
+            self.publish_writes(false)?;
+        }
+        Ok(())
+    }
+    // Projections observe the result of an original page write. They are
+    // disposable. The original mapping supplies the bytes and provider.
+    pub(crate) fn release_layout_publication(&mut self) {
+        if !self.has_accessors()
+            && self
+                .owner
+                .layout_publication
+                .as_ref()
+                .is_some_and(|p| p.pending())
+        {
+            self.owner.layout_publication = None;
+            self.owner.layout_cold_revision = None;
+        }
+    }
+}
+
+impl Original {
+    #[inline]
+    pub(super) fn has_arena(&self) -> bool {
+        #[cfg(any(feature = "software-execution", test))]
+        {
+            self.mmu.is_some()
+        }
+        #[cfg(not(any(feature = "software-execution", test)))]
+        {
+            false
+        }
+    }
+    #[inline]
+    pub(super) fn projected(&self) -> bool {
+        #[cfg(any(feature = "software-execution", test))]
+        {
+            self.software_cache.is_some()
+        }
+        #[cfg(not(any(feature = "software-execution", test)))]
+        {
+            false
+        }
+    }
+    pub(super) fn discard_projection(&mut self) {
+        #[cfg(any(feature = "software-execution", test))]
+        {
+            self.software_cache = None;
+            for frame in self.translation_dirty.drain(..) {
+                if let Some(page) = self.frames.get_mut(frame).and_then(Option::as_mut) {
+                    page.translation_dirty = false;
+                }
+            }
+        }
+    }
+}
+
+impl Memory {
+    /// Cold filesystem-layout ownership only. This walks mapped provider
+    /// metadata, never guest bytes or an ordinary CPU/data path.
+    pub fn uses_backing_domains(&self, domains: &alloc::collections::BTreeSet<u64>) -> bool {
+        if domains.is_empty() {
+            return false;
+        }
+        if let Some(shared) = self.owner.shared() {
+            return shared.borrow().uses_backing_domains(domains);
+        }
+        self.owner.frames.iter().flatten().any(|page| {
+            page.backing.as_ref().is_some_and(|backing| {
+                backing
+                    .object
+                    .parallel_change_domain()
+                    .is_some_and(|(id, _)| domains.contains(&id))
+                    || backing
+                        .object
+                        .parallel_metadata_domain()
+                        .is_some_and(|(id, _)| domains.contains(&id))
+            })
+        })
+    }
+    pub fn prepare_hardware(&mut self) -> Result<(), MemoryError> {
+        self.try_prepare_hardware()?
+            .then_some(())
+            .ok_or(MemoryError::BackingIo(11))
+    }
+    fn try_prepare_hardware(&mut self) -> Result<bool, MemoryError> {
+        if let Some(shared) = self.owner.shared() {
+            return shared.borrow_mut().try_prepare_hardware();
+        }
+        if self.has_accessors() {
+            return Err(MemoryError::BackingIo(95));
+        }
+        // An existing journal must publish to the previous slot owners
+        // before an independent cohort can observe or replace them.
+        if self.has_uncommitted() {
+            return Err(MemoryError::BackingIo(11));
+        }
+        if !self.reap_mapping_cleanup()? {
+            return Ok(false);
+        }
+        self.service_faults();
+        if self.prepare_parallel_layouts().is_none() {
+            return Ok(false);
+        }
+        // A conversion from software execution also invalidates every
+        // translation borrowing a pre-transfer host address. No processor
+        // can still own such a translation across this boundary.
+        self.detach_software()?;
+        if !self.owner.pages.is_empty() {
+            self.write_set().ok_or(MemoryError::BackingIo(11))?;
+        }
+        self.prepare_mappings();
+        self.owner.fork_view = None;
+        #[cfg(any(feature = "software-execution", test))]
+        {
+            self.owner.mmu = None;
+        }
+        Ok(true)
+    }
+}

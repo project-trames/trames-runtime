@@ -25,10 +25,9 @@ fn native_handoffs_keep_one_budget_and_faults_release_it() {
             .unwrap();
     }
     memory.protect(0x10000, 4096, Permissions::RX).unwrap();
-    let mut registry = Registry::default();
-    Cpu::prepare_hardware_memory(&mut memory, &mut registry).unwrap();
-    let mut view = memory.parallel_view(&mut registry).unwrap();
-    Cpu::prepare_hardware_view(&mut view);
+
+    Cpu::initialize_mm(&mut memory).unwrap();
+    let mut view = memory.task_memory().unwrap();
     let mut cpu = Cpu::new(0x10000, 0);
     cpu.set_vulkan_calls(true);
     let mut engine = Engine::default();

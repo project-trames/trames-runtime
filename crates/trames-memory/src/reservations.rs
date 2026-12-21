@@ -116,7 +116,7 @@ impl Memory {
     ) -> Result<(), MemoryError> {
         // Only the layout changes. A fixed replacement has already
         // registered the withdrawal of any previous backing.
-        self.owner.parallel_anonymous_dirty = true;
+        self.owner.edits.sparse = true;
         self.owner.revision = self.owner.revision.wrapping_add(1);
         self.advance_mapping_revision(address, end, Some(Permissions::NONE));
         Ok(())
@@ -287,7 +287,14 @@ mod tests {
             if i % 7 == 0 || i == 1023 {
                 let child = memory.try_fork().unwrap();
                 let view = memory.parallel_view(&mut registry).unwrap();
-                assert_eq!(view.next_mapped_range(B, B + 64 * P), None);
+                assert_eq!(
+                    view.mm()
+                        .read_root()
+                        .ok()
+                        .unwrap()
+                        .next_mapped_range(B, B + 64 * P),
+                    None
+                );
                 for (index, &present) in expected.iter().enumerate() {
                     let at = B + index as u64 * P;
                     assert_eq!(child.is_reserved(at, P), present);
@@ -303,7 +310,7 @@ mod tests {
                     assert_eq!(view.read_u64(at), Err(error));
                 }
                 drop(view);
-                memory.commit_parallel().unwrap();
+                memory.publish_joined().unwrap();
                 assert_eq!(memory.mapped_bytes(), 0);
                 assert_eq!(memory.resident_bytes(), 0);
             }

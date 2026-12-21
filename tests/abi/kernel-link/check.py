@@ -40,6 +40,8 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3, full=Fal
         # Build-script executables are host tools on either target.
         if message['target']['kind'] == ['custom-build']:
             continue
+        if name == 'trames_memory' and 'software-execution' in message['features']:
+            raise RuntimeError(f"software memory projection linked into {target}: {message['features']}")
         if name in ('trames_kernel', 'trames_shared', 'trames_memory', 'trames_elf', 'trames_net', 'trames_linux', 'trames_vfs', 'smoltcp',
                     'trames_graphics', 'trames_audio', 'trames_video', 'trames_native', 'trames_accel', 'trames_vulkan', 'trames_engine', 'trames_session', 'trames_host') and set(message['features']) & {
             'default', 'hosted', 'std-locks', 'std',

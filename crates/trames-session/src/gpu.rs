@@ -247,8 +247,9 @@ impl Pending {
         stats.transfers.merge(transfers);
         match value {
             Ok(None) => Attempt::Blocked(self),
-            #[cfg(target_os = "none")]
-            Err(trames_memory::MemoryError::Pending(page)) => {
+            Err(trames_memory::MemoryError::Pending(page))
+                if lease.retains_page_wait(compile.job) =>
+            {
                 // The device already owns the operation. Keep both its
                 // cancellation wake and all page sources, then recheck.
                 self.deadline = page.wait.deadline();

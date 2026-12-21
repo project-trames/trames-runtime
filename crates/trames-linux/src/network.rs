@@ -1059,7 +1059,7 @@ mod tests {
                         .invoke_socket_control(number, args, &mut view)
                         .unwrap();
                     drop(view);
-                    memory.commit_parallel().unwrap();
+                    memory.publish_joined().unwrap();
                     assert_eq!(direct.socket_completed(), 1);
                     value
                 } else {

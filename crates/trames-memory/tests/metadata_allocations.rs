@@ -83,21 +83,19 @@ fn large_sparse_vm_fork_and_worker_publication_use_small_allocations() {
 }
 
 #[test]
-fn untouched_gib_mapping_and_worker_snapshots_have_bounded_total_metadata() {
+fn untouched_gib_mapping_and_hardware_tasks_have_bounded_total_metadata() {
     let mut memory = Memory::default();
     let base = 1 << 32;
     let len = 1 << 30;
-    let mut registry = Registry::default();
-    registry.use_hardware();
     memory.prepare_hardware().unwrap();
     TOTAL.set(0);
     small_allocations(|| {
         memory.map(base, len, Permissions::RW).unwrap();
-        drop(memory.parallel_view(&mut registry).unwrap());
+        drop(memory.task_memory().unwrap());
         memory
             .protect(base + PAGE_SIZE, len - 2 * PAGE_SIZE, Permissions::R)
             .unwrap();
-        drop(memory.parallel_view(&mut registry).unwrap());
+        drop(memory.task_memory().unwrap());
     });
     assert!(
         TOTAL.get() < 128 * 1024,

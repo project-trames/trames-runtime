@@ -110,7 +110,7 @@ fn joined_eviction_releases_all_old_aliases_without_rebuilding_unrelated_frames(
         .get_or_init_execution_state(|| Ok(backend.clone()))
         .unwrap();
     let mut registry = crate::parallel::Registry::default();
-    registry.use_hardware();
+    registry.use_fastmem();
     let report = memory.memory_report();
     report.bind_read_waker(Arc::new(|_| {}));
     let view = memory.parallel_view(&mut registry).unwrap();
@@ -123,7 +123,7 @@ fn joined_eviction_releases_all_old_aliases_without_rebuilding_unrelated_frames(
         "retained view must block withdrawal"
     );
     drop(view);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert!(memory.activate_proc_reads() && wait.ready());
     assert!(backend.0.replace(Vec::new()).is_empty());
     assert_eq!(pressure.scanned_pages(), 0);
@@ -133,7 +133,7 @@ fn joined_eviction_releases_all_old_aliases_without_rebuilding_unrelated_frames(
         "no-op kept the original snapshot"
     );
     drop(view);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
 
     // Peers in this test binary can advance the process-wide backing
     // revision during the preceding no-op. Measure this eviction alone.
@@ -158,7 +158,7 @@ fn joined_eviction_releases_all_old_aliases_without_rebuilding_unrelated_frames(
         assert_eq!(view.read_array::<1>(BASE + n * PAGE_SIZE).unwrap(), [9]);
     }
     drop(view);
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     assert_eq!(memory.resident_bytes(), 4 * PAGE_SIZE as usize);
     assert!(group.release_mappings(8 * PAGE_SIZE as usize).is_none());
     assert!(!report.has_requested_reads());
@@ -292,7 +292,7 @@ fn private_first_write_charges_the_actual_writer_in_all_shared_memory_access_pat
                     .unwrap();
                 view.write(BASE, &[3]).unwrap();
                 drop(view);
-                memory.commit_parallel().unwrap();
+                memory.publish_joined().unwrap();
             }
         }
         assert_eq!(memory.read_array::<1>(BASE).unwrap(), [3]);
@@ -367,7 +367,7 @@ fn a_first_access_private_write_accounts_for_both_cache_and_cow_storage() {
                 .unwrap();
             view.write(BASE, &[1]).unwrap();
             drop(view);
-            memory.commit_parallel().unwrap();
+            memory.publish_joined().unwrap();
         } else {
             memory.write_array(BASE, [1]).unwrap();
         }
@@ -681,7 +681,7 @@ fn evicted_linear_extents_refault_with_original_offsets_and_isolate_cow() {
         );
     }
     drop(view);
-    mm.commit_parallel().unwrap();
+    mm.publish_joined().unwrap();
     mm.write_array(at(48), [237]).unwrap();
     for page in raw.iter() {
         if page.owners.mark_reclaimed() {
@@ -698,7 +698,7 @@ fn evicted_linear_extents_refault_with_original_offsets_and_isolate_cow() {
         panic!("cold file page")
     };
     drop(view);
-    mm.commit_parallel().unwrap();
+    mm.publish_joined().unwrap();
     assert!(mm.activate_proc_reads() && miss.wait.ready());
     let mut view = mm.parallel_view(&mut registry).unwrap();
     assert_eq!(view.read_array::<1>(at(45)).unwrap(), [61]);
@@ -707,7 +707,7 @@ fn evicted_linear_extents_refault_with_original_offsets_and_isolate_cow() {
         Err(MemoryError::Permission { .. })
     ));
     drop(view);
-    mm.commit_parallel().unwrap();
+    mm.publish_joined().unwrap();
     let child = mm.try_fork().unwrap();
     for i in 0..64 {
         let value = match i {
@@ -768,7 +768,7 @@ fn physical_translation_reclaim_requires_low_watermark_and_complete_join() {
     mm.get_or_init_execution_state(|| Ok(roots.clone()))
         .unwrap();
     let mut registry = crate::parallel::Registry::default();
-    registry.use_hardware();
+    registry.use_fastmem();
     let report = mm.memory_report();
     report.bind_read_waker(Arc::new(|_| {}));
     let mut view = mm.parallel_view(&mut registry).unwrap();
@@ -776,7 +776,7 @@ fn physical_translation_reclaim_requires_low_watermark_and_complete_join() {
         view.write_array(anon + n * PAGE_SIZE, [n as u8]).unwrap();
     }
     drop(view);
-    mm.commit_parallel().unwrap();
+    mm.publish_joined().unwrap();
     let resident = mm.resident_bytes();
     assert_eq!(resident, 128 * PAGE_SIZE as usize);
     for (available, dropped, targeted) in [(low, 0, 1), (low - 1, 1, 1), (low, 1, 2)] {
@@ -796,14 +796,14 @@ fn physical_translation_reclaim_requires_low_watermark_and_complete_join() {
         assert!(!mm.activate_proc_reads());
         assert_eq!(roots.dropped.load(Relaxed), before);
         drop(view);
-        mm.commit_parallel().unwrap();
+        mm.publish_joined().unwrap();
         assert!(mm.activate_proc_reads() && wait.ready());
         assert_eq!(roots.dropped.load(Relaxed), dropped);
         assert_eq!(roots.targeted.load(Relaxed), targeted);
         assert_eq!(mm.resident_bytes(), resident);
         assert_eq!(
             mm.owner
-                .parallel_cache
+                .software_cache
                 .as_ref()
                 .unwrap()
                 .anonymous_frame_cached(anon),

@@ -26,14 +26,14 @@ impl Interpreter {
 }
 
 impl Snapshot {
-    pub(super) fn hardware(&self) -> bool {
+    pub(super) fn fastmem(&self) -> bool {
         self.interpreter.is_none()
     }
     pub(super) fn fast_reads(&self) -> bool {
         self.interpreter.as_ref().is_some_and(|i| i.fast_reads)
     }
     pub(super) fn refresh_mmu_all(&mut self) {
-        if self.hardware() {
+        if self.fastmem() {
             return;
         }
         let source = self.anonymous.index().pages.clone();

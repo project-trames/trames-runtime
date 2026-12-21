@@ -142,7 +142,7 @@ fn mapped_sync_retains_original_resources_and_completion_across_unmap_and_handof
     assert!(!pending.interruptible());
     assert_eq!(first.calls.load(Ordering::Relaxed), 0);
     drop((wait, source, old_target, view));
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     memory.unmap(0x1000, 3 * PAGE_SIZE).unwrap();
     replacement.map(&mut memory, 0x1000);
     let new_target = target();

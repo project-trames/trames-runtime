@@ -12,10 +12,10 @@ use trames_session::RuntimeOptions;
 mod commands;
 #[path = "console.rs"]
 mod console;
-#[path = "display.rs"]
-mod display;
 #[path = "disk.rs"]
 mod disk;
+#[path = "display.rs"]
+mod display;
 #[cfg(session_exit_bench)]
 #[path = "exit_bench.rs"]
 mod exit_bench;
@@ -104,6 +104,9 @@ pub(super) struct TranslationProbe {
     pub(super) epochs: AtomicUsize,
     pub(super) explicit: AtomicUsize,
     pub(super) indexes: AtomicUsize,
+    pub(super) resumes: AtomicUsize,
+    pub(super) from_user: AtomicUsize,
+    pub(super) to_user: AtomicUsize,
     pub(super) drains: AtomicUsize,
 }
 
@@ -223,6 +226,9 @@ static LOCAL: [Local; CPUS] = [const {
             epochs: AtomicUsize::new(0),
             explicit: AtomicUsize::new(0),
             indexes: AtomicUsize::new(0),
+            resumes: AtomicUsize::new(0),
+            from_user: AtomicUsize::new(0),
+            to_user: AtomicUsize::new(0),
             drains: AtomicUsize::new(0),
         },
         #[cfg(session_write_probe)]
@@ -459,7 +465,8 @@ pub fn trames_guest_entropy(bytes: &mut [u8]) -> Result<(), trames_shared::entro
     let last = &local().last_seed;
     let now = time::counter();
     let previous = last.load(Relaxed);
-    let due = previous != 0 && trames_kernel::entropy::reseed_due(previous as u64, now, time::frequency());
+    let due = previous != 0
+        && trames_kernel::entropy::reseed_due(previous as u64, now, time::frequency());
     if due {
         // The synchronous provider replaces this CPU's seed. No borrowed
         // memory, lock or random output crosses the device boundary.
@@ -468,7 +475,11 @@ pub fn trames_guest_entropy(bytes: &mut [u8]) -> Result<(), trames_shared::entro
     if previous == 0 || due {
         last.store(now.max(1) as usize, Relaxed);
     }
-    let page = if CPUS == 1 { HEADER + 4096 } else { stack_top() + 4096 };
+    let page = if CPUS == 1 {
+        HEADER + 4096
+    } else {
+        stack_top() + 4096
+    };
     // SAFETY: the monitor seeds a different supervisor-only page for every
     // CPU before releasing it. Only the owning CPU can call this synchronous,
     // allocation-free routine. No scheduling, interrupt callback or monitor
@@ -561,8 +572,7 @@ fn idle_report(cpu: usize) -> Option<&'static [core::sync::atomic::AtomicU64; 12
 const IDLE_POLL_MIN_NS: u64 = 4_000;
 const IDLE_POLL_MAX_NS: u64 = 40_000;
 fn ns_to_ticks(ns: u64) -> u64 {
-    ((u128::from(time::frequency()) * u128::from(ns)) / 1_000_000_000)
-        .max(1) as u64
+    ((u128::from(time::frequency()) * u128::from(ns)) / 1_000_000_000).max(1) as u64
 }
 fn poll_eligible(reason: IdleReason) -> bool {
     CPUS > 1 && matches!(reason, IdleReason::Executor | IdleReason::Queue { .. })
@@ -625,8 +635,7 @@ impl CpuEvents for Events {
         #[cfg(session_write_probe)]
         let _poll = me.idle.poll(start);
         me.poll_wake.store(false, Relaxed);
-        me.polling
-            .store(true, core::sync::atomic::Ordering::SeqCst);
+        me.polling.store(true, core::sync::atomic::Ordering::SeqCst);
         loop {
             for _ in 0..16 {
                 if ready() || me.poll_wake.load(core::sync::atomic::Ordering::Acquire) {
@@ -641,7 +650,11 @@ impl CpuEvents for Events {
             if time::counter().saturating_sub(start) >= effective {
                 me.polling
                     .store(false, core::sync::atomic::Ordering::SeqCst);
-                if ready() || me.poll_wake.swap(false, core::sync::atomic::Ordering::SeqCst) {
+                if ready()
+                    || me
+                        .poll_wake
+                        .swap(false, core::sync::atomic::Ordering::SeqCst)
+                {
                     let next = budget.saturating_mul(2).clamp(min_ticks, max_ticks);
                     me.poll_ticks.store(next, Relaxed);
                     return true;
@@ -734,7 +747,10 @@ fn report_cpu() {
     let cpu = local();
     #[cfg(session_handoff_probe)]
     {
-        let values = cpu.handoff.each_ref().map(|count| count.load(Relaxed) as u64);
+        let values = cpu
+            .handoff
+            .each_ref()
+            .map(|count| count.load(Relaxed) as u64);
         // SAFETY: this CPU alone publishes the private report at retirement.
         // Words 20..35 belong to the independent idle probe.
         let base = (stack_top() + 8192 + 40 * 8) as *mut u64;
@@ -947,7 +963,10 @@ extern "C" fn start_session() -> ! {
     let status = board
         .boot(|| {
             let accelerator = gpu::attach();
-            let options = RuntimeOptions { vulkan_accelerator: accelerator.is_some(), ..Default::default() };
+            let options = RuntimeOptions {
+                vulkan_accelerator: accelerator.is_some(),
+                ..Default::default()
+            };
             let mut output = Console::default();
             let launch::Launch {
                 mut session,
@@ -1067,7 +1086,15 @@ extern "C" fn start_session() -> ! {
         ]);
         // 108..110 are register test and CPU feature inputs.
         #[cfg(session_write_probe)]
-        (HEADER as *mut u64).add(111).write(total(|cpu| &cpu.shared_roots));
+        (HEADER as *mut u64).add(77).cast::<[u64; 3]>().write([
+            total(|cpu| &cpu.translations.resumes),
+            total(|cpu| &cpu.translations.from_user),
+            total(|cpu| &cpu.translations.to_user),
+        ]);
+        #[cfg(session_write_probe)]
+        (HEADER as *mut u64)
+            .add(111)
+            .write(total(|cpu| &cpu.shared_roots));
         #[cfg(session_write_probe)]
         if disk::present() {
             (HEADER as *mut u64).add(112).cast::<[u64; 4]>().write([
@@ -1168,9 +1195,9 @@ impl Page {
             .checked_sub(DIRECT)
             .ok_or(MemoryError::BackingIo(95))?;
         let pa = ram::physical(offset);
-        if ram::descriptor(pa).is_none_or(|frame| {
-            frame.direct() != ptr || frame.table_shift().is_some()
-        }) {
+        if ram::descriptor(pa)
+            .is_none_or(|frame| frame.direct() != ptr || frame.table_shift().is_some())
+        {
             return Err(MemoryError::BackingIo(95));
         }
         Ok(Arc::new(Imported(mapping, pa)))
@@ -1197,7 +1224,7 @@ impl Drop for Page {
     }
 }
 // SAFETY: ownership and lifetime only, no Rust byte references here.
-// The original parallel View governs byte loans and mm joins. Each
+// The original mm governs byte loans and mapping lifetime. Each
 // hardware translation holds a strong reference through local detach.
 unsafe impl Send for Page {}
 unsafe impl Sync for Page {}
@@ -1242,7 +1269,7 @@ impl Drop for TablePage {
 /// Keep the original resident page (including its quota and any external
 /// publication token) for as long as a hardware entry can refer to it.
 struct Imported(SharedMapping, u64);
-// SAFETY: same View byte domain and pins as Page. Import accepts only complete
+// SAFETY: same mm byte domain and pins as Page. Import accepts only complete
 // aligned resident pages from our RAM pools. Permissions remain with the
 // original SharedPage and the fault admission, including read-only storage.
 unsafe impl HardwareStorage for Imported {

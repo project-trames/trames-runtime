@@ -315,7 +315,7 @@ mod tests {
         memory.import_mapping(0x10000, PAGE_SIZE, mapping).unwrap();
         let mut registry = crate::parallel::Registry::default();
         drop(memory.parallel_view(&mut registry).unwrap());
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         let before = registry.metrics.backing_page_checks;
         memory.write(0x10000, &[7; 4]).unwrap();
         let view = memory.parallel_view(&mut registry).unwrap();
@@ -325,7 +325,7 @@ mod tests {
         assert_eq!(view.instruction_identity(), data_epoch);
         drop(view);
         assert_eq!(registry.metrics.backing_page_checks, before);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         memory
             .protect(
                 0x10000,
@@ -340,7 +340,7 @@ mod tests {
         memory.write(0x10000, &0xd503201fu32.to_le_bytes()).unwrap();
         assert_ne!(memory.instruction_page_identity(0x10000).unwrap(), before);
         drop(memory.parallel_view(&mut registry).unwrap());
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         let before = registry.metrics.backing_page_checks;
         backing_changed();
         let view = memory.parallel_view(&mut registry).unwrap();
@@ -361,22 +361,24 @@ mod tests {
         memory.import_mapping(0x20000, PAGE_SIZE, mapping).unwrap();
         memory.write(0x10000, &[31]).unwrap();
         let start = revision.load(Ordering::Relaxed);
-        let mut registry = crate::parallel::Registry::default();
-        registry.use_hardware();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+
+        let mut view = memory.task_memory().unwrap();
         let mut bytes = [0; 8];
         let held = view.exclusive_read(0x20000, &mut bytes).unwrap();
-        let token = view.hardware_write_frame(0x10000).unwrap();
+        let token = view
+            .mm()
+            .hosted_root()
+            .hardware_write_frame(0x10000)
+            .unwrap();
         let publication = token.needs_publication();
-        view.mark_hardware_frame_write(token).unwrap();
+        view.mm().hosted_root().publish_dirty(&token).unwrap();
         assert_eq!(revision.load(Ordering::Relaxed), start);
         assert!(!publication);
         view.write_array(0x10000, [52]).unwrap();
         assert_eq!(revision.load(Ordering::Relaxed), start);
         assert!(view.exclusive_write(0x20000, &bytes, Some(held)).unwrap());
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         assert_eq!(memory.read_array::<1>(0x10000).unwrap(), [52]);
         assert_eq!(memory.read_array::<1>(0x20000).unwrap(), [0]);
     }
@@ -392,19 +394,20 @@ mod tests {
             memory.map(base, PAGE_SIZE, Permissions::RW).unwrap();
             memory.import_mapping(base, PAGE_SIZE, mapping).unwrap();
             memory.write(base, &[7]).unwrap();
-            let mut registry = crate::parallel::Registry::default();
-            registry.use_hardware();
+
             let mut writes = if tracked {
                 crate::HardwareWrites::with_dirty_tracking()
             } else {
                 crate::HardwareWrites::default()
             };
-            let mut view = memory.parallel_view(&mut registry).unwrap();
-            view.enable_hardware();
-            writes.replace(base, Some(view.hardware_write_frame(base).unwrap()));
+            let view = memory.task_memory().unwrap();
+            writes.replace(
+                base,
+                Some(view.mm().hosted_root().hardware_write_frame(base).unwrap()),
+            );
             writes.publish(view.mm()).unwrap();
             drop(view);
-            memory.commit_parallel().unwrap();
+            memory.publish_joined().unwrap();
             for execute in [true, false] {
                 memory
                     .protect(
@@ -416,8 +419,7 @@ mod tests {
                         },
                     )
                     .unwrap();
-                let mut view = memory.parallel_view(&mut registry).unwrap();
-                view.enable_hardware();
+                let view = memory.task_memory().unwrap();
                 let old = revision.load(Ordering::Relaxed);
                 let code = view.instruction_page_identity(base);
                 if execute {
@@ -426,7 +428,10 @@ mod tests {
                 assert_eq!(writes.publish(view.mm()), Err(MemoryError::InvalidRange));
                 assert_eq!(revision.load(Ordering::Relaxed), old);
                 assert_eq!(view.instruction_page_identity(base), code);
-                writes.replace(base, Some(view.hardware_write_frame(base).unwrap()));
+                writes.replace(
+                    base,
+                    Some(view.mm().hosted_root().hardware_write_frame(base).unwrap()),
+                );
                 writes.publish(view.mm()).unwrap();
                 if execute {
                     assert_ne!(view.instruction_page_identity(base), code);
@@ -434,7 +439,7 @@ mod tests {
                     assert_eq!(revision.load(Ordering::Relaxed), old + 1);
                 }
                 drop(view);
-                memory.commit_parallel().unwrap();
+                memory.publish_joined().unwrap();
             }
             writes.remove_range(base..base + PAGE_SIZE);
             memory.unmap(base, PAGE_SIZE).unwrap();
@@ -453,21 +458,30 @@ mod tests {
             .unwrap();
         memory.map(0x20000, PAGE_SIZE, Permissions::RW).unwrap();
         memory.import_mapping(0x20000, PAGE_SIZE, mapping).unwrap();
-        let mut registry = crate::parallel::Registry::default();
-        registry.use_hardware();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+
+        let mut view = memory.task_memory().unwrap();
         view.write_array(0x10000, [0; 8]).unwrap();
         view.read_array::<1>(0x20000).unwrap();
-        let first = view.hardware_write_frame(0x10000).unwrap();
-        let alias = view.hardware_write_frame(0x20000).unwrap();
+        let first = view
+            .mm()
+            .hosted_root()
+            .hardware_write_frame(0x10000)
+            .unwrap();
+        let alias = view
+            .mm()
+            .hosted_root()
+            .hardware_write_frame(0x20000)
+            .unwrap();
         assert!(first.needs_publication());
         assert!(first.publication_word().is_none());
         assert!(Arc::ptr_eq(first.publication_epoch().unwrap(), &revision));
         assert!(Arc::ptr_eq(alias.publication_epoch().unwrap(), &revision));
         let mut bytes = [0; 8];
         let reservation = view.exclusive_read(0x20000, &mut bytes).unwrap();
-        view.mark_hardware_frame_write(first.clone()).unwrap();
+        view.mm()
+            .hosted_root()
+            .publish_dirty(&first.clone())
+            .unwrap();
         assert_eq!(revision.load(Ordering::Relaxed), 1);
         assert!(!view
             .exclusive_write(0x20000, &bytes, Some(reservation))
@@ -475,7 +489,7 @@ mod tests {
         view.write_array(0x10000, [37]).unwrap();
         assert_eq!(view.read_array::<1>(0x20000).unwrap(), [37]);
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         assert_eq!(memory.read_array::<1>(0x10000).unwrap(), [37]);
         memory
             .protect(
@@ -487,20 +501,23 @@ mod tests {
                 },
             )
             .unwrap();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
-        let code = view.hardware_write_frame(0x10000).unwrap();
+        let view = memory.task_memory().unwrap();
+        let code = view
+            .mm()
+            .hosted_root()
+            .hardware_write_frame(0x10000)
+            .unwrap();
         assert!(code.publication_epoch().is_none());
         assert!(code.publication_word().is_some());
         let before = view.instruction_page_identity(0x10000).unwrap();
         let current_epoch = revision.load(Ordering::Relaxed);
         assert_eq!(
-            view.mark_hardware_frame_write(first),
+            view.mm().hosted_root().publish_dirty(&first),
             Err(MemoryError::InvalidRange)
         );
         assert_eq!(revision.load(Ordering::Relaxed), current_epoch);
         assert_eq!(view.instruction_page_identity(0x10000).unwrap(), before);
-        view.mark_hardware_frame_write(code).unwrap();
+        view.mm().hosted_root().publish_dirty(&code).unwrap();
         assert_ne!(view.instruction_page_identity(0x10000).unwrap(), before);
     }
     #[test]

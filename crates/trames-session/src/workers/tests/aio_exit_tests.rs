@@ -113,7 +113,7 @@ fn fatal_aio_wait_releases_the_only_slot_without_requeueing_exit_or_discarding_o
     assert!(!original_wake.ready());
     let (work, result) = disk.0.lock().unwrap().take().unwrap();
     result.complete(work.run());
-    memory.commit_parallel().unwrap();
+    memory.publish_joined().unwrap();
     let direct = trames_linux::DirectSyscalls::new(vfs.direct_descriptors())
         .with_aio(aio, vfs.native_events());
     assert!(matches!(

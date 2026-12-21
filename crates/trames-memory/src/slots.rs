@@ -334,15 +334,18 @@ impl<T, const PAGED: bool> IntoIterator for Table<T, PAGED> {
 /// Stable, independently revocable slots. The original owner supplies the
 /// index, so retiring a record never renumbers or moves another record.
 /// Only the directory spans holes. A leaf holds at most one page of slots.
+#[cfg(any(feature = "software-execution", test))]
 pub(super) struct Sparse<T> {
     leaves: Slots<Leaf<T>>,
 }
 
+#[cfg(any(feature = "software-execution", test))]
 struct Leaf<T> {
     slots: Vec<Option<T>>,
     live: usize,
 }
 
+#[cfg(any(feature = "software-execution", test))]
 impl<T> Sparse<T> {
     const PER_LEAF: usize = {
         let size = core::mem::size_of::<Option<T>>();

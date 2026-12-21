@@ -32,7 +32,7 @@ pub struct Gate<const WAIT_WRITERS: bool = true> {
 pub struct Reader<'a, const W: bool> {
     gate: &'a Gate<W>,
     #[cfg(feature = "hosted")]
-    guard: Option<parking_lot::RwLockReadGuard<'a, ()>>,
+    guard: core::cell::Cell<Option<parking_lot::RwLockReadGuard<'a, ()>>>,
     local: PhantomData<*mut ()>,
 }
 impl<const W: bool> Drop for Reader<'_, W> {
@@ -68,10 +68,29 @@ impl Reader<'_, false> {
     pub fn try_exclusive<R>(&self, run: impl FnOnce() -> R) -> Option<R> {
         #[cfg(feature = "hosted")]
         {
-            // Hosted recursive readers have no atomic upgrade. Keep the
-            // existing joined fallback rather than releasing a live permit.
-            let _ = run;
-            None
+            // Obtain the upgradable permit *before* returning our shared
+            // permit. A queued writer or another installer simply wins. No
+            // gap opens, and recursive readers never wait behind a writer.
+            use parking_lot::{RwLockUpgradableReadGuard as Upgradable, RwLockWriteGuard};
+            let promotion = self.gate.scopes.try_upgradable_read()?;
+            drop(self.guard.take());
+            let writer = match Upgradable::try_upgrade(promotion) {
+                Ok(guard) => guard,
+                Err(read) => {
+                    self.guard.set(Some(Upgradable::downgrade(read)));
+                    return None;
+                }
+            };
+            struct Restore<'r, 'a>(&'r Reader<'a, false>, Option<RwLockWriteGuard<'a, ()>>);
+            impl Drop for Restore<'_, '_> {
+                fn drop(&mut self) {
+                    let read = RwLockWriteGuard::downgrade(self.1.take().unwrap());
+                    self.0.guard.set(Some(read));
+                    self.0.gate.changed.notify_mutex_unlock();
+                }
+            }
+            let _restore = Restore(self, Some(writer));
+            Some(run())
         }
         #[cfg(not(feature = "hosted"))]
         {
@@ -119,7 +138,7 @@ impl<const W: bool> Gate<W> {
     pub fn read(&self) -> Reader<'_, W> {
         Reader {
             gate: self,
-            guard: Some(self.scopes.read_recursive()),
+            guard: core::cell::Cell::new(Some(self.scopes.read_recursive())),
             local: PhantomData,
         }
     }
@@ -143,7 +162,7 @@ impl<const W: bool> Gate<W> {
         Some(Reader {
             gate: self,
             #[cfg(feature = "hosted")]
-            guard: Some(self.scopes.try_read_recursive()?),
+            guard: core::cell::Cell::new(Some(self.scopes.try_read_recursive()?)),
             local: PhantomData,
         })
     }
@@ -507,7 +526,6 @@ mod tests {
         }
     }
 
-    #[cfg(not(feature = "hosted"))]
     #[test]
     fn promotion_never_releases_the_current_read_or_waits_for_another() {
         let gate = Gate::<false>::default();

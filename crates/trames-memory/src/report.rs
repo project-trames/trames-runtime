@@ -361,23 +361,29 @@ mod tests {
 
     #[test]
     fn warm_admission_without_a_reader_or_fault_needs_no_service() {
-        for hardware in [false, true] {
-            let mut m = Memory::default();
-            m.map(0x10000, PAGE_SIZE, Permissions::RW).unwrap();
-            let mut registry = parallel::Registry::default();
-            if hardware {
-                registry.use_hardware_cow();
-            }
-            let view = m.parallel_view(&mut registry).unwrap();
-            assert_eq!(view.read_array::<1>(0x10000), Ok([0]));
-            assert!(m.owner.mm.observed().is_none());
-            drop(m);
-            assert!(view.mm().service().is_none());
-            assert_eq!(
-                view.mm().demand(0x20000, 21),
-                MemoryError::Unmapped(0x20000)
-            );
-        }
+        let mut m = Memory::default();
+        m.map(0x10000, PAGE_SIZE, Permissions::RW).unwrap();
+        let task = m.task_memory().unwrap();
+        assert_eq!(task.read_array::<1>(0x10000), Ok([0]));
+        assert!(m.owner.mm.observed().is_none());
+        assert!(!m.has_software_translations());
+        drop(m);
+        assert!(task.mm().service().is_none());
+        assert_eq!(
+            task.mm().demand(0x20000, 21),
+            MemoryError::Unmapped(0x20000)
+        );
+        let mut m = Memory::default();
+        m.map(0x10000, PAGE_SIZE, Permissions::RW).unwrap();
+        let view = m.parallel_view(&mut Default::default()).unwrap();
+        assert_eq!(view.read_array::<1>(0x10000), Ok([0]));
+        assert!(m.owner.mm.observed().is_none());
+        drop(m);
+        assert!(view.mm().service().is_none());
+        assert_eq!(
+            view.mm().demand(0x20000, 21),
+            MemoryError::Unmapped(0x20000)
+        );
     }
 
     #[test]
@@ -697,7 +703,7 @@ mod tests {
         let mut view = memory.parallel_view(&mut registry).unwrap();
         view.write(0x1000, &[99]).unwrap();
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         memory.memory_report();
         assert_ne!(memory.instruction_revision(), code);
         assert!(Arc::ptr_eq(&original, &report.0.state.load()));
@@ -797,7 +803,7 @@ mod tests {
         assert_eq!(view.proc_read_chunk(0x4000, &mut out), Some(Ok(())));
         assert_eq!(&out, b"copy");
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         assert_eq!(memory.read_proc_chunk(0x4000, &mut out), Ok(()));
         assert_eq!(
             memory.pin_read(0x4000, 4).unwrap().read(0, 4).unwrap(),
@@ -868,7 +874,7 @@ mod tests {
         borrower.write(0x1000, &[8]).unwrap();
         assert_eq!(borrower.read_array::<1>(0x1000).unwrap(), [8]);
         drop(borrower);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         assert_eq!(memory.read_array::<1>(0x1000).unwrap(), [8]);
         assert!(!report.alive());
     }
@@ -900,7 +906,7 @@ mod tests {
         .join()
         .unwrap();
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         memory.unmap(0x1000, PAGE_SIZE).unwrap();
         assert_eq!(report.resident_bytes(), 0);
         assert_eq!(

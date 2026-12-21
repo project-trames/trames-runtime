@@ -720,7 +720,7 @@ pub(crate) mod tests {
             let view = m.parallel_view(&mut Default::default()).unwrap();
             assert_eq!(view.read_array::<4>(alias + 4).unwrap(), 1u32.to_le_bytes());
         }
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         m.discard(alias, PAGE_SIZE).unwrap();
         m.discard(private, PAGE_SIZE).unwrap();
         for at in [alias, private] {
@@ -737,7 +737,7 @@ pub(crate) mod tests {
                 assert!(matches!(view.write(at, &[0; 4]), Err(MemoryError::Bus(_))));
             }
         }
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         m.write_array(QUEUE + 4, 2u32.to_le_bytes()).unwrap();
         assert_eq!(
             child.read_array::<4>(alias + 4).unwrap(),

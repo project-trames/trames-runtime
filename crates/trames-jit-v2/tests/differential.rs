@@ -792,10 +792,10 @@ fn resident_hardware_pages_survive_calls_fallbacks_and_unrelated_host_borrows() 
     m.map(0x3000, PAGE_SIZE, Permissions::RW).unwrap();
     m.write_array(0x2000, 7u64.to_le_bytes()).unwrap();
     m.write_array(0x3000, 9u64.to_le_bytes()).unwrap();
-    let mut registry = trames_memory::parallel::Registry::default();
-    Cpu::prepare_hardware_memory(&mut m, &mut registry).unwrap();
+    let mut registry = Cpu::memory_context();
+    Cpu::initialize_mm(&mut m).unwrap();
     let mut view = m.parallel_view(&mut registry).unwrap();
-    Cpu::prepare_hardware_view(&mut view);
+    Cpu::bind_access(&mut view);
     let mut cpu = Cpu::new(0x1000, 0x2ff0);
     cpu.set_x(0, 0x2000);
     cpu.set_x(1, 0x3000);
@@ -826,10 +826,10 @@ fn resident_hardware_pages_survive_calls_fallbacks_and_unrelated_host_borrows() 
         "one page rearmed, other page retained"
     );
     drop(view);
-    m.commit_parallel().unwrap();
+    m.publish_joined().unwrap();
     m.protect(0x3000, PAGE_SIZE, Permissions::NONE).unwrap();
     let mut view = m.parallel_view(&mut registry).unwrap();
-    Cpu::prepare_hardware_view(&mut view);
+    Cpu::bind_access(&mut view);
     cpu.set_pc(0x1000);
     assert!(matches!(
         cpu.run_cooperative(&mut engine, &mut view, 100),
@@ -963,8 +963,8 @@ fn resident_bindings_follow_cow_and_engine_address_space_changes() {
         return;
     }
     let mut parent = memory(&[0xf9000001, 0xf9400002, 0xd4000001]);
-    let mut registry = trames_memory::parallel::Registry::default();
-    Cpu::prepare_hardware_memory(&mut parent, &mut registry).unwrap();
+    let mut registry = Cpu::memory_context();
+    Cpu::initialize_mm(&mut parent).unwrap();
     let mut engine = Engine::default();
     let mut cpu = Cpu::new(0x1000, 0x2ff0);
     let run = |cpu: &mut Cpu,
@@ -973,7 +973,7 @@ fn resident_bindings_follow_cow_and_engine_address_space_changes() {
                registry: &mut trames_memory::parallel::Registry,
                value| {
         let mut view = m.parallel_view(registry).unwrap();
-        Cpu::prepare_hardware_view(&mut view);
+        Cpu::bind_access(&mut view);
         cpu.set_pc(0x1000);
         cpu.set_x(0, 0x2000);
         cpu.set_x(1, value);
@@ -983,7 +983,7 @@ fn resident_bindings_follow_cow_and_engine_address_space_changes() {
         ));
         assert_eq!(cpu.x(2), value);
         drop(view);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
     };
     run(&mut cpu, &mut engine, &mut parent, &mut registry, 7);
     let child = parent.clone();
@@ -1021,10 +1021,10 @@ fn present_dynamic_code_epoch_keeps_links_and_invalidates_on_rewrite() {
         },
     )
     .unwrap();
-    let mut registry = trames_memory::parallel::Registry::default();
-    Cpu::prepare_hardware_memory(&mut m, &mut registry).unwrap();
+    let mut registry = Cpu::memory_context();
+    Cpu::initialize_mm(&mut m).unwrap();
     let mut view = m.parallel_view(&mut registry).unwrap();
-    Cpu::prepare_hardware_view(&mut view);
+    Cpu::bind_access(&mut view);
     assert!(view
         .instruction_epochs()
         .unwrap()
@@ -1353,10 +1353,10 @@ fn cooperative_direct_edges_and_carried_memory_base_preserve_full_state() {
 fn hardware_view_retains_ordinary_code_proofs_and_rejects_actual_hardware_bytes() {
     use trames_memory::{Access, CpuMemory, FastmemAllocator};
     let mut memory = memory(&[0x91000400, 0xd4000001]);
-    let mut registry = trames_memory::parallel::Registry::default();
-    Cpu::prepare_hardware_memory(&mut memory, &mut registry).unwrap();
+    let mut registry = Cpu::memory_context();
+    Cpu::initialize_mm(&mut memory).unwrap();
     let mut view = memory.parallel_view(&mut registry).unwrap();
-    Cpu::prepare_hardware_view(&mut view);
+    Cpu::bind_access(&mut view);
     view.fetch_u32(0x1000).unwrap();
     assert!(view.instruction_sharing_identity(0x1000).is_some());
     let mut words = [0; 2];

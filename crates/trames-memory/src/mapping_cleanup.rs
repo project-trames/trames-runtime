@@ -55,7 +55,7 @@ impl MappingLease {
         if memory.owner.mm.identity != self.identity {
             return Err(MemoryError::InvalidRange);
         }
-        if !memory.parallel_views_quiescent() {
+        if !memory.tasks_idle() {
             return Ok(false);
         }
         if let Some(objects) = &self.objects {
@@ -126,10 +126,10 @@ impl Memory {
         if !self.mapping_cleanup_pending() {
             return Ok(true);
         }
-        if !self.parallel_views_quiescent() {
+        if !self.tasks_idle() {
             return Ok(false);
         }
-        self.commit_parallel()?;
+        self.publish_joined()?;
         let cleanup = self.owner.mapping_cleanup.as_ref().unwrap().clone();
         loop {
             let mut pending = cleanup.objects.with(|objects| {

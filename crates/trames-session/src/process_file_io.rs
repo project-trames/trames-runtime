@@ -167,12 +167,12 @@ impl<C: Cpu> Kernel<C> {
             return Ok(true);
         }
         let signal = trames_shared::IoSignal::new(pid, Arc::downgrade(&self.byte_target));
-        let mut subscriptions = lifecycle::layouts::wait_view(&p.memory, &signal);
+        let mut subscriptions = lifecycle::layouts::wait_access(&p.memory, &signal);
         // A writer may have arrived after this mm's last commit. Release the
         // root lease before parking; external generations retain their own.
-        subscriptions.push(p.memory.subscribe_parallel_idle(&signal));
+        subscriptions.push(p.memory.subscribe_last_task(&signal));
         p.cpu.clear_exclusive();
-        p.memory.commit_retired_parallel()?;
+        p.memory.publish_retiring()?;
         p.layout_wait = Some(tasks::AdmissionWait {
             signal,
             subscriptions,
@@ -704,7 +704,7 @@ mod tests {
         k.poll_file_layouts();
         assert!(
             !result.finished(),
-            "original external View excludes mutation"
+            "original external borrower excludes mutation"
         );
         let mut peer = k.processes.remove(&2).unwrap();
         assert!(!k.admit_owner_layouts(2, &mut peer).unwrap());

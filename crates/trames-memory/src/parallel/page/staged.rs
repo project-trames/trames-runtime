@@ -98,7 +98,7 @@ impl Guard<'_> {
     }
     /// The original region/hardware guard stays held through callback, writeback
     /// and unwind. No guest slice is lent; callbacks still execute exactly once.
-    pub(in crate::parallel) fn staged_atomic<T>(
+    pub(crate) fn staged_atomic<T>(
         &mut self,
         offset: usize,
         len: usize,

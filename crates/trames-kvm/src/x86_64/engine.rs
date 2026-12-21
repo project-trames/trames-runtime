@@ -16,9 +16,7 @@ use std::{
 use trames_engine::{CpuFault, SliceOutcome};
 use trames_execution::{GuestAbi, X86_64Abi, X86_64Exception, X86_64UserState};
 use trames_kernel::signal::x86_64::{classify_exception, Exception};
-use trames_memory::{
-    parallel::View, Access, CpuMemory, HardwareAdmission, HardwareWait, MemoryError,
-};
+use trames_memory::{Access, CpuMemory, HardwareAdmission, HardwareWait, MemoryError, TaskMemory};
 use trames_x86_64::checkpoint::{self, Location};
 type Fault = CpuFault<X86_64Abi>;
 type Outcome = SliceOutcome<X86_64Abi>;
@@ -104,13 +102,13 @@ impl Executor {
     fn space(&self) -> &Arc<SharedSpace> {
         self.current_space.as_ref().expect("prepared hardware mm")
     }
-    fn synchronize(&mut self, memory: &View) -> std::result::Result<(), Fault> {
+    fn synchronize(&mut self, memory: &TaskMemory) -> std::result::Result<(), Fault> {
         self.machine.check_root().map_err(Self::host)?;
         let space = memory
             .mm()
             .execution_state::<SharedSpace>()
             .ok_or_else(|| Self::host("missing prepared KVM SharedSpace"))?;
-        space.ensure_prepared(memory).map_err(Self::host)?;
+        space.ensure_prepared(memory.mm()).map_err(Self::host)?;
         let slot = self.machine.id as usize;
         if self
             .current_space
@@ -121,7 +119,7 @@ impl Executor {
             self.tlb_lease.take();
             self.current_space.take();
             self.synced_pml4_version = 0;
-            self.tlb_lease = Some(space.register(slot, &self.interrupt));
+            self.tlb_lease = Some(space.register(memory.mm(), slot, &self.interrupt));
             self.current_space = Some(space.clone());
             self.machine
                 .sync_shared_root(&space.tables, &mut self.synced_pml4_version)
@@ -180,22 +178,48 @@ impl Executor {
     }
     fn map_page(
         &mut self,
-        memory: &mut View,
+        memory: &mut TaskMemory,
         address: u64,
         access: Access,
         state: &X86_64UserState,
     ) -> std::result::Result<(), Fault> {
         let space = self.space().clone();
-        let mut before = 0;
-        memory.with_mapping_read(|memory| {
-            before = space.tables.tlb_generation();
-            self.install_page(memory, address, access, state.regs.rip)
-        })?;
+        let task = memory.fault();
+        let mut retried = false;
+        let before = loop {
+            let mut before = 0;
+            let result = task.mm().with_hosted_root(|memory| {
+                before = space.tables.tlb_generation();
+                self.install_page(memory, &task, address, access, state.regs.rip)
+            });
+            if let Err(Fault::Memory { error, .. }) = &result {
+                if !retried {
+                    // SAFETY: this stopped vCPU is registered on this mm.
+                    // Every user services the shared TLB before native entry.
+                    let retry = unsafe {
+                        self.tlb_lease.as_ref().unwrap().retry_private_write(
+                            &task,
+                            error,
+                            |bytes| self.vm.page(Some(bytes)),
+                        )
+                    }
+                    .map_err(|error| Self::memory(state.regs.rip, error))?;
+                    if retry {
+                        retried = true;
+                        continue;
+                    }
+                }
+            }
+            result?;
+            break before;
+        };
+        // Never hold the reader while waiting for another CPU's acknowledgement.
         self.finish_mapping(before)
     }
     fn install_page(
         &mut self,
-        memory: &View,
+        memory: &trames_memory::RootRead<'_>,
+        task: &trames_memory::HardwareFault<'_>,
         address: u64,
         access: Access,
         pc: u64,
@@ -237,7 +261,8 @@ impl Executor {
             }
         }
         let HardwareAdmission { owner, info, write } = unsafe {
-            memory.admit_hardware_page(
+            memory.resolve_hosted(
+                task,
                 address,
                 access,
                 |bytes| vm.page(bytes),
@@ -267,7 +292,7 @@ impl Executor {
     fn finish_save(&mut self) -> Result<u8> {
         // A visible pending hard exception enters the monitor before resuming
         // the current user instruction. A partial save is trusted straight-line
-        // code. Retain the original View/bindings until this boundary completes.
+        // code. Retain the original TaskMemory/bindings until this boundary completes.
         let begin = Instant::now();
         let _guard = unsafe {
             self.timer.arm(
@@ -320,7 +345,7 @@ impl Executor {
     pub fn run(
         &mut self,
         state: &mut X86_64UserState,
-        memory: &mut View,
+        memory: &mut TaskMemory,
         quantum: Duration,
     ) -> Outcome {
         self.run_with_media(state, memory, quantum, Default::default())
@@ -328,7 +353,7 @@ impl Executor {
     pub fn run_with_media(
         &mut self,
         state: &mut X86_64UserState,
-        memory: &mut View,
+        memory: &mut TaskMemory,
         quantum: Duration,
         media: trames_x86_64::native::MediaCalls,
     ) -> Outcome {
@@ -340,7 +365,6 @@ impl Executor {
             state.orig_rax,
         );
         let result = (|| -> std::result::Result<Outcome, Fault> {
-            memory.refresh_mappings();
             let retained = self.budget.take();
             let now = Instant::now();
             if quantum.is_zero()
@@ -433,7 +457,6 @@ impl Executor {
                     && interrupt.requests.peek() == trames_execution::run_request::TLB
                 {
                     self.service_shared().map_err(Self::host)?;
-                    memory.refresh_mappings();
                     continue;
                 }
                 // Publish all stores even on a subsequent CPU/transport error.
@@ -565,7 +588,7 @@ impl Executor {
 impl Drop for Executor {
     fn drop(&mut self) {
         self.finish_assignment();
-        // No View is retained here. Detach the private root before the mm's
+        // No TaskMemory is retained here. Detach the private root before the mm's
         // final strong owner can disappear or this stopped fd can be reused.
         let _ = self.machine.detach_shared();
         self.tlb_lease.take();

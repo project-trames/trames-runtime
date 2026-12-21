@@ -158,9 +158,9 @@ impl<C: Cpu> Lifecycle<C> {
                         task.read().signals.io.lifecycle().request_exit(1);
                         return Ok(true);
                     }
-                    let mut registry = self.registry.share();
+                    let mut registry = self.registry.worker();
                     let mut error = None;
-                    let mut views = dispatch::prepare_views(
+                    let mut views = dispatch::attach_tasks(
                         &self.tasks,
                         &mut registry,
                         &[(id, slot)],
@@ -173,13 +173,13 @@ impl<C: Cpu> Lifecycle<C> {
                     }
                     if views.is_none() {
                         work.signal.reset();
-                        let subscriptions = layouts::wait_view(&task.read().memory, &work.signal);
+                        let subscriptions = layouts::wait_access(&task.read().memory, &work.signal);
                         if work.signal.ready() {
                             // A provider/borrow may have become available while
                             // subscribing. Retry once, never spin on an actually
                             // excluded legacy backing. Its original Ready task
                             // retains the existing solo/admission route.
-                            views = dispatch::prepare_views(
+                            views = dispatch::attach_tasks(
                                 &self.tasks,
                                 &mut registry,
                                 &[(id, slot)],
@@ -204,12 +204,12 @@ impl<C: Cpu> Lifecycle<C> {
                     }
                     let mut views = views.expect("ready source host child");
                     let raw = task.read().cpu.shared_raw_memory();
-                    self.admit_private_views(
+                    self.admit_software_group(
                         &mut views,
                         &mut registry,
                         core::iter::once((id, raw)),
                     );
-                    let (_, _, view) = views.pop().expect("host child View");
+                    let (_, _, view) = views.pop().expect("host child memory");
                     let job = self.dispatch.job(
                         (id, task),
                         view,
@@ -219,7 +219,11 @@ impl<C: Cpu> Lifecycle<C> {
                         &mut Default::default(),
                     );
                     epoch.admit_live(job);
-                    self.report.lock().unwrap().memory.merge(registry.metrics);
+                    self.report
+                        .lock()
+                        .unwrap()
+                        .memory
+                        .merge(registry.statistics());
                     return Ok(true);
                 }
                 Phase::Taken => unreachable!("original host operation retained"),
@@ -476,7 +480,7 @@ mod tests {
             true,
         );
         epoch.bind_lifecycle(lifecycle);
-        for (id, _, view) in k.prepare_parallel_views(&[(1, 0)]).unwrap() {
+        for (id, _, view) in k.attach_cohort(&[(1, 0)]).unwrap() {
             epoch.add(k.capture_worker(
                 id,
                 view,

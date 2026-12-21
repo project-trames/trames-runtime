@@ -177,11 +177,7 @@ impl HardwareWrites {
         // removing/reinserting three trees and dropping/recreating epoch owners.
         if let Some(new) = write.as_ref() {
             if let Some(old) = self.bindings.get_mut(&va) {
-                if old.binding.ptr_eq(&new.binding)
-                    && (old.vm, old.base, old.storage, old.root)
-                        == (new.vm, new.base, new.storage, new.root)
-                    && old.grant.same(&new.grant)
-                {
+                if old.same_destination(new) {
                     *old = write.expect("present replacement");
                     return;
                 }
@@ -398,7 +394,10 @@ impl HardwareWrites {
             return Err(MemoryError::InvalidRange);
         }
         let since = self.validated.load(Relaxed);
-        let current = mm.write_generation();
+        // Use the same clock as the table reconciler. A post-fork
+        // grant is valid from its actual issue point even when the fork
+        // did not add or remove any file slots.
+        let current = mm.hardware_generation();
         if since != 0 && since == current {
             return Ok(());
         }
@@ -492,7 +491,7 @@ impl HardwareWrites {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{parallel::Registry, Memory};
+    use crate::Memory;
     use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
     #[test]
@@ -512,13 +511,11 @@ mod tests {
         memory.write_array(8192, [0u8]).unwrap();
         memory.prepare_hardware().unwrap();
         let before_device = device.load(Relaxed);
-        let mut registry = Registry::default();
-        registry.use_hardware();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
-        let shared = view.hardware_write_frame(4096).unwrap();
+
+        let view = memory.task_memory().unwrap();
+        let shared = view.mm().hosted_root().hardware_write_frame(4096).unwrap();
         let writers = shared.writers().expect("versioned shared page").clone();
-        let external = view.hardware_write_frame(8192).unwrap();
+        let external = view.mm().hosted_root().hardware_write_frame(8192).unwrap();
         let mut root = HardwareWrites::with_dirty_tracking();
         let cpu = root.tracked_entry();
         let other = root.tracked_entry();
@@ -597,13 +594,19 @@ mod tests {
             revisions.push(revision);
         }
         memory.prepare_hardware().unwrap();
-        let mut registry = Registry::default();
-        registry.use_hardware();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
+
+        let view = memory.task_memory().unwrap();
         let before = [revisions[0].load(Relaxed), revisions[1].load(Relaxed)];
-        let one = view.hardware_write_frame(0x1000).unwrap();
-        let two = view.hardware_write_frame(0x2000).unwrap();
+        let one = view
+            .mm()
+            .hosted_root()
+            .hardware_write_frame(0x1000)
+            .unwrap();
+        let two = view
+            .mm()
+            .hosted_root()
+            .hardware_write_frame(0x2000)
+            .unwrap();
         let mut writes = HardwareWrites::default();
         writes.replace(0x1000, Some(one.clone()));
         for _ in 0..10000 {
@@ -625,7 +628,7 @@ mod tests {
         writes.publish(view.mm()).unwrap();
         assert_eq!(revisions[0].load(Relaxed), before[0] + 2);
         drop(view);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
         memory.unmap(0x1000, 4096).unwrap();
         memory.map(0x1000, 4096, crate::Permissions::RW).unwrap();
         memory
@@ -633,14 +636,17 @@ mod tests {
             .unwrap();
         memory.write_array(0x1000, [0u8]).unwrap();
         memory.prepare_hardware().unwrap();
-        let mut view = memory.parallel_view(&mut registry).unwrap();
-        view.enable_hardware();
-        let fresh = view.hardware_write_frame(0x1000).unwrap();
+        let view = memory.task_memory().unwrap();
+        let fresh = view
+            .mm()
+            .hosted_root()
+            .hardware_write_frame(0x1000)
+            .unwrap();
         let before = [revisions[0].load(Relaxed), revisions[1].load(Relaxed)];
         assert_eq!(writes.publish(view.mm()), Err(MemoryError::InvalidRange));
         writes.replace(0x1000, Some(fresh));
         drop(view);
-        drop(memory.owner.parallel_cache.take());
+        assert!(!memory.has_software_translations());
         writes.publish(&memory.owner.mm).unwrap();
         assert_eq!(revisions[0].load(Relaxed), before[0]);
         assert_eq!(revisions[1].load(Relaxed), before[1] + 1);

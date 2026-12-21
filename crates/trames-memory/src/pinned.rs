@@ -185,7 +185,7 @@ impl Memory {
             }
             cursor = (cursor | (PAGE_SIZE - 1)) + 1;
         }
-        self.prepare_mmu_write(address, length)?;
+        self.prepare_kernel_write(address, length)?;
         let mut parts = Vec::new();
         cursor = address;
         while cursor < end {
@@ -195,8 +195,10 @@ impl Memory {
             // detaches pre-existing COW owners and preserves hardware aliases.
             self.exclusive_read(cursor, &mut [0u8; 1])?;
             let original = &mut *self.owner;
+            let track = original.projected() || original.mm.tracking_mappings();
             let page = original.frames[frame].as_mut().unwrap();
             page.charge.ensure()?;
+            #[cfg(any(feature = "software-execution", test))]
             if let Some(storage) = page
                 .bytes
                 .shared()
@@ -214,40 +216,19 @@ impl Memory {
             // already promoted by an earlier epoch/registration. Rebuild only
             // this frame's private-access bits before publishing another View;
             // cached unique ownership must not bypass the pin's region guards.
-            if original.parallel_cache.is_some() || original.mm.tracking_mappings() {
-                original.parallel_mappings.insert(base);
+            if track {
+                original.edits.explicit.insert(base);
             }
             original.revision = original.revision.wrapping_add(1);
             let bytes = page.bytes.shared().expect("promoted private page");
-            let pin = original
-                .pinned
-                .get(&bytes.identity)
-                .and_then(alloc::sync::Weak::upgrade)
-                .filter(|pin| Arc::ptr_eq(&pin.bytes, bytes))
-                .unwrap_or_else(|| {
-                    Arc::new(PinnedPage {
-                        bytes: bytes.clone(),
-                        _charge: page.charge.clone(),
-                    })
-                });
-            if original
-                .pinned
-                .insert(bytes.identity, Arc::downgrade(&pin))
-                .is_none()
-                && original.pinned.len() >= original.next_pin_sweep
-            {
-                // Structural owner only. Do not scan all live pins on every
-                // single-page proc activation or add a lock to the MMU.
-                original.pinned.retain(|_, page| page.strong_count() != 0);
-                original.next_pin_sweep =
-                    trames_shared::memory::next_weak_sweep(original.pinned.len());
-            }
+            let pin = PinnedPage::acquire(bytes, &page.charge)?;
             let at = (cursor - base) as usize;
             let count = (end - cursor).min(PAGE_SIZE - at as u64) as usize;
             parts.push((pin, at, count));
             cursor += count as u64;
         }
         self.owner.has_backings = true;
+        #[cfg(any(feature = "software-execution", test))]
         self.refresh_mapping_mmu(address, length as u64);
         self.invalidate_translations();
         Ok(PinnedBuffer {
@@ -257,16 +238,72 @@ impl Memory {
         })
     }
 }
-impl Original {
-    pub(crate) fn page_pinned(&self, page: &Page) -> bool {
-        let Some(bytes) = page.bytes.shared() else {
-            return false;
-        };
-        self.pinned
-            .get(&bytes.identity)
-            .and_then(alloc::sync::Weak::upgrade)
-            .zip(page.bytes.shared())
-            .is_some_and(|(pin, bytes)| Arc::ptr_eq(&pin.bytes, bytes))
+impl SharedPage {
+    pub(super) fn pinned(&self) -> bool {
+        self.pins.load(core::sync::atomic::Ordering::Relaxed) != 0
+    }
+}
+
+impl PinnedPage {
+    fn acquire(bytes: &Arc<SharedPage>, charge: &Arc<Charge>) -> Result<Arc<Self>, MemoryError> {
+        // Mapping admission serializes a new pin with the fork decision.
+        // Dropping a concurrent registration may only cause an extra copy.
+        bytes
+            .pins
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        crate::fork::try_arc(Self {
+            bytes: bytes.clone(),
+            _charge: charge.clone(),
+        })
+    }
+}
+impl Drop for PinnedPage {
+    fn drop(&mut self) {
+        self.bytes
+            .pins
+            .fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl TaskMemory {
+    pub(super) fn pin_resident(
+        &self,
+        address: u64,
+        length: usize,
+    ) -> Result<PinnedBuffer, MemoryError> {
+        if length == 0 {
+            return Err(MemoryError::InvalidRange);
+        }
+        let address = self.user_pointer(address);
+        let end = Memory::end(address, length as u64)?;
+        let root = self.root(address)?;
+        let mut cursor = address;
+        let mut parts = Vec::new();
+        while cursor < end {
+            self.resolve(&root, cursor, Access::Read)?;
+            let page = self.writable(&root, cursor)?;
+            #[cfg(any(feature = "software-execution", test))]
+            if page.bytes.physical().is_some() {
+                return Err(MemoryError::BackingIo(95));
+            }
+            if page.provider().is_some() {
+                return Err(MemoryError::BackingIo(95));
+            }
+            let start = (cursor % PAGE_SIZE) as usize;
+            let count = (end - cursor).min(PAGE_SIZE - start as u64) as usize;
+            parts.try_reserve(1).map_err(|_| MemoryError::Limit)?;
+            parts.push((
+                PinnedPage::acquire(&page.bytes, page.charge())?,
+                start,
+                count,
+            ));
+            cursor += count as u64;
+        }
+        Ok(PinnedBuffer {
+            address,
+            length,
+            parts,
+        })
     }
 }
 #[cfg(test)]
@@ -304,7 +341,7 @@ mod tests {
             b"live"
         );
         drop(cpu);
-        memory.commit_parallel().unwrap();
+        memory.publish_joined().unwrap();
     }
     #[test]
     fn read_pin_keeps_original_cow_and_arena_bytes_through_fork_unmap_and_reuse() {
@@ -436,7 +473,7 @@ mod tests {
         pin.write(0, &3u64.to_le_bytes()).unwrap();
         assert_eq!(view.read_u64(0x1000).unwrap(), 3);
         drop(view);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         m.unmap(0x1000, PAGE_SIZE).unwrap();
         m.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
         m.write_array(0x1000, 4u64.to_le_bytes()).unwrap();

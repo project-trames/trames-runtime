@@ -443,6 +443,11 @@ impl Charge {
         candidate: Arc<SharedPage>,
     ) -> Result<Arc<SharedPage>, MemoryError> {
         let (winner, retired) = self.ownership.edit(|owner| {
+            // The first write may have completed while this reader was
+            // allocating a read-only export of the previous origin.
+            if let Some(page) = &owner.written {
+                return Ok((page.clone(), Link::None));
+            }
             match &owner.link {
                 Link::Frozen(bytes, page) if bytes.as_ptr() == Arc::as_ptr(origin) => {
                     return Ok((page.clone(), Link::None))
@@ -456,6 +461,38 @@ impl Charge {
         drop(retired);
         Ok(winner)
     }
+    // Publish the first private allocation directly on the original charge.
+    // A read-only export wins until its exact translation is withdrawn.
+    pub(super) fn split_origin(
+        &self,
+        previous: Option<&Arc<SharedPage>>,
+        candidate: Arc<SharedPage>,
+    ) -> Option<Arc<SharedPage>> {
+        let (winner, old) = self.ownership.edit(|owner| {
+            if let Some(bytes) = &owner.written {
+                return (Some(bytes.clone()), Link::None);
+            }
+            match (&owner.link, previous) {
+                (Link::None, None) => (),
+                (Link::Frozen(_, old), Some(authorized)) if Arc::ptr_eq(old, authorized) => (),
+                _ => return (None, Link::None),
+            }
+            let old = owner.link.take_fork();
+            owner.written = Some(candidate.clone());
+            self.write
+                .store(WriteSource::Split as u8, Ordering::Relaxed);
+            (Some(candidate.clone()), old)
+        });
+        drop(old);
+        winner
+    }
+
+    #[cfg(not(target_os = "none"))]
+    pub(super) fn exported_origin(&self, page: &Arc<SharedPage>) -> bool {
+        self.ownership
+            .read(|owner| matches!(&owner.link, Link::Frozen(_, bytes) if Arc::ptr_eq(bytes, page)))
+    }
+
     pub(super) fn finish_joined_fork(&self) {
         drop(self.ownership.edit(|o| o.link.take_fork()));
     }
@@ -722,6 +759,9 @@ impl Charge {
         // and shared CPU/native accesses use their own region/ARM ordering.
         // Do not turn accounting into a second acquire on ordinary accesses.
         self.state.load().resident()
+    }
+    pub(super) fn fork_charge_pending(&self) -> bool {
+        self.state.load() == Residency::FORK_SHARED
     }
     pub(super) fn write_ready(&self) -> bool {
         self.state.load().write_ready()
@@ -1114,7 +1154,7 @@ impl Memory {
         native: bool,
         limit: usize,
     ) -> Result<(), MemoryError> {
-        if self.has_parallel_users() || Arc::get_mut(&mut self.owner.mm).is_none() {
+        if self.has_accessors() || Arc::get_mut(&mut self.owner.mm).is_none() {
             return Err(MemoryError::InvalidRange);
         }
         // Quiescence alone does not imply publication. Drain the old
@@ -1125,7 +1165,7 @@ impl Memory {
         if same && !native && !account.has_native() {
             // A control which only prevents future grants does not touch
             // existing ordinary owners or file links.
-            self.owner.parallel_cache = None;
+            self.owner.discard_projection();
             self.reset_active_mappings(native);
             return Ok(());
         }
@@ -1148,7 +1188,7 @@ impl Memory {
         }
 
         // No more fallible work. Only the owner may replace the mm roots.
-        self.owner.parallel_cache = None;
+        self.owner.discard_projection();
         self.reset_active_mappings(native);
         transaction.publish();
         for (page, charge) in self.owner.frames.iter_mut().flatten().zip(charges) {
@@ -1299,12 +1339,7 @@ impl Memory {
             if !page.bytes.is_zero() {
                 return Ok(false);
             }
-            let bytes = self
-                .owner
-                .mmu
-                .as_ref()
-                .and_then(|mmu| mmu.page(base))
-                .unwrap_or_else(|| Arc::new(PageBytes::new([0; PAGE_SIZE as usize])));
+            let bytes = self.owner.allocate_zero(base);
             self.owner.frames[frame]
                 .as_mut()
                 .expect("mapped page")
@@ -1326,11 +1361,8 @@ impl Memory {
         for (&base, &frame) in original.pages.range(address & !(PAGE_SIZE - 1)..end) {
             let page = original.frames[frame].as_mut().expect("mapped page");
             if page.backing.is_none() && page.bytes.is_zero() {
-                page.bytes = original
-                    .mmu
-                    .as_ref()
-                    .and_then(|mmu| mmu.page(base))
-                    .unwrap_or_else(|| Arc::new(PageBytes::new([0; PAGE_SIZE as usize])));
+                let bytes = original.allocate_zero(base);
+                original.frames[frame].as_mut().unwrap().bytes = bytes;
                 changed = true;
             }
         }
@@ -1475,7 +1507,7 @@ mod tests {
                     view.write_array(0x10000, [17u8]).unwrap();
                     view.write_array(0x11000, [23u8]).unwrap();
                     drop(view);
-                    parent.commit_parallel().unwrap();
+                    parent.publish_joined().unwrap();
                     assert!(
                         parent.owner.pages.is_empty(),
                         "exercise sparse fork charging"
@@ -1557,7 +1589,7 @@ mod tests {
         assert_eq!(worker.read_array::<1>(0x12000), Ok([0]));
         drop(worker);
         drop(view);
-        m.commit_parallel().unwrap();
+        m.publish_joined().unwrap();
         assert_eq!(m.resident_bytes(), 2 * P, "commit does not charge twice");
         for n in 0..8u64 {
             assert_eq!(m.read_array::<1>(0x11000 + n * 64), Ok([n as u8 + 1]));
@@ -1620,5 +1652,17 @@ mod overcommit_tests {
         memory.unmap(0x10000, PAGE_SIZE).unwrap();
         memory.write_array(0x200000, [19]).unwrap();
         assert_eq!(memory.resident_bytes(), PAGE_SIZE as usize);
+    }
+}
+
+impl Original {
+    fn allocate_zero(&self, base: u64) -> Arc<PageBytes> {
+        #[cfg(any(feature = "software-execution", test))]
+        if let Some(bytes) = self.mmu.as_ref().and_then(|mmu| mmu.page(base)) {
+            return bytes;
+        }
+        #[cfg(not(any(feature = "software-execution", test)))]
+        let _ = base;
+        Arc::new(PageBytes::new([0; PAGE_SIZE as usize]))
     }
 }

@@ -39,6 +39,7 @@ name = "amd64-base-oracle"
 path = "../../tests/abi/amd64-base-oracle.rs"
 
 [dev-dependencies]
+trames-memory = { path = "../trames-memory", default-features = false, features = ["software-execution"] }
 parking_lot = "=0.12.5"
 trames-platform = { path = "../trames-platform" }
 trames-kernel = { path = "../trames-kernel" }
