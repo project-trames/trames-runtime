@@ -136,6 +136,9 @@ static DWORD WINAPI execute(void *arg) {
             p->hr = E_FAIL;
             return 1;
         }
+#ifdef SESSION_SAMPLE
+        struct service_sample *service = begin_service(&p->samples, p->index, p->entries, io->PortNumber);
+#endif
 #ifdef SESSION_STREAM
         if (bell || screen) {
             net_kick();
@@ -157,6 +160,15 @@ static DWORD WINAPI execute(void *arg) {
             p->hr = E_FAIL;
             return 1;
         }
+#ifdef SESSION_SAMPLE
+        if (service) {
+            service->end = sample_time();
+            if (p->samples.used == SAMPLE_BLOCK && !drain_services(&p->samples)) {
+                p->hr = E_FAIL;
+                return 1;
+            }
+        }
+#endif
         if (p->pause) {
             Sleep(30);
             p->pause = 0;
@@ -413,10 +425,10 @@ int main(int argc, char **argv) {
     if (stream_active()) net_close();
 #endif
 #ifdef SESSION_SAMPLE
-    if (sampler.file) {
-        for (UINT32 i = 0; i < count; i++) dump_samples(&cpus[i].samples, i);
-        if (ferror(sampler.file) || fclose(sampler.file)) return 2;
-    }
+    for (UINT32 i = 0; i < count; i++)
+        if (!dump_samples(&cpus[i].samples, i)) return 2;
+    if (sampler.file && fclose(sampler.file)) return 2;
+    if (sampler.services && fclose(sampler.services)) return 2;
 #endif
     free(peers);
     free(cpus);

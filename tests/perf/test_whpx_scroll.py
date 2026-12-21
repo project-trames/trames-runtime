@@ -1,11 +1,77 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Regression tests for matching page callbacks to cumulative WHPX samples."""
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+import json
 from pathlib import Path
 import runpy
+import subprocess
+import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 tools = runpy.run_path(str(Path(__file__).with_name("whpx-scroll.py")))
 summarize = tools["summarize"]
+probe = runpy.run_path(str(Path(__file__).with_name("firefox-scroll.py")))
+
+
+class ExitTest(unittest.TestCase):
+    def test_only_browser_threads_with_complete_stat_are_sampled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for tid, contents in (("8", "8 (task ) one) R " + "0 " * 10 + "11 22 33"),
+                                  ("9", "9 (exiting) S")):
+                (root / tid).mkdir()
+                (root / tid / "stat").write_text(contents)
+            sample = probe["shutdown_sample"]
+            constructor = Mock(return_value=root)
+            with patch.dict(sample.__globals__, Path=constructor):
+                self.assertEqual(sample(8), [[8, "task ) one", "R", 11, 22]])
+                constructor.assert_called_once_with("/proc", "8", "task")
+                (root / "8/io").write_text("rchar: 7\nsyscw: 1\nother: 2\n")
+                self.assertEqual(sample(8)[0][-1], {"rchar": 7, "syscw": 1})
+
+    def test_observation_never_converts_timeout_to_success(self):
+        wait = probe["wait_for_exit"]
+        timeout = subprocess.TimeoutExpired("firefox", 20)
+        for observe, outcomes in ((False, [timeout]), (True, [timeout, 0]),
+                                  (True, [timeout] * 4)):
+            process = Mock(pid=7)
+            process.wait.side_effect = outcomes
+            out, err = StringIO(), StringIO()
+            with patch.dict(wait.__globals__, shutdown_sample=lambda pid: []), \
+                    redirect_stdout(out), redirect_stderr(err), \
+                    self.assertRaises(subprocess.TimeoutExpired) as failed:
+                wait(process, observe, {"passes": []}, {"scroll_report": 10})
+            self.assertIs(failed.exception, timeout)
+            self.assertEqual(process.wait.call_count, len(outcomes))
+            self.assertEqual(process.wait.call_args_list[0].kwargs, {"timeout": 20})
+            if observe:
+                partial = json.loads(out.getvalue())
+                self.assertFalse(partial["valid"])
+                self.assertTrue(partial["partial"])
+                self.assertEqual(partial["milestones_s"], {"scroll_report": 10})
+                self.assertEqual("late_exit" in err.getvalue(), outcomes[-1] == 0)
+            else:
+                self.assertFalse(out.getvalue() or err.getvalue())
+        process.wait.side_effect = [0]
+        self.assertEqual(wait(process, True, {}, {}), 0)
+
+
+class BatchTest(unittest.TestCase):
+    def test_counts_full_batches_in_completion_order_and_rejects_partial_work(self):
+        rates = probe["batch_rates"]
+        direct = {"start": 5, "completed": [[1, 5], [0, 25]]}
+        fetch = {"start": 31, "completed": [[0, 2], [1, 10]]}
+        blob = {"start": 42, "completed": [[1, 1], [0, 8]]}
+        data = dict(sizes=[19, 23], direct=direct, fetch_batch=fetch, blob_decode=blob)
+        self.assertEqual(rates(data, [19, 23]), dict(direct=80, fetch_batch=200, blob_decode=250))
+        for change in (dict(sizes=[23, 19]), dict(blob_decode=dict(blob, start=39)),
+                       dict(fetch_batch=dict(fetch, completed=[[1, 5]])),
+                       dict(direct=dict(direct, completed=[[1, 1], [1, 10]])),
+                       dict(direct=dict(direct, completed=[[1, 8], [0, 3]]))):
+            with self.assertRaises(ValueError):
+                rates(dict(data, **change), [19, 23])
 
 
 class ScrollTest(unittest.TestCase):

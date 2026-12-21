@@ -28,11 +28,16 @@ def configure(image, tag, *values):
 STALE = {'replace': 0, 'readonly': 1, 'unmap': 2, 'none': 3, 'cow': 4}
 SIGNALS = {'readonly', 'unmap', 'none'}
 SILENT = {*STALE, 'sparse_cow'}
+# session_handoff.c varies one input at a time along the path from a private
+# thread word to separate address spaces. 'shared' is the older footprint test.
+MODES = {'same': 0, 'shared': 0, 'cross': 0, 'fork': 1, 'mapped-private': 2,
+         'mapped-shared': 3, 'clone-vm': 4, 'clone-mm': 5, 'anon-private': 6, 'anon-shared': 7}
+SAME_MM = set(MODES) - {'fork', 'clone-mm'}
 
 
 def cases(cpus):
-    turns = ['same', 'shared', 'fork']
-    return turns + (['cross'] if cpus > 1 else []) + list(STALE) + ['sparse_cow']
+    turns = [case for case in MODES if case != 'cross' or cpus > 1]
+    return turns + list(STALE) + ['sparse_cow']
 
 
 def probes(directory, amd64, cpus, rounds, pages):
@@ -45,7 +50,7 @@ def probes(directory, amd64, cpus, rounds, pages):
             yield case, configure(stale.read_bytes(), b'MMretire', STALE[case])
         else:
             yield case, configure(turns.read_bytes(), b'MMswitch', rounds, case == 'cross',
-                                  case == 'fork', pages if case == 'shared' else 0)
+                                  MODES[case], pages if case == 'shared' else 0)
 
 
 def timings(out, rounds):
@@ -140,7 +145,7 @@ def verify(data, case, cpus, rounds, *, pages=512, baseline=False, product=False
     if re.search(rb'^IDLE ', header, re.M):
         result['idle'] = idle_counters(header, cpus)
     if re.search(rb'^HANDOFF ', header, re.M):
-        waits = sum(result['waits']) if case in ('same', 'shared', 'cross') else None
+        waits = sum(result['waits']) if case in SAME_MM else None
         result['handoff'] = handoff_counters(header, cpus, waits)
     admissions = counters(header, b'ROOTS')
     edits = counters(header, b'MAPPINGS')
@@ -167,7 +172,7 @@ def verify(data, case, cpus, rounds, *, pages=512, baseline=False, product=False
             raise ValueError(('same-mm handoff never resumed the resident root', result))
     if admission['indexes'] < tlb['first'] + tlb['switches']:
         raise ValueError(('missing cold table lookup', case, result))
-    if case in ('same', 'shared', 'cross'):
+    if case in SAME_MM:
         if result['publication']['explicit'] or tlb['words'] or tlb['epochs']:
             raise ValueError(('per-mapping work on an unchanged mm', case, result))
         # The initial stores precede clone. The joined commit re-arms
@@ -189,7 +194,7 @@ def verify(data, case, cpus, rounds, *, pages=512, baseline=False, product=False
         # context over every actually blocked wait after initial admission.
         if case != 'cross' and tlb['hits'] + cpus + flushed < sum(result['waits']):
             raise ValueError(('lost same-mm contexts', case, result))
-    elif case == 'fork' and not tlb['switches']:
+    elif case in ('fork', 'clone-mm') and not tlb['switches']:
         raise ValueError(('no isolation switch', result))
     elif case == 'replace' and not tlb['retired']:
         raise ValueError(('missing subtree retirement', result))

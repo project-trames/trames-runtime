@@ -366,6 +366,34 @@ class Measurements(unittest.TestCase):
         with self.assertRaises(ValueError):
             decode('scalar 0 64000000 1100\nscalar 0 64000000 1200')
 
+    def test_scroll_profile_joins_services_per_cpu_and_clips_concurrent_time(self):
+        from session_scroll_profile import read_services, service_window
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / 'pc'
+            calls = Path(tmp) / 'services'
+            trace.write_text("200,0,0,0,2\n100,1,0,0,1\n600,1,0,0,3\n")
+            pack = struct.Struct('<QQIIHHI').pack
+            cpu0 = pack(1000, 2000, 0, 1, 0xfa, 2, 20) + pack(3000, 4000, 0, 3, 0xfa, 2, 20)
+            cpu1 = pack(1800, 3200, 1, 2, 0xf8, 13, 0)
+            calls.write_bytes(cpu1 + cpu0)
+            events = read_services(calls, 2, trace)
+            stats = service_window(events, .15, .35)
+            self.assertEqual(stats['started'], {'fa/2/20': 1, 'f8/13/0': 1})
+            self.assertEqual(stats['by_op_ticks'], {'fa/2/20': 1000, 'f8/13/0': 1400})
+            self.assertEqual(stats['occupied_ticks'], 2400)
+            self.assertEqual(stats['union_ticks'], 2000)
+            self.assertEqual(stats['longest_ticks'], 1400)
+            for broken in (cpu0, cpu1 + cpu1, cpu1[:-1], pack(2000, 1000, 0, 1, 0, 0, 0),
+                           pack(0, 1000, 2, 1, 0, 0, 0)):
+                calls.write_bytes(broken)
+                with self.assertRaises(ValueError):
+                    read_services(calls, 2, trace)
+            calls.write_bytes(cpu0[:32])
+            self.assertEqual(len(read_services(calls, 1)), 1)
+            calls.write_bytes(pack(0, 1000, 0, 1, 0xfa, 0x8009, 250))
+            stats = service_window(read_services(calls, 1), 0, 1)
+            self.assertEqual(stats['started'], {'fa/9+dma/250': 1})
+
     def test_scroll_profile_keeps_idle_separate_and_clips_gaps(self):
         from session_scroll_profile import read_samples, report
         with tempfile.TemporaryDirectory() as tmp:

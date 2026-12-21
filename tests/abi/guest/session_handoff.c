@@ -4,9 +4,14 @@
 #include "arm_probe.h"
 #include "session_spawn.h"
 
+// Keep the first two values compatible with saved MMswitch configurations.
+enum {
+    LOCAL, FORK, MAPPED_PRIVATE, MAPPED_SHARED, CLONE_SAME_MM, CLONE_NEW_MM,
+    ANON_PRIVATE, ANON_SHARED
+};
 static volatile struct {
     char tag[8];
-    unsigned rounds, other_cpu, other_mm, pages;
+    unsigned rounds, other_cpu, mode, pages;
 } config = { {'M','M','s','w','i','t','c','h'}, 256, 0, 0, 0 };
 
 static unsigned char stack[16384] __attribute__((aligned(16)));
@@ -86,16 +91,29 @@ int main(void) {
         set = (void *)p;
         for (unsigned i = 0; i < config.pages; i++) set[i * 4096UL] = i + 1;
     }
-    long pid;
-    if (config.other_mm) {
-        long p = six(222, 0, 4096, 3, 0x21, -1, 0);
+    // Vary the storage and key independently. Then keep the shared word,
+    // kernel futex operation, child stack and exit signal identical across
+    // the two process controls. Only CLONE_VM differs between those two.
+    unsigned mode = config.mode;
+    check(mode <= ANON_SHARED);
+    op = (mode == LOCAL || mode == MAPPED_PRIVATE || mode == ANON_PRIVATE) ? 128 : 0;
+    if (mode == LOCAL) {
+        s = &local;
+    } else {
+        // Same size and placement request, MAP_PRIVATE vs MAP_SHARED.
+        word flags = (mode == ANON_PRIVATE || mode == ANON_SHARED) ? 0x22 : 0x21;
+        long p = six(222, 0, 4096, 3, flags, -1, 0);
         check(p > 0);
         s = (void *)p;
+    }
+    long pid;
+    if (mode == FORK) {
         pid = six(220, 17, 0, 0, 0, 0, 0);
         if (!pid) peer(0);
+    } else if (mode == CLONE_SAME_MM || mode == CLONE_NEW_MM) {
+        word flags = 17 | (mode == CLONE_SAME_MM ? 0x100 : 0);
+        pid = spawn(flags, stack + sizeof stack, 0, 0, 0, 0);
     } else {
-        op = 128;
-        s = &local;
         pid = spawn(0x210f00, stack + sizeof stack, 0, 0, &joined, 0);
     }
     check(pid > 0);
@@ -108,7 +126,7 @@ int main(void) {
     }
     s->elapsed = clock_ns(1) - start;
     s->cpu[0] = clock_ns(3) - before;
-    if (config.other_mm) {
+    if (mode == FORK || mode == CLONE_SAME_MM || mode == CLONE_NEW_MM) {
         check(reap(pid));
     } else {
         while (__atomic_load_n(&joined, __ATOMIC_ACQUIRE)) {
