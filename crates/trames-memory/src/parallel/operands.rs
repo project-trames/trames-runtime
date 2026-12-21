@@ -36,7 +36,7 @@ impl Snapshot {
         if self.hardware() {
             return;
         }
-        let source = self.source.clone();
+        let source = self.anonymous.index().pages.clone();
         self.refresh_mmu(source.keys().copied());
     }
     pub(super) fn refresh_mmu(&mut self, changed: impl IntoIterator<Item = u64>) {
@@ -55,7 +55,13 @@ impl Snapshot {
             let mut permissions = None;
             let mut physical = Vec::new();
             for at in (base..base + granule as u64).step_by(PAGE_SIZE as usize) {
-                let Some(frame) = self.source.get(&at).and_then(|&id| self.frames.get(id)) else {
+                let Some(frame) = self
+                    .anonymous
+                    .index()
+                    .pages
+                    .get(&at)
+                    .and_then(|&id| self.frames.get(id))
+                else {
                     break;
                 };
                 if frame.has_backing

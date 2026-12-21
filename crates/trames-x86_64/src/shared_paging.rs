@@ -22,7 +22,7 @@ use std::{
 };
 use trames_execution::memory::changes::TableRefresh;
 use trames_execution::{GuestAbi, X86_64Abi};
-use trames_memory::parallel::HardwareAdmission;
+use trames_memory::HardwareAdmission;
 use trames_memory::{parallel::View, Access, HardwarePageInfo, HardwareRange, HardwareStorage};
 const PHYSICAL: u64 = 0x000f_ffff_ffff_f000;
 const NX: u64 = 1 << 63;

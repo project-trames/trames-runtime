@@ -750,7 +750,6 @@ impl Memory {
             backing_revision,
             code_identity: self.owner.code_identity,
             code_revision: self.owner.code_revision,
-            source,
             dirty_pages: self.write_set()?,
             frames,
             code_epoch: registry.code_epoch.clone(),

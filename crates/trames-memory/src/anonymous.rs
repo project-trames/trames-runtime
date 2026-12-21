@@ -940,9 +940,66 @@ pub(super) struct Roots {
     pub layout: Regions<Permissions>,
 }
 pub(super) struct Mappings {
+    // The ordered index is the original immutable root. Slots change only
+    // at a join. A live sparse edit never changes slot membership.
+    pub(super) pages: Index<usize>,
     roots: SingleWriter<Roots>,
 }
+/// A sparse page owns a physical reference. An explicit slot is only
+/// an index into the original mapping and is valid under this admission.
+pub(super) enum FaultPage {
+    Explicit(usize, Arc<Mappings>),
+    Sparse(Physical),
+}
+impl crate::RootRead<'_> {
+    pub(super) fn fault_page(
+        &self,
+        address: u64,
+        access: Option<Access>,
+    ) -> Result<Option<FaultPage>, MemoryError> {
+        let index = self.mm().mappings.load().ok_or(MemoryError::InvalidRange)?;
+        let base = address & !(PAGE_SIZE - 1);
+        if let Some(&slot) = index.pages.get(&base) {
+            return Ok(Some(FaultPage::Explicit(slot, index)));
+        }
+        index.resolve_sparse(self.mm(), address, access, |range, base| {
+            FaultPage::Sparse(Physical::new(
+                base,
+                range,
+                range.template.store.get(base),
+                access,
+            ))
+        })
+    }
+}
 impl Mappings {
+    pub(super) fn resolve_sparse<T>(
+        &self,
+        mm: &Mm,
+        address: u64,
+        access: Option<Access>,
+        acquire: impl FnOnce(&Range, u64) -> T,
+    ) -> Result<Option<T>, MemoryError> {
+        // Retain the stable range under admission, but release the index
+        // read guard before a cold provider, allocation or callback.
+        let Some(r) = self.resolve(address, access)? else {
+            return Ok(None);
+        };
+        if let Some(access) = access {
+            if !r.template.page.permissions.allows(access) {
+                return Err(MemoryError::Permission { address, access });
+            }
+            // An absent user-managed page must remain absent while its
+            // handler chooses the contents. Even a cold software miss must
+            // not instantiate the physical owner or publish an operand.
+            mm.check_userfault(address, access)?;
+        }
+        if r.template.page.backing.is_some() {
+            return Err(mm.demand(address, r.template.page.mapping));
+        }
+        Ok(Some(acquire(&r, address & !(PAGE_SIZE - 1))))
+    }
+
     pub(super) fn read(&self) -> impl core::ops::Deref<Target = Roots> + '_ {
         self.roots.read()
     }
@@ -981,7 +1038,6 @@ pub(super) struct Anonymous {
     // single reference, with no per-VMA allocation or execution metadata.
     pub ranges: Index<Range>,
     executable: usize,
-    live: alloc::sync::Weak<Mappings>,
 }
 impl Anonymous {
     fn roots(&self, layout: &Layout) -> Roots {
@@ -990,31 +1046,42 @@ impl Anonymous {
             layout: layout.read().index.clone(),
         }
     }
-    pub(super) fn observe(&mut self, layout: &Layout) -> Arc<Mappings> {
-        let mappings = Arc::new(Mappings {
-            roots: SingleWriter::new(self.roots(layout)),
-        });
-        self.live = Arc::downgrade(&mappings);
-        mappings
-    }
-    pub(super) fn current(&self, mappings: &Arc<Mappings>, layout: &Layout) -> bool {
-        if self.live.as_ptr() != Arc::as_ptr(mappings) {
-            return false;
-        }
-        let index = layout.read().index.clone();
-        let current = mappings.read();
-        current.ranges.shares_root(&self.ranges) && current.layout.shares_root(&index)
-    }
-    pub(super) fn publish(&mut self, mappings: &Arc<Mappings>, layout: &Layout) {
-        let mut next = self.roots(layout);
+    pub(super) fn refresh(&self, mappings: &Mappings, mm: &Mm) {
+        let mut next = self.roots(&mm.region_layout);
         // Last release may call a provider. Drop the previous handles
         // after the publication lock is gone.
         mappings.roots.edit(|old| core::mem::swap(old, &mut next));
-        self.live = Arc::downgrade(mappings);
     }
-    pub(super) fn live_reader(&self, layout: &Layout) -> Option<Arc<Mappings>> {
-        self.live.upgrade().filter(|m| self.current(m, layout))
+    // The caller holds the current slot index. A grant to update sparse
+    // ranges on an obsolete software reader does not grant publication.
+    pub(super) fn publish(&self, mappings: &Arc<Mappings>, mm: &Mm) {
+        self.refresh(mappings, mm);
+        drop(mm.mappings.replace(Some(mappings.clone())));
     }
+}
+impl Original {
+    pub(super) fn observe_mappings(&self) -> Arc<Mappings> {
+        let mappings = Arc::new(Mappings {
+            pages: self.pages.clone(),
+            roots: SingleWriter::new(self.anonymous.roots(&self.mm.region_layout)),
+        });
+        drop(self.mm.mappings.replace(Some(mappings.clone())));
+        mappings
+    }
+    pub(super) fn live_mappings(&self) -> Option<Arc<Mappings>> {
+        let m = self.mm.mappings.load()?;
+        if !m.pages.shares_root(&self.pages) {
+            return None;
+        }
+        let layout = self.mm.region_layout.read().index.clone();
+        let current = m.read();
+        let same = current.ranges.shares_root(&self.anonymous.ranges)
+            && current.layout.shares_root(&layout);
+        drop(current);
+        same.then_some(m)
+    }
+}
+impl Anonymous {
     pub(super) fn executable(&self) -> bool {
         self.executable != 0
     }
@@ -1345,7 +1412,6 @@ impl Anonymous {
         Ok(Self {
             ranges,
             executable: self.executable,
-            live: Default::default(),
         })
     }
     pub(super) fn try_fork(
@@ -1387,10 +1453,7 @@ impl Memory {
         if !self.is_free(address, len) {
             return Err(MemoryError::Overlap(address));
         }
-        let observing = self
-            .owner
-            .anonymous
-            .live_reader(&self.owner.mm.region_layout);
+        let observing = self.owner.live_mappings();
         if observing.is_none() && self.has_parallel_users() {
             return Ok(false);
         }
@@ -1403,9 +1466,7 @@ impl Memory {
             .anonymous
             .insert(address, end, page, &original.mm.account);
         if let Some(reader) = observing {
-            original
-                .anonymous
-                .publish(&reader, &original.mm.region_layout);
+            original.anonymous.publish(&reader, &original.mm);
         }
         self.note_anonymous_change(address, end);
         self.owner.revision = self.owner.revision.wrapping_add(1);
@@ -1702,7 +1763,7 @@ impl Memory {
     pub(super) fn invalidate_sparse_translations(&mut self) {
         // Readers of a retired generation must not follow a new root.
         // Metadata refresh at the next access preserves physical ownership.
-        self.owner.anonymous.live = Default::default();
+        drop(self.owner.mm.mappings.take());
         self.owner.parallel_anonymous_dirty = true;
         self.invalidate_translations();
     }
@@ -3732,11 +3793,7 @@ mod live_tests {
         assert_eq!(m.owner.anonymous.resident_count(), 0);
         assert!(m.owner.anonymous.try_populated().unwrap().is_empty());
         assert_eq!(count(&m), 0);
-        let reader = m
-            .owner
-            .anonymous
-            .live_reader(&m.owner.mm.region_layout)
-            .unwrap();
+        let reader = m.owner.live_mappings().unwrap();
         let old = reader.read().clone();
         assert!(old.ranges.shares_root(&m.owner.anonymous.ranges));
         assert!(old

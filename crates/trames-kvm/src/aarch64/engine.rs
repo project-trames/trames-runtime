@@ -22,8 +22,8 @@ use std::{
 use trames_aarch64::shared_tables::{Map, TablePage};
 use trames_execution::{ExecutionExit, ExitReason, InstructionCount};
 use trames_memory::{
-    parallel::{HardwareAdmission, View},
-    Access, CpuMemory, HardwareStorage, HardwareWait, MemoryError,
+    parallel::View, Access, CpuMemory, HardwareAdmission, HardwareStorage, HardwareWait,
+    MemoryError,
 };
 
 const BLOCK: u64 = trames_memory::HARDWARE_MAPPING_CHUNK_SIZE;

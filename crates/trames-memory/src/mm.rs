@@ -23,11 +23,14 @@ use trames_execution::memory::{
 #[must_use]
 pub struct RootRead<'a> {
     mm: &'a Mm,
-    _permit: trames_shared::access::Reader<'a, false>,
+    permit: trames_shared::access::Reader<'a, false>,
 }
 impl RootRead<'_> {
     pub fn mm(&self) -> &Mm {
         self.mm
+    }
+    pub(super) fn try_exclusive<R>(&self, run: impl FnOnce() -> R) -> Option<R> {
+        self.permit.try_exclusive(run)
     }
     /// Keep only the admission identity for the joined root assertion.
     #[cfg(target_os = "none")]
@@ -38,8 +41,7 @@ impl RootRead<'_> {
     /// backend separately withdraws any users of the previous translation.
     #[cfg(target_os = "none")]
     pub fn replace_root<R>(&self, replace: impl FnOnce() -> R) -> Result<R, Arc<crate::PageWait>> {
-        self._permit
-            .try_exclusive(replace)
+        self.try_exclusive(replace)
             .ok_or_else(|| crate::PageWait::resource(self.mm.admission.drain()))
     }
 }
@@ -53,6 +55,10 @@ pub struct Mm {
     // observer. A fork starts with no locks, even while the parent runs.
     pub(super) locks: crate::locking::Locks,
     pub(super) region_layout: Arc<crate::anonymous::Layout>,
+    // A single read root names the current sparse VMAs, guard intervals
+    // and original materialized page slots. Retired software readers may
+    // retain an earlier root but cannot publish it back into the mm.
+    pub(super) mappings: trames_shared::state::Slot<Option<Arc<crate::anonymous::Mappings>>>,
     // Installed by the first observer or cold demand of this image. A closed
     // empty slot prevents a late service borrower from creating a new lifetime.
     pub(super) report: trames_shared::Published<Option<crate::MemoryReport>>,
@@ -94,6 +100,7 @@ impl Mm {
             identity,
             account,
             region_layout,
+            mappings: Default::default(),
             report: Default::default(),
             userfaults: Default::default(),
             locks: Default::default(),
@@ -139,7 +146,7 @@ impl Mm {
     pub fn read_root(&self) -> Result<RootRead<'_>, Arc<crate::PageWait>> {
         Ok(RootRead {
             mm: self,
-            _permit: self
+            permit: self
                 .admission
                 .install()
                 .map_err(crate::PageWait::resource)?,
@@ -419,6 +426,9 @@ impl Memory {
             let slots = core::mem::take(&mut self.owner.parallel_mappings);
             let ranges = core::mem::take(&mut self.owner.parallel_anonymous_changes);
             Mm::publish_mappings(&mut self.owner.mm, slots.into_iter(), ranges);
+            if self.owner.live_mappings().is_none() {
+                self.owner.observe_mappings();
+            }
         }
     }
     pub(super) fn mapping_retirements_pending(&self) -> bool {

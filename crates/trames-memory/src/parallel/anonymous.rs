@@ -2,7 +2,7 @@
 //! Anonymous access to the original mm. Only software users need frame rows.
 //! Splits and merges do not duplicate the cache or create another range tree.
 use super::*;
-use crate::anonymous::{spans, Layout, Mappings, Physical, Range, Resident, Shards};
+use crate::anonymous::{spans, Mappings, Physical, Range, Resident, Shards};
 use trames_shared::{intervals::Index as Table, state::Catalog};
 
 fn shard(base: u64) -> usize {
@@ -10,7 +10,7 @@ fn shard(base: u64) -> usize {
 }
 
 pub(crate) struct Anonymous {
-    mappings: Arc<Mappings>,
+    pub(super) mappings: Arc<Mappings>,
     // No page table or array of locks per VMA. A stripe exists only
     // after the first reference to one of its anonymous pages.
     pages: Shards<Table<Arc<Frame>>>,
@@ -40,7 +40,7 @@ impl Anonymous {
     pub(super) fn replace_live(
         &self,
         current: &mut crate::anonymous::Anonymous,
-        layout: &Layout,
+        mm: &Mm,
         changes: &[core::ops::Range<u64>],
         preserve_frames: bool,
     ) -> Vec<mapping::Owner> {
@@ -74,7 +74,7 @@ impl Anonymous {
                 }
             }
         }
-        current.publish(&self.mappings, layout);
+        current.publish(&self.mappings, mm);
         retired
     }
 }
@@ -157,10 +157,7 @@ impl Anonymous {
     }
     pub(super) fn freeze(memory: &mut Memory, epoch: Arc<AtomicU64>) -> Self {
         Self {
-            mappings: {
-                let original = &mut *memory.owner;
-                original.anonymous.observe(&original.mm.region_layout)
-            },
+            mappings: memory.owner.observe_mappings(),
             pages: Default::default(),
             code_epoch: epoch,
         }
@@ -172,7 +169,7 @@ impl Snapshot {
     pub(super) fn refresh_anonymous(
         &mut self,
         current: &mut crate::anonymous::Anonymous,
-        layout: &Layout,
+        mm: &Mm,
         changes: &[core::ops::Range<u64>],
     ) {
         // Joined mapping refresh invalidates backend admission. Its next full
@@ -183,7 +180,7 @@ impl Snapshot {
             interpreter.anonymous.cpu.prune();
         }
         self.anonymous.prune_against(current, changes);
-        current.publish(&self.anonymous.mappings, layout);
+        current.refresh(&self.anonymous.mappings, mm);
     }
 }
 impl Anonymous {
@@ -365,56 +362,19 @@ impl Snapshot {
         address: u64,
         access: Access,
     ) -> Result<Option<Arc<Frame>>, MemoryError> {
+        let _scope = mm
+            .admission
+            .enter()
+            .ok_or_else(|| PageWait::resource(mm.admission.clone()).fault(address))?;
         self.anonymous
-            .resolve(mm, address, Some(access), |r, base| {
+            .index()
+            .resolve_sparse(mm, address, Some(access), |r, base| {
                 let software = self.interpreter.as_ref().map(|i| &i.anonymous);
                 self.anonymous.software_frame(r, base, software)
             })
     }
 }
 impl Anonymous {
-    pub(super) fn physical(
-        &self,
-        mm: &Mm,
-        address: u64,
-        access: Option<Access>,
-    ) -> Result<Option<Physical>, MemoryError> {
-        self.resolve(mm, address, access, |r, base| {
-            Physical::new(base, r, r.template.store.get(base), access)
-        })
-    }
-
-    fn resolve<T>(
-        &self,
-        mm: &Mm,
-        address: u64,
-        access: Option<Access>,
-        acquire: impl FnOnce(&Range, u64) -> T,
-    ) -> Result<Option<T>, MemoryError> {
-        let _scope = mm
-            .admission
-            .enter()
-            .ok_or_else(|| PageWait::resource(mm.admission.clone()).fault(address))?;
-        // Retain the stable range under admission, but release the index
-        // read guard before a cold provider, allocation or callback.
-        let Some(r) = self.mappings.resolve(address, access)? else {
-            return Ok(None);
-        };
-        if let Some(access) = access {
-            if !r.template.page.permissions.allows(access) {
-                return Err(MemoryError::Permission { address, access });
-            }
-            // An absent user-managed page must remain absent while its
-            // handler chooses the contents. Even a cold software miss must
-            // not instantiate the physical owner or publish an operand.
-            mm.check_userfault(address, access)?;
-        }
-        if r.template.page.backing.is_some() {
-            return Err(mm.demand(address, r.template.page.mapping));
-        }
-        Ok(Some(acquire(&r, address & !(PAGE_SIZE - 1))))
-    }
-
     fn resident(r: &Range, base: u64, interpreter: Option<&SoftwareFrames>) -> Arc<Resident> {
         r.template.store.get_with_slot(base, || {
             let software = interpreter?;

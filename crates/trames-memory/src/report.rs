@@ -128,6 +128,9 @@ impl Mm {
 
 impl Drop for Original {
     fn drop(&mut self) {
+        // A CPU can retain the mm identity after the last process has
+        // dropped its mappings. It may no longer fault in those pages.
+        drop(self.mm.mappings.take());
         // A retained CPU may race the first request with the last owner.
         // Either drain its queue or close the empty slot before it can publish.
         if let Some(report) = self.mm.report.get_or_publish(|| None) {

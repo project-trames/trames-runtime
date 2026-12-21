@@ -2936,6 +2936,223 @@ mod tests {
             assert_eq!(called.load(Ordering::Relaxed), 1);
         }
     }
+    fn anonymous_storage(
+        bytes: Option<&[u8]>,
+    ) -> Result<Arc<dyn HardwareStorage>, crate::MemoryError> {
+        let mut page = [0; PAGE_SIZE as usize];
+        if let Some(src) = bytes {
+            page.copy_from_slice(src);
+        }
+        Ok(Arc::new(Storage {
+            bytes: Box::new(UnsafeCell::new(page)),
+            borrows: AtomicUsize::new(0),
+        }))
+    }
+
+    #[test]
+    fn original_root_installs_one_anonymous_owner_without_an_execution_projection() {
+        use crate::{
+            anonymous::FaultPage, hardware::HardwareActors, Access, Memory, MemoryError,
+            Permissions,
+        };
+        use std::sync::Barrier;
+        let base = crate::ADDRESS_LIMIT - (1 << 30);
+        let mut m = Memory::unprojected((2 * PAGE_SIZE) as usize);
+        m.map(base, 1 << 30, Permissions::RW).unwrap();
+        m.prepare_hardware().unwrap();
+        let mm = m.owner.mm.clone();
+        let faults = AtomicUsize::new(0);
+        let gate = Barrier::new(20);
+        let leases: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..20)
+                .map(|i| {
+                    let (mm, gate, faults) = (&mm, &gate, &faults);
+                    scope.spawn(move || {
+                        let address = base + i;
+                        let read = mm.read_root().ok().unwrap();
+                        gate.wait();
+                        let Some(FaultPage::Sparse(page)) =
+                            read.fault_page(address, Some(Access::Write)).unwrap()
+                        else {
+                            panic!("no anonymous owner");
+                        };
+                        // SAFETY: all installers share the original byte guard.
+                        // The mock hardware does not run until all actors join.
+                        unsafe {
+                            read.admit_anonymous(
+                                page,
+                                address,
+                                Access::Write,
+                                HardwareActors::Multiple,
+                                |bytes| {
+                                    faults.fetch_add(1, Ordering::Relaxed);
+                                    anonymous_storage(bytes)
+                                },
+                                |_| unreachable!(),
+                                |_| unreachable!(),
+                            )
+                        }
+                        .unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(faults.load(Ordering::Relaxed), 1);
+        assert_eq!(m.resident_bytes(), PAGE_SIZE as usize);
+        for grant in &leases {
+            assert!(Arc::ptr_eq(&grant.owner, &leases[0].owner));
+            assert_eq!(grant.info, leases[0].info);
+            assert!(grant.info.writable && grant.write.is_some());
+        }
+        let old = Arc::downgrade(&leases[0].owner);
+        drop(leases);
+        let second = base + PAGE_SIZE;
+        for fail in [true, false] {
+            let read = mm.read_root().ok().unwrap();
+            let Some(FaultPage::Sparse(page)) =
+                read.fault_page(second, Some(Access::Read)).unwrap()
+            else {
+                unreachable!()
+            };
+            // SAFETY: one stopped actor. Failure returns no physical handle.
+            let result = unsafe {
+                read.admit_anonymous(
+                    page,
+                    second,
+                    Access::Read,
+                    HardwareActors::One,
+                    |bytes| {
+                        if fail {
+                            Err(MemoryError::BackingIo(12))
+                        } else {
+                            anonymous_storage(bytes)
+                        }
+                    },
+                    |_| unreachable!(),
+                    |_| unreachable!(),
+                )
+            };
+            assert_eq!(result.err(), fail.then_some(MemoryError::BackingIo(12)));
+            assert_eq!(m.resident_bytes(), (2 * PAGE_SIZE) as usize);
+        }
+        assert!(m.owner.pages.is_empty());
+        assert!(m.owner.parallel_users.get().is_none());
+        assert!(m.owner.mmu.is_none() && m.owner.parallel_cache.is_none());
+        assert!(old.upgrade().is_some());
+        m.unmap(base, 1 << 30).unwrap();
+        m.prepare_hardware().unwrap();
+        assert!(old.upgrade().is_none());
+        assert_eq!(m.resident_bytes(), 0);
+        assert!(mm
+            .read_root()
+            .ok()
+            .unwrap()
+            .fault_page(base, Some(Access::Read))
+            .unwrap()
+            .is_none());
+        drop(m);
+        assert!(mm.mappings.load().is_none());
+    }
+
+    #[test]
+    fn anonymous_fork_split_preserves_the_last_reader_without_an_execution_projection() {
+        use crate::{
+            anonymous::FaultPage, hardware::HardwareActors, Access, Memory, MemoryError,
+            Permissions,
+        };
+        let mut parent = Memory::unprojected(1 << 24);
+        let base = 1 << 35;
+        parent.map(base, 1 << 26, Permissions::RW).unwrap();
+        parent.prepare_hardware().unwrap();
+        {
+            let read = parent.owner.mm.read_root().ok().unwrap();
+            let Some(FaultPage::Sparse(page)) = read.fault_page(base, Some(Access::Write)).unwrap()
+            else {
+                unreachable!()
+            };
+            // SAFETY: no other user. The write simulates the parent's CPU.
+            unsafe {
+                let lease = read
+                    .admit_anonymous(
+                        page,
+                        base,
+                        Access::Write,
+                        HardwareActors::One,
+                        anonymous_storage,
+                        |_| unreachable!(),
+                        |_| unreachable!(),
+                    )
+                    .unwrap();
+                lease.owner.pointer().write(17);
+            }
+        }
+        let mut child = parent.try_fork().unwrap();
+        child.prepare_hardware().unwrap();
+        let mut recalled = None;
+        for fail in [true, false] {
+            let read = child.owner.mm.read_root().ok().unwrap();
+            let Some(FaultPage::Sparse(page)) = read.fault_page(base, Some(Access::Write)).unwrap()
+            else {
+                unreachable!()
+            };
+            assert!(page.shared && page.can_split);
+            let original = page.bytes.identity;
+            // SAFETY: the original is stable and the single mock CPU is
+            // stopped through withdrawal of the inherited translation.
+            let result = unsafe {
+                read.admit_anonymous(
+                    page,
+                    base,
+                    Access::Write,
+                    HardwareActors::One,
+                    |bytes| {
+                        if fail {
+                            Err(MemoryError::BackingIo(12))
+                        } else {
+                            anonymous_storage(bytes)
+                        }
+                    },
+                    |_| unreachable!(),
+                    |at| {
+                        assert_eq!(
+                            parent
+                                .owner
+                                .anonymous
+                                .containing(at)
+                                .unwrap()
+                                .1
+                                .template
+                                .store
+                                .lookup(at)
+                                .unwrap()
+                                .owner_count(),
+                            2
+                        );
+                        recalled = Some(at);
+                    },
+                )
+            };
+            if fail {
+                assert_eq!(result.err(), Some(MemoryError::BackingIo(12)));
+                assert!(recalled.is_none());
+            } else {
+                let grant = result.unwrap();
+                assert_eq!(recalled, Some(base));
+                assert!(grant.info.writable);
+                assert_ne!(grant.info.storage_id, original);
+                // SAFETY: private stopped CPU, no borrowers.
+                unsafe {
+                    assert_eq!(grant.owner.pointer().read(), 17);
+                    grant.owner.pointer().write(42);
+                }
+            }
+        }
+        assert!(parent.owner.parallel_cache.is_none() && child.owner.parallel_cache.is_none());
+        assert_eq!(parent.read_array::<1>(base).unwrap(), [17]);
+        assert_eq!(child.read_array::<1>(base).unwrap(), [42]);
+    }
+
     #[test]
     fn competing_sparse_faults_share_storage_and_leave_failed_neighbors_cold() {
         use crate::{Access, Memory, MemoryError, Permissions};

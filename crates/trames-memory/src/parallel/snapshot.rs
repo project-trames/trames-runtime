@@ -285,18 +285,22 @@ impl Snapshot {
     /// have been withdrawn, but must stop resolving immediately.
     #[inline]
     pub(super) fn explicit(&self, base: u64) -> Option<&Frame> {
-        self.frames.get(*self.source.get(&base)?)
+        self.frames.get(*self.anonymous.index().pages.get(&base)?)
     }
     pub(super) fn entries(
         &self,
         range: core::ops::Range<u64>,
     ) -> impl DoubleEndedIterator<Item = (u64, &Frame)> + '_ {
-        self.source
+        self.anonymous
+            .index()
+            .pages
             .range(range)
             .filter_map(|(&base, &root)| self.frames.get(root).map(|frame| (base, frame)))
     }
     fn remove_frame(&mut self, base: u64) -> Option<Frame> {
-        let frame = self.frames.remove(*self.source.get(&base)?)?;
+        let frame = self
+            .frames
+            .remove(*self.anonymous.index().pages.get(&base)?)?;
         if frame.has_backing {
             self.backings
                 .remove(base, frame.backing_domain, frame.bytes.identity);
@@ -379,11 +383,16 @@ impl Memory {
         }
         if original.parallel_anonymous_dirty || !changes.is_empty() {
             snapshot.invalidate_tlb_epoch();
-            snapshot.refresh_anonymous(
-                &mut original.anonymous,
-                &original.mm.region_layout,
-                &changes,
-            );
+            snapshot.refresh_anonymous(&mut original.anonymous, &original.mm, &changes);
+            // This software reader can still name old slots until the
+            // next join removes their frames. Never authorize that index
+            // for a fault between reclaim and the next installation.
+            let mappings = snapshot.anonymous.index();
+            let current = mappings
+                .pages
+                .shares_root(&original.pages)
+                .then(|| mappings.clone());
+            drop(original.mm.mappings.replace(current));
             original.anonymous_retired.clear();
             original.parallel_anonymous_dirty = false;
         }
@@ -457,7 +466,7 @@ impl Memory {
                     // All old members are already being replaced or removed.
                     continue;
                 };
-                let root = snapshot.source[base];
+                let root = snapshot.anonymous.index().pages[base];
                 let page = self.owner.frames[root].as_ref().expect("backed frame");
                 registry.metrics.backing_domain_checks += 1;
                 let mut ranges = None;
@@ -589,7 +598,14 @@ impl Memory {
             .collect();
         // Resolve the last removal against the old source before swapping roots.
         // Reuse of a root slot at a new VA cannot change an old entry.
-        snapshot.source = self.owner.pages.clone();
+        if !snapshot
+            .anonymous
+            .index()
+            .pages
+            .shares_root(&self.owner.pages)
+        {
+            snapshot.anonymous.mappings = self.owner.observe_mappings();
+        }
         let can_refault = registry.hardware_cow
             && self
                 .owner
@@ -633,10 +649,12 @@ impl Memory {
         if self.owner.parallel_anonymous_dirty || !anonymous_changes.is_empty() {
             let joined = !self.has_parallel_users();
             let original = &mut *self.owner;
-            snapshot.refresh_anonymous(
-                &mut original.anonymous,
-                &original.mm.region_layout,
-                &anonymous_changes,
+            snapshot.refresh_anonymous(&mut original.anonymous, &original.mm, &anonymous_changes);
+            drop(
+                original
+                    .mm
+                    .mappings
+                    .replace(Some(snapshot.anonymous.index().clone())),
             );
             if joined {
                 original.anonymous.prune(&original.anonymous_retired);
@@ -1159,7 +1177,12 @@ mod tests {
                 registry.use_hardware();
             }
             let first = mm.parallel_view(&mut registry).unwrap();
-            assert!(first.snapshot.source.shares_root(&mm.owner.pages));
+            assert!(first
+                .snapshot
+                .anonymous
+                .index()
+                .pages
+                .shares_root(&mm.owner.pages));
             let last = BASE + LEN - PAGE_SIZE;
             let stable = core::ptr::from_ref(first.snapshot.explicit(last).unwrap());
             drop(first);
@@ -1168,7 +1191,7 @@ mod tests {
             assert_eq!(mm.reclaim_unused(), 0, "unmap already retired the slot");
             {
                 let old = &mm.owner.parallel_cache.as_ref().unwrap().snapshot;
-                assert_eq!(old.source.get(&OLD), Some(&slot));
+                assert_eq!(old.anonymous.index().pages.get(&OLD), Some(&slot));
                 assert_eq!(stable, core::ptr::from_ref(old.explicit(last).unwrap()));
                 assert!(old.explicit(OLD).is_none());
                 assert_eq!(old.entries(BASE..BASE + LEN).count(), 511);
@@ -1183,7 +1206,12 @@ mod tests {
             mm.write_array(NEW, [35]).unwrap();
             let retained = mm.parallel_view(&mut registry).unwrap();
             assert_eq!(registry.metrics.full_rebuilds, 1);
-            assert!(retained.snapshot.source.shares_root(&mm.owner.pages));
+            assert!(retained
+                .snapshot
+                .anonymous
+                .index()
+                .pages
+                .shares_root(&mm.owner.pages));
             assert_eq!(retained.snapshot.explicit(NEW).unwrap().root_frame, slot);
             assert!(retained.snapshot.explicit(OLD).is_none());
             assert_eq!(retained.read_array::<1>(NEW), Ok([35]));
@@ -1193,8 +1221,18 @@ mod tests {
             assert_eq!(mm.owner.pages[&OLD], slot);
             mm.write_array(OLD, [71]).unwrap();
             let current = mm.parallel_view(&mut registry).unwrap();
-            assert!(!retained.snapshot.source.shares_root(&mm.owner.pages));
-            assert!(current.snapshot.source.shares_root(&mm.owner.pages));
+            assert!(!retained
+                .snapshot
+                .anonymous
+                .index()
+                .pages
+                .shares_root(&mm.owner.pages));
+            assert!(current
+                .snapshot
+                .anonymous
+                .index()
+                .pages
+                .shares_root(&mm.owner.pages));
             assert_eq!(current.read_array::<1>(OLD), Ok([71]));
             assert_eq!(
                 current.read_array::<1>(NEW),
@@ -1206,6 +1244,94 @@ mod tests {
                 Err(MemoryError::Unmapped(OLD))
             );
         }
+    }
+
+    #[test]
+    fn reclaim_cannot_republish_an_explicit_slot_after_unmap() {
+        let mut m = Memory::unprojected(1 << 24);
+        let base = 1 << 35;
+        let far = base + (1 << 30);
+        m.map_shared_anonymous(base, PAGE_SIZE, Permissions::RW, false)
+            .unwrap();
+        m.map(far, 1 << 28, Permissions::RW).unwrap();
+        let mut registry = Registry::default();
+        registry.use_hardware();
+        drop(m.parallel_view(&mut registry).unwrap());
+        let mm = m.owner.mm.clone();
+        assert!(mm.mappings.load().unwrap().pages.get(&base).is_some());
+        m.unmap(base, PAGE_SIZE).unwrap();
+        m.unmap(far, PAGE_SIZE).unwrap();
+        m.reclaim_unused();
+        // An old software snapshot still needs its slot index to remove
+        // frames. A new install must see a hole or a withdrawn root.
+        let result = mm
+            .read_root()
+            .ok()
+            .unwrap()
+            .fault_page(base, Some(Access::Read));
+        assert!(matches!(result, Ok(None) | Err(MemoryError::InvalidRange)));
+        let mut next = m.parallel_view(&mut registry).unwrap();
+        next.enable_hardware();
+        assert_eq!(
+            next.hardware_page_info(base),
+            Err(MemoryError::Unmapped(base))
+        );
+        assert_eq!(
+            next.hardware_page_info(far),
+            Err(MemoryError::Unmapped(far))
+        );
+        assert_eq!(
+            next.hardware_page_info(far + PAGE_SIZE)
+                .unwrap()
+                .permissions,
+            Permissions::RW
+        );
+    }
+
+    #[test]
+    fn a_recycled_explicit_slot_cannot_be_exported_through_an_old_hardware_frame() {
+        let mut m = Memory::unprojected(1 << 24);
+        let base = 1 << 35;
+        m.map_shared_anonymous(base, PAGE_SIZE, Permissions::RW, false)
+            .unwrap();
+        let slot = m.owner.pages.get(&base).copied().unwrap();
+        let mut registry = Registry::default();
+        registry.use_hardware();
+        let mut old = m.parallel_view(&mut registry).unwrap();
+        old.enable_hardware();
+        m.unmap(base, PAGE_SIZE).unwrap();
+        m.map_shared_anonymous(base, PAGE_SIZE, Permissions::R, false)
+            .unwrap();
+        assert_eq!(m.owner.pages.get(&base), Some(&slot));
+        let mut current = m.parallel_view(&mut registry).unwrap();
+        current.enable_hardware();
+        assert_eq!(
+            current.hardware_page_info(base).unwrap().permissions,
+            Permissions::R
+        );
+        assert_eq!(old.hardware_page_info(base), Err(MemoryError::InvalidRange));
+        let mut extra = [None];
+        let result = old
+            .try_with_mapping_read(|read| {
+                // SAFETY: no running actors and the old slot must not export.
+                unsafe {
+                    assert_eq!(
+                        read.admit_existing_hardware_pages(base, Access::Read, &mut extra),
+                        0
+                    );
+                    read.admit_hardware_page(
+                        base,
+                        Access::Read,
+                        |_| unreachable!(),
+                        |_| unreachable!(),
+                        |_| unreachable!(),
+                    )
+                }
+            })
+            .ok()
+            .unwrap();
+        assert_eq!(result.err(), Some(MemoryError::InvalidRange));
+        assert!(extra[0].is_none());
     }
 
     #[test]

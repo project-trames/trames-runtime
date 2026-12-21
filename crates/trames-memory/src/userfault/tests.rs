@@ -436,6 +436,59 @@ fn probe_keeps_existing_translations_and_only_registration_introduces_waits() {
 }
 
 #[test]
+fn original_root_waits_without_instantiating_storage_and_never_resumes_into_an_old_mapping() {
+    let mut m = Memory::unprojected(1 << 24);
+    let base = 1 << 36;
+    let address = base + 23;
+    m.map(base, 1 << 28, Permissions::R).unwrap();
+    m.memory_report().bind_read_waker(Arc::new(|_| {}));
+    let file = m.userfaultfd(false);
+    file.initialize().unwrap();
+    finish(&mut m, file.register(base, PAGE_SIZE).unwrap());
+    m.prepare_hardware().unwrap();
+    let fault = |m: &Memory, access| {
+        let read = m.owner.mm.read_root().ok().unwrap();
+        read.fault_page(address, Some(access)).err().unwrap()
+    };
+    assert_eq!(
+        fault(&m, Access::Write),
+        MemoryError::Permission {
+            address,
+            access: Access::Write
+        }
+    );
+    assert_eq!(file.read(32), Err(11));
+    drop(pending(fault(&m, Access::Read)));
+    assert_eq!(file.read(32), Err(11));
+    let missing = pending(fault(&m, Access::Read));
+    assert_eq!(file.read(32).unwrap().len(), 32);
+    assert_eq!(m.resident_bytes(), 0);
+    assert!(m
+        .owner
+        .anonymous
+        .containing(base)
+        .unwrap()
+        .1
+        .template
+        .store
+        .lookup(base)
+        .is_none());
+    assert!(m.owner.mm.admission.try_write().is_some());
+    m.unmap(base, PAGE_SIZE).unwrap();
+    assert!(missing.wait.ready());
+    m.reserve(base, PAGE_SIZE, false).unwrap();
+    m.prepare_hardware().unwrap();
+    assert_eq!(
+        fault(&m, Access::Read),
+        MemoryError::Permission {
+            address,
+            access: Access::Read
+        }
+    );
+    assert_eq!(m.resident_bytes(), 0);
+    assert!(m.owner.mmu.is_none() && m.owner.parallel_cache.is_none());
+}
+#[test]
 fn missing_registration_precedes_sparse_storage_and_follows_vma_permissions() {
     for hardware in [false, true] {
         let mut m = memory();

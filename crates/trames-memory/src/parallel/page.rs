@@ -815,7 +815,7 @@ impl MutablePage {
         // initializer cannot reserve this writer's bytes; no acquire is needed.
         !self.unmonitored.load(Ordering::Relaxed)
     }
-    pub(super) fn has_hardware_reservations(&self) -> bool {
+    pub(crate) fn has_hardware_reservations(&self) -> bool {
         #[cfg(all(
             feature = "native-code",
             target_arch = "aarch64",

@@ -3,13 +3,6 @@
 use super::*;
 use crate::hardware::WriteGrant;
 
-/// One resolved fault. Publish write membership before exposing the new leaf.
-pub struct HardwareAdmission {
-    pub owner: Arc<dyn crate::HardwareStorage>,
-    pub info: HardwarePageInfo,
-    pub write: Option<crate::HardwareWriteFrame>,
-}
-
 impl Frame {
     // Private copies, including COW of an imported mapping, no longer
     // publish to the provider. Shared mappings need the real allocation.
@@ -59,36 +52,13 @@ impl HardwarePage<'_> {
     fn describe(&self, writable: bool) -> HardwarePageInfo {
         match self {
             Self::Materialized(frame) => View::describe_hardware(frame, writable),
-            Self::Private(page) => {
-                let bytes = &page.bytes;
-                HardwarePageInfo {
-                    permissions: page.permissions,
-                    storage_id: bytes.identity,
-                    instruction_revision: if page.permissions.execute {
-                        (page.code_revision, bytes.revision())
-                    } else {
-                        (0, 0)
-                    },
-                    backing_version: 0,
-                    exclusive: bytes.has_hardware_reservations(),
-                    writable,
-                }
-            }
+            Self::Private(page) => page.describe(writable),
         }
     }
     fn token(&self, view: &View) -> Result<crate::HardwareWriteFrame, MemoryError> {
         match self {
             Self::Materialized(frame) => view.write_token(frame),
-            Self::Private(page) => Ok(crate::HardwareWriteFrame {
-                vm: view.mm().identity,
-                base: page.base,
-                root: usize::MAX,
-                storage: page.bytes.identity,
-                binding: Weak::new(),
-                issued: 0,
-                physical: Weak::new(),
-                grant: WriteGrant::Private,
-            }),
+            Self::Private(page) => Ok(page.token(view.mm())),
         }
     }
     fn grant(&self, view: &View) -> Result<crate::HardwareWriteFrame, MemoryError> {
@@ -105,14 +75,12 @@ impl HardwarePage<'_> {
         owner: Arc<dyn crate::HardwareStorage>,
         access: Access,
     ) -> Result<HardwareAdmission, MemoryError> {
-        // No read fault or neighboring speculative translation may acquire
-        // a shared grant. A private read can already install writable bytes.
-        let writable = self.writable()
-            && (access == Access::Write
-                || match self {
-                    Self::Materialized(frame) => frame.private_storage(),
-                    Self::Private(_) => true,
-                });
+        let frame = match self {
+            Self::Materialized(frame) => frame,
+            Self::Private(page) => return Ok(page.admit(view.mm(), owner)),
+        };
+        // Speculative translations may not acquire a shared write grant.
+        let writable = self.writable() && (access == Access::Write || frame.private_storage());
         Ok(HardwareAdmission {
             owner,
             info: self.describe(writable),
@@ -490,31 +458,41 @@ impl View {
         address: u64,
         access: Access,
     ) -> Result<HardwarePage<'_>, MemoryError> {
-        let page = self.lookup_hardware(address, access)?;
+        if self.operands.is_some() || !self.hardware_mode {
+            return self.frame(address, access).map(HardwarePage::Materialized);
+        }
+        let root = self.mm().read_root().map_err(|wait| wait.fault(address))?;
+        let page = self.original_hardware_page(&root, address, Some(access))?;
         self.check_hardware_access(&page, address, access)?;
         Ok(page)
     }
 
-    fn lookup_hardware(
+    fn original_hardware_page(
         &self,
+        root: &crate::RootRead<'_>,
         address: u64,
-        access: Access,
+        access: Option<Access>,
     ) -> Result<HardwarePage<'_>, MemoryError> {
-        // Fastmem is also a software CPU and must keep operand admission
-        // and its existing alias protocol when entering or leaving a block.
-        if self.operands.is_some() || !self.hardware_mode {
-            return self.frame(address, access).map(HardwarePage::Materialized);
+        use crate::anonymous::FaultPage;
+        match root.fault_page(address, access)? {
+            Some(FaultPage::Sparse(page)) => Ok(HardwarePage::Private(page)),
+            Some(FaultPage::Explicit(slot, index)) => {
+                if !Arc::ptr_eq(self.snapshot.anonymous.index(), &index) {
+                    return Err(MemoryError::InvalidRange);
+                }
+                // Explicit byte production still lives in the previous
+                // adapter. Do not trust a recycled slot from another root.
+                let base = address & !(PAGE_SIZE - 1);
+                self.snapshot
+                    .frames
+                    .get(slot)
+                    .filter(|frame| frame.base == base)
+                    .map(HardwarePage::Materialized)
+                    .ok_or(MemoryError::InvalidRange)
+            }
+            None if access.is_some() => Err(self.missing_access(address)),
+            None => Err(MemoryError::Unmapped(address)),
         }
-        let base = address & !(PAGE_SIZE - 1);
-        if let Some(frame) = self.snapshot.explicit(base) {
-            return Ok(HardwarePage::Materialized(frame));
-        }
-        let page = self
-            .snapshot
-            .anonymous
-            .physical(self.mm(), address, Some(access))?
-            .ok_or_else(|| self.missing_access(address))?;
-        Ok(HardwarePage::Private(page))
     }
 
     fn check_hardware_access(
@@ -527,10 +505,8 @@ impl View {
             HardwarePage::Materialized(frame) if self.operands.is_none() && self.hardware_mode => {
                 self.explicit_access(frame, address, access)?;
             }
-            HardwarePage::Private(page) if access == Access::Write && page.shared => {
-                page.resident.charge.ensure_write()?;
-                return Err(self.mm().request_fork_write(address, page.bytes.identity));
-            }
+            HardwarePage::Private(page) => page.check_write(self.mm(), address, access)?,
+
             _ => {}
         }
         Ok(())
@@ -541,15 +517,9 @@ impl View {
         }
         let page = if let Some(frame) = self.cached_hardware_frame(address) {
             HardwarePage::Materialized(frame)
-        } else if let Some(frame) = self.snapshot.explicit(address) {
-            HardwarePage::Materialized(frame)
         } else {
-            HardwarePage::Private(
-                self.snapshot
-                    .anonymous
-                    .physical(self.mm(), address, None)?
-                    .ok_or(MemoryError::Unmapped(address))?,
-            )
+            let root = self.mm().read_root().map_err(|wait| wait.fault(address))?;
+            self.original_hardware_page(&root, address, None)?
         };
         if let HardwarePage::Materialized(frame) = &page {
             if let Some(error) = &frame.error {
@@ -737,45 +707,41 @@ impl MappingRead<'_> {
     ) -> Result<HardwareAdmission, MemoryError> {
         assert!(self.hardware_mode);
         Memory::end(address, 1)?;
-        let mut source = self.lookup_hardware(address, access)?;
+        let source = if self.operands.is_some() {
+            self.frame(address, access)
+                .map(HardwarePage::Materialized)?
+        } else {
+            self.original_hardware_page(&self.root, address, Some(access))?
+        };
+        let frame = match source {
+            HardwarePage::Private(page) => {
+                // SAFETY: hold the root loan and revoke all dormant aliases
+                // before the last old COW owner can disappear.
+                return unsafe {
+                    self.root.admit_anonymous(
+                        page,
+                        address,
+                        access,
+                        self.hardware_actors,
+                        allocate,
+                        import,
+                        |base| {
+                            self.snapshot.anonymous.withdraw_cached(base);
+                            withdraw(base);
+                        },
+                    )
+                };
+            }
+            HardwarePage::Materialized(frame) => frame,
+        };
         if access == Access::Write
             && self.hardware_actors != HardwareActors::Unverified
             && self.operands.is_none()
             && !self.mm().userfaults_active()
+            && frame.pending_fork()
         {
-            match &mut source {
-                HardwarePage::Materialized(frame) if frame.pending_fork() => {
-                    if let Some(grant) =
-                        self.split_explicit(frame, address, &mut allocate, withdraw)?
-                    {
-                        return Ok(grant);
-                    }
-                }
-                HardwarePage::Private(page) if !page.permissions.execute && page.can_split => {
-                    let base = page.base;
-                    let copied = self.with_split_custody(|| {
-                        let (owner, split) = page
-                            .resident
-                            .charge
-                            .prepare_fork_storage(|| {
-                                let owner = allocate(Some(&page.bytes.snapshot()))?;
-                                let bytes =
-                                    crate::fork::try_arc(SharedPage::from_hardware(owner.clone()))?;
-                                Ok((owner, bytes))
-                            })
-                            .map_err(|error| error.at_access(address))?;
-                        self.snapshot.anonymous.withdraw_cached(base);
-                        page.resident.split(split.clone(), || withdraw(base));
-                        page.bytes = split;
-                        page.shared = false;
-                        page.can_split = false;
-                        Ok(Some(owner))
-                    })?;
-                    if let Some(owner) = copied {
-                        return source.admit(self, owner, access);
-                    }
-                }
-                _ => {}
+            if let Some(grant) = self.split_explicit(frame, address, &mut allocate, withdraw)? {
+                return Ok(grant);
             }
         }
         self.check_hardware_access(&source, address, access)?;
@@ -837,32 +803,7 @@ impl MappingRead<'_> {
                 write: Some(self.write_token(frame)?),
             }))
         };
-        self.with_split_custody(copy)
-    }
-
-    fn with_split_custody<T>(
-        &self,
-        copy: impl FnOnce() -> Result<Option<T>, MemoryError>,
-    ) -> Result<Option<T>, MemoryError> {
-        if self.hardware_actors == HardwareActors::One {
-            return copy();
-        }
-        // No other CPU can install an old leaf or reenter a dormant root
-        // between publication and withdrawal. A busy reader falls back to
-        // the normal mm request before either accounting or allocation.
-        self.permit
-            .try_exclusive(|| {
-                if self
-                    .mm()
-                    .state
-                    .as_ref()
-                    .is_some_and(|state| !state.sole_hardware_user())
-                {
-                    return Ok(None);
-                }
-                copy()
-            })
-            .unwrap_or(Ok(None))
+        self.root.with_split_custody(self.hardware_actors, copy)
     }
 }
 
@@ -898,60 +839,38 @@ impl View {
             crate::SharedMapping,
         ) -> Result<Arc<dyn crate::HardwareStorage>, MemoryError>,
     ) -> Result<HardwareAdmission, MemoryError> {
-        // Resolve deferred provider bytes even if the charge survived.
-        if let HardwarePage::Materialized(frame) = &source {
-            self.load_frame(frame, address)?;
-        }
-        let charge = source.charge();
-        if access == Access::Write {
-            charge.ensure_write()?;
-        } else {
-            charge.ensure()?;
-        }
-        let page = match &source {
-            HardwarePage::Materialized(frame) if !frame.can_export() => {
-                return Err(MemoryError::BackingIo(95))
+        let frame = match &source {
+            HardwarePage::Private(page) => {
+                // SAFETY: same read scope and storage contract.
+                return unsafe { page.export(self.mm(), access, allocate, import) };
             }
-            HardwarePage::Materialized(frame) if frame.bytes.mutable().is_none() => {
-                frame.bytes.hardware_constant.get_or_publish(|| {
-                    Arc::new(SharedPage::new(
-                        frame.bytes.constant.as_ref().expect("constant frame")[..]
-                            .try_into()
-                            .unwrap(),
-                    ))
-                })
-            }
-            _ => source.mutable().expect("mutable hardware storage"),
+            HardwarePage::Materialized(frame) => frame,
         };
+        // Resolve deferred provider bytes even if the charge survived.
+        self.load_frame(frame, address)?;
+        let charge = &frame.charge;
+        charge.admit_access(access)?;
+        if !frame.can_export() {
+            return Err(MemoryError::BackingIo(95));
+        }
+        let page = frame.bytes.mutable().unwrap_or_else(|| {
+            frame.bytes.hardware_constant.get_or_publish(|| {
+                Arc::new(SharedPage::new(
+                    frame.bytes.constant.as_ref().expect("constant frame")[..]
+                        .try_into()
+                        .unwrap(),
+                ))
+            })
+        });
         let withdraw_code_proof = source.permissions().execute
             && source
                 .mutable()
                 .is_some_and(|page| page.owns_private_storage());
-        // SAFETY: the installer owns the mapping read scope until PTE
-        // publication. The original SharedPage guards every byte actor.
-        let storage = if self.mm().hardware_ranges_enabled() {
-            unsafe {
-                page.export_hardware_with_mapping(
-                    |bytes| {
-                        charge.promote_native()?;
-                        allocate(bytes)
-                    },
-                    |mapping| {
-                        charge.promote_native()?;
-                        import(mapping)
-                    },
-                )
-            }?
-        } else {
-            unsafe { page.export_hardware_with_mapping(allocate, import) }?
-        };
-        if withdraw_code_proof {
-            // HardwareStorage permits host borrows outside the page's ordinary
-            // byte observer. Withdraw the old VM-wide instruction proof once;
-            // the JIT then checks this unobserved source without rescanning
-            // unrelated proven pages on later returns.
-            self.mm().ic_epoch.fetch_add(1, Ordering::Release);
-        }
+        // SAFETY: inherited storage and leaf installation contract.
+        let storage = unsafe {
+            self.mm()
+                .export_storage(page, charge, withdraw_code_proof, allocate, import)
+        }?;
         source.admit(self, storage, access)
     }
 }
@@ -983,13 +902,22 @@ impl MappingRead<'_> {
         let end = base
             .saturating_add((output.len() as u64).saturating_mul(PAGE_SIZE))
             .min(ADDRESS_LIMIT);
-        let mut overrides = self.snapshot.entries(base..end).peekable();
+        let Some(index_root) = self.mm().mappings.load() else {
+            return 0;
+        };
+        let mut overrides = index_root.pages.range(base..end).peekable();
         let mut range: Option<crate::anonymous::Range> = None;
         for (index, slot) in output.iter_mut().enumerate() {
             if base >= ADDRESS_LIMIT {
                 return index;
             }
-            let source = if let Some((_, frame)) = overrides.next_if(|(at, _)| *at == base) {
+            let source = if let Some((_, &root)) = overrides.next_if(|(at, _)| **at == base) {
+                if !Arc::ptr_eq(&index_root, self.snapshot.anonymous.index()) {
+                    return index;
+                }
+                let Some(frame) = self.snapshot.frames.get(root).filter(|f| f.base == base) else {
+                    return index;
+                };
                 if frame.error.is_some()
                     || !frame.can_export()
                     || (frame.bytes.source.is_some() && frame.bytes.loaded.get().is_none())
@@ -1000,7 +928,7 @@ impl MappingRead<'_> {
                 HardwarePage::Materialized(frame)
             } else {
                 if range.as_ref().is_none_or(|r| base >= r.end) {
-                    range = self.snapshot.anonymous.index().lookup(base);
+                    range = index_root.lookup(base);
                 }
                 let Some(page) = range
                     .as_ref()

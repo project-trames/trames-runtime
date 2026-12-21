@@ -7,6 +7,218 @@ use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicU64, Ordering};
 use trames_execution::memory::dirty::DirtyPages;
 
+/// One resolved fault. Publish write membership before exposing the new leaf.
+pub struct HardwareAdmission {
+    pub owner: Arc<dyn HardwareStorage>,
+    pub info: HardwarePageInfo,
+    pub write: Option<HardwareWriteFrame>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum HardwareActors {
+    Unverified,
+    One,
+    Multiple,
+}
+
+impl Charge {
+    pub(super) fn admit_access(&self, access: Access) -> Result<(), MemoryError> {
+        if access == Access::Write {
+            self.ensure_write()
+        } else {
+            self.ensure()
+        }
+    }
+}
+
+impl Mm {
+    /// Transfer bytes to the hardware storage owner. A first promotion
+    /// accounts for the physical grant, including externally imported RAM.
+    ///
+    /// # Safety
+    /// The caller covers installation by the mapping loan. Allocation and
+    /// import obey SharedPage::export_hardware_with_mapping.
+    pub(super) unsafe fn export_storage(
+        &self,
+        page: &SharedPage,
+        charge: &Charge,
+        withdraw_code_proof: bool,
+        allocate: impl FnOnce(Option<&[u8]>) -> Result<Arc<dyn HardwareStorage>, MemoryError>,
+        import: impl FnOnce(SharedMapping) -> Result<Arc<dyn HardwareStorage>, MemoryError>,
+    ) -> Result<Arc<dyn HardwareStorage>, MemoryError> {
+        // SAFETY: the installer owns the mapping read scope until PTE
+        // publication. The original SharedPage guards every byte actor.
+        let storage = if self.hardware_ranges_enabled() {
+            unsafe {
+                page.export_hardware_with_mapping(
+                    |bytes| {
+                        charge.promote_native()?;
+                        allocate(bytes)
+                    },
+                    |mapping| {
+                        charge.promote_native()?;
+                        import(mapping)
+                    },
+                )
+            }?
+        } else {
+            unsafe { page.export_hardware_with_mapping(allocate, import) }?
+        };
+        if withdraw_code_proof {
+            // HardwareStorage permits host borrows outside the page's ordinary
+            // byte observer. Withdraw the old VM-wide instruction proof once;
+            // the JIT then checks this unobserved source without rescanning
+            // unrelated proven pages on later returns.
+            self.ic_epoch.fetch_add(1, Ordering::Release);
+        }
+        Ok(storage)
+    }
+}
+
+impl crate::anonymous::Physical {
+    pub(super) fn describe(&self, writable: bool) -> HardwarePageInfo {
+        let bytes = &self.bytes;
+        HardwarePageInfo {
+            permissions: self.permissions,
+            storage_id: bytes.identity,
+            instruction_revision: if self.permissions.execute {
+                (self.code_revision, bytes.revision())
+            } else {
+                (0, 0)
+            },
+            backing_version: 0,
+            exclusive: bytes.has_hardware_reservations(),
+            writable,
+        }
+    }
+    pub(super) fn token(&self, mm: &Mm) -> HardwareWriteFrame {
+        HardwareWriteFrame {
+            vm: mm.identity,
+            base: self.base,
+            root: usize::MAX,
+            storage: self.bytes.identity,
+            binding: Weak::new(),
+            issued: 0,
+            physical: Weak::new(),
+            grant: WriteGrant::Private,
+        }
+    }
+    pub(super) fn check_write(
+        &self,
+        mm: &Mm,
+        address: u64,
+        access: Access,
+    ) -> Result<(), MemoryError> {
+        if access == Access::Write && self.shared {
+            self.resident.charge.ensure_write()?;
+            return Err(mm.request_fork_write(address, self.bytes.identity));
+        }
+        Ok(())
+    }
+    pub(super) fn admit(&self, mm: &Mm, owner: Arc<dyn HardwareStorage>) -> HardwareAdmission {
+        let writable = self.permissions.write && self.resident.charge.write_ready() && !self.shared;
+        HardwareAdmission {
+            owner,
+            info: self.describe(writable),
+            write: writable.then(|| {
+                mm.mark_private_writes();
+                self.token(mm)
+            }),
+        }
+    }
+    /// # Safety
+    /// Inherit the mm storage contract and retain the root through installation.
+    pub(super) unsafe fn export(
+        &self,
+        mm: &Mm,
+        access: Access,
+        allocate: impl FnOnce(Option<&[u8]>) -> Result<Arc<dyn HardwareStorage>, MemoryError>,
+        import: impl FnOnce(SharedMapping) -> Result<Arc<dyn HardwareStorage>, MemoryError>,
+    ) -> Result<HardwareAdmission, MemoryError> {
+        let charge = &self.resident.charge;
+        charge.admit_access(access)?;
+        let code = self.permissions.execute && self.bytes.owns_private_storage();
+        // SAFETY: inherited read loan and storage contract.
+        let storage = unsafe { mm.export_storage(&self.bytes, charge, code, allocate, import) }?;
+        Ok(self.admit(mm, storage))
+    }
+}
+
+impl RootRead<'_> {
+    pub(super) fn with_split_custody<T>(
+        &self,
+        actors: HardwareActors,
+        copy: impl FnOnce() -> Result<Option<T>, MemoryError>,
+    ) -> Result<Option<T>, MemoryError> {
+        if actors == HardwareActors::Unverified {
+            return Ok(None);
+        }
+        if actors == HardwareActors::One {
+            return copy();
+        }
+        // No other CPU can install an old leaf or reenter a dormant root
+        // between publication and withdrawal. A busy reader falls back to
+        // the normal mm request before either accounting or allocation.
+        self.try_exclusive(|| {
+            if self
+                .mm()
+                .state
+                .as_ref()
+                .is_some_and(|state| !state.sole_hardware_user())
+            {
+                return Ok(None);
+            }
+            copy()
+        })
+        .unwrap_or(Ok(None))
+    }
+    /// Install an anonymous resident directly from its original mapping.
+    /// No software frame is created or retained for this fault.
+    ///
+    /// # Safety
+    /// The physical reference must come from this read, for this access.
+    /// A verified actor set covers the whole mm. Revoke dormant aliases
+    /// synchronously on split and retain the loan until PTE publication.
+    /// Allocation and import obey SharedPage::export_hardware_with_mapping.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn admit_anonymous(
+        &self,
+        mut page: crate::anonymous::Physical,
+        address: u64,
+        access: Access,
+        actors: HardwareActors,
+        mut allocate: impl FnMut(Option<&[u8]>) -> Result<Arc<dyn HardwareStorage>, MemoryError>,
+        import: impl FnOnce(SharedMapping) -> Result<Arc<dyn HardwareStorage>, MemoryError>,
+        withdraw: impl FnOnce(u64),
+    ) -> Result<HardwareAdmission, MemoryError> {
+        if page.can_split && !page.permissions.execute && !self.mm().userfaults_active() {
+            let base = page.base;
+            let copied = self.with_split_custody(actors, || {
+                let (owner, split) = page
+                    .resident
+                    .charge
+                    .prepare_fork_storage(|| {
+                        let owner = allocate(Some(&page.bytes.snapshot()))?;
+                        let bytes = crate::fork::try_arc(SharedPage::from_hardware(owner.clone()))?;
+                        Ok((owner, bytes))
+                    })
+                    .map_err(|error| error.at_access(address))?;
+                page.resident.split(split.clone(), || withdraw(base));
+                page.bytes = split;
+                page.shared = false;
+                page.can_split = false;
+                Ok(Some(owner))
+            })?;
+            if let Some(owner) = copied {
+                return Ok(page.admit(self.mm(), owner));
+            }
+        }
+        page.check_write(self.mm(), address, access)?;
+        // SAFETY: same mapping and admission contract.
+        unsafe { page.export(self.mm(), access, allocate, import) }
+    }
+}
+
 /// Publication schema identity. Dirty commits alone do not change it; replacing
 /// or editing frame membership does. Contains no owner of guest RAM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

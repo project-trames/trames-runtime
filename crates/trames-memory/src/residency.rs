@@ -1083,6 +1083,7 @@ impl Memory {
             page.charge = charge;
             page.register_backing();
         }
+        drop(self.owner.mm.mappings.take());
         self.owner.anonymous = anonymous;
         if same {
             if let Some(native) = account.native.get() {

@@ -17,7 +17,6 @@ crates/trames-hvf/src/kernel.rs	Cpu::run_scheduled	parallel::View	1
 crates/trames-hvf/src/kernel.rs	use	parallel::View	1
 crates/trames-hvf/src/macos.rs	Executor	parallel::Registry	1
 crates/trames-hvf/src/macos.rs	Executor::fault	admit_hardware_page	1
-crates/trames-hvf/src/macos.rs	Executor::fault	parallel::HardwareAdmission	1
 crates/trames-hvf/src/macos.rs	Executor::fault	parallel::View	1
 crates/trames-hvf/src/macos.rs	Executor::new	parallel::Registry	1
 crates/trames-hvf/src/macos.rs	Executor::prepare_memory	parallel::Registry	1
@@ -35,11 +34,9 @@ crates/trames-hvf/src/macos.rs	use	parallel::Registry	1
 crates/trames-hvf/src/macos.rs	use	parallel::View	1
 crates/trames-kvm/src/aarch64/engine.rs	Executor::fault	parallel::View	1
 crates/trames-kvm/src/aarch64/engine.rs	Executor::map_page	admit_hardware_page	1
-crates/trames-kvm/src/aarch64/engine.rs	Executor::map_page	parallel::HardwareAdmission	1
 crates/trames-kvm/src/aarch64/engine.rs	Executor::map_page	parallel::View	1
 crates/trames-kvm/src/aarch64/engine.rs	Executor::run	parallel::View	1
 crates/trames-kvm/src/aarch64/engine.rs	Executor::synchronize	parallel::View	1
-crates/trames-kvm/src/aarch64/engine.rs	use	parallel::HardwareAdmission	1
 crates/trames-kvm/src/aarch64/engine.rs	use	parallel::View	1
 crates/trames-kvm/src/kernel.rs	Cpu::coordinated	commit_parallel	1
 crates/trames-kvm/src/kernel.rs	Cpu::coordinated	parallel::Registry	1
@@ -63,13 +60,11 @@ crates/trames-kvm/src/x86_64/cpu.rs	Engine	parallel::Registry	1
 crates/trames-kvm/src/x86_64/cpu.rs	use	parallel::Registry	1
 crates/trames-kvm/src/x86_64/cpu.rs	use	parallel::View	1
 crates/trames-kvm/src/x86_64/engine.rs	Executor::install_page	admit_hardware_page	1
-crates/trames-kvm/src/x86_64/engine.rs	Executor::install_page	parallel::HardwareAdmission	2
 crates/trames-kvm/src/x86_64/engine.rs	Executor::install_page	parallel::View	1
 crates/trames-kvm/src/x86_64/engine.rs	Executor::map_page	parallel::View	1
 crates/trames-kvm/src/x86_64/engine.rs	Executor::run	parallel::View	1
 crates/trames-kvm/src/x86_64/engine.rs	Executor::run_with_media	parallel::View	1
 crates/trames-kvm/src/x86_64/engine.rs	Executor::synchronize	parallel::View	1
-crates/trames-kvm/src/x86_64/engine.rs	use	parallel::HardwareAdmission	1
 crates/trames-kvm/src/x86_64/engine.rs	use	parallel::View	1
 crates/trames-kvm/src/x86_64/engine/probe.rs	image	parallel::Registry	1
 crates/trames-kvm/src/x86_64/engine/probe.rs	probe	parallel::Registry	1
@@ -207,9 +202,7 @@ crates/trames-whpx/src/windows/cpu.rs	use	parallel::View	1
 crates/trames-whpx/src/windows/engine.rs	ExecutionMemory	parallel::View	3
 crates/trames-whpx/src/windows/engine.rs	ExecutionMemory::deref	parallel::View	1
 crates/trames-whpx/src/windows/engine.rs	ExecutionMemory::deref_mut	parallel::View	1
-crates/trames-whpx/src/windows/engine.rs	Executor::bind_page	parallel::HardwareAdmission	1
 crates/trames-whpx/src/windows/engine.rs	Executor::install_page	admit_hardware_page	1
-crates/trames-whpx/src/windows/engine.rs	Executor::install_page	parallel::HardwareAdmission	2
 crates/trames-whpx/src/windows/engine.rs	Executor::install_page	parallel::View	1
 crates/trames-whpx/src/windows/engine.rs	Executor::map_page	parallel::View	1
 crates/trames-whpx/src/windows/engine.rs	Executor::prefill	parallel::View	1
@@ -217,7 +210,6 @@ crates/trames-whpx/src/windows/engine.rs	Executor::run	parallel::View	1
 crates/trames-whpx/src/windows/engine.rs	Executor::run_with_media	parallel::View	1
 crates/trames-whpx/src/windows/engine.rs	Executor::run_with_memory_pause	parallel::View	1
 crates/trames-whpx/src/windows/engine.rs	Executor::synchronize	parallel::View	1
-crates/trames-whpx/src/windows/engine.rs	use	parallel::HardwareAdmission	1
 crates/trames-whpx/src/windows/engine.rs	use	parallel::View	1
 crates/trames-whpx/src/windows/space.rs	SharedSpace::ensure_prepared	parallel::View	1
 crates/trames-whpx/src/windows/space.rs	SharedSpace::prepare	parallel::Registry	1
@@ -236,12 +228,8 @@ guest/amd64/session/cpu.rs	use	parallel::View	1
 guest/common/address_space.rs	Space::fault	parallel::View	1
 guest/common/address_space.rs	Space::fault	try_with_mapping_read	1
 guest/common/address_space.rs	Space::install_fault	admit_hardware_page	1
-guest/common/address_space.rs	Space::install_fault	parallel::HardwareAdmission	1
 guest/common/address_space.rs	Space::install_fault	parallel::MappingRead	1
 guest/common/address_space.rs	Space::install_fault	try_admit_existing_hardware_page	1
-guest/common/address_space.rs	Tables::map_batch	parallel::HardwareAdmission	2
-guest/common/address_space.rs	Tables::map_in_leaves	parallel::HardwareAdmission	1
-guest/common/address_space.rs	use	parallel::HardwareAdmission	1
 guest/common/address_space.rs	use	parallel::MappingRead	1
 guest/common/address_space.rs	use	parallel::View	1
 guest/common/cpu.rs	User::enter	parallel::View	1

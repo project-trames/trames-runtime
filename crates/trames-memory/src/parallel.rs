@@ -11,7 +11,8 @@ pub use edit::{MappingRead, Remap};
 #[cfg(test)]
 mod exclusive;
 mod hardware;
-pub use hardware::HardwareAdmission;
+use crate::hardware::HardwareActors;
+use crate::HardwareAdmission;
 #[cfg(test)]
 mod layout_tests;
 mod mapping;
@@ -572,8 +573,6 @@ pub(super) struct Snapshot {
     backing_revision: u64,
     code_identity: u64,
     code_revision: u64,
-    // Both the original owner and its readers use the same root slot numbers.
-    source: trames_shared::intervals::Index<usize>,
     frames: crate::slots::Sparse<Frame>,
     // One bit per virtual frame, independent of the physical dirty fragments.
     // Workers mark reached frames; only the joined coordinator clears bits.
@@ -683,13 +682,6 @@ impl Drop for Generation {
         self.0.generations.fetch_sub(1, Ordering::Release);
     }
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HardwareActors {
-    Unverified,
-    One,
-    Multiple,
-}
-
 // A loan from an active anonymous mapping keeps the exact Frame until its
 // caller crosses a mutable boundary. Metadata borrows can coexist across
 // revisions at the same address, so retain those by allocation identity.

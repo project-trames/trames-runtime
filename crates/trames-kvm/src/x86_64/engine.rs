@@ -17,8 +17,7 @@ use trames_engine::{CpuFault, SliceOutcome};
 use trames_execution::{GuestAbi, X86_64Abi, X86_64Exception, X86_64UserState};
 use trames_kernel::signal::x86_64::{classify_exception, Exception};
 use trames_memory::{
-    parallel::{HardwareAdmission, View},
-    Access, CpuMemory, HardwareWait, MemoryError,
+    parallel::View, Access, CpuMemory, HardwareAdmission, HardwareWait, MemoryError,
 };
 use trames_x86_64::checkpoint::{self, Location};
 type Fault = CpuFault<X86_64Abi>;

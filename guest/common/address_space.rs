@@ -19,9 +19,9 @@ use core::{
 pub(super) use residency::Resident;
 use residency::{Link, Pin};
 use trames_memory::{
-    parallel::{HardwareAdmission, MappingRead, View},
-    Access, ExecutionState, HardwarePublication, HardwareStorage, HardwareUsers, HardwareWrites,
-    MappingWithdrawal, MemoryError, Mm, PageWait, RootRead,
+    parallel::{MappingRead, View},
+    Access, ExecutionState, HardwareAdmission, HardwarePublication, HardwareStorage, HardwareUsers,
+    HardwareWrites, MappingWithdrawal, MemoryError, Mm, PageWait, RootRead,
 };
 #[cfg(session_write_probe)]
 use trames_shared::state::Slot;

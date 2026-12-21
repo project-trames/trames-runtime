@@ -6,7 +6,7 @@ use super::*;
 /// Only this fault reader can request a nonblocking storage split.
 pub struct MappingRead<'a> {
     view: &'a View,
-    pub(super) permit: &'a trames_shared::access::Reader<'a, false>,
+    pub(super) root: crate::RootRead<'a>,
 }
 impl core::ops::Deref for MappingRead<'_> {
     type Target = View;
@@ -31,13 +31,10 @@ impl View {
         &mut self,
         run: impl FnOnce(&MappingRead<'_>) -> R,
     ) -> Result<R, Arc<PageWait>> {
-        let gate = self.mm().admission.clone();
-        let permit = gate.install().map_err(PageWait::resource)?;
+        let mm = self.mm.as_ref().expect("live mm").clone();
+        let root = mm.read_root()?;
         self.refresh_mappings();
-        let read = MappingRead {
-            view: self,
-            permit: &permit,
-        };
+        let read = MappingRead { view: self, root };
         Ok(run(&read))
     }
 }
@@ -196,8 +193,8 @@ impl Memory {
         if (!snapshot.hardware() && !state.software_mappings())
             || !self
                 .owner
-                .anonymous
-                .current(snapshot.anonymous.index(), &self.owner.mm.region_layout)
+                .live_mappings()
+                .is_some_and(|m| Arc::ptr_eq(&m, snapshot.anonymous.index()))
             || !snapshot.users.sole()
             || self.owner.mm.userfaults_active()
             || self.mapping_cleanup_pending()
@@ -276,14 +273,14 @@ impl Memory {
             // unrelated pending work here.
             original
                 .anonymous
-                .publish(snapshot.anonymous.index(), &original.mm.region_layout);
+                .publish(snapshot.anonymous.index(), &original.mm);
             original.parallel_anonymous_dirty = pending;
             original.parallel_cache.as_mut().unwrap().source_revision = original.revision;
             return Some(Ok(MappingProgress::ready(value)));
         }
         let retired = snapshot.anonymous.replace_live(
             &mut original.anonymous,
-            &original.mm.region_layout,
+            &original.mm,
             ranges,
             state.software_mappings() && matches!(edit, Some(AnonymousEdit::Protect(_))),
         );

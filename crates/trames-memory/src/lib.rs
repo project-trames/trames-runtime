@@ -31,7 +31,7 @@ pub use fault_accounting::{FaultCounts, FaultScope};
 mod page_fault_tests;
 pub use page_fault::{PageFault, PageWait};
 mod hardware;
-pub use hardware::{HardwarePageInfo, HardwarePublication, HardwareWriteFrame};
+pub use hardware::{HardwareAdmission, HardwarePageInfo, HardwarePublication, HardwareWriteFrame};
 pub use trames_execution::memory::revocation::HardwareMappingReset;
 #[cfg(not(target_os = "none"))]
 mod hardware_tlb;
@@ -1327,10 +1327,7 @@ impl Memory {
         self.owner
             .attachments
             .check_protect(address, end, permissions)?;
-        let observing = self
-            .owner
-            .anonymous
-            .live_reader(&self.owner.mm.region_layout);
+        let observing = self.owner.live_mappings();
         if observing.is_none() && self.has_parallel_users() {
             return Ok(false);
         }
@@ -1347,9 +1344,7 @@ impl Memory {
         self.note_anonymous_change(address, end);
         if let Some(reader) = observing {
             let original = &mut *self.owner;
-            original
-                .anonymous
-                .publish(&reader, &original.mm.region_layout);
+            original.anonymous.publish(&reader, &original.mm);
         }
         self.owner.revision = self.owner.revision.wrapping_add(1);
         self.invalidate_translations();
