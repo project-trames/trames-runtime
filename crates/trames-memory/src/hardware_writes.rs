@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use crate::{hardware::WriteGrant, parallel::View, HardwareWriteFrame, MemoryError};
+use crate::{hardware::WriteGrant, HardwareWriteFrame, MemoryError, Mm};
 use alloc::{collections::BTreeMap, sync::Arc};
 use core::{ops::Range, sync::atomic::Ordering::Relaxed};
+use trames_execution::memory::dirty::DirtyPages;
 use trames_shared::collections::HashMap;
 use trames_shared::prelude::*;
 use trames_shared::Published;
@@ -63,14 +64,6 @@ impl Batch {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct Validation {
-    vm: u64,
-    domain: u64,
-    generation: u64,
-    pending: bool,
-}
-
 /// Current writable bindings, with the same joined-epoch publication contract
 /// as native execution. Backend object locks serialize binding edits; publication
 /// takes the same object's read lock while shared page tables may be active.
@@ -78,13 +71,14 @@ struct Validation {
 #[derive(Default)]
 pub struct HardwareWrites {
     bindings: BTreeMap<u64, HardwareWriteFrame>,
-    words: HashMap<usize, u64>,
+    // Exact providers retain their original slot grouping. Only the active
+    // binding owns the grant. A word names at most 64 real addresses.
+    words: HashMap<usize, Vec<u64>>,
     batch: Batch,
-    validation: trames_shared::state::Slot<Validation>,
-    // Only the binding editor (&mut self) can change this list. Publishers
-    // borrow it under the existing backend read permit. The short state gate
-    // above must never grow or clone a Vec, even on the first incremental edit.
-    added: Vec<u64>,
+    // A binding set belongs to one mm. Changes to the set are exclusive.
+    // Concurrent publishers need only remember the last reconciled generation.
+    vm: u64,
+    validated: core::sync::atomic::AtomicU64,
     // Sparse groups of 512 4K pages. Only backends harvesting guest PTEs
     // maintain this index. No frame or RAM ownership is retained here.
     tracked: Option<BTreeMap<u64, [u64; 8]>>,
@@ -164,7 +158,21 @@ impl HardwareWrites {
         // Keep its original compact Page layout; retain tokens solely for
         // providers/code/allocation epochs that actually need publication.
         let write = write.filter(HardwareWriteFrame::needs_publication);
-        // A joined snapshot can refresh a token without changing either
+        if let Some(new) = &write {
+            let verified = self.validated.get_mut();
+            if self.bindings.is_empty() {
+                self.vm = new.vm;
+                *verified = new.issued;
+            } else {
+                *verified = (*verified).min(new.issued);
+            }
+            // An inconsistent backend key must never evade range validation.
+            if self.vm != new.vm || va != new.base {
+                self.vm = 0;
+                *verified = 0;
+            }
+        }
+        // A joined edit can refresh a token without changing either
         // publication membership. Keep the exact new checked token, but avoid
         // removing/reinserting three trees and dropping/recreating epoch owners.
         if let Some(new) = write.as_ref() {
@@ -199,7 +207,7 @@ impl HardwareWrites {
             }
         }
         if let Some(HardwareWriteFrame {
-            grant: WriteGrant::Versioned(writers),
+            grant: WriteGrant::Versioned(writers, _),
             root,
             ..
         }) = &previous
@@ -216,7 +224,7 @@ impl HardwareWrites {
             }
         }
         if let Some(HardwareWriteFrame {
-            grant: WriteGrant::Versioned(writers),
+            grant: WriteGrant::Versioned(writers, _),
             root,
             ..
         }) = &write
@@ -230,35 +238,35 @@ impl HardwareWrites {
             }
         }
         self.track(
+            va,
             previous.as_ref().filter(|w| w.writers().is_none()),
             write.as_ref().filter(|w| w.writers().is_none()),
         );
         if let Some(write) = write {
             self.bindings.insert(va, write);
-            let state = self.validation.get_mut();
-            if state.domain != 0 {
-                if !state.pending {
-                    self.added.clear();
-                }
-                if self.added.len() >= self.bindings.len() {
-                    // Repeated replacements can outnumber the live bindings.
-                    // Recheck the actual set instead of growing a duplicate log.
-                    *state = Validation::default();
-                    self.added.clear();
-                } else {
-                    self.added.push(va);
-                    state.pending = true;
+        }
+        // A mismatched key or address space forces rejection before
+        // publication. Recover after its withdrawal without penalizing
+        // ordinary updates to a consistent set.
+        if self.vm == 0 {
+            if let Some(first) = self.bindings.values().next() {
+                if self
+                    .bindings
+                    .iter()
+                    .all(|(&key, t)| key == t.base && t.vm == first.vm)
+                {
+                    self.vm = first.vm;
                 }
             }
-        } else if self.bindings.is_empty() {
-            *self.validation.get_mut() = Validation::default();
-            self.added.clear();
         }
         if self.tracked.is_some() {
             // The serialized binding editor publishes this before exposing
             // a new writable leaf. Keep the common entry read-only when
             // neither a version observer nor a provider needs an update.
-            let entry = if !self.words.is_empty() || !self.epochs.is_empty() {
+            let entry = if (self.vm == 0 && !self.bindings.is_empty())
+                || !self.words.is_empty()
+                || !self.epochs.is_empty()
+            {
                 EXPLICIT
             } else if self.batch.count != 0 {
                 VERSIONED
@@ -271,7 +279,12 @@ impl HardwareWrites {
             }
         }
     }
-    fn track(&mut self, old: Option<&HardwareWriteFrame>, new: Option<&HardwareWriteFrame>) {
+    fn track(
+        &mut self,
+        va: u64,
+        old: Option<&HardwareWriteFrame>,
+        new: Option<&HardwareWriteFrame>,
+    ) {
         #[cfg(test)]
         {
             self.regroupings += 1;
@@ -290,20 +303,20 @@ impl HardwareWrites {
                 .or_insert_with(|| (0, epoch.clone()))
                 .0 += 1;
         }
-        if let Some((word, bit)) = old.and_then(|write| write.publication_word()) {
-            let bits = self.words.get_mut(&word).expect("tracked publication word");
-            *bits &= !bit;
-            if *bits == 0 {
+        if let Some(old) = old.filter(|w| matches!(w.grant, WriteGrant::Exact(..))) {
+            let word = old.root / 64;
+            let members = self.words.get_mut(&word).expect("tracked publication word");
+            members.retain(|&address| va != address);
+            if members.is_empty() {
                 self.words.remove(&word);
             }
         }
-        if let Some((word, bit)) = new.and_then(|write| write.publication_word()) {
-            *self.words.entry(word).or_default() |= bit;
+        if let Some(new) = new.filter(|w| matches!(w.grant, WriteGrant::Exact(..))) {
+            self.words.entry(new.root / 64).or_default().push(va);
         }
     }
-    fn arm_batch(&self, memory: &View, stamp: u64) -> Result<(), MemoryError> {
-        let journal = memory.hardware_journal();
-        let schema = memory.mm().hardware_publication().identity();
+    fn arm_batch(&self, mm: &Mm, journal: &Arc<DirtyPages>, stamp: u64) -> Result<(), MemoryError> {
+        let schema = mm.hardware_publication().identity();
         // Multiple grants to one physical page use the shared dirty mask.
         // Read-only aliases and unrelated pages need no registration here.
         let pack = self.batch.count >= 8 && self.batch.aliased == 0;
@@ -349,7 +362,7 @@ impl HardwareWrites {
         // Keep accepted prefixes armed if a later token is stale.
         let mut words = Vec::<(usize, u64)>::new();
         for token in self.bindings.values().filter(|t| t.writers().is_some()) {
-            memory.arm_hardware_write(token, self.has_write_aliases())?;
+            token.arm(journal, self.has_write_aliases())?;
             if pack {
                 let word = token.root / 64;
                 let bit = 1 << (token.root % 64);
@@ -377,58 +390,46 @@ impl HardwareWrites {
         (self.words.len(), self.epochs.len())
     }
 
-    fn validate(&self, memory: &View) -> core::result::Result<(), MemoryError> {
+    fn validate(&self, mm: &Mm) -> Result<(), MemoryError> {
         if self.bindings.is_empty() {
             return Ok(());
         }
-        let mm = memory.mm();
-        let vm = mm.identity;
-        let domain = mm.hardware_publication().identity().0;
-        let generation = mm.hardware_generation();
-        let previous = self.validation.with(|v| *v);
-        let same_domain = domain != 0 && previous.domain == domain && previous.vm == vm;
-        if same_domain && previous.generation == generation && !previous.pending {
+        if self.vm != mm.identity {
+            return Err(MemoryError::InvalidRange);
+        }
+        let since = self.validated.load(Relaxed);
+        let current = mm.write_generation();
+        if since != 0 && since == current {
             return Ok(());
         }
-        let delta = same_domain
-            .then(|| mm.hardware_mapping_ranges(previous.generation))
-            .flatten();
-        if let Some(ranges) = delta {
-            if previous.pending {
-                for va in &self.added {
-                    if let Some(token) = self.bindings.get(va) {
-                        memory.validate_hardware_write_frame(token)?;
-                    }
-                }
-            }
+        if let Some(ranges) = mm.hardware_mapping_ranges(since).filter(|_| since != 0) {
             for range in ranges.filter(|r| !r.is_empty()) {
                 for (_, token) in self.bindings.range(range) {
-                    memory.validate_hardware_write_frame(token)?;
+                    token.validate(mm)?;
                 }
             }
         } else {
-            // A lost history or a different mm cannot authorize a partial check.
             for token in self.bindings.values() {
-                memory.validate_hardware_write_frame(token)?;
+                token.validate(mm)?;
             }
         }
-        if domain != 0 {
-            self.validation.with(|v| {
-                if v.vm != vm || v.domain != domain || v.generation <= generation {
-                    v.vm = vm;
-                    v.domain = domain;
-                    v.generation = generation;
-                    v.pending = false;
-                }
-            });
-        }
+        self.validated.store(current, Relaxed);
         Ok(())
     }
 
-    pub fn publish(&self, memory: &View) -> core::result::Result<(), MemoryError> {
-        self.validate(memory)?;
-        memory.mm().mark_private_writes();
+    /// Called with the root synchronized and edits excluded. The binding
+    /// metadata, original mm and physical pages are sufficient even after
+    /// every executor has returned its software view.
+    pub fn publish(&self, mm: &Mm) -> Result<(), MemoryError> {
+        self.validate(mm)?;
         let batch = &self.batch;
+        let need_journal = (batch.count != 0 && self.tracked.is_none()) || !self.words.is_empty();
+        let journal = if need_journal {
+            Some(mm.writes.load().ok_or(MemoryError::InvalidRange)?)
+        } else {
+            None
+        };
+        mm.mark_private_writes();
         if batch.count != 0 {
             // Keep cross-mm version observers conservative even when the
             // persistence journal is driven by hardware dirty bits.
@@ -436,7 +437,7 @@ impl HardwareWrites {
         }
         if batch.count != 0 && self.tracked.is_none() {
             let stamp = *batch.stamp.get_or_publish(crate::new_backing_identity);
-            let journal = memory.hardware_journal();
+            let journal = journal.as_ref().expect("conservative publication");
             let seen = journal.stamp();
             if seen != stamp {
                 if self.has_write_aliases() {
@@ -446,13 +447,13 @@ impl HardwareWrites {
                     for va in &batch.added {
                         if let Some(token) = self.bindings.get(va).filter(|t| t.writers().is_some())
                         {
-                            memory
-                                .arm_hardware_write(token, self.has_write_aliases())
+                            token
+                                .arm(journal, self.has_write_aliases())
                                 .inspect_err(|_| journal.require_coalescing())?;
                         }
                     }
                 } else {
-                    self.arm_batch(memory, stamp).inspect_err(|_| {
+                    self.arm_batch(mm, journal, stamp).inspect_err(|_| {
                         // A checked prefix can outlive a stale suffix.
                         journal.require_coalescing();
                     })?;
@@ -468,8 +469,21 @@ impl HardwareWrites {
         for (_, epoch) in self.epochs.values() {
             epoch.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
-        for (&word, &bits) in &self.words {
-            memory.mark_hardware_write_word(word, bits)?;
+        for (&word, members) in &self.words {
+            let journal = journal.as_ref().expect("explicit publication");
+            if word >= journal.word_count() {
+                return Err(MemoryError::InvalidRange);
+            }
+            let mut accepted = 0;
+            for va in members {
+                let token = &self.bindings[va];
+                if let Err(error) = token.mark_exact() {
+                    journal.mark_word(word, accepted);
+                    return Err(error);
+                }
+                accepted |= 1 << (token.root % 64);
+            }
+            journal.mark_word(word, accepted);
         }
         Ok(())
     }
@@ -515,7 +529,7 @@ mod tests {
         root.replace(8192, Some(external));
         assert!(!cpu.try_publish());
         assert_eq!(writers.revision(), 1);
-        root.publish(&view).unwrap();
+        root.publish(view.mm()).unwrap();
         assert_eq!(writers.revision(), 2);
         assert_eq!(device.load(Relaxed), before_device + 1);
         root.remove_range(8192..12288);
@@ -542,6 +556,8 @@ mod tests {
                     root,
                     storage: base,
                     binding: alloc::sync::Weak::new(),
+                    physical: alloc::sync::Weak::new(),
+                    issued: 0,
                     grant: WriteGrant::Allocation(epoch.clone()),
                 }),
             );
@@ -566,6 +582,7 @@ mod tests {
     fn repeated_token_refresh_keeps_groups_but_changed_epoch_is_replaced() {
         let mut memory = Memory::default();
         let mut revisions = Vec::new();
+        let mut mappings = Vec::new();
         for address in [0x1000, 0x2000] {
             let file = trames_shared::SharedFile::anonymous().unwrap();
             file.set_len(4096).unwrap();
@@ -574,6 +591,7 @@ mod tests {
                 unsafe { crate::SharedMapping::from_shared_file(file.map(0, 4096).unwrap()) }
                     .with_external_revision(revision.clone());
             memory.map(address, 4096, crate::Permissions::RW).unwrap();
+            mappings.push(mapping.clone());
             memory.import_mapping(address, 4096, mapping).unwrap();
             memory.write_array(address, [0u8]).unwrap();
             revisions.push(revision);
@@ -596,15 +614,38 @@ mod tests {
             "stable publication membership must not rebuild trees"
         );
         assert_eq!(writes.epochs.len(), 1);
-        writes.publish(&view).unwrap();
+        writes.publish(view.mm()).unwrap();
         assert_eq!(revisions[0].load(Relaxed), before[0] + 1);
         assert_eq!(revisions[1].load(Relaxed), before[1]);
-        writes.replace(0x1000, Some(two));
-        writes.publish(&view).unwrap();
+        writes.replace(0x3000, Some(two));
+        assert_eq!(writes.publish(view.mm()), Err(MemoryError::InvalidRange));
         assert_eq!(revisions[0].load(Relaxed), before[0] + 1);
+        assert_eq!(revisions[1].load(Relaxed), before[1]);
+        writes.replace(0x3000, None);
+        writes.publish(view.mm()).unwrap();
+        assert_eq!(revisions[0].load(Relaxed), before[0] + 2);
+        drop(view);
+        memory.commit_parallel().unwrap();
+        memory.unmap(0x1000, 4096).unwrap();
+        memory.map(0x1000, 4096, crate::Permissions::RW).unwrap();
+        memory
+            .import_mapping(0x1000, 4096, mappings.pop().unwrap())
+            .unwrap();
+        memory.write_array(0x1000, [0u8]).unwrap();
+        memory.prepare_hardware().unwrap();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        let fresh = view.hardware_write_frame(0x1000).unwrap();
+        let before = [revisions[0].load(Relaxed), revisions[1].load(Relaxed)];
+        assert_eq!(writes.publish(view.mm()), Err(MemoryError::InvalidRange));
+        writes.replace(0x1000, Some(fresh));
+        drop(view);
+        drop(memory.owner.parallel_cache.take());
+        writes.publish(&memory.owner.mm).unwrap();
+        assert_eq!(revisions[0].load(Relaxed), before[0]);
         assert_eq!(revisions[1].load(Relaxed), before[1] + 1);
         writes.replace(0x1000, None);
-        writes.publish(&view).unwrap();
+        writes.publish(&memory.owner.mm).unwrap();
         assert_eq!(revisions[1].load(Relaxed), before[1] + 1);
         assert!(writes.epochs.is_empty());
     }

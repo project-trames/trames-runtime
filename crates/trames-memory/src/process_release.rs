@@ -24,7 +24,7 @@ impl Memory {
         // owns its own lease, just as a Linux pinned page does.
         self.flush_before_edit()?;
         drop(self.owner.parallel_cache.take());
-        drop(self.owner.writes.take());
+        drop(self.owner.mm.writes.take());
         let regions = self.regions();
         for (base, end, _) in regions {
             self.discard_for_reaper(base, end - base)?;

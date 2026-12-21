@@ -37,26 +37,30 @@ impl Page {
 }
 impl Memory {
     pub(crate) fn has_uncommitted(&self) -> bool {
-        self.owner.writes.as_ref().is_some_and(|j| j.pending())
+        self.owner
+            .mm
+            .writes
+            .with(|j| j.as_ref().is_some_and(|j| j.pending()))
     }
     pub(super) fn write_set(&mut self) -> Option<Arc<DirtyPages>> {
         let words = self.owner.frames.len().div_ceil(64);
-        if let Some(current) = &self.owner.writes {
+        if let Some(current) = self.owner.mm.writes.load() {
             // A page-table edit can leave read-only observers holding
             // retired slot numbers. Do not let those name a new mapping.
             if current.word_count() >= words
                 && ((self.owner.parallel_mappings.is_empty()
                     && !self.owner.parallel_anonymous_dirty)
-                    || Arc::strong_count(current) == 1)
+                    // The only owners may be the mm and this local pin.
+                    || Arc::strong_count(&current) == 2)
             {
-                return Some(current.clone());
+                return Some(current);
             }
             if current.pending() {
                 return None;
             }
         }
         let current = Arc::new(DirtyPages::new(self.owner.frames.len()));
-        self.owner.writes = Some(current.clone());
+        drop(self.owner.mm.writes.replace(Some(current.clone())));
         Some(current)
     }
     /// Workers journal mapped writes before the next original-mm commit. Aliases
@@ -67,8 +71,9 @@ impl Memory {
         let backing = page.backing.as_ref()?;
         let pending = self
             .owner
+            .mm
             .writes
-            .as_ref()
+            .load()
             .is_some_and(|journal| index / 64 < journal.word_count() && journal.armed(index));
         let staged = page.charge.written();
         let private = staged.is_some() && !backing.shared;
@@ -100,7 +105,7 @@ impl Memory {
             return shared.borrow_mut().publish_writes(retain);
         }
         self.publish_private_writes();
-        let Some(journal) = self.owner.writes.as_ref() else {
+        let Some(journal) = self.owner.mm.writes.load() else {
             self.release_layout_publication();
             return Ok(());
         };
@@ -126,7 +131,6 @@ impl Memory {
         let result = if journal.finish_empty() {
             Ok(())
         } else {
-            let journal = journal.clone();
             let result = journal.commit(retain, |root, armed| {
                 let fragments = !armed || batch.coalesce || journal.has_fragments(root);
                 self.publish_page(root, armed, fragments, retain, &mut batch)

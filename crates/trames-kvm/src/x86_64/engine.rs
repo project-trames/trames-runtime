@@ -438,7 +438,7 @@ impl Executor {
                     continue;
                 }
                 // Publish all stores even on a subsequent CPU/transport error.
-                self.space().publish(memory).map_err(Self::host)?;
+                self.space().publish(memory.mm()).map_err(Self::host)?;
                 let event = event.map_err(Self::host)?;
                 let mailbox = match event {
                     Event::Doorbell(value) => {

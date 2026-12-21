@@ -403,18 +403,23 @@ impl Frame {
     // has not yet reached its destination. Pin before publishing the bit.
     #[inline]
     fn hold_write(&self) {
+        if let Some(source) = self.write_source() {
+            self.charge
+                .hold_write(self.bytes.mutable().expect("writer storage"), source);
+        }
+    }
+    #[inline]
+    fn write_source(&self) -> Option<crate::residency::WriteSource> {
         use crate::residency::WriteSource;
-        let source = if !self.direct {
-            WriteSource::Copy
+        if !self.direct {
+            Some(WriteSource::Copy)
         } else if self.target.fork().is_some() {
-            WriteSource::Split
+            Some(WriteSource::Split)
         } else if self.bytes.source.is_some() {
-            WriteSource::Deferred
+            Some(WriteSource::Deferred)
         } else {
-            return;
-        };
-        self.charge
-            .hold_write(self.bytes.mutable().expect("writer storage"), source);
+            None
+        }
     }
     #[inline]
     fn pending_fork(&self) -> bool {

@@ -402,7 +402,7 @@ mod tests {
             let mut view = memory.parallel_view(&mut registry).unwrap();
             view.enable_hardware();
             writes.replace(base, Some(view.hardware_write_frame(base).unwrap()));
-            writes.publish(&view).unwrap();
+            writes.publish(view.mm()).unwrap();
             drop(view);
             memory.commit_parallel().unwrap();
             for execute in [true, false] {
@@ -423,11 +423,11 @@ mod tests {
                 if execute {
                     assert!(code.is_ok());
                 }
-                assert_eq!(writes.publish(&view), Err(MemoryError::InvalidRange));
+                assert_eq!(writes.publish(view.mm()), Err(MemoryError::InvalidRange));
                 assert_eq!(revision.load(Ordering::Relaxed), old);
                 assert_eq!(view.instruction_page_identity(base), code);
                 writes.replace(base, Some(view.hardware_write_frame(base).unwrap()));
-                writes.publish(&view).unwrap();
+                writes.publish(view.mm()).unwrap();
                 if execute {
                     assert_ne!(view.instruction_page_identity(base), code);
                 } else {

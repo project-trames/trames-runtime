@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Worker-local vCPU and sparse stage-1 tables, with canonical runtime RAM.
-use super::machine::{core_register, set, system_register};
+use super::registers::{core_register, set, system_register};
 use super::space::SharedSpace;
 use crate::{
     deadline::{Deadline, Timer},
@@ -1097,7 +1097,7 @@ impl Executor {
                 }?);
             }
         })();
-        self.space().publish(memory)?;
+        self.space().publish(memory.mm())?;
         // EC=0 includes the original native HLT. Retain provisionally until
         // Cpu classifies the instruction/profile; every other outcome discards
         // the guard before returning to Session. No guest instruction is changed.

@@ -189,7 +189,6 @@ impl Memory {
             mm_close_resources: BTreeMap::new(),
             mapping_cleanup: None,
             cpu_borrow_safe: self.owner.cpu_borrow_safe,
-            writes: None,
             parallel_users: Default::default(),
             parallel_cache: None,
             layout_publication: None,

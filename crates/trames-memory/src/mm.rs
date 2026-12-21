@@ -63,6 +63,10 @@ pub struct Mm {
     // Private bytes are already canonical. A change in any actor survives
     // retirement of that actor and replacement of its translation caches.
     private_dirty: AtomicBool,
+    // Original slots belong to the mm. Only its structural owner replaces
+    // the journal at a join. The gate protects just the pointer exchange.
+    pub(super) writes:
+        trames_shared::state::Slot<Option<Arc<trames_execution::memory::dirty::DirtyPages>>>,
     // A retained mapping can still address an older provider. Keep this
     // conservative capability with the mm, never with individual actors.
     async_providers: AtomicBool,
@@ -75,7 +79,7 @@ pub struct Mm {
     ranges_enabled: AtomicBool,
     domain: AtomicU64,
     generation: u64,
-    membership: u64,
+    membership: AtomicU64,
     history: HardwareHistory,
 }
 
@@ -95,13 +99,14 @@ impl Mm {
             locks: Default::default(),
             ic_epoch: AtomicU64::new(0),
             private_dirty: AtomicBool::new(false),
+            writes: Default::default(),
             async_providers: AtomicBool::new(async_providers),
             admission: Arc::default(),
             state: None,
             ranges_enabled: AtomicBool::new(false),
             domain: AtomicU64::new(0),
             generation: 0,
-            membership: 0,
+            membership: AtomicU64::new(0),
             history: Default::default(),
         }
     }
@@ -235,11 +240,17 @@ impl Mm {
     pub fn hardware_generation(&self) -> u64 {
         self.mapping_version().max(self.account.cow_epoch())
     }
+    // A software projection can be rebuilt with the original writable
+    // bindings still in use. Its translation domain is not a grant lifetime.
+    #[inline]
+    pub(crate) fn write_generation(&self) -> u64 {
+        self.membership.load(Ordering::Relaxed)
+    }
     /// The second component changes only when explicit slot membership
     /// changes. A batch of edits advances it once, regardless of page count.
     #[inline]
     pub fn hardware_publication(&self) -> HardwarePublication {
-        HardwarePublication((self.translation_domain(), self.membership))
+        HardwarePublication((self.translation_domain(), self.write_generation()))
     }
     #[inline]
     pub fn hardware_publication_matches(&self, token: &HardwarePublication) -> bool {
@@ -252,17 +263,25 @@ impl Mm {
         if !self.tracking_mappings() {
             self.ranges_enabled
                 .store(self.account.native_allowed(), Ordering::Relaxed);
-            self.domain.store(new_backing_identity(), Ordering::Relaxed);
+            let id = new_backing_identity();
+            self.membership.store(id, Ordering::Relaxed);
+            self.domain.store(id, Ordering::Relaxed);
         }
     }
     pub(super) fn reset_mappings(mm: &mut Arc<Mm>, enabled: bool) {
+        Self::reset_root(mm, enabled, false);
+    }
+    pub(super) fn reset_root(mm: &mut Arc<Mm>, enabled: bool, retained: bool) {
         if let Some(current) = Arc::get_mut(mm) {
             current.history = Default::default();
             current.generation = 0;
-            current.membership = 0;
+        }
+        let id = new_backing_identity();
+        if !retained || mm.write_generation() == 0 {
+            mm.membership.store(id, Ordering::Relaxed);
         }
         mm.ranges_enabled.store(enabled, Ordering::Relaxed);
-        mm.domain.store(new_backing_identity(), Ordering::Relaxed);
+        mm.domain.store(id, Ordering::Relaxed);
     }
     /// Only the original mm publishes edits. Live page-table modifications
     /// use the separate admission and remote acknowledgement protocol.
@@ -296,7 +315,7 @@ impl Mm {
         let before = owner.hardware_generation();
         owner.generation = new_backing_identity();
         if membership {
-            owner.membership = owner.generation;
+            owner.membership.store(owner.generation, Ordering::Relaxed);
         }
         if let Some(state) = &owner.state {
             state.note_joined_mappings(owner.generation, &ranges);

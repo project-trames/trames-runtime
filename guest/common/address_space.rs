@@ -77,7 +77,10 @@ impl Space {
         }
     }
 
-    pub(super) fn publish_explicit(&self, view: &View, pc: u64) -> Result<(), MemoryError> {
+    pub(super) fn publish_explicit(&self, mm: &Mm, pc: u64) -> Result<(), MemoryError> {
+        // A concurrent editor must finish before we observe either the
+        // binding set or its journal. Keep this permit local to publication.
+        let read = mm.read_root().map_err(|wait| wait.fault(pc))?;
         let slot = self.tables.read_or_wait().map_err(busy(pc))?;
         let writes = &slot.as_ref().expect("active root").writes;
         #[cfg(session_write_probe)]
@@ -88,7 +91,7 @@ impl Space {
             probe.words.fetch_add(words, Relaxed);
             probe.epochs.fetch_add(epochs, Relaxed);
         }
-        writes.publish(view)
+        writes.publish(read.mm())
     }
 
     pub(crate) fn fault(

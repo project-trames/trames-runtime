@@ -3329,7 +3329,7 @@ mod tests {
         assert_eq!(code.fetch_u32(0x9000).unwrap(), 71);
         for _ in 0..2 {
             let old = code.instruction_page_identity(0x9000).unwrap();
-            writes.publish(&view).unwrap();
+            writes.publish(view.mm()).unwrap();
             assert_ne!(old, code.instruction_page_identity(0x9000).unwrap());
         }
         drop(view);
@@ -3338,7 +3338,7 @@ mod tests {
         writer.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
         writer.write_array(0x1000, [99]).unwrap();
         let view = writer.parallel_view(&mut registry).unwrap();
-        assert!(writes.publish(&view).is_err());
+        assert!(writes.publish(view.mm()).is_err());
         drop(view);
         writer.commit_parallel().unwrap();
         assert_eq!(writer.read_array::<1>(0x1000).unwrap(), [99]);

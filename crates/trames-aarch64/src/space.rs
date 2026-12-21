@@ -192,9 +192,9 @@ impl<V: Transport> SharedSpace<V> {
         writes.replace(address, token);
         self.has_writes.store(!writes.is_empty(), Relaxed);
     }
-    pub fn publish(&self, memory: &View) -> Result<(), V::Error> {
+    pub fn publish(&self, memory: &Mm) -> Result<(), V::Error> {
         if !self.has_writes.load(Relaxed) {
-            memory.mm().mark_private_writes();
+            memory.mark_private_writes();
             return Ok(());
         }
         self.writes

@@ -571,7 +571,12 @@ impl Memory {
             // page identity or exclusive-monitor generation.
             debug_assert!(!snapshot.dirty_pages.pending());
             snapshot.dirty_pages = Arc::new(snapshot.dirty_pages.resized(self.owner.frames.len()));
-            self.owner.writes = Some(snapshot.dirty_pages.clone());
+            drop(
+                self.owner
+                    .mm
+                    .writes
+                    .replace(Some(snapshot.dirty_pages.clone())),
+            );
         }
         // Remove the whole changed set before adding it: munmap may have reused
         // a stable root-frame slot at a different virtual address.

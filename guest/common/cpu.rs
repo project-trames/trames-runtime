@@ -188,8 +188,7 @@ impl User {
         let space = engine.active.as_ref().unwrap().space();
         if !engine.resident.try_publish() {
             let pc = self.0.program_counter();
-            view.try_with_mapping_read(|read| space.publish_explicit(read, pc))
-                .map_err(|wait| wait.fault(pc))??;
+            space.publish_explicit(view.mm(), pc)?;
         }
         session::entered();
         self.execute(view, space, &mut engine.timer)

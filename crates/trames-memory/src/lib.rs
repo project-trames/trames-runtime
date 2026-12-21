@@ -497,9 +497,6 @@ struct Original {
     mm_close_resources: BTreeMap<u64, Arc<dyn SyncResource>>,
     mapping_cleanup: Option<Arc<mapping_cleanup::Cleanup>>,
     cpu_borrow_safe: bool,
-    // One root-slot dirty set per admitted mapping generation. Dropping a
-    // translation cache cannot forgive a hardware or provider obligation.
-    writes: Option<Arc<trames_execution::memory::dirty::DirtyPages>>,
     // Lifetime of the remaining execution views, not the hardware roots.
     // Only the structural owner creates a counter or subscribes to it.
     parallel_users: core::cell::OnceCell<Arc<parallel::Users>>,
@@ -703,7 +700,6 @@ impl Memory {
             mm_close_resources: BTreeMap::new(),
             mapping_cleanup: None,
             cpu_borrow_safe: true,
-            writes: None,
             parallel_users: Default::default(),
             parallel_cache: None,
             layout_publication: None,

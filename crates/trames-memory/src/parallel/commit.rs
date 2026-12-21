@@ -364,8 +364,9 @@ impl Memory {
         if self.mapping_cleanup_pending()
             || self
                 .owner
+                .mm
                 .writes
-                .as_ref()
+                .load()
                 .is_some_and(|j| j.retry_required())
         {
             return None;
@@ -516,7 +517,7 @@ impl Memory {
         // Never refresh or replace a projection over failed writes. A
         // projection cannot report the provider error to its caller. Leave
         // those effects with the original mm for an explicit joined retry.
-        if self.owner.writes.as_ref().is_some_and(|j| {
+        if self.owner.mm.writes.load().is_some_and(|j| {
             j.retry_required()
                 || (j.pending()
                     && self.owner.parallel_cache.is_none()
@@ -638,8 +639,9 @@ impl Memory {
         }
         if self
             .owner
+            .mm
             .writes
-            .as_ref()
+            .load()
             .is_some_and(|j| j.pending() && j.word_count() < self.owner.frames.len().div_ceil(64))
         {
             // Never retire a live writer's slot bitmap to admit a larger mapping.
@@ -687,7 +689,19 @@ impl Memory {
         // Revoke previous grants even if a later admission fails.
         if registry.hardware || self.owner.mm.tracking_mappings() {
             let enabled = self.owner.mm.account.native_allowed();
-            Mm::reset_mappings(&mut self.owner.mm, enabled);
+            // A retained reader pins the original slots. Refreshing only
+            // its translation cache must not invalidate an outstanding
+            // store to the very same page and journal. Mapping edits,
+            // lost storage and journal replacement revoke as usual.
+            let retained = self.has_parallel_users()
+                && self.owner.parallel_cache.is_some()
+                && self.owner.parallel_mappings.is_empty()
+                && !self.owner.parallel_anonymous_dirty
+                && self.owner.mm.writes.with(|j| {
+                    j.as_ref()
+                        .is_some_and(|j| j.word_count() >= self.owner.frames.len().div_ceil(64))
+                });
+            Mm::reset_root(&mut self.owner.mm, enabled, retained);
         }
         let old = self.owner.parallel_cache.take();
         let mut frames = crate::slots::Sparse::new();

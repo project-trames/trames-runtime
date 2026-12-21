@@ -8,7 +8,7 @@ use std::{
     ops::Range,
     sync::atomic::{AtomicBool, Ordering::Relaxed},
 };
-use trames_memory::{HardwareWriteFrame, HardwareWrites, MemoryError};
+use trames_memory::{HardwareWriteFrame, HardwareWrites, MemoryError, Mm};
 
 pub(super) struct Writers {
     present: AtomicBool,
@@ -68,9 +68,9 @@ impl<P: TablePage + Send + Sync> SharedTables<P> {
 
     /// Maintain observable versions at CPU exits. Persistence of direct,
     /// versioned pages is deferred to the hardware dirty-bit harvest.
-    pub fn publish_writes(&self, memory: &View) -> Result<(), MemoryError> {
+    pub fn publish_writes(&self, memory: &Mm) -> Result<(), MemoryError> {
         if !self.writers.present.load(Relaxed) {
-            memory.mm().mark_private_writes();
+            memory.mark_private_writes();
             return Ok(());
         }
         self.writers.bindings.read().publish(memory)

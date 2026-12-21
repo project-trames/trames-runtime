@@ -194,7 +194,7 @@ impl SharedSpace {
             .store(memory.mm().hardware_generation(), Release);
         Ok(())
     }
-    pub fn publish(&self, memory: &View) -> Result<()> {
+    pub fn publish(&self, memory: &Mm) -> Result<()> {
         self.tables
             .publish_writes(memory)
             .map_err(|e| Error(e.to_string()))

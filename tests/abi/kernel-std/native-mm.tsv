@@ -80,7 +80,6 @@ crates/trames-kvm/src/x86_64/engine/probe.rs	use	parallel::Registry	1
 crates/trames-kvm/src/x86_64/space.rs	SharedSpace::ensure_prepared	parallel::View	1
 crates/trames-kvm/src/x86_64/space.rs	SharedSpace::prepare	parallel::Registry	1
 crates/trames-kvm/src/x86_64/space.rs	SharedSpace::prepare	parallel_view	1
-crates/trames-kvm/src/x86_64/space.rs	SharedSpace::publish	parallel::View	1
 crates/trames-kvm/src/x86_64/space.rs	use	parallel::Registry	1
 crates/trames-kvm/src/x86_64/space.rs	use	parallel::View	1
 crates/trames-memory/src/lib.rs	Memory	parallel_anonymous_changes	1
@@ -223,7 +222,6 @@ crates/trames-whpx/src/windows/engine.rs	use	parallel::View	1
 crates/trames-whpx/src/windows/space.rs	SharedSpace::ensure_prepared	parallel::View	1
 crates/trames-whpx/src/windows/space.rs	SharedSpace::prepare	parallel::Registry	1
 crates/trames-whpx/src/windows/space.rs	SharedSpace::prepare	parallel_view	1
-crates/trames-whpx/src/windows/space.rs	SharedSpace::publish	parallel::View	1
 crates/trames-whpx/src/windows/space.rs	use	parallel::Registry	1
 crates/trames-whpx/src/windows/space.rs	use	parallel::View	1
 guest/aarch64/session/cpu.rs	User::execute	parallel::View	1
@@ -241,14 +239,12 @@ guest/common/address_space.rs	Space::install_fault	admit_hardware_page	1
 guest/common/address_space.rs	Space::install_fault	parallel::HardwareAdmission	1
 guest/common/address_space.rs	Space::install_fault	parallel::MappingRead	1
 guest/common/address_space.rs	Space::install_fault	try_admit_existing_hardware_page	1
-guest/common/address_space.rs	Space::publish_explicit	parallel::View	1
 guest/common/address_space.rs	Tables::map_batch	parallel::HardwareAdmission	2
 guest/common/address_space.rs	Tables::map_in_leaves	parallel::HardwareAdmission	1
 guest/common/address_space.rs	use	parallel::HardwareAdmission	1
 guest/common/address_space.rs	use	parallel::MappingRead	1
 guest/common/address_space.rs	use	parallel::View	1
 guest/common/cpu.rs	User::enter	parallel::View	1
-guest/common/cpu.rs	User::enter	try_with_mapping_read	1
 guest/common/cpu.rs	User::media_call	parallel::View	1
 guest/common/cpu.rs	User::media_call	try_with_mapping_read	1
 guest/common/cpu.rs	User::prepare_hardware_memory	parallel::Registry	1

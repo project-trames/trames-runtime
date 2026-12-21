@@ -2,7 +2,10 @@
 //! Cold hardware-MMU binding. Virtual mappings, quotas and backing semantics
 //! stay in Memory; an executor only retains physical storage for its mappings.
 use super::*;
-use alloc::sync::Arc;
+use crate::residency::WriteSource;
+use alloc::sync::{Arc, Weak};
+use core::sync::atomic::{AtomicU64, Ordering};
+use trames_execution::memory::dirty::DirtyPages;
 
 /// Publication schema identity. Dirty commits alone do not change it; replacing
 /// or editing frame membership does. Contains no owner of guest RAM.
@@ -21,15 +24,20 @@ impl HardwarePublication {
 #[derive(Clone, Debug)]
 pub(crate) enum WriteGrant {
     Private,
-    Exact,
-    Versioned(Arc<crate::hardware_writes::PageWriters>),
+    Exact(Option<Arc<AtomicU64>>, Option<WriteSource>),
+    Versioned(
+        Arc<crate::hardware_writes::PageWriters>,
+        Option<WriteSource>,
+    ),
     Allocation(Arc<core::sync::atomic::AtomicU64>),
 }
 impl WriteGrant {
     pub(crate) fn same(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Private, Self::Private) | (Self::Exact, Self::Exact) => true,
-            (Self::Versioned(a), Self::Versioned(b)) => Arc::ptr_eq(a, b),
+            (Self::Private, Self::Private) => true,
+            (Self::Exact(None, a), Self::Exact(None, b)) => a == b,
+            (Self::Exact(Some(a), x), Self::Exact(Some(b), y)) => x == y && Arc::ptr_eq(a, b),
+            (Self::Versioned(a, x), Self::Versioned(b, y)) => x == y && Arc::ptr_eq(a, b),
             (Self::Allocation(a), Self::Allocation(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
@@ -48,11 +56,64 @@ pub struct HardwareWriteFrame {
     // single physical allocation. A weak handle prevents address reuse of
     // the identity without holding RAM, quota, or the provider alive.
     pub(crate) binding: alloc::sync::Weak<Charge>,
+    pub(crate) issued: u64,
+    pub(crate) physical: Weak<SharedPage>,
     pub(crate) grant: WriteGrant,
 }
 impl HardwareWriteFrame {
     pub(crate) fn matches(&self, charge: &Arc<Charge>) -> bool {
         !self.needs_publication() || self.binding.as_ptr() == Arc::as_ptr(charge)
+    }
+    // Called only after the root has reconciled its writable translations.
+    // An older grant is still usable if the mm's actual edits missed it.
+    pub(crate) fn validate(&self, mm: &Mm) -> Result<(), MemoryError> {
+        if self.vm != mm.identity
+            || self.binding.strong_count() == 0
+            || self.physical.strong_count() == 0
+            || (self.issued != mm.write_generation()
+                && !mm
+                    .hardware_mapping_ranges(self.issued)
+                    .is_some_and(|mut ranges| !ranges.any(|r| r.contains(&self.base))))
+        {
+            return Err(MemoryError::InvalidRange);
+        }
+        Ok(())
+    }
+    // Never access the data bytes here. The mapping reader and the backend
+    // pin cover the store. Only the physical metadata and a pending loan
+    // are needed for a later join, independent of the executor projection.
+    fn dirty(&self) -> Result<Arc<SharedPage>, MemoryError> {
+        let bytes = self.physical.upgrade().ok_or(MemoryError::InvalidRange)?;
+        if let WriteGrant::Exact(_, Some(source)) | WriteGrant::Versioned(_, Some(source)) =
+            self.grant
+        {
+            let charge = self.binding.upgrade().ok_or(MemoryError::InvalidRange)?;
+            charge.hold_write(&bytes, source);
+        }
+        bytes.dirty.store(u64::MAX, Ordering::Relaxed);
+        Ok(bytes)
+    }
+    pub(crate) fn arm(&self, journal: &DirtyPages, aliased: bool) -> Result<(), MemoryError> {
+        if self.writers().is_none() || self.root / 64 >= journal.word_count() {
+            return Err(MemoryError::InvalidRange);
+        }
+        if aliased {
+            self.dirty()?;
+            journal.mark(self.root, false);
+        }
+        journal.arm(self.root);
+        Ok(())
+    }
+    pub(crate) fn mark_exact(&self) -> Result<(), MemoryError> {
+        let WriteGrant::Exact(code, _) = &self.grant else {
+            return Err(MemoryError::InvalidRange);
+        };
+        let bytes = self.dirty()?;
+        bytes.version.fetch_add(1, Ordering::Relaxed);
+        if let Some(epoch) = code {
+            epoch.fetch_add(1, Ordering::Release);
+        }
+        Ok(())
     }
     /// Canonical private RAM needs no joined provider/instruction publication.
     /// Host code writers publish at the producer; guest code uses IC/DC.
@@ -63,7 +124,7 @@ impl HardwareWriteFrame {
     /// original mapping validation keeps this writable binding current.
     pub fn publication_word(&self) -> Option<(usize, u64)> {
         match self.grant {
-            WriteGrant::Exact | WriteGrant::Versioned(_) => {
+            WriteGrant::Exact(..) | WriteGrant::Versioned(..) => {
                 Some((self.root / 64, 1 << (self.root % 64)))
             }
             _ => None,
@@ -79,7 +140,7 @@ impl HardwareWriteFrame {
     }
     pub(crate) fn writers(&self) -> Option<&Arc<crate::hardware_writes::PageWriters>> {
         match &self.grant {
-            WriteGrant::Versioned(writers) => Some(writers),
+            WriteGrant::Versioned(writers, _) => Some(writers),
             _ => None,
         }
     }

@@ -242,7 +242,7 @@ impl Arena {
         // Exactly one Arena per mm. Publish before this generation runs,
         // including resident writes that will not fault again. A stale
         // grant must fault back through admission, never run unjournaled.
-        if self.writable_granules != 0 && self.publications.publish(view).is_err() {
+        if self.writable_granules != 0 && self.publications.publish(view.mm()).is_err() {
             self.clear_resident();
         }
         self.version = Some(now);
