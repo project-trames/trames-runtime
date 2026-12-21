@@ -18,7 +18,11 @@
 
 **2026-12-21 复审约束。** [R2av 切换及实测](../validation/common-kernel-native-mm-cut-20261221.md)后先交付 profile 供项目所有者审查。审查前不实施新的性能优化。禁止为当前 mm 已映射的普通访存添加预防性软件许可、逐次重复的所有权验证或由硬件已执行的权限检查。保留真实 Linux 权限、地址界限、生命周期和故障恢复。需要额外同步时，必须指出缺少它会破坏的具体并发不变量及对应测试。
 
-### 2026-12-21 · 一次切完硬件地址空间及全部消费者
+### R2av 后的下一次切换 · 常驻 mm 与定向撤销
+
+先读[调查与可复现反例](../validation/common-kernel-mm-lifetime-20261221.md)和[完整切换计划](common-kernel-mm-lifetime-20261221.md)。本次基线为 Runtime `8d43a85f`。R2av 已经删除硬件视图入口。现有文件驻留仍能引发多余撤销，普通映射操作仍能要求任务集体归还 mm。重新打开 R2 的缺页与失效条件，以及 R1、R3、R4 所涉及的任务引用、等待和恢复。审查通过后按新计划第 6 节一次切完并集中验证，保留本总计划的阶段复审、性能、兼容性与发布要求。暂缓独立的调度策略和设备调优。
+
+### R2av 已完成的切换 · 历史起点与保留条件
 
 本次执行以仓库所有者的新决定为准。**先完成所有相互依赖的迁移和删除，再集中编译、修复、测试和交付。** 允许 Runtime、Mac 和 Windows 工作区在重构期间同时无法构建。不再为任何中间层提供可运行过渡、提交、镜像、跨机测试或性能配对。保留 [R2au1](../validation/common-kernel-mm-root-faults-20261221.md) 的 Runtime `9496d572` 和 iPad `1b971f44`、Mac `629a645`、Android `319f992`、Windows `6e7839e`、Linux `755d98e` 作为冷启动回退点。开发分支为 `feat/kernelv2`，不变更默认部署。
 
@@ -50,7 +54,7 @@
 
 ### 与历史计划的关系
 
-本文件决定新工作的顺序、依赖方向和退出条件。旧文中的“当前唯一目标”、批次排序与历史分支名仅用于追溯。下列材料中的产品要求继续生效，冲突时按本计划调整执行机制，并在验证记录写明取代关系。
+本文件决定新工作的顺序、依赖方向和退出条件。R2av 后有关 mm 的具体切换范围和顺序以[常驻地址空间计划](common-kernel-mm-lifetime-20261221.md)为准。旧文中的“当前唯一目标”、批次排序与历史分支名仅用于追溯。下列材料中的产品要求继续生效，冲突时按本计划调整执行机制，并在验证记录写明取代关系。
 
 | 原依据 | 继续执行 | 本次调整 |
 |---|---|---|
@@ -62,6 +66,8 @@
 Hosted 保持默认部署，保留解释器、JIT、HVF、KVM、WHPX 的既有组合。iPad、Android 在无硬件虚拟化环境也必须可用。不开发第二套 Guest 内核、芯片驱动或网络栈 v2。当前完整网络、桌面、存储和媒体都是交付范围。
 
 ## 1. 现状和证据
+
+下表保留重构起点的诊断。当前状态按[全阶段进度](../validation/common-kernel-native-progress.md)、[R2av 硬件切换](../validation/common-kernel-native-mm-cut-20261221.md)与[后续缺页复现](../validation/common-kernel-mm-lifetime-20261221.md)核对，不把历史 View 路径当成现在仍在运行的入口。
 
 [Firefox 成本记录](../validation/common-kernel-firefox-cost-20261220.md)列出版本、两处临时启动修正、计时与采样分母。WHPX 上 PNG 首滚 Hosted / Guest 为 41.0 / 15.4 Hz，重滚 57.3 / 54.7 Hz。首页首滚为 30.4 / 7.6 Hz。独立采样中首页至 load 的非休眠位置有 85.78% 在内核高地址，PNG 首滚为 90.84%。这足以要求审计整条执行路径。**尚无原生同负载对照，也未证明任何单一机制占主导。** 不从位置占比推算加速倍数。
 
@@ -236,7 +242,7 @@ R0–R7 标识阶段，1–20 标识工作目标。实际交付批次独立续�
 
 #### 实现顺序与提交边界
 
-**一次迁移，一次集成。** 从 `9496d572` 出发。前期反向编译已经定位双 ABI Guest、Hosted KVM/HVF/WHPX 与通用消费者，沿用原证据。以下四步的失败条件用于最后统一核对。
+**R2av 历史交付。** 从 `9496d572` 出发，已集成至 `8d43a85f`。前期反向编译已经定位双 ABI Guest、Hosted KVM/HVF/WHPX 与通用消费者，沿用原证据。以下四步的失败条件用于最后统一核对。
 
 | 顺序 | 一次交付的完整责任 | 退出验证与失败处理 |
 |---|---|---|
@@ -254,7 +260,7 @@ R0–R7 标识阶段，1–20 标识工作目标。实际交付批次独立续�
 #### 一份 mm 的存储与并发规则
 
 1. **区间。** 从 [Memory](../../crates/trames-memory/src/lib.rs) 现有 reservations、anonymous、attachments、vma_policy、locks 和文件映射追踪每项属性。统一按地址查询和修改，按相邻且属性兼容的区间合并。VMA 保存范围、权限与标志、后备对象及偏移和必要策略。稀有策略和外部授权按需分配。proc、缺页和修改使用同一映射身份。禁止为整段保留空间预建页描述符、翻译槽或 VMA 副本。
-2. **物理后备。** 区分虚拟映射、当前 PTE 和实际内存所有者。无 PTE 仍可能有文件缓存、匿名 COW、PROT_NONE、固定页或正在回收的页。按物理授权范围稀疏管理描述符，复用原页缓存和页身份。由本级硬件描述符区分页表页、普通叶页、外部授权和特殊项。Guest 现有 `Level.children` 同时持有子表和叶页的 Arc。先把这些有效引用交还给页管理和撤销协议，验证页号重用、根销毁和最后一次写入，才能删除这一棵树。保留必要的反向映射与脏区，逐项说明查询者与寿命。
+2. **物理后备。** 区分虚拟映射、当前 PTE 和实际内存所有者。无 PTE 仍可能有文件缓存、匿名 COW、PROT_NONE、固定页或正在回收的页。按物理授权范围稀疏管理描述符，复用原页缓存和页身份。由本级硬件描述符区分页表页、普通叶页、外部授权和特殊项。Guest 旧 `Level.children` 已由[物理页表](../validation/common-kernel-pte-20261221.md)接管。维持真实引用、页号重用、根销毁和最后一次写入验证。保留必要的反向映射与脏区，逐项说明查询者与寿命。
 3. **故障。** 持短期读保护查 mm 与访问权限，取得映射身份和后备引用。锁外完成可能阻塞的取页或分配，重新核对区间、偏移、权限和现有 PTE。胜者先发布页引用与写追踪再安装翻译，其他执行者复用结果或撤回分配。需等待时按页和映射身份登记，退出当前内核栈。权限错误、未映射、文件 EOF、用户缺页处理和资源压力沿用原有结果。常驻用户态访存完全由硬件翻译，不经过这些步骤。
 4. **撤销。** 明确修改的线性化点，禁止过期故障重新装入页。按平台规则采集旧脏位、断开旧翻译、确认必要失效、发布新翻译。涉及换页框或降权时按架构要求安排先断后建和屏障。等待持有者、在途读写、GPU fence、DMA 和回写完成再释放各自引用。对共享写入验证清位与并发写、最后一个别名消失、截断及地址复用。普通调度不会触发逐页清位、重新登记或全量提交。
 5. **软件执行。** [mmu](../../crates/trames-memory/src/mmu/mod.rs) 中的 PageBytes、后备与权限行为继续共享。按用途拆出 Arena、Frozen、操作数翻译、软件 TLB、JIT fastmem 投影与代码观察。JIT 可共用物理页和撤销协议，仍须支持越过直通窗口后的受控访问。按软件执行器显式选择所需特性，不能以 Hosted、操作系统、指令集或有无 std 代替能力。混合产品允许链接软件后端，硬件任务不得创建其状态。不可用改名把旧字段藏进公共 mm。
@@ -275,7 +281,7 @@ R0–R7 标识阶段，1–20 标识工作目标。实际交付批次独立续�
 - **行为。** 原内存测试和[跨执行器撤销](../../tests/abi/revocation.rs)先行，接着用 [handoff](../../tests/abi/guest/session_handoff.py)、[withdrawal](../../tests/abi/guest/session_withdrawal.py)、[mappings](../../tests/abi/guest/session_mappings.py)、[writes](../../tests/abi/guest/session_writes.py) 测正式路径，适用时对照相同 Linux ELF。单核验本地交接，多核增测并发撤销、持锁核被抢占与离线核恢复。补充原脚本未覆盖的失败与最后释放。Hosted 解释器、原生函数及 Linux ARM JIT 各回测撤销和高地址。
 - **规模与成本。** 独立增加虚拟跨度、实际触页数、VMA 数、同 mm 线程数、无关共享页数与 vCPU 数。固定其余变量，记录区间、页表、物理页、辅助索引和线程分摊字节。无变化交接对页数零遍历，未触页区间成本不随跨度逐页增长。按第 5 节复测 WHPX 跨核回退与固定 PNG、首页，窗口回执和实际呈现分开。未解决的回退继续阻止放行，禁止在旧视图路径上恢复调优。
 
-**三种证据缺一不可。** [源码检查](../../tests/abi/kernel-std/README.md#native-memory-dependencies)按调用方只减不增，结束时对 Runtime、HVF、WHPX 分别执行 `--native-mm-clean`。独立构建证明硬件产物无法依赖软件视图。实际运行证明语义、资源寿命与成本。当前只有防止清单扩张的检查，独立构建和最终验收仍待完成。
+**三种证据缺一不可。** [源码检查](../../tests/abi/kernel-std/README.md#native-memory-dependencies)按调用方只减不增，结束时对 Runtime、HVF、WHPX 分别执行 `--native-mm-clean`。独立构建证明硬件产物无法依赖软件视图。实际运行证明语义、资源寿命与成本。R2av 已通过原清单归零与独立构建。新切换还须证明运行时不再依赖全局对账与任务收回，产品验收继续挂账。
 
 **判断是否做了减法。** 用相同稀疏区间、常驻页和线程数记录 VMA 数、常驻页数、页表页数、额外索引字节及每次修改的发布次数。硬件不再因新建线程、缺页或普通映射修改准备软件执行快照。页表撤销只对可能使用旧翻译的 CPU 与受影响的真实别名生效。R2 各组保留权限、最后写入、信号、内存额度和释放验证。R3 补硬件用户访问异常恢复，R4 补等待到执行的计时与公平性。每个可独立验证的行为完成后就提交并配对，性能未达标单列，不能合入主线。
 
@@ -391,7 +397,7 @@ R0–R7 标识阶段，1–20 标识工作目标。实际交付批次独立续�
 
 - 依赖与生产入口用 [check-execution-boundaries.py](../../scripts/check-execution-boundaries.py)、[check-host-execution.py](../../scripts/check-host-execution.py)。扩展检查以拒绝公共语义到具体执行器的反向依赖。用失败样例证明检查能捕获错误依赖。换类型名绕过检查视作失败。另加动态计数断言，源码无直接引用不能证明运行时无额外工作。
 - 现场、量子、映射与写入用 [registers](../../tests/abi/guest/session_registers.py)、[quantum](../../tests/abi/guest/session_quantum.py)、[mappings](../../tests/abi/guest/session_mappings.py)、[writes](../../tests/abi/guest/session_writes.py)。硬件计数与设备用 [exit audit](../../tests/abi/guest/session_exit_audit.py)、[internal](../../tests/abi/guest/session_internal.py)、[resident](../../tests/abi/guest/session_product_resident.py)。新旧探针必须覆盖同一生产路径，不能只编译独立演示内核。
-- [Firefox 脚本](../../tests/perf/firefox-scroll.py) 在有图形会话的环境内运行。默认、`--wheel`、`--bilibili` 使用独立配置。用 [whpx-scroll.py](../../tests/perf/whpx-scroll.py) 对齐窗口。Hosted 可额外传 WHPX profile。回放先验证 `valid`、退出状态、位移、窗口身份与时钟。按[验证分工](#验证随改动推进)补齐工具，保持历史输入可回放。
+- [Firefox 脚本](../../tests/perf/firefox-scroll.py) 在有图形会话的环境内运行。默认、`--wheel`、`--bilibili` 使用独立配置。用 [whpx-scroll.py](../../tests/perf/whpx-scroll.py) 对齐窗口。Hosted 可额外传 WHPX profile。回放先验证 `valid`、退出状态、位移、窗口身份与时钟。按[验证分工](#先完成相关迁移再集中验证)补齐工具，保持历史输入可回放。
 - 每批只跑影响面及失败项，跨平台公共逻辑同时核查 Apple、Linux。涉及 Windows ABI、WHPX、图形还需 Windows Dev。完整 gVisor 与产品矩阵留在集成、切换节点。发现可见问题按文件和子系统合并处理，避免逐函数编译循环。
 
 ## 6. 防止中途偏航
@@ -438,4 +444,4 @@ R0 到 R7 均执行。首次进入、准备结束、切换到独立工作、恢�
 
 ### 上下文恢复短文
 
-> R1 起使用 `feat/kernelv2`，Runtime 与五端引用配对。每阶段进入、退出、转向和上下文恢复时重读 common-kernel-native-execution-20261220.md 全文，核对 Git、镜像、批次和验证记录，审视 R0–R7 并更新 common-kernel-native-progress.md。复用一套 Rust Linux 内核与 Hosted 测试。按 CPU、Task、mm 和事件设计，补偿留给相应后端。Guest 内部不主动跨 VM，复用宿主 API 与驱动。保留 Hosted 解释器、JIT、HVF、KVM、WHPX 和现有网络，延后 Tramix 与网络 v2。R4a 后先回 R2，硬件以共享 mm、区间 VMA、物理页与硬件页表为中心。依第 0 节一次切完全部硬件与通用消费者，在工作区直接破坏式重构，统一编译修复验收，禁止逐切片测试或提交。禁止继续优化硬件快照层。每批交付一个完整行为，接管即删旧路，局部阻塞继续独立项。每 20 批自省。R7 核验原生、历史与当前 Hosted、Guest，缺测不放行。
+> R1 起使用 `feat/kernelv2`，Runtime 与五端引用配对。每阶段进入、退出、转向和上下文恢复时重读 common-kernel-native-execution-20261220.md 全文，核对 Git、镜像、批次和验证记录，审视 R0–R7 并更新 common-kernel-native-progress.md。复用一套 Rust Linux 内核与 Hosted 测试。按 CPU、Task、mm 和事件设计，补偿留给相应后端。Guest 内部不主动跨 VM，复用宿主 API 与驱动。保留 Hosted 解释器、JIT、HVF、KVM、WHPX 和现有网络，延后 Tramix 与网络 v2。R2av 已删除硬件视图。下一步重读 [常驻 mm 切换计划](common-kernel-mm-lifetime-20261221.md)和[最新复现](../validation/common-kernel-mm-lifetime-20261221.md)。待审查后，以稳定 mm、轻量 VMA、原页缓存和硬件 PTE 一次切完文件缺页、定向撤销与任务寿命，删除全局对账和普通内存 checkpoint 后集中编译修复验收。每批交付一个完整行为，接管即删旧路，局部阻塞继续独立项。每 20 批自省。R7 核验原生、历史与当前 Hosted、Guest，缺测不放行。
