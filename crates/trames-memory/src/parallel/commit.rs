@@ -15,17 +15,17 @@ pub(super) fn prepare_frame(
     let error = page.check_backing(base).err();
     let write_error = page.write_fault(base);
     let backing_version = page.backing.as_ref().map_or(0, |b| b.object.version());
-    let source = page
-        .backing
-        .as_ref()
-        .filter(|backing| !backing.private_copy && error.is_none())
-        .and_then(|backing| backing.object.page_source());
     let resident_backing = page
         .backing
         .as_ref()
         .filter(|b| b.shared || (!b.private_copy && !page.permissions.write))
         .filter(|_| error.is_none())
         .and_then(|b| b.object.shared_page());
+    let source = page
+        .backing
+        .as_ref()
+        .filter(|b| !b.private_copy && error.is_none() && resident_backing.is_none())
+        .and_then(|b| crate::backing::FileInput::new(&b.object, b.shared));
     let key = page
         .backing
         .as_ref()
@@ -95,7 +95,10 @@ pub(super) fn prepare_frame(
         let source_key = page.backing.as_ref().and_then(|b| b.object.parallel_key());
         let generation = source.generation();
         let same = same.filter(|frame| {
-            frame.bytes.source.is_some() && frame.bytes.source_generation == generation
+            frame
+                .bytes
+                .source()
+                .is_some_and(|s| s.private == private && s.generation == generation)
         });
         let make = || {
             same.map(|frame| frame.bytes.clone()).unwrap_or_else(|| {
@@ -105,8 +108,11 @@ pub(super) fn prepare_frame(
                     } else {
                         source_key.map_or_else(new_backing_identity, |key| key.0)
                     },
-                    source,
-                    private,
+                    page.backing
+                        .as_ref()
+                        .and_then(Backed::file_fault)
+                        .filter(|file| file.private == private && file.generation == generation)
+                        .unwrap_or_else(|| crate::backing::FileFault::new(source, private)),
                     registry.code_epoch.clone(),
                 ))
             })
@@ -116,7 +122,11 @@ pub(super) fn prepare_frame(
                 .shared
                 .intern(
                     key,
-                    |bytes| bytes.source.is_some() && bytes.source_generation == generation,
+                    |bytes| {
+                        bytes
+                            .source()
+                            .is_some_and(|s| !s.private && s.generation == generation)
+                    },
                     make,
                 )
                 .0
@@ -220,6 +230,20 @@ pub(super) fn prepare_frame(
             ))
         }
     };
+    if let Some(backing) = page.backing.as_mut().filter(|b| !b.private_copy) {
+        // A byte-only provider does not promise that its callbacks can
+        // run on an interpreter worker. Keep the original joined import
+        // boundary for software. Hardware without a projection resolves
+        // only the page that actually faulted.
+        if let Some(file) = bytes.source().filter(|file| {
+            matches!(file.source, crate::backing::FileInput::Private(_)) && file.get().is_none()
+        }) {
+            registry.metrics.source_page_reads += 1;
+            registry.metrics.copied_publish_bytes += PAGE_SIZE;
+            file.load().ok()?;
+        }
+        backing.bind_file_fault(bytes.source().cloned());
+    }
     if page.permissions.execute {
         if let Some(backing) = page
             .backing

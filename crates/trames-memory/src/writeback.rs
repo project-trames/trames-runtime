@@ -238,6 +238,14 @@ impl Memory {
                     .filter(|_| kind == Some(WriteSource::Split))
                 {
                     if !page.bytes.shared().is_some_and(|p| Arc::ptr_eq(p, new)) {
+                        // A private file fault already produced this mm's
+                        // page. Adopt the actual winning allocation, including
+                        // any installed hardware leaf. Reading the provider
+                        // again here could replace the page under a live PTE.
+                        if let Some(file) = page.backing.as_mut().filter(|b| !b.private_copy) {
+                            debug_assert!(!file.shared);
+                            file.detached_copy(&page.charge);
+                        }
                         page.bytes = Arc::new(PageBytes::Concurrent(new.clone()));
                         split = true;
                     }

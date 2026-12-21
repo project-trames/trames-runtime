@@ -410,9 +410,7 @@ impl Memory {
                         (page.backing.is_none() && page.bytes.is_zero() && !page.charge.resident())
                             || !Arc::ptr_eq(&page.charge, &previous.charge)
                             || (previous.direct && !direct_matches(page, previous))
-                            || previous.bytes.source.as_ref().is_some_and(|source| {
-                                source.generation() != previous.bytes.source_generation
-                            })
+                            || previous.bytes.source().is_some_and(|file| !file.current())
                     })
             })
             .collect();

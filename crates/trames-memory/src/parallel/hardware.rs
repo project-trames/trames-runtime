@@ -814,7 +814,7 @@ impl MappingRead<'_> {
                     };
                     if frame.error.is_some()
                         || !frame.can_export()
-                        || (frame.bytes.source.is_some() && frame.bytes.loaded.get().is_none())
+                        || (frame.bytes.source().is_some() && frame.bytes.loaded.get().is_none())
                         || !frame.charge.resident()
                     {
                         return index;

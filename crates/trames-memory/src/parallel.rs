@@ -97,16 +97,14 @@ impl Metrics {
 // A descriptor holds at most one export, deferred source, or fork.
 // A slot fork borrows the original charge's one first-store decision.
 // A sparse fork uses the resident's existing withdrawal protocol.
+#[derive(Default)]
 enum Loaded {
-    Source(crate::residency::Resolution),
+    #[default]
+    None,
+    Source(Arc<crate::backing::FileFault>),
     Constant(crate::residency::Resolution),
     Fork(Arc<SharedPage>, Arc<crate::residency::Resolution>),
     Sparse(Arc<SharedPage>, crate::residency::Resolution),
-}
-impl Default for Loaded {
-    fn default() -> Self {
-        Self::Source(Default::default())
-    }
 }
 impl Loaded {
     fn original(&self) -> Option<&Arc<SharedPage>> {
@@ -117,8 +115,9 @@ impl Loaded {
     }
     fn get(&self) -> Option<&Arc<SharedPage>> {
         match self {
-            Self::Constant(_) => None,
-            Self::Source(bytes) | Self::Sparse(_, bytes) => bytes.get(),
+            Self::None | Self::Constant(_) => None,
+            Self::Source(fault) => fault.get(),
+            Self::Sparse(_, bytes) => bytes.get(),
             Self::Fork(_, bytes) => bytes.get(),
         }
     }
@@ -142,9 +141,6 @@ pub(super) struct ConcurrentPage {
     constant: Option<Arc<PageBytes>>,
     bytes: Option<Arc<page::MutablePage>>,
     loaded: Loaded,
-    source: Option<Arc<dyn PageSource>>,
-    source_generation: u64,
-    private_source: bool,
     version: AtomicU64,
     executable: core::sync::atomic::AtomicBool,
     code_epoch: Arc<AtomicU64>,
@@ -154,6 +150,8 @@ impl Drop for ConcurrentPage {
         if *self.executable.get_mut() {
             if let Some(storage) = self.bytes.as_ref() {
                 storage.unwatch_code();
+            } else if let Some(file) = self.source() {
+                file.unwatch_code();
             }
         }
     }
@@ -163,6 +161,8 @@ impl ConcurrentPage {
         if !self.executable.swap(true, Ordering::Relaxed) {
             if let Some(storage) = self.bytes.as_ref() {
                 storage.watch_code();
+            } else if let Some(file) = self.source() {
+                file.watch_code();
             }
         }
     }
@@ -171,9 +171,6 @@ impl ConcurrentPage {
             identity: bytes.identity,
             bytes: Some(bytes),
             loaded: Default::default(),
-            source: None,
-            source_generation: 0,
-            private_source: false,
             constant: None,
             version: AtomicU64::new(0),
             executable: core::sync::atomic::AtomicBool::new(false),
@@ -182,19 +179,14 @@ impl ConcurrentPage {
     }
     fn deferred(
         identity: u64,
-        source: Arc<dyn PageSource>,
-        private_source: bool,
+        source: Arc<crate::backing::FileFault>,
         code_epoch: Arc<AtomicU64>,
     ) -> Self {
-        let source_generation = source.generation();
         Self {
             identity,
             constant: None,
             bytes: None,
-            loaded: Default::default(),
-            source: Some(source),
-            source_generation,
-            private_source,
+            loaded: Loaded::Source(source),
             version: AtomicU64::new(0),
             executable: core::sync::atomic::AtomicBool::new(false),
             code_epoch,
@@ -221,29 +213,15 @@ impl ConcurrentPage {
             .or_else(|| self.loaded.get())
             .or_else(|| self.loaded.original())
     }
-    fn load(&self) -> Result<(), MemoryError> {
-        if self.source.is_none() {
-            return Ok(());
+    fn source(&self) -> Option<&Arc<crate::backing::FileFault>> {
+        match &self.loaded {
+            Loaded::Source(f) => Some(f),
+            _ => None,
         }
-        if self.loaded.get().is_none() {
-            if let Some(source) = &self.source {
-                let page = source.load()?;
-                let page = if self.private_source {
-                    Arc::new(if page.unmaterialized_zero() {
-                        SharedPage::zero()
-                    } else {
-                        SharedPage::new(page.snapshot())
-                    })
-                } else {
-                    page
-                };
-                // One retained winner; losing first-access proposals are simply
-                // dropped. No coordinator or busy-wait service is introduced.
-                let Loaded::Source(slot) = &self.loaded else {
-                    unreachable!()
-                };
-                let _ = slot.set(page);
-            }
+    }
+    fn load(&self) -> Result<(), MemoryError> {
+        if let Some(fault) = self.source() {
+            fault.load()?;
         }
         Ok(())
     }
@@ -260,13 +238,11 @@ impl ConcurrentPage {
                 || self.version.load(Ordering::Acquire),
                 |bytes| bytes.revision(),
             )
-            .wrapping_add(if self.private_source {
-                0
-            } else {
-                self.source
-                    .as_ref()
-                    .map_or(0, |source| source.instruction_revision())
-            })
+            .wrapping_add(
+                self.source()
+                    .filter(|s| !s.private)
+                    .map_or(0, |file| file.source.instruction_revision()),
+            )
     }
     fn new(
         bytes: [u8; PAGE_SIZE as usize],
@@ -318,9 +294,6 @@ impl ConcurrentPage {
             },
             constant: immutable,
             bytes: mutable,
-            source: None,
-            source_generation: 0,
-            private_source: false,
             version: AtomicU64::new(0),
             executable: core::sync::atomic::AtomicBool::new(false),
             code_epoch,
@@ -474,11 +447,11 @@ impl Frame {
     #[inline]
     fn write_source(&self) -> Option<crate::residency::WriteSource> {
         use crate::residency::WriteSource;
-        if !self.direct {
-            Some(WriteSource::Copy)
-        } else if self.target.fork().is_some() {
+        if self.target.fork().is_some() || self.bytes.source().is_some_and(|file| file.private) {
             Some(WriteSource::Split)
-        } else if self.bytes.source.is_some() {
+        } else if !self.direct {
+            Some(WriteSource::Copy)
+        } else if self.bytes.source().is_some() {
             Some(WriteSource::Deferred)
         } else {
             None
@@ -601,14 +574,14 @@ fn direct_matches(page: &Page, frame: &Frame) -> bool {
     // A deferred shared source may first become resident on a worker. The
     // original root Page still owns that source, rather than a resident byte
     // alias. Joining those writes must not demand a second materialization.
-    if !frame.bytes.private_source
-        && frame.bytes.source.as_ref().is_some_and(|source| {
+    if frame
+        .bytes
+        .source()
+        .filter(|s| !s.private)
+        .is_some_and(|file| {
             backing
                 .and_then(|b| b.object.page_source())
-                .is_some_and(|original| {
-                    Arc::ptr_eq(&original, source)
-                        && original.generation() == frame.bytes.source_generation
-                })
+                .is_some_and(|original| file.source.matches(&original) && file.current())
         })
     {
         return true;

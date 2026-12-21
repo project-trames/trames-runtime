@@ -8,6 +8,9 @@ struct Deferred {
     wait: Arc<PageWait>,
     result: Mutex<Option<Result<Arc<SharedPage>, MemoryError>>>,
     identity: u64,
+    generation: core::sync::atomic::AtomicU64,
+    loads: AtomicUsize,
+    truncated: core::sync::atomic::AtomicBool,
 }
 impl Deferred {
     fn new() -> Arc<Self> {
@@ -15,6 +18,9 @@ impl Deferred {
             wait: Arc::default(),
             result: Mutex::default(),
             identity: new_backing_identity(),
+            generation: Default::default(),
+            loads: Default::default(),
+            truncated: Default::default(),
         })
     }
     fn complete(&self, result: Result<Arc<SharedPage>, MemoryError>) {
@@ -23,7 +29,12 @@ impl Deferred {
     }
 }
 impl PageSource for Deferred {
+    fn generation(&self) -> u64 {
+        self.generation.load(core::sync::atomic::Ordering::Relaxed)
+    }
     fn load(&self) -> Result<Arc<SharedPage>, MemoryError> {
+        self.loads
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         self.result
             .lock()
             .unwrap()
@@ -33,8 +44,15 @@ impl PageSource for Deferred {
 }
 struct Backing(Arc<Deferred>);
 impl PageBacking for Backing {
-    fn check(&self, _: u64) -> Result<(), MemoryError> {
-        Ok(())
+    fn check(&self, address: u64) -> Result<(), MemoryError> {
+        if self.0.truncated.load(core::sync::atomic::Ordering::Relaxed) {
+            Err(MemoryError::Bus(address))
+        } else {
+            Ok(())
+        }
+    }
+    fn invalidation_generation(&self) -> u64 {
+        self.0.generation()
     }
     fn cpu_borrow_safe(&self) -> bool {
         true
@@ -412,4 +430,248 @@ fn target_transfer_retires_or_cancels_without_requiring_page_completion() {
         }
         assert!(!report.has_requested_reads());
     }
+}
+
+fn resolve_file(
+    mm: &Mm,
+    address: u64,
+    access: Option<Access>,
+) -> Result<Option<crate::anonymous::Physical>, MemoryError> {
+    let read = mm.read_root().ok().unwrap();
+    let Some(crate::anonymous::FaultPage::Explicit(slot, index)) =
+        read.fault_page(address, access)?
+    else {
+        panic!("expected original explicit mapping")
+    };
+    index.fault_slot(mm, slot, address, access)
+}
+
+#[test]
+fn original_file_fault_retains_one_allocation_through_load_write_and_join() {
+    use core::sync::atomic::Ordering::Relaxed;
+    for shared in [false, true] {
+        let file = Deferred::new();
+        let mut memory = Memory::default();
+        let base = 0x10000;
+        memory
+            .map_backed(
+                base,
+                vec![Arc::new(Backing(file.clone()))],
+                shared,
+                Permissions::RW,
+                false,
+            )
+            .unwrap();
+        memory.prepare_hardware().unwrap();
+        assert!(memory.owner.parallel_cache.is_none());
+        let mm = memory.owner.mm.clone();
+        assert!(resolve_file(&mm, base, None).unwrap().is_none());
+        assert_eq!(file.loads.load(Relaxed), 0);
+        for offset in [3, 9] {
+            let error = resolve_file(&mm, base + offset, Some(Access::Read))
+                .err()
+                .unwrap();
+            pending(error, &file, base + offset);
+            assert_eq!(memory.resident_bytes(), 0);
+        }
+        let original = Arc::new(SharedPage::new([3; PAGE_SIZE as usize]));
+        file.complete(Ok(original.clone()));
+        let page = resolve_file(&mm, base + 7, Some(Access::Write))
+            .unwrap()
+            .unwrap();
+        assert_eq!(Arc::ptr_eq(&page.bytes, &original), shared);
+        let peer = resolve_file(&mm, base, None).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&page.bytes, &peer.bytes));
+        assert_eq!(file.loads.load(Relaxed), 3);
+        page.charge().admit_access(Access::Write).unwrap();
+        page.token(&mm).unwrap().mark(&mm, None).unwrap();
+        page.bytes.copy_write(7, &[8]);
+        memory.publish_writes(false).unwrap();
+        assert!(memory.owner.parallel_cache.is_none());
+        assert_eq!(memory.read_array::<1>(base + 7).unwrap(), [8]);
+        assert_eq!(original.snapshot()[7], if shared { 8 } else { 3 });
+        let again = resolve_file(&mm, base, Some(Access::Read))
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&page.bytes, &again.bytes));
+    }
+}
+
+#[test]
+fn replacing_a_deferred_generation_retires_its_bytes_without_mutating_old_loans() {
+    let file = Deferred::new();
+    let mut memory = mapping(&file);
+    memory.prepare_hardware().unwrap();
+    let mm = memory.owner.mm.clone();
+    let base = 0x10000;
+    file.complete(Ok(Arc::new(SharedPage::new([4; PAGE_SIZE as usize]))));
+    let old = resolve_file(&mm, base, Some(Access::Read))
+        .unwrap()
+        .unwrap();
+    *file.result.lock().unwrap() = Some(Err(MemoryError::Bus(0)));
+    file.generation
+        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        resolve_file(&mm, base + 11, Some(Access::Read)).err(),
+        Some(MemoryError::Bus(base + 11))
+    );
+    *file.result.lock().unwrap() = Some(Ok(Arc::new(SharedPage::new([9; PAGE_SIZE as usize]))));
+    let new = resolve_file(&mm, base, Some(Access::Read))
+        .unwrap()
+        .unwrap();
+    assert!(!Arc::ptr_eq(&new.bytes, &old.bytes));
+    assert_eq!(old.bytes.snapshot()[1], 4);
+    assert_eq!(new.bytes.snapshot()[1], 9);
+}
+
+#[test]
+fn aliases_observe_deferred_code_before_or_after_first_load_and_release_it() {
+    use crate::CpuMemory;
+    for loaded in [true, false] {
+        let file = Deferred::new();
+        let mut memory = mapping(&file);
+        let bytes = Arc::new(SharedPage::new([5; PAGE_SIZE as usize]));
+        file.complete(Ok(bytes.clone()));
+        if loaded {
+            memory.prepare_hardware().unwrap();
+            let page = resolve_file(&memory.owner.mm, 0x10000, Some(Access::Read))
+                .unwrap()
+                .unwrap();
+            assert!(Arc::ptr_eq(&bytes, &page.bytes));
+        }
+        memory
+            .map_backed(
+                0x20000,
+                vec![Arc::new(Backing(file.clone()))],
+                true,
+                Permissions::RX,
+                false,
+            )
+            .unwrap();
+        let mut registry = crate::parallel::Registry::default();
+        let view = memory.parallel_view(&mut registry).unwrap();
+        let page = resolve_file(&memory.owner.mm, 0x10000, Some(Access::Write))
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&bytes, &page.bytes));
+        assert!(bytes.observed_code());
+        assert_eq!(view.read_array::<1>(0x20000).unwrap(), [5]);
+        assert_eq!(file.loads.load(core::sync::atomic::Ordering::Relaxed), 1);
+        drop((view, memory, registry));
+        assert!(!bytes.observed_code());
+    }
+}
+
+#[test]
+fn racing_first_private_file_reads_and_stores_resolve_one_winner_per_mapping() {
+    let file = Deferred::new();
+    let original = Arc::new(SharedPage::new([6; PAGE_SIZE as usize]));
+    file.complete(Ok(original.clone()));
+    let mut memory = Memory::default();
+    for base in [0x10000, 0x20000] {
+        memory
+            .map_backed(
+                base,
+                vec![Arc::new(Backing(file.clone()))],
+                false,
+                Permissions::RW,
+                false,
+            )
+            .unwrap();
+    }
+    memory.prepare_hardware().unwrap();
+    let mm = &memory.owner.mm;
+    let gate = std::sync::Barrier::new(8);
+    let first = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..8)
+            .map(|i| {
+                let gate = &gate;
+                scope.spawn(move || {
+                    gate.wait();
+                    let access = if i % 2 == 0 {
+                        Access::Read
+                    } else {
+                        Access::Write
+                    };
+                    resolve_file(mm, 0x10000 + i, Some(access))
+                        .unwrap()
+                        .unwrap()
+                        .bytes
+                })
+            })
+            .collect();
+        let mut pages = workers.into_iter().map(|worker| worker.join().unwrap());
+        let winner = pages.next().unwrap();
+        assert!(pages.all(|p| Arc::ptr_eq(&winner, &p)));
+        winner
+    });
+    let next = resolve_file(mm, 0x20000, Some(Access::Write))
+        .unwrap()
+        .unwrap();
+    assert!(!Arc::ptr_eq(&first, &next.bytes));
+    first.copy_write(0, &[99]);
+    assert_eq!(original.snapshot()[0], 6);
+    assert_eq!(next.bytes.snapshot()[0], 6);
+}
+
+#[test]
+fn a_detached_file_pte_obeys_protection_truncation_and_regrowth() {
+    use core::sync::atomic::Ordering::Relaxed;
+    let file = Deferred::new();
+    let mut memory = Memory::default();
+    let base = 0x10000;
+    memory
+        .map_backed(
+            base,
+            vec![Arc::new(Backing(file.clone()))],
+            false,
+            Permissions::RW,
+            false,
+        )
+        .unwrap();
+    file.complete(Ok(Arc::new(SharedPage::new([5; PAGE_SIZE as usize]))));
+    memory.prepare_hardware().unwrap();
+    let mm = memory.owner.mm.clone();
+    let page = resolve_file(&mm, base, Some(Access::Write))
+        .unwrap()
+        .unwrap();
+    page.charge().admit_access(Access::Write).unwrap();
+    let writer = page.token(&mm).unwrap();
+    writer.mark(&mm, None).unwrap();
+    page.bytes.copy_write(11, &[99]);
+    memory.publish_writes(false).unwrap();
+    memory.protect(base, PAGE_SIZE, Permissions::R).unwrap();
+    memory.prepare_hardware().unwrap();
+    assert_eq!(writer.validate(&mm), Err(MemoryError::InvalidRange));
+    assert_eq!(
+        resolve_file(&mm, base + 11, Some(Access::Read))
+            .unwrap()
+            .unwrap()
+            .bytes
+            .snapshot()[11],
+        99
+    );
+    file.truncated.store(true, Relaxed);
+    assert_eq!(
+        resolve_file(&mm, base + 11, Some(Access::Write)).err(),
+        Some(MemoryError::Permission {
+            address: base + 11,
+            access: Access::Write
+        })
+    );
+    assert_eq!(
+        resolve_file(&mm, base + 11, Some(Access::Read)).err(),
+        Some(MemoryError::Bus(base + 11))
+    );
+    *file.result.lock().unwrap() = Some(Ok(Arc::new(SharedPage::new([37; PAGE_SIZE as usize]))));
+    file.generation.fetch_add(1, Relaxed);
+    file.truncated.store(false, Relaxed);
+    crate::backing_invalidated();
+    memory.prepare_hardware().unwrap();
+    let replacement = resolve_file(&mm, base + 11, Some(Access::Read))
+        .unwrap()
+        .unwrap();
+    assert_eq!(replacement.bytes.snapshot()[11], 37);
+    assert_eq!(page.bytes.snapshot()[11], 99);
+    assert!(memory.owner.parallel_cache.is_none());
 }

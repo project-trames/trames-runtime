@@ -973,12 +973,12 @@ impl MutablePage {
             .map_or(0, |v| v.load(Ordering::Relaxed))
             .wrapping_add(self.hardware_writers.get().map_or(0, |w| w.revision()))
     }
-    pub(super) fn watch_code(&self) {
+    pub(crate) fn watch_code(&self) {
         self.observation
             .code_readers
             .fetch_add(1, Ordering::Relaxed);
     }
-    pub(super) fn unwatch_code(&self) {
+    pub(crate) fn unwatch_code(&self) {
         let old = self
             .observation
             .code_readers

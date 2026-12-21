@@ -126,30 +126,170 @@ pub(super) struct Physical {
 enum PhysicalOwner {
     Range(Arc<Resident>),
     Slot(usize, Arc<Charge>),
-    Shared(usize, Arc<Charge>, Arc<dyn PageBacking>, bool),
+    File(usize, Arc<Charge>, Arc<dyn PageBacking>, FileAccess),
+}
+#[derive(Clone, Copy)]
+pub(super) enum FileAccess {
+    Denied,
+    Shared,
+    Deferred,
+    Private,
+}
+struct FileSlot {
+    charge: Arc<Charge>,
+    provider: Arc<dyn PageBacking>,
+    permissions: Permissions,
+    code_revision: u64,
+    shared: bool,
+    fault: Option<Arc<crate::backing::FileFault>>,
 }
 // A short loan copies only the references needed to fault. Never call a
 // provider, acquire a charge lock or dispose of an owner under Readers.
 enum SlotSource {
-    Local(Option<Physical>),
-    Shared(Arc<Charge>, Arc<dyn PageBacking>, Permissions, u64),
+    Local(Option<Physical>, Option<Arc<dyn PageBacking>>),
+    File(FileSlot),
 }
+impl FileSlot {
+    fn resolve(
+        self,
+        index: &Mappings,
+        mm: &Mm,
+        slot: usize,
+        address: u64,
+        access: Option<Access>,
+    ) -> Result<Option<Physical>, MemoryError> {
+        let base = address & !(PAGE_SIZE - 1);
+        self.provider
+            .check(base)
+            .map_err(|e| e.at_access(address))?;
+        let denied = self
+            .shared
+            .then(|| self.provider.write_fault(base))
+            .flatten();
+        if access == Some(Access::Write) {
+            if let Some(error) = denied {
+                return Err(error.at_access(address));
+            }
+        }
+        if let Some(access) = access {
+            mm.check_userfault(address, access)?;
+        }
+        let private = !self.shared && self.permissions.write;
+        let active = self
+            .fault
+            .as_ref()
+            .filter(|file| file.private == private && file.current());
+        // A software actor can already be using the same winning bytes
+        // even if the provider now reports a resident page.
+        let resident = if private || active.is_some() {
+            None
+        } else {
+            self.provider.shared_page()
+        };
+        let (bytes, policy) = if let Some(bytes) = resident {
+            (bytes, FileAccess::Shared)
+        } else {
+            let file = if let Some(active) = active {
+                active.clone()
+            } else {
+                let Some(source) = crate::backing::FileInput::new(&self.provider, self.shared)
+                else {
+                    return Err(MemoryError::BackingIo(95));
+                };
+                if access.is_none() {
+                    return Ok(None);
+                }
+                self.install(index, slot, source, private)?
+            };
+            let bytes = if let Some(bytes) = file.get() {
+                bytes
+            } else {
+                if access.is_none() {
+                    return Ok(None);
+                }
+                if self.provider.charge_reads() {
+                    self.charge.check_available()?;
+                }
+                if file.source.requires_io() {
+                    self.charge.major_fault();
+                }
+                file.load().map_err(|e| e.at_access(address))?
+            };
+            let target = if private {
+                FileAccess::Private
+            } else {
+                FileAccess::Deferred
+            };
+            (bytes.clone(), target)
+        };
+        let policy = if denied.is_some() {
+            FileAccess::Denied
+        } else {
+            policy
+        };
+        Ok(Some(Physical {
+            base,
+            permissions: self.permissions,
+            bytes,
+            code_revision: self.code_revision,
+            owner: PhysicalOwner::File(slot, self.charge, self.provider, policy),
+            fork_shared: false,
+            can_split: false,
+        }))
+    }
+
+    fn install(
+        &self,
+        index: &Mappings,
+        slot: usize,
+        source: crate::backing::FileInput,
+        private: bool,
+    ) -> Result<Arc<crate::backing::FileFault>, MemoryError> {
+        let next = crate::backing::FileFault::new(source, private);
+        // Allocation and source generation queries are outside the slot
+        // loan. Do not bind to a different mapping after withdrawal.
+        index
+            .slots
+            .as_ref()
+            .and_then(|slots| {
+                slots.inspect(slot, |page| {
+                    let backing = page.backing.as_ref()?;
+                    if backing.private_copy
+                        || !Arc::ptr_eq(&page.charge, &self.charge)
+                        || !Arc::ptr_eq(&backing.object, &self.provider)
+                    {
+                        return None;
+                    }
+                    if backing.install_file_fault(self.fault.as_ref(), &next) {
+                        Some(next.clone())
+                    } else {
+                        backing.file_fault()
+                    }
+                })
+            })
+            .flatten()
+            .ok_or(MemoryError::InvalidRange)
+    }
+}
+
 impl Physical {
     pub(super) fn charge(&self) -> &Arc<Charge> {
         match &self.owner {
             PhysicalOwner::Range(page) => &page.charge,
-            PhysicalOwner::Slot(_, charge) | PhysicalOwner::Shared(_, charge, ..) => charge,
+            PhysicalOwner::Slot(_, charge) | PhysicalOwner::File(_, charge, ..) => charge,
         }
     }
     pub(super) fn slot(&self) -> usize {
         match &self.owner {
             PhysicalOwner::Range(_) => usize::MAX,
-            PhysicalOwner::Slot(n, _) | PhysicalOwner::Shared(n, ..) => *n,
+            PhysicalOwner::Slot(n, _) | PhysicalOwner::File(n, ..) => *n,
         }
     }
-    pub(super) fn provider(&self) -> Option<(&Arc<Charge>, &dyn PageBacking)> {
+    pub(super) fn provider(&self) -> Option<(&Arc<Charge>, &dyn PageBacking, FileAccess)> {
         match &self.owner {
-            PhysicalOwner::Shared(_, charge, provider, _) => Some((charge, &**provider)),
+            PhysicalOwner::File(_, charge, provider, access) => {
+                Some((charge, &**provider, *access))
+            }
             _ => None,
         }
     }
@@ -159,7 +299,7 @@ impl Physical {
     pub(super) fn writable(&self) -> bool {
         self.permissions.write
             && !self.fork_shared
-            && !matches!(self.owner, PhysicalOwner::Shared(_, _, _, false))
+            && !matches!(self.owner, PhysicalOwner::File(_, _, _, FileAccess::Denied))
             && self.charge().write_ready()
             && !self.awaiting_fork()
     }
@@ -172,7 +312,7 @@ impl Physical {
     // A direct private page has one original allocation. Do not retain
     // its PageBytes or count translations toward Linux fork ownership.
     fn materialized(page: &Page, slot: usize, base: u64) -> Option<Self> {
-        if page.backing.is_some() {
+        if page.backing.as_ref().is_some_and(|b| !b.private_copy) {
             return None;
         }
         Some(Self {
@@ -1057,7 +1197,15 @@ impl Mappings {
         let original = self
             .slots
             .as_ref()
-            .and_then(|slots| slots.inspect(slot, |page| Physical::materialized(page, slot, base)))
+            .and_then(|slots| {
+                slots.inspect(slot, |page| {
+                    if page.backing.is_some() {
+                        None
+                    } else {
+                        Physical::materialized(page, slot, base)
+                    }
+                })
+            })
             .ok_or(MemoryError::InvalidRange)?;
         Ok(Self::local_page(original))
     }
@@ -1074,62 +1222,50 @@ impl Mappings {
             .as_ref()
             .and_then(|slots| {
                 slots.inspect(slot, |page| {
-                    if let Some(backing) = page.backing.as_ref().filter(|b| b.shared) {
-                        SlotSource::Shared(
-                            page.charge.clone(),
-                            backing.object.clone(),
-                            page.permissions,
-                            page.instruction_revision,
-                        )
+                    if let Some(backing) = page.backing.as_ref().filter(|b| !b.private_copy) {
+                        SlotSource::File(FileSlot {
+                            charge: page.charge.clone(),
+                            provider: backing.object.clone(),
+                            permissions: page.permissions,
+                            code_revision: page.instruction_revision,
+                            shared: backing.shared,
+                            fault: backing.file_fault(),
+                        })
                     } else {
-                        SlotSource::Local(Physical::materialized(page, slot, base))
+                        SlotSource::Local(
+                            Physical::materialized(page, slot, base),
+                            page.backing.as_ref().map(|b| b.object.clone()),
+                        )
                     }
                 })
             })
             .ok_or(MemoryError::InvalidRange)?;
-        let check = |permissions: Permissions| {
+        let allow = |permissions: Permissions| {
             if let Some(access) = access.filter(|&a| !permissions.allows(a)) {
                 return Err(MemoryError::Permission { address, access });
             }
             Ok(())
         };
-        let page = match source {
-            SlotSource::Local(resident) => {
-                let Some(mut page) = Self::local_page(resident) else {
-                    return Ok(None);
-                };
-                check(page.permissions)?;
-                page.can_split = access == Some(Access::Write) && page.fork_shared;
-                page
-            }
-            SlotSource::Shared(charge, provider, permissions, code_revision) => {
-                check(permissions)?;
-                provider.check(base).map_err(|e| e.at_access(address))?;
-                let denied = provider.write_fault(base);
-                if access == Some(Access::Write) {
-                    if let Some(error) = denied {
-                        return Err(error.at_access(address));
-                    }
-                }
-                // A nonresident source still needs deferred activation. A
-                // resident provider owns the allocation even across aliases.
-                let Some(bytes) = provider.shared_page() else {
-                    return Ok(None);
-                };
-                Physical {
-                    base,
-                    permissions,
-                    bytes,
-                    code_revision,
-                    owner: PhysicalOwner::Shared(slot, charge, provider, denied.is_none()),
-                    fork_shared: false,
-                    can_split: false,
-                }
+        let (original, provider) = match source {
+            SlotSource::Local(resident, provider) => (resident, provider),
+            SlotSource::File(file) => {
+                allow(file.permissions)?;
+                return file.resolve(self, mm, slot, address, access);
             }
         };
+        let Some(mut page) = Self::local_page(original) else {
+            return Ok(None);
+        };
+        allow(page.permissions)?;
+        // A detached MAP_PRIVATE page has its own bytes, but can still
+        // be beyond the end of the file after truncation.
+        if let Some(provider) = provider {
+            provider.check(base).map_err(|e| e.at_access(address))?;
+        }
         if let Some(access) = access {
             mm.check_userfault(address, access)?;
         }
+        page.can_split = access == Some(Access::Write) && page.fork_shared;
         Ok(Some(page))
     }
     fn local_page(resident: Option<Physical>) -> Option<Physical> {

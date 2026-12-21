@@ -119,20 +119,29 @@ impl crate::anonymous::Physical {
             } else {
                 (0, 0)
             },
-            backing_version: self.provider().map_or(0, |(_, p)| p.version()),
+            backing_version: self.provider().map_or(0, |(_, p, _)| p.version()),
             exclusive: bytes.has_hardware_reservations(),
             writable,
         }
     }
     pub(super) fn token(&self, mm: &Mm) -> Result<HardwareWriteFrame, MemoryError> {
-        if let Some((charge, provider)) = self.provider() {
+        if let Some((charge, provider, access)) = self.provider() {
+            use crate::anonymous::FileAccess;
+            let source = match access {
+                FileAccess::Denied => return Err(MemoryError::InvalidRange),
+                FileAccess::Private => Some(WriteSource::Split),
+                FileAccess::Deferred => Some(WriteSource::Deferred),
+                FileAccess::Shared => None,
+            };
             let grant = if self.permissions.execute {
                 let observer = mm
                     .mappings
                     .with(|m| m.as_ref().and_then(|m| m.code.clone()));
-                WriteGrant::Exact(observer, None)
+                WriteGrant::Exact(observer, source)
+            } else if matches!(access, FileAccess::Private) {
+                WriteGrant::Exact(None, source)
             } else {
-                WriteGrant::shared(provider, Some(&self.bytes), false, None)
+                WriteGrant::shared(provider, Some(&self.bytes), false, source)
             };
             return HardwareWriteFrame::issue(
                 mm,

@@ -578,7 +578,7 @@ impl View {
             }
     }
     pub(super) fn load_frame(&self, frame: &Frame, address: u64) -> Result<(), MemoryError> {
-        if frame.backed && frame.bytes.source.is_some() && frame.bytes.loaded.get().is_none() {
+        if frame.backed && frame.bytes.source().is_some() && frame.bytes.loaded.get().is_none() {
             frame.charge.check_available()?;
         }
         frame.bytes.load().map_err(|e| e.at_access(address))
@@ -838,7 +838,7 @@ impl CpuMemory for View {
         let frame = self
             .frame(address & 0x00ff_ffff_ffff_ffff, Access::Read)
             .ok()?;
-        if frame.backed || frame.error.is_some() || frame.bytes.source.is_some() {
+        if frame.backed || frame.error.is_some() || frame.bytes.source().is_some() {
             return None;
         }
         self.retire_raw_page(frame.base);
@@ -1339,7 +1339,7 @@ impl CpuMemory for View {
             }
             let frame = self.frame(address, Access::Read)?;
             if frame.proc_anonymous.load(Ordering::Relaxed)
-                || frame.bytes.private_source && frame.bytes.dirty() != 0
+                || frame.bytes.source().is_some_and(|s| s.private) && frame.bytes.dirty() != 0
             {
                 self.ensure_resident(frame, address)?;
                 self.read_fragment(frame, (address % PAGE_SIZE) as usize, out)?;

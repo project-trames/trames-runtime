@@ -598,6 +598,138 @@ impl MappedResidents {
         })
     }
 }
+// A truncated private copy needs a fresh RSS ticket. A mapping still
+// attached to a file can instead have one in-flight page-in. Neither
+// obligation is inherited across fork or held by a VMA template.
+#[derive(Clone, Default)]
+enum FaultState {
+    #[default]
+    Empty,
+    Refault(Arc<(u64, Arc<Charge>)>),
+    Source(Arc<FileFault>),
+}
+
+// A shared provider must name its canonical storage. Only a private
+// mapping can populate from a byte-only provider.
+pub(super) enum FileInput {
+    Page(Arc<dyn PageSource>),
+    Private(Arc<dyn PageBacking>),
+}
+impl FileInput {
+    pub(super) fn new(provider: &Arc<dyn PageBacking>, shared: bool) -> Option<Self> {
+        provider
+            .page_source()
+            .map(Self::Page)
+            .or_else(|| (!shared).then(|| Self::Private(provider.clone())))
+    }
+    pub(super) fn generation(&self) -> u64 {
+        match self {
+            Self::Page(source) => source.generation(),
+            Self::Private(provider) => provider.version(),
+        }
+    }
+    pub(super) fn requires_io(&self) -> bool {
+        matches!(self,Self::Page(source) if source.requires_io())
+    }
+    pub(super) fn instruction_revision(&self) -> u64 {
+        match self {
+            Self::Page(source) => source.instruction_revision(),
+            Self::Private(provider) => provider.version(),
+        }
+    }
+    pub(super) fn matches(&self, original: &Arc<dyn PageSource>) -> bool {
+        matches!(self,Self::Page(source) if Arc::ptr_eq(source,original))
+    }
+    fn fetch(&self, private: bool) -> Result<Arc<SharedPage>, MemoryError> {
+        match self {
+            Self::Page(source) => {
+                let page = source.load()?;
+                if private {
+                    Ok(Arc::new(if page.unmaterialized_zero() {
+                        SharedPage::zero()
+                    } else {
+                        SharedPage::new(page.snapshot())
+                    }))
+                } else {
+                    Ok(page)
+                }
+            }
+            Self::Private(provider) => {
+                let mut bytes = [0; PAGE_SIZE as usize];
+                provider.read(0, &mut bytes)?;
+                Ok(Arc::new(SharedPage::new(bytes)))
+            }
+        }
+    }
+}
+
+pub(super) struct FileFault {
+    pub source: FileInput,
+    pub generation: u64,
+    pub private: bool,
+    bytes: crate::residency::Resolution,
+    observers: Slot<usize>,
+}
+impl FileFault {
+    pub(super) fn new(source: FileInput, private: bool) -> Arc<Self> {
+        Arc::new(Self {
+            generation: source.generation(),
+            source,
+            private,
+            bytes: Default::default(),
+            observers: Default::default(),
+        })
+    }
+    pub(super) fn current(&self) -> bool {
+        self.source.generation() == self.generation
+    }
+    pub(super) fn get(&self) -> Option<&Arc<SharedPage>> {
+        self.bytes.get()
+    }
+    // First access can block or fail. Only a complete allocation is
+    // published. Concurrent loaders all return the same winning bytes.
+    pub(super) fn load(&self) -> Result<&Arc<SharedPage>, MemoryError> {
+        if let Some(bytes) = self.get() {
+            return Ok(bytes);
+        }
+        let bytes = self.source.fetch(self.private)?;
+        // Registration can precede first load or race it. Only the
+        // winner contributes one watch on the actual allocation. The
+        // slow provider and losing allocation drop outside this loan.
+        let mut proposal = Some(bytes);
+        self.observers.with(|readers| {
+            if self.get().is_none() {
+                let bytes = proposal.take().unwrap();
+                if *readers != 0 {
+                    bytes.watch_code();
+                }
+                assert!(self.bytes.set(bytes).is_ok());
+            }
+        });
+        Ok(self.bytes.get().expect("published file bytes"))
+    }
+    pub(super) fn watch_code(&self) {
+        self.observers.with(|readers| {
+            if *readers == 0 {
+                if let Some(bytes) = self.get() {
+                    bytes.watch_code();
+                }
+            }
+            *readers += 1;
+        });
+    }
+    pub(super) fn unwatch_code(&self) {
+        self.observers.with(|readers| {
+            *readers -= 1;
+            if *readers == 0 {
+                if let Some(bytes) = self.get() {
+                    bytes.unwatch_code();
+                }
+            }
+        });
+    }
+}
+
 pub(super) struct Backed {
     pub object: Arc<dyn PageBacking>,
     pub shared: bool,
@@ -610,7 +742,7 @@ pub(super) struct Backed {
     // An immutable kernel-output preflight may reach a truncated private page
     // before the next joined snapshot. Retain that admission for the actual
     // write; never consume input against the old, already resident COW charge.
-    refault: Slot<Option<(u64, Arc<Charge>)>>,
+    fault: Slot<FaultState>,
 }
 impl Clone for Backed {
     fn clone(&self) -> Self {
@@ -623,7 +755,7 @@ impl Clone for Backed {
             private_generation: self.private_generation,
             // A fork has its own RSS account, installed by the caller. An
             // unmaterialized parent preflight is not a shared physical page.
-            refault: Default::default(),
+            fault: Default::default(),
         }
     }
 }
@@ -640,7 +772,7 @@ impl Backed {
             template: false,
             base,
             private_generation: 0,
-            refault: Default::default(),
+            fault: Default::default(),
         }
     }
     fn provider(object: Arc<dyn PageBacking>, shared: bool, base: u64) -> Self {
@@ -678,7 +810,39 @@ impl Backed {
         self
     }
     pub(super) fn account_rebound(&mut self) {
-        drop(self.refault.replace(None));
+        drop(self.fault.replace(FaultState::Empty));
+    }
+    pub(super) fn file_fault(&self) -> Option<Arc<FileFault>> {
+        self.fault.with(|s| match s {
+            FaultState::Source(f) => Some(f.clone()),
+            _ => None,
+        })
+    }
+    // Joined replacement. Any prior actor holds its original allocation.
+    pub(super) fn bind_file_fault(&mut self, next: Option<Arc<FileFault>>) {
+        drop(
+            self.fault
+                .replace(next.map_or(FaultState::Empty, FaultState::Source)),
+        );
+    }
+    // Under a mapping loan, swap the observed generation only. Release
+    // superseded objects after the caller drops its short slot loan.
+    pub(super) fn install_file_fault(
+        &self,
+        observed: Option<&Arc<FileFault>>,
+        next: &Arc<FileFault>,
+    ) -> bool {
+        self.fault.with(|s| {
+            let same = match (&*s, observed) {
+                (FaultState::Empty, None) => true,
+                (FaultState::Source(f), Some(old)) => Arc::ptr_eq(f, old),
+                _ => false,
+            };
+            if same {
+                *s = FaultState::Source(next.clone());
+            }
+            same
+        })
     }
     pub(super) fn private_current(&self) -> bool {
         self.private_copy && self.private_generation == self.object.invalidation_generation()
@@ -688,9 +852,10 @@ impl Backed {
     }
     fn refault_charge(&self, original: &Arc<Charge>) -> Arc<Charge> {
         loop {
-            let observed = self.refault.with(|slot| slot.clone());
+            let observed = self.fault.with(|slot| slot.clone());
             let generation = self.object.invalidation_generation();
-            if let Some((previous, charge)) = &observed {
+            if let FaultState::Refault(ticket) = &observed {
+                let (previous, charge) = &**ticket;
                 if *previous == generation {
                     return charge.clone();
                 }
@@ -704,11 +869,12 @@ impl Backed {
             if let Some(owners) = owners {
                 owners.attach(&charge, true, self.base);
             }
-            let mut prepared = Some((generation, charge.clone()));
-            if self.refault.with(|slot| {
+            let mut prepared = FaultState::Refault(Arc::new((generation, charge.clone())));
+            if self.fault.with(|slot| {
                 let unchanged = match (&*slot, &observed) {
-                    (None, None) => true,
-                    (Some((_, a)), Some((_, b))) => Arc::ptr_eq(a, b),
+                    (FaultState::Empty, FaultState::Empty) => true,
+                    (FaultState::Refault(a), FaultState::Refault(b)) => Arc::ptr_eq(a, b),
+                    (FaultState::Source(a), FaultState::Source(b)) => Arc::ptr_eq(a, b),
                     _ => false,
                 };
                 if unchanged {
@@ -745,6 +911,7 @@ impl Backed {
     }
     pub(super) fn detached_copy(&mut self, charge: &Arc<Charge>) {
         self.detach(charge);
+        self.bind_file_fault(None);
         self.private_copy = true;
         self.private_generation = self.object.invalidation_generation();
     }

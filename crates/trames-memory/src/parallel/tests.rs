@@ -105,8 +105,14 @@ fn refreshing_unreached_deferred_pages_preserves_shared_and_private_sources() {
     }
     for private in [false, true] {
         let source = Arc::new(SharedPage::new([7; PAGE_SIZE as usize]));
-        let page =
-            ConcurrentPage::deferred(1, Arc::new(Source(source.clone())), private, Arc::default());
+        let page = ConcurrentPage::deferred(
+            1,
+            crate::backing::FileFault::new(
+                crate::backing::FileInput::Page(Arc::new(Source(source.clone()))),
+                private,
+            ),
+            Arc::default(),
+        );
         assert!(page.mutable().is_none());
         page.refresh(&[9; PAGE_SIZE as usize]).unwrap();
         assert_eq!(Arc::ptr_eq(page.mutable().unwrap(), &source), !private);
@@ -119,7 +125,11 @@ fn refreshing_unreached_deferred_pages_preserves_shared_and_private_sources() {
             Err(MemoryError::BackingIo(5))
         }
     }
-    let page = ConcurrentPage::deferred(2, Arc::new(Failed), false, Arc::default());
+    let page = ConcurrentPage::deferred(
+        2,
+        crate::backing::FileFault::new(crate::backing::FileInput::Page(Arc::new(Failed)), false),
+        Arc::default(),
+    );
     assert_eq!(
         page.refresh(&[0; PAGE_SIZE as usize]),
         Err(MemoryError::BackingIo(5))
