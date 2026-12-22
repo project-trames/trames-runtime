@@ -4,6 +4,8 @@
 
 每次交接先重读[完整计划](../roadmap/common-kernel-native-execution-20261220.md)，按[阶段复审](../roadmap/common-kernel-native-execution-20261220.md#阶段复审)逐行核对。此表只保留当前结论和证据入口。历史记录由 Git 及各批报告保留。
 
+**R2ba 后的架构复审。** [跨后端执行模型提案](../roadmap/common-kernel-task-execution-20261222.md)已盘点生产入口，尚未实施。R0 启动与 R2 常驻 mm 的证据和缺口继续保留。R1 任务、R3 调用、R4 调度、R5 栈及现场契约、R6 文件工作共同审查。R7 增加解释器和 JIT 同输入成本基线，保留原产品矩阵。以下为当前生产状态。
+
 ## 阶段状态
 
 | 阶段与目标 | 状态 | 已有证据与缺口 | 下一项及验收 |
@@ -23,7 +25,7 @@
 
 R6、R7 沿用 R2az 固定程序，Windows Dev 两个发行版各完成五对交错启动，80 次正式页面测试和 4 次独立诊断均正常退出。Guest 独立 PNG 吞吐十对均高，环境冷启动十对均慢，首页首滚回执九对较低。Debian 固定 PNG 复滚五对均退化，超过半秒的停顿也发生在首滚。未测实际不同呈现帧或 R2ba 整包性能。R7 本批兼容性差分只覆盖文件传输相关用例。维持 Hosted 默认，未达放行要求。
 
-**下一项。** R3 继续核对 [futex 参数和原子访问](../../crates/trames-kernel/src/futex/entry/legacy.rs)及[任务等待](../../crates/trames-session/src/futex_entry.rs)。以 Linux 同输入和既有队列、handoff 用例核对私有与共享键、无关改权、比较失败、跨页超时参数、重排、PI、中断、撤销和唯一唤醒。区分必要的键解析和重复预检。R4、R6 后续优先解释 Debian 固定 PNG 的五次长停顿，关联就绪、实际执行、上游设备返回和下一帧提交。独立优化待 profile 审查。
+**下一项。** 先按[执行模型提案第 5 节](../roadmap/common-kernel-task-execution-20261222.md#5-如何决定切换成功)冻结缺失对照，区分任务初建、直接返回和实际挂起。复用已有任务身份与寄存器所有权。审查后先整体切换执行与资源路径，避免在旧框架内逐个适配 syscall。把以下 R3 用例纳入集中差分。核对 [futex 参数和原子访问](../../crates/trames-kernel/src/futex/entry/legacy.rs)及[任务等待](../../crates/trames-session/src/futex_entry.rs)。以 Linux 同输入和既有队列、handoff 用例核对私有与共享键、无关改权、比较失败、跨页超时参数、重排、PI、中断、撤销和唯一唤醒。区分必要的键解析和重复预检。R4、R6 后续优先解释 Debian 固定 PNG 的五次长停顿，关联就绪、实际执行、上游设备返回和下一帧提交。独立优化待 profile 审查。
 
 ## 版本和复现
 
