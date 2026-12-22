@@ -587,6 +587,22 @@ impl<C: Cpu> Lifecycle<C> {
                 job.work.pid,
                 &epoch.io_target,
             ),
+            FileBoundary::Transfer(call) => {
+                let pending = call.finish(&mut p.linux.vfs, number);
+                job.work
+                    .syscalls
+                    .as_ref()
+                    .unwrap()
+                    .direct
+                    .start_retained_file(
+                        pending,
+                        number,
+                        args,
+                        &mut *p.memory,
+                        job.work.pid,
+                        &epoch.io_target,
+                    )
+            }
             FileBoundary::Owner { work, output } => {
                 let target = work.target().cloned();
                 let result = Arc::new(trames_linux::FileResult::wake_joined());

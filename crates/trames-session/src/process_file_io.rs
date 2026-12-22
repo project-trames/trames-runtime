@@ -335,6 +335,10 @@ impl<C: Cpu> Kernel<C> {
                     _ => Err(Errno(5)),
                 }
             }
+            trames_linux::FileBoundary::Transfer(call) => {
+                p.held_io.file = Some(call.finish(&mut p.linux.vfs, _number));
+                Ok(None)
+            }
             trames_linux::FileBoundary::Owner { work, output } => {
                 let target = work.target().cloned();
                 let result = Arc::new(trames_linux::FileResult::wake_joined());

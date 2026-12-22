@@ -22,13 +22,7 @@ fn splice_command(
     (
         target,
         FileCommand::Transfer(Box::new(StreamTransfer::new(
-            input,
-            output,
-            Ok(None),
-            Ok(None),
-            count,
-            true,
-            flags,
+            input, output, None, None, count, true, flags,
         ))),
     )
 }
@@ -50,8 +44,8 @@ fn copy(v: &Vfs, input: u32, output: u32, range: bool) -> FileWork {
         FileCommand::Copy {
             input: original(v, input).filesystem_target(),
             transfer: Box::new(FileCopy::new(
-                Ok(range.then_some(0)),
-                Ok(range.then_some(8)),
+                range.then_some(0),
+                range.then_some(8),
                 if range { 4 } else { 6 },
                 range,
             )),

@@ -228,7 +228,7 @@ fn a_parked_guest_read_signal_returns_its_original_prefix_without_resubmitting_d
                 .unwrap(),
         );
         run_one(&queue);
-        let original = pending(direct.start_retained_file(
+        let mut original = pending(direct.start_retained_file(
             original,
             63,
             args,
@@ -238,7 +238,7 @@ fn a_parked_guest_read_signal_returns_its_original_prefix_without_resubmitting_d
         ));
         assert!(original.interruptible());
         assert_eq!(
-            original.interrupted(&mut memory),
+            original.interrupted(&mut memory).transpose().unwrap(),
             Some(if prefix { Ok(4096) } else { Err(Errno(4)) })
         );
         assert!(queue.try_recv().is_err());

@@ -189,6 +189,7 @@ pub(super) struct Input {
 }
 pub(super) enum Accepted {
     Record(Box<crate::record_locks::Call>),
+    Transfer(Box<super::file::PendingCopy>),
     MmControl(Box<super::mm_control::Control>),
     File(Input),
     Path(PathInput),
@@ -227,6 +228,7 @@ impl Accepted {
             | Self::AioSetup(_)
             | Self::Uts(_)
             | Self::TimerFd(_)
+            | Self::Transfer(_)
             | Self::Record(_)
             | Self::MmControl(_)
             | Self::Ioctl(_) => None,

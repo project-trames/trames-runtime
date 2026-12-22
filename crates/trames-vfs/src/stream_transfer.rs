@@ -98,8 +98,8 @@ pub struct StreamTransfer {
     pub(super) io: transfer_io::Io,
     pub(crate) input: SharedFd,
     pub(crate) output: SharedFd,
-    from: Result<Option<u64>>,
-    to: Result<Option<u64>>,
+    from: Option<u64>,
+    to: Option<u64>,
     requested: u64,
     mode: TransferMode,
     flags: u32,
@@ -237,8 +237,8 @@ impl StreamTransfer {
     pub fn new(
         input: SharedFd,
         output: SharedFd,
-        from: Result<Option<u64>>,
-        to: Result<Option<u64>>,
+        from: Option<u64>,
+        to: Option<u64>,
         count: u64,
         splice: bool,
         flags: u32,
@@ -266,7 +266,7 @@ impl StreamTransfer {
         }
     }
     pub fn tee(input: SharedFd, output: SharedFd, count: u64, flags: u32) -> Result<Self> {
-        let mut transfer = Self::new(input, output, Ok(None), Ok(None), count, true, flags);
+        let mut transfer = Self::new(input, output, None, None, count, true, flags);
         let source = &transfer.input.open;
         let dest = &transfer.output.open;
         if !fd_can_read(source.flags.get()) || !fd_can_write(dest.flags.get()) {
@@ -467,8 +467,7 @@ impl StreamTransfer {
             return Err(Errno(22));
         }
         if !self.validated
-            && (!matches!(self.from, Ok(None)) && !from_seekable
-                || !matches!(self.to, Ok(None)) && !to_seekable)
+            && (self.from.is_some() && !from_seekable || self.to.is_some() && !to_seekable)
         {
             return Err(Errno(29));
         }
@@ -478,8 +477,8 @@ impl StreamTransfer {
         {
             return Err(Errno(22));
         }
-        let from = self.from?;
-        let to = self.to?;
+        let from = self.from;
+        let to = self.to;
         let start = if from_seekable && self.stage.is_none() {
             if from.is_none() && self.input.open.file_position.busy() {
                 return self
@@ -753,8 +752,8 @@ mod tests {
             FileCommand::Transfer(Box::new(StreamTransfer::new(
                 file(v, input),
                 output,
-                Ok(None),
-                Ok(None),
+                None,
+                None,
                 n,
                 true,
                 0,

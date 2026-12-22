@@ -11,6 +11,7 @@ enum {
     nr_44 = 138, nr_56 = 257, nr_57 = 3, nr_59 = 293, // fstatfs, openat, close, pipe2
     nr_62 = 8, nr_63 = 0, nr_64 = 1, nr_65 = 19, nr_66 = 20, nr_67 = 17,
     nr_61 = 217, nr_68 = 18, nr_74 = 289, nr_79 = 262,
+    nr_71 = 40, nr_285 = 326, // sendfile, copy_file_range
     nr_73 = 271, nr_76 = 275, nr_77 = 276, nr_78 = 267, // ppoll, splice, tee, readlinkat
     nr_82 = 74, nr_267 = 306, // fsync, syncfs
     nr_46 = 77, nr_47 = 285, // ftruncate, fallocate

@@ -211,8 +211,7 @@ impl Vfs {
         let files = self.shared_files();
         if let (Some(Ok(source)), Some(Ok(dest))) = (files.lookup(input), files.lookup(output)) {
             if StreamTransfer::admitted(&source, &dest) {
-                let transfer =
-                    StreamTransfer::new(source, dest, Ok(from), Ok(to), count as u64, true, 0);
+                let transfer = StreamTransfer::new(source, dest, from, to, count as u64, true, 0);
                 // A private-disk child can park on resource admission just as
                 // a daemon operation can. The original query must retain the
                 // enclosing pipe reservation, offsets and read/write cursor.

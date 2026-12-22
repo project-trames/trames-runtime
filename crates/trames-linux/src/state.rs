@@ -342,14 +342,14 @@ impl Linux {
         Ok(prefix)
     }
     pub(super) fn write_bytes(
-        &mut self,
+        vfs: &mut Vfs,
         fd: u32,
         bytes: &[u8],
-        io: &mut impl crate::execution_io::Output,
+        io: Option<&mut dyn crate::execution_io::Output>,
     ) -> Result<u64> {
-        match self.vfs.fd_kind(fd)? {
+        match vfs.fd_kind(fd)? {
             FdKind::Stdout | FdKind::Stderr => {
-                let stream = if self.vfs.fd_kind(fd)? == FdKind::Stdout {
+                let stream = if vfs.fd_kind(fd)? == FdKind::Stdout {
                     OutputFd::Stdout
                 } else {
                     OutputFd::Stderr
@@ -357,9 +357,18 @@ impl Linux {
                 if bytes.is_empty() {
                     return Ok(0);
                 }
-                let count = io
-                    .write(stream, bytes)
-                    .map_err(|e| Errno(io_errno(e) as u32))?;
+                let count = if let Some(io) = io {
+                    io.write(stream, bytes)
+                        .map_err(|e| Errno(io_errno(e) as u32))?
+                } else {
+                    let stream = match stream {
+                        OutputFd::Stdout => trames_vfs::ConsoleStream::Output,
+                        OutputFd::Stderr => trames_vfs::ConsoleStream::Error,
+                    };
+                    vfs.bound_console(fd)
+                        .ok_or(Errno(9))?
+                        .write(stream, bytes)?
+                };
                 if count > bytes.len() {
                     return Err(Errno(5));
                 }
@@ -370,7 +379,7 @@ impl Linux {
             | FdKind::PipeRead
             | FdKind::PipeWrite
             | FdKind::Socket
-            | FdKind::Anonymous => Ok(self.vfs.write(fd, bytes)? as u64),
+            | FdKind::Anonymous => Ok(vfs.write(fd, bytes)? as u64),
             FdKind::Terminal => Err(Errno(25)),
         }
     }
@@ -695,7 +704,7 @@ impl Linux {
             }
         }
         Self::write_transport(a, memory, bytes, |bytes| {
-            self.write_bytes(a[0] as u32, bytes, io)
+            Self::write_bytes(&mut self.vfs, a[0] as u32, bytes, Some(io))
         })
     }
     pub(crate) fn write_transport(
@@ -837,7 +846,7 @@ impl Linux {
         }
         let records = self.vfs.is_eventfd(a[0] as u32)?;
         Self::writev_transport_mode(a, memory, bytes, records, |bytes| {
-            self.write_bytes(a[0] as u32, bytes, io)
+            Self::write_bytes(&mut self.vfs, a[0] as u32, bytes, Some(io))
         })
     }
     pub(crate) fn writev_transport_mode(

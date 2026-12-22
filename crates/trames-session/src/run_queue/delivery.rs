@@ -204,6 +204,19 @@ impl State {
                 } else {
                     let result = if let Some(wait) = &io.held.poll {
                         wait.finish(memory, Err(Errno(4)))
+                    } else if let Some(result) = io
+                        .held
+                        .file
+                        .as_mut()
+                        .and_then(|file| file.interrupted(memory))
+                    {
+                        match result {
+                            Ok(value) => value,
+                            Err(page) => {
+                                self.pending = Some(page);
+                                return None;
+                            }
+                        }
                     } else {
                         io.held
                             .uring
@@ -215,7 +228,6 @@ impl State {
                                     .as_ref()
                                     .map(trames_linux::RetainedAio::interrupted)
                             })
-                            .or_else(|| io.held.file.as_ref()?.interrupted(memory))
                             .or_else(|| io.held.byte.as_ref()?.interrupted(memory))
                             .or_else(|| io.held.socket.as_ref()?.interrupted(memory))
                             .unwrap_or(Err(Errno(4)))

@@ -2526,9 +2526,10 @@ impl FileCommand {
         match self {
             FileCommand::Transfer(transfer) => transfer.execute(v),
             FileCommand::ReadDirectory { count } => v.getdents(fd, *count).map(FileValue::Bytes),
-            FileCommand::Copy { input, transfer } => {
-                v.with_file_peer(input, |v, input| transfer.execute(v, input, fd))
-            }
+            FileCommand::Copy { input, transfer } => v
+                .with_file_peer(input.0.clone().retained(), |v, input| {
+                    transfer.execute(v, input, fd)
+                }),
             FileCommand::Seek { offset, whence } => {
                 v.seek(fd, *offset, *whence).map(FileValue::Count)
             }
@@ -2612,8 +2613,8 @@ impl FileCommand {
 /// Retains explicit ABI offsets and bytes across an actual output-layout wait.
 /// An accepted input is never reread after another writer changes that file.
 pub struct FileCopy {
-    pub from: Result<Option<u64>>,
-    pub to: Result<Option<u64>>,
+    pub from: Option<u64>,
+    pub to: Option<u64>,
     pub count: u64,
     pub range: bool,
     stage: Option<CopyStage>,
@@ -2789,12 +2790,7 @@ impl FileCopy {
             range: self.range,
         }
     }
-    pub fn new(
-        from: Result<Option<u64>>,
-        to: Result<Option<u64>>,
-        count: u64,
-        range: bool,
-    ) -> Self {
+    pub fn new(from: Option<u64>, to: Option<u64>, count: u64, range: bool) -> Self {
         Self {
             from,
             to,
@@ -2829,7 +2825,7 @@ impl FileCopy {
             let from = if let Some(from) = self.start_from {
                 from
             } else {
-                let from = match self.from? {
+                let from = match self.from {
                     Some(offset) => offset,
                     None => {
                         let descriptor = v.descriptor(input)?;
@@ -2858,7 +2854,7 @@ impl FileCopy {
                 let offset = if let Some(to) = self.start_to {
                     to
                 } else {
-                    let to = match self.to? {
+                    let to = match self.to {
                         Some(offset) => offset,
                         None => v.descriptor(output)?.open.borrow().file_position.snapshot(),
                     };
@@ -2886,34 +2882,6 @@ impl FileCopy {
         self.drive(v, input, output)
     }
 
-    /// Joined ABI execution has already imported and validated both offsets.
-    pub fn copy_prepared(
-        mut self,
-        v: &mut Vfs,
-        input: u32,
-        output: u32,
-        from: u64,
-        to: Option<u64>,
-    ) -> Result<u64> {
-        self.start(from, to);
-        {
-            let input = FileTarget(SharedFd::new(
-                v.descriptor(input)?.open.borrow().shared.clone(),
-            ));
-            let target = FileTarget(SharedFd::new(
-                v.descriptor(output)?.open.borrow().shared.clone(),
-            ));
-            let command = FileCommand::Copy {
-                input,
-                transfer: Box::new(self),
-            };
-            match v.transfer_work(FileWork::from_vfs(v, target, command))? {
-                FileValue::Transfer { count, .. } => Ok(count),
-                _ => unreachable!("retained copy result"),
-            }
-        }
-    }
-
     fn start(&mut self, from: u64, to: Option<u64>) {
         self.count = self.count.min(Vfs::MAX_RW_COUNT);
         self.stage = Some(CopyStage {
@@ -2928,7 +2896,7 @@ impl FileCopy {
     }
 
     fn drive(&mut self, v: &mut Vfs, input: u32, output: u32) -> Result<FileValue> {
-        if self.source_position.is_none() && self.from?.is_none() {
+        if self.source_position.is_none() && self.from.is_none() {
             let descriptor = v.descriptor(input)?;
             let source = SharedFd::new(descriptor.open.borrow().shared.clone());
             if source.open.is_regular_file() {
@@ -2938,7 +2906,7 @@ impl FileCopy {
                 ));
             }
         }
-        if self.output_position.is_none() && self.to?.is_none() {
+        if self.output_position.is_none() && self.to.is_none() {
             let target = SharedFd::new(v.descriptor(output)?.open.borrow().shared.clone());
             if target.open.is_regular_file() {
                 let position = transfer_io::Position::capture(
@@ -3039,7 +3007,7 @@ impl FileCopy {
             let written = written as u64;
             let from = from + written;
             let to = to.map(|p| p + written);
-            if self.from?.is_none() && !stage.source_committed {
+            if self.from.is_none() && !stage.source_committed {
                 if let Some(position) = &self.source_position {
                     if written != 0 && !position.try_record(from) {
                         return self.io.wait_position(v, position.position());
@@ -3049,7 +3017,7 @@ impl FileCopy {
                 }
                 stage.source_committed = true;
             }
-            if self.to?.is_none() && !stage.output_committed {
+            if self.to.is_none() && !stage.output_committed {
                 if let Some(position) = &self.output_position {
                     if written != 0 {
                         position.record(
@@ -3092,7 +3060,7 @@ impl FileCopy {
     }
 }
 impl Vfs {
-    pub(super) fn transfer_work(&mut self, work: FileWork) -> Result<FileValue> {
+    pub fn transfer_work(&mut self, work: FileWork) -> Result<FileValue> {
         if self.query.is_none() {
             return host_sync::Wait::default().file(self, work.run());
         }
@@ -3105,15 +3073,29 @@ impl Vfs {
             }
         }
     }
+    /// The output establishes a private table. Both roles refer to the
+    /// accepted descriptions even if the guest has reused either number.
+    pub fn with_transfer_pair<T>(
+        &mut self,
+        input: &DescriptorControl,
+        output: &DescriptorControl,
+        operation: impl FnOnce(&mut Vfs, [u32; 2]) -> T,
+    ) -> T {
+        self.with_uring_fd(&RetainedFd(output.0.clone()), |v, out| {
+            v.with_file_peer(RetainedFd(input.0.clone()), |v, src| {
+                operation(v, [src, out])
+            })
+        })
+    }
     fn with_file_peer<T>(
         &mut self,
-        input: &FileTarget,
+        input: RetainedFd,
         operation: impl FnOnce(&mut Vfs, u32) -> T,
     ) -> T {
         struct Restore<'a> {
             v: &'a mut Vfs,
             old: Option<Descriptor>,
-            peer: Option<(u32, SharedFd)>,
+            peer: Option<(u32, RetainedFd)>,
         }
         impl Drop for Restore<'_> {
             fn drop(&mut self) {
@@ -3126,17 +3108,11 @@ impl Vfs {
                 }
             }
         }
-        let old = self.fds.insert(
-            MAX_FDS,
-            Descriptor {
-                open: OpenHandle::Shared(input.0.open.clone()),
-                cloexec: false.into(),
-            },
-        );
+        let old = self.fds.insert(MAX_FDS, input.0.clone());
         let peer = self
             .query
             .as_mut()
-            .and_then(|q| q.peer.replace((MAX_FDS, input.0.clone())));
+            .and_then(|q| q.peer.replace((MAX_FDS, input)));
         let guard = Restore { v: self, old, peer };
         operation(guard.v, MAX_FDS)
     }

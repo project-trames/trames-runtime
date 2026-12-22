@@ -135,6 +135,22 @@ impl FileCopyout {
             continue_errors: false,
             resources: Default::default(),
         };
+        if let FileOutput::Sendfile { address, original } = *output {
+            let (outcome, position) = match result {
+                Ok(trames_vfs::FileValue::Transfer { count, from, .. }) => (Ok(count), from),
+                Err(e) => (Err(e), original),
+                _ => unreachable!("sendfile result"),
+            };
+            copy.outcome = outcome;
+            copy.parts.push_back(Part {
+                address,
+                bytes: Bytes::Word(position.to_le_bytes()),
+                range: 0..8,
+                copied: 0,
+                scalar: true,
+            });
+            return copy;
+        }
         let value = match result {
             Ok(value) => value,
             Err(error) => {

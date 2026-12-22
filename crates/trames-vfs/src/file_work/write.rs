@@ -804,8 +804,8 @@ mod tests {
             let source = target(&v, input);
             let dest = target(&v, output);
             let transfer = Box::new(FileCopy::new(
-                Ok(explicit.then_some(0)),
-                Ok(explicit.then_some(0)),
+                explicit.then_some(0),
+                explicit.then_some(0),
                 4,
                 true,
             ));
@@ -858,7 +858,7 @@ mod tests {
         let output = v.open_at(AT_FDCWD, b"/original", 2, 0).unwrap();
         let source = target(&v, input);
         let dest = target(&v, output);
-        let transfer = Box::new(FileCopy::new(Ok(None), Ok(None), 4, true));
+        let transfer = Box::new(FileCopy::new(None, None, 4, true));
         let FileOutcome::Waiting(work) = FileWork::run_owned(
             &mut v,
             dest.clone(),
@@ -889,8 +889,8 @@ mod tests {
             let transfer = Box::new(StreamTransfer::new(
                 source,
                 dest.0.clone(),
-                Ok(None),
-                Ok(None),
+                None,
+                None,
                 4,
                 true,
                 0,
@@ -949,7 +949,7 @@ mod tests {
         let fd = v.open_at(AT_FDCWD, b"/self", 2, 0).unwrap();
         v.seek(fd, 3, 0).unwrap();
         let original = target(&v, fd);
-        let transfer = Box::new(FileCopy::new(Ok(Some(0)), Ok(None), 9, false));
+        let transfer = Box::new(FileCopy::new(Some(0), None, 9, false));
         assert_eq!(
             transfer_count(FileWork::run_owned(
                 &mut v,

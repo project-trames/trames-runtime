@@ -23,7 +23,7 @@ pub(super) struct Authority {
     pub(super) metadata_entry: RefCell<Option<Box<ResolvedEntry>>>,
     pub(super) resource_metadata: RefCell<Option<Box<MetadataTarget>>>,
     pub(super) retained: Option<(u32, RetainedFd)>,
-    pub(super) peer: Option<(u32, SharedFd)>,
+    pub(super) peer: Option<(u32, RetainedFd)>,
     pub(super) accepted: Option<BTreeMap<u32, Option<Result<SharedFd>>>>,
     // A retained io_uring context owns the complete original resource graph.
     // This selects that graph, not a second permission or memory policy.
@@ -139,18 +139,13 @@ impl Authority {
         Err(Errno(95)) // internal only; PathQueries returns None, not this errno
     }
     pub(super) fn descriptor(&self, fd: u32) -> Result<Descriptor> {
-        if let Some((alias, file)) = &self.retained {
-            if *alias == fd {
-                return Ok(Descriptor { ..file.0.clone() });
-            }
-        }
-        if let Some((alias, file)) = &self.peer {
-            if *alias == fd {
-                return Ok(Descriptor {
-                    open: OpenHandle::Shared(file.open.clone()),
-                    cloexec: false.into(),
-                });
-            }
+        if let Some((_, file)) = self
+            .retained
+            .iter()
+            .chain(&self.peer)
+            .find(|(alias, _)| *alias == fd)
+        {
+            return Ok(file.0.clone());
         }
         if self.original {
             return self.files.observation_descriptor(fd);

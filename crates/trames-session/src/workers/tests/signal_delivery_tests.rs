@@ -144,6 +144,75 @@ fn selected(
 }
 
 #[test]
+fn interrupted_sendfile_finishes_offset_before_deciding_signal_restart() {
+    for (fail, cancel) in [(false, false), (true, false), (false, true)] {
+        let snapshot = syscall_snapshot();
+        let mut memory = memory();
+        memory.write_array(0x2000, 1u64.to_le_bytes()).unwrap();
+        let mut v = trames_vfs::Vfs::default();
+        let src = v.memfd_create(b"source", 0).unwrap();
+        v.write(src, b"old").unwrap();
+        let [read, write] = v.pipe(0).unwrap();
+        v.write(write, &vec![0; 65536]).unwrap();
+        let direct = trames_linux::DirectSyscalls::default()
+            .with_membership(v.shared_files())
+            .with_paths(v.path_queries());
+        let args = [write as u64, src as u64, 0x2000, 2, 0, 0];
+        let wake: Arc<dyn trames_shared::IoWake> = Arc::new(ControlWake);
+        let Some(trames_linux::IoAttempt::Blocked(wait)) =
+            direct.start_file_call(71, args, &mut memory, 1, &Arc::downgrade(&wake))
+        else {
+            panic!("full destination")
+        };
+        let delivery = Delivery::new(
+            35,
+            selected(&snapshot, 17),
+            Action {
+                handler: 0x20000,
+                flags: 0x1000_0000,
+                ..Default::default()
+            },
+            None,
+            Some(crate::run_queue::IoCall::from(wait)),
+        );
+        let page = Deferred::install(&mut memory, 0x2000);
+        assert!(page.probe.set((Arc::downgrade(&delivery), cancel)).is_ok());
+        let signal = trames_shared::IoSignal::new(1, Arc::downgrade(&wake));
+        delivery.bind(&signal);
+        assert!(delivery.progress(&mut memory).is_none());
+        assert!(!delivery.ready());
+        v.read(read, 65536).unwrap();
+        if fail {
+            memory.unmap(0x2000, PAGE_SIZE).unwrap();
+        }
+        page.wait.finish();
+        if cancel {
+            assert!(delivery.progress(&mut memory).is_none());
+            assert_eq!(memory.read_u64(0x2000), Ok(0));
+        } else {
+            assert!(signal.ready());
+            let delivered = delivery.progress(&mut memory).unwrap();
+            assert_eq!(delivered.info.status, 17);
+            let result = delivered.completion.unwrap();
+            assert_eq!(
+                result.result,
+                Err(trames_vfs::Errno(if fail { 14 } else { 4 }))
+            );
+            assert_eq!(
+                result.restart_args(|| unreachable!()),
+                (!fail).then_some(args)
+            );
+            if !fail {
+                assert_eq!(memory.read_u64(0x2000), Ok(1));
+            }
+        }
+        assert!(delivery.progress(&mut memory).is_none());
+        v.close(write).unwrap();
+        assert!(v.read(read, 2).unwrap().is_empty());
+    }
+}
+
+#[test]
 fn interrupted_sleep_retains_its_signal_and_original_remaining_time_through_a_copy_wait() {
     let snapshot = syscall_snapshot();
     let mut memory = memory();
