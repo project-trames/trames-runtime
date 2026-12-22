@@ -10,14 +10,16 @@ use trames_net::{
 use trames_vfs::{NetworkMode, Vfs};
 
 const SPLIT_V1: u64 = 0x54524d534e455431;
-static READY: trames_shared::Published<Arc<LinkSignal>> = trames_shared::Published::new();
+static READY: trames_shared::Published<alloc::sync::Weak<trames_net::virtio::Completions>> =
+    trames_shared::Published::new();
 
 pub(crate) fn enabled() -> bool {
     word(19) == SPLIT_V1
 }
 pub(crate) fn interrupt() {
-    if let Some(signal) = READY.get() {
-        signal.wake();
+    if let Some(events) = READY.get().and_then(alloc::sync::Weak::upgrade) {
+        // SAFETY: the NIC's reserved window outlives all CPU interrupts.
+        unsafe { events.interrupt() };
     }
 }
 pub(super) fn configure(vfs: &mut Vfs) -> Result<(), Box<dyn core::error::Error>> {
@@ -42,10 +44,6 @@ pub(super) fn configure(vfs: &mut Vfs) -> Result<(), Box<dyn core::error::Error>
         return Err("invalid network grant".into());
     }
     let base = (DIRECT + offset) as usize;
-    let signal = Arc::new(LinkSignal::default());
-    READY
-        .set(signal.clone())
-        .map_err(|_| "duplicate network device")?;
     // SAFETY: the monitor allocated the aligned window between the
     // immutable launch prefix and the arena, exclusively for this NIC.
     // The board detaches its DMA backend before releasing the mapping.
@@ -54,11 +52,15 @@ pub(super) fn configure(vfs: &mut Vfs) -> Result<(), Box<dyn core::error::Error>
             base,
             physical(base as *mut u8),
             layout,
-            signal,
+            Arc::new(LinkSignal::default()),
             time::notify_net,
         )
     }
     .ok_or("invalid NIC alignment")?;
+    let events = nic.completions();
+    READY.set(events).map_err(|_| "duplicate network device")?;
+    // Cover a completion between publishing RX descriptors and registering.
+    interrupt();
     let fabric = Fabric::new().map_err(|e| trames_vfs::Errno(e.0))?;
     // The caller grants a two-way Ethernet segment. Ingress and egress
     // policies belong to the supplied attachment, not an outbound NAT.

@@ -442,6 +442,7 @@ impl RingOps for Ring {
 /// Send capability owned by one task's frozen syscall snapshot.
 #[derive(Default)]
 pub struct UringSnapshot {
+    suspension: WaitSlot,
     #[cfg(test)]
     rings: BTreeMap<u32, Arc<Ring>>,
     // Only excluded owner controls are frozen. Shared slots resolve live at
@@ -1006,8 +1007,8 @@ impl UringSnapshot {
             return Some(IoAttempt::Checkpoint);
         }
         let signal = IoSignal::new(pid, target.clone());
-        self.resume(
-            PendingIo {
+        self.try_armed(
+            Parked {
                 process_vm: None,
                 binder: None,
                 aio: None,
@@ -1047,6 +1048,9 @@ impl UringSnapshot {
         .into()
     }
     pub(super) fn resume(&self, pending: PendingIo, memory: &mut impl CpuMemory) -> IoAttempt {
+        self.try_armed(self.suspension.resume(pending), memory)
+    }
+    pub(super) fn try_armed(&self, pending: Parked, memory: &mut impl CpuMemory) -> IoAttempt {
         let control = pending
             .uring
             .as_ref()
@@ -1057,7 +1061,7 @@ impl UringSnapshot {
         let attempt = self.resume_inner(pending, memory);
         enter::finish_attempt(&control, attempt)
     }
-    fn resume_inner(&self, mut pending: PendingIo, memory: &mut impl CpuMemory) -> IoAttempt {
+    fn resume_inner(&self, mut pending: Parked, memory: &mut impl CpuMemory) -> IoAttempt {
         pending.signal.reset();
         let wait = pending.uring.as_mut().unwrap();
         let before = wait.ring.request_deadline(wait.owner, wait.task);
@@ -1136,7 +1140,7 @@ impl UringSnapshot {
         if checkpoint {
             return IoAttempt::Checkpoint;
         }
-        IoAttempt::Blocked(pending)
+        self.suspension.park(pending)
     }
 }
 /// One original enter receipt. Logical completion releases its ring/task
@@ -1180,7 +1184,7 @@ impl UringEnter {
         self.original.finish(Err(Errno(4)), false).ok();
     }
 }
-impl PendingIo {
+impl Parked {
     pub fn uring_enter(&self) -> Option<UringEnter> {
         let wait = self.uring.as_ref()?;
         let original = if let Some(control) = wait.control.get() {

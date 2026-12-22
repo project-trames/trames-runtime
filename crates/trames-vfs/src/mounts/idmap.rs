@@ -137,11 +137,22 @@ impl Vfs {
     }
     #[inline]
     pub(crate) fn open_ids<'a>(&'a self, mount: Option<&'a OpenMount>) -> Ids<'a> {
+        self.file_access().open_ids(mount)
+    }
+}
+impl<'fs> DataAccess<'fs> {
+    #[inline]
+    pub(crate) fn open_ids<'a>(&self, mount: Option<&'a OpenMount>) -> Ids<'a>
+    where
+        'fs: 'a,
+    {
         mount.map_or_else(
             || Ids::plain(&self.fs.owner),
             |m| Ids::from_mount(&m.identity),
         )
     }
+}
+impl Vfs {
     #[inline]
     pub(crate) fn allowed_on(&self, node: &Node, bits: u32, path: &ResolvedPath) -> bool {
         self.credentials.allows_mapped(node, bits, path.ids(self))

@@ -14,6 +14,17 @@ pub enum AtomicOp {
     Swap(u128),
 }
 impl AtomicOp {
+    /// # Safety
+    /// A live user PTE pins the aligned writable RAM at pointer through
+    /// this operation. Use only native widths: 1/2/4/8, plus ARM64 pairs.
+    /// The caller owns publication of the corresponding hardware dirty bit.
+    #[cfg(all(
+        target_os = "none",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    pub unsafe fn on_pinned_ram(self, pointer: *mut u8, len: usize) -> (u128, bool) {
+        unsafe { hardware::update(pointer, len, self) }
+    }
     #[inline(always)]
     pub(crate) fn apply(self, old: u128, len: usize) -> (u128, bool) {
         let bits = len * 8;

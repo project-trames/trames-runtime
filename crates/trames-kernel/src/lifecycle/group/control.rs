@@ -35,6 +35,19 @@ impl<T, I> Targets<T, I> {
     }
 }
 impl<T: Accounting, W, I: Clone> TaskGroup<T, W, I> {
+    /// A new CPU clock deadline affects currently executing members only.
+    /// An executor binding after this snapshot sees the published deadline.
+    pub(crate) fn accounting_targets(&self, caller: Option<&T>) -> Batch<I> {
+        let mut targets = Batch::Empty;
+        for m in self.members.values() {
+            if let Some(target) = &m.interrupt {
+                if !caller.is_some_and(|t| core::ptr::eq(t, m.task.as_ptr())) {
+                    targets.append(target.clone());
+                }
+            }
+        }
+        targets
+    }
     /// One traversal. A retiring member may still have a bound executor.
     pub fn targets(&self) -> Targets<T, I> {
         let mut targets = Targets {

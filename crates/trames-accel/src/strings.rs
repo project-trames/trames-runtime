@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Complete string requests; original backing fallback before any writes.
-use crate::native::{Error, Registry, Return};
+use crate::native::{Error, Metrics, Return};
 pub(crate) mod search;
 #[cfg(test)]
 const MAX_BYTES: usize = 1024 * 1024;
@@ -8,13 +8,13 @@ const MAX_BYTES: usize = 1024 * 1024;
 use trames_memory::Memory;
 use trames_memory::{NativeMemory, PAGE_SIZE};
 pub(crate) fn execute(
-    registry: &mut Registry,
+    metrics: &mut Metrics,
     memory: &mut impl NativeMemory,
     function: u64,
     a: [u64; 3],
 ) -> Result<Return, Error> {
     if matches!(function, 18 | 19) {
-        return concatenate(registry, memory, function == 19, a);
+        return concatenate(metrics, memory, function == 19, a);
     }
     let [dst, src, length] = a;
     let fallback = || {
@@ -30,7 +30,7 @@ pub(crate) fn execute(
         })
     };
     if matches!(function, 29 | 30) {
-        return bounded_copy(registry, memory, function == 30, a);
+        return bounded_copy(metrics, memory, function == 30, a);
     }
     let copy = function >= 14;
     let bounded = function >= 16;
@@ -54,7 +54,7 @@ pub(crate) fn execute(
                 (nul, found)
             })
         }?;
-        registry.record_read(count, direct);
+        metrics.record_read(count, direct);
         if let Some(index) = found {
             last = Some(offset + index);
             if function != 12 {
@@ -90,9 +90,9 @@ pub(crate) fn execute(
     else {
         return fallback();
     };
-    registry.record_transfer(transfer);
+    metrics.record_transfer(transfer);
     if total > copied {
-        registry.record_transfer(memory.fill_with(
+        metrics.record_transfer(memory.fill_with(
             dst.wrapping_add(copied as u64),
             total - copied,
             |bytes| trames_native::fill(bytes, 0),
@@ -106,7 +106,7 @@ pub(crate) fn execute(
 }
 /// Concatenation preflights both scans and the entire output before effects.
 fn concatenate(
-    registry: &mut Registry,
+    metrics: &mut Metrics,
     memory: &mut impl NativeMemory,
     bounded: bool,
     [dst, src, length]: [u64; 3],
@@ -123,7 +123,7 @@ fn concatenate(
             let at = (address & 0x00ff_ffff_ffff_ffff) + offset as u64;
             let count = (limit - offset).min((PAGE_SIZE - at % PAGE_SIZE) as usize);
             let (nul, direct) = memory.with_read_chunk(at, count, trames_native::first_zero)?;
-            registry.record_read(count, direct);
+            metrics.record_read(count, direct);
             if let Some(index) = nul {
                 return Ok((offset + index, true));
             }
@@ -144,8 +144,8 @@ fn concatenate(
     else {
         return fallback();
     };
-    registry.record_transfer(transfer);
-    registry.record_transfer(
+    metrics.record_transfer(transfer);
+    metrics.record_transfer(
         memory.fill_with(output.wrapping_add(copied as u64), 1, |bytes| bytes.fill(0))?,
     );
     Ok(Return {
@@ -155,7 +155,7 @@ fn concatenate(
 }
 
 fn bounded_copy(
-    registry: &mut Registry,
+    metrics: &mut Metrics,
     memory: &mut impl NativeMemory,
     append: bool,
     [dst, src, n]: [u64; 3],
@@ -173,7 +173,7 @@ fn bounded_copy(
             let count = (bound - offset)
                 .min((PAGE_SIZE - (at & 0x00ff_ffff_ffff_ffff) % PAGE_SIZE) as usize);
             let (nul, direct) = memory.with_read_chunk(at, count, trames_native::first_zero)?;
-            registry.record_read(count, direct);
+            metrics.record_read(count, direct);
             if let Some(i) = nul {
                 return Ok(offset + i);
             }
@@ -197,8 +197,8 @@ fn bounded_copy(
         else {
             return fallback();
         };
-        registry.record_transfer(transfer);
-        registry.record_transfer(
+        metrics.record_transfer(transfer);
+        metrics.record_transfer(
             memory.fill_with(output.wrapping_add(copied as u64), 1, |b| {
                 trames_native::fill(b, 0)
             })?,
@@ -222,7 +222,7 @@ mod tests {
     #[test]
     fn concat_handles_page_splits_bounds_zero_guard_cow_and_no_partial_fallback() {
         let mut m = memory();
-        let mut r = Registry::default();
+        let mut r = Metrics::default();
         m.write(0x1ffe, b"ab\0").unwrap();
         m.write(0x3ffe, b"cde\0").unwrap();
         let parent = m.clone();
@@ -263,7 +263,7 @@ mod tests {
     #[test]
     fn searches_stop_at_nul_before_guard_and_preserve_unsigned_matches_and_tags() {
         let mut m = memory();
-        let mut r = Registry::default();
+        let mut r = Metrics::default();
         m.write(0x4ffc, &[255, b'x', 255, 0]).unwrap();
         let s = 0xab00_0000_0000_4ffc;
         for (function, c, expected) in [
@@ -287,7 +287,7 @@ mod tests {
     #[test]
     fn copies_preflight_whole_output_cow_padding_truncation_shared_and_writeonly() {
         let mut m = memory();
-        let mut r = Registry::default();
+        let mut r = Metrics::default();
         m.write(0x2ffe, b"abc\0").unwrap();
         m.write(0x4ffe, &[17; 2]).unwrap();
         assert!(execute(&mut r, &mut m, 14, [0x4ffe, 0x2ffe, 0]).is_err());

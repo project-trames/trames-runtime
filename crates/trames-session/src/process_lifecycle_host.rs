@@ -456,7 +456,10 @@ mod tests {
             k.cpu_count = cpus;
             k.per_cpu.resize(cpus, Duration::ZERO);
             k.processes.get_mut(&1).unwrap().state =
-                State::Sleep(Instant::now() + Duration::from_secs(30), 0);
+                State::Waiting(crate::run_queue::WaitState::Sleep {
+                    deadline: Instant::now() + Duration::from_secs(30),
+                    remaining: 0,
+                });
             let mut host = Host {
                 output,
                 process: process.clone(),

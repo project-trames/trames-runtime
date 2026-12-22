@@ -71,7 +71,10 @@ fn software_anonymous_edits_keep_concurrent_cohorts_without_mapping_checkpoints(
             assert_eq!(k.service_requests, 0);
             for (id, p) in k.processes.iter() {
                 assert_eq!(p.cpu.x(19), 0, "pid={id} number={number}");
-                assert!(matches!(p.state, State::Futex { .. }));
+                assert!(matches!(
+                    p.state,
+                    State::Waiting(crate::run_queue::WaitState::Futex { .. })
+                ));
                 let address = BASE + id as u64 * SPAN;
                 match number {
                     215 => assert_eq!(
@@ -189,7 +192,10 @@ fn memory_observations_keep_shared_mm_cohorts_without_mapping_checkpoints() {
             for (id, p) in k.processes.iter() {
                 assert_eq!(p.cpu.x(19), expected, "pid={id} number={number}");
                 assert!(
-                    matches!(p.state, State::Futex { .. }),
+                    matches!(
+                        p.state,
+                        State::Waiting(crate::run_queue::WaitState::Futex { .. })
+                    ),
                     "pid={id} number={number} must reach its infinite wait"
                 );
                 assert_eq!(

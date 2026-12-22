@@ -52,7 +52,7 @@ fn errno(error: TransferError) -> Errno {
     })
 }
 
-fn subscribe_page(pending: &mut PendingIo) -> bool {
+fn subscribe_page(pending: &mut Parked) -> bool {
     let Some(wait) = pending.process_vm.as_ref().and_then(|copy| copy.page()) else {
         return false;
     };
@@ -62,7 +62,7 @@ fn subscribe_page(pending: &mut PendingIo) -> bool {
     }
     true
 }
-impl PendingIo {
+impl Parked {
     pub fn process_transfer(&self) -> bool {
         self.process_vm.is_some()
     }
@@ -105,7 +105,7 @@ impl DirectSyscalls {
             Break(result) => return IoAttempt::Complete(result),
             Continue(copy) => copy,
         };
-        let mut pending = PendingIo {
+        let mut pending = Parked {
             process_vm: Some(Box::new(copy)),
             number,
             args,
@@ -134,27 +134,27 @@ impl DirectSyscalls {
             fifo_open: None,
         };
         if subscribe_page(&mut pending) {
-            return IoAttempt::Blocked(pending);
+            return self.park(pending);
         }
         self.resume_process_vm(pending, memory)
     }
     pub(super) fn resume_process_vm(
         &self,
-        mut pending: PendingIo,
+        mut pending: Parked,
         memory: &mut impl CpuMemory,
     ) -> IoAttempt {
         pending.signal.reset();
         let copy = pending.process_vm.as_mut().unwrap();
         if let Some(wait) = copy.page() {
             if !wait.ready() {
-                return IoAttempt::Blocked(pending);
+                return self.park(pending);
             }
             pending._subscriptions.clear();
         }
         match copy.resume(&mut Caller(memory), &mut Temporary, &pending.signal) {
             Continue(()) => {
                 subscribe_page(&mut pending);
-                IoAttempt::Blocked(pending)
+                self.park(pending)
             }
             Break(result) => IoAttempt::Complete(result),
         }

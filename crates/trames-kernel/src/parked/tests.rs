@@ -42,6 +42,7 @@ fn withdrawal_uses_registration_even_after_interest_changes() {
             device: true,
             compiling: true,
         });
+        queue.register(id);
         queue.insert(id, job);
         queue[&id].current.set(Interest::default());
     }
@@ -62,6 +63,7 @@ fn withdrawal_uses_registration_even_after_interest_changes() {
 fn only_due_records_are_rechecked_and_rearmed() {
     let mut queue = Parked::default();
     for id in 1..=1024 {
+        queue.register(id);
         queue.insert(id, Job::at(id as u64));
     }
     queue[&1].when.set(Some(9));
@@ -81,7 +83,9 @@ fn only_due_records_are_rechecked_and_rearmed() {
 #[test]
 fn reproject_after_clock_change_and_replace_original_number() {
     let mut queue = Parked::default();
+    queue.register(6);
     queue.insert(6, Job::at(9));
+    queue.register(7);
     queue.insert(7, Job::at(12));
     queue[&7].when.set(Some(2));
     queue.reindex_deadlines();
@@ -105,6 +109,7 @@ fn partial_extraction_never_rearms_untouched_records() {
             device: true,
             compiling: true,
         });
+        queue.register(id);
         queue.insert(id, job);
     }
     for job in queue.values() {
@@ -143,6 +148,7 @@ fn bulk_transfer_preserves_original_interests_and_already_issued_expiries() {
             device: true,
             compiling: true,
         });
+        queue.register(id);
         queue.insert(id, job);
     }
     assert_eq!(queue.expired(1), vec![1]);
@@ -182,6 +188,7 @@ fn resource_deadlines_preserve_ownership_until_the_operation_finishes() {
 fn recheck_observes_provider_time_without_extending_the_scan() {
     let mut queue = Parked::default();
     for (id, at) in [(1, 5), (2, 5), (3, 5), (4, 6)] {
+        queue.register(id);
         queue.insert(id, Job::at(at));
     }
     queue[&1].when.set(Some(6)); // provider reports ready as of its query
@@ -223,4 +230,42 @@ fn subscribed_review_preserves_wakes_during_the_provider_query() {
     let ready = Review::<u64>::sample(|| true, || panic!());
     assert!(ready.runnable(|| panic!()));
     assert_eq!(ready.deadline(), None);
+}
+
+#[test]
+fn reusing_a_task_slot_cannot_reallocate_or_resurrect_deadlines() {
+    let mut queue = Parked::<Job>::default();
+    for pid in 1..=257 {
+        queue.register(pid);
+    }
+    let storage = queue.index.deadlines.as_ptr();
+    for turn in 0..3u32 {
+        for id in 1..=257u32 {
+            if (id + turn) % 2 == 0 {
+                assert!(queue.insert_directed(id, Job::default()).is_ok());
+            } else {
+                assert!(queue
+                    .insert(id, Job::at(((id * 67 + turn) % 257).into()))
+                    .is_none());
+            }
+        }
+        let mut expected = alloc::collections::BTreeSet::new();
+        for pid in 1..=257 {
+            if pid % 3 == 0 {
+                queue.remove(&pid).unwrap();
+            } else if let Some(when) = queue[&pid].when.get() {
+                expected.insert((when, pid));
+            }
+        }
+        assert_eq!(
+            queue.expired(300),
+            expected.into_iter().map(|(_, id)| id).collect::<Vec<_>>()
+        );
+        queue.transfer_if(|_| true, |_| {});
+        assert_eq!(queue.index.deadlines.as_ptr(), storage);
+        assert!(queue.is_empty());
+    }
+    queue.retire(1);
+    queue.register(1);
+    assert!(queue.get(&1).is_none() && queue.next_deadline().is_none());
 }

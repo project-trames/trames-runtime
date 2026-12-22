@@ -115,7 +115,7 @@ impl<C: Cpu> Kernel<C> {
             .as_ref()
             .is_some_and(|task| !self.processes.directory().contains_original(pid, task))
         {
-            self.account_worker_stats(done.take_stats());
+            self.account_worker_stats(core::mem::take(&mut done.stats));
             return Ok(());
         }
         self.restore_worker_return(done);
@@ -301,7 +301,7 @@ impl<C: Cpu> Kernel<C> {
                 _ => unreachable!("accepted AIO exit owns no structural import"),
             }
         }
-        if let State::Futex { wait, .. } = &p.state {
+        if let State::Waiting(crate::run_queue::WaitState::Futex { wait, .. }) = &p.state {
             wait.cancel();
         }
         let Some(last) = task.try_exit(pid, status) else {
@@ -644,11 +644,14 @@ mod tests {
                     assert_eq!(peer.linux.clear_tid_address(), 0x1300);
                     peer.memory.write_array(0x1300, 4u32.to_le_bytes()).unwrap();
                     if mode == 3 {
-                        peer.state = State::Sleep(Instant::now() + Duration::from_secs(3600), 0);
+                        peer.state = State::Waiting(crate::run_queue::WaitState::Sleep {
+                            deadline: Instant::now() + Duration::from_secs(3600),
+                            remaining: 0,
+                        });
                     }
                     if matches!(mode, 4 | 7) {
                         peer.linux.trace = true;
-                        peer.state = State::Suspend(0);
+                        peer.suspend_for_test();
                     }
                     if mode == 6 {
                         peer.linux.trace = true;
@@ -668,7 +671,12 @@ mod tests {
                 // original task's completion, never a reason to join peers.
                 child.linux.vfs.epoll_create(0).unwrap();
                 k.processes.insert(2, child);
-                root.state = State::Blocked(260, [2, 0x1200, 0, 0, 0, 0]);
+                root.state = State::Waiting(crate::run_queue::WaitState::Child(
+                    crate::run_queue::ChildWait::new(
+                        trames_kernel::children::Wait::prepare(1, 260, [2, 0x1200, 0, 0, 0, 0])
+                            .unwrap(),
+                    ),
+                ));
                 root.cpu.set_pc(0x4000);
                 let task = root.signals.io.clone();
                 k.processes.insert(1, root);

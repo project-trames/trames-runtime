@@ -630,6 +630,17 @@ impl CpuMemory for TaskMemory {
         if !at.is_multiple_of(len as u64) {
             return Err(MemoryError::Alignment(address));
         }
+        #[cfg(target_os = "none")]
+        if let Some(state) = self
+            .mm()
+            .state
+            .as_ref()
+            .filter(|_| !self.mm().userfaults_active())
+        {
+            if let Some(old) = state.atomic_current(&self.guest_fault(), at, len, operation)? {
+                return Ok(old);
+            }
+        }
         let root = self.root(at)?;
         let p = self.writable(&root, at)?;
         if !p.permissions.read {

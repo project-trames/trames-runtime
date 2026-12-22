@@ -404,6 +404,18 @@ pub trait ExecutionState: core::any::Any + Send + Sync {
     fn write_current(&self, _: &HardwareFault<'_>, _: u64, _: &[u8]) -> Result<bool, MemoryError> {
         Ok(false)
     }
+    /// Single-copy update on an active, writable hardware translation.
+    /// None means no operation was performed (remote or unsupported width).
+    #[cfg(target_os = "none")]
+    fn atomic_current(
+        &self,
+        _: &HardwareFault<'_>,
+        _: u64,
+        _: usize,
+        _: AtomicOp,
+    ) -> Result<Option<u128>, MemoryError> {
+        Ok(None)
+    }
     fn invalidate_instructions(&self);
     /// At an mm join all hardware actors are stopped. Report dirty virtual
     /// pages for backends using HardwareWrites::with_dirty_tracking. They

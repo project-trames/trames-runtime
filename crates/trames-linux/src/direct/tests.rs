@@ -1840,6 +1840,54 @@ fn parked_byte_retry_reads_live_nonblock_but_poll_ignores_status_flags() {
     );
     drop(pending(direct.resume(wait, &mut m)));
 }
+#[test]
+fn true_wait_reuses_storage_without_reusing_the_previous_edge() {
+    let mut fs = Vfs::default();
+    let [r, w] = fs.pipe(0).unwrap();
+    let direct = DirectSyscalls::new(fs.direct_descriptors());
+    let target: Arc<dyn IoWake> = Arc::new(Target);
+    let mut m = memory();
+    let start = |memory: &mut Memory| {
+        direct
+            .start(
+                63,
+                [r as u64, 0x1000, 1, 0, 0, 0],
+                memory,
+                1,
+                &Arc::downgrade(&target),
+                None,
+            )
+            .unwrap()
+    };
+    fs.write(w, b"a").unwrap();
+    assert_eq!(complete(start(&mut m)), Ok(1));
+    let first = pending(start(&mut m));
+    let address = core::ptr::from_ref(&*first);
+    let prior = first.signal.clone();
+    let first = pending(direct.resume(first, &mut m));
+    assert_eq!(core::ptr::from_ref(&*first), address);
+    fs.write(w, b"b").unwrap();
+    assert_eq!(complete(direct.resume(first, &mut m)), Ok(1));
+    let second = pending(start(&mut m));
+    let migrated = DirectSyscalls::new(fs.direct_descriptors());
+    let old_signal = second.signal.clone();
+    let mut call = DetachedIo::from(second).into_source(&migrated);
+    let second = pending(
+        migrated
+            .rearm(&mut call, &mut m, 1, &Arc::downgrade(&target))
+            .unwrap(),
+    );
+    assert_eq!(core::ptr::from_ref(&*second), address);
+    old_signal.notify();
+    assert!(!Arc::ptr_eq(&prior, &second.signal));
+    prior.notify();
+    assert!(!second.signal.ready());
+    fs.write(w, b"c").unwrap();
+    assert!(second.signal.ready());
+    assert_eq!(complete(migrated.resume(second, &mut m)), Ok(1));
+    assert_eq!(m.read_array::<1>(0x1000).unwrap(), *b"c");
+}
+
 fn pending(attempt: IoAttempt) -> PendingIo {
     match attempt {
         IoAttempt::Blocked(pending) => pending,

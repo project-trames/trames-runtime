@@ -869,11 +869,8 @@ mod tests {
                 1,
                 "the accepted sync did not repeat its finished page"
             );
-            let descriptor = Descriptor {
-                open: OpenHandle::Shared(original.open.clone()),
-                cloexec: false.into(),
-            };
-            v.sync_description(&descriptor, false).unwrap();
+            v.sync_description(&OpenHandle::Shared(original.open.clone()), false)
+                .unwrap();
             assert_eq!(file.read_at(0, 1).unwrap(), [7]);
             assert!(!pages[0].dirty.load(Ordering::Relaxed));
         }

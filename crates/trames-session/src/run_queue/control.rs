@@ -4,24 +4,24 @@ use super::{IoCall, WaitState};
 use trames_kernel::signal::{Boundary, DeviceWait};
 use trames_linux::{FilePending, PendingIo};
 
-/// Armed and unbound are mutually exclusive. The closed-session form
-/// boxes only a cross-mm transfer; ordinary completions allocate nothing.
+/// Only one accepted request can occupy a task. Suspending or closing an
+/// epoch moves the original registration, including a live cross-mm transfer.
 #[derive(Default)]
-#[allow(
-    clippy::large_enum_variant,
-    reason = "the boxed job owns its retry state inline to avoid allocating on each I/O retry"
-)]
-pub(crate) enum Io<W = PendingIo> {
+pub(crate) enum Io {
     #[default]
     Idle,
-    Armed(W),
-    Retry(IoCall),
+    Armed(PendingIo),
+    Retry(trames_linux::DetachedIo),
 }
-impl<W> Io<W> {
+const _: () = assert!(core::mem::size_of::<Io>() <= 2 * core::mem::size_of::<usize>());
+impl Io {
+    pub fn detached(call: impl Into<trames_linux::DetachedIo>) -> Self {
+        Self::Retry(call.into())
+    }
     pub fn active(&self) -> bool {
         !matches!(self, Self::Idle)
     }
-    pub fn waiting(&self) -> Option<&W> {
+    pub fn waiting(&self) -> Option<&PendingIo> {
         if let Self::Armed(wait) = self {
             Some(wait)
         } else {
@@ -37,25 +37,17 @@ impl<W> Io<W> {
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     pub fn into_retry(self) -> Option<IoCall> {
-        if let Self::Retry(call) = self {
-            Some(call)
-        } else {
-            None
-        }
-    }
-    pub fn take_retry(&mut self) -> Option<IoCall> {
         match self {
-            Self::Retry(_) => {
-                let Self::Retry(call) = core::mem::take(self) else {
-                    unreachable!()
-                };
-                Some(call)
-            }
+            Self::Retry(call) => Some(call.into_call()),
             _ => None,
         }
     }
-}
-impl Io {
+    pub fn take_retry(&mut self) -> Option<IoCall> {
+        if !matches!(self, Self::Retry(_)) {
+            return None;
+        }
+        self.interrupt()
+    }
     pub fn waiting_mut(&mut self) -> Option<&mut PendingIo> {
         if let Self::Armed(wait) = self {
             Some(wait)
@@ -63,6 +55,7 @@ impl Io {
             None
         }
     }
+    #[cfg(all(test, trames_interpreter_conformance))]
     pub fn take_wait(&mut self) -> Option<PendingIo> {
         match core::mem::take(self) {
             Self::Armed(wait) => Some(wait),
@@ -82,7 +75,8 @@ impl Io {
         match core::mem::take(self) {
             Self::Idle => unreachable!("idle job has no I/O"),
             Self::Armed(wait) => (wait.number, wait.args, source.resume(wait, memory)),
-            Self::Retry(mut call) => {
+            Self::Retry(saved) => {
+                let mut call = saved.into_source(source);
                 let (number, args) = (call.number, call.args);
                 let result = source
                     .rearm(&mut call, memory, pid, target.expect("new I/O binding"))
@@ -90,16 +84,16 @@ impl Io {
                 if matches!(result, trames_linux::IoAttempt::Checkpoint)
                     && call.held.native_tcp.is_some()
                 {
-                    *self = Self::Retry(call);
+                    *self = Self::Retry(source.retain_call(call));
                 }
                 (number, args, result)
             }
         }
     }
-    pub fn close(self) -> Io<alloc::boxed::Box<PendingIo>> {
+    pub fn close(self) -> Io {
         match self {
             Self::Idle => Io::Idle,
-            Self::Armed(wait) if wait.process_transfer() => Io::Armed(alloc::boxed::Box::new(wait)),
+            Self::Armed(wait) if wait.process_transfer() => Io::Armed(wait),
             Self::Armed(wait) => Io::Retry(wait.into()),
             Self::Retry(call) => Io::Retry(call),
         }
@@ -108,7 +102,7 @@ impl Io {
         match core::mem::take(self) {
             Self::Idle => None,
             Self::Armed(wait) => Some(wait.into()),
-            Self::Retry(call) => Some(call),
+            Self::Retry(call) => Some(call.into_call()),
         }
     }
     pub fn file(&self) -> Option<&FilePending> {

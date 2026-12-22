@@ -195,7 +195,9 @@ impl Vfs {
         let files = self.shared_files();
         let input = files.query_lookup(input).ok_or(Errno(9))??;
         let output = files.query_lookup(output).ok_or(Errno(9))??;
-        match StreamTransfer::tee(input, output, count, flags)?.execute(self)? {
+        match StreamTransfer::tee(input, output, count, flags)?
+            .execute(&mut transfer_io::Session::Task(self))?
+        {
             FileValue::Transfer { count, .. } => Ok(count),
             _ => unreachable!("pipe transfer"),
         }
@@ -217,7 +219,7 @@ impl Vfs {
                 // enclosing pipe reservation, offsets and read/write cursor.
                 {
                     let target = transfer.output.filesystem_target();
-                    let command = FileCommand::Transfer(Box::new(transfer));
+                    let command = FileCommand::Transfer(transfer);
                     return match self.transfer_work(FileWork::from_vfs(self, target, command))? {
                         FileValue::Transfer { count, .. } => Ok(count as usize),
                         _ => unreachable!("retained splice result"),
@@ -274,15 +276,11 @@ impl Vfs {
     pub fn read(&mut self, fd: u32, count: usize) -> Result<Vec<u8>> {
         self.refresh_pseudo_fd(fd)?;
         let descriptor = self.descriptor(fd)?;
-        self.read_description(&descriptor, count)
+        self.read_description(&descriptor.open, count)
     }
-    pub(super) fn read_description(
-        &mut self,
-        descriptor: &Descriptor,
-        count: usize,
-    ) -> Result<Vec<u8>> {
+    pub(super) fn read_description(&mut self, file: &OpenHandle, count: usize) -> Result<Vec<u8>> {
         if self.host_resources() {
-            let target = FileTarget(SharedFd::new(descriptor.open.borrow().shared.clone()));
+            let target = FileTarget(SharedFd::new(file.borrow().shared.clone()));
             if target.regular_file() {
                 return self
                     .host_file_work(FileWork::from_vfs(
@@ -297,7 +295,7 @@ impl Vfs {
                     .ok_or(Errno(5));
             }
         }
-        let o = descriptor.open.borrow();
+        let o = file.borrow();
         if let Some(kind) = o.node.as_ref().and_then(|n| n.simple_device) {
             return o.simple_read(kind, count);
         }
@@ -397,6 +395,9 @@ impl Vfs {
                 .map(|r| r.data)
                 .map_err(|e| Errno(e.0));
         }
+        Self::read_data(&o, count)
+    }
+    pub(super) fn read_data(o: &OpenDescription, count: usize) -> Result<Vec<u8>> {
         if count == 0 {
             return Ok(Vec::new());
         }
@@ -427,19 +428,15 @@ impl Vfs {
             Content::Fifo(_) => Err(Errno(29)),
         };
         drop(n);
-        Self::complete_file_read(&o, &node, &result, true);
+        Self::complete_file_read(o, &node, &result, true);
         result
     }
     pub fn write(&mut self, fd: u32, bytes: &[u8]) -> Result<usize> {
         let descriptor = self.descriptor(fd)?;
-        self.write_description(&descriptor, bytes)
+        self.write_description(&descriptor.open, bytes)
     }
-    pub(super) fn write_description(
-        &mut self,
-        descriptor: &Descriptor,
-        bytes: &[u8],
-    ) -> Result<usize> {
-        let o = descriptor.open.borrow();
+    pub(super) fn write_description(&mut self, file: &OpenHandle, bytes: &[u8]) -> Result<usize> {
+        let o = file.borrow();
         if let Some(kind) = o.node.as_ref().and_then(|n| n.simple_device) {
             return o.simple_write(kind, bytes);
         }
@@ -496,7 +493,7 @@ impl Vfs {
                 .write_mode(bytes, o.flags.get() & O_DIRECT != 0);
         }
         drop(o);
-        self.file_write_description(descriptor, bytes, None)
+        self.file_write_description(file, bytes, None)
     }
     /// Per-task RLIMIT_FSIZE; disk quota remains a separate ENOSPC constraint.
     pub fn file_size_limit_handle(&self) -> FileSizeLimit {
@@ -534,22 +531,13 @@ impl Vfs {
     pub fn take_file_size_signal(&self) -> bool {
         self.file_size_signal.replace(false)
     }
-    pub(super) fn file_write(
-        &mut self,
-        fd: u32,
-        bytes: &[u8],
-        offset: Option<u64>,
-    ) -> Result<usize> {
-        let descriptor = self.descriptor(fd)?;
-        self.file_write_description(&descriptor, bytes, offset)
-    }
     pub(super) fn file_write_description(
         &mut self,
-        descriptor: &Descriptor,
+        file: &OpenHandle,
         bytes: &[u8],
         offset: Option<u64>,
     ) -> Result<usize> {
-        let target = FileTarget(SharedFd::new(descriptor.open.borrow().shared.clone()));
+        let target = FileTarget(SharedFd::new(file.borrow().shared.clone()));
         let command = FileCommand::Write {
             bytes: Vec::new(),
             offset,
@@ -564,8 +552,8 @@ impl Vfs {
                 _ => unreachable!("memory controller write count"),
             };
         }
-        self.file_write_description_inner::<false>(
-            descriptor,
+        self.file_access().file_write_description_inner::<false>(
+            file,
             bytes,
             offset,
             None,
@@ -576,20 +564,19 @@ impl Vfs {
     }
     pub(super) fn file_write_sync_description(
         &mut self,
-        descriptor: &Descriptor,
+        file: &OpenHandle,
         bytes: &[u8],
         offset: Option<u64>,
         data_only: bool,
     ) -> Result<usize> {
-        let ordinary = descriptor
-            .open
+        let ordinary = file
             .borrow()
             .node
             .as_ref()
             .is_some_and(|node| matches!(node.borrow().content, Content::File(_)));
         if ordinary {
-            self.file_write_description_inner::<false>(
-                descriptor,
+            self.file_access().file_write_description_inner::<false>(
+                file,
                 bytes,
                 offset,
                 Some(data_only),
@@ -598,16 +585,17 @@ impl Vfs {
                 None,
             )
         } else {
-            let count = self.file_write_description(descriptor, bytes, offset)?;
-            self.sync_description(descriptor, data_only)?;
+            let count = self.file_write_description(file, bytes, offset)?;
+            self.sync_description(file, data_only)?;
             Ok(count)
         }
     }
-
+}
+impl DataAccess<'_> {
     #[allow(clippy::too_many_arguments)] // Original write ABI plus the retained copy/write policy share one byte body.
     pub(super) fn file_write_description_inner<const COPY_TAIL: bool>(
-        &mut self,
-        descriptor: &Descriptor,
+        &self,
+        file: &OpenHandle,
         bytes: &[u8],
         offset: Option<u64>,
         sync: Option<bool>,
@@ -619,7 +607,7 @@ impl Vfs {
             || self.file_size_limit.get(),
             |policy| policy.progress.size_limit(),
         );
-        let o = descriptor.open.borrow();
+        let o = file.borrow();
         let synchronous = if policy.is_some() {
             None
         } else {
@@ -642,19 +630,20 @@ impl Vfs {
         let available = self.description_available_bytes(&o);
         let memfd_available = self.memfd_available();
         if let Some(control) = &o.sysctl_control {
+            let caller = self.task.expect("sysctl caller");
             let count = if let Some(mut explicit) = offset {
-                control.write(bytes, &mut explicit, self)?
+                control.write(bytes, &mut explicit, caller)?
             } else {
                 let mut position = o.file_position.acquire()?;
                 if matches!(control, sysctl::Control::Comm { .. }) {
-                    control.write(bytes, &mut 0, self)?
+                    control.write(bytes, &mut 0, caller)?
                 } else {
-                    control.write(bytes, &mut position.value, self)?
+                    control.write(bytes, &mut position.value, caller)?
                 }
             };
             // Wake callbacks may inspect this same open description.
             if let sysctl::Control::UtsName(domain, _) = control {
-                self.uts.notify_name(*domain);
+                caller.uts.notify_name(*domain);
             }
             return Ok(count);
         }
@@ -667,7 +656,7 @@ impl Vfs {
                 .is_none()
                 .then(|| o.file_position.acquire())
                 .transpose()?;
-            if let Some(count) = self.oom_write(&o, bytes)? {
+            if let Some(count) = self.task.expect("proc caller").oom_write(&o, bytes)? {
                 // proc oom_score_adj_write ignores and does not advance f_pos.
                 return Ok(count);
             }
@@ -678,12 +667,12 @@ impl Vfs {
         if let Some(events::SharedControl::Cgroup(file)) = &o.control {
             if offset.is_some() {
                 return file
-                    .cgroup_write(&self.cgroup_access(), bytes)?
+                    .cgroup_write(&self.task.expect("cgroup caller").cgroup_access(), bytes)?
                     .ok_or(Errno(19));
             }
             let mut position = o.file_position.acquire()?;
             let count = file
-                .cgroup_write(&self.cgroup_access(), bytes)?
+                .cgroup_write(&self.task.expect("cgroup caller").cgroup_access(), bytes)?
                 .ok_or(Errno(19))?;
             position.value = position.value.saturating_add(count as u64);
             return Ok(count);
@@ -692,7 +681,7 @@ impl Vfs {
             return Err(Errno(22));
         }
         let node = o.node.clone().ok_or(Errno(29))?;
-        self.pseudo_immutable(&node).map_err(|e| {
+        Vfs::pseudo_immutable_node(&node.borrow()).map_err(|e| {
             // proc_reg_write returns EIO when the entry has no write operation.
             if node.seq_file {
                 Errno(5)
@@ -711,7 +700,7 @@ impl Vfs {
                     let (at, mut position) = o.file_position.begin_write(offset)?;
                     let (start, requested) =
                         policy.map_or((at, bytes.len()), |p| p.progress.original_range());
-                    Self::check_io_range(start, requested as u64)?;
+                    Vfs::check_io_range(start, requested as u64)?;
                     let result = data.write_limited(at, bytes, append, file_size_limit, || {
                         self.file_size_signal.set(true)
                     });
@@ -740,7 +729,7 @@ impl Vfs {
                     drop(o);
                     if result.is_ok() {
                         if let Some(data_only) = synchronous {
-                            self.sync_description(descriptor, data_only)?;
+                            self.sync_description(file, data_only)?;
                         }
                         if let Some(position) = deferred_position {
                             position.complete();
@@ -776,7 +765,7 @@ impl Vfs {
                 let (at, file_position) = o.file_position.begin_write(offset)?;
                 let (start, requested) =
                     policy.map_or((at, bytes.len()), |p| p.progress.original_range());
-                Self::check_io_range(start, requested as u64)?;
+                Vfs::check_io_range(start, requested as u64)?;
                 let position = if append { b.len() } else { at };
                 // A forward copy whose output starts at EOF consumes its own writes.
                 // Under this inode and OFD lock each following byte in the chunk
@@ -798,7 +787,7 @@ impl Vfs {
                 let bytes = if plain {
                     bytes
                 } else {
-                    let count = Self::write_length(position, bytes.len(), file_size_limit, || {
+                    let count = Vfs::write_length(position, bytes.len(), file_size_limit, || {
                         self.file_size_signal.set(true)
                     })?;
                     let count = match seals {
@@ -814,10 +803,8 @@ impl Vfs {
                     } else {
                         available
                     };
-                    if let Some(query) = &self.query {
-                        if !query.file_layout_exclusive && end > b.len() && b.layout_change(end) {
-                            return query.defer();
-                        }
+                    if !self.exclusive && end > b.len() && b.layout_change(end) {
+                        return self.defer();
                     }
                     if b.growth_charge(end) > available {
                         return Err(Errno(28));
@@ -867,7 +854,7 @@ impl Vfs {
         drop(o);
         if result.is_ok() {
             if let Some(data_only) = synchronous {
-                self.sync_description(descriptor, data_only)?;
+                self.sync_description(file, data_only)?;
             }
             if let Some(position) = deferred_position {
                 position.complete();
@@ -875,6 +862,8 @@ impl Vfs {
         }
         result
     }
+}
+impl Vfs {
     pub fn pread(&self, fd: u32, count: usize, offset: u64) -> Result<Vec<u8>> {
         self.refresh_pseudo_fd(fd)?;
         if offset > i64::MAX as u64
@@ -889,16 +878,16 @@ impl Vfs {
             return Err(Errno(22));
         }
         let descriptor = self.descriptor(fd)?;
-        self.pread_description(&descriptor, count, offset)
+        self.pread_description(&descriptor.open, count, offset)
     }
     pub(super) fn pread_description(
         &self,
-        descriptor: &Descriptor,
+        file: &OpenHandle,
         count: usize,
         offset: u64,
     ) -> Result<Vec<u8>> {
         if self.host_resources() {
-            let target = FileTarget(SharedFd::new(descriptor.open.borrow().shared.clone()));
+            let target = FileTarget(SharedFd::new(file.borrow().shared.clone()));
             if target.regular_file() {
                 return self
                     .host_file_work(FileWork::from_vfs(
@@ -913,7 +902,7 @@ impl Vfs {
                     .ok_or(Errno(5));
             }
         }
-        let o = descriptor.open.borrow();
+        let o = file.borrow();
         if o.bridge.is_some() || o.kernel_log.is_some() || o.pipe.is_some() {
             return Err(Errno(29));
         }
@@ -949,6 +938,9 @@ impl Vfs {
         if matches!(o.control, Some(events::SharedControl::Pid(_))) {
             return Err(Errno(22));
         }
+        Self::pread_data(&o, count, offset)
+    }
+    pub(super) fn pread_data(o: &OpenDescription, count: usize, offset: u64) -> Result<Vec<u8>> {
         let node = o.data_node().ok_or(Errno(29))?;
         let n = node.borrow();
         if node.regular_file {
@@ -966,37 +958,35 @@ impl Vfs {
             Content::Terminal | Content::Fifo(_) => Err(Errno(29)),
         };
         drop(n);
-        Self::complete_file_read(&o, &node, &result, count != 0);
+        Self::complete_file_read(o, &node, &result, count != 0);
         result
     }
     pub fn pwrite(&mut self, fd: u32, bytes: &[u8], offset: u64) -> Result<usize> {
-        if self.bridge_fd(fd) || {
-            let d = self.descriptor(fd)?;
-            let o = d.open.borrow();
-            o.kernel_log.is_some()
-                || o.pipe.is_some()
-                || matches!(o.control, Some(events::SharedControl::Inotify(_)))
-        } {
+        let descriptor = self.descriptor(fd)?;
+        self.pwrite_description(&descriptor.open, bytes, offset)
+    }
+    pub(super) fn pwrite_description(
+        &mut self,
+        file: &OpenHandle,
+        bytes: &[u8],
+        offset: u64,
+    ) -> Result<usize> {
+        let o = file.borrow();
+        if o.bridge.is_some()
+            || o.kernel_log.is_some()
+            || o.pipe.is_some()
+            || matches!(o.control, Some(events::SharedControl::Inotify(_)))
+        {
             return Err(Errno(29));
         }
-        if offset > i64::MAX as u64
-            && !self
-                .descriptor(fd)?
-                .open
-                .borrow()
-                .runtime_file
-                .as_ref()
-                .is_some_and(|f| f.is_memory())
-        {
+        if offset > i64::MAX as u64 && !o.runtime_file.as_ref().is_some_and(|f| f.is_memory()) {
             return Err(Errno(22));
         }
-        let descriptor = self.descriptor(fd)?;
-        let o = descriptor.open.borrow();
         if let Some(kind) = o.node.as_ref().and_then(|n| n.simple_device) {
             return o.simple_write(kind, bytes);
         }
         drop(o);
-        self.file_write(fd, bytes, Some(offset))
+        self.file_write_description(file, bytes, Some(offset))
     }
     pub fn truncate_fd(&mut self, fd: u32, length: u64) -> Result<()> {
         self.resize_fd(fd, memfd::FileResize::Truncate(length))
@@ -1014,14 +1004,10 @@ impl Vfs {
     }
     pub fn seek(&mut self, fd: u32, offset: i64, whence: u32) -> Result<u64> {
         let o_descriptor = self.descriptor(fd)?;
-        Self::seek_description(&o_descriptor, offset, whence)
+        Self::seek_description(&o_descriptor.open, offset, whence)
     }
-    pub(super) fn seek_description(
-        o_descriptor: &Descriptor,
-        offset: i64,
-        whence: u32,
-    ) -> Result<u64> {
-        let o = o_descriptor.open.borrow();
+    pub(super) fn seek_description(file: &OpenHandle, offset: i64, whence: u32) -> Result<u64> {
+        let o = file.borrow();
         if o.flags.get() & O_PATH != 0 {
             return Err(Errno(9));
         }
@@ -1084,7 +1070,12 @@ impl Vfs {
         file_position.seek(kind, length, offset, whence)
     }
     pub(super) fn stat_node(&self, node: &Node, mount: Option<&OpenMount>) -> Result<[u8; 128]> {
-        let mut out = Self::stat_node_fields(node, node.stat_device(mount));
+        self.file_access().stat_node(node, mount)
+    }
+}
+impl DataAccess<'_> {
+    pub(super) fn stat_node(&self, node: &Node, mount: Option<&OpenMount>) -> Result<[u8; 128]> {
+        let mut out = Vfs::stat_node_fields(node, node.stat_device(mount));
         let ids = self.open_ids(mount);
         if ids.is_mapped() {
             let (uid, gid) = ids.owner(node.uid, node.gid);
@@ -1098,6 +1089,8 @@ impl Vfs {
         out[64..72].copy_from_slice(&blocks.to_le_bytes());
         Ok(out)
     }
+}
+impl Vfs {
     pub(super) fn stat_node_fields(node: &Node, device: u64) -> [u8; 128] {
         let mut out = [0; 128];
         out[..8].copy_from_slice(&device.to_le_bytes());

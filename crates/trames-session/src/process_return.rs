@@ -19,7 +19,7 @@ pub(super) fn publish<C: Cpu>(
     let (transfer, mut call) = match core::mem::take(&mut done.io) {
         crate::run_queue::Io::Armed(wait) => (Some(wait), None),
         crate::run_queue::Io::Idle => (None, None),
-        crate::run_queue::Io::Retry(call) => (None, Some(call)),
+        crate::run_queue::Io::Retry(call) => (None, Some(call.into_call())),
     };
     p.retain_worker_flock(call.as_mut());
     p.file_entry = call
@@ -29,16 +29,12 @@ pub(super) fn publish<C: Cpu>(
     p.state = if let Some(compile) = done.gpu_pending.take() {
         State::Gpu {
             retired: true,
-            peer_instructions: compile.peer_instructions,
-            job: compile.job,
-            pc: compile.call.pc,
-            operation: compile.call.operation,
-            began: compile.began,
+            compile,
             instructions,
         }
     } else if let Some(wait) = transfer {
         let state = State::Blocked(wait.number, wait.args);
-        p.byte_wait = Some(*wait);
+        p.byte_wait = Some(wait);
         state
     } else if let Some(call) = call {
         p.held_io = call.held;
@@ -53,34 +49,17 @@ pub(super) fn publish<C: Cpu>(
             p.poll_deadline = None;
         }
         done.waiting.take().map_or(State::Ready, |w| match w {
-            crate::run_queue::WaitState::Futex { wait, deadline } => {
-                State::Futex { wait, deadline }
-            }
-            crate::run_queue::WaitState::ClockSleep(wait) => State::ClockSleep(wait),
-            crate::run_queue::WaitState::Sleep {
-                deadline,
-                remaining,
-            } => State::Sleep(deadline, remaining),
-            crate::run_queue::WaitState::Signal(wait) => State::Signal(wait),
-            crate::run_queue::WaitState::Child(wait) => State::Child(wait),
-            crate::run_queue::WaitState::Delivery(wait) => State::Delivery(wait),
-            crate::run_queue::WaitState::Namespace(wait) => State::Namespace(wait),
-            crate::run_queue::WaitState::Policy(wait) => State::Policy(wait),
-            crate::run_queue::WaitState::Barrier(wait) => State::Barrier(wait),
-            crate::run_queue::WaitState::Page(wait, _) => State::Page(wait),
             crate::run_queue::WaitState::Custody(_) | crate::run_queue::WaitState::Cgroup(_) => {
                 State::Ready
-            }
-            crate::run_queue::WaitState::Completion(wait) => {
-                State::Completion(wait.release.clone())
             }
             crate::run_queue::WaitState::OwnerEvent => {
                 core::mem::replace(&mut p.state, State::Ready)
             }
+            wait => State::Waiting(wait),
         })
     };
-    p.last_cpu = done.worker;
-    p.cpu_time += done.elapsed;
+    p.last_cpu = done.stats.worker;
+    p.cpu_time += done.stats.elapsed;
     if let Some(status) = done.thread_exit {
         p.state = State::Zombie(status);
     }
@@ -90,7 +69,7 @@ pub(super) fn publish<C: Cpu>(
         groups.push(group);
     }
     Published {
-        stats: done.take_stats(),
+        stats: core::mem::take(&mut done.stats),
         groups,
     }
 }

@@ -896,6 +896,10 @@ impl<C: Cpu> Runtime<C> {
         Ok(runtime)
     }
 
+    fn execution_slots(&self) -> usize {
+        self.cpu_count.clamp(1, trames_kernel::placement::CPU_BITS)
+    }
+
     pub fn run(
         &mut self,
         output: &mut impl GuestOutput,
@@ -918,7 +922,7 @@ impl<C: Cpu> Runtime<C> {
             *pair.terminal.borrow_mut() = state;
             pair
         });
-        let count = self.cpu_count.clamp(1, 32);
+        let count = self.execution_slots();
         let workers = workers::Pool::<C>::with_profiling(count, self.profile_syscalls);
         let mut adapter = terminal::Adapter::new(output, pair, workers.terminal_executor());
         let result = process::run(self, &mut adapter, instruction_limit, workers);

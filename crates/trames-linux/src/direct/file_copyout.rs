@@ -29,14 +29,15 @@ impl Bytes {
         }
     }
 }
-/// Count results allocate nothing. A scalar/stat result owns its one segment
-/// inline, and an owned read Vec moves here without another Arc allocation.
+/// Inline the two ABI offsets just like a single read or stat. Only real
+/// scatter output needs a dynamically sized queue.
 enum Parts {
     Entropy(crate::entropy::Output),
     Data {
         first: Option<Part>,
-        rest: VecDeque<Part>,
+        second: Option<Part>,
     },
+    Vector(VecDeque<Part>),
     Stat {
         address: u64,
         bytes: crate::stat_abi::Bytes,
@@ -47,40 +48,78 @@ impl Default for Parts {
     fn default() -> Self {
         Self::Data {
             first: None,
-            rest: VecDeque::new(),
+            second: None,
         }
     }
 }
 impl Parts {
     fn is_empty(&self) -> bool {
-        matches!(self, Self::Data { first: None, .. })
+        match self {
+            Self::Data { first, .. } => first.is_none(),
+            Self::Vector(parts) => parts.is_empty(),
+            _ => false,
+        }
     }
     fn push_back(&mut self, part: Part) {
-        let Self::Data { first, rest } = self else {
-            unreachable!("a stat output has one inline body")
-        };
-        if first.is_none() {
-            *first = Some(part);
-        } else {
-            rest.push_back(part);
+        match self {
+            Self::Data { first, second } => {
+                if first.is_none() {
+                    *first = Some(part);
+                } else if second.is_none() {
+                    *second = Some(part);
+                } else {
+                    *self = Self::Vector(VecDeque::from([
+                        first.take().unwrap(),
+                        second.take().unwrap(),
+                        part,
+                    ]));
+                }
+            }
+            Self::Vector(parts) => parts.push_back(part),
+            _ => unreachable!("a stat or entropy output has one body"),
         }
     }
     fn front_mut(&mut self) -> Option<&mut Part> {
         match self {
             Self::Data { first, .. } => first.as_mut(),
+            Self::Vector(parts) => parts.front_mut(),
             Self::Stat { .. } | Self::Entropy(_) => None,
         }
     }
     fn pop_front(&mut self) {
-        let Self::Data { first, rest } = self else {
-            unreachable!("inline stat cursor")
-        };
-        *first = rest.pop_front();
+        match self {
+            Self::Data { first, second } => *first = second.take(),
+            Self::Vector(parts) => {
+                parts.pop_front();
+            }
+            _ => unreachable!("inline stat or entropy cursor"),
+        }
     }
     fn clear(&mut self) {
         *self = Self::default();
     }
 }
+#[cfg(test)]
+#[test]
+fn two_offset_replies_stay_inline_and_long_vectors_preserve_order() {
+    let mut parts = Parts::default();
+    for address in 0..9 {
+        parts.push_back(Part {
+            address,
+            bytes: Bytes::Word(address.to_le_bytes()),
+            range: 0..8,
+            copied: 0,
+            scalar: false,
+        });
+        assert_eq!(matches!(parts, Parts::Data { .. }), address < 2);
+    }
+    for address in 0..9 {
+        assert_eq!(parts.front_mut().unwrap().address, address);
+        parts.pop_front();
+    }
+    assert!(parts.is_empty());
+}
+
 pub(in crate::direct) struct FileCopyout {
     parts: Parts,
     directory: Option<(

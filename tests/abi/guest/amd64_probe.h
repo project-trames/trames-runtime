@@ -18,7 +18,8 @@ enum {
     nr_80 = 5, nr_84 = 277, nr_93 = 60, nr_101 = 35, // fstat, sync_file_range, exit, nanosleep
     nr_94 = 231, nr_95 = 247, nr_97 = 272, nr_98 = 202, // exit_group, waitid, unshare, futex
     nr_102 = 36, nr_103 = 38, // getitimer, setitimer
-    nr_113 = 228, nr_117 = 101, // clock_gettime, ptrace
+    nr_107 = 222, nr_110 = 223, nr_111 = 226, // timer_create, timer_settime, timer_delete
+    nr_113 = 228, nr_115 = 230, nr_117 = 101, // clock_gettime, clock_nanosleep, ptrace
     nr_118 = 142, nr_119 = 144, nr_120 = 145, nr_121 = 143,
     nr_122 = 203, nr_123 = 204, nr_124 = 24, // sched_setaffinity, sched_getaffinity, sched_yield
     nr_125 = 146, nr_126 = 147, nr_127 = 148,
@@ -41,6 +42,8 @@ enum {
     nr_220 = 56, nr_222 = 9, nr_226 = 10, nr_227 = 26, nr_232 = 27, nr_233 = 28,
     nr_221 = 59, nr_274 = 314, nr_275 = 315, // execve, sched_setattr, sched_getattr
     nr_260 = 61, nr_261 = 302, nr_278 = 318, nr_279 = 319, // wait4, prlimit64, getrandom, memfd_create
+    nr_43 = 137, nr_291 = 332, // statfs, statx
+    nr_100 = 100, nr_132 = 131, nr_165 = 98, nr_169 = 96, // times, sigaltstack, getrusage, gettimeofday
     nr_282 = 323, // userfaultfd
     nr_425 = 425, nr_426 = 426, nr_427 = 427, nr_435 = 435, nr_437 = 437,
     nr_428 = 428, nr_429 = 429, nr_430 = 430, nr_431 = 431, // open_tree through fsconfig

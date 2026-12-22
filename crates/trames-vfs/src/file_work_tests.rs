@@ -377,7 +377,7 @@ fn file_copy_keeps_imported_input_across_output_layout_changes_and_fd_reuse() {
         target(&v, output),
         FileCommand::Copy {
             input: target(&v, source),
-            transfer: Box::new(FileCopy::new(Some(0), Some(0), 2 * PAGE_SIZE, true)),
+            transfer: FileCopy::new(Some(0), Some(0), 2 * PAGE_SIZE, true),
         },
     );
     let FileOutcome::Layout(work) = work.run() else {
@@ -494,7 +494,7 @@ fn same_inode_forward_copy_repeats_only_at_eof_and_preserves_offsets() {
         let count = storage::MAX_TRANSFER as u64 + 17;
         let command = FileCommand::Copy {
             input: target(&v, fd),
-            transfer: Box::new(FileCopy::new(Some(2), None, count, false)),
+            transfer: FileCopy::new(Some(2), None, count, false),
         };
         let work = FileWork::from_vfs(&v, target(&v, fd), command);
         assert!(
@@ -514,7 +514,7 @@ fn same_inode_forward_copy_repeats_only_at_eof_and_preserves_offsets() {
             target(&v, fd),
             FileCommand::Copy {
                 input: target(&v, fd),
-                transfer: Box::new(tail),
+                transfer: tail,
             },
         );
         assert!(matches!(
@@ -548,7 +548,7 @@ fn file_copy_resumes_after_a_committed_chunk_and_a_layout_wait() {
         target(&v, output),
         FileCommand::Copy {
             input: target(&v, source),
-            transfer: Box::new(FileCopy::new(None, None, (block + 7) as u64, true)),
+            transfer: FileCopy::new(None, None, (block + 7) as u64, true),
         },
     );
     let FileOutcome::Layout(work) = work.run() else {
@@ -589,7 +589,7 @@ fn limited_copy(
         target(v, out),
         FileCommand::Copy {
             input: target(v, fd),
-            transfer: Box::new(FileCopy::new(from, to, count, true)),
+            transfer: FileCopy::new(from, to, count, true),
         },
     );
     let FileOutcome::Complete(reply) = work.run() else {

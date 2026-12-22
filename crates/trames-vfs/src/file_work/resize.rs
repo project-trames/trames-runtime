@@ -28,27 +28,25 @@ impl FileWork {
             .is_some_and(|target| target.regular_file() && !target.daemon_backed())
     }
     pub(super) fn run_resize(mut self) -> FileOutcome {
-        let state = self.mutation.get_or_insert_with(|| {
-            Box::new(if matches!(self.command, FileCommand::Seals(_)) {
+        let mut progress = Progress::resume(self.mutation.take(), || {
+            if matches!(self.command, FileCommand::Seals(_)) {
                 Mutation::Seals(Default::default())
             } else {
                 Mutation::Resize(Default::default())
-            })
+            }
         });
+        let state = progress.current();
         let scope = resource_io::Scope::enter();
-        let reply = self.paths.file_operation(self.exclusive, |v| {
-            let descriptor = Descriptor {
-                open: OpenHandle::Shared(self.target.as_ref().unwrap().0.open.clone()),
-                cloexec: false.into(),
-            };
-            let Mutation::Resize(state) = state.as_mut() else {
-                let Mutation::Seals(state) = state.as_mut() else {
+        let reply = self.context.file_operation(self.exclusive, |v| {
+            let file = self.target.as_ref().unwrap().open_handle();
+            let Mutation::Resize(state) = state else {
+                let Mutation::Seals(state) = state else {
                     unreachable!()
                 };
                 let FileCommand::Seals(add) = self.command else {
                     unreachable!()
                 };
-                return Vfs::seals_description_inner(&descriptor, add, state)
+                return Vfs::seals_description_inner(&file, add, state)
                     .map(|count| FileValue::Count(count as u64));
             };
             let (request, opening) = match self.command {
@@ -61,13 +59,13 @@ impl FileWork {
                 } => {
                     let end = Vfs::allocation_end(offset, length)?;
                     (
-                        Vfs::allocation_request(&descriptor, mode, offset, length, end)?,
+                        Vfs::allocation_request(&file, mode, offset, length, end)?,
                         false,
                     )
                 }
                 _ => unreachable!("accepted file resize"),
             };
-            v.resize_description_inner(&descriptor, request, opening, state)
+            v.resize_description_inner(&file, request, opening, state)
                 .map(|()| FileValue::Count(0))
         });
         let pending = scope.finish();
@@ -75,6 +73,7 @@ impl FileWork {
         // inode/provider guards or the sealed VFS operation's mutable borrow.
         state.notify();
         if let Some(pending) = pending {
+            self.mutation = Some(progress.park());
             self.resource_wait = Some(pending.wait);
             return FileOutcome::Waiting(self);
         }
@@ -85,7 +84,10 @@ impl FileWork {
                 reply.file_size_signal = signal;
                 FileOutcome::Complete(reply)
             }
-            None => self.defer_operation(),
+            None => {
+                self.mutation = Some(progress.park());
+                self.defer_operation()
+            }
         }
     }
 }

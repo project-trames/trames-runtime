@@ -55,7 +55,7 @@ struct Queue {
     layout: Layout,
     posted: u16,
     published: u16,
-    retired: u16,
+    retired: Arc<AtomicU16>,
     active: Vec<bool>,
     free: Vec<u16>,
 }
@@ -69,7 +69,7 @@ impl Queue {
             layout,
             posted: 0,
             published: 0,
-            retired: 0,
+            retired: Arc::default(),
             active: vec![false; layout.count as usize],
             free: (0..layout.count).rev().collect(),
         }
@@ -84,7 +84,7 @@ impl Queue {
     fn pending(&self) -> u16 {
         self.word(self.layout.used + 2)
             .load(Acquire)
-            .wrapping_sub(self.retired)
+            .wrapping_sub(self.retired.load(Relaxed))
     }
     fn post(&mut self, packet: Option<&EthernetFrame>) {
         let id = self.free.pop().unwrap();
@@ -130,13 +130,13 @@ impl Queue {
         if pending == 0 {
             return Ok(None);
         }
-        if pending > self.published.wrapping_sub(self.retired) {
+        if pending > self.published.wrapping_sub(self.retired.load(Relaxed)) {
             return Err(());
         }
         let at = self.base
             + self.layout.used
             + 4
-            + 8 * usize::from(self.retired & (self.layout.count - 1));
+            + 8 * usize::from(self.retired.load(Relaxed) & (self.layout.count - 1));
         // SAFETY: the acquired used.idx covers this aligned element. Copy
         // the pair once. Never trust returned lengths, IDs or descriptors.
         let elem = unsafe { (at as *const u32).read_volatile() };
@@ -145,8 +145,31 @@ impl Queue {
         {
             return Err(());
         }
-        self.retired = self.retired.wrapping_add(1);
+        self.retired
+            .store(self.retired.load(Relaxed).wrapping_add(1), Release);
         Ok(Some((elem as u16, len)))
+    }
+}
+
+/// The interrupt side can only observe producer and consumer indices.
+/// The fabric remains the sole owner of descriptor validation and retirement.
+pub struct Completions {
+    queues: [(usize, Arc<AtomicU16>); 2],
+    signal: Arc<LinkSignal>,
+}
+impl Completions {
+    /// # Safety
+    /// The DMA grant supplied to Nic::new must still be mapped and coherent.
+    pub unsafe fn interrupt(&self) -> bool {
+        for (index, retired) in &self.queues {
+            // SAFETY: both used.idx words are aligned inside this grant.
+            let used = unsafe { &*(*index as *const AtomicU16) };
+            if used.load(Acquire) != retired.load(Acquire) {
+                self.signal.wake();
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -156,7 +179,7 @@ pub struct Nic {
     kick: fn(u16),
     signal: Arc<LinkSignal>,
     backlog: VecDeque<EthernetFrame>,
-    closed: bool,
+    events: Option<Arc<Completions>>,
 }
 impl Nic {
     /// # Safety
@@ -183,14 +206,22 @@ impl Nic {
         if rx.publish() {
             kick(0);
         }
+        let events = Arc::new(Completions {
+            queues: [&rx, &tx].map(|q| (q.base + q.layout.used + 2, q.retired.clone())),
+            signal: signal.clone(),
+        });
         Some(Self {
             rx,
             tx,
             kick,
             signal,
             backlog: VecDeque::new(),
-            closed: false,
+            events: Some(events),
         })
+    }
+    /// The board must not keep a detached link alive.
+    pub fn completions(&self) -> alloc::sync::Weak<Completions> {
+        self.events.as_ref().map(Arc::downgrade).unwrap_or_default()
     }
     fn drain_tx(&mut self) {
         for _ in 0..self.tx.layout.count {
@@ -219,13 +250,13 @@ impl ExternalLink for Nic {
         true
     }
     fn send(&mut self, _: Option<u8>, frame: EthernetFrame) -> usize {
-        if self.closed || frame.0.len() > self.tx.layout.stride - HEADER {
+        if self.events.is_none() || frame.0.len() > self.tx.layout.stride - HEADER {
             return 1;
         }
         if self.tx.free.is_empty() {
             self.drain_tx();
         }
-        if self.closed {
+        if self.events.is_none() {
             return 1;
         }
         if !self.tx.free.is_empty() {
@@ -238,16 +269,16 @@ impl ExternalLink for Nic {
         0
     }
     fn flush(&mut self) -> usize {
-        if !self.closed {
+        if self.events.is_some() {
             self.drain_tx();
-            if !self.closed && self.tx.publish() {
+            if self.events.is_some() && self.tx.publish() {
                 (self.kick)(1);
             }
         }
         0
     }
     fn receive(&mut self, limit: usize, out: &mut Vec<(u8, EthernetFrame)>) {
-        if self.closed {
+        if self.events.is_none() {
             return;
         }
         for _ in 0..limit
@@ -286,7 +317,7 @@ impl ExternalLink for Nic {
         }
     }
     fn has_pending(&self) -> bool {
-        !self.closed
+        self.events.is_some()
             && (self.rx.pending() != 0
                 || self.tx.pending() != 0
                 || self.tx.posted != self.tx.published)
@@ -295,7 +326,7 @@ impl ExternalLink for Nic {
         LinkWait::Local(self.signal.clone())
     }
     fn close(&mut self) {
-        self.closed = true;
+        self.events = None;
         self.backlog.clear();
     }
 }

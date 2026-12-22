@@ -485,3 +485,42 @@ fn outer_executor_honors_protocol_timer_edge_and_error_after_turn() {
         }
     }
 }
+
+#[test]
+fn idle_signal_reuses_delivered_generations_and_isolates_late_timer_races() {
+    INDEX.with(|i| i.set(0));
+    board(Arc::new(Events::default()))
+        .boot(|| {
+            let mut slot = None;
+            let arm = |slot: &mut Option<EmbeddingWait>, at| {
+                EmbeddingWait::arm_idle(slot, at).unwrap();
+                let signal = slot.as_ref().unwrap().signal();
+                assert!(!signal.ready());
+                signal.clone()
+            };
+            let first = arm(&mut slot, None);
+            first.notify();
+            let second = arm(&mut slot, Some(Instant::now()));
+            assert!(
+                Arc::ptr_eq(&first, &second),
+                "no new allocation for completed delivery"
+            );
+            drop(first);
+            slot.as_ref().unwrap().wait().unwrap();
+            let third = arm(&mut slot, None);
+            assert!(!Arc::ptr_eq(&second, &third));
+            second.notify();
+            assert!(
+                !third.ready(),
+                "late signal completed a different idle generation"
+            );
+            let ptr = Arc::as_ptr(&third);
+            drop(third);
+            assert_eq!(
+                ptr,
+                Arc::as_ptr(&arm(&mut slot, None)),
+                "withdrawal without selection"
+            );
+        })
+        .unwrap();
+}

@@ -68,6 +68,7 @@ pub struct Mm {
     pub(super) ic_epoch: Arc<AtomicU64>,
     pub(super) layout_publication:
         trames_shared::state::Slot<Option<Arc<crate::layout::Publication>>>,
+    pub(super) provider_domains: crate::providers::Domains,
     pub(super) file_mappings: crate::providers::FileMappings,
     pub(super) file_writes: Arc<crate::writeback::FileWrites>,
     // Private bytes are already canonical. A change in any actor survives
@@ -112,6 +113,7 @@ impl Mm {
             locks: Default::default(),
             ic_epoch: Arc::default(),
             layout_publication: Default::default(),
+            provider_domains: Default::default(),
             file_mappings: Default::default(),
             file_writes: Default::default(),
             private_dirty: AtomicBool::new(false),
@@ -443,8 +445,13 @@ impl Mm {
 }
 
 impl crate::providers::Providers {
-    fn attach_slot(&mut self, base: u64, page: &mut crate::Page) {
-        self.update(base, Some(page));
+    fn attach_slot(
+        &mut self,
+        changes: &mut crate::providers::DomainChanges,
+        base: u64,
+        page: &mut crate::Page,
+    ) {
+        self.update(changes, base, Some(page));
         if let Some(backing) = &page.backing {
             if backing.shared || !backing.private_current() {
                 return;
@@ -463,6 +470,17 @@ impl crate::providers::Providers {
 }
 
 impl Memory {
+    // A software executor consumes the edit log itself. Retire the
+    // registrations and their dependency counts under the same mm custody.
+    #[cfg(any(feature = "software-execution", test))]
+    pub(super) fn retire_hardware_providers(&mut self) {
+        self.owner.providers = Default::default();
+        self.owner
+            .mm
+            .provider_domains
+            .edit(|domains| domains.clear());
+    }
+
     // The first attachment covers ELF and stack pages written before the
     // translation domain existed. Later joins consume just the edited slots.
     pub(super) fn prepare_mappings(&mut self) {
@@ -480,16 +498,25 @@ impl Memory {
         let edited = !edits.explicit.is_empty();
         {
             let providers = &mut original.providers;
+            let mut changes = crate::providers::DomainChanges::default();
             if cold {
                 for (&base, &slot) in &original.pages {
-                    providers.attach_slot(base, original.frames[slot].as_mut().unwrap());
+                    providers.attach_slot(
+                        &mut changes,
+                        base,
+                        original.frames[slot].as_mut().unwrap(),
+                    );
                 }
             } else {
                 for &base in &edits.explicit {
                     if let Some(&slot) = original.pages.get(&base) {
-                        providers.attach_slot(base, original.frames[slot].as_mut().unwrap());
+                        providers.attach_slot(
+                            &mut changes,
+                            base,
+                            original.frames[slot].as_mut().unwrap(),
+                        );
                     } else {
-                        providers.update(base, None);
+                        providers.update(&mut changes, base, None);
                     }
                 }
                 {
@@ -504,11 +531,16 @@ impl Memory {
                         &mut edits.ranges,
                     );
                     for base in replaced {
-                        providers.update(base, original.frames[original.pages[&base]].as_ref());
+                        providers.update(
+                            &mut changes,
+                            base,
+                            original.frames[original.pages[&base]].as_ref(),
+                        );
                         edits.explicit.insert(base);
                     }
                 }
             }
+            changes.publish(&original.mm);
             providers.finish_registration();
         }
         Mm::publish_mappings(&mut original.mm, edits.explicit.into_iter(), edits.ranges);

@@ -196,15 +196,18 @@ pub trait CpuMemory {
     /// Begin a new CPU/native syscall access scope after ending all borrowed
     /// capabilities. Frozen worker Views consume pending mapping publications;
     /// original owners and providers without live edits have nothing to do.
+    #[cfg(any(feature = "software-execution", test))]
     fn refresh_mappings(&mut self) {}
     /// None keeps legacy embeddings unchanged. Poll only at bounded instruction
     /// or native boundaries, never on individual guest loads/stores.
+    #[cfg(any(feature = "software-execution", test))]
     fn interpreter_mapping_epoch(&self) -> Option<u64> {
         None
     }
     /// End CPU write grants before calling. The callback discards affected
     /// dormant loans (None means all) before the provider acknowledges/reclaims.
     /// Acknowledge only the generation actually passed to the invalidator.
+    #[cfg(any(feature = "software-execution", test))]
     fn refresh_interpreter_mappings(
         &mut self,
         _previous: u64,

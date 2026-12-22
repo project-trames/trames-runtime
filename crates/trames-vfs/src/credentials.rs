@@ -229,23 +229,6 @@ impl CredentialState {
             }
         }
     }
-    /// Directory/bootstrap compatibility; both signal target IDs change together.
-    pub fn publish_signal_ids(&self, uid: u32, suid: u32) {
-        self.current.edit(|current| {
-            current.credentials.uid = uid;
-            current.credentials.suid = suid;
-        });
-    }
-    pub fn publish_kill_permission(&self, allowed: bool) {
-        let bit = 1 << capabilities::KILL;
-        self.current.edit(|current| {
-            if allowed {
-                current.credentials.caps.effective |= bit;
-            } else {
-                current.credentials.caps.effective &= !bit;
-            }
-        });
-    }
 }
 
 /// Original mm dumpability, shared by CLONE_VM tasks and retained proc views.
@@ -337,9 +320,12 @@ impl ExecCredentials {
         traced: bool,
     ) -> bool {
         let mut c = self.original.clone();
-        let outcome =
-            self.executable
-                .apply(&mut c.identity, self.readable, externally_shared_fs, traced);
+        let outcome = self.executable.apply(
+            Arc::make_mut(&mut c.identity),
+            self.readable,
+            externally_shared_fs,
+            traced,
+        );
         view.dumpable = view.dumpable.in_namespace(self.mm_namespace.clone());
         view.dumpable.set(outcome.dumpable);
         c.renew_open_identity();
@@ -380,7 +366,9 @@ impl task_credentials::Dumpable for Dumpable {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Credentials {
-    identity: task_credentials::Identity<UserNamespace>,
+    // File and async submissions pin the caller's identity, including
+    // supplementary groups. Only a real credential edit needs its own copy.
+    identity: Arc<task_credentials::Identity<UserNamespace>>,
     open_identity: u64,
     pub landlock: landlock::Domain,
 }
@@ -393,7 +381,7 @@ impl core::ops::Deref for Credentials {
 }
 impl core::ops::DerefMut for Credentials {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.identity
+        Arc::make_mut(&mut self.identity)
     }
 }
 impl dac::Subject for Credentials {
@@ -484,7 +472,11 @@ impl Credentials {
         let mut credentials = Self {
             open_identity: 0,
             landlock: Default::default(),
-            identity: task_credentials::Identity::user(UserNamespace::default(), uid, gid),
+            identity: Arc::new(task_credentials::Identity::user(
+                UserNamespace::default(),
+                uid,
+                gid,
+            )),
         };
         credentials.renew_open_identity();
         credentials
@@ -496,17 +488,21 @@ impl Credentials {
         self.identity.mapped_id(group, id).map_err(Errno)
     }
     pub fn enter_user_namespace(&mut self, namespace: UserNamespace) {
-        self.identity.enter_namespace(namespace);
+        Arc::make_mut(&mut self.identity).enter_namespace(namespace);
         self.renew_open_identity();
     }
     pub fn set_res_ids(&mut self, group: bool, values: [u32; 3]) -> Result<()> {
-        self.identity.set_res_ids(group, values).map_err(Errno)
+        Arc::make_mut(&mut self.identity)
+            .set_res_ids(group, values)
+            .map_err(Errno)
     }
     pub fn set_id(&mut self, group: bool, value: u32) -> Result<()> {
-        self.identity.set_id(group, value).map_err(Errno)
+        Arc::make_mut(&mut self.identity)
+            .set_id(group, value)
+            .map_err(Errno)
     }
     pub fn set_re_ids(&mut self, group: bool, real: u32, effective: u32) -> Result<()> {
-        self.identity
+        Arc::make_mut(&mut self.identity)
             .set_re_ids(group, real, effective)
             .map_err(Errno)
     }
@@ -1143,7 +1139,7 @@ mod process_transfer_tests {
         let attempts = core::cell::Cell::new(0);
         let captured = state.with_resources(&user, false, false, Mode::Real, |_| {
             attempts.set(attempts.get() + 1);
-            state.publish_signal_ids(2222, 2222);
+            state.publish(&Credentials::user(2222, 2222));
             Ok(42)
         });
         assert_eq!(captured, Err(Errno(1)));

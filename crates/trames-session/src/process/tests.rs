@@ -396,16 +396,20 @@ fn solo_cpu_can_adopt_its_vm_futex_waiter_but_not_an_unrelated_vm() {
         .futexes
         .wait((0, cpu.vm_id, 0x1000), 2, u32::MAX, || Ok::<_, Errno>(()))
         .unwrap();
-    waiter.state = State::Futex {
+    waiter.state = State::Waiting(crate::run_queue::WaitState::Futex {
         wait,
         deadline: None,
-    };
+    });
     k.processes.insert(1, cpu);
     k.processes.insert(2, waiter);
     assert!(k.parallel_candidate(false));
     k.processes.get_mut(&2).unwrap().vm_id += 1;
     assert!(!k.parallel_candidate(false));
-    k.processes.get_mut(&1).unwrap().state = State::Blocked(260, [0; 6]);
+    k.processes.get_mut(&1).unwrap().state = State::Waiting(crate::run_queue::WaitState::Child(
+        crate::run_queue::ChildWait::new(
+            trames_kernel::children::Wait::prepare(1, 260, [0; 6]).unwrap(),
+        ),
+    ));
     assert!(!k.parallel_candidate(false));
 }
 #[test]
@@ -1419,12 +1423,17 @@ fn solo_gpu_completion_still_uses_worker_handoff_without_an_io_peer() {
     let mut gpu = process();
     gpu.state = State::Gpu {
         retired: true,
-        peer_instructions: 0,
-        job: 1,
-        pc: 0,
-        operation: 1,
         instructions: 0,
-        began: Instant::now(),
+        compile: crate::gpu::Compile {
+            call: crate::gpu::Call {
+                pc: 0,
+                operation: 1,
+                args: [1, 0, 0],
+            },
+            job: 1,
+            peer_instructions: 0,
+            began: Instant::now(),
+        },
     };
     k.processes.insert(1, gpu);
     assert!(k.parallel_candidate(false));
@@ -1451,14 +1460,21 @@ fn owner_adopted_child_wait_cannot_be_replayed_as_an_io_retry() {
     for number in [95, 260] {
         let mut parent = process();
         parent.signals.io.scheduling.set_affinity(3);
-        parent.state = State::Blocked(
+        let args = if number == 260 {
+            [42, 0x1000, 0, 0, 0, 0]
+        } else {
+            [1, 42, 0x1000, 4, 0, 0]
+        };
+        let call = trames_kernel::children::WaitCall::prepare(
+            1,
             number,
-            if number == 260 {
-                [42, 0x1000, 0, 0, 0, 0]
-            } else {
-                [1, 42, 0x1000, 4, 0, 0]
-            },
+            args,
+            &parent.linux.vfs.fd_flags_snapshot(),
+            parent.linux.vfs.pid_namespace(),
         );
+        let wait = crate::run_queue::ChildWait::accepted(call);
+        let accepted = Arc::downgrade(&wait);
+        parent.state = State::Waiting(WaitState::Child(wait));
         parent.cpu.set_x(8, number as u64);
         parent.cpu.set_x(19, u64::MAX);
         for (i, word) in [
@@ -1508,6 +1524,10 @@ fn owner_adopted_child_wait_cannot_be_replayed_as_an_io_retry() {
                 break;
             }
         }
+        assert!(
+            accepted.upgrade().is_none(),
+            "completed child wait retained"
+        );
         assert_eq!(kernel.processes.read(&1).cpu.x(19), expected);
         assert_eq!(
             kernel.processes.read(&1).cpu.x(0),
@@ -1750,13 +1770,13 @@ fn cohort_preparation_profile() {
         let mut peer = cpu.fork();
         peer.memory = cpu.memory.share();
         peer.signals.io.scheduling.set_affinity(255);
-        peer.state = State::Futex {
+        peer.state = State::Waiting(crate::run_queue::WaitState::Futex {
             wait: k
                 .futexes
                 .wait((0, 1, 0x1000), id, u32::MAX, || Ok::<_, ()>(()))
                 .unwrap(),
             deadline: None,
-        };
+        });
         k.processes.insert(id, peer);
     }
     k.processes.insert(1, cpu);
@@ -1780,7 +1800,7 @@ fn cohort_preparation_profile() {
         .processes
         .iter()
         .filter(|(id, _)| *id != 1)
-        .all(|(_, p)| matches!(p.state, State::Futex { ref wait, .. } if !wait.woken())));
+        .all(|(_, p)| matches!(p.state, State::Waiting(crate::run_queue::WaitState::Futex { ref wait, .. }) if !wait.woken())));
     assert_eq!(k.processes.read(&1).memory.read_u64(0x1000).unwrap(), 0);
     std::println!(
         "cohort_preparation tasks={TASKS} rounds={ROUNDS} instructions={} seconds={seconds:.6}",
@@ -2756,7 +2776,7 @@ fn original_task_survives_projection_removal_without_locking_cpu_execution() {
         .complete_timeout(Duration::from_secs(2))
         .unwrap()
         .expect("CPU cannot wait for task-body custody");
-    assert_eq!(done.instructions, 20_000);
+    assert_eq!(done.stats.instructions, 20_000);
     assert_eq!(done.cpu.x(0), 10_000);
     drop(custody);
     assert_eq!(
@@ -2885,7 +2905,7 @@ fn original_birth_and_dispatch_feed_the_existing_queue_without_a_kernel() {
     assert_eq!(results.len(), 1);
     let done = results.pop().unwrap();
     assert_eq!(done.pid, child_id);
-    assert_eq!(done.instructions, 20_000);
+    assert_eq!(done.stats.instructions, 20_000);
     assert_eq!(done.cpu.x(0), 10_000);
     assert!(child.read().memory.tasks_idle());
     assert_eq!(child.read().memory.coordinator_ownership().1, 1);
@@ -3040,7 +3060,10 @@ fn pure_queries_run_on_source_with_blocked_peers() {
     *p.cpu = Cpu::new(0x4000, 0);
     p.cpu.set_x(8, 172);
     let mut peer = p.fork();
-    peer.state = State::Sleep(Instant::now() + Duration::from_secs(86400), 0);
+    peer.state = State::Waiting(crate::run_queue::WaitState::Sleep {
+        deadline: Instant::now() + Duration::from_secs(86400),
+        remaining: 0,
+    });
     let mut k = kernel();
     k.processes.insert(1, p);
     k.processes.insert(2, peer);
@@ -3066,29 +3089,32 @@ fn futex_ready_tickets_do_not_wake_a_reused_pid_or_timeout_a_woken_task() {
         .futexes
         .wait((0, 7, 0x1000), 1, 1, || Ok::<_, ()>(()))
         .unwrap();
-    p.state = State::Futex {
+    p.state = State::Waiting(crate::run_queue::WaitState::Futex {
         wait: old,
         deadline: None,
-    };
+    });
     k.processes.insert(1, p);
     assert_eq!(k.futexes.wake((0, 7, 0x1000), 1, 1), 1);
     let new = k
         .futexes
         .wait((0, 7, 0x1000), 1, 1, || Ok::<_, ()>(()))
         .unwrap();
-    k.processes.get_mut(&1).unwrap().state = State::Futex {
+    k.processes.get_mut(&1).unwrap().state = State::Waiting(crate::run_queue::WaitState::Futex {
         wait: new.clone(),
         deadline: None,
-    };
+    });
     assert!(!k.resume_futex_ready());
-    assert!(matches!(k.processes.read(&1).state, State::Futex { .. }));
+    assert!(matches!(
+        k.processes.read(&1).state,
+        State::Waiting(crate::run_queue::WaitState::Futex { .. })
+    ));
     assert!(!new.woken());
     assert_eq!(k.futexes.wake((0, 7, 0x1000), 1, 1), 1);
     let mut p = k.processes.remove(&1).unwrap();
-    p.state = State::Futex {
+    p.state = State::Waiting(crate::run_queue::WaitState::Futex {
         wait: new,
         deadline: Some(Instant::now().into()),
-    };
+    });
     assert!(k.resume_event(&mut p));
     assert_eq!(p.cpu.x(0), 0); // completed wake wins over the later timeout
     k.processes.insert(1, p);
@@ -3132,10 +3158,10 @@ fn futex_requeue_retains_stopped_registration_and_deadline_until_continue() {
         .futexes
         .wait((0, 1, 0x1000), 2, 2, || Ok::<_, ()>(()))
         .unwrap();
-    waiter.state = State::Futex {
+    waiter.state = State::Waiting(crate::run_queue::WaitState::Futex {
         wait,
         deadline: Some(deadline.into()),
-    };
+    });
     Kernel::queue_one(2, &mut waiter, 19, 1);
     assert!(k.deliver(2, &mut waiter).unwrap());
     k.processes.insert(2, waiter);
@@ -3150,7 +3176,7 @@ fn futex_requeue_retains_stopped_registration_and_deadline_until_continue() {
     assert!(!k.resume_futex_ready());
     let mut p = k.processes.remove(&2).unwrap();
     assert!(
-        matches!(p.state, State::Futex { deadline: Some(ref d), .. } if d.host() == Some(deadline))
+        matches!(p.state, State::Waiting(crate::run_queue::WaitState::Futex { deadline: Some(ref d), .. }) if d.host() == Some(deadline))
     );
     Kernel::queue_one(2, &mut p, 18, 1);
     assert!(k.resume_event(&mut p));
@@ -3264,8 +3290,10 @@ fn continuous_deadlines_include_sleep_and_do_not_spin_on_unread_expired_timerfd(
     // Invalid epoll FD validation now belongs to this live source task;
     // the joined owner must not spin on its stale timeout metadata.
     assert_eq!(k.parallel_timeout(), Duration::from_millis(10));
-    k.processes.get_mut(&1).unwrap().state =
-        State::Sleep(Instant::now() + Duration::from_millis(1), 0);
+    k.processes.get_mut(&1).unwrap().state = State::Waiting(crate::run_queue::WaitState::Sleep {
+        deadline: Instant::now() + Duration::from_millis(1),
+        remaining: 0,
+    });
     assert_eq!(k.parallel_timeout(), Duration::from_millis(10));
     k.processes.get_mut(&1).unwrap().linux.trace = true;
     assert_eq!(k.parallel_timeout(), Duration::from_millis(10));
@@ -3279,19 +3307,21 @@ fn retained_futex_deadline_does_not_spin_the_live_cohort_owner() {
         .futexes
         .wait((0, 1, 0x1000), 1, 1, || Ok::<_, ()>(()))
         .unwrap();
-    k.processes.get_mut(&1).unwrap().state = State::Futex {
+    k.processes.get_mut(&1).unwrap().state = State::Waiting(crate::run_queue::WaitState::Futex {
         wait,
         deadline: Some(Instant::now().into()),
-    };
+    });
     assert_eq!(k.parallel_timeout(), Duration::from_millis(10));
     k.processes.get_mut(&1).unwrap().vm_id = 999;
     assert_eq!(k.parallel_timeout(), Duration::ZERO);
     k.processes.get_mut(&1).unwrap().vm_id = k.processes.read(&2).vm_id;
-    k.processes.get_mut(&1).unwrap().state = State::Sigwait {
-        mask: 0,
-        info: 0,
-        deadline: Some(Instant::now()),
-    };
+    k.processes.get_mut(&1).unwrap().state = State::Waiting(crate::run_queue::WaitState::Signal(
+        crate::run_queue::SignalWait::new(trames_kernel::signal::SignalWait::Timed {
+            mask: 0,
+            info: 0,
+            deadline: Some(Instant::now()),
+        }),
+    ));
     assert_eq!(k.parallel_timeout(), Duration::ZERO);
 }
 #[test]
@@ -3527,12 +3557,17 @@ fn gpu_wait_defers_caught_handlers_but_preserves_stop_continue() {
     let mut k = kernel();
     p.state = State::Gpu {
         retired: false,
-        peer_instructions: 0,
-        job: 1,
-        pc: 0x4000,
-        operation: 27,
         instructions: 0,
-        began: Instant::now(),
+        compile: crate::gpu::Compile {
+            call: crate::gpu::Call {
+                pc: 0x4000,
+                operation: 27,
+                args: [27, 0, 0],
+            },
+            job: 1,
+            peer_instructions: 0,
+            began: Instant::now(),
+        },
     };
     p.signals.actions.set_handler(10, 0x5000);
     Kernel::queue_one(1, &mut p, 10, 1);
@@ -3541,7 +3576,13 @@ fn gpu_wait_defers_caught_handlers_but_preserves_stop_continue() {
     Kernel::queue_one(1, &mut p, 19, 1);
     assert!(!k.deliver(1, &mut p).unwrap());
     assert!(!p.stopped());
-    assert!(matches!(p.state, State::Gpu { job: 1, .. }));
+    assert!(matches!(
+        p.state,
+        State::Gpu {
+            compile: crate::gpu::Compile { job: 1, .. },
+            ..
+        }
+    ));
     assert!(k.resume_gpu(1, &mut p));
     assert!(k.deliver(1, &mut p).unwrap()); // earlier SIGUSR1 enters once work completes
     assert_eq!(p.signals.frames, 1);
@@ -3573,7 +3614,10 @@ fn unrelated_headless_execution_does_not_wait_for_a_busy_native_address_space() 
         let mut device_owner = root.fork();
         device_owner.tgid = 2;
         device_owner.family.set_parent(1);
-        device_owner.state = State::Sleep(Instant::now() + Duration::from_secs(60), 0);
+        device_owner.state = State::Waiting(crate::run_queue::WaitState::Sleep {
+            deadline: Instant::now() + Duration::from_secs(60),
+            remaining: 0,
+        });
         published.send(k.gpu_context(&device_owner)).unwrap();
         k.processes.insert(1, root);
         k.processes.insert(2, device_owner);
@@ -3614,12 +3658,17 @@ fn source_exit_projection_never_replays_native_cleanup() {
         // the owner still retains the old GPU scheduling projection.
         peer.state = State::Gpu {
             retired: true,
-            peer_instructions: 0,
-            job: 1,
-            pc: 0x4000,
-            operation: 27,
             instructions: 0,
-            began: Instant::now(),
+            compile: crate::gpu::Compile {
+                call: crate::gpu::Call {
+                    pc: 0x4000,
+                    operation: 27,
+                    args: [27, 0, 0],
+                },
+                job: 1,
+                peer_instructions: 0,
+                began: Instant::now(),
+            },
         };
         assert!(peer.signals.io.try_exit_nonlast(2, 23 << 8));
         peer.linux.vfs.file_table_owner().retire(1);
@@ -3866,7 +3915,9 @@ fn released_vfork_acknowledges_stop_without_running_guest_code() {
     let mut k = kernel();
     let mut parent = process();
     let release = Arc::new(trames_kernel::vfork::Release::default());
-    parent.state = State::Completion(release.clone());
+    parent.state = State::Waiting(crate::run_queue::WaitState::Completion(
+        crate::run_queue::CompletionWait::new(release.clone()),
+    ));
     k.publish_io_tasks(Some((1, &parent)));
     let group = parent.signals.io.lifecycle().clone();
     let lease = group.enter(&parent.signals.io, 1);
@@ -3956,12 +4007,17 @@ fn a_removed_gpu_context_completes_once_without_reexecuting_the_stub() {
     k.instructions = 123;
     p.state = State::Gpu {
         retired: false,
-        peer_instructions: 0,
-        job: 1,
-        pc: 0x4000,
-        operation: 27,
         instructions: 10,
-        began: Instant::now(),
+        compile: crate::gpu::Compile {
+            call: crate::gpu::Call {
+                pc: 0x4000,
+                operation: 27,
+                args: [27, 0, 0],
+            },
+            job: 1,
+            peer_instructions: 0,
+            began: Instant::now(),
+        },
     };
     assert!(k.resume_gpu(1, &mut p));
     assert!(matches!(p.state, State::Ready));
@@ -3979,12 +4035,17 @@ fn worker_gpu_completion_preserves_accepted_retirement_and_uses_local_deadlines(
     k.instructions = 123;
     p.state = State::Gpu {
         retired: true,
-        peer_instructions: 0,
-        job: 1,
-        pc: 0x4000,
-        operation: 27,
         instructions: 10,
-        began: Instant::now(),
+        compile: crate::gpu::Compile {
+            call: crate::gpu::Call {
+                pc: 0x4000,
+                operation: 27,
+                args: [27, 0, 0],
+            },
+            job: 1,
+            peer_instructions: 0,
+            began: Instant::now(),
+        },
     };
     assert!(k.resume_gpu(1, &mut p));
     assert_eq!(k.instructions, 123);
@@ -3992,12 +4053,17 @@ fn worker_gpu_completion_preserves_accepted_retirement_and_uses_local_deadlines(
     let k = spinning_peers();
     k.processes.get_mut(&1).unwrap().state = State::Gpu {
         retired: true,
-        peer_instructions: 0,
-        job: 1,
-        pc: 0x4000,
-        operation: 27,
         instructions: 0,
-        began: Instant::now(),
+        compile: crate::gpu::Compile {
+            call: crate::gpu::Call {
+                pc: 0x4000,
+                operation: 27,
+                args: [27, 0, 0],
+            },
+            job: 1,
+            peer_instructions: 0,
+            began: Instant::now(),
+        },
     };
     assert_eq!(k.parallel_timeout(), Duration::from_millis(10));
 }
@@ -4481,12 +4547,17 @@ fn stop_continue_preserves_a_blocked_timer() {
     let mut p = process();
     let mut k = kernel();
     let deadline = Instant::now() + Duration::from_secs(1);
-    p.state = State::Sleep(deadline, 0);
+    p.state = State::Waiting(crate::run_queue::WaitState::Sleep {
+        deadline: deadline,
+        remaining: 0,
+    });
     Kernel::queue_one(1, &mut p, 19, 1);
     k.deliver(1, &mut p).unwrap();
     assert!(p.stopped());
     Kernel::queue_one(1, &mut p, 18, 1);
-    assert!(matches!(p.state,State::Sleep(d,_) if d==deadline));
+    assert!(
+        matches!(p.state,State::Waiting(crate::run_queue::WaitState::Sleep { deadline: d, remaining: _ }) if d==deadline)
+    );
 }
 #[test]
 fn restart_rewinds_the_syscall_and_eintr_does_not() {

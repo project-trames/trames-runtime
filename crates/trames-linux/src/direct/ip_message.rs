@@ -834,7 +834,7 @@ mod tests {
                 .start(number, a, &mut m, 1, &Arc::downgrade(&target), None)
                 .unwrap()
             {
-                IoAttempt::SocketCheckpoint(call) => call,
+                IoAttempt::SocketCheckpoint(call) => *call,
                 _ => panic!("raw EPIPE must retain task handoff"),
             };
             assert!(call.pipe_signal());
@@ -948,7 +948,7 @@ mod tests {
                     .start(number, args, &mut m, 1, &Arc::downgrade(&target), None)
                     .unwrap()
                 {
-                    IoAttempt::SocketCheckpoint(call) => call,
+                    IoAttempt::SocketCheckpoint(call) => *call,
                     _ => panic!("expected accepted raw IP wait"),
                 };
                 let old = call.socket_handle().unwrap();
@@ -1209,7 +1209,7 @@ mod tests {
             trames_net::wait(&[(old.clone(), 1)], Duration::from_secs(2)).unwrap();
             m.check_wait = Some(m.read_wait.clone());
             let checking = crate::direct::test_memory::page_block(d.retry_owned_socket(
-                call,
+                *call,
                 &mut m,
                 1,
                 &Arc::downgrade(&target),
@@ -1248,7 +1248,7 @@ mod tests {
                     .start_socket_control(number, args, &mut m, 1, &Arc::downgrade(&target))
                     .unwrap()
                 {
-                    IoAttempt::SocketCheckpoint(call) => call,
+                    IoAttempt::SocketCheckpoint(call) => *call,
                     _ => panic!("empty blocking receive must retain"),
                 };
                 let old = call.socket_handle().unwrap();

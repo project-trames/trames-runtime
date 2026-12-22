@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! VM quiescence owns jobs, never their guest bytes. The queue mutex publishes
-//! handoff; the relaxed bit only asks a running CPU to return its current slice.
+//! VM quiescence owns jobs, never their guest bytes. Closing admission
+//! fences independent CPU claims before the controller collects the queues.
 // Jobs retain their allocation through queues and VM checkpoints.
 // Moving only Box pointers also avoids copying CPUs and translation caches.
 #![allow(clippy::vec_box)]
 use super::mm_pause::Paused;
 use super::*;
 use crate::workers::Sender;
-use core::sync::atomic::AtomicBool;
+use core::sync::atomic::{AtomicBool, AtomicUsize};
 use trames_kernel::execution::{
     checkpoint::{Publication, Ready},
     dependencies::Dependencies,
@@ -15,7 +15,11 @@ use trames_kernel::execution::{
 
 pub(crate) struct Domain<M> {
     pub id: u64,
-    paused: AtomicBool,
+    // The low bit closes admission. The rest counts CPUs executing this
+    // mm, including hardware rendezvous until the original slot returns.
+    // Admission and pause must be one decision when idle CPUs wake without
+    // holding the control lock. It does not count sleeping tasks.
+    admissions: AtomicUsize,
     memory_pause: AtomicBool,
     host_pause: Arc<AtomicBool>,
     // The directory changes only when a CPU first executes this mm. Control
@@ -177,7 +181,7 @@ impl<M> Domain<M> {
         dispatch_exits(exits);
     }
     fn pause(&self, exits: &mut ExitRequests) {
-        self.paused.store(true, Ordering::Relaxed);
+        self.admissions.fetch_or(1, Ordering::AcqRel);
         self.interrupt(exits);
     }
     pub fn interrupted(&self) -> bool {
@@ -205,14 +209,34 @@ impl<M> Domain<M> {
         }
     }
     pub fn paused(&self) -> bool {
-        self.paused.load(Ordering::Relaxed)
+        self.admissions.load(Ordering::Relaxed) & 1 != 0
+    }
+    fn reopen(&self) {
+        self.admissions.fetch_and(!1, Ordering::Release);
+    }
+    pub(super) fn running(&self) -> usize {
+        self.admissions.load(Ordering::Acquire) >> 1
+    }
+    pub(super) fn admit_local(&self) -> bool {
+        // No retry under contention. If a pause or another CPU changes the
+        // word, the owner returns to coordinated selection without a job.
+        let count = self.admissions.load(Ordering::Relaxed);
+        count & 1 == 0
+            && self
+                .admissions
+                .compare_exchange(count, count + 2, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+    }
+    pub(super) fn release_cpu(&self) {
+        let previous = self.admissions.fetch_sub(2, Ordering::Release);
+        debug_assert!(previous >= 2);
     }
     pub fn memory_pause_requested(&self) -> bool {
         self.memory_pause.load(Ordering::Relaxed)
     }
     fn pause_mappings<C: Cpu>(&self, exits: &mut ExitRequests) {
         self.memory_pause.store(true, Ordering::Relaxed);
-        self.paused.store(true, Ordering::Relaxed);
+        self.admissions.fetch_or(1, Ordering::AcqRel);
         for (&slot, cell) in self.interrupts.lock().iter() {
             // An allocated but currently empty slot needs neither an IPI
             // nor a deferred interrupt on the next assignment.
@@ -235,7 +259,6 @@ struct Entry<C: Cpu> {
     domain: Arc<Domain<C::Access>>,
     jobs: Vec<Box<Job<C>>>,
     parked: BTreeMap<u32, Arc<Paused<C::Access>>>,
-    running: usize,
     members: usize,
     publication: Publication,
     repeat_bytes: bool,
@@ -247,11 +270,10 @@ struct Entry<C: Cpu> {
 }
 impl<C: Cpu> Entry<C> {
     fn quiescent(&self) -> bool {
-        Self::all_returned(&self.domain, self.running, &self.parked)
+        Self::all_returned(&self.domain, &self.parked)
     }
     fn all_returned(
         domain: &Domain<C::Access>,
-        running: usize,
         parked: &BTreeMap<u32, Arc<Paused<C::Access>>>,
     ) -> bool {
         let paused = if domain.memory_pause_requested() {
@@ -262,13 +284,13 @@ impl<C: Cpu> Entry<C> {
         } else {
             0
         };
-        running == paused
+        domain.running() == paused
     }
     // An aborted mapping rendezvous no longer accounts for a running CPU.
     // Its earlier notification may already have been consumed. Leave an
     // owned checkpoint alone, and rearm the rest for the final cold return.
     fn require_return(&mut self, ready: &mut Ready) {
-        if self.running != 0 && self.publication.withdraw(ready) {
+        if self.domain.running() != 0 && self.publication.withdraw(ready) {
             self.quiescent = None;
         }
     }
@@ -291,7 +313,7 @@ pub(super) struct Domains<C: Cpu> {
     pub host_pause: Arc<AtomicBool>,
     entries: BTreeMap<u64, Entry<C>>,
     dependencies: Dependencies,
-    tasks: BTreeMap<u32, u64>,
+    pub(super) tasks: BTreeMap<u32, u64>,
     retired: Vec<u64>,
     ready_checkpoints: Ready,
     #[cfg(all(test, trames_interpreter_conformance))]
@@ -408,7 +430,7 @@ impl<C: Cpu> Domains<C> {
             Entry::<C> {
                 domain: Arc::new(Domain {
                     id,
-                    paused: AtomicBool::new(false),
+                    admissions: AtomicUsize::new(0),
                     memory_pause: AtomicBool::new(false),
                     host_pause: self.host_pause.clone(),
                     interrupts: ControlLock::new(BTreeMap::new()),
@@ -420,7 +442,6 @@ impl<C: Cpu> Domains<C> {
                 }),
                 jobs: Vec::new(),
                 parked: BTreeMap::new(),
-                running: 0,
                 members: 0,
                 publication: Publication::default(),
                 repeat_bytes: false,
@@ -440,7 +461,7 @@ impl<C: Cpu> Domains<C> {
         let entry = self.entries.get_mut(&id).unwrap();
         entry.members -= 1;
         if entry.members == 0 {
-            assert_eq!(entry.running, 0);
+            assert_eq!(entry.domain.running(), 0);
 
             assert!(entry.jobs.is_empty());
             if !entry.publication.owned() {
@@ -459,7 +480,7 @@ impl<C: Cpu> Domains<C> {
         let id = self.tasks.remove(&pid).expect("owned original task");
         let entry = self.entries.get_mut(&id).unwrap();
         assert!(entry.publication.owned() && entry.domain.paused());
-        assert_eq!(entry.running, 0);
+        assert_eq!(entry.domain.running(), 0);
 
         entry.members -= 1;
     }
@@ -531,8 +552,8 @@ impl<C: Cpu> Domains<C> {
     }
     pub fn running(&mut self, pid: u32) {
         let entry = self.entry(pid);
-        assert!(!entry.domain.paused());
-        entry.running += 1;
+        let previous = entry.domain.admissions.fetch_add(2, Ordering::Relaxed);
+        assert_eq!(previous & 1, 0, "admission to a paused domain");
     }
     fn entry(&mut self, pid: u32) -> &mut Entry<C> {
         let id = self.tasks[&pid];
@@ -540,7 +561,7 @@ impl<C: Cpu> Domains<C> {
     }
     pub fn returned(&mut self, pid: u32) -> Option<Box<C::Access>> {
         let entry = self.entry(pid);
-        entry.running -= 1;
+        entry.domain.release_cpu();
         let paused = entry.parked.get(&pid)?;
         assert!(
             paused.aborted(),
@@ -642,8 +663,7 @@ impl<C: Cpu> Domains<C> {
             if entry
                 .publication
                 .publish_if(&mut self.ready_checkpoints, || {
-                    entry.domain.paused()
-                        && Entry::<C>::all_returned(&entry.domain, entry.running, &entry.parked)
+                    entry.domain.paused() && Entry::<C>::all_returned(&entry.domain, &entry.parked)
                 })
             {
                 entry.quiescent = Some(Instant::now());
@@ -694,7 +714,7 @@ impl<C: Cpu> Domains<C> {
             (entry.layouts
                 && entry.domain.paused()
                 && !entry.publication.owned()
-                && entry.running == 0
+                && entry.domain.running() == 0
                 && entry.jobs.iter().all(|job| job.work.task.is_some()))
             .then_some(id)
         })?;
@@ -801,7 +821,7 @@ impl<C: Cpu> Domains<C> {
         let entry = self.entries.get_mut(&id).unwrap();
         if checkpoint.ids.insert(id) {
             // A fork made a new mm. It has no execution or service actor yet.
-            assert_eq!(entry.running, 0);
+            assert_eq!(entry.domain.running(), 0);
 
             assert!(entry.jobs.is_empty());
             entry.domain.pause(exits);
@@ -920,7 +940,7 @@ impl<C: Cpu> Domains<C> {
         let mut ready = Vec::new();
         for id in ids {
             let entry = self.entries.get_mut(&id).unwrap();
-            entry.domain.paused.store(false, Ordering::Relaxed);
+            entry.domain.reopen();
             entry.domain.memory_pause.store(false, Ordering::Relaxed);
             entry.requested = None;
             entry.quiescent = None;
@@ -937,7 +957,7 @@ impl<C: Cpu> Domains<C> {
     pub fn drain(&mut self) -> Vec<Box<Job<C>>> {
         let mut jobs = Vec::new();
         for entry in self.entries.values_mut() {
-            assert_eq!(entry.running, 0);
+            assert_eq!(entry.domain.running(), 0);
 
             assert!(
                 !entry.publication.owned(),
@@ -979,7 +999,7 @@ mod tests {
         Arc::new(Domain {
             id,
             membarrier_registered: None,
-            paused: AtomicBool::new(false),
+            admissions: AtomicUsize::new(0),
             memory_pause: AtomicBool::new(false),
             host_pause: Arc::default(),
             interrupts: ControlLock::default(),
@@ -1064,7 +1084,7 @@ mod tests {
                     send(|exits| mm.pause(exits));
                     gate.wait();
                     gate.wait();
-                    mm.paused.store(false, Ordering::Relaxed);
+                    mm.reopen();
                 }
             });
             let mut cache = CpuBinding::default();
@@ -1240,7 +1260,7 @@ mod tests {
         let domain = Arc::new(Domain::<trames_memory::TaskMemory> {
             membarrier_registered: None,
             id: 1,
-            paused: AtomicBool::new(false),
+            admissions: AtomicUsize::new(0),
             memory_pause: AtomicBool::new(false),
             host_pause: Arc::default(),
             interrupts: ControlLock::new(BTreeMap::new()),
@@ -1252,7 +1272,7 @@ mod tests {
         assert_eq!(interrupt.0.load(Ordering::Relaxed), 1);
         assert!(domain.enter(1, Arc::new(AtomicBool::new(false))).is_none());
         drop(guard);
-        domain.paused.store(false, Ordering::Relaxed);
+        domain.reopen();
         let guard = domain.enter(0, Arc::new(AtomicBool::new(false))).unwrap();
         assert!(guard.bind_interrupt(interrupt.clone()));
         drop(guard);
@@ -1269,13 +1289,14 @@ mod tests {
                 Box::new(a.parallel_view(&mut Default::default()).unwrap()),
                 &epoch,
             ));
-            let (original, view) = {
-                let q = epoch.queues.lock();
-                (
-                    (&*q.ready[0]) as *const Job as usize,
-                    q.ready[0].work.memory.as_deref().unwrap() as *const _ as usize,
-                )
-            };
+            let mut identity = None;
+            epoch.inspect_ready(&epoch.queues.lock(), |job| {
+                identity = Some((
+                    job as *const Job as usize,
+                    job.work.memory.as_deref().unwrap() as *const _ as usize,
+                ));
+            });
+            let (original, view) = identity.unwrap();
             epoch.pause_host(true);
             let mut b = memory();
             let second = job(
@@ -1286,11 +1307,8 @@ mod tests {
             epoch.add(second);
             {
                 let q = epoch.queues.lock();
-                assert_eq!(q.ready.len(), 2);
-                assert!(q
-                    .ready
-                    .iter()
-                    .all(|j| j.domain.as_ref().unwrap().interrupted()));
+                assert_eq!(epoch.runnable.len(), 2);
+                epoch.inspect_ready(&q, |j| assert!(j.domain.as_ref().unwrap().interrupted()));
             }
             assert!(epoch.additional_slots(1, 4).next().is_none());
             assert!(!epoch.idle());
@@ -1653,6 +1671,8 @@ mod tests {
     fn slice_extension_rechecks_competitors_deadlines_domain_and_control() {
         use trames_engine::SliceControl;
         let epoch = Epoch::new(Arc::new(Control::new(10000)));
+        epoch.active_slots.store(1, Ordering::Relaxed);
+        epoch.running_slots.store(1, Ordering::Relaxed);
         let original = domain(7);
         let allowed = || true;
         let slice = super::super::mm_pause::Slice {
@@ -1662,17 +1682,18 @@ mod tests {
             continuation: &allowed,
         };
         assert!(slice.can_extend_slice());
-        epoch.ready_slots.store(1 << 1, Ordering::Relaxed);
+        epoch.runnable.change(1, 0, 1);
         assert!(
             slice.can_extend_slice(),
             "a task pinned elsewhere is not a competitor"
         );
-        epoch.ready_slots.store(1, Ordering::Relaxed);
+        epoch.runnable.change(1, 1, 0);
+        epoch.runnable.change(0, 0, 1);
         assert!(!slice.can_extend_slice());
-        epoch.ready_slots.store(0, Ordering::Relaxed);
+        epoch.runnable.change(0, 1, 0);
         send(|exits| original.pause(exits));
         assert!(!slice.can_extend_slice());
-        original.paused.store(false, Ordering::Relaxed);
+        original.reopen();
         let denied = || false;
         assert!(!super::super::mm_pause::Slice {
             epoch: Some(&epoch),
@@ -1684,9 +1705,9 @@ mod tests {
         let now = Instant::now();
         epoch.publish_deadline(Some(now));
         assert_eq!(slice.maintenance_deadline(), Some(now));
-        epoch.idle_slots.store(1, Ordering::Release);
+        epoch.active_slots.store(3, Ordering::Release);
         assert_eq!(slice.maintenance_deadline(), None);
-        epoch.idle_slots.store(0, Ordering::Release);
+        epoch.active_slots.store(1, Ordering::Release);
         assert!(
             !slice.can_extend_slice(),
             "due maintenance wins at the quantum boundary"
@@ -1755,19 +1776,22 @@ mod tests {
             epoch.add(job);
         }
         let mut q = epoch.queues.lock();
-        q.ready.reserve(32);
-        let capacity = q.ready.capacity();
-        assert_eq!(q.parked.len(), 3);
+        let mut original = BTreeMap::new();
+        epoch.inspect_ready(&q, |j| {
+            original.insert(j.work.pid, j as *const _ as usize);
+        });
+        assert_eq!(epoch.sleepers.ids().len(), 3);
         let mut exits = ExitRequests::default();
         q.domains.pause_bytes(id.unwrap(), &mut exits);
         epoch.capture_paused(&mut q);
-        assert_eq!(
-            q.ready.iter().map(|job| job.work.pid).collect::<Vec<_>>(),
-            [1, 3, 4]
-        );
-        assert_eq!(q.ready.capacity(), capacity);
-        assert_eq!(q.parked.keys().copied().collect::<Vec<_>>(), [6, 7]);
-        assert_eq!(q.parked.next_deadline(), Some(now + Duration::from_secs(6)));
+        let mut remaining = Vec::new();
+        epoch.inspect_ready(&q, |j| {
+            remaining.push(j.work.pid);
+            assert_eq!(original[&j.work.pid], j as *const _ as usize);
+        });
+        assert_eq!(remaining, [1, 3, 4]);
+        assert_eq!(epoch.sleepers.ids(), [6, 7]);
+        assert_eq!(q.events.next_deadline(), Some(now + Duration::from_secs(6)));
         let checkpoint = q.domains.take(false).unwrap();
         assert_eq!(
             checkpoint
@@ -1829,7 +1853,7 @@ mod tests {
             .pause_memory_worker(2, 1, false, &mut peer.work.memory)
             .unwrap();
         assert!(domains.suspended(original.id));
-        assert_eq!(domains.entries[&original.id].running, 1); // occupied original slot
+        assert_eq!(domains.entries[&original.id].domain.running(), 1); // occupied original slot
         let mut checkpoint = domains.take(false).unwrap();
         assert_eq!(checkpoint.peers.len(), 1);
         assert_eq!(
@@ -1864,7 +1888,7 @@ mod tests {
         let (ready, wake) = send(|exits| domains.restore(checkpoint, true, exits));
         assert_eq!(ready.len(), 1);
         assert!(!guard.pending());
-        assert_eq!(domains.entries[&original.id].running, 1);
+        assert_eq!(domains.entries[&original.id].domain.running(), 1);
         for p in wake {
             p.resume();
         }
@@ -2080,7 +2104,8 @@ mod tests {
         ) else {
             panic!("must wait")
         };
-        epoch.park_io(waiting, pending);
+        waiting.io = crate::run_queue::Io::Armed(pending);
+        epoch.park_io(waiting);
         epoch.checkpoint(caller, SliceOutcome::Syscall { instructions: 1 });
         let mut checkpoint = epoch.take_checkpoint().unwrap();
         v.close(reader).unwrap();

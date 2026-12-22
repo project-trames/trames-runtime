@@ -1180,44 +1180,66 @@ fn sendfile_error_still_waits_for_position_store() {
 
 #[test]
 fn source_file_copy_preserves_explicit_offsets_and_implicit_cursors() {
-    let mut v = trames_vfs::Vfs::default();
-    v.import_file(b"/source", b"abcdef".to_vec()).unwrap();
-    v.import_file(b"/target", Vec::new()).unwrap();
-    let a = v.open_at(-100, b"/source", 2, 0).unwrap();
-    let b = v.open_at(-100, b"/target", 2, 0).unwrap();
-    let mut epoch = trames_vfs::FileEpoch::default();
-    let caps = epoch.capture(&v, true);
-    let (send, receive) = std::sync::mpsc::channel();
-    let direct = DirectSyscalls::default()
-        .with_files(caps)
-        .with_membership(v.shared_files())
-        .with_paths(v.path_queries())
-        .with_file_executor(Arc::new(Queue(send)));
-    let mut memory = Memory::default();
-    memory.map(0x10000, PAGE_SIZE, Permissions::RW).unwrap();
-    memory.write_array(0x10000, 1u64.to_le_bytes()).unwrap();
-    memory.write_array(0x10008, 2u64.to_le_bytes()).unwrap();
-    let args = [a as u64, 0x10000, b as u64, 0x10008, 3, 0];
-    let target = t();
-    let Some(IoAttempt::Blocked(wait)) =
-        direct.start_file_call(285, args, &mut memory, 1, &Arc::downgrade(&target))
-    else {
-        panic!("accepted file copy");
-    };
-    let (work, result) = receive.recv_timeout(Duration::from_secs(2)).unwrap();
-    result.complete(work.run());
-    let pending = wait.file_pending().unwrap();
-    drop(wait);
-    assert!(matches!(
-        direct.start_retained_file(pending, 285, args, &mut memory, 1, &Arc::downgrade(&target)),
-        IoAttempt::Complete(Ok(3))
-    ));
-    assert_eq!(memory.read_u64(0x10000).unwrap(), 4);
-    assert_eq!(memory.read_u64(0x10008).unwrap(), 5);
-    assert_eq!(v.pread(b, 32, 0).unwrap(), b"\0\0bcd");
-    assert_eq!(v.seek(a, 0, 1).unwrap(), 0);
-    assert_eq!(v.seek(b, 0, 1).unwrap(), 0);
-    epoch.finish();
+    for persistent in [false, true] {
+        let (store, mut v) = if persistent {
+            let (path, v) = disk();
+            (Some(path), v)
+        } else {
+            (None, trames_vfs::Vfs::default())
+        };
+        v.import_file(b"/source", b"abcdef".to_vec()).unwrap();
+        v.import_file(b"/target", Vec::new()).unwrap();
+        let a = v.open_at(-100, b"/source", 2, 0).unwrap();
+        let b = v.open_at(-100, b"/target", 2, 0).unwrap();
+        let mut epoch = trames_vfs::FileEpoch::default();
+        let caps = epoch.capture(&v, true);
+        let (send, receive) = std::sync::mpsc::channel();
+        let direct = DirectSyscalls::default()
+            .with_files(caps)
+            .with_membership(v.shared_files())
+            .with_paths(v.path_queries())
+            .with_file_executor(Arc::new(Queue(send)));
+        let mut memory = Memory::default();
+        memory.map(0x10000, PAGE_SIZE, Permissions::RW).unwrap();
+        memory.write_array(0x10000, 1u64.to_le_bytes()).unwrap();
+        memory.write_array(0x10008, 2u64.to_le_bytes()).unwrap();
+        let args = [a as u64, 0x10000, b as u64, 0x10008, 3, 0];
+        let target = t();
+        let started = direct.start_file_call(285, args, &mut memory, 1, &Arc::downgrade(&target));
+        if persistent {
+            let Some(IoAttempt::Blocked(wait)) = started else {
+                panic!("persistent copy must leave the execution slot");
+            };
+            let (work, result) = receive.recv_timeout(Duration::from_secs(2)).unwrap();
+            result.complete(work.run());
+            let pending = wait.file_pending().unwrap();
+            drop(wait);
+            assert!(matches!(
+                direct.start_retained_file(
+                    pending,
+                    285,
+                    args,
+                    &mut memory,
+                    1,
+                    &Arc::downgrade(&target)
+                ),
+                IoAttempt::Complete(Ok(3))
+            ));
+        } else {
+            assert!(matches!(started, Some(IoAttempt::Complete(Ok(3)))));
+        }
+        assert!(receive.try_recv().is_err());
+        assert_eq!(memory.read_u64(0x10000).unwrap(), 4);
+        assert_eq!(memory.read_u64(0x10008).unwrap(), 5);
+        assert_eq!(v.pread(b, 32, 0).unwrap(), b"\0\0bcd");
+        assert_eq!(v.seek(a, 0, 1).unwrap(), 0);
+        assert_eq!(v.seek(b, 0, 1).unwrap(), 0);
+        epoch.finish();
+        drop((direct, v));
+        if let Some(path) = store {
+            std::fs::remove_dir_all(path).unwrap();
+        }
+    }
 }
 
 #[test]

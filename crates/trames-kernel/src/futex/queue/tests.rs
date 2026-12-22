@@ -593,7 +593,7 @@ fn futex2_requeue_preserves_ticket_and_rechecks_the_source_word() {
 fn legacy_page_wait_retains_the_deadline_and_wake_op_commits_once() {
     use crate::{
         futex::entry::{
-            legacy::{Checked, Modify, Update},
+            legacy::{Modify, Update},
             Access, Call, Ready,
         },
         user_access::Failure,
@@ -619,12 +619,6 @@ fn legacy_page_wait_retains_the_deadline_and_wake_op_commits_once() {
         }
         fn shared_key(&self, _: u64) -> Result<Option<Key>, Failure<u64>> {
             unreachable!()
-        }
-    }
-    impl Checked for Memory {
-        fn check(&self, at: u64, write: bool) -> Result<(), Failure<u64>> {
-            assert_eq!(at, if write { B.2 } else { A.2 });
-            Ok(())
         }
     }
     impl Modify for Memory {
@@ -729,7 +723,7 @@ fn pi_handoff_survives_a_fault_after_the_first_candidate_times_out() {
 #[test]
 fn absolute_bitset_deadline_does_not_move_when_preempted_during_conversion() {
     use crate::{
-        futex::entry::{legacy::Checked, Access, Call, Ready},
+        futex::entry::{Access, Call, Ready},
         user_access::Failure,
     };
     use core::time::Duration;
@@ -746,11 +740,6 @@ fn absolute_bitset_deadline_does_not_move_when_preempted_during_conversion() {
         }
         fn shared_key(&self, _: u64) -> Result<Option<Key>, Failure<()>> {
             unreachable!()
-        }
-    }
-    impl Checked for Memory {
-        fn check(&self, _: u64, _: bool) -> Result<(), Failure<()>> {
-            Ok(())
         }
     }
     let table: Arc<Table<Local>> = Arc::default();

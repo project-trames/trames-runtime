@@ -382,6 +382,11 @@ impl Vfs {
         }
     }
     pub fn executable_display(&self, file: &ExecutableFile) -> Vec<u8> {
+        self.display().executable_display(file)
+    }
+}
+impl PathDisplay<'_> {
+    pub(super) fn executable_display(&self, file: &ExecutableFile) -> Vec<u8> {
         let mount = file.mount.as_ref().map(|mount| {
             self.mount_for_path(Some(&OpenMount::Shared(mount.clone())))
                 .expect("retained executable mount")

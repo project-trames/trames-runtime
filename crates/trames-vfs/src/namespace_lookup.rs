@@ -247,7 +247,25 @@ impl Vfs {
         Self::filesystem_used_bytes(&self.fs.borrow())
     }
     pub fn cwd(&self) -> Result<Vec<u8>> {
-        self.cwd_name::<false>(&self.context.paths.borrow())
+        self.display().cwd()
+    }
+    pub(super) fn cwd_name<const GETCWD: bool>(
+        &self,
+        paths: &fs_context::Paths,
+    ) -> Result<Vec<u8>> {
+        self.display().cwd_name::<GETCWD>(paths)
+    }
+}
+impl PathDisplay<'_> {
+    pub(super) fn pseudo_path(&self, node: &NodeRef) -> Option<Vec<u8>> {
+        if let Some(task) = self.task {
+            task.pseudo.borrow().path_of(node)
+        } else {
+            self.nodes.as_ref()?.borrow().path_of(node)
+        }
+    }
+    pub fn cwd(&self) -> Result<Vec<u8>> {
+        self.cwd_name::<false>(&self.paths.borrow())
     }
     pub(super) fn cwd_name<const GETCWD: bool>(
         &self,
@@ -257,13 +275,15 @@ impl Vfs {
         self.render_path::<GETCWD>(&location, &self.root_location_in(paths)?)
     }
     pub(super) fn path_of(&self, node: &NodeRef) -> Result<Vec<u8>> {
-        if let Some(path) = self.pseudo.borrow().path_of(node) {
+        if let Some(path) = self.pseudo_path(node) {
             return Ok(path);
         }
         let fs = self.fs.borrow();
         let result = node.borrow().path_in(&fs.paths, b"/").ok_or(Errno(2));
         result
     }
+}
+impl Vfs {
     pub fn regular_file_fd(&self, fd: u32) -> Result<bool> {
         Ok(self.descriptor(fd)?.open.borrow().is_regular_file())
     }

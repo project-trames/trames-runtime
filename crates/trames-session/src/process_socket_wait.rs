@@ -22,7 +22,10 @@ fn joined_sigsuspend_preserves_temporary_handler_mask_and_restores_original_mask
         [0x1000, 8, 0, 0, 0, 0],
         &mut CapturedOutput::default(),
     );
-    assert!(matches!(p.state, State::Signal(_)));
+    assert!(matches!(
+        p.state,
+        State::Waiting(crate::run_queue::WaitState::Signal(_))
+    ));
     Kernel::queue_one(1, &mut p, 10, 1);
     assert!(k.deliver(1, &mut p).unwrap());
     assert_eq!(p.signals.mask, temporary | (1 << 9));
@@ -1059,7 +1062,7 @@ fn accepted_socket_checkpoint_keeps_original_ofd_and_next_svc_uses_new_filter() 
         .start_socket_control(202, args, &mut p.memory, 1, &Arc::downgrade(&k.byte_target))
         .unwrap()
     {
-        trames_linux::IoAttempt::SocketCheckpoint(call) => call,
+        trames_linux::IoAttempt::SocketCheckpoint(call) => *call,
         _ => panic!("owner target has no host reactor"),
     };
     p.held_io.socket = Some(call);
@@ -1625,7 +1628,7 @@ fn joined_pty_wait_and_signal_handoff_keep_accepted_endpoints_after_fd_reuse() {
         )
         .unwrap()
     {
-        trames_linux::IoAttempt::ByteCheckpoint(file) => file,
+        trames_linux::IoAttempt::ByteCheckpoint(file) => *file,
         _ => panic!("terminal input signal must retain its original endpoint"),
     };
     p.linux.vfs.close(master).unwrap();
@@ -2053,7 +2056,7 @@ fn local_message_resume_uses_the_worker_accepted_ofd_after_membership_reuse() {
         )
         .unwrap()
     {
-        trames_linux::IoAttempt::Blocked(wait) => wait.retained_byte.unwrap(),
+        trames_linux::IoAttempt::Blocked(mut wait) => wait.retained_byte.take().unwrap(),
         _ => panic!("expected original message wait"),
     };
     let identity = file.ofd_identity();
@@ -2527,7 +2530,7 @@ fn unix_packet_bytes_messages_and_capacity_waits_run_on_workers_with_one_entry_d
                         let limit = k.instructions + 100_000;
                         assert!(k
                         .parallel_round(&mut trames_linux::CapturedOutput::default(), limit)
-                        .unwrap(), "send={send} filtered={filtered} slots={slots} syscalls={} services={} states={:?}", k.syscalls, k.service_requests, k.processes.iter().map(|(id,p)| (id, match p.state { State::Blocked(n,_) => n, State::Futex{..} => 98, State::Ready=>0, _=>999 }, p.cpu.x(0), p.cpu.x(8), p.byte_wait.as_ref().map(|w| (w.signal.ready(),w.retained_byte.as_ref().and_then(|f|f.local_message_entry()).map(|e|e.0))), p.linux.vfs.readable_bytes(rx), p.held_io.byte.as_ref().map(|f| f.local_message_entry()))).collect::<Vec<_>>());
+                        .unwrap(), "send={send} filtered={filtered} slots={slots} syscalls={} services={} states={:?}", k.syscalls, k.service_requests, k.processes.iter().map(|(id,p)| (id, match p.state { State::Blocked(n,_) => n, State::Waiting(crate::run_queue::WaitState::Futex{..}) => 98, State::Ready=>0, _=>999 }, p.cpu.x(0), p.cpu.x(8), p.byte_wait.as_ref().map(|w| (w.signal.ready(),w.retained_byte.as_ref().and_then(|f|f.local_message_entry()).map(|e|e.0))), p.linux.vfs.readable_bytes(rx), p.held_io.byte.as_ref().map(|f| f.local_message_entry()))).collect::<Vec<_>>());
                         assert!(Instant::now()<until,"send={send} filtered={filtered} slots={slots}: datagram wait did not progress");
                     }
                     assert_eq!(

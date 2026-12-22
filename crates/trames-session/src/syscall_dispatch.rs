@@ -2,21 +2,22 @@
 //! One accepted syscall dispatcher over the caller's actual CPU and memory.
 //! Both warm View execution and cold original-mm custody use this same body.
 use crate::profile::{Cpu, SliceOutcome};
-use crate::run_queue::{Epoch, Job, WaitState};
+use crate::run_queue::{Epoch, Job, Return, WaitState};
 use crate::PendingEntry;
 use alloc::sync::Arc;
 use core::time::Duration;
+use trames_linux::IoAttempt;
 use trames_memory::{CpuMemory, TaskAccess as _};
 use trames_shared::prelude::*;
 use trames_shared::time::Instant;
 
+/// Only the decision to leave the current execution and its accounting.
+/// Pending calls and waits always belong to the task, including when a
+/// notification wins the race with parking.
 pub(crate) struct Step {
     pub outcome: Option<SliceOutcome>,
     pub thread_exit: Option<crate::worker_syscalls::Exit>,
-    pub parked: Option<WaitState>,
-    pub io: Option<trames_linux::PendingIo>,
-    pub maintenance: bool,
-    pub yielded: bool,
+    pub action: Option<Return>,
     pub scoped: bool,
     pub syscalls: u64,
     pub time: Duration,
@@ -31,7 +32,6 @@ pub(crate) fn execute<C: Cpu>(
     result: SliceOutcome,
 ) -> Step {
     use trames_memory::UserAbi;
-    memory.refresh_mappings();
     crate::profile::GuestAbi::with_user(memory, |memory| {
         execute_user(job, memory, epoch, index, result, None)
     })
@@ -48,7 +48,8 @@ pub(crate) fn execute_deferred<C: Cpu>(
     engine: &mut C::Engine,
 ) -> Step {
     use trames_memory::UserAbi;
-    memory.refresh_mappings();
+    // The worker has already ended CPU loans and observed the mapping
+    // epoch before checking trace, signals and the nature of this exit.
     crate::profile::GuestAbi::with_user(memory, |memory| {
         execute_user(job, memory, epoch, index, result, Some(engine))
     })
@@ -62,6 +63,13 @@ fn execution_state<C: Cpu>(
         None => cpu.architectural_state(),
     }
 }
+/// General entries may bind a translated Linux call (e.g. an accepted
+/// message). Typed entries already have the original ABI in the CPU.
+enum Reply {
+    General,
+    Typed,
+}
+
 fn execute_user<C: Cpu>(
     job: &mut Job<C>,
     memory: &mut impl CpuMemory,
@@ -75,15 +83,13 @@ fn execute_user<C: Cpu>(
     let cpu = &mut *work.cpu;
     let domain = job.domain.as_ref();
     let mut thread_exit = None;
-    let mut parked = None;
-    let mut parked_io = None;
-    let mut maintenance = false;
-    let mut yielded = false;
+    let mut action = None;
     let mut vm_checkpoint = false;
     let mut syscalls = 0;
     let mut syscall_time = Duration::ZERO;
     let mut io_entry = None;
-    let outcome = 'entry: {
+    let mut io_reply = None;
+    let mut outcome = 'entry: {
         work.trace.begin_cpu(work.pid, cpu);
         cpu.clear_exclusive();
 
@@ -123,7 +129,7 @@ fn execute_user<C: Cpu>(
                     {
                         job.entry.decision = Some(entry);
                         job.entry.outcome = Some(result);
-                        maintenance = true;
+                        action = Some(Return::Maintenance);
                         break 'entry Some(SliceOutcome::Yield { instructions: 0 });
                     }
                     if let Some(exit) = snapshot.exit_thread(work.pid, signal, &mut *memory) {
@@ -155,7 +161,7 @@ fn execute_user<C: Cpu>(
         if let Some(wait) = restart_wait {
             // A real Linux restart entry passed the same seccomp dispatcher.
             // Resume the accepted absolute deadline; never repeat guest import.
-            parked = Some(wait);
+            job.waiting = Some(wait);
             break 'entry Some(SliceOutcome::Yield { instructions: 0 });
         }
         if matches!(job.entry.import.as_deref(), Some(PendingEntry::Sleep(_)))
@@ -192,7 +198,7 @@ fn execute_user<C: Cpu>(
                             }
                             job.entry.import = Some(Box::new(PendingEntry::Sleep(call)));
                             job.entry.outcome = Some(result);
-                            parked =
+                            job.waiting =
                                 Some(WaitState::page(crate::run_queue::PageWait::new(fault.wait)));
                             break 'entry Some(SliceOutcome::Yield { instructions: 0 });
                         }
@@ -206,7 +212,7 @@ fn execute_user<C: Cpu>(
                     Ok(wait) => {
                         job.sleep_stop_generation =
                             snapshot.io_signals.lifecycle().stop_generation();
-                        parked = Some(wait);
+                        job.waiting = Some(wait);
                         break 'entry Some(SliceOutcome::Yield { instructions: 0 });
                     }
                     Err(error) => {
@@ -246,7 +252,7 @@ fn execute_user<C: Cpu>(
             let fault = call.fault().expect("original arch_prctl page wait");
             job.entry.import = Some(Box::new(PendingEntry::ArchPrctl(call)));
             job.entry.outcome = Some(result);
-            parked = Some(WaitState::page(crate::run_queue::PageWait::new(fault.wait)));
+            job.waiting = Some(WaitState::page(crate::run_queue::PageWait::new(fault.wait)));
             break 'entry Some(SliceOutcome::Yield { instructions: 0 });
         }
         if matches!(job.entry.import.as_deref(), Some(PendingEntry::Futex(_)))
@@ -285,7 +291,7 @@ fn execute_user<C: Cpu>(
                                 break 'entry None;
                             }
                             Err(wait) => {
-                                parked = Some(wait);
+                                job.waiting = Some(wait);
                                 break 'entry Some(SliceOutcome::Yield { instructions: 0 });
                             }
                         }
@@ -308,7 +314,8 @@ fn execute_user<C: Cpu>(
                     Err(crate::futex_entry::Error::Page(fault)) => {
                         job.entry.import = Some(Box::new(PendingEntry::Futex(call)));
                         job.entry.outcome = Some(result);
-                        parked = Some(WaitState::page(crate::run_queue::PageWait::new(fault.wait)));
+                        job.waiting =
+                            Some(WaitState::page(crate::run_queue::PageWait::new(fault.wait)));
                         break 'entry Some(SliceOutcome::Yield { instructions: 0 });
                     }
                 }
@@ -340,7 +347,7 @@ fn execute_user<C: Cpu>(
                                 if let Some(signal) = &snapshot.io_wake {
                                     wait.bind(signal);
                                 }
-                                parked = Some(crate::run_queue::WaitState::Barrier(wait));
+                                job.waiting = Some(crate::run_queue::WaitState::Barrier(wait));
                                 if let Some(began) = began {
                                     syscall_time += began.elapsed();
                                 }
@@ -393,7 +400,7 @@ fn execute_user<C: Cpu>(
                     if let Some(wake) = work.syscalls.as_ref().and_then(|s| s.io_wake.as_ref()) {
                         wait.bind(wake);
                     }
-                    parked = Some(crate::run_queue::WaitState::Policy(wait));
+                    job.waiting = Some(crate::run_queue::WaitState::Policy(wait));
                     break 'entry Some(SliceOutcome::Yield { instructions: 0 });
                 }
             }
@@ -431,7 +438,7 @@ fn execute_user<C: Cpu>(
                     if let Some(signal) = work.syscalls.as_ref().and_then(|s| s.io_wake.as_ref()) {
                         wait.bind(signal);
                     }
-                    parked = Some(crate::run_queue::WaitState::Namespace(wait));
+                    job.waiting = Some(crate::run_queue::WaitState::Namespace(wait));
                     break 'entry Some(SliceOutcome::Yield { instructions: 0 });
                 }
             }
@@ -476,7 +483,7 @@ fn execute_user<C: Cpu>(
             match snapshot.return_io_signal(cpu, memory) {
                 Ok(None) => work.trace.record(cpu.syscall_result()),
                 Ok(Some(fault)) => {
-                    parked = Some(crate::run_queue::WaitState::page(
+                    job.waiting = Some(crate::run_queue::WaitState::page(
                         crate::run_queue::PageWait::new(fault.wait),
                     ));
                     syscalls += 1;
@@ -538,78 +545,15 @@ fn execute_user<C: Cpu>(
                         let attempt = snapshot
                             .direct
                             .start(number, args, &mut *memory, work.pid, &epoch.io_target, None)
-                            .unwrap_or(trames_linux::IoAttempt::Checkpoint);
+                            .unwrap_or(IoAttempt::Checkpoint);
                         if let Some(began) = began {
                             syscall_time += began.elapsed();
                         }
-                        match attempt {
-                            trames_linux::IoAttempt::HostError(error) => {
-                                epoch.fail_host_io(error);
-                                maintenance = true;
-                                break 'entry Some(SliceOutcome::Yield { instructions: 0 });
-                            }
-                            trames_linux::IoAttempt::Complete(result) => {
-                                if trames_linux::event_wait(number) {
-                                    snapshot.finish_event_mask(result);
-                                }
-                                work.trace.finish(
-                                    cpu,
-                                    result.unwrap_or_else(|e| 0u64.wrapping_sub(e.0 as u64)),
-                                );
-                                syscalls += 1;
-                                break 'entry None;
-                            }
-                            trames_linux::IoAttempt::Blocked(pending) => {
-                                if let Some(wait) = &pending.retained_poll {
-                                    snapshot.begin_wait_mask(wait);
-                                }
-                                parked_io = Some(pending);
-                                break 'entry Some(SliceOutcome::Yield { instructions: 0 });
-                            }
-                            trames_linux::IoAttempt::FileCheckpoint(file) => {
-                                let call = crate::run_queue::IoCall::from_file_checkpoint(
-                                    file, number, args,
-                                );
-                                for (i, value) in call.args.iter().enumerate() {
-                                    crate::profile::restore_argument(cpu, i, *value);
-                                }
-                                crate::profile::restore_number(cpu, call.number as u64);
-                                job.io = crate::run_queue::Io::Retry(call);
-                                break 'entry Some(result);
-                            }
-                            trames_linux::IoAttempt::ByteCheckpoint(file) => {
-                                let call = crate::run_queue::IoCall::from_byte(file, number, args);
-                                for (i, value) in call.args.iter().enumerate() {
-                                    crate::profile::restore_argument(cpu, i, *value);
-                                }
-                                crate::profile::restore_number(cpu, call.number as u64);
-                                job.io = crate::run_queue::Io::Retry(call);
-                                break 'entry Some(result);
-                            }
-                            trames_linux::IoAttempt::SocketCheckpoint(socket) => {
-                                for (i, value) in socket.args.iter().enumerate() {
-                                    crate::profile::restore_argument(cpu, i, *value);
-                                }
-                                crate::profile::restore_number(cpu, socket.number as u64);
-                                job.io = crate::run_queue::Io::Retry(
-                                    crate::run_queue::IoCall::from_socket(socket),
-                                );
-                                break 'entry Some(result);
-                            }
-                            trames_linux::IoAttempt::WaitCheckpoint(wait) => {
-                                let call = crate::run_queue::IoCall::from_wait(wait);
-                                for (i, value) in call.args.iter().enumerate() {
-                                    crate::profile::restore_argument(cpu, i, *value);
-                                }
-                                crate::profile::restore_number(cpu, call.number as u64);
-                                job.io = crate::run_queue::Io::Retry(call);
-                                break 'entry Some(SliceOutcome::Syscall { instructions: 0 });
-                            }
-                            trames_linux::IoAttempt::Checkpoint => {
-                                job.entry.decision = Some(entry);
-                                break 'entry Some(result);
-                            }
+                        if matches!(attempt, IoAttempt::Checkpoint) {
+                            job.entry.decision = Some(entry);
                         }
+                        io_reply = Some((attempt, Reply::General));
+                        break 'entry Some(result);
                     }
                     if let Some(attempt) = snapshot.direct.start_file_call(
                         number,
@@ -621,38 +565,11 @@ fn execute_user<C: Cpu>(
                         if let Some(began) = began {
                             syscall_time += began.elapsed();
                         }
-                        match attempt {
-                            trames_linux::IoAttempt::HostError(error) => {
-                                epoch.fail_host_io(error);
-                                maintenance = true;
-                                break 'entry Some(SliceOutcome::Yield { instructions: 0 });
-                            }
-                            trames_linux::IoAttempt::Complete(value) => {
-                                work.trace.finish(
-                                    cpu,
-                                    value.unwrap_or_else(|e| 0u64.wrapping_sub(e.0 as u64)),
-                                );
-                                syscalls += 1;
-                                break 'entry None;
-                            }
-                            trames_linux::IoAttempt::Blocked(pending) => {
-                                if let Some(wait) = &pending.retained_poll {
-                                    snapshot.begin_wait_mask(wait);
-                                }
-                                parked_io = Some(pending);
-                                break 'entry Some(SliceOutcome::Yield { instructions: 0 });
-                            }
-                            trames_linux::IoAttempt::FileCheckpoint(file) => {
-                                job.io = crate::run_queue::Io::Retry(
-                                    crate::run_queue::IoCall::from_file_checkpoint(
-                                        file, number, args,
-                                    ),
-                                );
-                                job.entry.decision = Some(entry);
-                                break 'entry Some(result);
-                            }
-                            _ => unreachable!("typed file entry"),
+                        if matches!(attempt, IoAttempt::FileCheckpoint(_)) {
+                            job.entry.decision = Some(entry);
                         }
+                        io_reply = Some((attempt, Reply::Typed));
+                        break 'entry Some(result);
                     }
                 }
                 if let Some(value) = snapshot.direct.invoke_epoll_control(number, args, &*memory) {
@@ -675,71 +592,11 @@ fn execute_user<C: Cpu>(
                         if let Some(began) = began {
                             syscall_time += began.elapsed();
                         }
-                        match attempt {
-                            trames_linux::IoAttempt::HostError(error) => {
-                                epoch.fail_host_io(error);
-                                maintenance = true;
-                                break 'entry Some(SliceOutcome::Yield { instructions: 0 });
-                            }
-                            trames_linux::IoAttempt::Complete(value) => {
-                                work.trace.finish(
-                                    cpu,
-                                    value.unwrap_or_else(|e| 0u64.wrapping_sub(e.0 as u64)),
-                                );
-                                syscalls += 1;
-                                break 'entry None;
-                            }
-                            trames_linux::IoAttempt::Blocked(pending) => {
-                                if let Some(wait) = &pending.retained_poll {
-                                    snapshot.begin_wait_mask(wait);
-                                }
-                                parked_io = Some(pending);
-                                break 'entry Some(SliceOutcome::Yield { instructions: 0 });
-                            }
-                            trames_linux::IoAttempt::FileCheckpoint(file) => {
-                                let call = crate::run_queue::IoCall::from_file_checkpoint(
-                                    file, number, args,
-                                );
-                                for (i, value) in call.args.iter().enumerate() {
-                                    crate::profile::restore_argument(cpu, i, *value);
-                                }
-                                crate::profile::restore_number(cpu, call.number as u64);
-                                job.io = crate::run_queue::Io::Retry(call);
-                                break 'entry Some(result);
-                            }
-                            trames_linux::IoAttempt::ByteCheckpoint(file) => {
-                                let call = crate::run_queue::IoCall::from_byte(file, number, args);
-                                for (i, value) in call.args.iter().enumerate() {
-                                    crate::profile::restore_argument(cpu, i, *value);
-                                }
-                                crate::profile::restore_number(cpu, call.number as u64);
-                                job.io = crate::run_queue::Io::Retry(call);
-                                break 'entry Some(result);
-                            }
-                            trames_linux::IoAttempt::SocketCheckpoint(socket) => {
-                                for (i, value) in socket.args.iter().enumerate() {
-                                    crate::profile::restore_argument(cpu, i, *value);
-                                }
-                                crate::profile::restore_number(cpu, socket.number as u64);
-                                job.io = crate::run_queue::Io::Retry(
-                                    crate::run_queue::IoCall::from_socket(socket),
-                                );
-                                break 'entry Some(result);
-                            }
-                            trames_linux::IoAttempt::WaitCheckpoint(wait) => {
-                                let call = crate::run_queue::IoCall::from_wait(wait);
-                                for (i, value) in call.args.iter().enumerate() {
-                                    crate::profile::restore_argument(cpu, i, *value);
-                                }
-                                crate::profile::restore_number(cpu, call.number as u64);
-                                job.io = crate::run_queue::Io::Retry(call);
-                                break 'entry Some(SliceOutcome::Syscall { instructions: 0 });
-                            }
-                            trames_linux::IoAttempt::Checkpoint => {
-                                job.entry.decision = Some(entry);
-                                break 'entry Some(result);
-                            }
+                        if matches!(attempt, IoAttempt::Checkpoint) {
+                            job.entry.decision = Some(entry);
                         }
+                        io_reply = Some((attempt, Reply::General));
+                        break 'entry Some(result);
                     }
                 }
                 if snapshot
@@ -758,65 +615,11 @@ fn execute_user<C: Cpu>(
                             if let Some(began) = began {
                                 syscall_time += began.elapsed();
                             }
-                            match attempt {
-                                trames_linux::IoAttempt::HostError(error) => {
-                                    epoch.fail_host_io(error);
-                                    maintenance = true;
-                                    break 'entry Some(SliceOutcome::Yield { instructions: 0 });
-                                }
-                                trames_linux::IoAttempt::Complete(value) => {
-                                    work.trace.finish(
-                                        cpu,
-                                        value.unwrap_or_else(|e| 0u64.wrapping_sub(e.0 as u64)),
-                                    );
-                                    syscalls += 1;
-                                    break 'entry None;
-                                }
-                                trames_linux::IoAttempt::Blocked(pending) => {
-                                    if let Some(wait) = &pending.retained_poll {
-                                        snapshot.begin_wait_mask(wait);
-                                    }
-                                    parked_io = Some(pending);
-                                    break 'entry Some(SliceOutcome::Yield { instructions: 0 });
-                                }
-                                trames_linux::IoAttempt::FileCheckpoint(file) => {
-                                    let call = crate::run_queue::IoCall::from_file_checkpoint(
-                                        file, number, args,
-                                    );
-                                    for (i, value) in call.args.iter().enumerate() {
-                                        crate::profile::restore_argument(cpu, i, *value);
-                                    }
-                                    crate::profile::restore_number(cpu, call.number as u64);
-                                    job.io = crate::run_queue::Io::Retry(call);
-                                    break 'entry Some(result);
-                                }
-                                trames_linux::IoAttempt::ByteCheckpoint(file) => {
-                                    let call =
-                                        crate::run_queue::IoCall::from_byte(file, number, args);
-                                    for (i, value) in call.args.iter().enumerate() {
-                                        crate::profile::restore_argument(cpu, i, *value);
-                                    }
-                                    crate::profile::restore_number(cpu, call.number as u64);
-                                    job.io = crate::run_queue::Io::Retry(call);
-                                    break 'entry Some(result);
-                                }
-                                trames_linux::IoAttempt::WaitCheckpoint(wait) => {
-                                    let call = crate::run_queue::IoCall::from_wait(wait);
-                                    for (i, value) in call.args.iter().enumerate() {
-                                        crate::profile::restore_argument(cpu, i, *value);
-                                    }
-                                    crate::profile::restore_number(cpu, call.number as u64);
-                                    job.io = crate::run_queue::Io::Retry(call);
-                                    break 'entry Some(SliceOutcome::Syscall { instructions: 0 });
-                                }
-                                trames_linux::IoAttempt::Checkpoint => {
-                                    job.entry.decision = Some(entry);
-                                    break 'entry Some(result);
-                                }
-                                trames_linux::IoAttempt::SocketCheckpoint(_) => {
-                                    unreachable!("Unix message start")
-                                }
+                            if matches!(attempt, IoAttempt::Checkpoint) {
+                                job.entry.decision = Some(entry);
                             }
+                            io_reply = Some((attempt, Reply::General));
+                            break 'entry Some(result);
                         }
                     }
                     job.entry.decision = Some(entry);
@@ -960,7 +763,7 @@ fn execute_user<C: Cpu>(
                             }
                             syscalls += 1;
                             if let Some(wait) = completion {
-                                parked = Some(crate::run_queue::WaitState::page(
+                                job.waiting = Some(crate::run_queue::WaitState::page(
                                     crate::run_queue::PageWait::with_result(wait, Some(value)),
                                 ));
                                 break 'entry Some(SliceOutcome::Yield { instructions: 0 });
@@ -971,7 +774,8 @@ fn execute_user<C: Cpu>(
                         Err(wait) => {
                             job.entry.decision = Some(snapshot.seccomp.entry_cpu(cpu));
                             job.entry.outcome = Some(result);
-                            parked = Some(crate::run_queue::WaitState::Custody(Arc::new(wait)));
+                            job.waiting =
+                                Some(crate::run_queue::WaitState::Custody(Arc::new(wait)));
                             break 'entry Some(SliceOutcome::Yield { instructions: 0 });
                         }
                     }
@@ -1044,7 +848,7 @@ fn execute_user<C: Cpu>(
                     {
                         job.entry.decision = entry;
                         job.entry.outcome = Some(result);
-                        maintenance = true;
+                        action = Some(Return::Maintenance);
                         break 'entry Some(SliceOutcome::Yield { instructions: 0 });
                     }
                     if crate::profile::number(cpu) == 94 {
@@ -1089,7 +893,7 @@ fn execute_user<C: Cpu>(
                             break 'entry None;
                         }
                         core::ops::ControlFlow::Break(wait) => {
-                            parked = Some(crate::run_queue::WaitState::Child(wait));
+                            job.waiting = Some(crate::run_queue::WaitState::Child(wait));
                         }
                     }
                     if let Some(began) = began {
@@ -1118,7 +922,7 @@ fn execute_user<C: Cpu>(
                             if let Some(signal) = &snapshot.io_wake {
                                 wait.bind(&snapshot.io_signals, signal);
                             }
-                            parked = Some(crate::run_queue::WaitState::Signal(wait));
+                            job.waiting = Some(crate::run_queue::WaitState::Signal(wait));
                             syscalls += 1;
                             break 'entry Some(SliceOutcome::Yield { instructions: 0 });
                         }
@@ -1193,7 +997,7 @@ fn execute_user<C: Cpu>(
                     if let Some(signal) = &snapshot.io_wake {
                         wait.bind(&snapshot.io_signals, signal);
                     }
-                    parked = Some(crate::run_queue::WaitState::Signal(wait));
+                    job.waiting = Some(crate::run_queue::WaitState::Signal(wait));
                     if let Some(began) = began {
                         syscall_time += began.elapsed();
                     }
@@ -1227,7 +1031,7 @@ fn execute_user<C: Cpu>(
                     if let Some(signal) = &snapshot.io_wake {
                         wait.bind(&snapshot.io_signals, signal);
                     }
-                    parked = Some(crate::run_queue::WaitState::Signal(wait));
+                    job.waiting = Some(crate::run_queue::WaitState::Signal(wait));
                     if let Some(began) = began {
                         syscall_time += began.elapsed();
                     }
@@ -1255,7 +1059,7 @@ fn execute_user<C: Cpu>(
                     if let Some(signal) = &snapshot.io_wake {
                         wait.bind(&snapshot.io_signals, signal);
                     }
-                    parked = Some(crate::run_queue::WaitState::Signal(wait));
+                    job.waiting = Some(crate::run_queue::WaitState::Signal(wait));
                     if let Some(began) = began {
                         syscall_time += began.elapsed();
                     }
@@ -1287,7 +1091,7 @@ fn execute_user<C: Cpu>(
                     if let Some(signal) = &snapshot.io_wake {
                         wait.bind(&snapshot.io_signals, signal);
                     }
-                    parked = Some(crate::run_queue::WaitState::Signal(wait));
+                    job.waiting = Some(crate::run_queue::WaitState::Signal(wait));
                     if let Some(began) = began {
                         syscall_time += began.elapsed();
                     }
@@ -1315,7 +1119,7 @@ fn execute_user<C: Cpu>(
                     if let Some(signal) = &snapshot.io_wake {
                         wait.bind(&snapshot.io_signals, signal);
                     }
-                    parked = Some(crate::run_queue::WaitState::Signal(wait));
+                    job.waiting = Some(crate::run_queue::WaitState::Signal(wait));
                     if let Some(began) = began {
                         syscall_time += began.elapsed();
                     }
@@ -1326,7 +1130,7 @@ fn execute_user<C: Cpu>(
                     let args = core::array::from_fn(|i| crate::profile::argument(cpu, i));
                     if !memory.async_faults_possible() {
                         let value = snapshot
-                            .invoke(cpu, &mut *memory)
+                            .invoke(cpu, &mut *memory, index)
                             .expect("original query authority");
                         work.trace.finish(cpu, value);
                         if let Some(began) = began {
@@ -1367,7 +1171,7 @@ fn execute_user<C: Cpu>(
                     if let Some(signal) = &snapshot.io_wake {
                         wait.bind(&snapshot.io_signals, signal);
                     }
-                    parked = Some(crate::run_queue::WaitState::Signal(wait));
+                    job.waiting = Some(crate::run_queue::WaitState::Signal(wait));
                     if let Some(began) = began {
                         syscall_time += began.elapsed();
                     }
@@ -1420,7 +1224,7 @@ fn execute_user<C: Cpu>(
                     if let Some(signal) = &snapshot.io_wake {
                         wait.bind(&snapshot.io_signals, signal);
                     }
-                    parked = Some(crate::run_queue::WaitState::Signal(wait));
+                    job.waiting = Some(crate::run_queue::WaitState::Signal(wait));
                     if let Some(began) = began {
                         syscall_time += began.elapsed();
                     }
@@ -1460,7 +1264,7 @@ fn execute_user<C: Cpu>(
                     if let Some(signal) = &snapshot.io_wake {
                         wait.bind(&snapshot.io_signals, signal);
                     }
-                    parked = Some(crate::run_queue::WaitState::Signal(wait));
+                    job.waiting = Some(crate::run_queue::WaitState::Signal(wait));
                     if let Some(began) = began {
                         syscall_time += began.elapsed();
                     }
@@ -1488,7 +1292,7 @@ fn execute_user<C: Cpu>(
                     if let Some(signal) = &snapshot.io_wake {
                         wait.bind(&snapshot.io_signals, signal);
                     }
-                    parked = Some(crate::run_queue::WaitState::Signal(wait));
+                    job.waiting = Some(crate::run_queue::WaitState::Signal(wait));
                     if let Some(began) = began {
                         syscall_time += began.elapsed();
                     }
@@ -1510,7 +1314,7 @@ fn execute_user<C: Cpu>(
                         syscalls += 1;
                         break 'entry None;
                     }
-                    parked = Some(snapshot.begin_signal_wait(request));
+                    job.waiting = Some(snapshot.begin_signal_wait(request));
                     if let Some(began) = began {
                         syscall_time += began.elapsed();
                     }
@@ -1542,7 +1346,8 @@ fn execute_user<C: Cpu>(
                                 if let Some(signal) = &snapshot.io_wake {
                                     waiting.bind(&snapshot.io_signals, signal);
                                 }
-                                parked = Some(crate::run_queue::WaitState::Completion(waiting));
+                                job.waiting =
+                                    Some(crate::run_queue::WaitState::Completion(waiting));
                                 break 'entry Some(SliceOutcome::Yield { instructions: 0 });
                             }
                             break 'entry None;
@@ -1564,7 +1369,7 @@ fn execute_user<C: Cpu>(
                     .unwrap_or_else(|e| 0u64.wrapping_sub(e.0 as u64))
                 } else {
                     snapshot
-                        .invoke(cpu, &mut *memory)
+                        .invoke(cpu, &mut *memory, index)
                         .expect("shared task control")
                 };
                 if let Some(began) = began {
@@ -1594,48 +1399,11 @@ fn execute_user<C: Cpu>(
                         if let Some(began) = began {
                             syscall_time += began.elapsed();
                         }
-                        match attempt {
-                            trames_linux::IoAttempt::HostError(error) => {
-                                epoch.fail_host_io(error);
-                                maintenance = true;
-                                break 'entry Some(SliceOutcome::Yield { instructions: 0 });
-                            }
-                            trames_linux::IoAttempt::Complete(value) => {
-                                snapshot.finish_event_mask(value);
-                                work.trace.finish(
-                                    cpu,
-                                    value.unwrap_or_else(|e| 0u64.wrapping_sub(e.0 as u64)),
-                                );
-                                syscalls += 1;
-                                break 'entry None;
-                            }
-                            trames_linux::IoAttempt::Blocked(pending) => {
-                                if let Some(wait) = &pending.retained_poll {
-                                    snapshot.begin_wait_mask(wait);
-                                }
-                                parked_io = Some(pending);
-                                break 'entry Some(SliceOutcome::Yield { instructions: 0 });
-                            }
-                            trames_linux::IoAttempt::WaitCheckpoint(wait) => {
-                                job.io = crate::run_queue::Io::Retry(
-                                    crate::run_queue::IoCall::from_wait(wait),
-                                );
-                                break 'entry Some(result);
-                            }
-                            trames_linux::IoAttempt::FileCheckpoint(file) => {
-                                job.io = crate::run_queue::Io::Retry(
-                                    crate::run_queue::IoCall::from_file_checkpoint(
-                                        file, number, args,
-                                    ),
-                                );
-                                break 'entry Some(result);
-                            }
-                            trames_linux::IoAttempt::Checkpoint => {
-                                job.entry.decision = Some(entry);
-                                break 'entry Some(result);
-                            }
-                            _ => unreachable!("typed event wait"),
+                        if matches!(attempt, IoAttempt::Checkpoint) {
+                            job.entry.decision = Some(entry);
                         }
+                        io_reply = Some((attempt, Reply::Typed));
+                        break 'entry Some(result);
                     }
                 }
                 job.entry.decision = Some(entry);
@@ -1666,7 +1434,7 @@ fn execute_user<C: Cpu>(
                         std::thread::yield_now();
                         break 'entry None;
                     }
-                    yielded = true;
+                    action = Some(Return::Yield);
                     break 'entry Some(SliceOutcome::Yield { instructions: 0 });
                 }
             }
@@ -1684,67 +1452,8 @@ fn execute_user<C: Cpu>(
                     if let Some(began) = began {
                         syscall_time += began.elapsed();
                     }
-                    match attempt {
-                        trames_linux::IoAttempt::HostError(error) => {
-                            epoch.fail_host_io(error);
-                            maintenance = true;
-                            break 'entry Some(SliceOutcome::Yield { instructions: 0 });
-                        }
-                        trames_linux::IoAttempt::Complete(value) => {
-                            work.trace.finish(
-                                cpu,
-                                value.unwrap_or_else(|e| 0u64.wrapping_sub(e.0 as u64)),
-                            );
-                            syscalls += 1;
-                            break 'entry None;
-                        }
-                        trames_linux::IoAttempt::Blocked(pending) => {
-                            if let Some(wait) = &pending.retained_poll {
-                                snapshot.begin_wait_mask(wait);
-                            }
-                            parked_io = Some(pending);
-                            break 'entry Some(SliceOutcome::Yield { instructions: 0 });
-                        }
-                        trames_linux::IoAttempt::FileCheckpoint(file) => {
-                            let call =
-                                crate::run_queue::IoCall::from_file_checkpoint(file, number, args);
-                            for (i, value) in call.args.iter().enumerate() {
-                                crate::profile::restore_argument(cpu, i, *value);
-                            }
-                            crate::profile::restore_number(cpu, call.number as u64);
-                            job.io = crate::run_queue::Io::Retry(call);
-                            break 'entry Some(result);
-                        }
-                        trames_linux::IoAttempt::ByteCheckpoint(file) => {
-                            let call = crate::run_queue::IoCall::from_byte(file, number, args);
-                            for (i, value) in call.args.iter().enumerate() {
-                                crate::profile::restore_argument(cpu, i, *value);
-                            }
-                            crate::profile::restore_number(cpu, call.number as u64);
-                            job.io = crate::run_queue::Io::Retry(call);
-                            break 'entry Some(result);
-                        }
-                        trames_linux::IoAttempt::SocketCheckpoint(socket) => {
-                            for (i, value) in socket.args.iter().enumerate() {
-                                crate::profile::restore_argument(cpu, i, *value);
-                            }
-                            crate::profile::restore_number(cpu, socket.number as u64);
-                            job.io = crate::run_queue::Io::Retry(
-                                crate::run_queue::IoCall::from_socket(socket),
-                            );
-                            break 'entry Some(result);
-                        }
-                        trames_linux::IoAttempt::WaitCheckpoint(wait) => {
-                            let call = crate::run_queue::IoCall::from_wait(wait);
-                            for (i, value) in call.args.iter().enumerate() {
-                                crate::profile::restore_argument(cpu, i, *value);
-                            }
-                            crate::profile::restore_number(cpu, call.number as u64);
-                            job.io = crate::run_queue::Io::Retry(call);
-                            break 'entry Some(SliceOutcome::Syscall { instructions: 0 });
-                        }
-                        trames_linux::IoAttempt::Checkpoint => break 'entry Some(result),
-                    }
+                    io_reply = Some((attempt, Reply::General));
+                    break 'entry Some(result);
                 }
                 if snapshot.direct.supports_call(number, args) {
                     let attempt = snapshot
@@ -1754,67 +1463,8 @@ fn execute_user<C: Cpu>(
                     if let Some(began) = began {
                         syscall_time += began.elapsed();
                     }
-                    match attempt {
-                        trames_linux::IoAttempt::HostError(error) => {
-                            epoch.fail_host_io(error);
-                            maintenance = true;
-                            break 'entry Some(SliceOutcome::Yield { instructions: 0 });
-                        }
-                        trames_linux::IoAttempt::Complete(result) => {
-                            work.trace.finish(
-                                cpu,
-                                result.unwrap_or_else(|e| 0u64.wrapping_sub(e.0 as u64)),
-                            );
-                            syscalls += 1;
-                            break 'entry None;
-                        }
-                        trames_linux::IoAttempt::Blocked(pending) => {
-                            if let Some(wait) = &pending.retained_poll {
-                                snapshot.begin_wait_mask(wait);
-                            }
-                            parked_io = Some(pending);
-                            break 'entry Some(SliceOutcome::Yield { instructions: 0 });
-                        }
-                        trames_linux::IoAttempt::FileCheckpoint(file) => {
-                            let call =
-                                crate::run_queue::IoCall::from_file_checkpoint(file, number, args);
-                            for (i, value) in call.args.iter().enumerate() {
-                                crate::profile::restore_argument(cpu, i, *value);
-                            }
-                            crate::profile::restore_number(cpu, call.number as u64);
-                            job.io = crate::run_queue::Io::Retry(call);
-                            break 'entry Some(result);
-                        }
-                        trames_linux::IoAttempt::ByteCheckpoint(file) => {
-                            let call = crate::run_queue::IoCall::from_byte(file, number, args);
-                            for (i, value) in call.args.iter().enumerate() {
-                                crate::profile::restore_argument(cpu, i, *value);
-                            }
-                            crate::profile::restore_number(cpu, call.number as u64);
-                            job.io = crate::run_queue::Io::Retry(call);
-                            break 'entry Some(result);
-                        }
-                        trames_linux::IoAttempt::SocketCheckpoint(socket) => {
-                            for (i, value) in socket.args.iter().enumerate() {
-                                crate::profile::restore_argument(cpu, i, *value);
-                            }
-                            crate::profile::restore_number(cpu, socket.number as u64);
-                            job.io = crate::run_queue::Io::Retry(
-                                crate::run_queue::IoCall::from_socket(socket),
-                            );
-                            break 'entry Some(result);
-                        }
-                        trames_linux::IoAttempt::WaitCheckpoint(wait) => {
-                            let call = crate::run_queue::IoCall::from_wait(wait);
-                            for (i, value) in call.args.iter().enumerate() {
-                                crate::profile::restore_argument(cpu, i, *value);
-                            }
-                            crate::profile::restore_number(cpu, call.number as u64);
-                            job.io = crate::run_queue::Io::Retry(call);
-                            break 'entry Some(SliceOutcome::Syscall { instructions: 0 });
-                        }
-                        trames_linux::IoAttempt::Checkpoint => break 'entry Some(result),
-                    }
+                    io_reply = Some((attempt, Reply::General));
+                    break 'entry Some(result);
                 }
                 if let Some(attempt) = snapshot
                     .direct
@@ -1832,38 +1482,11 @@ fn execute_user<C: Cpu>(
                     if let Some(began) = began {
                         syscall_time += began.elapsed();
                     }
-                    match attempt {
-                        trames_linux::IoAttempt::HostError(error) => {
-                            epoch.fail_host_io(error);
-                            maintenance = true;
-                            break 'entry Some(SliceOutcome::Yield { instructions: 0 });
-                        }
-                        trames_linux::IoAttempt::Complete(value) => {
-                            work.trace.finish(
-                                cpu,
-                                value.unwrap_or_else(|e| 0u64.wrapping_sub(e.0 as u64)),
-                            );
-                            syscalls += 1;
-                            break 'entry None;
-                        }
-                        trames_linux::IoAttempt::Blocked(pending) => {
-                            if let Some(wait) = &pending.retained_poll {
-                                snapshot.begin_wait_mask(wait);
-                            }
-                            parked_io = Some(pending);
-                            break 'entry Some(SliceOutcome::Yield { instructions: 0 });
-                        }
-                        trames_linux::IoAttempt::FileCheckpoint(file) => {
-                            job.io = crate::run_queue::Io::Retry(
-                                crate::run_queue::IoCall::from_file_checkpoint(file, number, args),
-                            );
-                            break 'entry Some(result);
-                        }
-                        _ => unreachable!("typed file entry"),
-                    }
+                    io_reply = Some((attempt, Reply::Typed));
+                    break 'entry Some(result);
                 }
             }
-            if let Some(value) = snapshot.invoke(cpu, &mut *memory) {
+            if let Some(value) = snapshot.invoke(cpu, &mut *memory, index) {
                 if let Some(began) = began {
                     syscall_time += began.elapsed();
                 }
@@ -1884,32 +1507,8 @@ fn execute_user<C: Cpu>(
                     if let Some(began) = began {
                         syscall_time += began.elapsed();
                     }
-                    match attempt {
-                        trames_linux::IoAttempt::Complete(value) => {
-                            work.trace.finish(
-                                cpu,
-                                value.unwrap_or_else(|e| 0u64.wrapping_sub(e.0 as u64)),
-                            );
-                            syscalls += 1;
-                            break 'entry None;
-                        }
-                        trames_linux::IoAttempt::Blocked(wait) => {
-                            parked_io = Some(wait);
-                            break 'entry Some(SliceOutcome::Yield { instructions: 0 });
-                        }
-                        trames_linux::IoAttempt::FileCheckpoint(file) => {
-                            job.io = crate::run_queue::Io::Retry(
-                                crate::run_queue::IoCall::from_file_checkpoint(file, number, args),
-                            );
-                            break 'entry Some(result);
-                        }
-                        trames_linux::IoAttempt::HostError(error) => {
-                            epoch.fail_host_io(error);
-                            maintenance = true;
-                            break 'entry Some(SliceOutcome::Yield { instructions: 0 });
-                        }
-                        _ => unreachable!("metadata copies own no structural mutation"),
-                    }
+                    io_reply = Some((attempt, Reply::Typed));
+                    break 'entry Some(result);
                 }
             }
             if let Some(call) = epoch
@@ -1936,7 +1535,7 @@ fn execute_user<C: Cpu>(
                         Ok(()) => {}
                         Err(Failure::Page(fault)) => {
                             job.entry.outcome = Some(result);
-                            parked =
+                            job.waiting =
                                 Some(WaitState::page(crate::run_queue::PageWait::new(fault.wait)));
                             break 'entry Some(SliceOutcome::Yield { instructions: 0 });
                         }
@@ -1966,6 +1565,62 @@ fn execute_user<C: Cpu>(
         }
         Some(result)
     };
+    // All direct producers share this one publication point. Only a real
+    // checkpoint needs to materialize the argument registers again.
+    if let Some((attempt, reply)) = io_reply {
+        use crate::run_queue::{Io, IoCall};
+        let cpu = &mut *work.cpu;
+        let snapshot = work.syscalls.as_ref().expect("active I/O source");
+        match attempt {
+            IoAttempt::Complete(value) => {
+                if trames_linux::event_wait(crate::profile::number(cpu)) {
+                    snapshot.finish_event_mask(value);
+                }
+                work.trace
+                    .finish(cpu, value.unwrap_or_else(|e| 0u64.wrapping_sub(e.0 as u64)));
+                syscalls += 1;
+                outcome = None;
+            }
+            IoAttempt::Blocked(wait) => {
+                if let Some(poll) = &wait.retained_poll {
+                    snapshot.begin_wait_mask(poll);
+                }
+                job.io = Io::Armed(wait);
+                outcome = Some(SliceOutcome::Yield { instructions: 0 });
+            }
+            IoAttempt::HostError(error) => {
+                epoch.expect("active I/O epoch").fail_host_io(error);
+                action = Some(Return::Maintenance);
+                outcome = Some(SliceOutcome::Yield { instructions: 0 });
+            }
+            IoAttempt::Checkpoint => {}
+            checkpoint => {
+                let number = crate::profile::number(cpu);
+                let args = crate::profile::arguments(cpu);
+                let call = match checkpoint {
+                    IoAttempt::FileCheckpoint(file) => {
+                        IoCall::from_file_checkpoint(file, number, args)
+                    }
+                    IoAttempt::ByteCheckpoint(file) => IoCall::from_byte(*file, number, args),
+                    IoAttempt::SocketCheckpoint(socket) => IoCall::from_socket(*socket),
+                    IoAttempt::WaitCheckpoint(wait) => {
+                        if matches!(reply, Reply::General) {
+                            outcome = Some(SliceOutcome::Syscall { instructions: 0 });
+                        }
+                        IoCall::from_wait(wait)
+                    }
+                    _ => unreachable!("original resource checkpoint"),
+                };
+                if matches!(reply, Reply::General) {
+                    for (i, value) in call.args.iter().enumerate() {
+                        crate::profile::restore_argument(cpu, i, *value);
+                    }
+                    crate::profile::restore_number(cpu, call.number as u64);
+                }
+                job.io = Io::Retry(snapshot.direct.retain_call(call));
+            }
+        }
+    }
     // Even an unfiltered call can span a TSYNC publication during a
     // page/custody wait. Seal before releasing the live register bank.
     if job.entry.outcome.is_some() && job.entry.decision.is_none() {
@@ -1983,13 +1638,17 @@ fn execute_user<C: Cpu>(
             );
         }
     }
+    if outcome.is_some() && action != Some(Return::Maintenance) {
+        if job.io.waiting().is_some() {
+            action = Some(Return::Io);
+        } else if job.waiting.is_some() {
+            action = Some(Return::Wait);
+        }
+    }
     Step {
         outcome,
         thread_exit,
-        parked,
-        io: parked_io,
-        maintenance,
-        yielded,
+        action,
         scoped: vm_checkpoint,
         syscalls,
         time: syscall_time,

@@ -1297,7 +1297,7 @@ impl DirectSyscalls {
         } else {
             call.deadline
         };
-        IoAttempt::Blocked(PendingIo {
+        self.park(Parked {
             message: None,
             process_vm: None,
             binder: None,
@@ -1383,7 +1383,7 @@ impl DirectSyscalls {
     }
 }
 
-impl PendingIo {
+impl Parked {
     /// The original AIO destroy detached its recorded range before waiting
     /// for users. Retain any resulting VMA close writeback on that same call.
     pub fn retain_aio_mapping_close(&mut self, close: Arc<FileResult>) {

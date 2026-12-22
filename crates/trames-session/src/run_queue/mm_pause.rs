@@ -109,7 +109,7 @@ impl<C: Cpu, F: Fn() -> bool> trames_engine::SliceControl for Slice<'_, C, F> {
     }
     fn maintenance_deadline(&self) -> Option<Instant> {
         let epoch = self.epoch?;
-        if epoch.idle_slots.load(Ordering::Acquire) != 0 {
+        if epoch.idle_slots() != 0 {
             return None;
         }
         epoch.preemption_hint()

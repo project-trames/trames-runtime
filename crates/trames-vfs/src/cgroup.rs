@@ -1312,10 +1312,10 @@ impl Vfs {
         })
     }
 
-    pub(super) fn cgroup_subsystems(&self) -> Vec<u8> {
+    pub(super) fn cgroup_subsystems(groups: &cgroup::Membership) -> Vec<u8> {
         format!(
             "#subsys_name\thierarchy\tnum_cgroups\tenabled\npids\t0\t{}\t1\n",
-            self.cgroups.borrow().groups.len()
+            groups.borrow().groups.len()
         )
         .into_bytes()
     }

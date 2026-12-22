@@ -40,7 +40,7 @@ impl<C: Cpu> Lifecycle<C> {
                 // A numerical PID is only a lookup hint. Timeout, cancellation,
                 // replacement waits and PID reuse cannot donate an old wake.
                 if !self.tasks.contains_original(pid, &task)
-                    || !matches!(&p.state, State::Futex { wait, .. } if Arc::ptr_eq(&wait.ticket, &ticket))
+                    || !matches!(&p.state, State::Waiting(crate::run_queue::WaitState::Futex { wait, .. }) if Arc::ptr_eq(&wait.ticket, &ticket))
                 {
                     continue;
                 }
@@ -146,7 +146,7 @@ mod tests {
         let mut cold = root.fork_with_memory(shared);
         cold.cpu.set_pc(0x5000);
         cold.tgid = 3;
-        cold.state = State::Futex {
+        cold.state = State::Waiting(crate::run_queue::WaitState::Futex {
             wait: k
                 .futexes
                 .wait((if mode >= 4 { 2 } else { 0 }, 1, 0x2000), 3, 2, || {
@@ -154,7 +154,7 @@ mod tests {
                 })
                 .unwrap(),
             deadline: None,
-        };
+        });
         let shared = root.memory.share();
         let mut peer = root.fork_with_memory(shared);
         peer.cpu.set_pc(0x6000);
@@ -186,7 +186,7 @@ mod tests {
         }
         if mode == 6 {
             let group = k.processes.read(&2).signals.io.lifecycle().clone();
-            k.processes.get_mut(&2).unwrap().state = State::Suspend(0);
+            k.processes.get_mut(&2).unwrap().suspend_for_test();
             group.request_exit(9);
             k.queue_exit_group(group);
         }
@@ -240,7 +240,7 @@ mod tests {
     fn futex_dispatch_moves_the_original_registration_and_returns_it_on_stop() {
         let mut k = setup(0, 2);
         let original = match &k.processes.read(&3).state {
-            State::Futex { wait, .. } => Arc::downgrade(wait),
+            State::Waiting(crate::run_queue::WaitState::Futex { wait, .. }) => Arc::downgrade(wait),
             _ => unreachable!(),
         };
         let epoch = Epoch::new(Arc::new(Control::new(100)));
@@ -264,7 +264,7 @@ mod tests {
         assert_eq!(done.len(), 1);
         k.adopt_worker_return(done.pop().unwrap(), false);
         assert!(matches!(&k.processes.read(&3).state,
-            State::Futex { wait, .. } if original.ptr_eq(&Arc::downgrade(wait))));
+            State::Waiting(crate::run_queue::WaitState::Futex { wait, .. }) if original.ptr_eq(&Arc::downgrade(wait))));
         assert_eq!(original.strong_count(), 1);
         assert_eq!(k.futexes.wake((0, 1, 0x2000), 1, 2), 1);
     }
@@ -325,7 +325,7 @@ mod tests {
                 let epoch = epoch(&mut k, true);
                 let task = k.processes.handle(&3).unwrap();
                 let original = match &task.read().state {
-                    State::Futex { wait, .. } => wait.clone(),
+                    State::Waiting(crate::run_queue::WaitState::Futex { wait, .. }) => wait.clone(),
                     _ => unreachable!(),
                 };
                 let mm = task.write().memory.share();
@@ -364,13 +364,14 @@ mod tests {
                             k.processes.insert(3, replacement);
                         }
                         task.write().state = State::Ready;
-                        k.processes.get_mut(&3).unwrap().state = State::Futex {
-                            wait: k
-                                .futexes
-                                .wait((0, 1, 0x2000), 3, 2, || Ok::<_, Errno>(()))
-                                .unwrap(),
-                            deadline: None,
-                        };
+                        k.processes.get_mut(&3).unwrap().state =
+                            State::Waiting(crate::run_queue::WaitState::Futex {
+                                wait: k
+                                    .futexes
+                                    .wait((0, 1, 0x2000), 3, 2, || Ok::<_, Errno>(()))
+                                    .unwrap(),
+                                deadline: None,
+                            });
                     }
                     let job = epoch.take(0).unwrap();
                     epoch.park(job, None);

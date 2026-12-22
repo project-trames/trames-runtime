@@ -245,12 +245,10 @@ def pack(kernel, user, memory=None):
 def build(directory, amd64=False, cpus=1, *, scatter_probe=False, write_probe=False,
           register_probe=False, display_probe=False, exit_probe=False, exit_bench=False,
           handoff_probe=False, file_probe=False):
-    if cpus < 1:
-        raise ValueError("unsupported CPU topology")
-    # The original Session affinity and CPU-time arrays still support 32.
-    # Never silently truncate the requested topology.
-    if cpus > 32:
-        raise ValueError("original Session still has a 32 CPU affinity limit")
+    # Mirror placement::CPU_BITS. The common scheduler's affinity word
+    # and the set of CPUs which can be sent a wakeup must agree.
+    if not 1 <= cpus <= struct.calcsize('<Q') * 8:
+        raise ValueError("CPU topology does not fit the Session affinity mask")
     arch = "amd64" if amd64 else "aarch64"
     isa = "x86_64" if amd64 else "aarch64"
     features = 'guest-amd64,guest-crng' if amd64 else 'guest-crng'

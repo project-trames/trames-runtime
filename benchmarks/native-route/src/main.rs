@@ -11,10 +11,10 @@ unsafe impl trames_engine::NativeHandler<trames_memory::parallel::View> for Hand
         let value = if self.gpu {
             self.registry.authorize_stateful(memory, call.pc, call.module, call.function).unwrap();
             let trames_vulkan::Invocation::Complete(value) = self.backend.invoke(memory, call.args[0], call.args[1], call.args[2]).unwrap() else { panic!("metadata query parked"); };
-            trames_engine::NativeReturn { value, fallback: false }
+            trames_engine::NativeReturn { value, fallback: false, review: false }
         } else {
             let value = self.registry.invoke(memory, call.pc, call.module, call.function, call.args).unwrap();
-            trames_engine::NativeReturn { value: value.value, fallback: value.fallback }
+            trames_engine::NativeReturn { value: value.value, fallback: value.fallback, review: false }
         };
         assert!(!value.fallback); self.invoked += 1; Some(value)
     }

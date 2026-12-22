@@ -1599,16 +1599,7 @@ fn futex_delivery() -> Result<(), u32> {
     if !table.is_empty() {
         return Err(100);
     }
-    use trames_kernel::futex::entry::legacy::{Checked, Modify, Update};
-    impl Checked for Words {
-        fn check(&self, address: u64, write: bool) -> Result<(), Failure<()>> {
-            if (address, write) == (0x4000, false) || (address, write) == (0x4004, true) {
-                Ok(())
-            } else {
-                Err(Failure::Error(14))
-            }
-        }
-    }
+    use trames_kernel::futex::entry::legacy::{Modify, Update};
     impl Modify for Words {
         fn update(&mut self, at: u64, op: Update) -> Result<u32, Failure<()>> {
             if at == 0x4004 && matches!(op, Update::Add(1)) {
@@ -1658,11 +1649,6 @@ fn futex_delivery() -> Result<(), u32> {
         }
         fn shared_key(&self, _: u64) -> Result<Option<(u64, u64, u64)>, Failure<()>> {
             Err(Failure::Error(14))
-        }
-    }
-    impl Checked for Owner {
-        fn check(&self, address: u64, write: bool) -> Result<(), Failure<()>> {
-            Words.check(address, write)
         }
     }
     impl trames_kernel::futex::queue::Words for Owner {
@@ -1849,6 +1835,7 @@ fn resource_review() -> Result<(), u32> {
     }
     let mut queue = Parked::default();
     let id = black_box(5);
+    queue.register(id);
     queue.insert(
         id,
         Resource {

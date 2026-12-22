@@ -59,14 +59,6 @@ impl<T: core::ops::Deref<Target: CpuMemory>> entry::Access for View<T> {
     }
 }
 
-impl<T: core::ops::Deref<Target: CpuMemory>> legacy::Checked for View<T> {
-    fn check(&self, address: u64, write: bool) -> Result<(), Failure<PageFault>> {
-        use trames_memory::Access;
-        self.0
-            .check(address, 4, if write { Access::Write } else { Access::Read })
-            .map_err(fault)
-    }
-}
 impl<M: CpuMemory> legacy::Modify for View<&mut M> {
     fn update(&mut self, address: u64, op: legacy::Update) -> Result<u32, Failure<PageFault>> {
         use legacy::Update;
@@ -218,8 +210,8 @@ mod tests {
         fn write(&mut self, a: u64, bytes: &[u8]) -> Result<(), MemoryError> {
             self.memory.write(a, bytes)
         }
-        fn check(&self, a: u64, n: usize, access: Access) -> Result<(), MemoryError> {
-            self.memory.check(a, n, access)
+        fn check(&self, _: u64, _: usize, _: Access) -> Result<(), MemoryError> {
+            panic!("futex must fault at its real read or atomic operation")
         }
         fn check_translation(&self, a: u64) -> Result<(), MemoryError> {
             self.memory.check_translation(a)

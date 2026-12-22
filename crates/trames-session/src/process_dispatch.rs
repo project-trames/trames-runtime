@@ -72,7 +72,10 @@ impl<C: Cpu> Process<C> {
     /// A vfork parent already owns a job. Hand its release to that job
     /// immediately, using the same transfer as initial dispatch.
     pub(super) fn bind_parent_wait(&mut self, job: &mut crate::run_queue::Job<C>) {
-        if !matches!(self.state, State::Completion(_)) {
+        if !matches!(
+            self.state,
+            State::Waiting(crate::run_queue::WaitState::Completion(_))
+        ) {
             return;
         }
         let Some(crate::run_queue::WaitState::Completion(wait)) =
@@ -94,48 +97,12 @@ impl<C: Cpu> Process<C> {
     /// Ready is the empty return slot, just as for a running CPU. Owner events
     /// and resource-specific retries retain their own state on the task.
     fn take_worker_wait(&mut self, id: u32) -> Option<crate::run_queue::WaitState> {
-        use crate::run_queue::{ChildWait, CompletionWait, SignalWait, WaitState};
+        use crate::run_queue::WaitState;
         if matches!(self.state, State::Ready) {
             return None;
         }
         Some(match core::mem::replace(&mut self.state, State::Ready) {
-            State::Futex { wait, deadline } => WaitState::Futex { wait, deadline },
-            State::ClockSleep(wait) => WaitState::ClockSleep(wait),
-            State::Sleep(deadline, remaining) => WaitState::Sleep {
-                deadline,
-                remaining,
-            },
-            State::Signal(wait) => WaitState::Signal(wait),
-            State::Sigwait {
-                mask,
-                info,
-                deadline,
-            } => WaitState::Signal(SignalWait::new(trames_kernel::signal::SignalWait::Timed {
-                mask,
-                info,
-                deadline,
-            })),
-            State::Suspend(old) => {
-                self.signals.wait_mask = Some(old);
-                self.signals.begin_io();
-                WaitState::Signal(SignalWait::new(
-                    trames_kernel::signal::SignalWait::Suspend {
-                        mask: self.signals.mask,
-                    },
-                ))
-            }
-            State::Child(wait) => WaitState::Child(wait),
-            State::Delivery(wait) => WaitState::Delivery(wait),
-            State::PidfdWait(request) => WaitState::Child(ChildWait::new(request)),
-            State::Blocked(number @ (95 | 260), args) => WaitState::Child(ChildWait::new(
-                trames_kernel::children::Wait::prepare(id, number, args)
-                    .expect("previously accepted child wait"),
-            )),
-            State::Barrier(wait) => WaitState::Barrier(wait),
-            State::Page(wait) => WaitState::page(wait),
-            State::Policy(wait) => WaitState::Policy(wait),
-            State::Namespace(wait) => WaitState::Namespace(wait),
-            State::Completion(release) => WaitState::Completion(CompletionWait::new(release)),
+            State::Waiting(wait) => wait,
             state => {
                 self.state = state;
                 if matches!(self.state, State::Blocked(..))
@@ -262,22 +229,14 @@ impl Dispatch {
                 children: p.children.clone(),
                 limits: Some(limits),
                 timers: Some(self.timers.clone()),
-                saved_wait_mask: core::cell::Cell::new(p.signals.wait_mask),
+                restore_on_return: core::cell::Cell::new(p.signals.wait_mask.is_some()),
                 seccomp: p.seccomp.clone(),
                 task_ids: trames_kernel::identity::TaskIds {
                     tgid: p.tgid,
                     tid: id,
                 }
                 .project(|global| p.linux.vfs.visible_pid(global)),
-                parent_id: p.linux.vfs.visible_pid(p.family.parent()) as u64,
-                credential_ids: [
-                    c.local_id(false, c.uid) as u64,
-                    c.local_id(false, c.euid) as u64,
-                    c.local_id(true, c.gid) as u64,
-                    c.local_id(true, c.egid) as u64,
-                ],
                 started: self.started,
-                processor: p.last_cpu as u32,
                 cpus: self.cpus,
                 profile: self.profile,
 
@@ -343,32 +302,19 @@ impl Dispatch {
         // events stay on the task until their own handler has consumed them.
         match p.state {
             State::Gpu {
-                job: compile,
-                pc,
-                operation,
-                began,
+                mut compile,
                 retired: true,
                 instructions,
-                peer_instructions,
             } => {
-                job.gpu_pending = Some(crate::gpu::Pending::adopted(crate::gpu::Compile {
-                    call: crate::gpu::Call {
-                        pc,
-                        operation,
-                        args: [operation, 0, 0],
-                    },
-                    job: compile,
-                    began,
-                    peer_instructions: peer_instructions
-                        + self.instructions.saturating_sub(instructions),
-                }));
+                compile.peer_instructions += self.instructions.saturating_sub(instructions);
+                job.gpu_pending = Some(crate::gpu::Pending::adopted(compile));
                 p.state = State::Ready;
             }
             State::Blocked(number, args) => {
                 p.state = State::Ready;
                 if p.byte_wait
                     .as_ref()
-                    .is_some_and(trames_linux::PendingIo::process_transfer)
+                    .is_some_and(|wait| wait.process_transfer())
                 {
                     job.io = crate::run_queue::Io::Armed(p.byte_wait.take().unwrap());
                 } else if p.byte_wait.is_some()
@@ -379,7 +325,7 @@ impl Dispatch {
                 {
                     // Even a structural call can be waiting *after* its edit,
                     // e.g. on close of the last mapping or detached AIO.
-                    job.io = crate::run_queue::Io::Retry(p.take_io_call(number, args));
+                    job.io = crate::run_queue::Io::detached(p.take_io_call(number, args));
                 } else if job.entry.outcome.is_none() {
                     crate::profile::restore_number(&mut *job.work.cpu, number as u64);
                     for (i, value) in args.into_iter().enumerate() {

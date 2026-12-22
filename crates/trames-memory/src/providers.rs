@@ -86,10 +86,34 @@ struct Provider {
     coupled: Option<(u8, u64)>,
 }
 
-/// Only domains that actually need joined publication are shared
-/// with the dispatch queue. Neither a service reference to Mm nor an
-/// installed translation borrows the structural provider index.
-pub(super) type Domains = Option<Arc<BTreeMap<(u8, u64), usize>>>;
+/// Registration belongs to the original mm. Apply a whole joined edit
+/// before publishing, including a remove and re-add of the same provider.
+type Domain = (u8, u64);
+pub(super) type Domains = trames_shared::state::SingleWriter<BTreeMap<Domain, usize>>;
+#[derive(Default)]
+pub(super) struct DomainChanges(BTreeMap<Domain, isize>);
+impl DomainChanges {
+    pub(super) fn publish(self, mm: &crate::Mm) {
+        if self.0.is_empty() {
+            return;
+        }
+        mm.provider_domains.edit(|counts| {
+            for (domain, delta) in self.0 {
+                let next = counts
+                    .get(&domain)
+                    .copied()
+                    .unwrap_or(0)
+                    .checked_add_signed(delta)
+                    .expect("provider registration balance");
+                if next == 0 {
+                    counts.remove(&domain);
+                } else {
+                    counts.insert(domain, next);
+                }
+            }
+        });
+    }
+}
 // Identify the subscription as well as the source. A callback holding
 // an obsolete listener cannot invalidate a later mapping of the same file.
 type Events = BTreeMap<(u64, u64), Ranges>;
@@ -170,7 +194,6 @@ struct Group {
 
 #[derive(Default)]
 pub(super) struct Providers {
-    pub(super) domains: Domains,
     registered: bool,
     pending: Arc<Pending>,
     by_address: Runs<u64>,
@@ -187,7 +210,7 @@ impl Providers {
     pub(super) fn registered(&self) -> bool {
         self.registered
     }
-    pub(super) fn update(&mut self, base: u64, slot: Option<&Page>) {
+    pub(super) fn update(&mut self, changes: &mut DomainChanges, base: u64, slot: Option<&Page>) {
         let event = slot.and_then(|page| {
             let object = &page.backing.as_ref()?.object;
             let (id, source) = object.mapping_events()?;
@@ -261,20 +284,10 @@ impl Providers {
             return;
         }
         if let Some(domain) = previous {
-            let domains = Arc::make_mut(self.domains.as_mut().expect("coupled provider"));
-            let count = domains.get_mut(&domain).expect("registered domain");
-            *count -= 1;
-            if *count == 0 {
-                domains.remove(&domain);
-            }
-            if domains.is_empty() {
-                self.domains = None;
-            }
+            *changes.0.entry(domain).or_default() -= 1;
         }
         if let Some(domain) = current {
-            *Arc::make_mut(self.domains.get_or_insert_with(Default::default))
-                .entry(domain)
-                .or_default() += 1;
+            *changes.0.entry(domain).or_default() += 1;
         }
     }
     pub(super) fn finish_registration(&mut self) {

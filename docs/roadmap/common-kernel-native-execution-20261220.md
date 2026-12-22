@@ -16,7 +16,7 @@
 
 ### 当前优先级 · 按所有权切换
 
-**R2ba 后的跨后端提案。** 先读[以原任务为中心的执行模型切换](common-kernel-task-execution-20261222.md)与[当前证据](../validation/common-kernel-native-progress.md)。将 R1、R3、R4、R5 的执行接口与 R6 文件对象一起审查。暂停按单个 syscall 继续扩建现有工作项。确认的正确性问题继续处理。生产切换待审查，通过后按该文第 4 节集中迁移，取代下文 R2av 历史顺序中先完成 R3 全部调用族再动 R4 的安排。保留 R0–R7 全部验收要求。
+**R2bb 跨后端执行切换。** 2026-12-22 追加决定覆盖下文历史顺序。R1–R6 关联迁移及删除全部完成后再联合构建，先处理正确性，然后才允许进入性能工作。先读[以原任务为中心的执行模型切换](common-kernel-task-execution-20261222.md)与[当前证据](../validation/common-kernel-native-progress.md)。将 R1、R3、R4、R5 的执行接口与 R6 文件对象一起审查。暂停按单个 syscall 继续扩建现有工作项。确认的正确性问题继续处理。按项目所有者决定，先按该文第 4 节完成全部关联迁移和删除，再集中构建、修复和验证，取代下文 R2av 历史顺序中先完成 R3 全部调用族再动 R4 的安排。保留 R0–R7 全部验收要求。
 
 **2026-12-21 复审约束。** [R2av 切换及实测](../validation/common-kernel-native-mm-cut-20261221.md)后先交付 profile 供项目所有者审查。审查前不实施新的性能优化。禁止为当前 mm 已映射的普通访存添加预防性软件许可、逐次重复的所有权验证或由硬件已执行的权限检查。保留真实 Linux 权限、地址界限、生命周期和故障恢复。需要额外同步时，必须指出缺少它会破坏的具体并发不变量及对应测试。
 
@@ -446,4 +446,4 @@ R0 到 R7 均执行。首次进入、准备结束、切换到独立工作、恢�
 
 ### 上下文恢复短文
 
-> R1 起使用 `feat/kernelv2`，Runtime 与五端引用配对。每阶段进入、退出、转向和上下文恢复时重读 common-kernel-native-execution-20261220.md 全文，核对 Git、镜像、批次和验证记录，审视 R0–R7 并更新 common-kernel-native-progress.md。复用一套 Rust Linux 内核与 Hosted 测试。按 CPU、Task、mm 和事件设计，补偿留给相应后端。Guest 内部不主动跨 VM，复用宿主 API 与驱动。保留 Hosted 解释器、JIT、HVF、KVM、WHPX 和现有网络，延后 Tramix 与网络 v2。R2av 已删除硬件视图。R2aw 的文件首读、无关文件、同伴及特殊映射已回放。重读[常驻 mm 计划](common-kernel-mm-lifetime-20261221.md)和[交付验证](../validation/common-kernel-mm-lifetime-20261221.md)。R2ba 后核对[跨后端执行模型提案](common-kernel-task-execution-20261222.md)及审查状态，勿按单个调用扩建旧框架。保留在途授权、撤销、最后释放、HVF 交接和 R2az 同机五对中的冷启动与滚动退化。关联迁移和删除一次做完，再集中验证。每批交付一个完整行为，接管即删旧路，局部阻塞继续独立项。每 20 批自省。R7 核验原生、历史与当前 Hosted、Guest，缺测不放行。
+> R1 起使用 `feat/kernelv2`，Runtime 与五端引用配对。每阶段进入、退出、转向和上下文恢复时重读 common-kernel-native-execution-20261220.md 全文，核对 Git、镜像、批次和验证记录，审视 R0–R7 并更新 common-kernel-native-progress.md。复用一套 Rust Linux 内核与 Hosted 测试。按 CPU、Task、mm 和事件设计，补偿留给相应后端。Guest 内部不主动跨 VM，复用宿主 API 与驱动。保留 Hosted 解释器、JIT、HVF、KVM、WHPX 和现有网络，延后 Tramix 与网络 v2。R2av 已删除硬件视图。R2aw 的文件首读、无关文件、同伴及特殊映射已回放。重读[常驻 mm 计划](common-kernel-mm-lifetime-20261221.md)和[交付验证](../validation/common-kernel-mm-lifetime-20261221.md)。R2bb 起核对[跨后端执行模型切换](common-kernel-task-execution-20261222.md)及实际交付范围，勿按单个调用扩建旧框架。保留在途授权、撤销、最后释放、HVF 交接和 R2az 同机五对中的冷启动与滚动退化。关联迁移和删除一次做完，再集中验证。每批交付一个完整行为，接管即删旧路，局部阻塞继续独立项。每 20 批自省。R7 核验原生、历史与当前 Hosted、Guest，缺测不放行。

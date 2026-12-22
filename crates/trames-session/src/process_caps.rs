@@ -91,7 +91,8 @@ mod tests {
         assert_eq!(observed.credentials.uid, 1000);
         assert!(observed.nondumpable);
         let snapshot = job.work.syscalls.as_ref().unwrap();
-        assert_eq!(snapshot.credential_ids[..2], [1000, 1000]);
+        assert_eq!(snapshot.direct.user_identity(174), Some(1000));
+        assert_eq!(snapshot.direct.user_identity(175), Some(1000));
         assert_eq!(
             (snapshot.io_routes.uid, snapshot.io_routes.euid),
             (1000, 1000)

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use trames_kernel::image::{
-    argument_bytes, import, Entry, Error, DEFAULT_STACK, EXEC_STRING_BYTES,
+    argument_bytes, Entry, Error, Import, DEFAULT_STACK, EXEC_STRING_BYTES,
 };
 
 fn spec(soft: u64) -> Entry<'static> {
@@ -48,37 +48,44 @@ fn soft_limit_scales_and_charges_the_filename_terminators_and_all_pointers() {
 
 #[test]
 fn count_faults_precede_strings_and_empty_argv_gets_one_empty_entry() {
-    let bad = import(
+    use trames_kernel::user_access::Failure;
+    let bad = Import::default().vectors::<()>(
         [8, 24],
         DEFAULT_STACK,
         b"x",
-        |at| match at {
-            8 => Ok(1),
-            16 => Ok(0),
-            _ => Err(14),
+        |at, out| {
+            let word = match at {
+                8 => 1u64,
+                16 => 0,
+                24 => return Err(Failure::Error(14)),
+                _ => panic!("a string was read before counting envp"),
+            };
+            out.copy_from_slice(&word.to_le_bytes());
+            Ok(())
         },
-        |_, _| panic!(),
-        |_, _| panic!(),
-        |e| e,
+        |_, _| panic!("invalid vector published a string"),
     );
-    assert_eq!(bad, Err(14));
+    assert!(matches!(bad, Err(Failure::Error(14))));
     let mut seen = Vec::new();
-    let counts = import(
+    let counts = Import::default().vectors::<()>(
         [0, 8],
         DEFAULT_STACK,
         b"x",
-        |at| Ok(if at == 8 { 1 } else { 0 }),
-        |at, max| {
-            assert_eq!((at, max), (1, 131072));
-            Ok(vec![0xff])
+        |at, out| {
+            match at {
+                8 => out.copy_from_slice(&1u64.to_le_bytes()),
+                16 => out.fill(0),
+                1 => out[..2].copy_from_slice(&[0xff, 0]),
+                _ => panic!("unexpected input {at}"),
+            }
+            Ok(())
         },
         |env, s| {
             seen.push((env, s));
             Ok(())
         },
-        |e| e,
     );
-    assert_eq!(counts, Ok([1, 1]));
+    assert!(matches!(counts, Ok([1, 1])));
     assert_eq!(seen, [(true, vec![0xff]), (false, vec![])]);
 }
 

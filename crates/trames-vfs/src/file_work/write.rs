@@ -12,7 +12,6 @@ pub(crate) struct Policy<'a> {
 pub(super) struct CopyTail {
     from: u64,
     count: usize,
-    offered: Arc<core::sync::atomic::AtomicUsize>,
 }
 pub(super) struct Cursor {
     lease: Option<FileTransactionLease>,
@@ -64,7 +63,7 @@ impl Sync {
             data_done: false,
         }
     }
-    fn step(&mut self, v: &Vfs, target: &FileTarget) -> Result<()> {
+    fn step(&mut self, v: DataAccess<'_>, target: &FileTarget) -> Result<()> {
         let _writeback = trames_shared::FileTransactionScope::writeback();
         let open = &target.0.open;
         #[cfg(all(feature = "hostfs", unix))]
@@ -125,7 +124,7 @@ impl Sync {
         let filesystem = open
             .mount_resource
             .get()
-            .map_or(&v.fs, |mount| &mount.fs)
+            .map_or(v.fs, |mount| &mount.fs)
             .clone();
         drop(n);
         if linked {
@@ -137,7 +136,7 @@ impl Sync {
     }
 }
 enum Start {
-    Ready(Box<Cursor>),
+    Ready(Cursor),
     Wait(Option<Arc<trames_memory::PageWait>>),
     Error(Errno),
 }
@@ -151,7 +150,7 @@ impl Cursor {
     pub(super) fn file_size_signal(&self) -> bool {
         self.signal
     }
-    fn begin(work: &mut FileWork) -> Start {
+    fn begin(work: &mut FileWork, report: Option<&mut transfer_io::WriteReport>) -> Start {
         let target = work.target.as_ref().unwrap();
         let (explicit, requested_sync) = match &work.command {
             FileCommand::Write { offset, .. } => (*offset, None),
@@ -196,21 +195,22 @@ impl Cursor {
             {
                 *bytes = repeat_tail(bytes, tail.count);
             }
-            tail.offered
-                .store(bytes.len().min(storage::MAX_TRANSFER), Ordering::Relaxed);
+            if let Some(report) = report {
+                report.offered = bytes.len().min(storage::MAX_TRANSFER);
+            }
         }
-        Start::Ready(Box::new(Self {
+        Start::Ready(Self {
             lease,
             position,
             progress: WriteProgress::new(
                 range_offset,
                 bytes.len().min(crate::MAX_FILE_WRITE),
-                work.paths.view.borrow().file_size_limit.get(),
+                work.context.limit(),
                 append_eof,
             ),
             sync,
             signal: false,
-        }))
+        })
     }
     fn finish_data(&mut self) {
         self.progress.finish_data(self.sync.is_some());
@@ -218,21 +218,8 @@ impl Cursor {
     }
 }
 impl FileWork {
-    pub(crate) fn report_write_end(mut self, end: Arc<core::sync::atomic::AtomicU64>) -> Self {
-        self.write_end = Some(end);
-        self
-    }
-    pub(crate) fn copy_tail(
-        mut self,
-        from: u64,
-        count: usize,
-        offered: Arc<core::sync::atomic::AtomicUsize>,
-    ) -> Self {
-        self.copy_tail = Some(CopyTail {
-            from,
-            count,
-            offered,
-        });
+    pub(crate) fn copy_tail(mut self, from: u64, count: usize) -> Self {
+        self.copy_tail = Some(CopyTail { from, count });
         self
     }
     pub(crate) fn cancelled_write_progress(&self) -> usize {
@@ -271,19 +258,20 @@ impl FileWork {
             },
             _ => unreachable!("retained file sync"),
         };
-        let sync = self.sync.get_or_insert_with(|| {
-            Box::new(Sync {
-                operation,
-                plan: None,
-                data_done: false,
-            })
+        let mut progress = Progress::resume(self.sync.take(), || Sync {
+            operation,
+            plan: None,
+            data_done: false,
         });
         let scope = resource_io::Scope::enter();
-        let reply = self.paths.file_operation(self.exclusive, |v| {
-            sync.step(v, self.target.as_ref().unwrap())
+        let reply = self.context.file_operation(self.exclusive, |v| {
+            progress
+                .current()
+                .step(v, self.target.as_ref().unwrap())
                 .map(|()| FileValue::Count(0))
         });
         if let Some(pending) = scope.finish() {
+            self.sync = Some(progress.park());
             self.resource_wait = Some(pending.wait);
             return FileOutcome::Waiting(self);
         }
@@ -291,7 +279,10 @@ impl FileWork {
             Some((result, _)) => {
                 FileOutcome::Complete(Self::descriptor_result(result, &mut self.command))
             }
-            None => self.defer_operation(),
+            None => {
+                self.sync = Some(progress.park());
+                self.defer_operation()
+            }
         }
     }
     pub(super) fn cursor_write(&self) -> bool {
@@ -320,19 +311,24 @@ impl FileWork {
                         .is_none_or(|mount| !mount.readonly())
             })
     }
-    pub(super) fn run_write(mut self) -> FileOutcome {
-        if self.write.is_none() {
-            match Cursor::begin(&mut self) {
-                Start::Ready(cursor) => self.write = Some(cursor),
+    pub(super) fn run_write(
+        mut self,
+        mut report: Option<&mut transfer_io::WriteReport>,
+    ) -> FileOutcome {
+        let mut state = if let Some(cursor) = self.write.take() {
+            Progress::Saved(cursor)
+        } else {
+            match Cursor::begin(&mut self, report.as_deref_mut()) {
+                Start::Ready(cursor) => Progress::Local(cursor),
                 Start::Wait(wait) => {
                     self.resource_wait = wait;
                     return FileOutcome::Waiting(self);
                 }
-                Start::Error(error) => return self.finish_write(Err(error)),
+                Start::Error(error) => return self.finish_write(Err(error), false),
             }
-        }
+        };
         let target = self.target.as_ref().unwrap().clone();
-        let cursor = self.write.as_mut().unwrap();
+        let cursor = state.current();
         if cursor.progress.writing() {
             let scope = resource_io::Scope::enter();
             let _transaction = cursor.lease.as_ref().map(FileTransactionLease::enter);
@@ -345,13 +341,10 @@ impl FileWork {
                 progress: &cursor.progress,
                 end: &end,
             };
-            let reply = self.paths.file_operation(self.exclusive, |v| {
-                let descriptor = Descriptor {
-                    open: OpenHandle::Shared(target.0.open.clone()),
-                    cloexec: false.into(),
-                };
+            let reply = self.context.file_operation(self.exclusive, |v| {
+                let file = target.open_handle();
                 v.file_write_description_inner::<false>(
-                    &descriptor,
+                    &file,
                     &bytes[cursor.progress.remaining()],
                     Some(cursor.progress.offset()),
                     None,
@@ -363,6 +356,8 @@ impl FileWork {
             });
             let pending = scope.finish();
             if reply.is_none() && pending.is_none() {
+                drop(_transaction);
+                self.write = Some(state.park());
                 return self.defer_operation();
             }
             let (result, signal) = reply.unwrap_or_else(|| {
@@ -375,54 +370,63 @@ impl FileWork {
             let count = match result {
                 Ok(FileValue::Count(count)) => count as usize,
                 Err(_) if pending.is_some() => pending.as_ref().unwrap().progress,
-                Err(error) if cursor.progress.done() == 0 => return self.finish_write(Err(error)),
+                Err(error) if cursor.progress.done() == 0 => {
+                    return self.finish_write(Err(error), cursor.signal)
+                }
                 Err(_) => 0,
                 _ => unreachable!("file write returns a byte count"),
             };
             cursor.progress.record(count, end.get());
             if count != 0 {
-                if let Some(end) = &self.write_end {
-                    end.store(cursor.progress.offset(), Ordering::Relaxed);
+                if let Some(report) = report {
+                    report.end = Some(cursor.progress.offset());
                 }
             }
             drop(_transaction);
             if let Some(pending) = pending {
+                self.write = Some(state.park());
                 self.resource_wait = Some(pending.wait);
                 return FileOutcome::Waiting(self);
             }
             cursor.finish_data();
         }
-        let cursor = self.write.as_mut().unwrap();
         if let Some(sync) = &mut cursor.sync {
             let scope = resource_io::Scope::enter();
-            let reply = self.paths.file_operation(self.exclusive, |v| {
+            let reply = self.context.file_operation(self.exclusive, |v| {
                 sync.step(v, &target).map(|()| FileValue::Count(0))
             });
             if let Some(pending) = scope.finish() {
+                self.write = Some(state.park());
                 self.resource_wait = Some(pending.wait);
                 return FileOutcome::Waiting(self);
             }
             match reply {
                 Some((Ok(_), _)) => {}
-                Some((Err(error), _)) => return self.finish_write(Err(error)),
-                None => return self.defer_operation(),
+                Some((Err(error), _)) => return self.finish_write(Err(error), cursor.signal),
+                None => {
+                    self.write = Some(state.park());
+                    return self.defer_operation();
+                }
             }
             cursor.progress.synced();
         }
         let count = cursor.progress.done() as u64;
-        self.finish_write(Ok(count))
+        self.finish_write(Ok(count), cursor.signal)
     }
-    pub(super) fn fail_write(mut self, error: Errno) -> FileOutcome {
+    pub(super) fn fail_write(
+        mut self,
+        error: Errno,
+        report: Option<&mut transfer_io::WriteReport>,
+    ) -> FileOutcome {
         let cursor = self.write.as_mut().unwrap();
         if cursor.progress.done() == 0 || !cursor.progress.writing() {
-            return self.finish_write(Err(error));
+            let signal = cursor.signal;
+            return self.finish_write(Err(error), signal);
         }
         cursor.finish_data();
-        self.run_write()
+        self.run_write(report)
     }
-    fn finish_write(mut self, result: Result<u64>) -> FileOutcome {
-        let signal = self.write.as_ref().is_some_and(|cursor| cursor.signal);
-        self.write.take();
+    fn finish_write(mut self, result: Result<u64>, signal: bool) -> FileOutcome {
         let scratch = match &mut self.command {
             FileCommand::Write { bytes, .. } | FileCommand::WriteSync { bytes, .. } => {
                 Some(core::mem::take(bytes))
@@ -795,6 +799,96 @@ mod tests {
         count
     }
     #[test]
+    fn resident_data_uses_only_the_accepted_file_and_credential_identity() {
+        let mut v = Vfs::default();
+        v.credentials.groups = vec![7, 11, 13];
+        v.import_file(b"/source", b"known".to_vec()).unwrap();
+        v.import_file(b"/destination", Vec::new()).unwrap();
+        let r = v.open_at(AT_FDCWD, b"/source", 0, 0).unwrap();
+        let w = v.open_at(AT_FDCWD, b"/destination", 2, 0).unwrap();
+        let source = target(&v, r);
+        let dest = target(&v, w);
+        let read = FileWork::from_vfs(
+            &v,
+            source.clone(),
+            FileCommand::Read {
+                count: 1,
+                offset: Some(0),
+            },
+        );
+        assert!(read.context.resolver().is_none());
+        assert!(!read.host_work());
+        let accepted_groups = v.credentials.groups.as_ptr();
+        v.credentials.groups.clear();
+        read.context
+            .file_operation(false, |data| {
+                assert_eq!(data.credentials.groups.as_ptr(), accepted_groups);
+                assert_eq!(data.credentials.groups, [7, 11, 13]);
+                Ok(FileValue::Count(0))
+            })
+            .unwrap()
+            .0
+            .unwrap();
+        drop(read);
+        let paths = v.path_queries();
+        for n in [0, 1] {
+            let copy = FileWork::new(
+                &paths,
+                dest.clone(),
+                FileCommand::Copy {
+                    input: source.clone(),
+                    transfer: FileCopy::new(Some(0), Some(0), n, true),
+                },
+            );
+            assert!(copy.context.resolver().is_none());
+            assert!(!copy.host_work());
+            assert_eq!(transfer_count(copy.run()), n as u64);
+        }
+        assert_eq!(v.pread(w, 1, 0).unwrap(), b"k");
+    }
+
+    #[test]
+    fn transfer_copyout_owns_each_accepted_description_once() {
+        for owner in [false, true] {
+            let mut v = Vfs::default();
+            let input = v.memfd_create(b"input", 0).unwrap();
+            let output = v.memfd_create(b"output", 0).unwrap();
+            v.write(input, b"abc").unwrap();
+            let source = target(&v, input);
+            let dest = target(&v, output);
+            let in_open = Arc::downgrade(&source.0.open);
+            let out_open = Arc::downgrade(&dest.0.open);
+            let command = FileCommand::Copy {
+                input: source,
+                transfer: FileCopy::new(Some(0), Some(0), 2, true),
+            };
+            assert!(command.transfer_io(|_| ()).is_none());
+            let outcome = if owner {
+                FileWork::run_owned(&mut v, dest, command)
+            } else {
+                FileWork::run_inline(&v.path_queries(), dest, command)
+            };
+            let FileOutcome::Complete(reply) = outcome else {
+                panic!("resident copy suspended")
+            };
+            assert!(matches!(
+                reply.result,
+                Ok(FileValue::Transfer {
+                    count: 2,
+                    from: 2,
+                    to: Some(2)
+                })
+            ));
+            assert_eq!(v.pread(output, 2, 0).unwrap(), b"ab");
+            v.close(input).unwrap();
+            v.close(output).unwrap();
+            assert_eq!((in_open.strong_count(), out_open.strong_count()), (1, 1));
+            drop(reply.resources);
+            assert_eq!((in_open.strong_count(), out_open.strong_count()), (0, 0));
+        }
+    }
+
+    #[test]
     fn copy_keeps_original_input_and_fd_identity_without_freezing_either_shared_position() {
         for explicit in [false, true] {
             let (mut v, _, file, account) = fixture(2);
@@ -803,12 +897,7 @@ mod tests {
             let output = v.open_at(AT_FDCWD, b"/original", 2, 0).unwrap();
             let source = target(&v, input);
             let dest = target(&v, output);
-            let transfer = Box::new(FileCopy::new(
-                explicit.then_some(0),
-                explicit.then_some(0),
-                4,
-                true,
-            ));
+            let transfer = FileCopy::new(explicit.then_some(0), explicit.then_some(0), 4, true);
             let FileOutcome::Waiting(work) = FileWork::run_owned(
                 &mut v,
                 dest.clone(),
@@ -858,7 +947,7 @@ mod tests {
         let output = v.open_at(AT_FDCWD, b"/original", 2, 0).unwrap();
         let source = target(&v, input);
         let dest = target(&v, output);
-        let transfer = Box::new(FileCopy::new(None, None, 4, true));
+        let transfer = FileCopy::new(None, None, 4, true);
         let FileOutcome::Waiting(work) = FileWork::run_owned(
             &mut v,
             dest.clone(),
@@ -886,15 +975,7 @@ mod tests {
             let output = v.open_at(AT_FDCWD, b"/original", 2, 0).unwrap();
             let dest = target(&v, output);
             let source = v.shared_files().lookup(input).unwrap().unwrap();
-            let transfer = Box::new(StreamTransfer::new(
-                source,
-                dest.0.clone(),
-                None,
-                None,
-                4,
-                true,
-                0,
-            ));
+            let transfer = StreamTransfer::new(source, dest.0.clone(), None, None, 4, true, 0);
             let FileOutcome::Waiting(work) =
                 FileWork::run_owned(&mut v, dest.clone(), FileCommand::Transfer(transfer))
             else {
@@ -949,7 +1030,7 @@ mod tests {
         let fd = v.open_at(AT_FDCWD, b"/self", 2, 0).unwrap();
         v.seek(fd, 3, 0).unwrap();
         let original = target(&v, fd);
-        let transfer = Box::new(FileCopy::new(Some(0), None, 9, false));
+        let transfer = FileCopy::new(Some(0), None, 9, false);
         assert_eq!(
             transfer_count(FileWork::run_owned(
                 &mut v,

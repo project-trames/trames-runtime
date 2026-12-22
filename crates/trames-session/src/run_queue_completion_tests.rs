@@ -53,7 +53,7 @@ fn sleeping(epoch: &TestEpoch, slots: usize) {
     let mask = (1u64 << slots) - 1;
     let until = Instant::now() + Duration::from_secs(2);
     let mut q = epoch.queues.lock();
-    while q.sleeping_slots & mask != mask {
+    while epoch.sleeping_slots.load(Ordering::Acquire) & mask != mask {
         let left = until.saturating_duration_since(Instant::now());
         assert!(!left.is_zero(), "workers did not register their waits");
         epoch.changed.wait_for(&mut q, left);
@@ -294,7 +294,7 @@ fn unlocked_timer_delivery_observes_completion_before_sleep() {
         epoch.bind_timers(timers.clone());
         let directory = trames_kernel::signal::IoDirectory::default();
         let task = Arc::new(trames_kernel::signal::IoTask::default());
-        directory.publish(&task, 42, 42, 42, 0, 0);
+        directory.publish_task(&task, 42, 42, 42);
         let (entered, entrance) = mpsc::sync_channel(1);
         let (release, resume) = mpsc::channel();
         let gate: Arc<dyn trames_vfs::IoWake> = Arc::new(ProtocolGate {

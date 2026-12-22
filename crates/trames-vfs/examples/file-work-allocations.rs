@@ -40,7 +40,7 @@ fn snap() -> [usize; 3] {
     ]
 }
 
-fn count<R>(name: &str, mut f: impl FnMut() -> R) {
+fn count<R>(name: &str, mut f: impl FnMut() -> R) -> usize {
     for _ in 0..4 {
         drop(black_box(f()));
     }
@@ -55,6 +55,11 @@ fn count<R>(name: &str, mut f: impl FnMut() -> R) {
         (after[1] - before[1]) as f64 / 32.,
         (after[2] - before[2]) as f64 / 32.
     );
+    after[0] - before[0]
+}
+
+fn no_alloc<R>(name: &str, f: impl FnMut() -> R) {
+    assert_eq!(count(name, f), 0, "{name} allocated after warmup");
 }
 
 fn main() {
@@ -69,8 +74,8 @@ fn main() {
     let dst = file(b);
     let paths = v.path_queries();
     println!("name,allocations,requested_bytes,frees");
-    count("clone-two", || (src.clone(), dst.clone()));
-    count("lookup-two", || {
+    no_alloc("clone-two", || (src.clone(), dst.clone()));
+    no_alloc("lookup-two", || {
         (
             files.transfer_file(a).unwrap(),
             files.transfer_file(b).unwrap(),
@@ -84,7 +89,7 @@ fn main() {
     };
     let copy = |count| FileCommand::Copy {
         input: src.clone(),
-        transfer: Box::new(FileCopy::new(Some(0), Some(0), count, true)),
+        transfer: FileCopy::new(Some(0), Some(0), count, true),
     };
     let work = |file: &FileTarget, cmd| FileWork::new(&paths, file.clone(), cmd);
     let run = |w: FileWork| {
@@ -93,12 +98,12 @@ fn main() {
         };
         r.result.unwrap()
     };
-    count("stat-build-run", || run(work(&src, FileCommand::Stat)));
-    count("read-build", || work(&src, read()));
+    no_alloc("stat-build-run", || run(work(&src, FileCommand::Stat)));
+    no_alloc("read-build", || work(&src, read()));
     count("read-build-run", || run(work(&src, read())));
-    count("copy-command", || copy(1));
-    count("copy-build", || work(&dst, copy(1)));
-    count("copy-build-run-0", || run(work(&dst, copy(0))));
+    no_alloc("copy-command", || copy(1));
+    no_alloc("copy-build", || work(&dst, copy(1)));
+    no_alloc("copy-build-run-0", || run(work(&dst, copy(0))));
     assert_eq!(v.pread(b, 2, 0).unwrap(), b"--");
     count("copy-build-run-1", || run(work(&dst, copy(1))));
     assert_eq!(v.pread(b, 2, 0).unwrap(), b"x-");

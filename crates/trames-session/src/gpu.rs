@@ -40,9 +40,15 @@ pub(super) struct Compile {
     pub began: Instant,
     pub peer_instructions: u64,
 }
+#[derive(Clone, Copy)]
+pub(super) struct Submission {
+    pub job: u64,
+    began: Instant,
+    peer_instructions: u64,
+}
 pub(super) struct Pending {
     pub call: Call,
-    pub compile: Option<Compile>,
+    pub compile: Option<Submission>,
     signal: Option<Arc<IoSignal>>,
     resource_subscriptions: Option<Vec<IoSubscription>>,
     task_subscription: Option<trames_vulkan::JobSubscription>,
@@ -71,7 +77,11 @@ impl Pending {
     }
     pub fn adopted(compile: Compile) -> Self {
         Self {
-            compile: Some(compile),
+            compile: Some(Submission {
+                job: compile.job,
+                began: compile.began,
+                peer_instructions: compile.peer_instructions,
+            }),
             ..Self::new(compile.call)
         }
     }
@@ -100,10 +110,13 @@ impl Pending {
         pending.deadline = Some(deadline);
         pending
     }
-    pub fn checkpoint(&self, peer: u64) -> Option<Compile> {
-        self.compile.map(|mut c| {
-            c.peer_instructions += peer.saturating_sub(self.peer_started);
-            c
+    pub fn checkpoint(self, peer: u64) -> Option<Compile> {
+        let accepted = self.compile?;
+        Some(Compile {
+            call: self.call,
+            job: accepted.job,
+            began: accepted.began,
+            peer_instructions: accepted.peer_instructions + peer.saturating_sub(self.peer_started),
         })
     }
     fn arm(&mut self, pid: u32, target: &Weak<dyn IoWake>) {
@@ -227,8 +240,7 @@ impl Pending {
                 Err(e) => return Attempt::Complete(Err(Error::Memory(e))),
                 Ok(Invocation::Pending(job)) => {
                     stats.compiles += u64::from(lease.is_compile(job));
-                    self.compile = Some(Compile {
-                        call: self.call,
+                    self.compile = Some(Submission {
                         job,
                         began: Instant::now(),
                         peer_instructions: 0,

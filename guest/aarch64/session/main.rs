@@ -155,7 +155,9 @@ mod time {
                 UserIrq::Ipi
             }
             32 if session::devices_enabled() => {
-                arm(0);
+                if !user {
+                    arm(0);
+                }
                 session::exit_eoi();
                 gic::complete(id);
                 if user {

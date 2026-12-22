@@ -176,7 +176,7 @@ impl DirectSyscalls {
         let subscriptions = call.subscribe(&signal);
         let args = call.args;
         self.resume_binder(
-            PendingIo {
+            Parked {
                 aio: None,
                 message: None,
                 process_vm: None,
@@ -209,7 +209,7 @@ impl DirectSyscalls {
     }
     pub(super) fn resume_binder(
         &self,
-        mut pending: PendingIo,
+        mut pending: Parked,
         memory: &mut impl CpuMemory,
     ) -> IoAttempt {
         pending.signal.reset();
@@ -221,7 +221,7 @@ impl DirectSyscalls {
                 // progress. Add the actual page wait before parking the caller.
                 let subscriptions = call.subscribe(&pending.signal);
                 pending._subscriptions = subscriptions;
-                IoAttempt::Blocked(pending)
+                self.park(pending)
             }
         }
     }

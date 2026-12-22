@@ -15,10 +15,7 @@ use core::{
 };
 use trames_kernel::{
     futex::{
-        entry::{
-            legacy::{self, Checked},
-            Access,
-        },
+        entry::{legacy, Access},
         queue::{bounded::Bucket, shard, Key, SHARDS},
         WaitRequest,
     },
@@ -61,15 +58,6 @@ fn pause_owner() {
 
 struct Words;
 type Fault = Failure<Infallible>;
-impl Checked for Words {
-    fn check(&self, address: u64, write: bool) -> Result<(), Fault> {
-        if address & 3 == 0 && super::user::span(address, write) >= 4 {
-            Ok(())
-        } else {
-            Err(Failure::Error(14))
-        }
-    }
-}
 impl Access for Words {
     type Fault = Infallible;
     fn read(&self, address: u64, out: &mut [u8]) -> Result<(), Fault> {
@@ -109,12 +97,17 @@ fn execute(args: [u64; 6]) -> Result<Option<u64>, u32> {
             let deadline = request.timeout.map(time::deadline).transpose()?;
             let task = schedule::key();
             let address = args[0];
+            // Only this bootstrap image directly loads the pinned ELF.
+            // Anonymous words use their resident alias under the bucket.
+            if !anonymous::contains(address) && user::span(address, false) < 4 {
+                return Err(14);
+            }
             let index = shard(key);
             lock(index).register(key, &request, task, || {
                 if anonymous::contains(address) {
                     return anonymous::resident_word(address);
                 }
-                // SAFETY: parameters checked alignment and the pinned ELF leaf.
+                // SAFETY: the key is aligned and the ELF span above is pinned.
                 Ok(unsafe { user::load_word(address) })
             })?;
             record(0, 1);
@@ -198,14 +191,7 @@ pub fn drain() {
 }
 
 pub fn store_tid(address: u64, tid: u32) -> bool {
-    if Words.check(address, true).is_err() {
-        return false;
-    }
-    // SAFETY: this CPU owns revocation of the aligned, writable word.
-    unsafe {
-        trames_kernel::raw::write_array(address as *mut u8, tid.to_le_bytes());
-    }
-    true
+    address.is_multiple_of(4) && user::write(address, &tid.to_le_bytes()).is_ok()
 }
 
 pub fn clear_tid(address: u64) {

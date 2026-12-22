@@ -55,9 +55,11 @@ impl Cursor {
 }
 impl FileWork {
     pub(super) fn run_read(mut self) -> FileOutcome {
-        if self.read.is_none() {
+        let mut progress = if let Some(cursor) = self.read.take() {
+            Progress::Saved(cursor)
+        } else {
             match Cursor::begin(self.target.as_ref().unwrap(), &self.command) {
-                Ok(cursor) => self.read = Some(Box::new(cursor)),
+                Ok(cursor) => Progress::Local(cursor),
                 Err(Errno(11)) => return FileOutcome::Waiting(self),
                 Err(error) => {
                     return FileOutcome::Complete(Self::descriptor_result(
@@ -66,8 +68,8 @@ impl FileWork {
                     ))
                 }
             }
-        }
-        let cursor = self.read.as_deref_mut().unwrap();
+        };
+        let cursor = progress.current();
         let scope = resource_io::Scope::enter();
         let result = {
             let node = cursor.node.borrow();
@@ -81,23 +83,24 @@ impl FileWork {
             }
         };
         if let Some(pending) = scope.finish() {
+            self.read = Some(progress.park());
             self.resource_wait = Some(pending.wait);
             return FileOutcome::Waiting(self);
         }
-        let result = self.finish_read(result);
+        let result = self.finish_read(progress.finish(), result);
         FileOutcome::Complete(Self::descriptor_result(result, &mut self.command))
     }
     /// A real error or caught signal after a prefix returns that prefix. No
     /// position is published until its actual guest copyout is known. Dropping
     /// a parked read instead releases the original FileRead without advancing.
-    pub(super) fn finish_read(&mut self, terminal: Result<()>) -> Result<FileValue> {
+    pub(super) fn finish_read(&self, cursor: Cursor, terminal: Result<()>) -> Result<FileValue> {
         let Cursor {
             node,
             position,
             requested,
             bytes,
             ..
-        } = *self.read.take().expect("original read cursor");
+        } = cursor;
         let result = match terminal {
             Ok(()) => Ok(bytes),
             Err(_) if !bytes.is_empty() => Ok(bytes),

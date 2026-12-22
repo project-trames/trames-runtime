@@ -2,6 +2,152 @@
 //! Ready queue policy shared by hosted workers and the freestanding kernel.
 use alloc::vec::Vec;
 
+/// The scheduling ABI currently expresses processor affinity in one machine
+/// mask. This bounds addressable CPUs, never the number of runnable tasks.
+pub const CPU_BITS: usize = u64::BITS as usize;
+pub fn cpu_mask(count: usize) -> u64 {
+    u64::MAX
+        .checked_shr(CPU_BITS.saturating_sub(count) as u32)
+        .unwrap_or(0)
+}
+
+#[derive(Clone, Copy)]
+pub struct Slots(pub u64);
+impl Iterator for Slots {
+    type Item = usize;
+    fn next(&mut self) -> Option<usize> {
+        if self.0 == 0 {
+            return None;
+        }
+        let slot = self.0.trailing_zeros() as usize;
+        self.0 &= self.0 - 1;
+        Some(slot)
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.0.count_ones() as usize;
+        (n, Some(n))
+    }
+}
+impl ExactSizeIterator for Slots {}
+
+/// Owned jobs live behind the individual CPU locks. Each CPU is the only
+/// writer of its bit while holding that lock. These are scheduling hints,
+/// not publication of a job or a substitute for locking its queue. A local
+/// handoff has a running owner until both the wait and the new turn commit.
+/// An idle/last-owner decision is made by the control path, after all such
+/// owners return. That path cannot observe a transient empty scheduler.
+#[derive(Default)]
+pub struct Runnable {
+    occupied: AtomicU64,
+    multiple: AtomicU64,
+    count: AtomicUsize,
+}
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+impl Runnable {
+    pub fn len(&self) -> usize {
+        self.count.load(Relaxed)
+    }
+    pub fn occupied(&self) -> u64 {
+        self.occupied.load(Relaxed)
+    }
+    pub fn multiple(&self) -> u64 {
+        self.multiple.load(Relaxed)
+    }
+    pub fn is_empty(&self) -> bool {
+        self.occupied() == 0
+    }
+    pub fn change(&self, slot: usize, before: usize, after: usize) {
+        if before == after {
+            return;
+        }
+        let bit = 1u64 << slot;
+        self.count.fetch_add(after.wrapping_sub(before), Relaxed);
+        if before == 0 {
+            self.occupied.fetch_or(bit, Relaxed);
+        } else if after == 0 {
+            self.occupied.fetch_and(!bit, Relaxed);
+        }
+        if before < 2 && after >= 2 {
+            self.multiple.fetch_or(bit, Relaxed);
+        } else if before >= 2 && after < 2 {
+            self.multiple.fetch_and(!bit, Relaxed);
+        }
+    }
+    pub fn targets(&self) -> impl ExactSizeIterator<Item = (u64, usize)> {
+        Slots(self.occupied()).map(|cpu| (1 << cpu, cpu))
+    }
+    pub fn destination(&self, affinity: u64, previous: usize, active: u64, running: u64) -> usize {
+        let possible = affinity & (active | running);
+        if possible == 0 {
+            // Before the first CPU enters, affinity describes eligibility,
+            // not available parallelism. Keep each cohort in FIFO order.
+            return if affinity == 0 || affinity & (1 << previous) != 0 {
+                previous
+            } else {
+                affinity.trailing_zeros() as usize
+            };
+        }
+        let occupied = self.occupied();
+        let idle = possible & !running & !occupied;
+        let free_queue = possible & !occupied;
+        let spread = possible & !self.multiple();
+        let choices = if idle != 0 {
+            idle
+        } else if free_queue != 0 {
+            free_queue
+        } else if spread != 0 {
+            spread
+        } else {
+            possible
+        };
+        if choices == 0 || choices & (1 << previous) != 0 {
+            previous
+        } else {
+            choices.trailing_zeros() as usize
+        }
+    }
+    pub fn donors(&self, active: u64, running: u64) -> u64 {
+        self.multiple() | self.occupied() & (running | !active)
+    }
+}
+
+/// Only cold worker activation needs to examine the affinities of all jobs.
+pub struct Expansion {
+    desired: usize,
+    active: u64,
+    valid: u64,
+    selected: u64,
+    eligible: u64,
+}
+impl Expansion {
+    pub fn new(active: u64, cpus: usize, demand: usize) -> Self {
+        let valid = cpu_mask(cpus);
+        Self {
+            active,
+            valid,
+            desired: demand.min(cpus),
+            selected: active & valid,
+            eligible: 0,
+        }
+    }
+    pub fn consider(&mut self, mask: u64) {
+        let choices = mask & self.valid;
+        self.eligible |= choices;
+        if choices & self.selected == 0 {
+            self.selected |= choices.isolate_lowest_one();
+        }
+    }
+    pub fn additional(self) -> u64 {
+        let mut selected = self.selected;
+        let mut available = self.eligible & !selected;
+        while (selected.count_ones() as usize) < self.desired && available != 0 {
+            selected |= available.isolate_lowest_one();
+            available &= available - 1;
+        }
+        selected & !self.active
+    }
+}
+
 /// Existing fair ready-queue handoff interval. This is a cooperative quantum,
 /// not a host real-time deadline; the syscall and executor share its value.
 pub const FAIR_QUANTUM_NS: u64 = 250_000;
@@ -144,24 +290,11 @@ pub fn additional(
     running: usize,
     ready: impl ExactSizeIterator<Item = u64>,
 ) -> u64 {
-    assert!(cpus <= 64);
-    let valid = u64::MAX.checked_shr((64 - cpus) as u32).unwrap_or(0);
-    let desired = (running + ready.len()).min(cpus);
-    let mut selected = active & valid;
-    let mut eligible = 0;
+    let mut expansion = Expansion::new(active, cpus, running + ready.len());
     for mask in ready {
-        let choices = mask & valid;
-        eligible |= choices;
-        if choices & selected == 0 {
-            selected |= choices.isolate_lowest_one();
-        }
+        expansion.consider(mask);
     }
-    let mut available = eligible & !selected;
-    while (selected.count_ones() as usize) < desired && available != 0 {
-        selected |= available.isolate_lowest_one();
-        available &= available - 1;
-    }
-    selected & !active
+    expansion.additional()
 }
 
 /// Greedy coverage for wake selection and cooperative preemption hints.

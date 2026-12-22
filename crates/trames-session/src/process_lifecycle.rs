@@ -627,7 +627,10 @@ impl<C: Cpu> Lifecycle<C> {
                 }
                 Err(error) => p.cpu.set_syscall_result(super::error(error)),
             }
-            if !matches!(p.state, State::Completion(_)) {
+            if !matches!(
+                p.state,
+                State::Waiting(crate::run_queue::WaitState::Completion(_))
+            ) {
                 job.work.trace.record(p.cpu.syscall_result());
             }
             p.bind_parent_wait(job);
@@ -1158,7 +1161,7 @@ mod tests {
                 let done = epoch.drain();
                 assert_eq!(kernel.processes.len(), children + 1);
                 assert_eq!(
-                    kernel.worker_syscalls + done.iter().map(|d| d.syscalls).sum::<u64>(),
+                    kernel.worker_syscalls + done.iter().map(|d| d.stats.syscalls).sum::<u64>(),
                     children as u64 + 2
                 );
                 assert!(done.iter().all(|done| done.thread_exit.is_some()));
@@ -1284,7 +1287,7 @@ mod tests {
                 // instructions for the original task. Retrying task/mm
                 // admission must not retire the mmap instruction again.
                 assert_eq!(
-                    k.instructions + returned.iter().map(|d| d.instructions).sum::<u64>(),
+                    k.instructions + returned.iter().map(|d| d.stats.instructions).sum::<u64>(),
                     if cancel { 2 } else { 7 },
                     "hold_memory={hold_memory} cancel={cancel}"
                 );

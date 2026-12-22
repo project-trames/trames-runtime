@@ -161,6 +161,55 @@ const _: () = assert!(core::mem::size_of::<WakeRing>() == WAKE_RING_BYTES);
 #[derive(Debug, PartialEq, Eq)]
 pub struct WakeRingFull;
 
+/// One consumer owns delivery, including spill recovery. Another IRQ
+/// records a recheck instead of waiting for an interrupted CPU. This
+/// state belongs to the consumer, never to the shared wire image.
+#[derive(Default)]
+pub struct WakeConsumer(core::sync::atomic::AtomicU8);
+
+impl WakeConsumer {
+    pub fn service(&self, ring: &WakeRing, mut deliver: impl FnMut(&[WakeItem], bool)) {
+        use core::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+        const IDLE: u8 = 0;
+        const DRAINING: u8 = 1;
+        const AGAIN: u8 = 2;
+        // A consumer may have caught the producer between publishing tail
+        // and suppressing notifications. That final IRQ must still rearm.
+        if ring.suppressed.load(Acquire) == 0
+            && ring.tail.load(Acquire) == ring.head.load(Relaxed)
+            && ring.spilled.load(Acquire) == 0
+        {
+            return;
+        }
+        if self.0.swap(AGAIN, AcqRel) != IDLE {
+            return;
+        }
+        let mut batch = [WakeItem::default(); 16];
+        loop {
+            self.0.swap(DRAINING, AcqRel);
+            loop {
+                let (n, more) = ring.drain_batch(&mut batch);
+                if n != 0 || more == Some(true) {
+                    deliver(&batch[..n], more == Some(true));
+                }
+                if more.is_none() {
+                    break;
+                }
+            }
+            if self
+                .0
+                .compare_exchange(DRAINING, IDLE, AcqRel, Relaxed)
+                .is_ok()
+            {
+                break;
+            }
+        }
+    }
+    pub const fn new() -> Self {
+        Self(core::sync::atomic::AtomicU8::new(0))
+    }
+}
+
 impl WakeRing {
     /// Called once by the Guest during device attach to opt into WakeRing delivery.
     pub fn activate(&self) {
@@ -257,6 +306,32 @@ impl WakeRing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reentrant_irq_cedes_delivery_and_preserves_spill_order() {
+        // SAFETY: the wire layout consists of atomic integers and padding.
+        let ring = unsafe { alloc::boxed::Box::<WakeRing>::new_zeroed().assume_init() };
+        let owner = WakeConsumer::new();
+        let mut observed = alloc::vec::Vec::new();
+        ring.suppressed
+            .store(1, core::sync::atomic::Ordering::Relaxed);
+        owner.service(&ring, |_, _| panic!("unrelated interrupt"));
+        assert_eq!(ring.push(WakeItem::wake(1)), Ok(true));
+        owner.service(&ring, |items, spill| {
+            observed.extend(items.iter().map(|item| item.token));
+            if spill {
+                observed.push(0);
+            }
+            if observed == [1] {
+                assert_eq!(ring.push(WakeItem::wake(2)), Ok(true));
+                ring.mark_spilled();
+                owner.service(&ring, |_, _| panic!("concurrent consumer"));
+            }
+        });
+        assert_eq!(observed, [1, 2, 0]);
+        assert_eq!(ring.push(WakeItem::wake(3)), Ok(true));
+        owner.service(&ring, |items, _| assert_eq!(items[0].token, 3));
+    }
 
     #[test]
     fn wake_ring_coalesces_irqs_wraps_and_rearms_cleanly() {

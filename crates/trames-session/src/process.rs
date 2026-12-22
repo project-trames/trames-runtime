@@ -2,6 +2,7 @@
 //! Virtual processes and continuous parallel CPU execution. Guest fork/exec stay virtual.
 use super::{Exit, Runtime, RuntimeError};
 use crate::profile::{Cpu, SliceOutcome};
+use crate::run_queue::WaitState;
 use alloc::{collections::BTreeMap, sync::Arc};
 use core::{cell::RefCell, time::Duration};
 #[cfg(all(test, trames_interpreter_conformance))]
@@ -116,53 +117,11 @@ enum State {
     Ready,
     Gpu {
         retired: bool,
-        peer_instructions: u64,
-        job: u64,
-        pc: u64,
-        operation: u64,
+        compile: crate::gpu::Compile,
         instructions: u64,
-        began: Instant,
     },
     Blocked(u32, [u64; 6]),
-    #[expect(
-        dead_code,
-        reason = "Legacy state; original child waits use State::Child."
-    )]
-    PidfdWait(trames_kernel::children::Wait),
-    Sleep(Instant, u64),
-    ClockSleep(Arc<crate::clock_sleep::ClockSleep>),
-    #[cfg_attr(
-        not(all(test, trames_interpreter_conformance)),
-        expect(
-            dead_code,
-            reason = "Legacy fixture state; production retains typed Signal waits."
-        )
-    )]
-    Suspend(u64),
-    Completion(Arc<trames_kernel::completion::Completion>),
-    Namespace(Arc<crate::run_queue::NamespaceWait>),
-    Policy(Arc<crate::run_queue::PolicyWait>),
-    Barrier(Arc<crate::barrier::Wait>),
-    Page(Arc<crate::run_queue::PageWait>),
-    Signal(Arc<crate::run_queue::SignalWait>),
-    Child(Arc<crate::run_queue::ChildWait>),
-    Delivery(Arc<crate::run_queue::Delivery>),
-    Futex {
-        wait: alloc::sync::Arc<crate::futex::Wait>,
-        deadline: Option<crate::futex::Deadline>,
-    },
-    #[cfg_attr(
-        not(all(test, trames_interpreter_conformance)),
-        expect(
-            dead_code,
-            reason = "Legacy fixture state; production retains typed Signal waits."
-        )
-    )]
-    Sigwait {
-        mask: u64,
-        info: u64,
-        deadline: Option<Instant>,
-    },
+    Waiting(WaitState),
     Zombie(i32),
 }
 pub(super) struct Continuation {
@@ -209,6 +168,16 @@ pub(crate) struct Process<C: Cpu> {
     trace: crate::syscall_trace::Trace,
 }
 impl<C: Cpu> Process<C> {
+    #[cfg(all(test, trames_interpreter_conformance))]
+    fn suspend_for_test(&mut self) {
+        self.signals.wait_mask = Some(0);
+        self.state = State::Waiting(WaitState::Signal(crate::run_queue::SignalWait::new(
+            trames_kernel::signal::SignalWait::Suspend {
+                mask: self.signals.mask,
+            },
+        )));
+    }
+
     fn release_io(&mut self) {
         self.pending_open = None;
         self.poll_deadline = None;
@@ -236,14 +205,14 @@ impl<C: Cpu> Process<C> {
         let committed = self.entry.outcome.is_some()
             || self.signals.io.has_pending_frame()
             || match &self.state {
-                State::Namespace(_)
-                | State::Policy(_)
-                | State::Barrier(_)
-                | State::Page(_)
-                | State::Delivery(_) => true,
-                State::Completion(release) => !release.finished(),
-                State::Signal(wait) => !wait.interruptible(),
-                State::Child(wait) => !wait.interruptible(),
+                State::Waiting(wait) => match wait {
+                    WaitState::Namespace(_)
+                    | WaitState::Policy(_)
+                    | WaitState::Barrier(_)
+                    | WaitState::Page(..) => true,
+                    WaitState::Completion(wait) => !wait.release.finished(),
+                    other => other.copy_pending(),
+                },
                 State::Blocked(number, _) => Boundary::io_committed(*number, || false),
                 _ => false,
             }
@@ -272,7 +241,10 @@ impl<C: Cpu> Process<C> {
         Boundary {
             committed,
             device: match self.state {
-                State::Gpu { job: 0, .. } => DeviceWait::BeforeSubmission,
+                State::Gpu {
+                    compile: crate::gpu::Compile { job: 0, .. },
+                    ..
+                } => DeviceWait::BeforeSubmission,
                 State::Gpu { .. } => DeviceWait::Submitted,
                 _ => DeviceWait::None,
             },
@@ -283,25 +255,8 @@ impl<C: Cpu> Process<C> {
         self.signal_boundary().holds_stop()
     }
     fn control_candidate(&self, id: u32) -> bool {
-        matches!(
-            self.state,
-            State::Ready
-                | State::Futex { .. }
-                | State::Sleep(..)
-                | State::ClockSleep(_)
-                | State::Sigwait { .. }
-                | State::Signal(_)
-                | State::Child(_)
-                | State::Suspend(_)
-                | State::Completion(_)
-                | State::Namespace(_)
-                | State::Policy(_)
-                | State::Barrier(_)
-                | State::Page(_)
-                | State::Delivery(_)
-                | State::Blocked(95 | 260, _)
-                | State::PidfdWait(_)
-        ) || self.worker_io_candidate(id)
+        matches!(self.state, State::Ready | State::Waiting(_))
+            || self.worker_io_candidate(id)
             || self.worker_gpu_candidate()
     }
     fn publish_stop_hold(&self, id: u32) {
@@ -319,10 +274,10 @@ impl<C: Cpu> Process<C> {
             .io
             .scheduling
             .publish_credentials(&self.linux.vfs.credentials);
-        self.signals.publish_policy(
-            self.linux.vfs.pid_namespace(),
-            self.linux.vfs.credentials.has_cap(capabilities::KILL),
-        );
+        self.bind_signal_routes();
+    }
+    fn bind_signal_routes(&self) {
+        self.signals.bind_policy(self.linux.vfs.pid_namespace());
         self.linux
             .vfs
             .bind_signal_reader(self.signals.reader(self.linux.vfs.pid_namespace()));
@@ -450,11 +405,11 @@ impl<C: Cpu> Process<C> {
         }
         if matches!(
             self.state,
-            State::Namespace(_)
-                | State::Policy(_)
-                | State::Barrier(_)
-                | State::Page(_)
-                | State::Delivery(_)
+            State::Waiting(WaitState::Namespace(_))
+                | State::Waiting(WaitState::Policy(_))
+                | State::Waiting(WaitState::Barrier(_))
+                | State::Waiting(WaitState::Page(_, _))
+                | State::Waiting(WaitState::Delivery(_))
         ) {
             return true;
         }
@@ -984,7 +939,13 @@ impl<C: Cpu> Kernel<C> {
             if !accelerated(p, trames_audio::AUXV_KEY, trames_audio::PROFILE) {
                 return Err(trames_accel::native::Error::InvalidEntry);
             }
-            crate::profile::authorize_native(&mut self.native, &p.memory, pc, module, function)?;
+            crate::profile::authorize_native(
+                &mut self.native.entry(),
+                &p.memory,
+                pc,
+                module,
+                function,
+            )?;
             let value = crate::devices::audio(
                 &p.audio_context(),
                 Some(&p.linux.vfs.native_events()),
@@ -1003,7 +964,13 @@ impl<C: Cpu> Kernel<C> {
             if !accelerated(p, trames_video::AUXV_KEY, trames_video::PROFILE) {
                 return Err(trames_accel::native::Error::InvalidEntry);
             }
-            crate::profile::authorize_native(&mut self.native, &p.memory, pc, module, function)?;
+            crate::profile::authorize_native(
+                &mut self.native.entry(),
+                &p.memory,
+                pc,
+                module,
+                function,
+            )?;
             let images = p.linux.vfs.image_fds();
             let value = crate::devices::video(
                 &p.video_context(),
@@ -1029,7 +996,13 @@ impl<C: Cpu> Kernel<C> {
         if !accelerated(p, trames_vulkan::AUXV_KEY, trames_vulkan::PROFILE) {
             return Err(trames_accel::native::Error::InvalidEntry);
         }
-        crate::profile::authorize_native(&mut self.native, &p.memory, pc, module, function)?;
+        crate::profile::authorize_native(
+            &mut self.native.entry(),
+            &p.memory,
+            pc,
+            module,
+            function,
+        )?;
         let backend = self.gpu_context(p);
         let call = backend
             .prepare(&p.memory, a[0], a[1], a[2])
@@ -1039,12 +1012,17 @@ impl<C: Cpu> Kernel<C> {
             // run; retain the original HLT/registers and retry after availability.
             p.state = State::Gpu {
                 retired: false,
-                peer_instructions: 0,
-                job: 0,
-                pc,
-                operation: a[0],
                 instructions: self.instructions,
-                began: Instant::now(),
+                compile: crate::gpu::Compile {
+                    call: crate::gpu::Call {
+                        pc,
+                        operation: a[0],
+                        args: a,
+                    },
+                    job: 0,
+                    began: Instant::now(),
+                    peer_instructions: 0,
+                },
             };
             return Ok(None);
         };
@@ -1086,12 +1064,17 @@ impl<C: Cpu> Kernel<C> {
                 self.gpu_peak_pending = self.gpu_peak_pending.max(pending);
                 p.state = State::Gpu {
                     retired,
-                    peer_instructions: 0,
-                    job,
-                    pc,
-                    operation: a[0],
                     instructions: self.instructions,
-                    began: Instant::now(),
+                    compile: crate::gpu::Compile {
+                        call: crate::gpu::Call {
+                            pc,
+                            operation: a[0],
+                            args: a,
+                        },
+                        job,
+                        began: Instant::now(),
+                        peer_instructions: 0,
+                    },
                 };
                 return Ok(None);
             }
@@ -1124,12 +1107,14 @@ impl<C: Cpu> Kernel<C> {
     fn resume_gpu(&mut self, pid: u32, p: &mut Process<C>) -> bool {
         let State::Gpu {
             retired,
-            peer_instructions,
-            job,
-            pc,
-            operation,
             instructions,
-            began,
+            compile:
+                crate::gpu::Compile {
+                    peer_instructions,
+                    job,
+                    began,
+                    call: crate::gpu::Call { pc, operation, .. },
+                },
         } = p.state
         else {
             return false;
@@ -1383,17 +1368,17 @@ impl<C: Cpu> Kernel<C> {
         // Cold exit/exec paths can publish Zombie before owning the old mm.
         // Invalidate retained user-copy handoffs before replacing that state.
         Self::cancel_task_waits(p);
-        if let State::Gpu { job, .. } = p.state {
+        if let State::Gpu { compile, .. } = p.state {
             if let Some(context) = Self::existing_gpu(p) {
-                context.abandon(job);
+                context.abandon(compile.job);
             }
         }
     }
     fn cancel_task_waits(p: &Process<C>) {
         match &p.state {
-            State::Signal(wait) => wait.cancel(),
-            State::Delivery(wait) => wait.cancel(),
-            State::Futex { wait, .. } => wait.cancel(),
+            State::Waiting(WaitState::Signal(wait)) => wait.cancel(),
+            State::Waiting(WaitState::Delivery(wait)) => wait.cancel(),
+            State::Waiting(WaitState::Futex { wait, .. }) => wait.cancel(),
             _ => {}
         }
         if let Some(call) = p
@@ -1864,7 +1849,7 @@ impl<C: Cpu> Kernel<C> {
                 pid,
                 Arc::downgrade(&self.byte_target),
             ));
-            p.state = State::Page(wait);
+            p.state = State::Waiting(WaitState::page(wait));
             return;
         }
         p.linux.vfs.log(
@@ -1908,7 +1893,7 @@ impl<C: Cpu> Kernel<C> {
     fn deliver(&mut self, pid: u32, p: &mut Process<C>) -> Result<bool, Errno> {
         loop {
             if let Some(state) = (!(p.signals.io.has_pending_frame()
-                || matches!(p.state, State::Delivery(_))))
+                || matches!(p.state, State::Waiting(WaitState::Delivery(_)))))
             .then(|| p.signals.io.take_trace_update())
             .flatten()
             {
@@ -1929,7 +1914,7 @@ impl<C: Cpu> Kernel<C> {
                 }
             }
             let Some((sig, shared)) = selected else {
-                if matches!(p.state, State::Delivery(_)) {
+                if matches!(p.state, State::Waiting(WaitState::Delivery(_))) {
                     return self.resume_delivery(pid, p);
                 }
                 return self.resume_signal_frame(pid, p);
@@ -1941,7 +1926,7 @@ impl<C: Cpu> Kernel<C> {
             let disposition = trames_kernel::signal::disposition(sig, action);
             use trames_kernel::signal::Disposition;
             if matches!(disposition, Disposition::Handler | Disposition::Stop) {
-                if matches!(p.state, State::Delivery(_)) {
+                if matches!(p.state, State::Waiting(WaitState::Delivery(_))) {
                     return self.resume_delivery(pid, p);
                 }
                 if p.signals.io.has_pending_frame() {
@@ -1958,7 +1943,7 @@ impl<C: Cpu> Kernel<C> {
                         && p.held_io.file.is_none()
                         && p.byte_wait
                             .as_ref()
-                            .and_then(trames_linux::PendingIo::interruptible_file_wait)
+                            .and_then(|wait| wait.interruptible_file_wait())
                             .is_none())
                 || disposition == Disposition::Stop && boundary.holds_stop()
             {
@@ -2015,7 +2000,7 @@ impl<C: Cpu> Kernel<C> {
             if disposition == trames_kernel::signal::Disposition::Ignore {
                 return Ok(true);
             }
-            let (waiting, io) = self.interrupted_delivery(pid, p);
+            let (waiting, io) = self.interrupted_delivery(p);
             let delivery = crate::run_queue::Delivery::new(sig, info, action, waiting, io);
             if let Some(delivered) = delivery.progress(&mut p.memory) {
                 return self.finish_delivery(pid, p, delivered);
@@ -2024,48 +2009,24 @@ impl<C: Cpu> Kernel<C> {
                 pid,
                 Arc::downgrade(&self.byte_target),
             ));
-            p.state = State::Delivery(delivery);
+            p.state = State::Waiting(WaitState::Delivery(delivery));
             return Ok(true);
         }
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     fn interrupted_delivery(
         &self,
-        pid: u32,
         p: &mut Process<C>,
     ) -> (
         Option<crate::run_queue::WaitState>,
         Option<crate::run_queue::IoCall>,
     ) {
-        use crate::run_queue::{ChildWait, WaitState};
         let mut io = None;
         let waiting = match p.state.clone() {
-            State::Child(wait) => Some(WaitState::Child(wait)),
-            State::PidfdWait(request) => Some(WaitState::Child(ChildWait::new(request))),
-            State::Blocked(number @ (95 | 260), args) => Some(WaitState::Child(
-                ChildWait::accepted(trames_kernel::children::WaitCall::prepare(
-                    pid,
-                    number,
-                    args,
-                    &p.linux.vfs.fd_flags_snapshot(),
-                    p.linux.vfs.pid_namespace(),
-                )),
-            )),
+            State::Waiting(wait) => Some(wait),
             State::Blocked(number, args) => {
                 io = Some(p.take_io_call(number, args));
                 None
-            }
-            State::Sleep(deadline, remaining) => Some(WaitState::Sleep {
-                deadline,
-                remaining,
-            }),
-            State::ClockSleep(wait) => Some(WaitState::ClockSleep(wait)),
-            State::Futex { wait, deadline } => Some(WaitState::Futex { wait, deadline }),
-            State::Signal(wait) => Some(WaitState::Signal(wait)),
-            State::Sigwait { .. } => Some(WaitState::OwnerEvent),
-            State::Suspend(old) => {
-                p.signals.wait_mask = Some(old);
-                Some(WaitState::OwnerEvent)
             }
             _ => None,
         };
@@ -2087,7 +2048,7 @@ impl<C: Cpu> Kernel<C> {
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     fn resume_delivery(&self, pid: u32, p: &mut Process<C>) -> Result<bool, Errno> {
-        let State::Delivery(delivery) = &p.state else {
+        let State::Waiting(WaitState::Delivery(delivery)) = &p.state else {
             return Ok(false);
         };
         if !delivery.ready() {
@@ -2145,14 +2106,14 @@ impl<C: Cpu> Kernel<C> {
             pid,
             Arc::downgrade(&self.byte_target),
         ));
-        p.state = State::Page(wait);
+        p.state = State::Waiting(WaitState::page(wait));
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     fn resume_signal_frame(&self, pid: u32, p: &mut Process<C>) -> Result<bool, Errno> {
         if !p.signals.io.has_pending_frame() {
             return Ok(false);
         }
-        if matches!(&p.state, State::Page(wait) if !wait.ready()) {
+        if matches!(&p.state, State::Waiting(WaitState::Page(wait, _)) if !wait.ready()) {
             return Ok(false);
         }
         let Some(progress) = p.signals.io.resume_frame(&mut p.memory) else {
@@ -2301,7 +2262,8 @@ impl<C: Cpu> Kernel<C> {
                 return Err(error);
             }
             trames_kernel::signal::FrameProgress::ReturnPage { fault, partial } => {
-                p.state = State::Page(crate::run_queue::PageWait::new(fault.wait));
+                p.state =
+                    State::Waiting(WaitState::page(crate::run_queue::PageWait::new(fault.wait)));
                 (partial, Some(Errno(14)))
             }
             _ => unreachable!("original sigreturn boundary"),
@@ -2468,7 +2430,7 @@ impl<C: Cpu> Kernel<C> {
                         result.map(Some)
                     },
                     trames_vfs::TaskNamespaceOwnerAttempt::Waiting(work) => {
-                        p.state = State::Namespace(crate::run_queue::NamespaceWait::new(*work));
+                        p.state = State::Waiting(WaitState::Namespace(crate::run_queue::NamespaceWait::new(*work)));
                         Ok(None)
                     }
                 }
@@ -2603,11 +2565,7 @@ impl<C: Cpu> Kernel<C> {
                 }
             },
             101 | 115 => {
-                p.state = match crate::worker_syscalls::sleep_wait(&p.memory,number,a,self.started,&p.linux.vfs.monotonic,Some(p.linux.boot_clock()),&p.signals.io,None)? {
-                    crate::run_queue::WaitState::Sleep{deadline,remaining}=>State::Sleep(deadline,remaining),
-                    crate::run_queue::WaitState::ClockSleep(wait)=>State::ClockSleep(wait),
-                    _=>unreachable!(),
-                };
+                p.state = State::Waiting(crate::worker_syscalls::sleep_wait(&p.memory,number,a,self.started,&p.linux.vfs.monotonic,Some(p.linux.boot_clock()),&p.signals.io,None)?);
                 Ok(None)
             },
             99 => trames_kernel::signal::IoRoutes { directory: p.signals.io_directory.clone(), namespace: p.linux.vfs.pid_namespace().clone(), uid: p.linux.vfs.credentials.uid, euid: p.linux.vfs.credentials.euid }.robust_list(&p.signals.io, number, a, &mut p.memory).map(Some),
@@ -3014,11 +2972,10 @@ impl<C: Cpu> Kernel<C> {
         let accepted_file = p.file_entry == Some((p.cpu.program_counter(), number, a));
         let file_boundary = accepted_file && p.held_io.file_checkpoint.is_some();
         let retained_file = if accepted_file {
-            p.held_io.file.take().or_else(|| {
-                p.byte_wait
-                    .as_ref()
-                    .and_then(trames_linux::PendingIo::file_pending)
-            })
+            p.held_io
+                .file
+                .take()
+                .or_else(|| p.byte_wait.as_ref().and_then(|wait| wait.file_pending()))
         } else {
             None
         };
@@ -3192,9 +3149,7 @@ impl<C: Cpu> Kernel<C> {
             }
         } else if number == 29
             && (p.held_io.binder.is_some()
-                || p.byte_wait
-                    .as_ref()
-                    .is_some_and(trames_linux::PendingIo::is_binder)
+                || p.byte_wait.as_ref().is_some_and(|wait| wait.is_binder())
                 || p.linux
                     .vfs
                     .binder_file(a[0] as u32)
@@ -3277,7 +3232,7 @@ impl<C: Cpu> Kernel<C> {
         let byte = match byte {
             Some(trames_linux::IoAttempt::SocketCheckpoint(call)) => Some(
                 trames_linux::DirectSyscalls::default().retry_owned_socket_vfs(
-                    call,
+                    *call,
                     &mut p.linux.vfs,
                     &mut p.memory,
                     pid,
@@ -3294,7 +3249,7 @@ impl<C: Cpu> Kernel<C> {
                         p.linux.vfs.credentials.gid,
                     ])
                     .start_retained_byte(
-                        file,
+                        *file,
                         number,
                         a,
                         &mut p.memory,
@@ -3327,7 +3282,7 @@ impl<C: Cpu> Kernel<C> {
                 // Capability-less/bootstrap callers bind their originals once;
                 // production PTY job-control never takes this checkpoint.
                 assert!(file.pty_endpoint().is_some(), "owner local message retry");
-                p.held_io.byte = Some(file);
+                p.held_io.byte = Some(*file);
                 self.terminal_call(pid, p, number, a, io)
             }
             Some(trames_linux::IoAttempt::SocketCheckpoint(_)) => {
@@ -3913,7 +3868,10 @@ impl<C: Cpu> Kernel<C> {
             !p.frozen(id)
                 && matches!(
                     p.state,
-                    State::Policy(_) | State::Barrier(_) | State::Page(_) | State::Delivery(_)
+                    State::Waiting(WaitState::Policy(_))
+                        | State::Waiting(WaitState::Barrier(_))
+                        | State::Waiting(WaitState::Page(_, _))
+                        | State::Waiting(WaitState::Delivery(_))
                 )
         }) {
             return true;
@@ -3991,12 +3949,12 @@ impl<C: Cpu> Kernel<C> {
             other != id
                 && !p.frozen(other)
                 && (p.stopped()
-                    || matches!(&p.state, State::Completion(release)
-                        if first.vfork.as_ref().is_some_and(|producer| Arc::ptr_eq(producer, release)))
-                    || matches!(p.state, State::Blocked(95 | 260, _) | State::PidfdWait(_) | State::Child(_))
+                    || matches!(&p.state, State::Waiting(WaitState::Completion(release))
+                        if first.vfork.as_ref().is_some_and(|producer| Arc::ptr_eq(producer, &release.release)))
+                    || matches!(p.state, State::Waiting(WaitState::Child(_)))
                         && first.family.parent() == p.tgid
-                    || matches!(p.state, State::Futex { .. }) && p.vm_id == first.vm_id
-                    || matches!(p.state, State::Sigwait { .. } | State::Signal(_) | State::Suspend(_))
+                    || matches!(p.state, State::Waiting(WaitState::Futex { .. })) && p.vm_id == first.vm_id
+                    || matches!(p.state, State::Waiting(WaitState::Signal(_)))
                     || p.worker_io_candidate(other)
                         && (p
                             .flock_wait
@@ -4134,7 +4092,11 @@ impl<C: Cpu> Kernel<C> {
                             task.linux.progress_uring(&mut task.memory, id)
                         };
                     }
-                    if !matches!(p.state, State::Policy(_) | State::Barrier(_)) {
+                    if !matches!(
+                        p.state,
+                        State::Waiting(WaitState::Policy(_))
+                            | State::Waiting(WaitState::Barrier(_))
+                    ) {
                         self.resume_event(&mut p);
                     }
                     if self.deliver(id, &mut p).is_err() {
@@ -4144,25 +4106,20 @@ impl<C: Cpu> Kernel<C> {
                     p.publish_stop_hold(id);
                     match p.state.clone() {
                         State::Blocked(..) if p.stopped() && !p.stop_held() => {}
-                        State::Blocked(..)
-                            if p.worker_io_candidate(id)
-                                || matches!(
-                                    p.state,
-                                    State::Blocked(95 | 260, _)
-                                        | State::PidfdWait(_)
-                                        | State::Child(_)
-                                ) =>
-                        {
+                        State::Blocked(..) if p.worker_io_candidate(id) => {
                             // The worker owns the retry; do not perform byte I/O in
                             // the coordinator before preparing its execution View.
                         }
                         State::Blocked(number, a) => self.call(id, &mut p, number, a, io),
-                        State::ClockSleep(ref wait) if wait.ready() => {
+                        State::Waiting(WaitState::ClockSleep(ref wait)) if wait.ready() => {
                             p.state = State::Ready;
                             p.cpu.set_syscall_result(0);
                             p.trace.record(0);
                         }
-                        State::Sleep(deadline, _) if Instant::now() >= deadline => {
+                        State::Waiting(WaitState::Sleep {
+                            deadline,
+                            remaining: _,
+                        }) if Instant::now() >= deadline => {
                             p.state = State::Ready;
                             p.cpu.set_syscall_result(0);
                             p.trace.record(0);
@@ -4206,24 +4163,23 @@ impl<C: Cpu> Kernel<C> {
                     || (p.linux.worker_uring_pending(&p.memory, id)
                         && !matches!(p.state, State::Ready | State::Zombie(_))
                         && !p.worker_gpu_candidate())
-                    || (matches!(p.state, State::Futex { .. })
-                        && (terminal || vms.contains(&p.vm_id)))
-                    || (matches!(p.state, State::Sleep(..) | State::ClockSleep(_))
+                    || (matches!(p.state, State::Waiting(WaitState::Futex { .. }))
                         && (terminal || vms.contains(&p.vm_id)))
                     || (matches!(
                         p.state,
-                        State::Sigwait { .. }
-                            | State::Signal(_)
-                            | State::Child(_)
-                            | State::Suspend(_)
-                            | State::Blocked(95 | 260, _)
-                            | State::PidfdWait(_)
-                            | State::Completion(_)
-                            | State::Namespace(_)
-                            | State::Policy(_)
-                            | State::Barrier(_)
-                            | State::Page(_)
-                            | State::Delivery(_)
+                        State::Waiting(WaitState::Sleep { .. })
+                            | State::Waiting(WaitState::ClockSleep(_))
+                    ) && (terminal || vms.contains(&p.vm_id)))
+                    || (matches!(
+                        p.state,
+                        State::Waiting(WaitState::Signal(_))
+                            | State::Waiting(WaitState::Child(_))
+                            | State::Waiting(WaitState::Completion(_))
+                            | State::Waiting(WaitState::Namespace(_))
+                            | State::Waiting(WaitState::Policy(_))
+                            | State::Waiting(WaitState::Barrier(_))
+                            | State::Waiting(WaitState::Page(_, _))
+                            | State::Waiting(WaitState::Delivery(_))
                     ))
                     || p.worker_io_candidate(id))
                 .then_some((id, 0))
@@ -4235,12 +4191,16 @@ impl<C: Cpu> Kernel<C> {
                 let p = self.processes.read(id);
                 p.worker_gpu_candidate()
                     || p.linux.worker_uring_pending(&p.memory, *id)
-                    || matches!(p.state, State::Policy(_) | State::Barrier(_))
+                    || matches!(
+                        p.state,
+                        State::Waiting(WaitState::Policy(_))
+                            | State::Waiting(WaitState::Barrier(_))
+                    )
             })
         {
             return Ok(false);
         }
-        let mut assignments = [(0, 0); 32];
+        let mut assignments = [(0, 0); trames_kernel::placement::CPU_BITS];
         let mut chosen = assign_into(
             members
                 .iter()
@@ -4297,7 +4257,9 @@ impl<C: Cpu> Kernel<C> {
                 (!warm.contains(&id)
                     && matches!(
                         p.state,
-                        State::Futex { .. } | State::Sleep(..) | State::ClockSleep(_)
+                        State::Waiting(WaitState::Futex { .. })
+                            | State::Waiting(WaitState::Sleep { .. })
+                            | State::Waiting(WaitState::ClockSleep(_))
                     ))
                 .then_some(id)
             })
@@ -4310,22 +4272,7 @@ impl<C: Cpu> Kernel<C> {
                     return true;
                 }
                 let p = self.processes.read(id);
-                !matches!(
-                    p.state,
-                    State::Futex { .. }
-                        | State::Sleep(..)
-                        | State::ClockSleep(_)
-                        | State::Sigwait { .. }
-                        | State::Signal(_)
-                        | State::Child(_)
-                        | State::Suspend(_)
-                        | State::Completion(_)
-                        | State::Namespace(_)
-                        | State::Policy(_)
-                        | State::Barrier(_)
-                        | State::Page(_)
-                        | State::Delivery(_)
-                )
+                !matches!(p.state, State::Waiting(_))
             })
             .collect();
         if terminal {
@@ -4835,23 +4782,23 @@ impl<C: Cpu> Kernel<C> {
                 trames_shared::eprintln!("trames: {fault}");
             }
         }
-        if let Some((pc, module, function)) = done.rejected_native {
+        if let Some((pc, module, function)) = done.stats.rejected_native {
             p.linux.vfs.log(4,&format!("pid={} NativeCall rejected module={module:#x} function={function} pc={pc:#x} comm={:?}",done.pid,String::from_utf8_lossy(&p.linux.command_name.get())));
         }
-        if let Some((pc, operation, error)) = done.gpu.last_fault.as_deref() {
+        if let Some((pc, operation, error)) = done.stats.gpu.last_fault.as_deref() {
             p.linux.vfs.log(
                 4,
                 &format!("pid={} Vulkan op={operation} pc={pc:#x} {error}", done.pid),
             );
         }
-        if let Some((pc, operation, value)) = done.gpu.last_error {
+        if let Some((pc, operation, value)) = done.stats.gpu.last_error {
             p.linux.vfs.log(
                 4,
                 &format!(
                     "pid={} Vulkan op={operation} result={} pc={pc:#x} errors={} comm={:?}",
                     done.pid,
                     value as i64,
-                    done.gpu.errors,
+                    done.stats.gpu.errors,
                     String::from_utf8_lossy(&p.linux.command_name.get())
                 ),
             );
@@ -4980,12 +4927,11 @@ impl<C: Cpu> Kernel<C> {
             if owned_waiters.is_some_and(|owned| owned.contains(&id))
                 && matches!(
                     p.state,
-                    State::Futex { .. }
-                        | State::Sleep(..)
-                        | State::ClockSleep(_)
-                        | State::Sigwait { .. }
-                        | State::Signal(_)
-                        | State::Child(_)
+                    State::Waiting(WaitState::Futex { .. })
+                        | State::Waiting(WaitState::Sleep { .. })
+                        | State::Waiting(WaitState::ClockSleep(_))
+                        | State::Waiting(WaitState::Signal(_))
+                        | State::Waiting(WaitState::Child(_))
                 )
             {
                 continue;
@@ -5026,10 +4972,10 @@ impl<C: Cpu> Kernel<C> {
             for deadline in [poll, timerfd, socket].into_iter().flatten() {
                 timeout = timeout.min(deadline.saturating_duration_since(now));
             }
-            if let State::Futex {
+            if let State::Waiting(WaitState::Futex {
                 deadline: Some(ref d),
                 ..
-            } = p.state
+            }) = p.state
             {
                 // Same-VM futex waiters are retained by the worker deadline
                 // queue. Their owner snapshot can already be expired while a
@@ -5040,23 +4986,21 @@ impl<C: Cpu> Kernel<C> {
                     }
                 }
             }
-            if let State::Signal(wait) = &p.state {
+            if let State::Waiting(WaitState::Signal(wait)) = &p.state {
                 if let Some(deadline) = wait.deadline() {
                     timeout = timeout.min(deadline.saturating_duration_since(now));
                 }
             }
-            if let State::Sigwait {
-                deadline: Some(d), ..
-            } = p.state
-            {
-                timeout = timeout.min(d.saturating_duration_since(now));
-            }
-            if let State::ClockSleep(ref wait) = p.state {
+            if let State::Waiting(WaitState::ClockSleep(ref wait)) = p.state {
                 if let Some(d) = wait.deadline() {
                     timeout = timeout.min(d.saturating_duration_since(now));
                 }
             }
-            if let State::Sleep(d, _) = p.state {
+            if let State::Waiting(WaitState::Sleep {
+                deadline: d,
+                remaining: _,
+            }) = p.state
+            {
                 let retained = worker_vms.contains(&p.vm_id);
                 if !retained {
                     timeout = timeout.min(d.saturating_duration_since(now));
@@ -5219,12 +5163,12 @@ pub(super) fn run<C: Cpu>(
         oom: Arc::new(trames_vfs::OomTask::default()),
         seccomp: policy,
     };
+    let count = runtime.execution_slots();
     root.signals
         .io
         .scheduling
-        .set_affinity((1u64 << runtime.cpu_count.clamp(1, 32)) - 1);
+        .set_affinity(trames_kernel::placement::cpu_mask(count));
     root.bind_signals();
-    let count = runtime.cpu_count.clamp(1, 32);
     let mut kernel = Kernel::<C> {
         host_launches: Default::default(),
         launch_options: root.cpu.execution_options(),
@@ -5779,10 +5723,14 @@ mod boundary_tests {
         assert_eq!(c.local_id(false, c.uid), 65534);
         assert!(c.has_local_cap(capabilities::SYS_ADMIN));
         assert!(!c.has_cap(capabilities::SYS_ADMIN));
-        assert_eq!(
-            child.signals.io.credentials().read().user_namespace,
-            c.user_namespace
-        );
+        let published = child.signals.io.credentials().read();
+        assert_eq!(&*published, c);
+        assert!(published.has_local_cap(capabilities::KILL));
+        assert!(!published.has_cap(capabilities::KILL));
+        // Renewing the directory and policies cannot replace the child's
+        // credentials with an initial-namespace capability projection.
+        child.bind_signals();
+        assert_eq!(&*child.signals.io.credentials().read(), c);
         assert!(child.linux.vfs.descriptor_factory().can_admin_network());
         assert!(p.linux.vfs.credentials.user_namespace.is_initial());
     }
@@ -5874,10 +5822,10 @@ mod boundary_tests {
             None,
         ));
         let mut idle = process();
-        idle.state = State::Sleep(
-            Instant::now() + Duration::from_secs(3600),
-            Default::default(),
-        );
+        idle.state = State::Waiting(WaitState::Sleep {
+            deadline: Instant::now() + Duration::from_secs(3600),
+            remaining: Default::default(),
+        });
         k.processes.insert(1, idle);
         k.processes.insert(2, p);
         assert!(!k.parallel_candidate(false));

@@ -22,17 +22,14 @@ fn snapshot(direct: trames_linux::DirectSyscalls) -> crate::worker_syscalls::Sna
         limits: None,
         timers: None,
 
-        saved_wait_mask: Default::default(),
+        restore_on_return: Default::default(),
         io_signals: Default::default(),
         io_routes: Default::default(),
         io_wake: None,
         futex: Default::default(),
         seccomp: Default::default(),
         task_ids: trames_kernel::identity::TaskIds { tgid: 1, tid: 1 },
-        parent_id: 1,
-        credential_ids: [1; 4],
         started: Instant::now(),
-        processor: 0,
         cpus: 4,
         profile: false,
 
@@ -191,14 +188,14 @@ fn uring_background_does_not_retire_sleep_futex_or_lifecycle_waits_on_one_cpu_sl
         let done = epoch.drain();
         let source = done.iter().find(|task| task.pid == 1).unwrap();
         assert_eq!(source.cpu.x(0), 0x7788);
-        assert_eq!(source.instructions, 0);
+        assert_eq!(source.stats.instructions, 0);
         assert!(matches!(
             source.entry.outcome,
             Some(SliceOutcome::Yield { instructions: 0 })
         ));
         assert!(source.waiting.is_some());
-        assert!(source.assignments >= 2);
-        assert_eq!(source.serviced_syscalls, 0);
+        assert!(source.stats.assignments >= 2);
+        assert_eq!(source.stats.serviced_syscalls, 0);
         memory.publish_joined().unwrap();
         assert_eq!(memory.read_array::<1>(0x1000).unwrap(), *b"q");
         assert_eq!(ring.cq_ready(), 1);

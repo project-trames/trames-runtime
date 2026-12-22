@@ -164,7 +164,12 @@ fn final_context_teardown_wakes_original_pipe_caller_and_finishes_on_its_existin
     assert!(wait.signal.ready());
     assert!(completed.0.lock().unwrap().is_empty());
     assert!(matches!(
-        source.drain_aio_exit(wait.aio.unwrap(), &mut memory, 1, &Arc::downgrade(&wake)),
+        source.drain_aio_exit(
+            wait.detach().aio.unwrap(),
+            &mut memory,
+            1,
+            &Arc::downgrade(&wake)
+        ),
         IoAttempt::Complete(Ok(1))
     ));
     assert_eq!(*completed.0.lock().unwrap(), vec![Ok(())]);

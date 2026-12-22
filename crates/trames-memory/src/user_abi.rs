@@ -122,12 +122,15 @@ impl<M: UserMemoryAccess> UserMemoryAccess for X86_64UserMemory<'_, M> {
     }
 }
 impl<M: CpuMemory> CpuMemory for X86_64UserMemory<'_, M> {
+    #[cfg(any(feature = "software-execution", test))]
     fn refresh_mappings(&mut self) {
         self.memory.refresh_mappings();
     }
+    #[cfg(any(feature = "software-execution", test))]
     fn interpreter_mapping_epoch(&self) -> Option<u64> {
         self.memory.interpreter_mapping_epoch()
     }
+    #[cfg(any(feature = "software-execution", test))]
     fn refresh_interpreter_mappings(
         &mut self,
         previous: u64,
@@ -277,6 +280,15 @@ impl<M: CpuMemory> CpuMemory for X86_64UserMemory<'_, M> {
     fn instruction_page_identity(&self, address: u64) -> Result<(u64, u64, u64), MemoryError> {
         Self::range(address, 1)?;
         self.memory.instruction_page_identity(address)
+    }
+    fn atomic_op(
+        &mut self,
+        address: u64,
+        len: usize,
+        op: crate::AtomicOp,
+    ) -> Result<u128, MemoryError> {
+        Self::range(address, len)?;
+        self.memory.atomic_op(address, len, op)
     }
     fn atomic_update<T>(
         &mut self,

@@ -8,7 +8,7 @@ use trames_vulkan::transport::{Channel, Connector, Packet, HEADER, VERSION};
 
 static DEVICE: Published<Arc<Connector>> = Published::new();
 static RING: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-static RING_DRAINING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static CONSUMER: wire::WakeConsumer = wire::WakeConsumer::new();
 
 struct Board {
     start: usize,
@@ -107,30 +107,20 @@ pub(super) fn interrupt() {
         if ring_addr != 0 {
             // SAFETY: attach validated the exclusive 2-page WakeRing after gpu_windows.
             let ring = unsafe { &*(ring_addr as *const wire::WakeRing) };
-            let mut batch = [wire::WakeItem::default(); 16];
-            loop {
-                while RING_DRAINING.swap(true, Ordering::Acquire) {
-                    core::hint::spin_loop();
-                }
-                let (n, more) = ring.drain_batch(&mut batch);
-                RING_DRAINING.store(false, Ordering::Release);
-                for &item in &batch[..n] {
+            CONSUMER.service(ring, |items, spill| {
+                for &item in items {
                     deliver_wake_item(device, item);
                 }
-                match more {
-                    None => break,
-                    Some(false) => continue,
-                    Some(true) => {
-                        if let Ok((_, raw)) = device.display(wire::OVERFLOW, 0, &mut [0; 16], &[]) {
-                            for chunk in raw.chunks_exact(wire::WAKE_RECORD_BYTES) {
-                                if let Some(item) = wire::WakeItem::from_le_bytes(chunk) {
-                                    deliver_wake_item(device, item);
-                                }
+                if spill {
+                    if let Ok((_, raw)) = device.display(wire::OVERFLOW, 0, &mut [0; 16], &[]) {
+                        for chunk in raw.chunks_exact(wire::WAKE_RECORD_BYTES) {
+                            if let Some(item) = wire::WakeItem::from_le_bytes(chunk) {
+                                deliver_wake_item(device, item);
                             }
                         }
                     }
                 }
-            }
+            });
         }
         let offset = word(37).max(word(39));
         if offset != 0 {

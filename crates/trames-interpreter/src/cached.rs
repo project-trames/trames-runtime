@@ -1159,7 +1159,6 @@ impl Cpu {
         handler: &mut H,
     ) -> SliceOutcome {
         let mut executed = 0;
-        let mut native_calls = 0;
         // Same bounded instruction poll as the session worker, including direct
         // embeddings with an unbounded outer budget. No per-access epoch check.
         const MAPPING_POLL: u64 = 65_536;
@@ -1256,8 +1255,7 @@ impl Cpu {
                     {
                         executed += 1;
                     }
-                    native_calls += 1;
-                    if native_calls == 32 {
+                    if value.review {
                         return SliceOutcome::Yield {
                             instructions: executed,
                         };

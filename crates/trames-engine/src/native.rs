@@ -10,6 +10,9 @@ pub struct NativeCall {
 pub struct NativeReturn {
     pub value: u64,
     pub fallback: bool,
+    /// Finish retiring this call, then let this same task review pending
+    /// control, time or memory events before running more guest instructions.
+    pub review: bool,
 }
 /// # Safety
 /// `read_only` may return true only when invocation cannot write guest bytes,

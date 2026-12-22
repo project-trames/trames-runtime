@@ -151,8 +151,8 @@ fn physical_interrupt_never_claims_an_interpreter_poll() {
             .complete_timeout(Duration::from_secs(5))
             .unwrap()
             .unwrap();
-        assert_eq!(done.chunks, 1);
-        assert_eq!(done.instructions, 0);
+        assert_eq!(done.stats.chunks, 1);
+        assert_eq!(done.stats.instructions, 0);
         assert_eq!(epoch.control.claims.load(Ordering::Relaxed), expected);
         drop(done);
         drop(workers);
@@ -161,6 +161,439 @@ fn physical_interrupt_never_claims_an_interpreter_poll() {
     check::<false>(0);
     check::<true>(1);
 }
+
+/// A descheduled control owner must not stall an unrelated same-mm turn.
+/// The timeout releases the guard on regressions so this fails with a
+/// bounded diagnostic rather than wedging the test process.
+#[cfg(trames_interpreter_conformance)]
+#[test]
+fn directed_wait_selection_and_late_delivery_do_not_acquire_control() {
+    use std::sync::mpsc::channel;
+    for active in [1, 3] {
+        let e = epoch::<false>(active);
+        let mut m = memory();
+        let mut a = job(1, &e, &mut m);
+        a.affinity = 1;
+        let ptr = core::ptr::from_ref(a.as_ref());
+        e.add(a);
+        let mut a = e.take_with_engine(0, &mut ()).unwrap();
+        let table = crate::futex::Futexes::default();
+        let key = (0, 1, 0x1000);
+        let register = || {
+            table
+                .wait_target(key, 1, 1, Some(e.futex_target()), || Ok::<_, ()>(()))
+                .unwrap()
+        };
+        let wait = register();
+        let delayed = table.kernel().wake_regular(key, 1, 1).unwrap();
+        a.waiting = Some(WaitState::Futex {
+            wait,
+            deadline: None,
+        });
+        let under_control = |operation: &mut dyn FnMut()| {
+            std::thread::scope(|scope| {
+                let (held, start) = channel();
+                let (done, release) = channel();
+                let owner = &e;
+                let thread = scope.spawn(move || {
+                    let guard = owner.queues.lock();
+                    held.send(()).unwrap();
+                    let r = release.recv_timeout(Duration::from_secs(2));
+                    drop(guard);
+                    r
+                });
+                start.recv().unwrap();
+                operation();
+                let _ = done.send(());
+                assert_eq!(
+                    thread.join().unwrap(),
+                    Ok(()),
+                    "turn blocked on global control"
+                );
+            });
+        };
+        let mut owner = Some(a);
+        under_control(&mut || {
+            owner = e.take_turn(
+                0,
+                &mut (),
+                &mut CpuIdle::default(),
+                Some((owner.take().unwrap(), Return::Wait)),
+            );
+        });
+        assert_eq!(owner.as_ref().unwrap().stats.resumes, 1);
+        let mut b = job(65, &e, &mut m);
+        b.affinity = 1;
+        e.add(b);
+        let mut c = job(129, &e, &mut m);
+        c.affinity = 1;
+        e.add(c);
+        let first = register();
+        owner.as_mut().unwrap().waiting = Some(WaitState::Futex {
+            wait: first,
+            deadline: None,
+        });
+        under_control(&mut || {
+            owner = e.take_turn(
+                0,
+                &mut (),
+                &mut CpuIdle::default(),
+                Some((owner.take().unwrap(), Return::Wait)),
+            );
+        });
+        assert_eq!(e.sleepers.ids(), [1]);
+        assert_eq!(table.publish(delayed).woken, 1);
+        assert_eq!(
+            e.sleepers.ids(),
+            [1],
+            "old result cannot wake a later incarnation"
+        );
+        let other = table
+            .wait_target(key, 65, 1, Some(e.futex_target()), || Ok::<_, ()>(()))
+            .unwrap();
+        owner.as_mut().unwrap().waiting = Some(WaitState::Futex {
+            wait: other,
+            deadline: None,
+        });
+        under_control(&mut || {
+            let b = owner.take().unwrap();
+            assert_eq!(b.work.pid, 65);
+            let c = e
+                .take_turn(0, &mut (), &mut CpuIdle::default(), Some((b, Return::Wait)))
+                .unwrap();
+            assert_eq!(c.work.pid, 129);
+            assert_eq!(e.sleepers.ids(), [1, 65]);
+            assert_eq!(e.runnable.occupied(), 0);
+            assert_eq!(table.wake(key, 2, 1), 2);
+            assert!(e.sleepers.ids().is_empty());
+            assert_eq!(e.runnable.len(), 2);
+            owner = e.take_turn(
+                0,
+                &mut (),
+                &mut CpuIdle::default(),
+                Some((c, Return::Yield)),
+            );
+        });
+        let a = owner.unwrap();
+        assert_eq!(core::ptr::from_ref(a.as_ref()), ptr);
+        assert_eq!((a.stats.waits, a.stats.resumes), (2, 2));
+        assert!(a.waiting.is_none());
+        e.park(a, None);
+        e.stop();
+        let mut ids = e.drain().into_iter().map(|j| j.pid).collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 65, 129]);
+        assert!(table.kernel().is_empty());
+    }
+}
+
+/// The remote CPU must be able to receive an actual blocked owner, even
+/// while an unrelated control operation is stopped. Also exercise the
+/// opposite ordering: shutdown after the lane has released its admission.
+#[cfg(trames_interpreter_conformance)]
+#[test]
+fn directed_idle_and_remote_resume_need_no_control_owner() {
+    use std::sync::mpsc::channel;
+    for cancel in [false, true] {
+        let e = epoch::<false>(3);
+        let mut m = memory();
+        for pid in 1..=2 {
+            let mut task = job(pid, &e, &mut m);
+            task.affinity = 1 << (pid - 1);
+            e.add(task);
+        }
+        let mut a = e.take_with_engine(0, &mut ()).unwrap();
+        let b = e.take_with_engine(1, &mut ()).unwrap();
+        let identity = core::ptr::from_ref(a.as_ref());
+        let domain = a.domain.clone().unwrap();
+        let table = crate::futex::Futexes::default();
+        let key = (0, 1, 0x1000);
+        let wait = table
+            .wait_target(key, 1, 1, Some(e.futex_target()), || Ok::<_, ()>(()))
+            .unwrap();
+        a.waiting = Some(WaitState::Futex {
+            wait,
+            deadline: None,
+        });
+        assert_eq!(e.running(), 3);
+        let next = std::thread::scope(|scope| {
+            let (held, start) = channel();
+            let (done, release) = channel();
+            let epoch = &e;
+            let controller = scope.spawn(move || {
+                let guard = epoch.queues.lock();
+                held.send(()).unwrap();
+                let result = release.recv_timeout(Duration::from_secs(3));
+                drop(guard);
+                if result.is_err() {
+                    epoch.cancel();
+                }
+                result
+            });
+            start.recv().unwrap();
+            let worker = scope.spawn(move || {
+                epoch.take_turn(0, &mut (), &mut CpuIdle::default(), Some((a, Return::Wait)))
+            });
+            let until = Instant::now() + Duration::from_secs(2);
+            while e.running() != 2 || e.sleeping_slots.load(Ordering::Acquire) & 1 == 0 {
+                assert!(Instant::now() < until, "local release required control");
+                std::thread::yield_now();
+            }
+            assert!(e.sleepers.for_pid(1).lock().contains_key(&1));
+            assert_eq!(domain.running(), 1);
+            if cancel {
+                done.send(()).unwrap();
+                assert_eq!(controller.join().unwrap(), Ok(()));
+                e.cancel();
+                assert!(worker.join().unwrap().is_none());
+                return None;
+            }
+            assert_eq!(table.wake(key, 1, 1), 1);
+            let next = worker.join().unwrap();
+            let _ = done.send(());
+            assert_eq!(
+                controller.join().unwrap(),
+                Ok(()),
+                "dispatch required control"
+            );
+            next
+        });
+        assert_eq!(e.sleeping_slots.load(Ordering::Relaxed), 0);
+        if cancel {
+            assert!(next.is_none());
+            assert_eq!(domain.running(), 1);
+            assert_eq!(table.wake(key, 1, 1), 1);
+        } else {
+            let a = next.unwrap();
+            assert_eq!(core::ptr::from_ref(a.as_ref()), identity);
+            assert!(a.waiting.is_none());
+            assert_eq!((a.stats.waits, a.stats.resumes), (1, 1));
+            assert_eq!(e.running(), 3);
+            assert_eq!(domain.running(), 2);
+            assert!(e.runnable.is_empty() && e.sleepers.ids().is_empty());
+            e.park(a, None);
+        }
+        e.park(b, None);
+        e.cancel();
+        assert_eq!(domain.running(), 0);
+        let mut ids = e.drain().into_iter().map(|j| j.pid).collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 2]);
+        assert!(table.kernel().is_empty());
+    }
+}
+
+#[cfg(trames_interpreter_conformance)]
+#[test]
+fn simultaneous_idle_returns_keep_one_service_owner() {
+    for deadline in [false, true] {
+        let e = epoch::<false>(3);
+        let mut m = memory();
+        for pid in 1..=2 {
+            let mut task = job(pid, &e, &mut m);
+            task.affinity = 1 << (pid - 1);
+            e.add(task);
+        }
+        let tasks = [
+            e.take_with_engine(0, &mut ()).unwrap(),
+            e.take_with_engine(1, &mut ()).unwrap(),
+        ];
+        let domain = tasks[0].domain.clone().unwrap();
+        let table = crate::futex::Futexes::default();
+        let start = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            for (slot, mut task) in tasks.into_iter().enumerate() {
+                let wait = table
+                    .wait_target(
+                        (0, 1, 0x1000),
+                        task.work.pid,
+                        1,
+                        Some(e.futex_target()),
+                        || Ok::<_, ()>(()),
+                    )
+                    .unwrap();
+                task.waiting = Some(WaitState::Futex {
+                    wait,
+                    deadline: (deadline && slot == 1)
+                        .then(|| (Instant::now() + Duration::from_millis(75)).into()),
+                });
+                let (epoch, gate) = (&e, &start);
+                scope.spawn(move || {
+                    gate.wait();
+                    let next = epoch.take_turn(
+                        slot,
+                        &mut (),
+                        &mut CpuIdle::default(),
+                        Some((task, Return::Wait)),
+                    );
+                    if let Some(job) = next {
+                        assert!(deadline && job.work.pid == 2);
+                        epoch.park(job, None);
+                    }
+                });
+            }
+            start.wait();
+            let until = Instant::now() + Duration::from_secs(2);
+            loop {
+                let ready = if deadline {
+                    !e.runnable.is_empty()
+                } else {
+                    e.sleeping_slots.load(Ordering::Acquire) == 3 && e.running() == 0
+                };
+                if ready || Instant::now() >= until {
+                    e.cancel();
+                    assert!(ready, "last CPU did not service the epoch");
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        });
+        assert_eq!(domain.running(), 0);
+        assert_eq!(e.sleeping_slots.load(Ordering::Acquire), 0);
+        assert_eq!(e.drain().len(), 2);
+    }
+}
+
+#[test]
+fn rotate_one_mm_preserves_original_jobs_and_running_custody() {
+    let e = epoch::<false>(1);
+    let mut m = memory();
+    let mut owners = Vec::new();
+    for pid in 1..=129 {
+        let task = job(pid, &e, &mut m);
+        owners.push(core::ptr::from_ref(task.as_ref()));
+        e.add(task);
+    }
+    let mut current = e.take_with_engine(0, &mut ()).unwrap();
+    for turn in 0..owners.len() * 3 {
+        assert_eq!(
+            core::ptr::from_ref(current.as_ref()),
+            owners[turn % owners.len()]
+        );
+        current = e
+            .rotate(
+                0,
+                current,
+                Return::Yield,
+                &mut None,
+                &mut ExitRequests::default(),
+            )
+            .ok()
+            .expect("one local transfer");
+    }
+    {
+        assert_eq!(e.running().count_ones(), 1);
+        assert_eq!(e.running(), 1);
+        assert_eq!(e.runnable.len(), owners.len() - 1);
+        assert_eq!(e.runnable.occupied(), 1);
+        assert_eq!(e.runnable.multiple(), 1);
+    }
+    e.park(current, None);
+    e.cancel();
+}
+
+#[test]
+fn first_active_cpu_adopts_unreserved_cold_work_even_when_already_occupied() {
+    let mut m = memory();
+    let e = epoch::<false>(0);
+    for (pid, home, mask) in [(1, 0, 1), (2, 3, 9), (3, 3, 9), (4, 3, 8), (5, 3, 9)] {
+        let mut task = job(pid, &e, &mut m);
+        task.stats.worker = home;
+        task.affinity = mask;
+        e.add(task);
+    }
+    e.assign(&[(5, 3)]);
+    e.active_slots.store(1, Ordering::Relaxed);
+    e.adopt(&mut e.queues.lock(), 0);
+    let first = e.take_with_engine(0, &mut ()).unwrap();
+    assert_eq!(first.work.pid, 1);
+    let second = e
+        .rotate(
+            0,
+            first,
+            Return::Yield,
+            &mut None,
+            &mut ExitRequests::default(),
+        )
+        .ok()
+        .unwrap();
+    assert_eq!(second.work.pid, 2);
+    let third = e
+        .rotate(
+            0,
+            second,
+            Return::Yield,
+            &mut None,
+            &mut ExitRequests::default(),
+        )
+        .ok()
+        .unwrap();
+    assert_eq!(third.work.pid, 3);
+    e.active_slots.store(9, Ordering::Relaxed);
+    let reserved = e.take_with_engine(3, &mut ()).unwrap();
+    assert_eq!(reserved.work.pid, 5);
+    let pinned = e
+        .rotate(
+            3,
+            reserved,
+            Return::Yield,
+            &mut None,
+            &mut ExitRequests::default(),
+        )
+        .ok()
+        .unwrap();
+    assert_eq!(pinned.work.pid, 4);
+    e.park(third, None);
+    e.park(pinned, None);
+    e.cancel();
+}
+
+#[test]
+fn highest_cpu_can_steal_eligible_work_without_displacing_a_pinned_job() {
+    let high = u64::BITS as usize - 1;
+    let mut m = memory();
+    let e = epoch::<false>(1);
+    let mut pinned = job(1, &e, &mut m);
+    pinned.affinity = 1;
+    e.add(pinned);
+    let mut flexible = job(2, &e, &mut m);
+    flexible.affinity = 1 | (1 << high);
+    e.add(flexible);
+    let held = e.take_with_engine(0, &mut ()).unwrap();
+    assert_eq!(held.work.pid, 1);
+    e.active_slots.store(1 | (1 << high), Ordering::Relaxed);
+    let next = e.take_with_engine(high, &mut ()).unwrap();
+    assert_eq!(next.work.pid, 2);
+    assert_eq!(next.stats.worker, high);
+    assert_eq!(e.running(), 1 | (1 << high));
+    e.park(held, None);
+    e.park(next, None);
+    e.cancel();
+}
+
+#[test]
+fn changing_mm_or_stopping_cannot_inherit_the_local_running_charge() {
+    let e = epoch::<true>(1);
+    let mut m = memory();
+    let mut other = memory();
+    e.add(job(1, &e, &mut m));
+    e.add(job(2, &e, &mut other));
+    let current = e.take_with_engine(0, &mut ()).unwrap();
+    let current = e
+        .rotate(
+            0,
+            current,
+            Return::Yield,
+            &mut None,
+            &mut ExitRequests::default(),
+        )
+        .err()
+        .expect("different mm");
+    e.park(current, None);
+    assert_eq!(e.runnable.len(), 2);
+    e.cancel();
+}
+
 #[test]
 fn broadcast_defers_one_placement_pass_and_rechecks_pause_and_affinity() {
     let e = epoch::<false>(3);
@@ -181,9 +614,7 @@ fn broadcast_defers_one_placement_pass_and_rechecks_pause_and_affinity() {
     assert_eq!(e.active_slots(), 3);
     assert_eq!(e.additional_slots(3, 4).collect::<Vec<_>>(), [2, 3]);
     // A policy change before dispatch may withdraw the demand entirely.
-    for task in &mut e.queues.lock().ready {
-        task.affinity = 3;
-    }
+    e.inspect_ready(&e.queues.lock(), |task| task.affinity = 3);
     dispatch_exits(requests);
     assert_eq!(e.active_slots(), 3);
     let mut requests = ExitRequests::default();
@@ -206,7 +637,7 @@ fn coverage<const E: bool>() {
     let mut m = memory();
     e.add(job(1, &e, &mut m));
     let busy = e.take_with_engine(0, &mut ()).unwrap();
-    e.queues.lock().sleeping_slots = 14;
+    e.sleeping_slots.store(14, Ordering::Release);
     for pid in 2..=4 {
         e.add(job(pid, &e, &mut m));
         assert!(
@@ -230,7 +661,7 @@ fn pinned_ready_job_requires_its_busy_worker_without_waking_unrelated_sleepers()
     let mut m = memory();
     e.add(job(1, &e, &mut m));
     let _busy = e.take_with_engine(0, &mut ()).unwrap();
-    e.queues.lock().sleeping_slots = 14;
+    e.sleeping_slots.store(14, Ordering::Release);
     let mut pinned = job(2, &e, &mut m);
     pinned.affinity = 1;
     e.add(pinned);
@@ -253,7 +684,10 @@ fn one_notified_idle_worker_covers_repeated_maintenance_without_io_relay() {
         q.completing = completing;
         // Slot 1 may own host I/O; the next slot may be occupied by a
         // queue-external completion. Neither can cover this maintenance.
-        q.sleeping_slots = 31 & !((1 << (1 + usize::from(host_waiting) + completing)) - 1);
+        e.sleeping_slots.store(
+            31 & !((1 << (1 + usize::from(host_waiting) + completing)) - 1),
+            Ordering::Release,
+        );
         e.publish_deadline(Instant::now().checked_sub(Duration::from_millis(1)));
         for _ in 0..8 {
             e.notify(&mut q);
@@ -261,7 +695,7 @@ fn one_notified_idle_worker_covers_repeated_maintenance_without_io_relay() {
         assert_eq!(e.wake_traffic[0].load(Ordering::Relaxed), 1);
         assert_eq!(e.wake_traffic[1].load(Ordering::Relaxed), 0);
         assert_eq!(
-            q.sleeping_slots.count_ones() as usize,
+            e.sleeping_slots.load(Ordering::Acquire).count_ones() as usize,
             3 - usize::from(host_waiting) - completing
         );
         events.disarm();
@@ -275,7 +709,7 @@ fn an_already_timely_sleeper_covers_a_later_deadline() {
     let _busy = e.take_with_engine(0, &mut ()).unwrap();
     let mut q = e.queues.lock();
     let deadline = Instant::now() + Duration::from_secs(1);
-    q.sleeping_slots = 6;
+    e.sleeping_slots.store(6, Ordering::Release);
     q.sleep_deadlines[1] = Some(deadline);
     // Slot 2 has no timeout, but slot 1 already services this timer on time.
     e.publish_deadline(Some(deadline));
@@ -323,7 +757,8 @@ fn incomplete_checkpoint_does_not_wake_idle_workers_or_unarmed_host_io() {
         panic!("TCP must park without data");
     };
     assert!(pending.external_wait());
-    e.park_io(io, pending);
+    io.io = crate::run_queue::Io::Armed(pending);
+    e.park_io(io);
     assert_eq!(
         e.wake_traffic[1].load(Ordering::Relaxed),
         0,
@@ -336,7 +771,7 @@ fn incomplete_checkpoint_does_not_wake_idle_workers_or_unarmed_host_io() {
         let mut q = e.queues.lock();
         q.host_waiting = true;
         events.arm();
-        q.sleeping_slots = 8;
+        e.sleeping_slots.store(8, Ordering::Release);
     }
     e.checkpoint(first, SliceOutcome::Syscall { instructions: 0 });
     assert_eq!(
@@ -389,7 +824,14 @@ fn only_external_timers_hold_interrupt_handles_and_enter_the_host_deadline_loop(
         let guard = local.queues.lock();
         assert!(local.preemption_deadline().is_none());
         drop(guard);
-        let second = local.take_turn(0, &mut (), Some((first, None))).unwrap();
+        let second = local
+            .take_turn(
+                0,
+                &mut (),
+                &mut CpuIdle::default(),
+                Some((first, Return::Yield)),
+            )
+            .unwrap();
         assert_eq!(second.work.pid, 2);
         local.park_hardware(second, Arc::new(trames_memory::HardwareWait::default()));
     }
@@ -675,7 +1117,7 @@ fn page_review(maintenance: bool) {
     let state = Some(WaitState::page(wait.clone()));
     if maintenance {
         task.waiting = state;
-        e.park_maintenance(task);
+        e.publish_return(task, Return::Maintenance);
     } else {
         e.park(task, state);
     }
@@ -721,7 +1163,7 @@ fn page_reporting_the_query_time_can_resume_without_an_external_wake() {
     let mut task = job(1, &e, &mut m);
     task.waiting = Some(WaitState::page(wait.clone()));
     e.add(task);
-    assert_eq!(e.queues.lock().parked.len(), 1);
+    assert_eq!(e.sleepers.ids().len(), 1);
     // A runnable peer keeps this regression bounded even if the resource
     // were erroneously rearmed at every query.
     e.add(job(2, &e, &mut m));
@@ -729,8 +1171,9 @@ fn page_reporting_the_query_time_can_resume_without_an_external_wake() {
     let peer = e.take_with_engine(0, &mut ()).unwrap();
     assert_eq!(peer.work.pid, 2);
     let q = e.queues.lock();
-    assert!(q.parked.is_empty());
-    assert!(
-        matches!(&q.ready.front().unwrap().waiting, Some(WaitState::Page(w, _)) if Arc::ptr_eq(w, &wait))
-    );
+    assert!(e.sleepers.ids().is_empty());
+    assert_eq!(e.runnable.len(), 1);
+    e.inspect_ready(&q, |task| {
+        assert!(matches!(&task.waiting, Some(WaitState::Page(w, _)) if Arc::ptr_eq(w, &wait)));
+    });
 }

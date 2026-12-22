@@ -88,6 +88,7 @@ impl ChildWait {
         let subs = self.call.lock().unwrap().subscription().cloned();
         deadline(subs)
     }
+    #[cfg(all(test, trames_interpreter_conformance))]
     pub fn new(request: trames_kernel::children::Wait) -> Arc<Self> {
         Self::accepted(ChildCall::accepted(request))
     }
@@ -289,6 +290,7 @@ impl SignalWait {
         self.call.try_lock().is_ok()
     }
 
+    #[cfg(all(test, trames_interpreter_conformance))]
     pub fn new(request: trames_kernel::signal::SignalWait) -> Arc<Self> {
         Self::accepted(trames_kernel::signal::WaitCall::accepted(request))
     }

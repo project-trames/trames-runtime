@@ -97,12 +97,12 @@ fn fatal_aio_wait_releases_the_only_slot_without_requeueing_exit_or_discarding_o
     ));
     let mut done = epoch.drain();
     let source = done.remove(done.iter().position(|done| done.pid == 1).unwrap());
-    assert_eq!(done[0].instructions, 1);
-    assert_eq!(source.instructions, 0);
-    assert_eq!(source.syscalls, 0);
-    assert_eq!(source.serviced_syscalls, 0);
+    assert_eq!(done[0].stats.instructions, 1);
+    assert_eq!(source.stats.instructions, 0);
+    assert_eq!(source.stats.syscalls, 0);
+    assert_eq!(source.stats.serviced_syscalls, 0);
     assert_eq!(
-        source.resumes, 0,
+        source.stats.resumes, 0,
         "fatal exit alone cannot requeue a native wait"
     );
     let wait = source

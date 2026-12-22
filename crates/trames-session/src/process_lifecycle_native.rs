@@ -2,7 +2,7 @@
 //! Exceptional native access uses original task/mm custody on an existing CPU.
 //! Only the affected bytes quiesce; context/device waits retain their source job.
 use super::*;
-use trames_accel::native::{Error, Registry, Return};
+use trames_accel::native::{Cache, Error, Invocation, Return};
 
 impl<C: Cpu> Lifecycle<C> {
     pub(super) fn native_calls(
@@ -19,7 +19,7 @@ impl<C: Cpu> Lifecycle<C> {
         {
             return;
         }
-        let mut registry = Registry::default();
+        let mut cache = Cache::default();
         for job in &mut checkpoint.jobs {
             let Some(SliceOutcome::NativeCall {
                 pc,
@@ -56,6 +56,7 @@ impl<C: Cpu> Lifecycle<C> {
             // A changed backing may invalidate a stub observation. Retry before
             // effects with the same bounded rule as solo execution; an unstable
             // entry becomes its original guest fault, never an owner handoff.
+            let mut registry = cache.worker(&mut job.stats.native);
             let mut attempt = invoke(
                 p,
                 &job.work,
@@ -130,10 +131,6 @@ impl<C: Cpu> Lifecycle<C> {
                 cgroup.acknowledge();
             }
             report.time[3] += execution.finish(&mut job.stats);
-            registry.metrics.worker_calls = registry.metrics.calls;
-            job.stats
-                .native
-                .merge(core::mem::take(&mut registry.metrics));
         }
     }
 }
@@ -142,7 +139,7 @@ impl<C: Cpu> Lifecycle<C> {
 fn invoke<C: Cpu>(
     p: &mut Process<C>,
     work: &crate::workers::Work<C>,
-    registry: &mut Registry,
+    registry: &mut Invocation<'_>,
     pc: u64,
     module: u64,
     function: u64,
@@ -380,7 +377,8 @@ mod tests {
                 assert_eq!(k.serviced_syscalls, 0);
                 if !unstable {
                     assert_eq!(
-                        k.instructions + done.iter().map(|done| done.instructions).sum::<u64>(),
+                        k.instructions
+                            + done.iter().map(|done| done.stats.instructions).sum::<u64>(),
                         8
                     );
                 }
@@ -515,7 +513,12 @@ mod tests {
             done.iter().all(|done| done.thread_exit.is_some()),
             "returned: {:?}; families {:?}/{:?}",
             done.iter()
-                .map(|done| (done.pid, done.thread_exit, done.cpu.pc, done.instructions))
+                .map(|done| (
+                    done.pid,
+                    done.thread_exit,
+                    done.cpu.pc,
+                    done.stats.instructions
+                ))
                 .collect::<Vec<_>>(),
             family.status(),
             foreign_family.status()
@@ -523,11 +526,11 @@ mod tests {
         assert_eq!(family.status(), Some(42 << 8));
         assert_eq!(foreign_family.status(), Some(7 << 8));
         assert_eq!(
-            k.instructions + done.iter().map(|done| done.instructions).sum::<u64>(),
+            k.instructions + done.iter().map(|done| done.stats.instructions).sum::<u64>(),
             12
         );
         assert_eq!(
-            k.worker_gpu_calls + done.iter().map(|done| done.gpu.calls).sum::<u64>(),
+            k.worker_gpu_calls + done.iter().map(|done| done.stats.gpu.calls).sum::<u64>(),
             1
         );
         assert_eq!(k.vm_checkpoint_groups, 1);

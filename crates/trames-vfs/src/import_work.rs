@@ -18,7 +18,7 @@ enum Destination {
 /// already-advanced stream to reproduce data. Dropping cancels unpublished IO.
 pub struct HostImport<R> {
     view: Vfs,
-    path: Vec<u8>,
+    path: ResolvedPath,
     replace: bool,
     executable: bool,
     destination: Option<Destination>,
@@ -40,7 +40,7 @@ impl Vfs {
     ) -> HostImport<R> {
         HostImport {
             view: self.host_files_context(),
-            path: path.to_vec(),
+            path: path.to_vec().into(),
             replace,
             executable,
             destination: None,
@@ -53,6 +53,11 @@ impl Vfs {
     }
 }
 impl<R: Read> HostImport<R> {
+    pub(super) fn on_mount(mut self, mount: Arc<Mount>) -> Self {
+        debug_assert!(!self.replace);
+        self.path.mount = Some(mount);
+        self
+    }
     pub(super) fn expect_length(&mut self, size: Option<u64>) {
         self.stage.as_mut().unwrap().expected = size;
     }
@@ -90,7 +95,7 @@ impl<R: Read> HostImport<R> {
             });
         }
         let stage = self.stage.as_mut().unwrap();
-        if !stage.run(&self.view, &cancelled)? {
+        if !stage.run(&self.path.filesystem(&self.view), &cancelled)? {
             return Ok(None);
         }
         if cancelled() {

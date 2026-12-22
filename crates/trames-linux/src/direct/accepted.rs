@@ -83,6 +83,11 @@ impl IoCall {
 }
 impl From<PendingIo> for IoCall {
     fn from(io: PendingIo) -> Self {
+        Self::from(io.detach())
+    }
+}
+impl From<Parked> for IoCall {
+    fn from(io: Parked) -> Self {
         assert!(
             !io.process_transfer(),
             "process copy requires its original request"

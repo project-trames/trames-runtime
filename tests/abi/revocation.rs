@@ -429,7 +429,7 @@ fn concurrent_revocation<E: Default, M: TaskAccess>(
                         init(&mut engine);
                     }
                     while let Ok((mut view, address, store)) = commands.recv() {
-                        view.refresh_mappings();
+                        view.resume_mappings();
                         start.wait();
                         let result = run(&mut engine, &mut view, address, store);
                         view.park_mappings();

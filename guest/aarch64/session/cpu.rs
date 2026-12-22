@@ -45,6 +45,12 @@ pub fn descriptor_pa(word: u64, _shift: u32) -> u64 {
     assert_eq!(word & 3, 3);
     word & 0x0000_ffff_ffff_f000
 }
+pub(crate) fn user_read_write(leaf: u64) -> bool {
+    // Valid EL0 read/write page, AP[2:1] = 01.
+    leaf & (3 | (3 << 6)) == 3 | (1 << 6)
+}
+// Write promotion itself already registered this page for harvest.
+pub(crate) fn dirty_alias(_: &AtomicU64) {}
 pub const HARDWARE_DIRTY: bool = false;
 const READ_ONLY: u64 = 1 << 7;
 
@@ -216,6 +222,7 @@ impl User {
         task: &HardwareFault<'_>,
         space: &Space,
         timer: &mut Timer,
+        control: &impl trames_engine::SliceControl,
     ) -> Result<SliceOutcome, MemoryError> {
         loop {
             let mut trap = [0; 2];
@@ -229,14 +236,8 @@ impl User {
                         timer.expired();
                         return Ok(SliceOutcome::Yield { instructions: 0 });
                     }
-                    time::UserIrq::Device => {
-                        return Ok(SliceOutcome::Yield { instructions: 0 });
-                    }
-                    time::UserIrq::Ipi => {
-                        if timer.exit_requested()
-                            || timer.tickless()
-                            || super::session::was_exec_kicked()
-                        {
+                    irq @ (time::UserIrq::Device | time::UserIrq::Ipi) => {
+                        if timer.yield_after_irq(control, irq == time::UserIrq::Ipi) {
                             return Ok(SliceOutcome::Yield { instructions: 0 });
                         }
                         continue;

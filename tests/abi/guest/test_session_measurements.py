@@ -20,20 +20,51 @@ from arm_session_smp import verify_cpus
 
 
 class Measurements(unittest.TestCase):
-    def test_handoff_distinguishes_setup_revocation_from_repeated_publication(self):
+    def test_process_clock_requires_the_requested_deadline_and_full_delivery(self):
+        def image(kind, before, target, after):
+            return b'KVM_RUN=1 exit=OUT\n' * 4 + b'CAPTURE 0 32 0\n' + struct.pack('<4Q', kind, before, target, after)
+        for kind, name in enumerate(('cpu-sleep', 'cpu-absolute', 'cpu-virtual',
+                                     'cpu-prof', 'cpu-posix', 'cpu-limit')):
+            target = 2_000_000_000 if kind == 5 else 1_030_000_001
+            report = image(kind, 1_000_000_001, target, target)
+            self.assertEqual(verify_handoff(report, name, 4, 1, product=True)['target_ns'], target)
+            for bad in (report[:-1], image(kind, 1_000_000_001, target, target - 1),
+                        image(kind + 1, 1_000_000_001, target, target)):
+                with self.assertRaises(ValueError):
+                    verify_handoff(bad, name, 4, 1, product=True)
+
+    def test_product_task_cost_matches_operation_and_work(self):
+        def image(op=5, n=256, wall=100, cpu=60):
+            return b'KVM_RUN=1 exit=OUT\nCAPTURE 0 32 0\n' + struct.pack('<4Q', op, n, wall, cpu)
+
+        self.assertEqual(verify_handoff(image(), 'pipe-wait', 1, 256, product=True),
+                         dict(operations=256, elapsed_ns=100, caller_ns=60))
+        empty = verify_handoff(image(0, 0, 0, 0), 'getpid', 1, 0, product=True)
+        self.assertEqual(empty['operations'], 0)
+        for bad in (image(4), image(n=255), image(wall=0),
+                    image().replace(b'CAPTURE 0 32', b'CAPTURE 1 32'),
+                    image().replace(b'CAPTURE 0 32', b'CAPTURE 0 24')[:-8],
+                    b'WRITES candidates=0 marked=0\n' + image()):
+            with self.assertRaises(ValueError):
+                verify_handoff(bad, 'pipe-wait', 1, 256, product=True)
+        with self.assertRaises(ValueError):
+            verify_handoff(image(), 'pipe-wait', 1, 256)
+
+    def test_handoff_never_routes_anonymous_ram_to_file_writeback(self):
         body = struct.pack('<8Q', 512, 1234000, 562000, 510000, 256, 256, 256, 256)
         record = (b'KVM_RUN=1 exit=OUT\n'
                   b'ROOTS installs=516 returns=524\nMAPPINGS edits=0 kicks=0\n'
-                  b'COW local_splits=0\nWRITES candidates=1024 marked=512\n'
-                  b'PUBLICATION explicit=0\nADMISSION indexes=2 drains=0 resumes=514\n'
-                  b'TLB first=1 switches=0 revoked=1 hits=514 detach=1 asid=0 '
+                  b'COW local_splits=0\nWRITES candidates=0 marked=0\n'
+                  b'PUBLICATION explicit=0\nADMISSION indexes=1 drains=0 resumes=514\n'
+                  b'TLB first=1 switches=0 revoked=0 hits=515 detach=1 asid=0 '
                   b'aliases=0 retired=0 freed=0 words=0 epochs=0\nCAPTURE 0 64 0\n' + body)
         verify_handoff(record, 'shared', 1, 256)
-        for old, new in [(b'indexes=2', b'indexes=516'), (b'indexes=2', b'indexes=0'),
+        for old, new in [(b'indexes=1', b'indexes=2'), (b'indexes=1', b'indexes=0'),
                          (b'drains=0', b'drains=1'), (b'resumes=514', b'resumes=516'),
                          (b'explicit=0', b'explicit=1'), (b'words=0', b'words=9'),
-                         (b'1024', b'1536'), (b'marked=512', b'marked=511'),
-                         (b'revoked=1 hits=514', b'revoked=2 hits=513'),
+                         (b'candidates=0', b'candidates=1'), (b'marked=0', b'marked=1'),
+                         (b'candidates=0 marked=0', b'candidates=1024 marked=512'),
+                         (b'revoked=0 hits=515', b'revoked=1 hits=514'),
                          (b'detach=1', b'detach=2'), (b'freed=0', b'freed=1')]:
             with self.assertRaises(ValueError):
                 verify_handoff(record.replace(old, new), 'shared', 1, 256)

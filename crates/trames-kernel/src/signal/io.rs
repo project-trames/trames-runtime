@@ -352,6 +352,9 @@ impl IoTask {
             & self.eligible_mask(!self.mask.load(Ordering::Relaxed))
             != 0
     }
+    pub(crate) fn wake_affinity(&self) {
+        self.wake.notify(IoSignal::notify_affinity);
+    }
     pub(crate) fn wake_control(&self) {
         self.wake.notify(IoSignal::notify);
     }
@@ -923,6 +926,7 @@ impl IoDirectory {
             Self::unlink(&mut groups, key, task);
         }
     }
+    #[cfg(test)]
     pub fn publish(
         &self,
         task: &Arc<IoTask>,
@@ -930,13 +934,22 @@ impl IoDirectory {
         tgid: u32,
         group: u32,
         uid: u32,
-        euid: u32,
+        suid: u32,
     ) {
+        let mut credentials = task.credentials().read().clone();
+        credentials.uid = uid;
+        credentials.suid = suid;
+        task.credentials().publish(&credentials);
+        self.publish_task(task, pid, tgid, group);
+    }
+
+    /// Directory membership only. The live task publishes the complete
+    /// credential record together with its image and other pidfd resources.
+    pub fn publish_task(&self, task: &Arc<IoTask>, pid: u32, tgid: u32, group: u32) {
         task.proc_view.bind_perf_domain(self.perf.clone());
         task.parents
             .get_or_publish(|| Arc::downgrade(&self.parents));
         task.lifecycle().register(task, pid);
-        task.credentials().publish_signal_ids(uid, euid);
         if task.pid.load(Ordering::Relaxed) == pid
             && task.tgid.load(Ordering::Relaxed) == tgid
             && task.published_group.load(Ordering::Relaxed) == group

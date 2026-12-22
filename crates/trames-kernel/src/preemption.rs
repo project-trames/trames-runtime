@@ -9,7 +9,7 @@ struct Running<T, I> {
     requested: bool,
 }
 pub struct Slots<T, I> {
-    running: [Option<Running<T, I>>; 32],
+    running: [Option<Running<T, I>>; crate::placement::CPU_BITS],
     armed_deadline: Option<T>,
 }
 impl<T, I> Default for Slots<T, I> {

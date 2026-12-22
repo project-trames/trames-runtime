@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Measure Linux futex handoffs and verify translation lifetime on migration."""
+"""Measure Linux task operations and futex handoffs, including translation lifetime."""
 import argparse
 import hashlib
 import json
@@ -40,7 +40,28 @@ def cases(cpus):
     return turns + list(STALE) + ['sparse_cow']
 
 
-def probes(directory, amd64, cpus, rounds, pages):
+# Order matches the operation enum in session_task_cost.c. These are product
+# runs, with one thread clock (the caller's) and a separate wall clock. A
+# zero trip count includes all setup, warmup and exit for allocator controls.
+TASKS = ('getpid', 'pread8', 'copy-zero', 'copy-one', 'pipe-ready', 'pipe-wait')
+
+
+CLOCKS = ('cpu-sleep', 'cpu-absolute', 'cpu-virtual', 'cpu-prof', 'cpu-posix', 'cpu-limit')
+
+
+def probes(directory, amd64, cpus, rounds, pages, *, task_cost=False, fds=0, maps=0,
+           cpu_clocks=False):
+    if cpu_clocks:
+        binary, = build_probes(directory, amd64, ('session_cpu_clocks',), strip=True)
+        for kind, case in enumerate(CLOCKS):
+            yield case, configure(binary.read_bytes(), b'CpuClock', kind)
+        return
+    if task_cost:
+        binary, = build_probes(directory, amd64, ('session_task_cost',), strip=True)
+        image = binary.read_bytes()
+        for op, case in enumerate(TASKS):
+            yield case, configure(image, b'TaskCost', op, rounds, fds, maps)
+        return
     turns, stale = build_probes(directory, amd64, ('session_handoff', 'session_stale'))
     for case in cases(cpus):
         if case == 'sparse_cow':
@@ -66,6 +87,21 @@ def timings(out, rounds):
 def output(case, status, out, err, rounds):
     if status != (139 if case in SIGNALS else 0) or err or (case in SILENT and out):
         raise ValueError((case, status, out[:80], err[:160]))
+    if case in CLOCKS:
+        if len(out) != 32:
+            raise ValueError(('incomplete process clock report', len(out)))
+        kind, before, target, after = struct.unpack('<4Q', out)
+        expected = (before // 10**9 + 1) * 10**9 if case == 'cpu-limit' else before + 30_000_000
+        if kind != CLOCKS.index(case) or target != expected or after < target:
+            raise ValueError(('invalid process clock report', case, kind, before, target, after))
+        return dict(before_ns=before, target_ns=target, after_ns=after)
+    if case in TASKS:
+        if len(out) != 32:
+            raise ValueError(('incomplete task counters', len(out)))
+        op, count, wall, cpu = struct.unpack('<4Q', out)
+        if op != TASKS.index(case) or count != rounds or (count and not wall):
+            raise ValueError(('unexpected task counters', case, op, count, rounds, wall))
+        return dict(operations=count, elapsed_ns=wall, caller_ns=cpu)
     return {} if case in SILENT else timings(out, rounds)
 
 
@@ -118,7 +154,9 @@ def idle_counters(header, cpus):
     return result
 
 
-def verify(data, case, cpus, rounds, *, pages=512, baseline=False, product=False):
+def verify(data, case, cpus, rounds, *, baseline=False, product=False):
+    if case in TASKS and not product:
+        raise ValueError('task cost requires a product image')
     header, code, out, err = capture(data)
     # The HVF monitor only reports return counts on diagnostic images.
     # Its product output supplies the actual per-CPU records for SMP.
@@ -175,24 +213,19 @@ def verify(data, case, cpus, rounds, *, pages=512, baseline=False, product=False
     if case in SAME_MM:
         if result['publication']['explicit'] or tlb['words'] or tlb['epochs']:
             raise ValueError(('per-mapping work on an unchanged mm', case, result))
-        # The initial stores precede clone. The joined commit re-arms
-        # those leaves exactly once. On x86 the first return must flush
-        # cached D bits, then exit can inspect the clean leaves once more.
-        dirty = pages if case == 'shared' else 0
-        # A joined commit of the prepared shared set can change the
-        # publication schema once. No turn changes the mapping itself.
-        if admission['drains'] or admission['indexes'] > tlb['first'] + int(bool(dirty)):
+        # The working set is MAP_SHARED | MAP_ANONYMOUS. The test checks
+        # every byte it dirtied after the handoff. These pages are their own
+        # backing and cannot create file dirty records or require rearming.
+        if admission['drains'] or admission['indexes'] > tlb['first']:
             raise ValueError(('unnecessary root admission', case, result))
-        candidates = dirty if hvf else dirty * 2
-        if result['writes'] != dict(candidates=candidates, marked=dirty):
-            raise ValueError(('unexpected shared write work', case, result))
-        flushed = int(not hvf and dirty != 0)
-        if (tlb['first'] > cpus or tlb['switches'] or tlb['revoked'] != flushed or edits['edits'] or
+        if result['writes'] != dict(candidates=0, marked=0):
+            raise ValueError(('file writeback on shared RAM', case, result))
+        if (tlb['first'] > cpus or tlb['switches'] or tlb['revoked'] or edits['edits'] or
                 not 0 < tlb['first'] <= admissions['installs']):
             raise ValueError(('unexpected translation change', case, result))
         # Includes setup and exit. A single pinned CPU must retain the
         # context over every actually blocked wait after initial admission.
-        if case != 'cross' and tlb['hits'] + cpus + flushed < sum(result['waits']):
+        if case != 'cross' and tlb['hits'] + cpus < sum(result['waits']):
             raise ValueError(('lost same-mm contexts', case, result))
     elif case in ('fork', 'clone-mm') and not tlb['switches']:
         raise ValueError(('no isolation switch', result))
@@ -207,6 +240,13 @@ def main():
     parser.add_argument('--amd64', action='store_true')
     parser.add_argument('--rounds', type=int, default=256)
     parser.add_argument('--pages', type=int, default=512)
+    workload = parser.add_mutually_exclusive_group()
+    workload.add_argument('--task-cost', action='store_true',
+                          help='measure a warm task operation: ' + ', '.join(TASKS))
+    workload.add_argument('--cpu-clocks', action='store_true',
+                          help='arm process CPU deadlines after a peer enters userspace')
+    parser.add_argument('--fds', type=int, default=0, help='unrelated eventfds for --task-cost')
+    parser.add_argument('--maps', type=int, default=0, help='unrelated mappings for --task-cost')
     parser.add_argument('--case', help='run a single probe, e.g. shared for --pages scaling')
     parser.add_argument('--kernel', type=Path, help='Session kernel matching --cpus')
     kind = parser.add_mutually_exclusive_group()
@@ -221,9 +261,19 @@ def main():
     args = parser.parse_args()
     if not (args.elf or args.verify or args.native or args.kernel):
         parser.error('image generation and monitor runs require --kernel')
-    if args.cpus < 1 or not 0 < args.rounds < (1 << 30) or not 0 < args.pages < (1 << 32):
+    if args.cpu_clocks and args.cpus < 2:
+        parser.error('process CPU deadline probes require two CPUs')
+    if args.task_cost or args.cpu_clocks:
+        if args.baseline:
+            parser.error('task and CPU deadline probes require product images')
+        args.product = True
+    if not args.task_cost and (args.fds or args.maps):
+        parser.error('--fds and --maps require --task-cost')
+    if (args.cpus < 1 or not 0 <= args.rounds < (1 << 30) or (not args.task_cost and not args.rounds)
+            or not 0 < args.pages < (1 << 32) or not 0 <= args.fds < (1 << 32)
+            or not 0 <= args.maps < (1 << 32)):
         parser.error('invalid CPU count or probe arguments')
-    selected = cases(args.cpus)
+    selected = CLOCKS if args.cpu_clocks else TASKS if args.task_cost else cases(args.cpus)
     if args.case is not None:
         if args.case not in selected:
             parser.error('case not available for this CPU count')
@@ -231,14 +281,16 @@ def main():
     if args.verify:
         for case in selected:
             result = verify((args.verify / (case + '.out')).read_bytes(), case, args.cpus,
-                            args.rounds, pages=args.pages, baseline=args.baseline, product=args.product)
+                            args.rounds, baseline=args.baseline, product=args.product)
             print(json.dumps(dict(case=case, **result)))
         return
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         folder = args.elf or args.images or work
         folder.mkdir(exist_ok=True, parents=True)
-        for case, elf in probes(work, args.amd64, args.cpus, args.rounds, args.pages):
+        for case, elf in probes(work, args.amd64, args.cpus, args.rounds, args.pages,
+                               task_cost=args.task_cost, fds=args.fds, maps=args.maps,
+                               cpu_clocks=args.cpu_clocks):
             if case not in selected:
                 continue
             result = {}
@@ -259,7 +311,7 @@ def main():
                 image.write_bytes(data)
                 if args.monitor:
                     raw = subprocess.check_output([args.monitor, image, '--capture', '20'], timeout=25)
-                    result = verify(raw, case, args.cpus, args.rounds, pages=args.pages,
+                    result = verify(raw, case, args.cpus, args.rounds,
                                     baseline=args.baseline, product=args.product)
             print(json.dumps(dict(case=case, sha256=hashlib.sha256(elf).hexdigest(), **result)),
                   flush=True)

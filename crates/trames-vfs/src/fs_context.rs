@@ -211,9 +211,15 @@ impl PathSource {
             .upgrade()
             .map_or((None, None), |paths| paths.value.snapshot().directories())
     }
-    pub(super) fn install(&self, context: &mut FsContext) {
-        if let Some(paths) = self.0.upgrade() {
-            context.paths.shared = paths;
+    pub(super) fn observer(&self) -> PathStore {
+        PathStore {
+            shared: self
+                .0
+                .upgrade()
+                .unwrap_or_else(|| SharedContext::new(Resources::default())),
+            projections: RefCell::default(),
+            registry: mounts::Registry::default(),
+            users: Arc::default(),
         }
     }
 }
@@ -533,19 +539,12 @@ impl FsContext {
         self.owner = None;
     }
 
-    pub(super) fn share_mask(&mut self, other: &Self) {
-        self.mask = other.mask.clone();
-    }
-    /// Original fs_struct resources; local mount projections are always fresh.
-    pub(super) fn share_paths(&mut self, other: &Self) {
-        self.owner = None;
-        self.paths = PathStore {
-            shared: other.paths.shared.clone(),
-            users: other.paths.users.clone(),
-            projections: RefCell::default(),
-            registry: self.paths.registry.clone(),
-        };
-        self.mask = other.mask.clone();
+    pub(super) fn observer(&self) -> Self {
+        Self {
+            owner: None,
+            paths: self.paths.shared(),
+            mask: self.mask.clone(),
+        }
     }
     pub(super) fn shared(&self) -> Self {
         Self {

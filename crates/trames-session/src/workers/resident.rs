@@ -70,7 +70,7 @@ impl<C: Cpu> Pool<C> {
     pub(super) fn received(&mut self, event: Event<C>) -> Event<C> {
         let index = match &event {
             Event::EpochStopped(index) => *index,
-            Event::Done(done) => done.worker,
+            Event::Done(done) => done.stats.worker,
         };
         drop(self.workers.active[index].take());
         event

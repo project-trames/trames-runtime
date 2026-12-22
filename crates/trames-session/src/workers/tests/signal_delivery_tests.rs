@@ -575,7 +575,7 @@ fn process_vm_pending_remote_request_defers_handler_until_peer_wakes() {
         };
         task.syscalls = Some(snapshot);
         epoch.add(crate::run_queue::Job::new(task, 1, 0, None));
-        let job = epoch.take(0).unwrap();
+        let mut job = epoch.take(0).unwrap();
         let snapshot = job.work.syscalls.as_ref().unwrap();
         snapshot
             .io_signals
@@ -584,7 +584,8 @@ fn process_vm_pending_remote_request_defers_handler_until_peer_wakes() {
             .unwrap();
         assert_eq!(snapshot.next_io_signal().unwrap().0, 35);
         assert!(!wait.signal.ready());
-        epoch.park_io(job, wait);
+        job.io = crate::run_queue::Io::Armed(wait);
+        epoch.park_io(job);
         epoch.await_io_park(7);
         assert!(remote.activate_proc_reads());
         epoch.await_ready_job(7);
@@ -648,10 +649,7 @@ fn ioctl_source_keeps_original_snapshot_and_ofd_across_cpu_return_and_new_owner_
         step.outcome,
         Some(SliceOutcome::Yield { instructions: 0 })
     ));
-    job.waiting = step.parked;
-    job.io = step
-        .io
-        .map_or(crate::run_queue::Io::Idle, crate::run_queue::Io::Armed);
+
     assert!(job.io.active());
     assert_eq!(job.stop_hold(), Some(true));
     assert_eq!(job.work.cpu.x(0), fd as u64);
@@ -742,7 +740,7 @@ fn task_metadata_source_releases_slot_and_keeps_original_name_or_scalar_across_r
             Some(SliceOutcome::Yield { instructions: 0 })
         ));
         assert_eq!(step.syscalls, 1);
-        job.waiting = step.parked;
+
         assert_eq!(job.stop_hold(), Some(true));
         let done = job.finish(None, 0);
         let Some(WaitState::Signal(wait)) = done.waiting else {
@@ -854,7 +852,7 @@ fn key_description_source_keeps_original_registry_key_and_snapshot_after_return(
         Some(SliceOutcome::Yield { instructions: 0 })
     ));
     assert_eq!(step.syscalls, 1);
-    job.waiting = step.parked;
+
     assert_eq!(job.stop_hold(), Some(true));
     let done = job.finish(None, 0);
     let Some(WaitState::Signal(wait)) = done.waiting else {
@@ -919,7 +917,7 @@ fn fd_status_source_preserves_original_ofd_and_copy_stage_through_return_and_reb
         snapshot
             .io_routes
             .directory
-            .publish(&owner.io, 8, 8, 8, 0, 0);
+            .publish_task(&owner.io, 8, 8, 8);
         let replacement = trames_kernel::signal::Signals {
             io_directory: snapshot.io_routes.directory.clone(),
             ..Default::default()
@@ -927,7 +925,7 @@ fn fd_status_source_preserves_original_ofd_and_copy_stage_through_return_and_reb
         snapshot
             .io_routes
             .directory
-            .publish(&replacement.io, 9, 9, 9, 0, 0);
+            .publish_task(&replacement.io, 9, 9, 9);
         let routes = snapshot.io_routes.clone();
         let mut memory = memory();
         let page = Deferred::install(&mut memory, 0x2000);
@@ -989,7 +987,7 @@ fn fd_status_source_preserves_original_ofd_and_copy_stage_through_return_and_reb
             Some(SliceOutcome::Yield { instructions: 0 })
         ));
         assert_eq!(step.syscalls, 1);
-        job.waiting = step.parked;
+
         assert_eq!(job.stop_hold(), Some(true));
         let done = job.finish(None, 0);
         let Some(WaitState::Signal(wait)) = done.waiting else {
@@ -1088,22 +1086,22 @@ fn queued_signal_source_keeps_original_input_and_pidfd_after_return_and_rebindin
             io_directory: snapshot.io_routes.directory.clone(),
             ..Default::default()
         };
-        source.publish_policy(&snapshot.io_routes.namespace, true);
+        source.bind_policy(&snapshot.io_routes.namespace);
         snapshot.io_signals = source.io.clone();
         snapshot
             .io_routes
             .directory
-            .publish(&source.io, 7, 7, 7, 0, 0);
+            .publish_task(&source.io, 7, 7, 7);
         let mut target = trames_kernel::signal::Signals {
             io_directory: snapshot.io_routes.directory.clone(),
             ..Default::default()
         };
-        target.publish_policy(&snapshot.io_routes.namespace, true);
+        target.bind_policy(&snapshot.io_routes.namespace);
         target.set_mask(1 << 34);
         snapshot
             .io_routes
             .directory
-            .publish(&target.io, 8, 8, 8, 0, 0);
+            .publish_task(&target.io, 8, 8, 8);
         let child = Arc::new(trames_kernel::children::Child::default());
         target.io.lifecycle().bind(&child, None, 8, 0);
         let fd = snapshot
@@ -1158,7 +1156,7 @@ fn queued_signal_source_keeps_original_input_and_pidfd_after_return_and_rebindin
             Some(SliceOutcome::Yield { instructions: 0 })
         ));
         assert_eq!(step.syscalls, 1);
-        job.waiting = step.parked;
+
         assert_eq!(job.stop_hold(), Some(true));
         let done = job.finish(None, 0);
         let Some(WaitState::Signal(wait)) = done.waiting else {
@@ -1215,7 +1213,7 @@ fn perf_source_resumes_original_attributes_and_factory_after_cpu_return() {
     let mut vfs = trames_vfs::Vfs::default();
     let mut snapshot = syscall_snapshot();
     let task = snapshot.io_signals.clone();
-    snapshot.io_routes.directory.publish(&task, 7, 7, 7, 0, 0);
+    snapshot.io_routes.directory.publish_task(&task, 7, 7, 7);
     task.credentials().publish_pidfd_resources(
         &vfs.credentials,
         &vfs.shared_files(),
@@ -1271,7 +1269,7 @@ fn perf_source_resumes_original_attributes_and_factory_after_cpu_return() {
         Some(SliceOutcome::Yield { instructions: 0 })
     ));
     assert_eq!(step.syscalls, 1);
-    job.waiting = step.parked;
+
     assert_eq!(job.stop_hold(), Some(true));
     let done = job.finish(None, 0);
     let Some(WaitState::Signal(wait)) = done.waiting else {
@@ -1364,7 +1362,7 @@ fn original_usage_and_robust_queries_release_source_slot_and_keep_their_snapshot
             Some(SliceOutcome::Yield { instructions: 0 })
         ));
         assert_eq!(step.syscalls, 1);
-        job.waiting = step.parked;
+
         assert_eq!(job.stop_hold(), Some(true));
         let done = job.finish(None, 0);
         let Some(WaitState::Signal(wait)) = done.waiting else {
@@ -1404,7 +1402,7 @@ fn original_usage_and_robust_queries_release_source_slot_and_keep_their_snapshot
 fn scheduling_source_rearms_from_original_input_page_to_original_migration_completion() {
     let snapshot = syscall_snapshot();
     let task = snapshot.io_signals.clone();
-    snapshot.io_routes.directory.publish(&task, 7, 7, 7, 0, 0);
+    snapshot.io_routes.directory.publish_task(&task, 7, 7, 7);
     task.scheduling.set_affinity(15);
     let lease = task.lifecycle().enter(&task, 7);
     let mut memory = memory();
@@ -1443,7 +1441,7 @@ fn scheduling_source_rearms_from_original_input_page_to_original_migration_compl
         Some(SliceOutcome::Yield { instructions: 0 })
     ));
     assert_eq!(step.syscalls, 1);
-    job.waiting = step.parked;
+
     let done = job.finish(None, 0);
     let Some(WaitState::Signal(wait)) = done.waiting else {
         panic!("accepted affinity input");
@@ -1492,7 +1490,7 @@ fn limit_and_timer_controls_release_source_slot_and_resume_original_state_after_
         snapshot
             .io_routes
             .directory
-            .publish(&snapshot.io_signals, 7, 7, 7, 0, 0);
+            .publish_task(&snapshot.io_signals, 7, 7, 7);
         snapshot.limits = Some(trames_kernel::limits::Authority {
             directory: Arc::default(),
             limits: limits.clone(),
@@ -1575,7 +1573,7 @@ fn limit_and_timer_controls_release_source_slot_and_resume_original_state_after_
             Some(SliceOutcome::Yield { instructions: 0 })
         ));
         assert_eq!(step.syscalls, 1);
-        job.waiting = step.parked;
+
         assert_eq!(job.stop_hold(), Some(true));
         let done = job.finish(None, 0);
         let Some(WaitState::Signal(wait)) = done.waiting else {
@@ -1721,7 +1719,7 @@ fn signal_controls_release_the_original_source_slot_and_survive_return_and_rebin
             Some(SliceOutcome::Yield { instructions: 0 })
         ));
         assert_eq!(step.syscalls, 1);
-        job.waiting = step.parked;
+
         assert_eq!(job.stop_hold(), Some(true));
         let done = job.finish(None, 0);
         let Some(WaitState::Signal(wait)) = done.waiting else {

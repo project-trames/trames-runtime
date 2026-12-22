@@ -138,16 +138,7 @@ impl<C: Cpu> Lifecycle<C> {
                 }
                 return Ok(Some(exit));
             }
-            if step.outcome.is_none()
-                || step.maintenance
-                || step.yielded
-                || step.parked.is_some()
-                || step.io.is_some()
-            {
-                job.waiting = step.parked;
-                job.io = step
-                    .io
-                    .map_or(crate::run_queue::Io::Idle, crate::run_queue::Io::Armed);
+            if step.outcome.is_none() || step.action.is_some() {
                 return Ok(None);
             }
             job.request_checkpoint(step.outcome.expect("original-resource syscall"));
@@ -286,7 +277,7 @@ impl<C: Cpu> Lifecycle<C> {
         attempt = match attempt {
             Some(IoAttempt::SocketCheckpoint(call)) => {
                 Some(snapshot.direct.retry_owned_socket_vfs(
-                    call,
+                    *call,
                     &mut p.linux.vfs,
                     &mut *p.memory,
                     job.work.pid,
@@ -339,7 +330,7 @@ impl<C: Cpu> Lifecycle<C> {
             Some(IoAttempt::ByteCheckpoint(file)) => {
                 packet_unix = file.packet_unix();
                 let attempt = snapshot.direct.start_original_byte(
-                    file,
+                    *file,
                     number,
                     args,
                     p.linux,
@@ -374,7 +365,9 @@ impl<C: Cpu> Lifecycle<C> {
                 ));
             }
             None => {
-                if let Some(value) = snapshot.invoke(&*job.work.cpu, &mut *p.memory) {
+                if let Some(value) =
+                    snapshot.invoke(&*job.work.cpu, &mut *p.memory, job.stats.worker)
+                {
                     Ok(value)
                 } else if let Some(attempt) = snapshot.direct.start_metadata_copy(
                     number,
@@ -767,7 +760,7 @@ mod tests {
                 .unwrap()
                 .is_none());
             let wait = job.io.take_wait().expect("capacity wait");
-            job.io = crate::run_queue::Io::Retry(crate::run_queue::IoCall::from(wait));
+            job.io = crate::run_queue::Io::detached(wait);
             p.linux.vfs.close(tx).unwrap();
             let replacement_kind = if kind == 1 { 2 } else { 1 };
             let [new_tx, _] = p.linux.vfs.socketpair(1, replacement_kind, 0).unwrap();
@@ -846,7 +839,7 @@ mod tests {
                         );
                         std::thread::yield_now();
                     }
-                    job.io = crate::run_queue::Io::Retry(crate::run_queue::IoCall::from(wait));
+                    job.io = crate::run_queue::Io::detached(wait);
                 }
                 if number == 153 && (expected as i64) >= 0 {
                     let upper = (k.started.elapsed().as_millis() / 10) as u64;

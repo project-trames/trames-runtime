@@ -777,8 +777,8 @@ fn disk_reply_stays_external_between_publication_and_source_wake() {
             assert!(self.0.send((job, result)).is_ok());
         }
     }
-    let (mut l, mut m, fd, ring) = setup(8);
-    let file = l.vfs.memfd_create(b"park", 0).unwrap();
+    let store = super::resource_tests::Store::new();
+    let (l, mut m, fd, ring, file) = super::resource_tests::fixture(&store);
     let caps = trames_vfs::FileEpoch::default().capture(&l.vfs, true);
     let (send, queued) = std::sync::mpsc::channel();
     let d =

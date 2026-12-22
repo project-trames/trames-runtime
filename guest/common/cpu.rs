@@ -62,8 +62,15 @@ impl Timer {
                     .as_ref()
                     .is_some_and(|ir| ir.exit.load(core::sync::atomic::Ordering::Acquire)))
     }
-    pub(crate) fn tickless(&self) -> bool {
-        self.tickless
+    // An interrupt delivers events, it does not consume the task's
+    // quantum. Reconsider the current owner only after delivery. A timer
+    // remains programmed across a device IRQ on both boards.
+    pub(crate) fn yield_after_irq(&self, control: &impl SliceControl, ipi: bool) -> bool {
+        self.exit_requested()
+            || session::was_exec_kicked()
+            || trames_shared::io_pending()
+            || (self.tickless
+                && (ipi || !control.can_extend_slice() || control.maintenance_deadline().is_some()))
     }
     /// Prepare hardware timer and publish user-execution state before user entry.
     /// Returns `false` if an asynchronous exit request was already observed.
@@ -167,6 +174,7 @@ impl User {
         &mut self,
         task: &HardwareFault<'_>,
         engine: &mut Engine,
+        control: &impl SliceControl,
     ) -> Result<SliceOutcome, MemoryError> {
         if !engine
             .active
@@ -189,7 +197,7 @@ impl User {
             space.publish_explicit(task.mm(), pc)?;
         }
         session::entered();
-        self.execute(task, space, &mut engine.timer)
+        self.execute(task, space, &mut engine.timer, control)
     }
     // The original Session checks the complete executable stub before
     // resolving authority. Consume the trap before changing signal state.
@@ -385,7 +393,7 @@ impl User {
         }
         // End the guarded kernel scope before user entry. The ISA loop
         // receives only the mm and this task's fault policy.
-        let result = self.enter(&view.guest_fault(), engine);
+        let result = self.enter(&view.guest_fault(), engine, control);
         session::leave_exec_state();
         #[cfg(session_register_probe)]
         if matches!(

@@ -82,27 +82,35 @@ impl Vfs {
     pub fn use_host_shared_memory(&self) {
         self.fs.borrow().shared_budget.use_host_memory();
     }
+    #[cfg(test)]
+    pub(super) fn memfd_available(&self) -> u64 {
+        self.file_access().memfd_available()
+    }
+}
+impl DataAccess<'_> {
     pub(super) fn memfd_available(&self) -> u64 {
         self.fs.borrow().shared_budget.available() as u64
     }
+}
+impl Vfs {
     /// Mode-zero allocation reserves the virtual inode's storage quota and
     /// extends logical EOF without changing existing bytes or the fd position.
     /// KEEP_SIZE preserves the guest's logical EOF and current file position.
     pub fn allocate_fd(&mut self, fd: u32, mode: u64, offset: u64, length: u64) -> Result<()> {
         let end = Self::allocation_end(offset, length)?;
         let descriptor = self.descriptor(fd)?;
-        let request = Self::allocation_request(&descriptor, mode, offset, length, end)?;
-        self.resize_description(&descriptor, request, false)
+        let request = Self::allocation_request(&descriptor.open, mode, offset, length, end)?;
+        self.resize_description(&descriptor.open, request, false)
     }
     pub(super) fn allocation_request(
-        descriptor: &Descriptor,
+        file: &OpenHandle,
         mode: u64,
         offset: u64,
         length: u64,
         end: u64,
     ) -> Result<FileResize> {
         {
-            let open = descriptor.open.borrow();
+            let open = file.borrow();
             if !fd_can_write(open.flags.get()) {
                 return Err(Errno(9));
             }
@@ -126,20 +134,20 @@ impl Vfs {
     }
     pub(super) fn resize_fd(&mut self, fd: u32, request: FileResize) -> Result<()> {
         let descriptor = self.descriptor(fd)?;
-        self.resize_description(&descriptor, request, false)
+        self.resize_description(&descriptor.open, request, false)
     }
     pub(super) fn truncate_open(&mut self, fd: u32) -> Result<()> {
         let descriptor = self.descriptor(fd)?;
-        self.resize_description(&descriptor, FileResize::Truncate(0), true)
+        self.resize_description(&descriptor.open, FileResize::Truncate(0), true)
     }
     fn resize_description(
         &mut self,
-        descriptor: &Descriptor,
+        file: &OpenHandle,
         request: FileResize,
         opening: bool,
     ) -> Result<()> {
         if self.host_resources() {
-            let target = FileTarget(SharedFd::new(descriptor.open.borrow().shared.clone()));
+            let target = FileTarget(SharedFd::new(file.borrow().shared.clone()));
             let command = match request {
                 FileResize::Truncate(length) if opening && length == 0 => FileCommand::TruncateOpen,
                 FileResize::Truncate(length) => FileCommand::Truncate(length),
@@ -158,18 +166,22 @@ impl Vfs {
             return Ok(());
         }
         let mut state = ResizeState::default();
-        let result = self.resize_description_inner(descriptor, request, opening, &mut state);
+        let result = self
+            .file_access()
+            .resize_description_inner(file, request, opening, &mut state);
         state.notify();
         result
     }
+}
+impl DataAccess<'_> {
     pub(super) fn resize_description_inner(
-        &mut self,
-        descriptor: &Descriptor,
+        &self,
+        file: &OpenHandle,
         request: FileResize,
         opening: bool,
         state: &mut ResizeState,
     ) -> Result<()> {
-        let open = descriptor.open.borrow();
+        let open = file.borrow();
         if state.accepted.is_none() {
             if matches!(request, FileResize::Truncate(_)) && open.flags.get() & O_PATH != 0 {
                 return Err(Errno(9));
@@ -194,7 +206,7 @@ impl Vfs {
             if !opening && !fd_can_write(open.flags.get()) {
                 return Err(Errno(22));
             }
-            self.pseudo_immutable(&node)?;
+            Vfs::pseudo_immutable_node(&node.borrow())?;
             if matches!(request, FileResize::Truncate(_)) {
                 let n = node.borrow();
                 self.open_ids(open.mount.as_ref())
@@ -253,10 +265,8 @@ impl Vfs {
                 self.file_size_signal.set(true);
                 return Err(Errno(27));
             }
-            if let Some(query) = &self.query {
-                if !query.file_layout_exclusive && data.layout_change(length) {
-                    return query.defer();
-                }
+            if !self.exclusive && data.layout_change(length) {
+                return self.defer();
             }
             let accepted = AcceptedResize { old, length };
             state.accepted = Some(accepted);
@@ -267,12 +277,8 @@ impl Vfs {
         } else {
             accepted.length
         };
-        if !state.data_done {
-            if let Some(query) = &self.query {
-                if !query.file_layout_exclusive && data.layout_change(length) {
-                    return query.defer();
-                }
-            }
+        if !state.data_done && !self.exclusive && data.layout_change(length) {
+            return self.defer();
         }
         // This is the original inode's resize ownership. No mapped publisher
         // can appear between layout admission, reserve_range and final EOF.
@@ -338,7 +344,7 @@ impl Vfs {
         if linked && !state.checkpointed {
             open.mount
                 .as_ref()
-                .map_or(&self.fs, |m| &m.fs)
+                .map_or(self.fs, |m| &m.fs)
                 .borrow()
                 .checkpoint()?;
         }
@@ -353,6 +359,8 @@ impl Vfs {
         }
         Ok(())
     }
+}
+impl Vfs {
     pub fn memfd_create(&mut self, name: &[u8], flags: u32) -> Result<u32> {
         validate(name, flags)?;
         self.memfd_publish(name, flags)
@@ -493,23 +501,23 @@ impl Vfs {
                 _ => Err(Errno(5)),
             };
         }
-        Self::seals_description(&self.descriptor(fd)?, add)
+        Self::seals_description(&self.descriptor(fd)?.open, add)
     }
-    pub(super) fn seals_description(descriptor: &Descriptor, add: Option<u32>) -> Result<u32> {
+    pub(super) fn seals_description(file: &OpenHandle, add: Option<u32>) -> Result<u32> {
         let mut state = SealState::default();
-        let result = Self::seals_description_inner(descriptor, add, &mut state);
+        let result = Self::seals_description_inner(file, add, &mut state);
         state.notify();
         result
     }
     pub(super) fn seals_description_inner(
-        descriptor: &Descriptor,
+        file: &OpenHandle,
         add: Option<u32>,
         state: &mut SealState,
     ) -> Result<u32> {
         if state.done {
             return Ok(0);
         }
-        let o = descriptor.open.borrow();
+        let o = file.borrow();
         if o.flags.get() & O_PATH != 0 {
             return Err(Errno(9));
         }

@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Blocked actors and their deadline projections share one scheduler guard.
+//! A wait lives in one owner bucket together with its deadline index.
 //! The owning task stores the registration snapshot. Interests may change
 //! before removal, so withdrawal must never re-query the resource.
-use alloc::{
-    collections::{BTreeMap, BTreeSet},
-    vec::Vec,
-};
+use alloc::{collections::BTreeMap, vec::Vec};
 
 #[derive(Clone, Copy, Default)]
 pub struct Interest {
@@ -72,24 +69,29 @@ pub trait Wait {
     fn registration(&mut self) -> &mut Interest;
 }
 
-/// The task number locates a record. The caller must still verify an
-/// asynchronous notification against its original subscription before remove.
+/// A slot belongs to a task from admission to retirement. Only the
+/// execution right moves on park/wake. A PID routes the notification,
+/// the original subscription still decides whether it matches.
+struct Slot<J> {
+    job: Option<J>,
+    deadline: Option<usize>,
+}
 pub struct Parked<J: Wait> {
-    jobs: BTreeMap<u32, J>,
+    slots: BTreeMap<u32, Slot<J>>,
     index: Index<J::Time>,
 }
 struct Index<T> {
-    deadlines: BTreeSet<(T, u32)>,
-    indexed: BTreeMap<u32, T>,
+    // Indexed min heap, one possible deadline per admitted task.
+    // Neither publication nor withdrawal grows or shrinks its storage.
+    deadlines: Vec<(T, u32)>,
+    count: usize,
     external: usize,
     device: usize,
     compiling: usize,
 }
-impl<T: Ord> Index<T> {
-    fn withdraw(&mut self, id: u32, interest: &Interest) {
-        if let Some(at) = self.indexed.remove(&id) {
-            self.deadlines.remove(&(at, id));
-        }
+impl<T> Index<T> {
+    fn withdraw(&mut self, interest: &Interest) {
+        self.count -= 1;
         self.external -= usize::from(interest.external);
         self.device -= usize::from(interest.device);
         self.compiling -= usize::from(interest.compiling);
@@ -98,10 +100,10 @@ impl<T: Ord> Index<T> {
 impl<J: Wait> Default for Parked<J> {
     fn default() -> Self {
         Self {
-            jobs: BTreeMap::new(),
+            slots: BTreeMap::new(),
             index: Index {
-                deadlines: BTreeSet::new(),
-                indexed: BTreeMap::new(),
+                deadlines: Vec::new(),
+                count: 0,
                 external: 0,
                 device: 0,
                 compiling: 0,
@@ -109,94 +111,162 @@ impl<J: Wait> Default for Parked<J> {
         }
     }
 }
-impl<J: Wait> core::ops::Deref for Parked<J> {
-    type Target = BTreeMap<u32, J>;
-    fn deref(&self) -> &Self::Target {
-        &self.jobs
+impl<J: Wait> core::ops::Index<&u32> for Parked<J> {
+    type Output = J;
+    fn index(&self, id: &u32) -> &J {
+        self.get(id).expect("parked task")
     }
 }
 impl<J: Wait> Parked<J> {
+    pub fn register(&mut self, pid: u32) {
+        let slots = self.slots.len() + 1;
+        self.index
+            .deadlines
+            .reserve(slots - self.index.deadlines.len());
+        assert!(self
+            .slots
+            .insert(
+                pid,
+                Slot {
+                    job: None,
+                    deadline: None
+                }
+            )
+            .is_none());
+    }
+    pub fn retire(&mut self, pid: u32) {
+        let slot = self.slots.remove(&pid).expect("registered task");
+        assert!(slot.job.is_none() && slot.deadline.is_none());
+    }
+    pub fn len(&self) -> usize {
+        self.index.count
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    pub fn get(&self, id: &u32) -> Option<&J> {
+        self.slots.get(id)?.job.as_ref()
+    }
+    pub fn contains_key(&self, id: &u32) -> bool {
+        self.get(id).is_some()
+    }
+    pub fn iter(&self) -> impl Iterator<Item = (&u32, &J)> {
+        self.slots
+            .iter()
+            .filter_map(|(id, slot)| Some((id, slot.job.as_ref()?)))
+    }
+    pub fn values(&self) -> impl Iterator<Item = &J> {
+        self.iter().map(|(_, job)| job)
+    }
+    pub fn keys(&self) -> impl Iterator<Item = &u32> {
+        self.iter().map(|(id, _)| id)
+    }
+    pub fn directed(&self, id: u32, interest: Interest) -> bool {
+        !interest.external
+            && !interest.device
+            && !interest.compiling
+            && self.slots[&id].deadline.is_none()
+    }
+    pub fn insert_directed(&mut self, id: u32, mut job: J) -> Result<(), J> {
+        let interest = job.interest();
+        if interest.external || interest.device || interest.compiling || job.deadline().is_some() {
+            return Err(job);
+        }
+        *job.registration() = interest;
+        let slot = self.slots.get_mut(&id).expect("registered task");
+        assert!(slot.job.is_none() && slot.deadline.is_none());
+        slot.job = Some(job);
+        self.index.count += 1;
+        Ok(())
+    }
     pub fn insert(&mut self, id: u32, mut job: J) -> Option<J> {
         let interest = job.interest();
         *job.registration() = interest;
         let deadline = job.deadline();
-        self.install(id, job, interest, deadline)
-    }
-    fn install(
-        &mut self,
-        id: u32,
-        job: J,
-        interest: Interest,
-        deadline: Option<J::Time>,
-    ) -> Option<J> {
-        let mut old = self.jobs.insert(id, job);
-        if let Some(previous) = &mut old {
-            self.index.withdraw(id, previous.registration());
-        }
+        let old = self.remove(&id);
+        self.slots.get_mut(&id).expect("registered task").job = Some(job);
         if let Some(at) = deadline {
-            self.index.deadlines.insert((at, id));
-            self.index.indexed.insert(id, at);
+            self.arm(id, at);
         }
+        self.index.count += 1;
         self.index.external += usize::from(interest.external);
         self.index.device += usize::from(interest.device);
         self.index.compiling += usize::from(interest.compiling);
         old
     }
     pub fn remove(&mut self, id: &u32) -> Option<J> {
-        let mut job = self.jobs.remove(id)?;
-        self.index.withdraw(*id, job.registration());
+        let slot = self.slots.get_mut(id)?;
+        let mut job = slot.job.take()?;
+        if let Some(i) = slot.deadline.take() {
+            self.disarm(i);
+        }
+        self.index.withdraw(job.registration());
         Some(job)
     }
-    /// The domain predicate must stay stable under the scheduler guard.
-    /// A sparse pause leaves unrelated nodes untouched. If fewer than one
-    /// third survive, bulk drain instead of deleting almost every time key.
-    /// Copy retained snapshots verbatim: querying a provider here could
-    /// rearm an expiry already handed to the scheduler.
-    pub fn transfer_if(&mut self, selected: impl Fn(&J) -> bool, mut receive: impl FnMut(J)) {
-        if self.jobs.is_empty() {
-            return;
-        }
-        let limit = self.jobs.len().div_ceil(3);
-        let survivors = self
-            .jobs
-            .values()
-            .filter(|job| !selected(job))
-            .take(limit)
-            .count();
-        if survivors == 0 {
-            for job in core::mem::take(self).into_values() {
-                receive(job);
-            }
-        } else if survivors < limit {
-            let old = core::mem::take(self);
-            for (id, mut job) in old.jobs {
-                if selected(&job) {
-                    receive(job);
-                } else {
-                    let interest = *job.registration();
-                    let deadline = old.index.indexed.get(&id).copied();
-                    self.install(id, job, interest, deadline);
-                }
-            }
-        } else {
-            for job in self.extract_if(selected) {
-                receive(job);
-            }
+    fn arm(&mut self, id: u32, at: J::Time) {
+        let heap = &mut self.index.deadlines;
+        let i = heap.len();
+        heap.push((at, id));
+        self.repair(i);
+    }
+    fn disarm(&mut self, i: usize) {
+        self.index.deadlines.swap_remove(i);
+        if i < self.index.deadlines.len() {
+            self.repair(i);
         }
     }
-    /// Withdraw only selected records. Stopping early leaves unvisited
-    /// entries fully registered, with no new calls to resource providers.
+    fn repair(&mut self, mut i: usize) {
+        let heap = &mut self.index.deadlines;
+        let entry = heap[i];
+        loop {
+            let next = if i > 0 && heap[(i - 1) / 2] > entry {
+                (i - 1) / 2
+            } else {
+                let left = 2 * i + 1;
+                if left >= heap.len() {
+                    break;
+                }
+                let smaller = if left + 1 < heap.len() && heap[left + 1] < heap[left] {
+                    left + 1
+                } else {
+                    left
+                };
+                if heap[smaller] >= entry {
+                    break;
+                }
+                smaller
+            };
+            heap[i] = heap[next];
+            self.slots.get_mut(&heap[i].1).unwrap().deadline = Some(i);
+            i = next;
+        }
+        heap[i] = entry;
+        self.slots.get_mut(&entry.1).unwrap().deadline = Some(i);
+    }
+    pub fn transfer_if(&mut self, selected: impl Fn(&J) -> bool, mut receive: impl FnMut(J)) {
+        if self.is_empty() {
+            return;
+        }
+        for job in self.extract_if(selected) {
+            receive(job);
+        }
+    }
+    // Real pauses may move only part of a domain. Do not re-query
+    // untouched providers, including timers whose expiry was already issued.
     fn extract_if<'a>(
         &'a mut self,
         mut take: impl FnMut(&J) -> bool + 'a,
     ) -> impl Iterator<Item = J> + 'a {
-        let index = &mut self.index;
-        self.jobs
-            .extract_if(.., move |_, job| take(job))
-            .map(move |(id, mut job)| {
-                index.withdraw(id, job.registration());
-                job
-            })
+        use core::ops::Bound::{Excluded, Unbounded};
+        let mut start = Unbounded;
+        core::iter::from_fn(move || {
+            let id = self
+                .slots
+                .range((start, Unbounded))
+                .find_map(|(&id, slot)| take(slot.job.as_ref()?).then_some(id))?;
+            start = Excluded(id);
+            self.remove(&id)
+        })
     }
     pub fn external(&self) -> bool {
         self.index.external != 0
@@ -210,58 +280,60 @@ impl<J: Wait> Parked<J> {
     pub fn next_deadline(&self) -> Option<J::Time> {
         self.index.deadlines.first().map(|&(at, _)| at)
     }
-    /// Only a change of clock projection requires visiting unrelated waiters.
     pub fn reindex_deadlines(&mut self) {
         self.index.deadlines.clear();
-        self.index.indexed.clear();
-        for (&id, job) in &self.jobs {
-            if let Some(at) = job.deadline() {
-                self.index.deadlines.insert((at, id));
-                self.index.indexed.insert(id, at);
-            }
+        for (&id, slot) in &mut self.slots {
+            slot.deadline = slot.job.as_ref().and_then(Wait::deadline).map(|at| {
+                let i = self.index.deadlines.len();
+                self.index.deadlines.push((at, id));
+                i
+            });
+        }
+        // Sorting gives a valid heap with no additional allocation.
+        self.index.deadlines.sort_unstable();
+        for (i, &(_, id)) in self.index.deadlines.iter().enumerate() {
+            self.slots.get_mut(&id).unwrap().deadline = Some(i);
         }
     }
-    /// Recheck due records only. Keep the original job in the queue: delivering
-    /// an earlier expiry can transfer its siblings to an address-space owner.
     pub fn expired(&mut self, now: J::Time) -> Vec<u32> {
         core::iter::from_fn(|| self.due_id(now, || now)).collect()
     }
-
-    /// Keep the scan bounded by the initial cutoff. A resource that just
-    /// became ready may return the time of the query itself. If its new
-    /// deadline advanced, sample time after the query before rearming it.
     pub fn pop_expired(&mut self, now: J::Time, clock: impl FnMut() -> J::Time) -> Option<J> {
         let id = self.due_id(now, clock)?;
         self.remove(&id)
     }
-
     fn due_id(&mut self, now: J::Time, mut clock: impl FnMut() -> J::Time) -> Option<u32> {
         while let Some(&(at, id)) = self.index.deadlines.first() {
             if at > now {
                 break;
             }
-            self.index.deadlines.pop_first();
-            self.index.indexed.remove(&id);
-            if let Some(current) = self.jobs[&id].deadline() {
+            self.slots.get_mut(&id).unwrap().deadline = None;
+            self.disarm(0);
+            if let Some(current) = self[&id].deadline() {
                 if current <= now || current <= clock() {
                     return Some(id);
-                } else {
-                    self.index.deadlines.insert((current, id));
-                    self.index.indexed.insert(id, current);
                 }
+                self.arm(id, current);
             }
         }
         None
     }
-    pub fn into_values(self) -> alloc::collections::btree_map::IntoValues<u32, J> {
-        self.jobs.into_values()
+    pub fn into_values(self) -> impl Iterator<Item = J> {
+        self.slots.into_values().filter_map(|slot| slot.job)
+    }
+}
+pub struct Drain<J>(alloc::collections::btree_map::IntoIter<u32, Slot<J>>);
+impl<J> Iterator for Drain<J> {
+    type Item = (u32, J);
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.find_map(|(id, slot)| Some((id, slot.job?)))
     }
 }
 impl<J: Wait> IntoIterator for Parked<J> {
     type Item = (u32, J);
-    type IntoIter = alloc::collections::btree_map::IntoIter<u32, J>;
+    type IntoIter = Drain<J>;
     fn into_iter(self) -> Self::IntoIter {
-        self.jobs.into_iter()
+        Drain(self.slots.into_iter())
     }
 }
 

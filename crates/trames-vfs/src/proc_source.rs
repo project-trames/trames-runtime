@@ -258,8 +258,10 @@ impl Vfs {
     pub(super) fn proc_directory_display(&self, directory: &ProcDirectory) -> Result<Vec<u8>> {
         let mount = self.mount_for_path(Some(&OpenMount::Shared(directory.mount.clone())));
         let path = self.location(&directory.node, &mount)?;
-        self.proc_display_path(&path)
+        self.display().proc_display_path(&path)
     }
+}
+impl PathDisplay<'_> {
     // A retained descriptor may lie outside the reader's chroot. In that
     // case render its original mount ancestry, not just the filesystem key.
     fn proc_display_path(&self, path: &ResolvedPath) -> Result<Vec<u8>> {
@@ -277,6 +279,8 @@ impl Vfs {
                 .ok_or(Errno(2))
         })
     }
+}
+impl Vfs {
     pub(super) fn bind_proc_path(&self, path: &mut ResolvedPath) -> Result<()> {
         if !self.uses_pseudo(path) {
             return Ok(());
@@ -517,20 +521,6 @@ impl ProcResources {
         self
     }
 
-    fn view(&self, lease: &linux_namespace::NamespaceProjection) -> Vfs {
-        let mut view = Vfs::empty(self.fs.clone());
-        self.paths.install(&mut view.context);
-        view.mounts = lease._mount.clone();
-        if let Some(namespace) = &view.mounts {
-            view.mount_registry.register(&namespace.0.borrow().mounts);
-        }
-        if let Some(nodes) = self.nodes.upgrade() {
-            let mut pseudo = view.pseudo.borrow_mut();
-            pseudo.nodes = nodes;
-            pseudo.enabled = true;
-        }
-        view
-    }
     pub fn observe(&self, info: &mut ProcessInfo, demand: ProcRefresh) {
         if let Some(name) = &self.name {
             info.command = name.get();
@@ -545,8 +535,11 @@ impl ProcResources {
             return;
         }
         let (mut namespaces, mut lease) = self.namespaces.project();
-        let view = self.view(&lease);
-        let paths = view.context.paths.borrow();
+        let store = self.paths.observer();
+        if let Some(namespace) = &lease._mount {
+            store.registry.register(&namespace.0.borrow().mounts);
+        }
+        let paths = store.borrow();
         namespaces.root = paths.root_mount.as_ref().map(|mount| {
             (
                 Arc::downgrade(mount),
@@ -556,8 +549,18 @@ impl ProcResources {
         Arc::get_mut(&mut lease)
             .expect("fresh namespace projection")
             ._root = paths.root_mount.clone();
+        let view = PathDisplay {
+            task: None,
+            fs: &self.fs,
+            paths: &store,
+            mounts: &lease._mount,
+            mount_registry: &store.registry,
+            nodes: self.nodes.upgrade(),
+        };
         if demand.paths() {
-            info.cwd = view.cwd().unwrap_or_else(|_| b"/".to_vec());
+            info.cwd = view
+                .cwd_name::<false>(&paths)
+                .unwrap_or_else(|_| b"/".to_vec());
             if let Some(file) = info
                 .executable_file
                 .as_ref()
@@ -574,7 +577,7 @@ impl ProcResources {
     }
 }
 
-impl Vfs {
+impl PathDisplay<'_> {
     pub(super) fn source_fd_snapshot(&self, files: &SharedFiles) -> Vec<FdInfo> {
         files
             .proc_descriptions()
@@ -604,7 +607,21 @@ impl Vfs {
             .or_else(|| o.mount.clone());
         let node = o.node.clone().or_else(|| {
             if matches!(o.kind, FdKind::Terminal) {
-                self.node(b"/dev/pts/0").ok()
+                if let Some(task) = self.task {
+                    task.node(b"/dev/pts/0").ok()
+                } else {
+                    self.nodes
+                        .as_ref()
+                        .and_then(|nodes| {
+                            nodes
+                                .borrow()
+                                .entries
+                                .iter()
+                                .find(|((_, name), _)| name == b"/dev/pts/0")
+                                .map(|(_, node)| node.clone())
+                        })
+                        .or_else(|| self.fs.borrow().paths.cached(b"/dev/pts/0"))
+                }
             } else {
                 None
             }

@@ -81,7 +81,7 @@ impl<C: Cpu> Kernel<C> {
             &p.signals.io,
             &trames_shared::IoSignal::new(pid, Arc::downgrade(&self.byte_target)),
         );
-        p.state = State::Signal(wait);
+        p.state = State::Waiting(crate::run_queue::WaitState::Signal(wait));
         Ok(None)
     }
     #[cfg(all(test, trames_interpreter_conformance))]

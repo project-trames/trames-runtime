@@ -54,11 +54,15 @@ impl Turn {
     }
 }
 
-pub(super) fn blocked(mut pending: PendingIo, binding: IoSubscription) -> IoAttempt {
+pub(super) fn blocked(
+    source: &DirectSyscalls,
+    mut pending: Parked,
+    binding: IoSubscription,
+) -> IoAttempt {
     pending._subscriptions.clear();
     pending._subscriptions.push(binding);
     pending.resource_deadline = None;
-    IoAttempt::Blocked(pending)
+    source.park(pending)
 }
 
 #[derive(Default)]
@@ -111,7 +115,11 @@ mod tests {
                 let binding = turn
                     .enter(&signal, || panic!("entered busy endpoint"))
                     .unwrap_err();
-                let pending = blocked(direct.socket_pending(call, signal.clone(), &wake), binding);
+                let pending = blocked(
+                    &direct,
+                    direct.socket_pending(call, signal.clone(), &wake),
+                    binding,
+                );
                 let ring = || {
                     let mut wait = None;
                     assert_eq!(
@@ -135,7 +143,7 @@ mod tests {
         assert!(signal.ready() && early.0.ready() && resumed.ready() && late.ready());
         vfs.close(fd).unwrap();
         assert_eq!(vfs.socket(2, 2, 0).unwrap(), fd);
-        let turn = pending.retained_socket.unwrap().turn().unwrap();
+        let turn = pending.retained_socket.as_ref().unwrap().turn().unwrap();
         assert!(Arc::ptr_eq(&socket, &turn.socket));
         assert!(turn.enter(&signal, || ()).is_ok());
     }

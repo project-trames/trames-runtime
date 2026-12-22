@@ -1866,8 +1866,11 @@ impl Vfs {
         Ok(())
     }
     pub fn capacity(&self) -> StorageCapacity {
+        Self::capacity_for(&self.fs)
+    }
+    pub(super) fn capacity_for(filesystem: &FsHandle) -> StorageCapacity {
         let (mut capacity, disk) = {
-            let fs = self.fs.borrow();
+            let fs = filesystem.borrow();
             (Self::filesystem_capacity(&fs), fs.disk.clone())
         };
         // Query outside the namespace borrow. An explicit deployment
@@ -1939,9 +1942,6 @@ impl Vfs {
             return Err(Errno(28));
         }
         Ok(())
-    }
-    pub(super) fn empty_data(&self) -> Result<FileData> {
-        Self::filesystem_empty_data(&mut self.fs.borrow_mut())
     }
     pub(super) fn ram_file(quota: &Arc<file_accounting::FileQuota>) -> Result<FileData> {
         if quota.tmpfs {
@@ -2065,8 +2065,19 @@ impl Vfs {
             ))?;
             return Ok(());
         }
-        let descriptor = self.descriptor(fd)?;
-        let open = descriptor.open.borrow();
+        self.file_access()
+            .sync_range(&self.descriptor(fd)?.open, offset, length, flags)
+    }
+}
+impl DataAccess<'_> {
+    pub(super) fn sync_range(
+        &self,
+        file: &OpenHandle,
+        offset: u64,
+        length: u64,
+        flags: u32,
+    ) -> Result<()> {
+        let open = file.borrow();
         if open.flags.get() & O_PATH != 0 {
             return Err(Errno(9));
         }
@@ -2096,6 +2107,8 @@ impl Vfs {
         }
         Ok(())
     }
+}
+impl Vfs {
     pub fn sync_filesystem_fd(&self, fd: u32) -> Result<()> {
         if self.query.is_none() {
             let file = self.shared_files().lookup(fd).ok_or(Errno(9))??;
@@ -2125,14 +2138,18 @@ impl Vfs {
             ))?;
             return Ok(());
         }
-        self.sync_description(&self.descriptor(fd)?, data_only)
+        self.sync_description(&self.descriptor(fd)?.open, data_only)
     }
     pub(super) fn host_file_work(&self, work: FileWork) -> Result<FileValue> {
-        let mut control = self.host_files_context();
-        host_sync::Wait::default().file(&mut control, work.run())
+        host_sync::Wait::default().file_data(self, work.run())
     }
-    pub(super) fn sync_description(&self, descriptor: &Descriptor, data_only: bool) -> Result<()> {
-        let o = descriptor.open.borrow();
+    pub(super) fn sync_description(&self, file: &OpenHandle, data_only: bool) -> Result<()> {
+        self.file_access().sync_description(file, data_only)
+    }
+}
+impl DataAccess<'_> {
+    pub(super) fn sync_description(&self, file: &OpenHandle, data_only: bool) -> Result<()> {
+        let o = file.borrow();
         #[cfg(all(feature = "hostfs", unix))]
         if let Some(file) = &o.host_file {
             return if data_only {
@@ -2151,7 +2168,7 @@ impl Vfs {
         }
         let linked = n.links != 0;
         let regular = matches!(n.content, Content::File(_));
-        let filesystem = o.mount.as_ref().map_or(&self.fs, |mount| &mount.fs).clone();
+        let filesystem = o.mount.as_ref().map_or(self.fs, |mount| &mount.fs).clone();
         drop(n);
         drop(o);
         if linked {
@@ -2163,6 +2180,8 @@ impl Vfs {
         }
         Ok(())
     }
+}
+impl Vfs {
     /// Startup imports into /dev/shm belong to the session tmpfs. Keep raw
     /// archive imports on private storage, including directories hidden at boot.
     pub fn import_session_reader(
@@ -2191,8 +2210,10 @@ impl Vfs {
                         relative.push(b'/');
                         relative.extend_from_slice(part);
                     }
-                    return Vfs::empty(mount.fs.clone())
-                        .import_reader(&relative, reader, executable);
+                    let work = self
+                        .host_import(&relative, reader, false, executable)
+                        .on_mount(mount.clone());
+                    return Self::finish_import(work);
                 }
             }
         }
@@ -2217,6 +2238,9 @@ impl Vfs {
     ) -> Result<u64> {
         let mut work = self.host_import(path, reader, replace, executable);
         work.expect_length(length);
+        Self::finish_import(work)
+    }
+    fn finish_import(mut work: HostImport<impl Read>) -> Result<u64> {
         let mut wait = host_sync::Wait::default();
         loop {
             if let Some(result) = work.run()? {
@@ -2229,7 +2253,7 @@ impl Vfs {
     pub(super) fn stage_import(&self, reader: &mut impl Read) -> Result<(FileData, u64)> {
         let mut stage = crate::import_work::StagedImport::new(reader);
         let mut wait = host_sync::Wait::default();
-        while !stage.run(self, &|| false)? {
+        while !stage.run(&self.fs, &|| false)? {
             wait.page(stage.wait().expect("original import staging wait"))?;
         }
         Ok((stage.file(), stage.bytes()))

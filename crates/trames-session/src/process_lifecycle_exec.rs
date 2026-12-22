@@ -277,7 +277,7 @@ impl<C: Cpu> Lifecycle<C> {
                         wait.retire();
                     }
                     report.exit_groups.append(&mut done.exit_groups);
-                    report.workers.merge(done.take_stats());
+                    report.workers.merge(core::mem::take(&mut done.stats));
                 }
                 let t = &mut *original.write();
                 p.cpu_time += t.cpu_time.max(t.signals.io.proc_view.elapsed());
@@ -321,7 +321,9 @@ impl<C: Cpu> Lifecycle<C> {
                 let resources = old_memory.close_resources();
                 if !resources.is_empty() {
                     let completion = Arc::new(trames_kernel::completion::Completion::default());
-                    p.state = State::Completion(completion.clone());
+                    p.state = State::Waiting(crate::run_queue::WaitState::Completion(
+                        crate::run_queue::CompletionWait::new(completion.clone()),
+                    ));
                     self.layouts.close_mappings_notify(
                         resources,
                         0,

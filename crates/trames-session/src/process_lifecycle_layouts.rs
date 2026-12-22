@@ -666,7 +666,7 @@ mod tests {
                     .map_backed(0x10000, pages, true, Permissions::RW, false)
                     .unwrap();
                 exclusive = file.layout().unwrap().write().try_enter().ok().unwrap();
-                child.state = State::Suspend(0);
+                child.suspend_for_test();
                 family = child.family.clone();
                 group = child.signals.io.lifecycle().clone();
             }

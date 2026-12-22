@@ -84,7 +84,9 @@ impl<C: Cpu> Kernel<C> {
         );
         if let Err(InputError::Page(fault)) = result {
             p.entry.outcome = Some(SliceOutcome::Syscall { instructions: 0 });
-            p.state = State::Page(crate::run_queue::PageWait::new(fault.wait));
+            p.state = State::Waiting(crate::run_queue::WaitState::page(
+                crate::run_queue::PageWait::new(fault.wait),
+            ));
             return Ok(None);
         }
         p.entry.import = None;
@@ -366,18 +368,23 @@ impl<C: Cpu> Kernel<C> {
             let slot = job.stats.worker;
             // Only CPU/stat custody returns here. The original job retains its
             // background ring/resource state if image preparation fails.
-            let mut done = core::mem::take(&mut job.stats).finish(
+            let done = crate::workers::Done {
+                task: job.work.task.clone(),
                 pid,
-                job.work.cpu.take(),
-                crate::entry::Entry {
+                cpu: job.work.cpu.take(),
+                stats: core::mem::take(&mut job.stats),
+                entry: crate::entry::Entry {
                     outcome: Some(outcome),
                     ..core::mem::take(&mut job.entry)
                 },
-                None,
-                crate::run_queue::Io::Idle,
-                None,
-            );
-            done.task = job.work.task.clone();
+                trace: Default::default(),
+                waiting: None,
+                io: crate::run_queue::Io::Idle,
+                gpu_pending: None,
+                thread_exit: None,
+                fatal_fault: None,
+                exit_groups: Vec::new(),
+            };
             self.adopt_worker_return(done, false);
             let mut p = self.processes.checkout(&pid).expect("exec task");
             let old_vm = p.vm_id;
@@ -575,7 +582,7 @@ mod tests {
                 SliceOutcome::Syscall { instructions: 0 },
             );
             assert!(matches!(
-                step.parked,
+                job.waiting.take(),
                 Some(crate::run_queue::WaitState::Page(..))
             ));
             assert!(!step.scoped && step.syscalls == 0 && job.entry.decision.is_some());
@@ -584,7 +591,7 @@ mod tests {
             let exit = job.entry.outcome.take().unwrap();
             let step =
                 crate::syscall_dispatch::execute(&mut job, &mut memory, Some(&epoch), 0, exit);
-            assert!(step.scoped && step.parked.is_none());
+            assert!(step.scoped && job.waiting.is_none());
             memory.unmap(0x2000, PAGE_SIZE).unwrap();
             let inputs = Input::take(&mut job.entry, &mut memory, number, args, 0).unwrap();
             assert_eq!(inputs.path, b"/image");
@@ -1186,21 +1193,22 @@ mod tests {
                     // Model a completion accepted by the outside driver before
                     // rekey. Production source completion now consumes its own
                     // returned CPU without an owner Retired notification.
-                    let late = (mode == 5).then(|| {
-                        let mut done = crate::run_queue::Stats::default().finish(
-                            1,
-                            trames_cpu::Cpu::default().into(),
-                            crate::entry::Entry {
-                                outcome: Some(SliceOutcome::Syscall { instructions: 0 }),
-                                ..Default::default()
-                            },
-                            None,
-                            crate::run_queue::Io::Idle,
-                            None,
-                        );
-                        done.task = Some(original.clone());
-                        done.thread_exit = Some(0);
-                        done
+                    let late = (mode == 5).then(|| crate::workers::Done {
+                        task: Some(original.clone()),
+                        pid: 1,
+                        cpu: trames_cpu::Cpu::default().into(),
+                        stats: Default::default(),
+                        entry: crate::entry::Entry {
+                            outcome: Some(SliceOutcome::Syscall { instructions: 0 }),
+                            ..Default::default()
+                        },
+                        trace: Default::default(),
+                        waiting: None,
+                        io: crate::run_queue::Io::Idle,
+                        gpu_pending: None,
+                        thread_exit: Some(0),
+                        fatal_fault: None,
+                        exit_groups: Vec::new(),
                     });
                     let deadline = Instant::now() + Duration::from_secs(5);
                     loop {

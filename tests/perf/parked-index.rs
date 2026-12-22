@@ -115,6 +115,7 @@ fn main() {
         assert_eq!(SIZE.load(Relaxed), baseline);
         let count = COUNT.load(Relaxed);
         for (id, j) in data.drain(..) {
+            queue.register(id);
             assert!(queue.insert(id, j).is_none());
         }
         let bytes2 = SIZE.load(Relaxed) - baseline;
@@ -158,6 +159,7 @@ fn capture<const LOOKUP: bool>() {
                         .entry(key)
                         .or_insert_with(|| Arc::new(AtomicBool::new(selected)))
                         .clone();
+                    queue.register(id);
                     queue.insert(
                         id,
                         Box::new(Job {
@@ -192,6 +194,7 @@ fn capture<const LOOKUP: bool>() {
                         if take {
                             held.push(job);
                         } else {
+                            queue.register(id);
                             queue.insert(id, job);
                         }
                     }

@@ -325,6 +325,60 @@ impl ExecutionState for Space {
             1
         })
     }
+    fn atomic_current(
+        &self,
+        task: &HardwareFault<'_>,
+        address: u64,
+        len: usize,
+        operation: trames_memory::AtomicOp,
+    ) -> Result<Option<u128>, MemoryError> {
+        // AArch64 exclusive instructions have no unprivileged LDTR form.
+        // Use the pinned RAM of the real leaf on both boards. The table
+        // loan serializes replacement and dirty harvest, not user writes.
+        if !matches!(len, 1 | 2 | 4 | 8 | 16)
+            || !address.is_multiple_of(len as u64)
+            || address >= arch::USER_END
+        {
+            return Err(MemoryError::InvalidRange);
+        }
+        if (len == 16 && cfg!(target_arch = "x86_64"))
+            || !self.users.current(session::trames_guest_cpu())
+        {
+            return Ok(None);
+        }
+        // A COW split must never encounter a reader of the outgoing leaf.
+        let root = task.mm().read_root().map_err(|wait| wait.fault(address))?;
+        let attempt = || -> Result<_, MemoryError> {
+            let tables = self.tables.read_or_wait().map_err(busy(address))?;
+            let level = Table::root(&tables.as_ref().expect("active root").root).walk(address);
+            if level.shift != 12 {
+                return Ok(None);
+            }
+            let entry = level.slot(address);
+            let leaf = entry.load(Relaxed);
+            if !arch::user_read_write(leaf) {
+                return Ok(None);
+            }
+            let pa = arch::descriptor_pa(leaf, 12);
+            let offset = session::ram::offset(pa).expect("pinned RAM page");
+            let ptr = (crate::DIRECT + offset + (address & 4095)) as *mut u8;
+            // SAFETY: the aligned operand fits within this writable leaf.
+            // No pointer outlives the table read or enters a continuation.
+            let (old, written) = unsafe { operation.on_pinned_ram(ptr, len) };
+            if written {
+                arch::dirty_alias(entry);
+            }
+            Ok(Some(old))
+        };
+        if let Some(value) = attempt()? {
+            return Ok(Some(value));
+        }
+        self.install_fault(&root, task, address, Access::Write)?;
+        attempt()?.map(Some).ok_or(MemoryError::Permission {
+            address,
+            access: Access::Read,
+        })
+    }
     fn concurrent_mappings(&self) -> bool {
         true
     }

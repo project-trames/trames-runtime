@@ -63,7 +63,7 @@ fn source_handler_translates_retained_sender_after_its_task_is_gone() {
     let mut sender = init.clone();
     sender.activate_child_pid(200).unwrap();
     let signals = trames_kernel::signal::Signals::default();
-    signals.publish_policy(init.pid_namespace(), true);
+    signals.bind_policy(init.pid_namespace());
     signals
         .io
         .inbox
@@ -158,7 +158,7 @@ fn cohort_blocked_recvmsg_checkpoint_restores_original_arguments() {
         0,
         None,
     );
-    job.io = crate::run_queue::Io::Retry(crate::run_queue::IoCall {
+    job.io = crate::run_queue::Io::detached(crate::run_queue::IoCall {
         number: 212,
         args,
         ..Default::default()
@@ -178,7 +178,7 @@ fn cohort_blocked_recvmsg_checkpoint_restores_original_arguments() {
     ));
     assert_eq!(core::array::from_fn::<_, 6, _>(|i| done.cpu.x(i)), args);
     assert_eq!((done.cpu.x(8), done.cpu.pc), (212, 0x1004));
-    assert_eq!(done.instructions, 0);
+    assert_eq!(done.stats.instructions, 0);
     memory.publish_joined().unwrap();
     let received = vfs
         .local_socket(receiver)
@@ -278,17 +278,14 @@ fn syscall_snapshot() -> crate::worker_syscalls::Snapshot {
         limits: None,
         timers: None,
 
-        saved_wait_mask: Default::default(),
+        restore_on_return: Default::default(),
         io_signals: Default::default(),
         io_routes: Default::default(),
         io_wake: None,
         futex: Default::default(),
         seccomp: Default::default(),
         task_ids: trames_kernel::identity::TaskIds { tgid: 21, tid: 22 },
-        parent_id: 12,
-        credential_ids: [1000, 1001, 2000, 2001],
         started: Instant::now(),
-        processor: 1,
         cpus: 4,
         profile: true,
 
@@ -463,10 +460,10 @@ fn child_waits_and_signal_restarts_share_one_slot_without_owner_requests() {
                 0
             }
         );
-        assert_eq!(caller.serviced_syscalls, 0);
+        assert_eq!(caller.stats.serviced_syscalls, 0);
         assert_eq!(child.reaped(), !caught || restart);
         assert!(
-            done.iter().find(|d| d.pid == 2).unwrap().instructions > 0,
+            done.iter().find(|d| d.pid == 2).unwrap().stats.instructions > 0,
             "peer uses the released slot"
         );
         memory.publish_joined().unwrap();
@@ -536,8 +533,8 @@ fn caught_io_signal_and_sigreturn_complete_on_the_source_worker() {
     ));
     let done = epoch.drain().pop().unwrap();
     assert_eq!(done.cpu.x(19), 77);
-    assert_eq!(done.syscalls, 1, "sigreturn must retire on worker");
-    assert_eq!(done.serviced_syscalls, 0);
+    assert_eq!(done.stats.syscalls, 1, "sigreturn must retire on worker");
+    assert_eq!(done.stats.serviced_syscalls, 0);
     assert_eq!(signal_task.context.lock().unwrap().frames, 0);
     memory.publish_joined().unwrap();
     assert_eq!(u64::from_le_bytes(memory.read_array(0x2000).unwrap()), 29);
@@ -553,14 +550,17 @@ fn source_thread_exit_releases_resources_and_notifies_children_without_stopping_
             let mut caller = work(30, &[0xd2800ba8, 0xd4000001], 23, control.clone());
             let mut snapshot = syscall_snapshot();
             let signals = trames_kernel::signal::Signals::default();
-            signals.publish_policy(&trames_vfs::PidNamespace::default(), false);
+            let mut credentials = trames_vfs::Credentials::default();
+            credentials.caps.effective &= !(1 << trames_vfs::capabilities::KILL);
+            signals.io.credentials().publish(&credentials);
+            signals.bind_policy(&trames_vfs::PidNamespace::default());
             let visible = signals.presence.visibility();
             snapshot.io_signals = signals.io.clone();
             let survivor = Arc::new(trames_kernel::signal::IoTask::default());
             snapshot.io_signals.share_process(&survivor);
             let directory = &snapshot.io_routes.directory;
-            directory.publish(&survivor, 10, 10, 10, 0, 0);
-            directory.publish(&snapshot.io_signals, 30, 10, 10, 0, 0);
+            directory.publish_task(&survivor, 10, 10, 10);
+            directory.publish_task(&snapshot.io_signals, 30, 10, 10);
             directory.parents.publish(&survivor, 10, &Arc::default());
             directory
                 .parents
@@ -656,7 +656,7 @@ fn source_thread_exit_releases_resources_and_notifies_children_without_stopping_
             vfs.collect_retired_descriptors();
             original.finish_exit(30);
             assert_eq!(completed.thread_exit, Some(23 << 8));
-            assert_eq!(completed.serviced_syscalls, 0);
+            assert_eq!(completed.stats.serviced_syscalls, 0);
             assert!(
                 native.upgrade().is_some(),
                 "the real mm peer still owns its devices"
@@ -735,8 +735,8 @@ fn thread_exit_address_registration_uses_original_task_state_without_owner_reque
         let result = epoch.drain().pop().unwrap();
         assert_eq!(result.cpu.x(8), 93);
         assert_eq!(result.cpu.x(19), 22);
-        assert_eq!(result.syscalls, 1);
-        assert_eq!(result.serviced_syscalls, 0);
+        assert_eq!(result.stats.syscalls, 1);
+        assert_eq!(result.stats.serviced_syscalls, 0);
         assert_eq!(addresses.clear_tid(), 0x9000);
         assert_eq!(linux.clear_tid_address(), 0x9000);
     }
@@ -764,9 +764,9 @@ fn cgroup_freeze_thaw_and_completed_events_use_existing_executor_slots() {
         let parent = Signals::default();
         let child = Signals::default();
         for (task, pid) in [(&parent, 1), (&child, 2)] {
-            task.publish_policy(&Default::default(), true);
+            task.bind_policy(&Default::default());
             task.begin_io();
-            directory.publish(&task.io, pid, pid, pid, 0, 0);
+            directory.publish_task(&task.io, pid, pid, pid);
             task.io.bind_cgroup(v.cgroup_task(pid).unwrap());
         }
         let mut memory = Memory::default();
@@ -867,7 +867,7 @@ fn cgroup_freeze_thaw_and_completed_events_use_existing_executor_slots() {
             (93, 0),
             "target executed after completed freeze, or thaw failed"
         );
-        assert!(results.iter().all(|d| d.serviced_syscalls == 0));
+        assert!(results.iter().all(|d| d.stats.serviced_syscalls == 0));
         assert!(!child.io.cgroup().unwrap().frozen());
         drop(results);
         memory.publish_joined().unwrap();
@@ -904,10 +904,10 @@ fn thread_group_stop_wait_continue_runs_on_one_slot_without_owner_requests() {
             (&child, 42, 42),
             (&sibling, 43, 42),
         ] {
-            task.publish_policy(&Default::default(), true);
+            task.bind_policy(&Default::default());
             task.begin_io();
             task.io.set_session(SHELL_PID);
-            directory.publish(&task.io, pid, tgid, tgid, 0, 0);
+            directory.publish_task(&task.io, pid, tgid, tgid);
         }
         let children = Arc::new(Children::default());
         let event = Arc::new(Child::default());
@@ -1009,10 +1009,10 @@ fn thread_group_stop_wait_continue_runs_on_one_slot_without_owner_requests() {
             ));
         }
         let results = epoch.drain();
-        assert!(results.iter().all(|d| d.serviced_syscalls == 0));
+        assert!(results.iter().all(|d| d.stats.serviced_syscalls == 0));
         let sender = results.iter().find(|d| d.pid == SHELL_PID).unwrap();
         assert_eq!(
-            sender.syscalls,
+            sender.stats.syscalls,
             16,
             "slots={slots} pending={:x}/{:x} mask={:x}/{:x} stopped={} next={:?}",
             child.io.pending_bits(),
@@ -1052,14 +1052,14 @@ fn guest_signal_send_wakes_all_signal_wait_apis_on_the_only_worker_slot() {
         };
         receiver.actions.set_handler(10, 0x1200);
         receiver.begin_io();
-        receiver.publish_policy(&Default::default(), true);
+        receiver.bind_policy(&Default::default());
         let sender = trames_kernel::signal::Signals {
             io_directory: directory.clone(),
             ..Default::default()
         };
-        sender.publish_policy(&Default::default(), true);
-        directory.publish(&receiver.io, 1, 1, 1, 0, 0);
-        directory.publish(&sender.io, 2, 2, 1, 0, 0);
+        sender.bind_policy(&Default::default());
+        directory.publish_task(&receiver.io, 1, 1, 1);
+        directory.publish_task(&sender.io, 2, 2, 1);
         let mut v = trames_vfs::Vfs::default();
         v.bind_signal_reader(receiver.reader(&Default::default()));
         let fd = v.signalfd(-1, 1 << 9, 0).unwrap();
@@ -1171,8 +1171,8 @@ fn guest_signal_send_wakes_all_signal_wait_apis_on_the_only_worker_slot() {
             _ => 1,
         };
         assert_eq!(done.cpu.x(19), expected, "wait {number}");
-        assert_eq!(done.syscalls, if number == 133 { 2 } else { 1 });
-        assert!(results.iter().all(|d| d.serviced_syscalls == 0));
+        assert_eq!(done.stats.syscalls, if number == 133 { 2 } else { 1 });
+        assert!(results.iter().all(|d| d.stats.serviced_syscalls == 0));
         assert_eq!(receiver.io.mask(), 1 << 9);
         drop(results);
         memory.publish_joined().unwrap();
@@ -1247,7 +1247,7 @@ fn posix_timer_api_expiry_and_signal_return_use_the_only_worker_slot() {
     snapshot
         .io_routes
         .directory
-        .publish(&snapshot.io_signals, 1, 1, 1, 0, 0);
+        .publish_task(&snapshot.io_signals, 1, 1, 1);
     snapshot.actions.set(
         10,
         trames_kernel::signal::Action {
@@ -1298,8 +1298,8 @@ fn posix_timer_api_expiry_and_signal_return_use_the_only_worker_slot() {
         ),
         (0, 0, 0u64.wrapping_sub(4), 0)
     );
-    assert_eq!(done.serviced_syscalls, 0);
-    assert_eq!(done.syscalls, 5);
+    assert_eq!(done.stats.serviced_syscalls, 0);
+    assert_eq!(done.stats.syscalls, 5);
     assert!(timers.next_deadline().is_none());
     assert_eq!(task.context.lock().unwrap().frames, 0);
     memory.publish_joined().unwrap();
@@ -1397,8 +1397,8 @@ fn masked_event_wait_signal_and_sigreturn_need_no_owner_service() {
         );
         let done = epoch.drain().pop().unwrap();
         assert_eq!(done.cpu.x(19), 0u64.wrapping_sub(4));
-        assert_eq!(done.syscalls, 2, "interrupted wait plus sigreturn");
-        assert_eq!(done.serviced_syscalls, 0);
+        assert_eq!(done.stats.syscalls, 2, "interrupted wait plus sigreturn");
+        assert_eq!(done.stats.serviced_syscalls, 0);
         let state = *task.context.lock().unwrap();
         assert_eq!(state.mask, 1 << 9);
         assert_eq!(state.wait_mask, None);
@@ -1464,11 +1464,11 @@ fn host_console_releases_only_slot_and_retains_original_output_across_stop_and_f
         let mut done = epoch.drain();
         let source = done.remove(done.iter().position(|d| d.pid == 1).unwrap());
         assert_eq!(
-            done[0].instructions, 1,
+            done[0].stats.instructions, 1,
             "the only CPU executes its peer while native bytes are queued"
         );
         assert_eq!(
-            source.syscalls,
+            source.stats.syscalls,
             0,
             "x0={} outcome={:?} queued={} bytes={:?}",
             source.cpu.x(0),
@@ -1476,7 +1476,7 @@ fn host_console_releases_only_slot_and_retains_original_output_across_stop_and_f
             disk.0.lock().unwrap().is_some(),
             bytes
         );
-        assert_eq!(source.serviced_syscalls, 0);
+        assert_eq!(source.stats.serviced_syscalls, 0);
         assert!(
             bytes.is_empty(),
             "native write must not execute on the CPU worker"
@@ -1615,11 +1615,11 @@ fn aio_releases_the_only_slot_and_retains_its_batch_across_cohort_handoff() {
     let mut results = epoch.drain();
     let source = results.remove(results.iter().position(|d| d.pid == 1).unwrap());
     assert_eq!(
-        results[0].instructions, 1,
+        results[0].stats.instructions, 1,
         "peer must use the only slot while disk is pending"
     );
     assert!(source.io.retry().unwrap().held.aio.is_some());
-    assert_eq!(source.serviced_syscalls, 0);
+    assert_eq!(source.stats.serviced_syscalls, 0);
     memory.publish_joined().unwrap();
     let (work, result) = disk.0.lock().unwrap().take().unwrap();
     result.complete(work.run());
@@ -1641,7 +1641,7 @@ fn aio_releases_the_only_slot_and_retains_its_batch_across_cohort_handoff() {
         audio: None,
     };
     let mut job = crate::run_queue::Job::new(work, 1, 0, None);
-    job.io = crate::run_queue::Io::Retry(source.io.into_retry().unwrap());
+    job.io = crate::run_queue::Io::detached(source.io.into_retry().unwrap());
     epoch.add(job);
     pool.launch(0, epoch.clone()).unwrap();
     assert!(matches!(
@@ -1650,8 +1650,8 @@ fn aio_releases_the_only_slot_and_retains_its_batch_across_cohort_handoff() {
     ));
     let done = epoch.drain().pop().unwrap();
     assert_eq!(done.cpu.x(19), 1);
-    assert_eq!(done.syscalls, 1);
-    assert_eq!(done.serviced_syscalls, 0);
+    assert_eq!(done.stats.syscalls, 1);
+    assert_eq!(done.stats.serviced_syscalls, 0);
     memory.publish_joined().unwrap();
     assert_eq!(memory.read_array::<7>(0x3000).unwrap(), *b"payload");
 }
@@ -1808,12 +1808,12 @@ fn faulting_wait(number: u64) {
     let mut results = epoch.drain();
     let source = results.remove(results.iter().position(|d| d.pid == 1).unwrap());
     assert_eq!(
-        results[0].instructions, 1,
+        results[0].stats.instructions, 1,
         "peer must use the sole slot during the page wait"
     );
     assert!(source.entry.import.is_some());
     assert!(source.entry.decision.is_some());
-    assert_eq!(source.syscalls, 0);
+    assert_eq!(source.stats.syscalls, 0);
     assert_eq!(table.wake((0, 7, 0x3000), 1, 1), 0);
     memory.publish_joined().unwrap();
     // Re-reading the accepted prefix would redirect the vector or
@@ -1906,7 +1906,7 @@ fn faulting_wait(number: u64) {
     let results = epoch.drain();
     let source = results.iter().find(|d| d.pid == 1).unwrap();
     assert_eq!(source.cpu.x(19), 0);
-    assert_eq!(source.syscalls, 1);
+    assert_eq!(source.stats.syscalls, 1);
     assert!(source.entry.import.is_none());
     memory.publish_joined().unwrap();
 }
@@ -1931,7 +1931,14 @@ fn accepted_syscall_completes_without_another_userspace_credit() {
     ));
     let done = epoch.drain().pop().unwrap();
     assert_eq!((done.cpu.x(0), done.cpu.pc), (21, 0x1000));
-    assert_eq!((done.syscalls, done.instructions, done.chunks), (1, 0, 0));
+    assert_eq!(
+        (
+            done.stats.syscalls,
+            done.stats.instructions,
+            done.stats.chunks
+        ),
+        (1, 0, 0)
+    );
     assert!(done.entry.decision.is_none());
 }
 
@@ -1972,10 +1979,9 @@ fn restart_sleep_keeps_the_deadline_across_maintenance_and_close() {
     let mut task = Job::new(item, 1, 0, None);
     task.entry = done.entry;
     let outcome = task.entry.outcome.take().unwrap();
-    let step =
-        crate::syscall_dispatch::execute(&mut task, &mut Memory::default(), None, 0, outcome);
+    crate::syscall_dispatch::execute(&mut task, &mut Memory::default(), None, 0, outcome);
     assert!(
-        matches!(step.parked, Some(WaitState::Sleep { deadline: d, remaining: 0x2140 }) if d == deadline)
+        matches!(task.waiting, Some(WaitState::Sleep { deadline: d, remaining: 0x2140 }) if d == deadline)
     );
     assert!(task.entry.restart.is_none() && task.entry.decision.is_none());
 }
@@ -2002,9 +2008,9 @@ fn accepted_syscall_and_fault_are_dispatched_without_executing_past_them() {
     assert_eq!(
         (
             done.cpu.x(19),
-            done.syscalls,
-            done.instructions,
-            done.chunks
+            done.stats.syscalls,
+            done.stats.instructions,
+            done.stats.chunks
         ),
         (21, 1, 3, 1)
     );
@@ -2027,7 +2033,7 @@ fn accepted_syscall_and_fault_are_dispatched_without_executing_past_them() {
     ));
     let done = epoch.drain().pop().unwrap();
     assert_eq!(
-        (done.cpu.pc, done.instructions, done.chunks),
+        (done.cpu.pc, done.stats.instructions, done.stats.chunks),
         (0x1000, 0, 0)
     );
     assert!(
@@ -2061,10 +2067,10 @@ fn accepted_native_exit_enters_its_body_once_on_the_worker() {
     let done = epoch.drain().pop().unwrap();
     assert_eq!(
         (
-            done.native.calls,
-            done.native.worker_calls,
-            done.instructions,
-            done.chunks
+            done.stats.native.calls,
+            done.stats.native.worker_calls,
+            done.stats.instructions,
+            done.stats.chunks
         ),
         (1, 1, 3, 1)
     );
@@ -2159,7 +2165,7 @@ fn shared_futex_alias_requeue_and_wake_release_one_slot_with_exact_svc_retiremen
     let mut results = epoch.drain();
     results.sort_by_key(|r| r.pid);
     assert_eq!(results.len(), 2);
-    assert_eq!((results[0].waits, results[0].resumes), (1, 1));
+    assert_eq!((results[0].stats.waits, results[0].stats.resumes), (1, 1));
     assert_eq!(
         (results[1].cpu.x(19), results[1].cpu.x(20)),
         (1, 1),
@@ -2170,7 +2176,10 @@ fn shared_futex_alias_requeue_and_wake_release_one_slot_with_exact_svc_retiremen
         results[1].entry.outcome
     );
     assert_eq!(
-        (results[1].futex_requeues, results[1].futex_wakes),
+        (
+            results[1].stats.futex_requeues,
+            results[1].stats.futex_wakes
+        ),
         (1, 1),
         "wake pc={:#x} x0={} x8={} outcome={:?}",
         results[1].cpu.pc,
@@ -2178,11 +2187,14 @@ fn shared_futex_alias_requeue_and_wake_release_one_slot_with_exact_svc_retiremen
         results[1].cpu.x(8),
         results[1].entry.outcome
     );
-    assert_eq!(results.iter().map(|r| r.instructions).sum::<u64>(), 13);
+    assert_eq!(
+        results.iter().map(|r| r.stats.instructions).sum::<u64>(),
+        13
+    );
     assert_eq!(control.budget.available(), 987);
     assert!(results
         .iter()
-        .all(|r| r.serviced_syscalls == 0 && r.waiting.is_none()));
+        .all(|r| r.stats.serviced_syscalls == 0 && r.waiting.is_none()));
 }
 
 #[test]
@@ -2211,12 +2223,15 @@ fn uncontended_sched_yield_keeps_one_assignment_per_execution_slot() {
             let mut snapshot = syscall_snapshot();
             let signals = trames_kernel::signal::Signals::default();
             signals.io.scheduling.set_affinity(1 << slot);
-            signals.publish_policy(&trames_vfs::PidNamespace::default(), false);
+            let mut credentials = trames_vfs::Credentials::default();
+            credentials.caps.effective &= !(1 << trames_vfs::capabilities::KILL);
+            signals.io.credentials().publish(&credentials);
+            signals.bind_policy(&trames_vfs::PidNamespace::default());
             snapshot.io_signals = signals.io.clone();
             snapshot
                 .io_routes
                 .directory
-                .publish(&snapshot.io_signals, pid, pid, pid, 0, 0);
+                .publish_task(&snapshot.io_signals, pid, pid, pid);
             let vfs = trames_vfs::Vfs::default();
             snapshot.exit_files = Some(vfs.file_table_owner());
             caller.syscalls = Some(snapshot);
@@ -2235,11 +2250,11 @@ fn uncontended_sched_yield_keeps_one_assignment_per_execution_slot() {
         let results = epoch.drain();
         assert_eq!(results.len(), slots);
         for done in results {
-            assert_eq!(done.thread_exit, Some(0), "slots={slots} pid={} worker={} pc={:#x} x19={} calls={} assignments={} outcome={:?}", done.pid, done.worker, done.cpu.pc, done.cpu.x(19), done.syscalls, done.assignments, done.entry.outcome);
-            assert_eq!(done.syscalls, 257);
-            assert_eq!(done.assignments, 1, "pid {} left its slot", done.pid);
-            assert_eq!(done.yields, 0, "no eligible guest competitor");
-            assert_eq!(done.worker, done.pid as usize - 1);
+            assert_eq!(done.thread_exit, Some(0), "slots={slots} pid={} worker={} pc={:#x} x19={} calls={} assignments={} outcome={:?}", done.pid, done.stats.worker, done.cpu.pc, done.cpu.x(19), done.stats.syscalls, done.stats.assignments, done.entry.outcome);
+            assert_eq!(done.stats.syscalls, 257);
+            assert_eq!(done.stats.assignments, 1, "pid {} left its slot", done.pid);
+            assert_eq!(done.stats.yields, 0, "no eligible guest competitor");
+            assert_eq!(done.stats.worker, done.pid as usize - 1);
         }
     }
 }
@@ -2309,7 +2324,11 @@ fn cohort_wait_wake_and_yield_release_one_host_slot_without_a_checkpoint() {
     results.sort_by_key(|d| d.pid);
     assert_eq!(results.len(), 2);
     assert_eq!(
-        (results[0].waits, results[0].resumes, results[1].yields),
+        (
+            results[0].stats.waits,
+            results[0].stats.resumes,
+            results[1].stats.yields
+        ),
         (1, 1, 1)
     );
     assert_eq!(results[0].cpu.x(0), 0);
@@ -2322,12 +2341,12 @@ fn cohort_wait_wake_and_yield_release_one_host_slot_without_a_checkpoint() {
         results[1].cpu.x(8),
         results[1].entry.outcome
     );
-    assert_eq!(results.iter().map(|r| r.instructions).sum::<u64>(), 9);
+    assert_eq!(results.iter().map(|r| r.stats.instructions).sum::<u64>(), 9);
     assert_eq!(control.budget.available(), 991);
-    assert_eq!(results.iter().map(|r| r.assignments).sum::<u64>(), 3);
+    assert_eq!(results.iter().map(|r| r.stats.assignments).sum::<u64>(), 3);
     assert!(results
         .iter()
-        .all(|r| r.serviced_syscalls == 0 && r.waiting.is_none()));
+        .all(|r| r.stats.serviced_syscalls == 0 && r.waiting.is_none()));
     memory.publish_joined().unwrap();
     assert_eq!(u32::from_le_bytes(memory.read_array(0x3000).unwrap()), 42);
 }
@@ -2436,7 +2455,11 @@ fn byte_resource_and_epoll_handoff_release_one_slot_and_retire_each_svc_once() {
         let mut results = epoch.drain();
         results.sort_by_key(|d| d.pid);
         assert_eq!(
-            (results[0].io_waits, results[0].resumes, results[1].yields),
+            (
+                results[0].stats.io_waits,
+                results[0].stats.resumes,
+                results[1].stats.yields
+            ),
             (1, 1, 1),
             "mode={mode} read pc={:#x} x0={} x8={} outcome={:?}; write x0={} x8={} outcome={:?}",
             results[0].cpu.pc,
@@ -2449,12 +2472,15 @@ fn byte_resource_and_epoll_handoff_release_one_slot_and_retire_each_svc_once() {
         );
         assert_eq!(results[0].cpu.x(0), if mode == 1 { 8 } else { 1 });
         assert_eq!(results[1].cpu.x(19), if mode == 1 { 8 } else { 1 });
-        assert_eq!(results.iter().map(|r| r.instructions).sum::<u64>(), 7);
+        assert_eq!(results.iter().map(|r| r.stats.instructions).sum::<u64>(), 7);
         assert_eq!(control.budget.available(), 93);
-        assert_eq!(results.iter().map(|r| r.direct_syscalls).sum::<u64>(), 2);
+        assert_eq!(
+            results.iter().map(|r| r.stats.direct_syscalls).sum::<u64>(),
+            2
+        );
         assert!(results
             .iter()
-            .all(|r| r.serviced_syscalls == 0 && !r.io.active()));
+            .all(|r| r.stats.serviced_syscalls == 0 && !r.io.active()));
         memory.publish_joined().unwrap();
         if matches!(mode, 2 | 4) {
             assert_eq!(u64::from_le_bytes(memory.read_array(0x3208).unwrap()), 42);
@@ -2500,10 +2526,10 @@ fn epoll_timeout_reuses_pending_call_without_retiring_a_second_svc() {
     assert_eq!(result.cpu.x(0), 0);
     assert_eq!(
         (
-            result.instructions,
-            result.io_waits,
-            result.resumes,
-            result.direct_syscalls
+            result.stats.instructions,
+            result.stats.io_waits,
+            result.stats.resumes,
+            result.stats.direct_syscalls
         ),
         (3, 1, 1, 1),
         "pc={:#x} x0={} x8={} outcome={:?}",
@@ -2593,14 +2619,14 @@ fn log_readers_park_and_resume_on_one_slot_without_services_or_svc_replay() {
         ));
         let mut done = epoch.drain();
         done.sort_by_key(|d| d.pid);
-        assert_eq!((done[0].io_waits, done[0].resumes), (1, 1));
+        assert_eq!((done[0].stats.io_waits, done[0].stats.resumes), (1, 1));
         assert!(done[0].cpu.x(0) > 4 && done[0].cpu.x(0) < 1024);
-        assert_eq!(done.iter().map(|d| d.instructions).sum::<u64>(), 6);
+        assert_eq!(done.iter().map(|d| d.stats.instructions).sum::<u64>(), 6);
         assert_eq!(control.budget.available(), 994);
-        assert_eq!(done.iter().map(|d| d.direct_syscalls).sum::<u64>(), 2);
+        assert_eq!(done.iter().map(|d| d.stats.direct_syscalls).sum::<u64>(), 2);
         assert!(done
             .iter()
-            .all(|d| d.serviced_syscalls == 0 && !d.io.active()));
+            .all(|d| d.stats.serviced_syscalls == 0 && !d.io.active()));
         memory.publish_joined().unwrap();
         let mut bytes = vec![0; done[0].cpu.x(0) as usize];
         memory.read(0x3100, &mut bytes).unwrap();
@@ -2676,14 +2702,14 @@ fn blocking_flock_releases_one_host_slot_and_retires_each_svc_once() {
     ));
     let mut done = epoch.drain();
     done.sort_by_key(|d| d.pid);
-    assert_eq!((done[0].io_waits, done[0].resumes), (1, 1));
+    assert_eq!((done[0].stats.io_waits, done[0].stats.resumes), (1, 1));
     assert_eq!(done[0].cpu.x(0), 0);
-    assert_eq!(done.iter().map(|d| d.fd_syscalls).sum::<u64>(), 2);
-    assert_eq!(done.iter().map(|d| d.instructions).sum::<u64>(), 6);
+    assert_eq!(done.iter().map(|d| d.stats.fd_syscalls).sum::<u64>(), 2);
+    assert_eq!(done.iter().map(|d| d.stats.instructions).sum::<u64>(), 6);
     assert_eq!(control.budget.available(), 994);
     assert!(done
         .iter()
-        .all(|d| d.serviced_syscalls == 0 && !d.io.active()));
+        .all(|d| d.stats.serviced_syscalls == 0 && !d.io.active()));
     assert_eq!(vfs.flock(b, 6), Err(trames_vfs::Errno(11)));
     files.finish();
 }
@@ -2751,10 +2777,10 @@ fn nanosleep_resumes_with_success_while_a_peer_uses_the_same_host_slot() {
     let sleeper = done.iter().find(|d| d.pid == 1).unwrap();
     assert_eq!(sleeper.cpu.x(19), 0);
     assert_eq!(sleeper.cpu.x(8), 93);
-    assert_eq!((sleeper.waits, sleeper.resumes), (1, 1));
+    assert_eq!((sleeper.stats.waits, sleeper.stats.resumes), (1, 1));
     assert!(began.elapsed() >= Duration::from_millis(2));
     assert!(done.iter().find(|d| d.pid == 2).unwrap().cpu.x(20) > 0);
-    assert!(done.iter().all(|d| d.serviced_syscalls == 0));
+    assert!(done.iter().all(|d| d.stats.serviced_syscalls == 0));
     memory.publish_joined().unwrap();
     assert_eq!(memory.read_array::<16>(0x3020).unwrap(), [0xa5; 16]);
 }
@@ -2868,16 +2894,16 @@ fn timer_read_epoll_and_ppoll_rearm_and_wake_on_one_host_slot_without_services()
         assert_eq!(done[0].cpu.x(0), if mode == 0 { 8 } else { 1 },
                 "mode={mode} first pc={:x} outcome={:?} peer pc={:x} outcome={:?} x0={} x8={} x19={} instructions={} remaining={} input={} timer={:?} io_waits={} resumes={}",
                 done[0].cpu.pc,done[0].entry.outcome,done[1].cpu.pc,done[1].entry.outcome,done[1].cpu.x(0),done[1].cpu.x(8),done[1].cpu.x(19),
-                done.iter().map(|d|d.instructions).sum::<u64>(),control.budget.available(),memory.read_u64(0x3118).unwrap(),vfs.timerfd_get(timer),done[0].io_waits,done[0].resumes);
+                done.iter().map(|d|d.stats.instructions).sum::<u64>(),control.budget.available(),memory.read_u64(0x3118).unwrap(),vfs.timerfd_get(timer),done[0].stats.io_waits,done[0].stats.resumes);
         assert_eq!(done[1].cpu.x(19), 0);
-        assert!(done[0].io_waits >= 1 && done[0].resumes >= 1);
-        assert!(done.iter().all(|d| d.serviced_syscalls == 0));
+        assert!(done[0].stats.io_waits >= 1 && done[0].stats.resumes >= 1);
+        assert!(done.iter().all(|d| d.stats.serviced_syscalls == 0));
         assert_eq!(
-            done.iter().map(|d| d.timer_syscalls).sum::<u64>(),
+            done.iter().map(|d| d.stats.timer_syscalls).sum::<u64>(),
             if mode == 0 { 2 } else { 1 }
         );
         assert_eq!(
-            done.iter().map(|d| d.poll_syscalls).sum::<u64>(),
+            done.iter().map(|d| d.stats.poll_syscalls).sum::<u64>(),
             // Both epoll_wait and ppoll now use the common retained poll
             // completion path; neither is counted as a byte read.
             u64::from(mode != 0)
@@ -2924,14 +2950,14 @@ fn native_notification_source_can_appear_after_park_and_fd_close_without_owner_s
     let done = epoch.drain().pop().unwrap();
     memory.publish_joined().unwrap();
     assert_eq!(
-        done.syscalls,
+        done.stats.syscalls,
         1,
         "outcome={:?} io={} x0={} data={:?} waits={}",
         done.entry.outcome,
         done.io.active(),
         done.cpu.x(0),
         memory.read_u64(0x2000),
-        done.waits
+        done.stats.waits
     );
     assert_eq!(memory.read_u64(0x2000).unwrap(), 1);
     assert_eq!(vfs.read(fd, 8).unwrap(), 93u64.to_le_bytes());
@@ -3016,8 +3042,8 @@ fn native_audio_open_and_video_surface_creation_use_live_notification_fds_on_wor
                 1
             };
             assert_eq!(done.cpu.x(0), expected as u64);
-            assert_eq!(done.instructions, 6);
-            assert_eq!(done.native.checkpoint_retries, 0);
+            assert_eq!(done.stats.instructions, 6);
+            assert_eq!(done.stats.native.checkpoint_retries, 0);
             memory.publish_joined().unwrap();
             if !audio && candidate == fd {
                 assert!(vfs.has_native_event_sources());
@@ -3048,13 +3074,13 @@ fn actual_unbound_futex_wake_commits_without_stopping_the_producer() {
     let Some(Event::Done(done)) = pool.event_timeout(Duration::from_secs(5)).unwrap() else {
         panic!("futex wake requested coordinator RPC");
     };
-    assert_eq!(done.syscalls, 1);
-    assert_eq!(done.futex_wakes, 1);
-    assert_eq!(done.futex_woken, 1);
-    assert_eq!(done.serviced_syscalls, 0);
+    assert_eq!(done.stats.syscalls, 1);
+    assert_eq!(done.stats.futex_wakes, 1);
+    assert_eq!(done.stats.futex_woken, 1);
+    assert_eq!(done.stats.serviced_syscalls, 0);
     assert_eq!(done.cpu.x(0), 1);
     assert_eq!(done.cpu.pc, 0x1004);
-    assert_eq!(done.instructions, 100);
+    assert_eq!(done.stats.instructions, 100);
     assert!(matches!(
         done.entry.outcome,
         Some(SliceOutcome::Yield { .. })
@@ -3079,11 +3105,11 @@ fn shared_pipe_read_finishes_without_any_coordinator_request() {
     let Some(Event::Done(done)) = pool.event_timeout(Duration::from_secs(5)).unwrap() else {
         panic!("local I/O requested coordinator service");
     };
-    assert_eq!(done.direct_syscalls, 1);
-    assert_eq!(done.syscalls, 1);
-    assert_eq!(done.serviced_syscalls, 0);
+    assert_eq!(done.stats.direct_syscalls, 1);
+    assert_eq!(done.stats.syscalls, 1);
+    assert_eq!(done.stats.serviced_syscalls, 0);
     assert_eq!(done.cpu.x(0), 8);
-    assert_eq!(done.instructions, 100);
+    assert_eq!(done.stats.instructions, 100);
     memory.publish_joined().unwrap();
     assert_eq!(memory.read_array::<8>(0x2000).unwrap(), *b"abcdefgh");
 }
@@ -3098,9 +3124,9 @@ fn blocking_local_io_returns_to_scheduler_without_a_failed_rpc() {
     let Some(Event::Done(done)) = pool.event_timeout(Duration::from_secs(5)).unwrap() else {
         panic!("blocking I/O made an unnecessary service roundtrip");
     };
-    assert_eq!(done.direct_syscalls, 0);
-    assert_eq!(done.serviced_syscalls, 0);
-    assert_eq!(done.instructions, 1);
+    assert_eq!(done.stats.direct_syscalls, 0);
+    assert_eq!(done.stats.serviced_syscalls, 0);
+    assert_eq!(done.stats.instructions, 1);
     assert!(matches!(
         done.entry.outcome,
         Some(SliceOutcome::Syscall { .. })
@@ -3136,8 +3162,8 @@ fn inline_native_control_poll_keeps_finite_credit_across_many_calls() {
         let (job, mut memory) = native_loop_work(65, enabled);
         pool.dispatch(0, job).unwrap();
         let done = pool.complete().unwrap();
-        assert_eq!(done.instructions, 65 * 6);
-        assert_eq!(done.native.worker_calls, 65);
+        assert_eq!(done.stats.instructions, 65 * 6);
+        assert_eq!(done.stats.native.worker_calls, 65);
         assert_eq!(done.cpu.pc, 0x1000);
         memory.publish_joined().unwrap();
     }
@@ -3160,8 +3186,8 @@ fn phase5_native_slice_costs_manual() {
             pool.dispatch(0, job).unwrap();
             let done = pool.complete().unwrap();
             let elapsed = began.elapsed();
-            assert_eq!(done.instructions, calls * 6);
-            assert_eq!(done.native.worker_calls, calls);
+            assert_eq!(done.stats.instructions, calls * 6);
+            assert_eq!(done.stats.native.worker_calls, calls);
             assert_eq!(done.cpu.pc, 0x1000);
             memory.publish_joined().unwrap();
             std::println!(
@@ -3187,11 +3213,11 @@ fn inline_native_return_preserves_all_finite_budgets() {
             pool.dispatch(0, job).unwrap();
             let done = pool.complete().unwrap();
             assert_eq!(
-                done.instructions, budget,
+                done.stats.instructions, budget,
                 "fusion={enabled} budget={budget}"
             );
             assert_eq!(done.cpu.pc, 0x1000 + budget * 4);
-            assert_eq!(done.native.worker_calls, u64::from(budget >= 4));
+            assert_eq!(done.stats.native.worker_calls, u64::from(budget >= 4));
             bytes.publish_joined().unwrap();
             assert_eq!(
                 bytes.read_array::<128>(0x2000).unwrap(),
@@ -3212,7 +3238,7 @@ fn production_native_calls_do_not_update_global_overlap_instrumentation() {
     );
     pool.dispatch(0, job).unwrap();
     let done = pool.complete().unwrap();
-    assert_eq!(done.native.worker_calls, 1);
+    assert_eq!(done.stats.native.worker_calls, 1);
     assert_eq!(pool.peak_native.load(Ordering::Relaxed), 0);
     assert_eq!(pool.active_native.load(Ordering::Relaxed), 0);
     bytes.publish_joined().unwrap();
@@ -3240,9 +3266,9 @@ fn local_syscalls_continue_with_exact_budget_and_fall_back_before_mutations() {
             .complete_timeout(Duration::from_secs(5))
             .unwrap()
             .unwrap();
-        assert_eq!(done.instructions, budget);
+        assert_eq!(done.stats.instructions, budget);
         assert_eq!(control.budget.available(), 0);
-        assert_eq!(done.syscalls, u64::from(budget >= 2));
+        assert_eq!(done.stats.syscalls, u64::from(budget >= 2));
         assert_eq!(done.cpu.x(19), 0x1234);
         assert_eq!(done.cpu.tpidr_el0, 0x5678);
         if budget >= 2 {
@@ -3271,7 +3297,7 @@ fn local_syscalls_continue_with_exact_budget_and_fall_back_before_mutations() {
     pool.dispatch(0, work).unwrap();
     let done = pool.complete().unwrap();
     assert_eq!(
-        (done.instructions, done.syscalls, done.cpu.pc),
+        (done.stats.instructions, done.stats.syscalls, done.cpu.pc),
         (2, 0, 0x1008)
     );
     assert!(matches!(
@@ -3301,7 +3327,7 @@ fn private_futex_wakes_without_waiters_run_to_the_instruction_budget() {
         .complete_timeout(Duration::from_secs(5))
         .unwrap()
         .unwrap();
-    assert_eq!((done.instructions, done.syscalls), (budget, 33));
+    assert_eq!((done.stats.instructions, done.stats.syscalls), (budget, 33));
     assert!(matches!(
         done.entry.outcome,
         Some(SliceOutcome::Yield { .. })
@@ -3321,8 +3347,8 @@ fn repeated_queries_run_without_a_coordinator_rendezvous() {
         .complete_timeout(Duration::from_secs(5))
         .unwrap()
         .unwrap();
-    assert_eq!(done.instructions, budget);
-    assert_eq!(done.syscalls, budget.div_ceil(2));
+    assert_eq!(done.stats.instructions, budget);
+    assert_eq!(done.stats.syscalls, budget.div_ceil(2));
     assert_eq!(done.cpu.x(0), 21);
     assert_eq!(control.budget.available(), 0);
     assert!(matches!(
@@ -3439,17 +3465,23 @@ fn gpu_calls_retire_once_on_the_calling_worker_and_owner_fallback_has_no_effects
         assert_eq!(control.budget.available(), u64::from(function == 2));
         memory.publish_joined().unwrap();
         if operation == 79 && context && function == 1 {
-            assert_eq!(done.instructions, 4);
+            assert_eq!(done.stats.instructions, 4);
             assert_eq!(done.cpu.pc, 0x1010);
             assert_eq!((done.cpu.x(0), done.cpu.x(1)), (0, 0));
-            assert_eq!(done.gpu.calls, 1);
-            assert_eq!((done.native.calls, done.native.checkpoint_retries), (1, 0));
+            assert_eq!(done.stats.gpu.calls, 1);
+            assert_eq!(
+                (
+                    done.stats.native.calls,
+                    done.stats.native.checkpoint_retries
+                ),
+                (1, 0)
+            );
             assert_eq!(memory.read_array::<24>(0x3000).unwrap(), [0; 24]);
             assert_eq!(memory.read_array::<8>(0x3018).unwrap(), [0xa5; 8]);
         } else {
-            assert_eq!(done.instructions, 3);
+            assert_eq!(done.stats.instructions, 3);
             assert_eq!(done.cpu.pc, 0x100c);
-            assert_eq!(done.gpu.calls, 0);
+            assert_eq!(done.stats.gpu.calls, 0);
             assert_eq!(memory.read_array::<32>(0x3000).unwrap(), [0xa5; 32]);
             if function == 2 {
                 assert!(matches!(done.entry.outcome, Some(SliceOutcome::Fault(_))));
@@ -3537,8 +3569,8 @@ fn inline_gpu_calls_keep_exact_credit_and_invoke_each_query_once() {
             Some(Event::EpochStopped(0))
         ));
         let done = epoch.drain().pop().unwrap();
-        assert_eq!(done.instructions, 65 * 9);
-        assert_eq!(done.gpu.calls, 65);
+        assert_eq!(done.stats.instructions, 65 * 9);
+        assert_eq!(done.stats.gpu.calls, 65);
         assert_eq!(done.cpu.pc, 0x1020);
         memory.publish_joined().unwrap();
     }
@@ -3561,8 +3593,8 @@ fn phase5_gpu_slice_costs_manual() {
             ));
             let elapsed = began.elapsed();
             let done = epoch.drain().pop().unwrap();
-            assert_eq!(done.instructions, calls * 9);
-            assert_eq!(done.gpu.calls, calls);
+            assert_eq!(done.stats.instructions, calls * 9);
+            assert_eq!(done.stats.gpu.calls, calls);
             assert_eq!(done.cpu.pc, 0x1020);
             memory.publish_joined().unwrap();
             std::println!(
@@ -3602,11 +3634,11 @@ fn gpu_context_wait_releases_one_slot_and_unlock_wakes_an_otherwise_idle_cohort_
         Some(Event::EpochStopped(0))
     ));
     let done = epoch.drain().pop().unwrap();
-    assert_eq!(done.instructions, 6);
-    assert_eq!(done.gpu.calls, 1);
-    assert_eq!(done.gpu.waits, 1);
-    assert_eq!(done.native.calls, 1);
-    assert_eq!(done.native.checkpoint_retries, 0);
+    assert_eq!(done.stats.instructions, 6);
+    assert_eq!(done.stats.gpu.calls, 1);
+    assert_eq!(done.stats.gpu.waits, 1);
+    assert_eq!(done.stats.native.calls, 1);
+    assert_eq!(done.stats.native.checkpoint_retries, 0);
     assert_eq!(control.budget.available(), 94);
     assert!(done.gpu_pending.is_none());
     memory.publish_joined().unwrap();
@@ -3662,8 +3694,8 @@ fn live_wayland_gpu_auth_case(operation: u64, bytes: u64) {
         } else {
             assert_eq!(done.cpu.x(0), (-1_000_000_000i64) as u64);
         }
-        assert_eq!((done.gpu.calls, done.instructions), (1, 6));
-        assert_eq!(done.native.checkpoint_retries, 0);
+        assert_eq!((done.stats.gpu.calls, done.stats.instructions), (1, 6));
+        assert_eq!(done.stats.native.checkpoint_retries, 0);
         memory.publish_joined().unwrap();
         assert_eq!(memory.read_array::<32>(0x3000).unwrap(), [0xa5; 32]);
     }
@@ -3700,10 +3732,17 @@ fn a_native_peer_runs_while_gpu_lock_is_held_and_stop_cancels_only_the_unstarted
     let done = epoch.drain();
     let gpu = done.iter().find(|d| d.pid == 1).unwrap();
     let peer = done.iter().find(|d| d.pid == 2).unwrap();
-    assert_eq!((gpu.instructions, gpu.gpu.calls, gpu.gpu.waits), (3, 0, 1));
+    assert_eq!(
+        (
+            gpu.stats.instructions,
+            gpu.stats.gpu.calls,
+            gpu.stats.gpu.waits
+        ),
+        (3, 0, 1)
+    );
     assert_eq!(gpu.cpu.pc, 0x100c);
     assert!(gpu.gpu_pending.is_none());
-    assert_eq!(peer.native.function_calls[2], 1);
+    assert_eq!(peer.stats.native.function_calls[2], 1);
     assert_eq!(control.budget.available(), 91);
     memory.publish_joined().unwrap();
     peer_memory.publish_joined().unwrap();
@@ -3745,8 +3784,14 @@ fn resumed_gpu_bad_arguments_signal_the_process_without_retiring_the_call() {
         done.fatal_fault,
         Some(trames_engine::CpuFault::Memory { .. })
     ));
-    assert_eq!(done.gpu.last_fault.map(|v| (v.0, v.1)), Some((pc, 79)));
-    assert_eq!((done.cpu.pc, done.instructions, done.chunks), (pc, 0, 0));
+    assert_eq!(
+        done.stats.gpu.last_fault.map(|v| (v.0, v.1)),
+        Some((pc, 79))
+    );
+    assert_eq!(
+        (done.cpu.pc, done.stats.instructions, done.stats.chunks),
+        (pc, 0, 0)
+    );
     assert_eq!(control.budget.available(), 100);
 }
 
@@ -3786,11 +3831,11 @@ fn adopted_gpu_completion_never_replays_or_retires_its_accepted_hlt_twice_case(p
     ));
     let done = epoch.drain().pop().unwrap();
     assert_eq!(done.cpu.x(0), (-4i64) as u64);
-    assert_eq!(done.instructions, 2); // RET + SVC; HLT retired in prior cohort.
-    assert_eq!(done.native.calls, 0);
-    assert_eq!((done.gpu.calls, done.gpu.compiles), (0, 0));
-    assert_eq!(done.gpu.errors, 1);
-    assert_eq!(done.gpu.peer_instructions, 37);
+    assert_eq!(done.stats.instructions, 2); // RET + SVC; HLT retired in prior cohort.
+    assert_eq!(done.stats.native.calls, 0);
+    assert_eq!((done.stats.gpu.calls, done.stats.gpu.compiles), (0, 0));
+    assert_eq!(done.stats.gpu.errors, 1);
+    assert_eq!(done.stats.gpu.peer_instructions, 37);
     assert!(done.gpu_pending.is_none());
     assert_eq!(control.budget.available(), 98);
 }
@@ -3844,12 +3889,12 @@ fn deferred_native_reserves_hlt_before_effects_and_unstable_code_never_enters_bo
         done.entry.outcome,
         Some(SliceOutcome::NativeCall { pc: 0x100c, .. })
     ));
-    assert_eq!(done.instructions, 3);
+    assert_eq!(done.stats.instructions, 3);
     assert_eq!(control.budget.available(), 0);
     assert_eq!(done.cpu.pc, 0x100c);
     assert_eq!((done.cpu.x(0), done.cpu.x(1)), (0x2000, 7));
-    assert_eq!(done.native.checkpoint_retries, 1);
-    assert_eq!(done.native.faults, 0);
+    assert_eq!(done.stats.native.checkpoint_retries, 1);
+    assert_eq!(done.stats.native.faults, 0);
     memory.publish_joined().unwrap();
     assert_eq!(memory.read_array::<128>(0x2000).unwrap(), [0; 128]);
     let mut registry = trames_accel::native::Registry::default();
@@ -3957,8 +4002,8 @@ fn a_peer_completes_native_work_while_another_native_body_is_blocked_on_its_page
             .unwrap()
             .unwrap();
         assert_eq!(peer.pid, 2);
-        assert_eq!(peer.instructions, 6);
-        assert_eq!(peer.native.worker_calls, 1);
+        assert_eq!(peer.stats.instructions, 6);
+        assert_eq!(peer.stats.native.worker_calls, 1);
         assert!(matches!(
             peer.entry.outcome,
             Some(SliceOutcome::Syscall { .. })
@@ -3971,7 +4016,7 @@ fn a_peer_completes_native_work_while_another_native_body_is_blocked_on_its_page
             .unwrap()
             .unwrap();
         assert_eq!(first.pid, 1);
-        assert_eq!(first.native.worker_calls, 1);
+        assert_eq!(first.stats.native.worker_calls, 1);
         assert_eq!(pool.active_native.load(Ordering::Relaxed), 0);
         memory.publish_joined().unwrap();
         assert_eq!(memory.read_array::<128>(0x2000).unwrap(), [0x6b; 128]);
@@ -3992,7 +4037,7 @@ fn native_returns_continue_locally_with_exact_retirement_and_guest_state() {
             .complete_timeout(Duration::from_secs(5))
             .unwrap()
             .unwrap();
-        assert_eq!(done.instructions, budget);
+        assert_eq!(done.stats.instructions, budget);
         assert_eq!(control.budget.available(), 0);
         assert_eq!(done.cpu.x(19), 0x1234);
         assert_eq!(done.cpu.sp(), 0x3000);
@@ -4001,12 +4046,12 @@ fn native_returns_continue_locally_with_exact_retirement_and_guest_state() {
         assert_eq!(done.cpu.fpsr, 17);
         memory.publish_joined().unwrap();
         if budget >= 4 {
-            assert_eq!(done.native.worker_calls, 1);
-            assert_eq!(done.native.calls, 1);
-            assert_eq!(done.native.faults, 0);
+            assert_eq!(done.stats.native.worker_calls, 1);
+            assert_eq!(done.stats.native.calls, 1);
+            assert_eq!(done.stats.native.faults, 0);
             assert_eq!(memory.read_array::<128>(0x2000).unwrap(), [0x6b; 128]);
         } else {
-            assert_eq!(done.native.calls, 0);
+            assert_eq!(done.stats.native.calls, 0);
             assert_eq!(memory.read_array::<128>(0x2000).unwrap(), [0; 128]);
         }
         assert!(!matches!(
@@ -4037,12 +4082,12 @@ fn native_oversized_and_protection_faults_refund_their_credit_case(profile: bool
     );
     pool.dispatch(0, work).unwrap();
     let done = pool.complete().unwrap();
-    assert_eq!(done.instructions, 3);
+    assert_eq!(done.stats.instructions, 3);
     assert_eq!(done.cpu.pc, 0x100c);
     assert_eq!(done.cpu.x(0), 0x2000);
     assert_eq!(done.cpu.x(1), 7);
-    assert_eq!(done.native.fallbacks, 0);
-    assert_eq!(done.native.faults, 1);
+    assert_eq!(done.stats.native.fallbacks, 0);
+    assert_eq!(done.stats.native.faults, 1);
     assert_eq!(control.budget.available(), 1);
     memory.publish_joined().unwrap();
     assert_eq!(memory.read_array::<128>(0x2000).unwrap(), [0; 128]);
@@ -4050,11 +4095,11 @@ fn native_oversized_and_protection_faults_refund_their_credit_case(profile: bool
     let (work, mut memory) = native_work(3, [0x2000, 7, 128], Permissions::R, control.clone());
     pool.dispatch(0, work).unwrap();
     let done = pool.complete().unwrap();
-    assert_eq!(done.instructions, 3);
+    assert_eq!(done.stats.instructions, 3);
     assert_eq!(done.cpu.pc, 0x100c);
     assert_eq!(done.cpu.x(0), 0x2000);
     assert_eq!(done.cpu.x(1), 7);
-    assert_eq!(done.native.faults, 1);
+    assert_eq!(done.stats.native.faults, 1);
     assert_eq!(control.budget.available(), 1);
     assert!(matches!(
         done.entry.outcome,
@@ -4089,9 +4134,9 @@ fn retains_cpu_through_many_polls_without_a_peer_or_coordinator_message() {
         done.entry.outcome,
         Some(SliceOutcome::Syscall { .. })
     ));
-    assert_eq!(done.instructions, 200_001);
+    assert_eq!(done.stats.instructions, 200_001);
     assert_eq!(done.cpu.x(0), 0);
-    assert!(done.chunks >= 4);
+    assert!(done.stats.chunks >= 4);
     assert_eq!(pool.active.load(Ordering::Relaxed), 0);
 }
 
@@ -4112,7 +4157,7 @@ fn concurrent_workers_share_an_exact_non_divisible_budget() {
         }
         let a = pool.complete().unwrap();
         let b = pool.complete().unwrap();
-        assert_eq!(a.instructions + b.instructions, budget);
+        assert_eq!(a.stats.instructions + b.stats.instructions, budget);
         assert_eq!(control.budget.available(), 0);
         assert_eq!(pool.active.load(Ordering::Relaxed), 0);
     }
@@ -4137,14 +4182,14 @@ fn rejected_native_does_not_retire_and_stops_queued_peers() {
             ..
         }))
     ));
-    assert_eq!(done.instructions, 0);
-    assert_eq!(done.native.rejected, 1);
+    assert_eq!(done.stats.instructions, 0);
+    assert_eq!(done.stats.native.rejected, 1);
     assert_eq!(control.budget.available(), 1);
     pool.dispatch(1, work(2, &[0x14000000], 0, control))
         .unwrap();
     let peer = pool.complete().unwrap();
-    assert_eq!(peer.instructions, 0);
-    assert_eq!(peer.chunks, 0);
+    assert_eq!(peer.stats.instructions, 0);
+    assert_eq!(peer.stats.chunks, 0);
     assert_eq!(pool.peak.load(Ordering::Relaxed), 1);
 }
 
@@ -4164,7 +4209,7 @@ fn fault_reports_retirement_from_all_preceding_polls() {
     .unwrap();
     let done = pool.complete().unwrap();
     assert!(matches!(done.entry.outcome, Some(SliceOutcome::Fault(_))));
-    assert_eq!(done.instructions, 200_000);
+    assert_eq!(done.stats.instructions, 200_000);
     assert!(done.cpu.fault_retired() < POLL_INSTRUCTIONS);
 }
 
@@ -4189,7 +4234,7 @@ fn request_and_pool_teardown_stop_endless_guest_workers() {
     control.close(crate::execution_control::End::Cancelled);
     let a = pool.complete().unwrap();
     let b = pool.complete().unwrap();
-    assert!(a.instructions + b.instructions > 0);
+    assert!(a.stats.instructions + b.stats.instructions > 0);
     assert_eq!(pool.active.load(Ordering::Relaxed), 0);
     let control = Arc::new(Control::new(u64::MAX));
     pool.dispatch(0, work(1, &[0x14000000], 0, control))
@@ -4205,10 +4250,10 @@ fn unshare_worker_distinguishes_sighand_subsets_and_pid_for_children() {
     let mut vfs = trames_vfs::Vfs::default();
     let mut snapshot = syscall_snapshot();
     let signals = trames_kernel::signal::Signals::default();
-    signals.publish_policy(vfs.pid_namespace(), true);
+    signals.bind_policy(vfs.pid_namespace());
     snapshot.io_signals = signals.io.clone();
     let directory = snapshot.io_routes.directory.clone();
-    directory.publish(&signals.io, 21, 21, 21, 0, 0);
+    directory.publish_task(&signals.io, 21, 21, 21);
     let space = crate::space::Native::default();
     let peer = space.share(false);
     let subgroup = peer.share(true);
@@ -4235,7 +4280,7 @@ fn unshare_worker_distinguishes_sighand_subsets_and_pid_for_children() {
     assert_eq!(attempt(VM), Ok(0));
     let thread = Arc::new(trames_kernel::signal::IoTask::default());
     thread.share_process(&signals.io);
-    directory.publish(&thread, 22, 21, 21, 0, 0);
+    directory.publish_task(&thread, 22, 21, 21);
     assert_eq!(attempt(THREAD), Err(trames_vfs::Errno(22)));
     assert_eq!(attempt(trames_vfs::CLONE_NEWPID), Ok(0));
     assert_ne!(vfs.pid_namespace().id(), vfs.pid_children_namespace().id());
@@ -4384,7 +4429,7 @@ fn resumed_seccomp_dispatch_checks_live_registers_and_task_before_reusing_a_verd
             SliceOutcome::Syscall { instructions: 0 },
         );
         assert_eq!(step.syscalls, 1);
-        assert!(step.outcome.is_none() && step.parked.is_none());
+        assert!(step.outcome.is_none() && job.waiting.is_none());
         assert_eq!(
             job.work.cpu.x(0) as i64,
             if change == 0 { -13 } else { -7 },
@@ -4427,7 +4472,7 @@ fn futex_pi_fast_acquire_and_unlock_retire_in_place_without_a_sleep() {
             SliceOutcome::Syscall { instructions: 0 },
         );
         assert_eq!(step.syscalls, 1);
-        assert!(step.parked.is_none() && step.outcome.is_none(), "op={op}");
+        assert!(job.waiting.is_none() && step.outcome.is_none(), "op={op}");
         assert_eq!(job.work.cpu.x(0) as i64, result, "op={op}");
         assert_eq!(
             memory.read_array::<4>(0x2000).unwrap(),
@@ -4446,7 +4491,7 @@ fn resident_futex_calls_without_an_epoch_do_not_enqueue_waiters() {
         cpu.set_x(8, nr);
         cpu.set_x(0, 0x2000);
         cpu.set_x(1, op);
-        assert_eq!(snapshot.invoke(&cpu, &mut memory), None);
+        assert_eq!(snapshot.invoke(&cpu, &mut memory, 0), None);
     }
     assert_eq!(
         snapshot

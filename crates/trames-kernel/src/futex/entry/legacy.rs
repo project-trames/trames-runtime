@@ -13,9 +13,6 @@ use alloc::sync::{Arc, Weak};
 use core::time::Duration;
 use Failure::Error;
 
-pub trait Checked: Access {
-    fn check(&self, address: u64, write: bool) -> Result<(), Failure<Self::Fault>>;
-}
 pub enum Update {
     Set(u32),
     Add(u32),
@@ -23,17 +20,16 @@ pub enum Update {
     AndNot(u32),
     Xor(u32),
 }
-pub trait Modify: Checked {
+pub trait Modify: Access {
     fn update(&mut self, address: u64, operation: Update) -> Result<u32, Failure<Self::Fault>>;
 }
 
-pub fn parameters<M: Checked>(memory: &M, vm: u64, a: [u64; 6]) -> Result<Key, Failure<M::Fault>> {
+pub fn parameters<M: Access>(memory: &M, vm: u64, a: [u64; 6]) -> Result<Key, Failure<M::Fault>> {
     if a[0] & 3 != 0 || a[1] & !0x1ff != 0 {
         return Err(Error(22));
     }
-    if matches!(a[1] & 127, 0 | 6..=9) {
-        memory.check(a[0], false)?;
-    }
+    // resolve_key validates the ABI range. Private keys never dereference
+    // the word. WAIT and PI read it at comparison, WAKE_OP at atomic update.
     key(memory, vm, a[0], a[1] as u32)
 }
 
@@ -58,7 +54,7 @@ impl<D> Call<D> {
 
     /// LOCK_PI, UNLOCK_PI and TRYLOCK_PI return zero on success, even when
     /// an unlock handed a real ticket to the executor.
-    pub fn pi<P: Platform, M: Checked + Words<Error = Failure<<M as Access>::Fault>>>(
+    pub fn pi<P: Platform, M: Access + Words<Error = Failure<<M as Access>::Fault>>>(
         &mut self,
         table: &Arc<Table<P>>,
         memory: &mut M,
@@ -88,7 +84,7 @@ impl<D> Call<D> {
     pub fn requeues(&self) -> bool {
         self.number == 456 || (self.number == 98 && matches!(self.args[1] & 127, 3 | 4))
     }
-    pub fn legacy_wait<P: Platform, M: Checked>(
+    pub fn legacy_wait<P: Platform, M: Access>(
         &mut self,
         table: &Arc<Table<P>>,
         memory: &M,
@@ -142,7 +138,6 @@ impl<D> Call<D> {
                 if a[4] & 3 != 0 || a[2] > i32::MAX as u64 || a[3] > i32::MAX as u64 {
                     return Err(Error(22));
                 }
-                memory.check(a[4], false)?;
                 let second = key(memory, vm, a[4], a[1] as u32)?;
                 table.requeue(
                     first,
@@ -162,7 +157,6 @@ impl<D> Call<D> {
                 if a[4] & 3 != 0 {
                     return Err(Error(22));
                 }
-                memory.check(a[4], true)?;
                 let second = key(memory, vm, a[4], a[1] as u32)?;
                 let encoded = a[5] as u32;
                 let mut arg = ((encoded << 8) as i32 >> 20) as u32;

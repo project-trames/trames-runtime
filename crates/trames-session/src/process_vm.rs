@@ -463,13 +463,18 @@ impl<C: Cpu> Kernel<C> {
                             .unwrap_or(true)
                 }
                 State::Ready | State::Gpu { .. } | State::Blocked(..) => true,
-                State::ClockSleep(ref w) => w.ready(),
-                State::Sleep(d, _) => d <= now,
-                State::Futex { ref deadline, .. } => deadline
+                State::Waiting(crate::run_queue::WaitState::ClockSleep(ref w)) => w.ready(),
+                State::Waiting(crate::run_queue::WaitState::Sleep {
+                    deadline: d,
+                    remaining: _,
+                }) => d <= now,
+                State::Waiting(crate::run_queue::WaitState::Futex { ref deadline, .. }) => deadline
                     .as_ref()
                     .and_then(|d| d.host())
                     .is_some_and(|d| d <= now),
-                State::Sigwait { deadline, .. } => deadline.is_some_and(|d| d <= now),
+                State::Waiting(crate::run_queue::WaitState::Signal(ref wait)) => {
+                    wait.deadline().is_some_and(|d| d <= now)
+                }
                 _ => false,
             }
         }))
@@ -694,7 +699,7 @@ mod tests {
         k.syscall(2, &mut child, 220, [0x10b00, 0, 0, 0, 0, 0], &mut output)
             .unwrap();
         let mut peer = k.processes.get_mut(&3).unwrap();
-        peer.state = State::Suspend(0);
+        peer.suspend_for_test();
         peer.linux.trace = true; // manually excluded original task, with diagnostics enabled
         drop(peer);
         k.processes.insert(2, child);

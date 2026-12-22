@@ -11,6 +11,9 @@ use trames_shared::time::Instant;
 use trames_vfs::{DirectFds, Errno};
 use trames_vfs::{IoSignal, IoSubscription, IoWake};
 mod accepted;
+mod suspension;
+use suspension::WaitSlot;
+pub use suspension::{DetachedIo, PendingIo};
 mod aio;
 mod binder;
 #[cfg(test)]
@@ -103,7 +106,7 @@ fn subscribe_tcp(
 
 /// A stopped syscall, not a re-executed SVC. Subscriptions do not retain guest
 /// FD table entries or count as additional pipe endpoints.
-pub struct PendingIo {
+pub struct Parked {
     process_vm: Option<Box<process_vm::Copy>>,
     pub binder: Option<RetainedBinder>,
     pub aio: Option<RetainedAio>,
@@ -280,7 +283,7 @@ impl RetainedByte {
             || self.batch_shares_resources(fds)
     }
 }
-impl PendingIo {
+impl Parked {
     /// Invalidate accepted copy/control receipts before replacing task state.
     pub fn cancel_copies(&self) {
         if let Some(file) = &self.retained_byte {
@@ -437,9 +440,8 @@ impl PendingIo {
         .min()
     }
 }
-// Ready attempts must remain allocation-free. A parked PendingIo moves into an
-// existing boxed task/job; boxing this variant would add a separate wait allocation.
-#[allow(clippy::large_enum_variant)]
+/// Synchronous completion has no dependency on the size of any registration.
+/// Only an actual stop transfers ownership of the original operation.
 pub enum IoAttempt {
     /// Native event infrastructure failed; this is neither a guest errno nor
     /// a request to replay the syscall on an owner.
@@ -448,8 +450,8 @@ pub enum IoAttempt {
     Complete(Result<u64, Errno>),
     Blocked(PendingIo),
     Checkpoint,
-    SocketCheckpoint(RetainedSocket),
-    ByteCheckpoint(RetainedByte),
+    SocketCheckpoint(Box<RetainedSocket>),
+    ByteCheckpoint(Box<RetainedByte>),
     FileCheckpoint(FileCheckpoint),
 }
 /// Shared epoll ABI for both joined and worker-local implementations.
@@ -529,6 +531,7 @@ pub fn epoll_scatter(
 
 #[derive(Default)]
 pub struct DirectSyscalls {
+    suspension: WaitSlot,
     shutdown: Option<Arc<dyn Fn() + Send + Sync>>,
     statistics: Option<Arc<dyn crate::SystemStatistics>>,
     signal_reader: Option<Arc<dyn trames_vfs::SignalReader>>,
@@ -565,6 +568,9 @@ pub struct DirectSyscalls {
     completed: Cell<u64>,
 }
 impl DirectSyscalls {
+    fn park(&self, state: Parked) -> IoAttempt {
+        self.suspension.park(state)
+    }
     /// Retain the original guest root group, never a numeric PID/host callback.
     pub fn with_guest_shutdown(mut self, shutdown: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
         self.shutdown = shutdown;
@@ -663,6 +669,7 @@ impl DirectSyscalls {
     pub fn new(descriptors: DirectFds) -> Self {
         let membership = descriptors.shared_files();
         Self {
+            suspension: Default::default(),
             shutdown: None,
             statistics: None,
             signal_reader: None,
@@ -1011,9 +1018,6 @@ impl DirectSyscalls {
     }
     pub fn user_identity(&self, number: u32) -> Option<u64> {
         let c = self.resources.as_ref()?.local_credentials();
-        if c.user_namespace.is_initial() {
-            return None;
-        }
         let id = [c.uid, c.euid, c.gid, c.egid][(number - 174) as usize];
         Some(c.local_id(number >= 176, id) as u64)
     }
@@ -1716,8 +1720,8 @@ impl DirectSyscalls {
                 };
             }
         };
-        self.resume(
-            PendingIo {
+        self.try_armed(
+            Parked {
                 process_vm: None,
                 binder: None,
                 aio: None,
@@ -2067,7 +2071,7 @@ impl DirectSyscalls {
     }
     fn complete_pending(
         &self,
-        pending: &PendingIo,
+        pending: &Parked,
         result: Result<u64, Errno>,
         memory: &mut impl CpuMemory,
     ) -> IoAttempt {
@@ -2311,8 +2315,8 @@ impl DirectSyscalls {
                 .unwrap()
                 .subscribe(&signal)
         };
-        Some(self.resume(
-            PendingIo {
+        Some(self.try_armed(
+            Parked {
                 process_vm: None,
                 binder: None,
                 aio: None,
@@ -2471,18 +2475,18 @@ impl DirectSyscalls {
             }
         }
         let pending = self.event_pending(accepted.into(), pid, target);
-        self.resume(pending, memory)
+        self.try_armed(pending, memory)
     }
     fn event_pending(
         &self,
         wait: Arc<crate::RetainedWait>,
         pid: u32,
         target: &Weak<dyn IoWake>,
-    ) -> PendingIo {
+    ) -> Parked {
         let revision = wait.epoll_accepted_revision();
         let signal = IoSignal::new(pid, target.clone());
         let subscriptions = wait.subscribe(&signal);
-        PendingIo {
+        Parked {
             process_vm: None,
             binder: None,
             aio: None,
@@ -2543,9 +2547,7 @@ impl DirectSyscalls {
             return self.park_event_resource(wait, blocked, pid, target);
         }
         match result {
-            Err(Errno(11)) => {
-                host_error.map_or_else(|| IoAttempt::Blocked(pending), IoAttempt::HostError)
-            }
+            Err(Errno(11)) => host_error.map_or_else(|| self.park(pending), IoAttempt::HostError),
             result => {
                 let result = wait.finish(memory, result);
                 if let Some(fault) = wait.take_fault() {
@@ -2582,7 +2584,7 @@ impl DirectSyscalls {
             match direct.prepare_packet_byte(&file, number, args, memory) {
                 Some(Ok(file)) => file,
                 Some(Err(error)) => return self.complete(number, args, Err(error)),
-                None => return IoAttempt::ByteCheckpoint(file),
+                None => return IoAttempt::ByteCheckpoint(Box::new(file)),
             }
         } else {
             file
@@ -2627,7 +2629,7 @@ impl DirectSyscalls {
                         self.start_byte(file, number, args, memory, pid, target, false)
                     }
                     Some(Err(error)) => self.complete_byte(&file, Err(error)),
-                    None => IoAttempt::ByteCheckpoint(file),
+                    None => IoAttempt::ByteCheckpoint(Box::new(file)),
                 }
             }
             Ok(file) => self.start_byte(file, number, args, memory, pid, target, false),
@@ -2653,7 +2655,7 @@ impl DirectSyscalls {
                     self.start_byte(prepared, number, args, memory, pid, target, true)
                 }
                 Some(Err(error)) => self.complete_byte(&file, Err(error)),
-                None => IoAttempt::ByteCheckpoint(file),
+                None => IoAttempt::ByteCheckpoint(Box::new(file)),
             };
         }
         self.start_byte(file, number, args, memory, pid, target, true)
@@ -2843,7 +2845,7 @@ impl DirectSyscalls {
                         target,
                     );
                 }
-                return IoAttempt::ByteCheckpoint(file);
+                return IoAttempt::ByteCheckpoint(Box::new(file));
             }
         }
         let signal = IoSignal::new(pid, target.clone());
@@ -2852,7 +2854,7 @@ impl DirectSyscalls {
             .accepted_deadline()
             .unwrap_or_else(|| file.socket_deadline(number));
         self.resume_inner_in(
-            PendingIo {
+            Parked {
                 process_vm: None,
                 binder: None,
                 aio: None,
@@ -2901,8 +2903,8 @@ impl DirectSyscalls {
         }
         let signal = IoSignal::new(pid, target.clone());
         let subscriptions = vec![request.subscribe(&signal)];
-        self.resume(
-            PendingIo {
+        self.try_armed(
+            Parked {
                 process_vm: None,
                 binder: None,
                 aio: None,
@@ -2950,23 +2952,21 @@ impl DirectSyscalls {
         epoll_scatter(memory, args[1], &events)
     }
     pub fn resume(&self, pending: PendingIo, memory: &mut impl CpuMemory) -> IoAttempt {
-        self.resume_inner(pending, memory, true)
+        if pending.uring.is_some() {
+            return self.urings.resume(pending, memory);
+        }
+        self.try_armed(self.suspension.resume(pending), memory)
+    }
+    fn try_armed(&self, pending: Parked, memory: &mut impl CpuMemory) -> IoAttempt {
+        self.resume_inner_in(pending, memory, true, None)
     }
     pub fn resume_owned_byte(&self, pending: PendingIo, memory: &mut impl CpuMemory) -> IoAttempt {
         assert!(pending.retained_byte.is_some());
-        self.resume_inner(pending, memory, false)
-    }
-    fn resume_inner(
-        &self,
-        pending: PendingIo,
-        memory: &mut impl CpuMemory,
-        checkpoint_pipe: bool,
-    ) -> IoAttempt {
-        self.resume_inner_in(pending, memory, checkpoint_pipe, None)
+        self.resume_inner_in(self.suspension.resume(pending), memory, false, None)
     }
     fn resume_inner_in(
         &self,
-        mut pending: PendingIo,
+        mut pending: Parked,
         memory: &mut impl CpuMemory,
         checkpoint_pipe: bool,
         original_paths: Option<&trames_vfs::Vfs>,
@@ -3012,7 +3012,7 @@ impl DirectSyscalls {
             );
         }
         if pending.uring.is_some() {
-            return self.urings.resume(pending, memory);
+            return self.urings.try_armed(pending, memory);
         }
         pending.signal.reset();
         if let Some(wait) = &pending.retained_poll {
@@ -3041,13 +3041,13 @@ impl DirectSyscalls {
 
         if let Some(request) = &pending.flock {
             return match request.try_lock() {
-                Err(Errno(11)) => IoAttempt::Blocked(pending),
+                Err(Errno(11)) => self.park(pending),
                 result => self.complete(32, pending.args, result.map(|()| 0)),
             };
         }
         if let Some(request) = &pending.record {
             return match request.try_lock() {
-                Err(Errno(11)) => IoAttempt::Blocked(pending),
+                Err(Errno(11)) => self.park(pending),
                 result => self.complete(25, pending.args, result.map(|()| 0)),
             };
         }
@@ -3144,7 +3144,7 @@ impl DirectSyscalls {
                         &pending.target,
                     );
                 }
-                return IoAttempt::ByteCheckpoint(pending.retained_byte.take().unwrap());
+                return IoAttempt::ByteCheckpoint(Box::new(pending.retained_byte.take().unwrap()));
             };
             result
         } else if let Some(poll) = &pending.retained_poll {
@@ -3243,7 +3243,7 @@ impl DirectSyscalls {
                 .into_iter()
                 .flatten()
                 .min();
-                IoAttempt::Blocked(pending)
+                self.park(pending)
             }
             result => {
                 let result = if checkpoint_pipe {

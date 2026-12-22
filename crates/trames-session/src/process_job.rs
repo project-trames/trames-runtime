@@ -358,7 +358,7 @@ fn original_job_ids_threads_wait_selection_and_refresh_survive_source_changes() 
     );
     assert_eq!((child.group(), thread.group(), thread.session()), (2, 2, 1));
     // A stale observer refresh must only reindex the committed originals.
-    source.directory.publish(&child.signals.io, 2, 2, 1, 0, 0);
+    source.directory.publish_task(&child.signals.io, 2, 2, 1);
     assert_eq!(child.group(), 2);
     assert_eq!(
         parent.send(

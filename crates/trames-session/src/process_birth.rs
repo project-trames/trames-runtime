@@ -153,7 +153,7 @@ impl<C: Cpu> Birth<C> {
         if matches!(p.state, State::Zombie(_)) {
             return;
         }
-        p.bind_signals();
+        p.bind_signal_routes();
         p.signals.io.bind_family(&p.family);
         p.signals
             .io
@@ -169,14 +169,9 @@ impl<C: Cpu> Birth<C> {
             .io
             .lifecycle()
             .bind_controlling(&p.linux.vfs.controlling_state());
-        p.signals.io_directory.publish(
-            &p.signals.io,
-            id,
-            p.tgid,
-            p.group(),
-            p.linux.vfs.credentials.uid,
-            p.linux.vfs.credentials.suid,
-        );
+        p.signals
+            .io_directory
+            .publish_task(&p.signals.io, id, p.tgid, p.group());
         p.linux.vfs.bind_terminal_task(|| {
             let task = p
                 .signals
@@ -555,7 +550,9 @@ impl<C: Cpu> Birth<C> {
                 child.linux.vfs.pid_namespace(),
             ));
             child.vfork = Some(release.clone());
-            p.state = State::Completion(release);
+            p.state = State::Waiting(crate::run_queue::WaitState::Completion(
+                crate::run_queue::CompletionWait::new(release),
+            ));
             p.cpu.set_syscall_result(parent_tid as u64);
             None
         } else {
@@ -831,9 +828,11 @@ mod tests {
             assert_eq!(child.process.cpu.architectural_state().tpidr_el0, 0x7000);
             child.process.memory.write(0x1000, b"vfork").unwrap();
             assert_eq!(parent.memory.read_array::<5>(0x1000).unwrap(), *b"vfork");
-            let State::Completion(release) = &parent.state else {
+            let State::Waiting(crate::run_queue::WaitState::Completion(completion)) = &parent.state
+            else {
                 panic!("vfork parent wait");
             };
+            let release = &completion.release;
             assert!(!release.finished());
             Kernel::release_vfork(&mut child.process);
             assert!(release.finished());

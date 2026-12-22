@@ -243,8 +243,14 @@ impl Group {
             }
             wait
         });
-        task.wake_control();
+        task.wake_affinity();
         wait
+    }
+    /// End a tickless user slice when another member arms CPU accounting.
+    /// The interrupt may synchronously re-enter the group.
+    pub(crate) fn cpu_deadline_changed(&self, caller: Option<&IoTask>) {
+        let active = self.state.lock().unwrap().group.accounting_targets(caller);
+        active.drain(|target| target.request_exit());
     }
     pub fn interrupt_member(&self, task: &IoTask) {
         let target = self
@@ -911,6 +917,28 @@ mod tests {
         fn request_exit(&self) {
             self.0.store(true, Ordering::Relaxed);
         }
+    }
+    #[test]
+    fn process_clock_activation_interrupts_only_running_peers_and_retires_the_wait() {
+        let (a, b, _) = family();
+        let group = a.lifecycle();
+        let caller = group.enter(&a, 42);
+        let peer = group.enter(&b, 43);
+        let local = Arc::new(Interrupt(AtomicBool::new(false)));
+        let remote = Arc::new(Interrupt(AtomicBool::new(false)));
+        assert!(caller.bind_interrupt(local.clone()));
+        assert!(peer.bind_interrupt(remote.clone()));
+        let wait =
+            crate::timers::CpuSleep::new(&a, core::time::Duration::from_secs(4), false).unwrap();
+        assert!(b.has_cpu_deadline());
+        assert!(remote.0.swap(false, Ordering::Relaxed));
+        assert!(!local.0.load(Ordering::Relaxed));
+        drop(wait);
+        assert!(!b.has_cpu_deadline());
+        drop(peer);
+        let _wait =
+            crate::timers::CpuSleep::new(&a, core::time::Duration::from_secs(1), false).unwrap();
+        assert!(!remote.0.load(Ordering::Relaxed));
     }
     #[test]
     fn backend_interrupt_binding_closes_both_stop_entry_races_without_stopping_peers() {

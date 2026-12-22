@@ -111,8 +111,8 @@ impl DirectSyscalls {
         }
         let signal = IoSignal::new(pid, target.clone());
         let subscriptions = vec![request.subscribe(&signal)];
-        self.resume(
-            PendingIo {
+        self.try_armed(
+            Parked {
                 process_vm: None,
                 binder: None,
                 aio: None,

@@ -194,7 +194,7 @@ impl DirectSyscalls {
             Err(error) if message.waits(error) => {}
             result => return self.complete(message.number, message.args, result),
         }
-        IoAttempt::Blocked(PendingIo {
+        self.park(Parked {
             number: message.number,
             args: message.args,
             message: Some(message),

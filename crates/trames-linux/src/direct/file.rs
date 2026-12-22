@@ -656,7 +656,7 @@ impl DirectSyscalls {
         pid: u32,
         target: &Weak<dyn IoWake>,
     ) -> IoAttempt {
-        let pending = PendingIo {
+        let pending = Parked {
             process_vm: None,
             binder: None,
             aio: None,
@@ -686,7 +686,7 @@ impl DirectSyscalls {
         };
         self.resume_fifo_open(pending)
     }
-    pub(super) fn resume_fifo_open(&self, mut pending: PendingIo) -> IoAttempt {
+    pub(super) fn resume_fifo_open(&self, mut pending: Parked) -> IoAttempt {
         pending.signal.reset();
         pending._subscriptions.clear();
         let open = pending.fifo_open.as_mut().unwrap();
@@ -697,7 +697,7 @@ impl DirectSyscalls {
                 self.file_completed.set(self.file_completed.get() + 1);
                 self.complete(pending.number, pending.args, value.map(u64::from))
             }
-            None => IoAttempt::Blocked(pending),
+            None => self.park(pending),
         }
     }
     pub(super) fn prepare_open_work(
@@ -877,7 +877,7 @@ impl DirectSyscalls {
             Ok(value) => Self::copyout_value(copy.signal_owner, value),
             Err(fault) => {
                 let signal = IoSignal::new(pid, target.clone());
-                Self::park_copyout(
+                self.park_copyout(
                     FilePending::copyout(copy),
                     fault,
                     number,
@@ -890,6 +890,7 @@ impl DirectSyscalls {
     }
     #[allow(clippy::too_many_arguments)]
     fn park_copyout(
+        &self,
         pending: FilePending,
         fault: trames_memory::PageFault,
         number: u32,
@@ -902,7 +903,7 @@ impl DirectSyscalls {
         if fault.wait.ready() {
             signal.notify();
         }
-        Self::wait_file(pending, number, args, signal, subscriptions, target)
+        self.wait_file(pending, number, args, signal, subscriptions, target)
     }
     /// Immediate file entry can defer before handing its result to the event
     /// path. Store the original result/cursor, never the operation to replay.
@@ -1499,7 +1500,7 @@ impl DirectSyscalls {
             };
             return match value {
                 Ok(value) => Self::copyout_value(signal_owner, value),
-                Err(fault) => Self::park_copyout(pending, fault, number, args, signal, target),
+                Err(fault) => self.park_copyout(pending, fault, number, args, signal, target),
             };
         }
         let waiting = pending
@@ -1550,7 +1551,7 @@ impl DirectSyscalls {
             Some(trames_vfs::FileOutcome::Layout(work)) => {
                 self.queue_layout(work, pending, number, args, signal, subscriptions, target)
             }
-            None => Self::wait_file(pending, number, args, signal, subscriptions, target),
+            None => self.wait_file(pending, number, args, signal, subscriptions, target),
         }
     }
     fn park_file_input(
@@ -1770,7 +1771,7 @@ impl DirectSyscalls {
         let mut pending = FilePending::new(Arc::default(), FileOutput::None, input.file());
         pending.input = Some(Arc::new(Slot::new(Some(input))));
         let signal = IoSignal::new(pid, target.clone());
-        Self::park_copyout(pending, fault, number, args, signal, target)
+        self.park_copyout(pending, fault, number, args, signal, target)
     }
     pub(super) fn prepare_input(
         &self,
@@ -1814,7 +1815,7 @@ impl DirectSyscalls {
     ) -> IoAttempt {
         let mut pending = FilePending::new(Arc::default(), FileOutput::None, input.file());
         pending.input = Some(Arc::new(Slot::new(Some(input))));
-        Self::wait_file(pending, number, args, signal, subscriptions, target)
+        self.wait_file(pending, number, args, signal, subscriptions, target)
     }
     pub(super) fn invoke_path_input(
         &self,
@@ -1896,7 +1897,7 @@ impl DirectSyscalls {
             None => Err(work),
         };
         match fallback {
-            Ok(()) => Self::wait_file(pending, number, args, signal, subscriptions, target),
+            Ok(()) => self.wait_file(pending, number, args, signal, subscriptions, target),
             Err(work) => IoAttempt::FileCheckpoint(FileCheckpoint::new(FileBoundary::Layout {
                 work,
                 output: pending.output,
@@ -1904,6 +1905,7 @@ impl DirectSyscalls {
         }
     }
     fn wait_file(
+        &self,
         pending: FilePending,
         number: u32,
         args: [u64; 6],
@@ -1911,7 +1913,7 @@ impl DirectSyscalls {
         subscriptions: Vec<IoSubscription>,
         target: &Weak<dyn IoWake>,
     ) -> IoAttempt {
-        IoAttempt::Blocked(PendingIo {
+        self.park(Parked {
             process_vm: None,
             binder: None,
             aio: None,
@@ -1984,7 +1986,7 @@ impl DirectSyscalls {
             .get_or_insert_with(Arc::default)
             .lock()
             .unwrap() = Some(work);
-        IoAttempt::Blocked(PendingIo {
+        self.park(Parked {
             process_vm: None,
             binder: None,
             aio: None,
@@ -2460,7 +2462,7 @@ fn copy_import<Q: core::borrow::Borrow<trames_vfs::PathQueries>>(
             let op = trames_vfs::StreamTransfer::tee(input, output, a[2], a[3] as u32)?;
             Ok(CopyStep::Ready(
                 target,
-                trames_vfs::FileCommand::Transfer(Box::new(op)),
+                trames_vfs::FileCommand::Transfer(op),
                 FileOutput::CopyOffsets {
                     from: 0,
                     to: 0,

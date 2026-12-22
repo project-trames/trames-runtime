@@ -5,6 +5,7 @@
 //! resolver and shared inode objects. Lifecycle and namespace changes still join.
 //! No queue lock spans interpreter or native execution.
 use crate::profile::{execution_state, Cpu, SliceOutcome};
+use crate::run_queue::Return;
 use alloc::sync::Arc;
 use core::{
     sync::atomic::AtomicBool, sync::atomic::AtomicUsize, sync::atomic::Ordering, time::Duration,
@@ -18,8 +19,7 @@ pub(crate) use mpsc::Sender;
 #[cfg(target_os = "none")]
 #[path = "workers/resident.rs"]
 mod resident;
-use trames_engine::DecodeStats;
-use trames_memory::{CpuMemory as _, TaskAccess as _};
+use trames_memory::TaskAccess as _;
 use trames_shared::prelude::*;
 use trames_shared::time::Instant;
 
@@ -162,41 +162,9 @@ pub(super) struct Done<C: Cpu> {
     pub exit_groups: Vec<Arc<trames_kernel::task_control::Group>>,
     pub pid: u32,
     pub cpu: crate::registers::Registers<C>,
-    pub elapsed: Duration,
-    pub before: DecodeStats,
-    pub after: DecodeStats,
-    pub worker: usize,
-    /// All retired instructions, including earlier uninterrupted local polls.
-    pub instructions: u64,
-    pub chunks: u64,
-    pub syscalls: u64,
-    pub direct_syscalls: u64,
-    pub futex_wakes: u64,
-    pub futex_woken: u64,
-    pub futex_requeues: u64,
-    pub serviced_syscalls: u64,
-    pub live_mapping_edits: u64,
-    pub live_mapping_time: Duration,
-    pub service_wait: Duration,
-    pub syscall_time: Duration,
-    pub native: trames_accel::native::Metrics,
-    pub rejected_native: Option<(u64, u64, u64)>,
+    pub stats: crate::run_queue::Stats,
     pub waiting: Option<crate::run_queue::WaitState>,
-    pub io: crate::run_queue::Io<Box<trames_linux::PendingIo>>,
-    pub cpu_times: [Duration; 32],
-    pub assignments: u64,
-    pub waits: u64,
-    pub resumes: u64,
-    pub yields: u64,
-    pub io_waits: u64,
-    pub service_waits: u64,
-    pub file_syscalls: u64,
-    pub socket_syscalls: u64,
-    pub timer_syscalls: u64,
-    pub poll_syscalls: u64,
-    pub uring_syscalls: u64,
-    pub fd_syscalls: u64,
-    pub gpu: GpuStats,
+    pub io: crate::run_queue::Io,
     pub gpu_pending: Option<crate::gpu::Compile>,
 }
 pub(super) enum Event<C: Cpu> {
@@ -235,11 +203,13 @@ pub(super) fn native_fault<C: Cpu>(
 fn resolve_fault(
     snapshot: Option<&crate::worker_syscalls::Snapshot>,
     fault: crate::profile::CpuFault,
-    parked: &mut Option<crate::run_queue::WaitState>,
+    waiting: &mut Option<crate::run_queue::WaitState>,
+    action: &mut Option<Return>,
     fatal: &mut Option<crate::profile::CpuFault>,
 ) -> Option<SliceOutcome> {
     if let Some(pending) = fault.pending_page() {
-        *parked = Some(crate::run_queue::WaitState::page(
+        *action = Some(Return::Wait);
+        *waiting = Some(crate::run_queue::WaitState::page(
             crate::run_queue::PageWait::new(pending.wait.clone()),
         ));
         return Some(SliceOutcome::Yield { instructions: 0 });
@@ -506,7 +476,7 @@ impl<C: Cpu> Pool<C> {
             worker.epoch = None;
         }
         if let Event::<C>::Done(done) = &event {
-            self.workers[done.worker]
+            self.workers[done.stats.worker]
                 .lock()
                 .unwrap()
                 .as_mut()
@@ -642,12 +612,13 @@ impl<C: Cpu> Starter<C> {
                 #[cfg(not(target_os="none"))]
                 let mut perf_pacing = PerfPacing::default();
                 #[cfg(target_os="none")]
-                let mut registry = trames_accel::native::Registry::default();
+                let mut native_cache = trames_accel::native::Cache::default();
                 #[cfg(not(target_os="none"))]
-                let mut registry = trames_accel::native::Registry::with_stream_cache(streams);
+                let mut native_cache = trames_accel::native::Cache::with_stream_cache(streams);
                 let mut direct_scratch = Vec::new();
                 let mut file_cache = trames_vfs::DiskReadCache::default();
                 let mut cpu_binding = crate::run_queue::CpuBinding::default();
+                let mut idle = crate::run_queue::CpuIdle::default();
                 let barrier_pending = Arc::new(AtomicBool::new(false));
                 C::bind_worker_pending(&mut engine, &barrier_pending);
                 while let Some(command) = next() {
@@ -664,22 +635,19 @@ impl<C: Cpu> Starter<C> {
                 let mut returned = None;
                 loop {
                     let Some(mut job) = (if let Some(epoch) = &epoch {
-                        epoch.take_turn(index, &mut engine, returned.take())
+                        epoch.take_turn(index, &mut engine, &mut idle, returned.take())
                     } else {
                         single.take()
                     }) else { break };
                     let domain = job.domain.clone();
                     let work = &mut job.work;
-                    if let Some(memory) = work.memory.as_deref_mut() { memory.refresh_mappings(); }
+                    if C::Access::SOFTWARE {
+                        if let Some(memory) = work.memory.as_deref_mut() { memory.resume_mappings(); }
+                    }
                     work.trace.flush();
-                    let mut parked = None;
-                    let mut parked_hardware = None;
-                    let mut parked_io = None;
-                    let mut parked_gpu = None;
-                    let mut maintenance = false;
+                    let mut action = None;
                     let mut thread_exit = None;
                     let mut fatal_fault = None;
-                    let mut yielded = false;
                     let mut vm_checkpoint = false;
                     let mut memory_policy_checkpoint = false;
                     let resident_interrupt = C::resident_interrupt(&mut engine);
@@ -751,7 +719,7 @@ impl<C: Cpu> Starter<C> {
                             if let Some(crate::run_queue::WaitState::Page(wait,_))=&job.waiting {
                                 if let Some(value)=wait.mapping_result {
                                     if !wait.ready(){
-                                        parked=job.waiting.take();
+                                        action = Some(Return::Wait);
                                         break SliceOutcome::Yield{instructions:0};
                                     }
                                     job.waiting=None;
@@ -759,7 +727,7 @@ impl<C: Cpu> Starter<C> {
                                 }
                             }
                             if execution_guard.as_ref().map_or_else(|| domain.as_ref().is_some_and(|domain|domain.interrupted()), |guard|guard.pending()) {
-                                yielded = true;
+                                action = Some(Return::Yield);
                                 break SliceOutcome::Yield { instructions: 0 };
                             }
                             if let Some(snapshot) = &work.syscalls {
@@ -779,7 +747,7 @@ impl<C: Cpu> Starter<C> {
                                     work.cpu.restore_architectural_state(&state);
                                 }
                                 if epoch.is_some() && snapshot.io_signals.effective_affinity() & (1u64 << index) == 0 {
-                                    yielded = true;
+                                    action = Some(Return::Yield);
                                     break SliceOutcome::Yield { instructions: 0 };
                                 }
                                 if let Some(status) = snapshot.io_signals.lifecycle().termination() {
@@ -787,7 +755,7 @@ impl<C: Cpu> Starter<C> {
                                         .or_else(||job.io.retry()?.held.aio.as_ref()).filter(|call|call.must_finish_on_exit()).cloned() {
                                         if call.exit_waiting() && job.io.waiting().is_some_and(|io|!io.signal.ready()
                                             && !io.wake_deadline().is_some_and(|deadline|deadline<=Instant::now())) {
-                                            parked_io=job.io.take_wait();
+                                            action = Some(Return::Io);
                                             break SliceOutcome::Yield { instructions: 0 };
                                         }
                                         let (number,args)=call.entry();
@@ -800,18 +768,18 @@ impl<C: Cpu> Starter<C> {
                                                 syscalls+=1;
                                             }
                                             trames_linux::IoAttempt::Blocked(wait) => {
-                                                job.io=crate::run_queue::Io::Idle;parked_io=Some(wait);
+                                                job.io=crate::run_queue::Io::Armed(wait);action = Some(Return::Io);
                                                 break SliceOutcome::Yield { instructions: 0 };
                                             }
                                             trames_linux::IoAttempt::HostError(error) => {
-                                                epoch.as_ref().unwrap().fail_host_io(error);maintenance=true;
+                                                epoch.as_ref().unwrap().fail_host_io(error);action = Some(Return::Maintenance);
                                                 break SliceOutcome::Yield { instructions: 0 };
                                             }
                                             _=>unreachable!("accepted AIO exit owns no structural import"),
                                         }
                                     }
                                     if snapshot.io_signals.exit_stop_held() || snapshot.io_signals.trace_exit_stop(status, || execution_state(&mut *work.cpu, &mut engine)) {
-                                        maintenance=true;break SliceOutcome::Yield { instructions: 0 };
+                                        action = Some(Return::Maintenance);break SliceOutcome::Yield { instructions: 0 };
                                     }
                                     if let (Some(pending),Some(authority)) = (job.gpu_pending.as_mut(),work.gpu.as_ref()) {
                                         if let Some(compile) = pending.compile.take() { authority.context.abandon(compile.job); }
@@ -833,7 +801,7 @@ impl<C: Cpu> Starter<C> {
                                     || job.waiting.as_ref().is_some_and(crate::run_queue::WaitState::copy_pending)
                                     || retained.copying();
                                 if !copying_control && snapshot.io_signals.trace_control_point(|| execution_state(&mut *work.cpu, &mut engine)) {
-                                    maintenance=true;break SliceOutcome::Yield { instructions: 0 };
+                                    action = Some(Return::Maintenance);break SliceOutcome::Yield { instructions: 0 };
                                 }
                                 if let Some(wake) = snapshot.io_wake.as_ref().filter(|s| s.ready()) { wake.reset(); }
                                 if !snapshot.quiesced() && matches!(&job.waiting,Some(crate::run_queue::WaitState::ClockSleep(w)) if w.ready()) {
@@ -849,13 +817,13 @@ impl<C: Cpu> Starter<C> {
                                         if stopped { work.trace.observe_entry(); }
                                         if wait.release.vfork_child().is_some() { work.trace.record(work.cpu.syscall_result()); }
                                         job.waiting = None;
-                                        if stopped { maintenance = true; break SliceOutcome::Yield { instructions: 0 }; }
+                                        if stopped { action = Some(Return::Maintenance); break SliceOutcome::Yield { instructions: 0 }; }
                                         continue;
                                     }
                                 }
                                 if let Some(crate::run_queue::WaitState::Custody(wait)) = &job.waiting {
                                     if wait.ready() { job.waiting=None; }
-                                    else { maintenance=true;break SliceOutcome::Yield {instructions:0}; }
+                                    else { action = Some(Return::Maintenance);break SliceOutcome::Yield {instructions:0}; }
                                 }
                                 if let Some(crate::run_queue::WaitState::Signal(wait)) = &job.waiting {
                                     if !snapshot.quiesced() {
@@ -871,7 +839,7 @@ impl<C: Cpu> Starter<C> {
                                 if !(snapshot.io_signals.has_pending_frame() || job.waiting.as_ref().is_some_and(crate::run_queue::WaitState::copy_pending)) && work.trace.take_return(|| !snapshot.io_signals.trace_stopped())
                                     && (snapshot.io_signals.trace_syscall_stop(false,||execution_state(&mut *work.cpu, &mut engine))
                                         || snapshot.io_signals.trace_single_step() && crate::profile::syscall_step(&snapshot.io_signals, &mut *work.cpu, &mut engine)) {
-                                    maintenance=true;break SliceOutcome::Yield {instructions:0};
+                                    action = Some(Return::Maintenance);break SliceOutcome::Yield {instructions:0};
                                 }
                                 if let Some(crate::run_queue::WaitState::Child(wait)) = &job.waiting {
                                     if !snapshot.quiesced() {
@@ -882,8 +850,8 @@ impl<C: Cpu> Starter<C> {
                                     }
                                 }
                                     }
-                                if let Some((sig, shared, action)) = snapshot.next_io_signal() {
-                                    let disposition = trames_kernel::signal::disposition(sig, action);
+                                if let Some((sig, shared, signal_action)) = snapshot.next_io_signal() {
+                                    let disposition = trames_kernel::signal::disposition(sig, signal_action);
                                     let namespace_init = snapshot.io_routes.namespace.is_nested() && snapshot.task_ids.tgid == 1;
                                     let boundary = retained.boundary(
                                         job.waiting.as_ref(), snapshot.io_signals.has_pending_frame(),
@@ -904,9 +872,9 @@ impl<C: Cpu> Starter<C> {
                                         continue;
                                     }
                                     if sig!=9 && !stop_held && snapshot.io_signals.trace_point(sig,Some(shared),||execution_state(&mut *work.cpu, &mut engine)) {
-                                        maintenance=true;break SliceOutcome::Yield {instructions:0};
+                                        action = Some(Return::Maintenance);break SliceOutcome::Yield {instructions:0};
                                     }
-                                    if action.handler == 0 && namespace_init && !matches!(sig, 9 | 19) || disposition == trames_kernel::signal::Disposition::Ignore {
+                                    if signal_action.handler == 0 && namespace_init && !matches!(sig, 9 | 19) || disposition == trames_kernel::signal::Disposition::Ignore {
                                         snapshot.io_signals.take(sig, shared);
                                         continue;
                                     }
@@ -919,7 +887,7 @@ impl<C: Cpu> Starter<C> {
                                             snapshot.io_signals.take(sig,shared);continue;
                                         }
                                         if snapshot.io_signals.lifecycle().consume_stop(sig,||snapshot.io_signals.take(sig,shared).is_some()) {
-                                            maintenance=true;break SliceOutcome::Yield {instructions:0};
+                                            action = Some(Return::Maintenance);break SliceOutcome::Yield {instructions:0};
                                         }
                                         continue;
                                     }
@@ -932,18 +900,20 @@ impl<C: Cpu> Starter<C> {
                                         }
                                         #[cfg(feature = "guest-amd64")]
                                         work.trace.resolve_pause_restart(&mut *work.cpu, true);
-                                        if let Some((action, info)) = snapshot.actions.take_handler(&snapshot.io_signals, sig, shared) {
+                                        if let Some((handler, info)) = snapshot.actions.take_handler(&snapshot.io_signals, sig, shared) {
                                             let io = job.io.interrupt();
-                                            let delivery = crate::run_queue::Delivery::new(sig, info, action, job.waiting.take(), io);
+                                            let delivery = crate::run_queue::Delivery::new(sig, info, handler, job.waiting.take(), io);
                                             let Some(delivered) = crate::profile::user(work.memory.as_deref_mut().expect("signal completion View"), |memory| delivery.progress(memory)) else {
                                                 if let Some(signal) = &snapshot.io_wake { delivery.bind(signal); }
-                                                parked = Some(crate::run_queue::WaitState::Delivery(delivery));
+                                                job.waiting = Some(crate::run_queue::WaitState::Delivery(delivery));
+                                                action = Some(Return::Wait);
                                                 break SliceOutcome::Yield { instructions: 0 };
                                             };
                                             if delivered.completion.as_ref().is_some_and(|completion|completion.io.is_some()) { syscalls += 1; }
                                             match crate::profile::user(work.memory.as_deref_mut().expect("signal View"), |memory| snapshot.finish_delivery(&mut *work.cpu, memory, &mut work.trace, delivered)) {
                                                 Ok(Some(fault)) => {
-                                                    parked=Some(crate::run_queue::WaitState::page(crate::run_queue::PageWait::new(fault.wait)));
+                                                    job.waiting = Some(crate::run_queue::WaitState::page(crate::run_queue::PageWait::new(fault.wait)));
+                                                    action = Some(Return::Wait);
                                                     break SliceOutcome::Yield { instructions:0 };
                                                 }
                                                 Err(_) => { snapshot.io_signals.lifecycle().request_exit(11); },
@@ -956,7 +926,7 @@ impl<C: Cpu> Starter<C> {
                                 }
                                 if let Some(crate::run_queue::WaitState::Delivery(delivery)) = &job.waiting {
                                     if !delivery.ready() {
-                                        parked = job.waiting.take();
+                                        action = Some(Return::Wait);
                                         break SliceOutcome::Yield { instructions: 0 };
                                     }
                                     let delivered = crate::profile::user(work.memory.as_deref_mut().expect("signal completion View"), |memory| delivery.progress(memory));
@@ -968,21 +938,22 @@ impl<C: Cpu> Starter<C> {
                                         if delivered.completion.as_ref().is_some_and(|completion|completion.io.is_some()) { syscalls += 1; }
                                         match crate::profile::user(work.memory.as_deref_mut().expect("signal View"), |memory| snapshot.finish_delivery(&mut *work.cpu, memory, &mut work.trace, delivered)) {
                                             Ok(Some(fault)) => {
-                                                parked=Some(crate::run_queue::WaitState::page(crate::run_queue::PageWait::new(fault.wait)));
+                                                job.waiting = Some(crate::run_queue::WaitState::page(crate::run_queue::PageWait::new(fault.wait)));
+                                                action = Some(Return::Wait);
                                                 break SliceOutcome::Yield { instructions:0 };
                                             }
                                             Err(_) => { snapshot.io_signals.lifecycle().request_exit(11); },
                                             Ok(None) => {},
                                         }
                                     } else if delivery.external() {
-                                        parked = job.waiting.take();
+                                        action = Some(Return::Wait);
                                         break SliceOutcome::Yield { instructions: 0 };
                                     } else { job.waiting=None; }
                                     continue;
                                 }
                                 if snapshot.io_signals.has_pending_frame() {
                                     if matches!(&job.waiting, Some(crate::run_queue::WaitState::Page(wait, _)) if !wait.ready()) {
-                                        parked=job.waiting.take();
+                                        action = Some(Return::Wait);
                                         break SliceOutcome::Yield { instructions:0 };
                                     }
                                     job.waiting=None;
@@ -991,7 +962,8 @@ impl<C: Cpu> Starter<C> {
                                     }
                                     match snapshot.resume_io_frame(&mut *work.cpu, work.memory.as_deref_mut().expect("original signal frame View")) {
                                         Ok((Some(fault), _)) => {
-                                            parked=Some(crate::run_queue::WaitState::page(crate::run_queue::PageWait::new(fault.wait)));
+                                            job.waiting = Some(crate::run_queue::WaitState::page(crate::run_queue::PageWait::new(fault.wait)));
+                                            action = Some(Return::Wait);
                                             break SliceOutcome::Yield { instructions:0 };
                                         }
                                         Err((_, true)) => {
@@ -1007,7 +979,7 @@ impl<C: Cpu> Starter<C> {
                             }
                             if let Some(crate::run_queue::WaitState::Cgroup(deadline)) = &job.waiting {
                                 if *deadline > Instant::now() {
-                                    parked = job.waiting.take();
+                                    action = Some(Return::Wait);
                                     break SliceOutcome::Yield { instructions: 0 };
                                 }
                                 job.waiting = None;
@@ -1018,14 +990,14 @@ impl<C: Cpu> Starter<C> {
                             }
                             if let Some(crate::run_queue::WaitState::Barrier(wait)) = &job.waiting {
                                 if let Some(value) = wait.finish() { work.trace.finish(&mut *work.cpu, value); job.waiting=None; continue; }
-                                maintenance=true; break SliceOutcome::Yield { instructions:0 };
+                                action = Some(Return::Maintenance); break SliceOutcome::Yield { instructions:0 };
                             }
                             if let Some(crate::run_queue::WaitState::Policy(wait)) = &job.waiting {
                                 if let Some(result)=wait.run() {
                                     work.trace.finish(&mut *work.cpu, result.unwrap_or_else(|e|0u64.wrapping_sub(e.0 as u64)));
                                     job.waiting=None;continue;
                                 }
-                                maintenance=true;break SliceOutcome::Yield {instructions:0};
+                                action = Some(Return::Maintenance);break SliceOutcome::Yield {instructions:0};
                             }
                             if let Some(crate::run_queue::WaitState::Namespace(wait)) = &job.waiting {
                                 if let Some((state, result)) = wait.run() {
@@ -1033,7 +1005,7 @@ impl<C: Cpu> Starter<C> {
                                     job.waiting = None;
                                     continue;
                                 }
-                                maintenance = true;
+                                action = Some(Return::Maintenance);
                                 break SliceOutcome::Yield { instructions: 0 };
                             }
                             if work.syscalls.as_ref().is_some_and(|s|s.quiesced()) {
@@ -1041,7 +1013,7 @@ impl<C: Cpu> Starter<C> {
                                 let kernel_pending=job.entry.outcome.is_some()
                                     || job.gpu_pending.as_ref().is_some_and(|g|g.compile.is_some())
                                     || job.io.committed();
-                                if !kernel_pending {maintenance=true;break SliceOutcome::Yield {instructions:0};}
+                                if !kernel_pending {action = Some(Return::Maintenance);break SliceOutcome::Yield {instructions:0};}
                             }
                             if let Some(epoch) = &epoch {
                                 if job.uring.is_none() { job.uring = work.syscalls.as_ref().and_then(|snapshot| snapshot.direct.uring_background(work.pid, &epoch.io_target)); }
@@ -1056,7 +1028,7 @@ impl<C: Cpu> Starter<C> {
                                         }
                                         Err(error) => {
                                             epoch.fail_host_io(error);
-                                            maintenance = true;
+                                            action = Some(Return::Maintenance);
                                             break SliceOutcome::Yield { instructions: 0 };
                                         }
                                     }
@@ -1067,7 +1039,7 @@ impl<C: Cpu> Starter<C> {
                                     || job.waiting.is_some()
                                     || job.io.waiting().is_some_and(|io| !io.signal.ready() && !io.wake_deadline().is_some_and(|d| d <= Instant::now()))
                                     || job.gpu_pending.as_ref().is_some_and(|gpu| gpu.waiting()) {
-                                    maintenance = true; break SliceOutcome::Yield { instructions: 0 };
+                                    action = Some(Return::Maintenance); break SliceOutcome::Yield { instructions: 0 };
                                 }
                                 job.hardware_wait = None;
                             }
@@ -1077,7 +1049,7 @@ impl<C: Cpu> Starter<C> {
                                 let accepted = pending.compile.is_some();
                                 let call = pending.call;
                                 if C::EXACT_INSTRUCTIONS && !accepted && credit == 0 {
-                                    let Some(claimed) = work.control.claim() else { job.gpu_pending = Some(pending); yielded = !work.control.stopped(); break SliceOutcome::Yield { instructions: 0 }; };
+                                    let Some(claimed) = work.control.claim() else { job.gpu_pending = Some(pending); action = (!work.control.stopped()).then_some(Return::Yield); break SliceOutcome::Yield { instructions: 0 }; };
                                     credit = claimed;
                                 }
                                 let epoch = epoch.as_ref().expect("GPU cohort wait");
@@ -1090,14 +1062,14 @@ impl<C: Cpu> Starter<C> {
                                     crate::gpu::Attempt::Complete(Err(error)) => {
                                         gpu_stats.native_error(call.pc, call.operation, &error);
                                         let fault = native_fault(&mut *work.cpu, error, call.pc, trames_vulkan::PROFILE, 1, &mut rejected_native);
-                                        if let Some(result) = resolve_fault(work.syscalls.as_ref(), fault, &mut parked, &mut fatal_fault) {
+                                        if let Some(result) = resolve_fault(work.syscalls.as_ref(), fault, &mut job.waiting, &mut action, &mut fatal_fault) {
                                             break result;
                                         }
                                         continue;
                                     }
                                     crate::gpu::Attempt::Blocked(pending) => {
                                         if !accepted && pending.compile.is_some() { instructions += 1; credit = credit.saturating_sub(1); }
-                                        parked_gpu = Some(pending); break SliceOutcome::Yield { instructions: 0 };
+                                        job.gpu_pending = Some(pending); action = Some(Return::Gpu); break SliceOutcome::Yield { instructions: 0 };
                                     }
                                     crate::gpu::Attempt::Checkpoint => {
                                         assert!(!accepted, "cannot replay an accepted GPU compile");
@@ -1126,8 +1098,9 @@ impl<C: Cpu> Starter<C> {
                                         ) {
                                             Ok(result) => result,
                                             Err((file, wait)) => {
-                                                job.io = crate::run_queue::Io::Retry(IoCall::from_file_checkpoint(file, number, args));
-                                                parked = Some(crate::run_queue::WaitState::Custody(Arc::new(wait)));
+                                                job.io = crate::run_queue::Io::Retry(snapshot.direct.retain_call(IoCall::from_file_checkpoint(file, number, args)));
+                                                job.waiting = Some(crate::run_queue::WaitState::Custody(Arc::new(wait)));
+                                                action = Some(Return::Wait);
                                                 break SliceOutcome::Yield { instructions: 0 };
                                             }
                                         }
@@ -1138,7 +1111,7 @@ impl<C: Cpu> Starter<C> {
                                 let retry = match result {
                                     IoAttempt::HostError(error) => {
                                         epoch.as_ref().unwrap().fail_host_io(error);
-                                        maintenance = true;
+                                        action = Some(Return::Maintenance);
                                         break SliceOutcome::Yield { instructions: 0 };
                                     }
                                     IoAttempt::Complete(result) => {
@@ -1150,12 +1123,13 @@ impl<C: Cpu> Starter<C> {
                                     }
                                     IoAttempt::Blocked(pending) => {
                                         if let Some(wait) = &pending.retained_poll { snapshot.begin_wait_mask(wait); }
-                                        parked_io = Some(pending);
+                                        job.io = crate::run_queue::Io::Armed(pending);
+                                        action = Some(Return::Io);
                                         break SliceOutcome::Yield { instructions: 0 };
                                     }
                                     IoAttempt::FileCheckpoint(file) => Some(IoCall::from_file_checkpoint(file, number, args)),
-                                    IoAttempt::ByteCheckpoint(file) => Some(IoCall::from_byte(file, number, args)),
-                                    IoAttempt::SocketCheckpoint(socket) => Some(IoCall::from_socket(socket)),
+                                    IoAttempt::ByteCheckpoint(file) => Some(IoCall::from_byte(*file, number, args)),
+                                    IoAttempt::SocketCheckpoint(socket) => Some(IoCall::from_socket(*socket)),
                                     IoAttempt::WaitCheckpoint(wait) => Some(IoCall::from_wait(wait)),
                                     IoAttempt::Checkpoint => None,
                                 };
@@ -1163,7 +1137,7 @@ impl<C: Cpu> Starter<C> {
                                 // registers. No resource is cloned in anticipation.
                                 let (number, args) = if let Some(call) = retry {
                                     let abi = (call.number, call.args);
-                                    job.io = crate::run_queue::Io::Retry(call);
+                                    job.io = crate::run_queue::Io::Retry(snapshot.direct.retain_call(call));
                                     abi
                                 } else { (number, args) };
                                 for (i, value) in args.into_iter().enumerate() {
@@ -1175,7 +1149,7 @@ impl<C: Cpu> Starter<C> {
                             // Remote servicing can wake a job while the tracer
                             // still owns its entry stop. Keep the accepted SVC.
                             if work.syscalls.as_ref().is_some_and(|s| if job.entry.outcome.is_some() { s.io_signals.trace_stopped() } else { s.quiesced() }) {
-                                maintenance=true;break SliceOutcome::Yield {instructions:0};
+                                action = Some(Return::Maintenance);break SliceOutcome::Yield {instructions:0};
                             }
                             if job.entry.outcome.is_none() {
                                 if let Some(snapshot) = &work.syscalls {
@@ -1183,7 +1157,8 @@ impl<C: Cpu> Starter<C> {
                                         Ok(true) => {},
                                         Ok(false) => continue,
                                         Err(fault) => {
-                                            parked = Some(crate::run_queue::WaitState::page(crate::run_queue::PageWait::new(fault.wait)));
+                                            job.waiting = Some(crate::run_queue::WaitState::page(crate::run_queue::PageWait::new(fault.wait)));
+                                            action = Some(Return::Wait);
                                             break SliceOutcome::Yield { instructions: 0 };
                                         }
                                     }
@@ -1194,12 +1169,13 @@ impl<C: Cpu> Starter<C> {
                                 let elapsed = now.saturating_duration_since(resource_start);
                                 resource_start = now;
                                 if let Some(deadline) = task.resource_deadline(now, elapsed).filter(|deadline| *deadline > now) {
-                                    parked = Some(crate::run_queue::WaitState::Cgroup(deadline));
+                                    job.waiting = Some(crate::run_queue::WaitState::Cgroup(deadline));
+                                    action = Some(Return::Wait);
                                     break SliceOutcome::Yield { instructions: 0 };
                                 }
                             }
                             if epoch.as_ref().is_some_and(|epoch| epoch.should_yield(index, began, instructions != 0 || syscalls != 0 || (!C::EXACT_INSTRUCTIONS && chunks != 0))) {
-                                yielded = true;
+                                action = Some(Return::Yield);
                                 break SliceOutcome::Yield { instructions: 0 };
                             }
                             // A saved SVC or fault already spent its instruction
@@ -1207,7 +1183,7 @@ impl<C: Cpu> Starter<C> {
                             if C::EXACT_INSTRUCTIONS && credit == 0 && !matches!(job.entry.outcome,
                                 Some(SliceOutcome::Syscall { .. } | SliceOutcome::Fault(_))) {
                                 let Some(claimed) = work.control.claim() else {
-                                    yielded = !work.control.stopped();
+                                    action = (!work.control.stopped()).then_some(Return::Yield);
                                     break SliceOutcome::Yield { instructions: 0 };
                                 };
                                 credit = claimed;
@@ -1216,7 +1192,7 @@ impl<C: Cpu> Starter<C> {
                             work.trace.resolve_pause_restart(&mut *work.cpu, false);
                             let stepping = work.syscalls.as_ref().is_some_and(|s| s.io_signals.trace_single_step());
                             if stepping && work.syscalls.as_ref().is_some_and(|s| crate::profile::pending_step(&s.io_signals, &mut *work.cpu, &mut engine)) {
-                                maintenance=true;break SliceOutcome::Yield {instructions:0};
+                                action = Some(Return::Maintenance);break SliceOutcome::Yield {instructions:0};
                             }
                             let budget = if stepping { credit.min(1) } else { credit };
                             work.cpu.set_single_step(stepping);
@@ -1241,9 +1217,9 @@ impl<C: Cpu> Starter<C> {
                                         Err(error) => break SliceOutcome::Fault(error),
                                     };
                                     if let Some(interrupt) = interrupt {
-                                        if control_lease.as_ref().is_some_and(|lease|!lease.bind_interrupt(interrupt.clone()) || work.syscalls.as_ref().is_some_and(|s|s.frozen())) {maintenance=true;break SliceOutcome::Yield {instructions:0};}
+                                        if control_lease.as_ref().is_some_and(|lease|!lease.bind_interrupt(interrupt.clone()) || work.syscalls.as_ref().is_some_and(|s|s.frozen())) {action = Some(Return::Maintenance);break SliceOutcome::Yield {instructions:0};}
                                         if execution_guard.as_ref().is_some_and(|guard| !guard.bind_interrupt(interrupt.clone())) {
-                                            yielded = true; break SliceOutcome::Yield { instructions: 0 };
+                                            action = Some(Return::Yield); break SliceOutcome::Yield { instructions: 0 };
                                         }
                                         if let Some(epoch) = &epoch { epoch.bind_execution(index,began,interrupt); }
                                     }
@@ -1284,12 +1260,12 @@ impl<C: Cpu> Starter<C> {
                                 #[cfg(not(target_os="none"))]
                                 let result = if C::EXACT_INSTRUCTIONS && work.cpu.inline_native_calls()
                                     && !stepping && !profile_native_overlap && perf_execution.is_none() {
-                                    let mut calls = 0;
                                     let pid = work.pid;
                                     let gpu = &work.gpu;
                                     let mut handler = NativeContinuation(|memory: &mut C::Access, call: trames_engine::NativeCall| {
                                         let trames_engine::NativeCall { pc, module, function, args } = call;
                                         if matches!(module, trames_video::PROFILE | trames_audio::PROFILE) { return None; }
+                                        let mut registry = native_cache.worker(&mut job.stats.native);
                                         let result = if module == trames_vulkan::PROFILE {
                                             let (Some(epoch), Some(gpu)) = (epoch.as_ref(), gpu.as_ref()) else { return None; };
                                             match crate::profile::authorize_native(&mut registry, memory, pc, module, function) {
@@ -1304,15 +1280,22 @@ impl<C: Cpu> Starter<C> {
                                             }
                                         } else { registry.invoke(memory, pc, module, function, args) };
                                         match result {
-                                            Ok(value) => { calls += 1; Some(trames_engine::NativeReturn { value: value.value, fallback: value.fallback }) }
+                                            Ok(value) => {
+                                                inline_continue = work.control.stopped()
+                                                    || barrier_pending.load(Ordering::Relaxed)
+                                                    || domain.as_ref().is_some_and(|d| d.interrupted())
+                                                    || epoch.as_ref().is_some_and(|e| e.should_yield(index, began, true))
+                                                    || snapshot.and_then(|s| s.io_wake.as_ref()).is_some_and(|wake| wake.ready());
+                                                Some(trames_engine::NativeReturn {
+                                                    value: value.value, fallback: value.fallback, review: inline_continue,
+                                                })
+                                            }
                                             Err(error) => { inline_error = Some(error); None }
                                         }
                                     });
-                                    let result = work.cpu.run_scheduled_native(&mut engine,
+                                    work.cpu.run_scheduled_native(&mut engine,
                                         work.memory.as_deref_mut().expect("worker view"), budget,
-                                        precise, &mut handler);
-                                    inline_continue = calls == 32 && matches!(result, SliceOutcome::Yield { instructions } if instructions < budget);
-                                    result
+                                        precise, &mut handler)
                                 } else if let Some(enter) = C::PARKABLE.filter(|_| !precise) {
                                     let mut pause = crate::run_queue::mm_pause::Pause {
                                         slice: slice(), pid: work.pid, shared_raw: work.cpu.shared_raw_memory(),
@@ -1330,7 +1313,9 @@ impl<C: Cpu> Starter<C> {
                                 result
                             };
                             // CPU loans ended before host syscall/native/fault handling.
-                            if let Some(memory) = work.memory.as_deref_mut() { memory.refresh_mappings(); }
+                            if C::Access::SOFTWARE {
+                                if let Some(memory) = work.memory.as_deref_mut() { memory.resume_mappings(); }
+                            }
                             if perf_execution.is_none() {perf_execution=work.syscalls.as_ref().and_then(|snapshot|snapshot.perf_execution(index,work.cpu.program_counter()));}
                             if let (Some(snapshot),Some(perf))=(&work.syscalls,perf_execution.as_mut()) {
                                 perf.boundary(work.cpu.program_counter(),snapshot.started.elapsed().as_nanos().min(u64::MAX as u128) as u64,false);
@@ -1343,7 +1328,8 @@ impl<C: Cpu> Starter<C> {
                             }
                             if let Some(wait) = C::take_hardware_wait(&mut engine) {
                                 let wait=work.syscalls.as_ref().and_then(|s|s.io_signals.cgroup()).and_then(|task|task.memory_pressure_task()).map_or_else(||wait.clone(),|task|task.hardware_wait(wait.clone()));
-                                parked_hardware = Some(wait);
+                                job.hardware_wait = Some(wait);
+                                action = Some(Return::Hardware);
                                 break result;
                             }
                             // Replaying a saved exit performs only kernel work.
@@ -1362,10 +1348,10 @@ impl<C: Cpu> Starter<C> {
                             if stepping && (matches!(&result, SliceOutcome::Yield { instructions: 1 }) && C::EXACT_INSTRUCTIONS
                                 || matches!(&result, SliceOutcome::Fault(fault) if fault.is_single_step()))
                                 && work.syscalls.as_ref().is_some_and(|s| s.io_signals.trace_step_stop(|| execution_state(&mut *work.cpu, &mut engine))) {
-                                maintenance=true;break SliceOutcome::Yield {instructions:0};
+                                action = Some(Return::Maintenance);break SliceOutcome::Yield {instructions:0};
                             }
                             if let SliceOutcome::Fault(fault) = result {
-                                if let Some(result) = resolve_fault(work.syscalls.as_ref(), fault, &mut parked, &mut fatal_fault) {
+                                if let Some(result) = resolve_fault(work.syscalls.as_ref(), fault, &mut job.waiting, &mut action, &mut fatal_fault) {
                                     break result;
                                 }
                                 continue;
@@ -1377,7 +1363,7 @@ impl<C: Cpu> Starter<C> {
                                     // retries of this entry must not execute or account the instruction again.
                                     work.trace.observe_entry();
                                     job.entry.outcome=Some(result);
-                                    maintenance=true;break SliceOutcome::Yield {instructions:0};
+                                    action = Some(Return::Maintenance);break SliceOutcome::Yield {instructions:0};
                                 }
                                 #[cfg(feature = "guest-amd64")]
                                 if !fresh_entry && work.syscalls.as_ref().is_some_and(|snapshot| snapshot.io_signals.take_trace_syscall_skip()) {
@@ -1401,10 +1387,6 @@ impl<C: Cpu> Starter<C> {
                                 syscalls += step.syscalls;
                                 syscall_time += step.time;
                                 thread_exit = step.thread_exit;
-                                parked = step.parked;
-                                parked_io = step.io;
-                                maintenance = step.maintenance;
-                                yielded = step.yielded;
                                 vm_checkpoint = step.scoped;
                                 // An accepted AIO import resumes in the same path as a
                                 // woken copy. It never re-enters syscall policy or lookup.
@@ -1414,7 +1396,10 @@ impl<C: Cpu> Starter<C> {
                                     vm_checkpoint = false;
                                     continue;
                                 }
-                                if let Some(outcome) = step.outcome { break outcome; }
+                                if let Some(outcome) = step.outcome {
+                                    action = step.action;
+                                    break outcome;
+                                }
                                 continue;
                             }
                             if let SliceOutcome::NativeCall {
@@ -1430,6 +1415,7 @@ impl<C: Cpu> Starter<C> {
                                 let gpu = work.gpu.as_ref().filter(|_| *module == trames_vulkan::PROFILE && (epoch.is_some() || !matches!(args[0], 27 | 70 | 110 | 111 | 201 | 202)));
                                 let video = work.gpu.as_ref().filter(|_| *module == trames_video::PROFILE);
                                 let audio=work.audio.as_ref().filter(|_|*module==trames_audio::PROFILE);
+                                let mut registry = native_cache.worker(&mut job.stats.native);
                                 let native = if let Some(error) = inline_error.take() { Err(error) } else if let Some(authority)=audio {
                                     crate::profile::authorize_native(&mut registry, work.memory.as_deref().expect("worker view"),*pc,*module,*function)
                                         .and_then(|()|crate::devices::audio_for_guest(&authority.context,Some(&authority.events),work.memory.as_deref_mut().expect("worker view"),args[0],args[1],args[2]).map_err(trames_accel::native::Error::Memory))
@@ -1453,7 +1439,7 @@ impl<C: Cpu> Starter<C> {
                                                     // An accepted asynchronous request owns its HLT
                                                     // retirement now, exactly like a blocking SVC.
                                                     if pending.compile.is_some() { instructions += 1; credit = credit.saturating_sub(1); }
-                                                    parked_gpu = Some(pending); break SliceOutcome::Yield { instructions: 0 };
+                                                    job.gpu_pending = Some(pending); action = Some(Return::Gpu); break SliceOutcome::Yield { instructions: 0 };
                                                 }
                                                 crate::gpu::Attempt::Checkpoint => { credit = credit.saturating_sub(1); vm_checkpoint = source_native(work, Some(epoch)); break result; }
                                             }
@@ -1494,7 +1480,7 @@ impl<C: Cpu> Starter<C> {
                                             credit -= 1;
                                         }
                                         if stepping && work.syscalls.as_ref().is_some_and(|s| s.io_signals.trace_step_stop(||execution_state(&mut *work.cpu, &mut engine))) {
-                                            maintenance=true;break SliceOutcome::Yield {instructions:0};
+                                            action = Some(Return::Maintenance);break SliceOutcome::Yield {instructions:0};
                                         }
                                         continue;
                                     }
@@ -1511,7 +1497,7 @@ impl<C: Cpu> Starter<C> {
                                             gpu_stats.native_error(*pc, args[0], &error);
                                         }
                                         let fault = native_fault(&mut *work.cpu, error, *pc, *module, *function, &mut rejected_native);
-                                        if let Some(result) = resolve_fault(work.syscalls.as_ref(), fault, &mut parked, &mut fatal_fault) {
+                                        if let Some(result) = resolve_fault(work.syscalls.as_ref(), fault, &mut job.waiting, &mut action, &mut fatal_fault) {
                                             break result;
                                         }
                                         continue;
@@ -1521,10 +1507,10 @@ impl<C: Cpu> Starter<C> {
                             if !C::EXACT_INSTRUCTIONS && matches!(result,SliceOutcome::Yield {instructions:0}) {
                                 // A cooperative physical interrupt is latched in
                                 // this assignment. Requeue to obtain a fresh token.
-                                yielded=true; break result;
+                                action = Some(Return::Yield); break result;
                             }
                             #[cfg(not(target_os="none"))]
-                            if inline_continue { continue; }
+                            if inline_continue && matches!(result, SliceOutcome::Yield { instructions } if instructions < budget) { continue; }
                             if !stepping && !work.control.precise_budget()
                                 && matches!(result, SliceOutcome::Yield { instructions } if instructions != 0)
                             {
@@ -1544,7 +1530,7 @@ impl<C: Cpu> Starter<C> {
                     }))
                     .ok();
                     #[cfg(all(target_os = "none", feature = "handoff-probe"))]
-                    if parked.as_ref().is_some_and(crate::run_queue::WaitState::woken) {
+                    if action == Some(Return::Wait) && job.waiting.as_ref().is_some_and(crate::run_queue::WaitState::woken) {
                         crate::handoff::Event::Running.record();
                     }
                     // Complete on the original engine even after a caught panic;
@@ -1588,12 +1574,12 @@ impl<C: Cpu> Starter<C> {
                     // assignment ends, avoiding a global RMW pair per libc call.
                     // Syscall, deferred native, fault and yield request a checkpoint
                     // immediately, before the coordinator receives this message.
-                    if thread_exit.is_none() && !maintenance && parked.is_none() && parked_hardware.is_none() && parked_io.is_none() && parked_gpu.is_none() && !yielded && !vm_checkpoint {
+                    if thread_exit.is_none() && action.is_none() && !vm_checkpoint {
                         if epoch.as_ref().is_some_and(|epoch| epoch.source_lifecycle()) && matches!(outcome, Some(SliceOutcome::Syscall { .. } | SliceOutcome::NativeCall { .. })) {
                             if matches!(outcome, Some(SliceOutcome::NativeCall { .. })) { credit = credit.saturating_sub(1); }
                             vm_checkpoint = true;
                         } else if let Some(epoch) = epoch.as_ref().filter(|epoch| epoch.source_session()) {
-                            if matches!(outcome, Some(SliceOutcome::Yield { .. })) { yielded = true; }
+                            if matches!(outcome, Some(SliceOutcome::Yield { .. })) { action = Some(Return::Yield); }
                             else if let Some(SliceOutcome::Fault(trames_engine::CpuFault::Host(error))) = &outcome { epoch.fail_execution(crate::RuntimeError::Backend(error.clone())); }
                             else if let Some(SliceOutcome::Fault(fault)) = &outcome {
                                 epoch.fail_execution(crate::RuntimeError::Backend(format!("pid {} escaped worker fault {fault}", work.pid)));
@@ -1642,15 +1628,13 @@ impl<C: Cpu> Starter<C> {
                         stats.futex_woken = snapshot.futex.woken();
                         stats.futex_requeues = snapshot.futex.requeues();
                     }
-                    registry.metrics.worker_calls = registry.metrics.calls;
-                    stats.native.merge(core::mem::take(&mut registry.metrics));
                     stats.rejected_native = rejected_native.or(stats.rejected_native);
                     #[cfg(all(target_os = "none", feature = "handoff-probe"))]
-                    if parked.as_ref().is_some_and(crate::run_queue::WaitState::woken) {
+                    if action == Some(Return::Wait) && job.waiting.as_ref().is_some_and(crate::run_queue::WaitState::woken) {
                         crate::handoff::Event::Retiring.record();
                     }
                     if let Some(lease)=control_lease {
-                        let held=job.stop_hold().map(|held|held || vm_checkpoint || (!maintenance && !yielded && parked.is_none() && parked_hardware.is_none() && parked_io.is_none() && parked_gpu.is_none() && matches!(outcome,Some(SliceOutcome::Syscall{..}|SliceOutcome::NativeCall{..}|SliceOutcome::Fault(_)))));
+                        let held=job.stop_hold().map(|held|held || vm_checkpoint || (action.is_none() && matches!(outcome,Some(SliceOutcome::Syscall{..}|SliceOutcome::NativeCall{..}|SliceOutcome::Fault(_)))));
                         lease.finish(held);
                     }
                     if let Some(task)=job.work.syscalls.as_ref().and_then(|s|s.io_signals.cgroup()) {
@@ -1664,19 +1648,11 @@ impl<C: Cpu> Starter<C> {
                     // only its Box pointer enters the shared queues.
                     if let Some(epoch) = &epoch {
                         if vm_checkpoint {
-                            if let Some(wait) = parked.take() { job.waiting = Some(wait); }
-                            if let Some(wait) = parked_io.take() { job.io = crate::run_queue::Io::Armed(wait); }
-                            if let Some(wait) = parked_hardware.take() { job.hardware_wait = Some(wait); }
-                            if let Some(wait) = parked_gpu.take() { job.gpu_pending = Some(wait); }
                             epoch.checkpoint(job, outcome.expect("scoped CPU outcome"));
                             continue;
                         }
-                        if maintenance { epoch.park_maintenance(job); continue; }
-                        if let Some(wait) = parked_hardware { epoch.park_hardware(job, wait); continue; }
-                        if let Some(pending) = parked_io { epoch.park_io(job, pending); continue; }
-                        if let Some(pending) = parked_gpu { epoch.park_gpu(job, pending); continue; }
-                        if parked.is_some() || yielded {
-                            returned = Some((job, parked));
+                        if let Some(action) = action {
+                            returned = Some((job, action));
                             continue;
                         }
                         let mut completed = if let Some(status)=thread_exit {
@@ -1688,7 +1664,6 @@ impl<C: Cpu> Starter<C> {
                         completed.fatal_fault = fatal_fault;
                         epoch.finish(completed);
                     } else {
-                        if let Some(wait) = parked { job.waiting = Some(wait); }
                         if done.send(Event::<C>::Done(Box::new(job.finish(outcome, 0)))).is_err() { return; }
                     }
                     }

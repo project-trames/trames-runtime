@@ -205,15 +205,15 @@ impl Vfs {
         mut copy: impl FnMut(usize, &[u8]) -> Result<()>,
     ) -> Result<Vec<u8>> {
         let d = self.descriptor(fd)?;
-        self.getdents_description(&d, count, &mut copy)
+        self.getdents_description(&d.open, count, &mut copy)
     }
     pub(super) fn getdents_description(
         &self,
-        d: &Descriptor,
+        d: &OpenHandle,
         count: usize,
         copy: &mut directory::CopyDirents<'_>,
     ) -> Result<Vec<u8>> {
-        let o = d.open.borrow();
+        let o = d.borrow();
         if count > i32::MAX as usize {
             return Err(Errno(22));
         }

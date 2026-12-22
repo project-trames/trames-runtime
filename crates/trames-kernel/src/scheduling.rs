@@ -29,11 +29,7 @@ impl Authority {
 
 /// Import has already zero-extended a short mask and truncated its tail.
 pub fn affinity(bytes: [u8; 8], cpus: usize, allowed: u64) -> Result<u64, u32> {
-    let valid = if cpus >= 64 {
-        u64::MAX
-    } else {
-        (1u64 << cpus) - 1
-    };
+    let valid = crate::placement::cpu_mask(cpus);
     let mask = u64::from_le_bytes(bytes) & valid;
     if mask & allowed == 0 {
         return Err(22);

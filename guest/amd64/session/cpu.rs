@@ -17,7 +17,7 @@ use trames_execution::{
     X86_64Abi, X86_64Exception, X86_64Features, X86_64RegisterFile, X86_64Registers,
     X86_64UserState,
 };
-use trames_kernel::signal::x86_64::{classify_exception, Exception};
+use trames_kernel::signal::x86_64::{classify_trap, Exception};
 use trames_memory::{HardwareFault, HardwareStorage, MemoryError};
 pub const FEATURES: X86_64Features = X86_64Features;
 pub const NAMES: &str = "fpu tsc msr pae cx8 cmov mmx fxsr sse sse2 syscall nx lm";
@@ -67,6 +67,13 @@ pub fn descriptor_pa(word: u64, shift: u32) -> u64 {
     word & 0x000f_ffff_ffff_f000
 }
 pub const BROADCAST_REVOKE: bool = false;
+pub(crate) fn user_read_write(leaf: u64) -> bool {
+    leaf & 7 == 7
+}
+pub(crate) fn dirty_alias(entry: &AtomicU64) {
+    // A store via the direct map does not set D on the user's PTE.
+    entry.fetch_or(1 << 6, Relaxed);
+}
 pub const HARDWARE_DIRTY: bool = true;
 pub(crate) use trames_execution::memory::dirty::{
     take_x86_dirty as take_dirty, x86_dirty as removed_dirty,
@@ -227,14 +234,9 @@ impl User {
         task: &HardwareFault<'_>,
         space: &Space,
         timer: &mut Timer,
+        control: &impl trames_engine::SliceControl,
     ) -> Result<SliceOutcome<X86_64Abi>, MemoryError> {
         let state = &mut self.0;
-        let saved = (
-            state.trap,
-            state.error_code,
-            state.fault_address,
-            state.orig_rax,
-        );
         if state.avx.is_some() != avx() {
             return Ok(SliceOutcome::Fault(CpuFault::Host(
                 "incompatible AVX state".into(),
@@ -259,7 +261,7 @@ impl User {
         }
         let cpu = index();
         load_tls(cpu, state);
-        let outcome = self.resume(task, space, timer, saved);
+        let outcome = self.resume(task, space, timer, control);
         // A segment load by the task can reset the hidden base even
         // when the selector value appears unchanged. Capture once on
         // return to Session, never for internal hardware page repairs.
@@ -276,7 +278,7 @@ impl User {
         task: &HardwareFault<'_>,
         space: &Space,
         timer: &mut Timer,
-        saved: (u64, u64, u64, u64),
+        control: &impl trames_engine::SliceControl,
     ) -> Result<SliceOutcome<X86_64Abi>, MemoryError> {
         let state = &mut self.0;
         loop {
@@ -290,12 +292,6 @@ impl User {
             unsafe { enter_user(&mut state.regs, state.fp.0.as_mut_ptr(), &mut trap, ymm) }
             if trap[0] == 6 && self.1 {
                 if let Some(call) = Self::media_call(state, task)? {
-                    (
-                        state.trap,
-                        state.error_code,
-                        state.fault_address,
-                        state.orig_rax,
-                    ) = saved;
                     return Ok(call);
                 }
             }
@@ -315,7 +311,10 @@ impl User {
                     time::acknowledge();
                     session::user_device();
                     session::device_interrupt();
-                    return Ok(SliceOutcome::Yield { instructions: 0 });
+                    if timer.yield_after_irq(control, false) {
+                        return Ok(SliceOutcome::Yield { instructions: 0 });
+                    }
+                    continue;
                 }
                 65 => {
                     // A wake racing the end of HLT can arrive in user mode.
@@ -323,30 +322,36 @@ impl User {
                     session::exit_ipi_recv();
                     time::acknowledge();
                     session::user_ipi();
-                    if timer.exit_requested() || timer.tickless() || session::was_exec_kicked() {
+                    if timer.yield_after_irq(control, true) {
                         return Ok(SliceOutcome::Yield { instructions: 0 });
                     }
                     continue;
                 }
                 _ => (),
             }
-            [state.trap, state.error_code, state.fault_address, _] = trap;
-            state.orig_rax = u64::MAX;
-            match classify_exception(state, trap[3]) {
+            let reason = classify_trap(state, trap);
+            // A repaired translation resumes without modifying the saved
+            // signal/restart context. Only observable exits commit the trap.
+            let publish = |state: &mut X86_64UserState| {
+                [state.trap, state.error_code, state.fault_address, _] = trap;
+                state.orig_rax = u64::MAX;
+            };
+            match reason {
                 Some(Exception::PageFault { address, access }) => {
                     session::faulted();
-                    if address >= <X86_64Abi as trames_execution::GuestAbi>::ADDRESS_LIMIT {
-                        return Err(MemoryError::Unmapped(address));
+                    let repair =
+                        if address >= <X86_64Abi as trames_execution::GuestAbi>::ADDRESS_LIMIT {
+                            Err(MemoryError::Unmapped(address))
+                        } else {
+                            space.fault(task, address, access)
+                        };
+                    if let Err(err) = repair {
+                        publish(state);
+                        return Err(err);
                     }
-                    space.fault(task, address, access)?;
-                    (
-                        state.trap,
-                        state.error_code,
-                        state.fault_address,
-                        state.orig_rax,
-                    ) = saved;
                 }
                 Some(Exception::Signal(fault)) => {
+                    publish(state);
                     return Ok(SliceOutcome::Fault(CpuFault::Exception(X86_64Exception {
                         pc: state.regs.rip,
                         vector: state.trap as u32,
@@ -354,12 +359,13 @@ impl User {
                         address: Some(fault.address),
                         signal: fault.signal,
                         code: fault.code,
-                    })))
+                    })));
                 }
                 None => {
+                    publish(state);
                     return Ok(SliceOutcome::Fault(CpuFault::Host(alloc::format!(
                         "unexpected user trap {trap:x?}"
-                    ))))
+                    ))));
                 }
             }
         }

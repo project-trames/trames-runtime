@@ -75,6 +75,9 @@ impl DriverSlot {
 
 pub struct IoSignal {
     pub pid: u32,
+    // A routing hint for the task's own signal only. The target queue must
+    // still match this exact Arc before withdrawing a runnable task.
+    ready_cpu: core::sync::atomic::AtomicU8,
     fired: AtomicBool,
     target: Weak<dyn IoWake>,
     exclusive: Option<Box<ExclusiveWake>>,
@@ -85,6 +88,30 @@ struct ExclusiveWake {
     ready: Box<dyn Fn() -> bool + Send + Sync>,
 }
 impl IoSignal {
+    pub fn publish_queue(&self, cpu: Option<usize>) {
+        self.ready_cpu
+            .store(cpu.map_or(u8::MAX, |slot| slot as u8), Ordering::Relaxed);
+    }
+    /// The CPU is changing ownership without the epoch lock. Pair with
+    /// notify_affinity before sampling the task's effective mask again.
+    pub fn begin_rotation(&self, cpu: usize) {
+        self.ready_cpu.swap(cpu as u8, Ordering::Acquire);
+    }
+    /// An already runnable task may still have an outstanding ordinary
+    /// notification. A change to its legal CPUs cannot coalesce with that
+    /// earlier wake. Either the rotator observes this update, or the callback
+    /// sees its CPU and waits for that queue to finish transferring ownership.
+    pub fn notify_affinity(self: &Arc<Self>) {
+        self.ready_cpu.fetch_or(0, Ordering::Release);
+        self.fired.store(true, Ordering::Release);
+        if let Some(target) = self.target.upgrade() {
+            target.wake_io(self);
+        }
+    }
+    pub fn ready_cpu(&self) -> Option<usize> {
+        let slot = self.ready_cpu.load(Ordering::Relaxed);
+        (slot != u8::MAX).then_some(slot as usize)
+    }
     /// A missing embedding capability differs from a failed native backend.
     #[cfg(feature = "hosted")]
     pub fn host_events(&self) -> crate::io::Result<Option<Arc<crate::HostEvents>>> {
@@ -105,6 +132,7 @@ impl IoSignal {
     pub fn new(pid: u32, target: Weak<dyn IoWake>) -> Arc<Self> {
         Arc::new(Self {
             pid,
+            ready_cpu: core::sync::atomic::AtomicU8::new(u8::MAX),
             fired: AtomicBool::new(false),
             target,
             exclusive: None,
@@ -120,6 +148,7 @@ impl IoSignal {
     ) -> Arc<Self> {
         Arc::new(Self {
             pid: parent.pid,
+            ready_cpu: core::sync::atomic::AtomicU8::new(u8::MAX),
             fired: AtomicBool::new(false),
             target: parent.target.clone(),
             exclusive: Some(Box::new(ExclusiveWake {

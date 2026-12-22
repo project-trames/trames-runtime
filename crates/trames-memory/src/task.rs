@@ -56,6 +56,9 @@ pub trait TaskAccess: NativeMemory + Clone + Send + 'static {
     fn subscribe_layouts(&self, signal: &Arc<IoSignal>) -> Vec<IoSubscription>;
     fn layout_requested(&self) -> bool;
     fn mm(&self) -> &Mm;
+    /// Only an execution backend retaining software translations has
+    /// dormant address loans. These hooks are paired at worker boundaries.
+    fn resume_mappings(&mut self) {}
     fn park_mappings(&mut self) {}
 
     /// # Safety
@@ -94,7 +97,6 @@ pub struct TaskMemory {
     pub(super) nodes: vma_policy::NodePolicies,
     pub(super) va_limit: u64,
     pub(super) image: (u64, u64),
-    domains: providers::Domains,
     users: TaskUse,
 }
 impl Clone for TaskMemory {
@@ -105,7 +107,6 @@ impl Clone for TaskMemory {
             nodes: self.nodes.clone(),
             va_limit: self.va_limit,
             image: self.image,
-            domains: self.domains.clone(),
             users: self.users.clone(),
         }
     }
@@ -135,7 +136,6 @@ impl TaskMemory {
             nodes: origin.vma_policy.nodes.clone(),
             va_limit: memory.va_limit(),
             image: (origin.code_identity, origin.code_revision),
-            domains: origin.providers.domains.clone(),
             users: TaskUse::new(origin.task_users.get_or_init(Default::default)),
         }
     }
@@ -181,10 +181,7 @@ impl TaskAccess for TaskMemory {
         self.stack_limits = Some(limits);
     }
     fn commit_domains(&self) -> BTreeSet<(u8, u64)> {
-        self.domains
-            .iter()
-            .flat_map(|d| d.keys().copied())
-            .collect()
+        self.mm.provider_domains.read().keys().copied().collect()
     }
     fn subscribe_layouts(&self, signal: &Arc<IoSignal>) -> Vec<IoSubscription> {
         let mut subscriptions = self
@@ -316,6 +313,9 @@ mod software {
         }
         fn mm(&self) -> &Mm {
             View::mm(self)
+        }
+        fn resume_mappings(&mut self) {
+            self.refresh_mappings();
         }
         fn park_mappings(&mut self) {
             View::park_mappings(self)

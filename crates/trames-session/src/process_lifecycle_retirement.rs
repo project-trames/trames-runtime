@@ -39,7 +39,7 @@ mod tests {
                 .unwrap();
                 let group = k.processes.read(&2).signals.io.lifecycle().clone();
                 let family = k.processes.read(&2).family.clone();
-                k.processes.get_mut(&2).unwrap().state = State::Suspend(0);
+                k.processes.get_mut(&2).unwrap().suspend_for_test();
                 let memory = root.memory.share();
                 k.publish_task(1, &root);
                 k.processes.insert(1, root);
@@ -115,7 +115,7 @@ mod tests {
                 .memory
                 .write_array(0x1300, 2u32.to_le_bytes())
                 .unwrap();
-            child.state = State::Suspend(0);
+            child.suspend_for_test();
             let group = child.signals.io.lifecycle().clone();
             let family = child.family.clone();
             let original = child.signals.io.clone();
@@ -195,7 +195,7 @@ mod tests {
         k.processes.insert(2, leader);
         {
             let mut cold = k.processes.get_mut(&3).unwrap();
-            cold.state = State::Suspend(0);
+            cold.suspend_for_test();
             cold.linux.trace = true;
         }
         k.publish_task(1, &root);
@@ -462,7 +462,11 @@ impl<C: Cpu> Lifecycle<C> {
         if !self.tasks.contains_original(work.pid, &work.task) {
             // A nonleader exec already consumed this exact body's resources.
             if let Some(done) = &mut work.done {
-                self.report.lock().unwrap().workers.merge(done.take_stats());
+                self.report
+                    .lock()
+                    .unwrap()
+                    .workers
+                    .merge(core::mem::take(&mut done.stats));
             }
             return Ok(None);
         }
@@ -509,8 +513,8 @@ impl<C: Cpu> Lifecycle<C> {
                 done.cpu.transfer_to(&mut p.cpu);
                 p.trace = core::mem::take(&mut done.trace);
                 p.signals.finish_io();
-                p.last_cpu = done.worker;
-                p.cpu_time += done.elapsed;
+                p.last_cpu = done.stats.worker;
+                p.cpu_time += done.stats.elapsed;
                 for group in core::mem::take(&mut done.exit_groups) {
                     self.exit_groups.watch(&group);
                 }
@@ -580,7 +584,7 @@ impl<C: Cpu> Lifecycle<C> {
                         _ => unreachable!("accepted AIO exit owns no structural import"),
                     }
                 }
-                if let State::Futex { wait, .. } = &p.state {
+                if let State::Waiting(crate::run_queue::WaitState::Futex { wait, .. }) = &p.state {
                     wait.cancel();
                 }
                 let task = p.signals.io.clone();
@@ -773,7 +777,11 @@ impl<C: Cpu> Lifecycle<C> {
         }
         self.tasks.restore(work.pid, work.pid, &custody);
         if let Some(done) = &mut work.done {
-            self.report.lock().unwrap().workers.merge(done.take_stats());
+            self.report
+                .lock()
+                .unwrap()
+                .workers
+                .merge(core::mem::take(&mut done.stats));
         }
         Ok(None)
     }

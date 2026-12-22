@@ -16,7 +16,7 @@ impl FileWork {
     pub(super) fn publish_open(&mut self, result: Result<FileValue>) -> Result<FileValue> {
         result.and_then(|value| match self.open.take() {
             Some(open) => open
-                .publish(&self.paths)
+                .publish(self.context.paths())
                 .map(|fd| FileValue::Count(fd as u64)),
             None => Ok(value),
         })
@@ -38,7 +38,7 @@ impl FileWork {
     pub(super) fn run_resource_open(mut self) -> FileOutcome {
         let mut request = self.resource_open.take().unwrap();
         let (result, deferred, next) = {
-            let mut view = self.paths.view.borrow_mut();
+            let mut view = self.context.paths().view.borrow_mut();
             view.query.as_ref().unwrap().clear_deferred();
             let result = if request.path_truncate {
                 view.open_reserved_phase::<true, true>(
@@ -74,7 +74,7 @@ impl FileWork {
         if deferred {
             // Copy-up finished and O_TRUNC still needs the ordinary original
             // provider/layout boundary. The same reservation follows it.
-            if let Some(work) = self.paths.take_open_work() {
+            if let Some(work) = self.context.paths().take_open_work() {
                 return work.run();
             }
         }

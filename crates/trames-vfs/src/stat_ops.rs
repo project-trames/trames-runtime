@@ -293,13 +293,23 @@ impl Vfs {
     }
     /// Cache operations need the open mode and file type from the same OFD.
     pub(super) fn cache_file_type(&self, open: &OpenDescription, reading: bool) -> Result<u32> {
+        self.file_access().cache_file_type(open, reading)
+    }
+}
+impl DataAccess<'_> {
+    pub(super) fn cache_file_type(&self, open: &OpenDescription, reading: bool) -> Result<u32> {
         trames_kernel_files::advice::access(open.flags.get(), reading)?;
         if let Some(node) = open.metadata_node() {
             return Ok(node.borrow().mode & 0o170000);
         }
-        let stat = self.stat_open(open)?;
+        let stat = self
+            .task
+            .expect("non-inode cache control")
+            .stat_open(open)?;
         Ok(u32::from_le_bytes(stat[16..20].try_into().unwrap()) & 0o170000)
     }
+}
+impl Vfs {
     pub fn cache_fd_type(&self, fd: u32, reading: bool) -> Result<u32> {
         self.cache_file_type(&self.descriptor(fd)?.open.borrow(), reading)
     }
@@ -331,14 +341,7 @@ impl Vfs {
             return Ok(stat);
         }
         if let Some(n) = o.metadata_node() {
-            let mut stat = self.stat_inode(&n, o.mount.as_ref())?;
-            if let Some(source) = &o.read_node {
-                if let Content::File(data) = &source.borrow().content {
-                    stat[48..56].copy_from_slice(&data.len().to_le_bytes());
-                    stat[64..72].copy_from_slice(&data.blocks()?.to_le_bytes());
-                }
-            }
-            return Ok(stat);
+            return DataAccess::stat_source(o, self.stat_inode(&n, o.mount.as_ref())?);
         }
         if matches!(o.kind, FdKind::Terminal) {
             if let Ok(n) = self.node(b"/dev/pts/0") {
@@ -407,5 +410,26 @@ impl Vfs {
             },
             None,
         )
+    }
+}
+
+impl DataAccess<'_> {
+    pub(super) fn stat_file(&self, o: &OpenDescription) -> Result<[u8; 128]> {
+        #[cfg(all(feature = "hostfs", unix))]
+        if let Some(file) = &o.host_file {
+            return file.stat();
+        }
+        let node = o.metadata_node().ok_or(Errno(9))?;
+        let stat = self.stat_node(&node.borrow(), o.mount.as_ref())?;
+        Self::stat_source(o, stat)
+    }
+    fn stat_source(o: &OpenDescription, mut stat: [u8; 128]) -> Result<[u8; 128]> {
+        if let Some(source) = &o.read_node {
+            if let Content::File(data) = &source.borrow().content {
+                stat[48..56].copy_from_slice(&data.len().to_le_bytes());
+                stat[64..72].copy_from_slice(&data.blocks()?.to_le_bytes());
+            }
+        }
+        Ok(stat)
     }
 }

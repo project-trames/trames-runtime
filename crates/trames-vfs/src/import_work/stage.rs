@@ -11,7 +11,7 @@ struct File {
     data: Arc<file_data::PlainFile>,
 }
 type Wait = Arc<trames_memory::PageWait>;
-struct Provider<'a>(&'a Vfs, u64);
+struct Provider<'a>(&'a FsHandle, u64);
 
 fn capture<T>(operation: impl FnOnce() -> Result<T>) -> Completion<T, Wait> {
     let scope = resource_io::Scope::enter();
@@ -28,7 +28,9 @@ impl<R: Read> staging::Backend<R, File, Wait> for Provider<'_> {
     }
     fn create(&self) -> Completion<File, Wait> {
         capture(|| {
-            let storage::FileData::Plain(data) = self.0.empty_data()? else {
+            let storage::FileData::Plain(data) =
+                Vfs::filesystem_empty_data(&mut self.0.borrow_mut())?
+            else {
                 return Err(Errno(5));
             };
             data.prepare_import(self.1)?;
@@ -71,10 +73,10 @@ impl<R: Read> StagedImport<R> {
     pub(crate) fn discard(&mut self) {
         self.work.discard()
     }
-    pub(crate) fn run(&mut self, view: &Vfs, cancelled: &impl Fn() -> bool) -> Result<bool> {
+    pub(crate) fn run(&mut self, fs: &FsHandle, cancelled: &impl Fn() -> bool) -> Result<bool> {
         let complete = self
             .work
-            .run(&Provider(view, self.expected.unwrap_or(0)), cancelled)?;
+            .run(&Provider(fs, self.expected.unwrap_or(0)), cancelled)?;
         if complete && self.expected.is_some_and(|size| size != self.work.bytes()) {
             // A short indexed read cannot publish an incomplete inode.
             return Err(Errno(5));

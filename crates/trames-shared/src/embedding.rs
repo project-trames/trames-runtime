@@ -166,6 +166,24 @@ impl EmbeddingWait {
             deadline: None,
         })
     }
+    /// Re-arm this executor's private idle signal, never a task subscription.
+    /// Only the registered lane and its single selected notifier can acquire
+    /// the signal, by strong reference. The lane has been disarmed before
+    /// reentry. A sender which already fired cannot fire again, but one
+    /// selected during timeout can still be about to send its first edge.
+    /// Leave that generation behind in the latter case.
+    pub fn arm_idle(slot: &mut Option<Self>, deadline: Option<Instant>) -> io::Result<()> {
+        if slot.as_ref().is_none_or(|last| {
+            let signal = last.signal();
+            !signal.ready() && Arc::strong_count(signal) != 1
+        }) {
+            *slot = Some(Self::new()?);
+        }
+        let wait = slot.as_mut().unwrap();
+        wait.begin();
+        wait.deadline = deadline;
+        Ok(())
+    }
     pub fn wake(&self) -> Arc<EmbeddingWake> {
         self.wake.clone()
     }

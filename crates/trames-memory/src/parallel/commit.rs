@@ -431,7 +431,7 @@ impl Memory {
             if self.has_accessors() {
                 return None;
             }
-            self.owner.providers = Default::default();
+            self.retire_hardware_providers();
         }
         // Interpreter and JIT writes require a stable software frame.
         // All hardware COW decisions belong to the original mm fault.

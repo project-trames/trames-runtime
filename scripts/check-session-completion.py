@@ -51,7 +51,122 @@ for adapter, bank in [(complete, 'None'), (deferred, 'Some(engine)')]:
     arguments = re.sub(r'\s+', '', adapter)
     assert re.search(r'execute_user\(job,memory,epoch,index,result,' + re.escape(bank) + r',?\)', arguments)
 assert dispatch.count('fn execute_user<') == 1
+
+# Both execution adapters and every direct producer publish once to the
+# original task. A stopped operation must not be a synchronous return payload.
+def task_contract(dispatch, workers, cold, queue, local, direct, futex, files):
+    step = dispatch.split('struct Step {', 1)[1].split('}', 1)[0]
+    assert not re.search(r'\b(?:PendingIo|WaitState|IoCall|IoAttempt|io|waiting)\b', step)
+    assert not re.search(r'\bstep\s*\.\s*(?:io|waiting)\b', workers + cold)
+    assert dispatch.count('IoAttempt::Blocked(') == 1
+    assert re.search(r'job\.io\s*=\s*Io::Armed\(wait\)', dispatch)
+    assert 'job.io.waiting().is_some()' in dispatch and 'job.waiting.is_some()' in dispatch
+    assert 'action = step.action;' in workers and 'step.action.is_some()' in cold
+    assert 'returned = Some((job, action))' in workers
+    assert not re.search(r'\b(?:registry|native_cache)\.metrics\b', workers)
+    assert 'native_cache.worker(&mut job.stats.native)' in workers
+    assert not re.search(r'\bepoch\.park_(?:io|hardware|gpu|maintenance)\b', workers)
+    assert not re.search(r'\b(?:parked|parked_gpu|parked_hardware)\s*=', workers)
+    assert 'returned: Option<(Box<Job<C>>, Return)>' in queue
+    assert 'fn return_task(' in queue
+    for kind in ('Wait', 'Io', 'Gpu', 'Hardware', 'Maintenance'):
+        assert 'Return::' + kind in queue
+    assert not re.search(r'fn park_io\([^)]*PendingIo', queue)
+    assert 'self.rotate(slot, job, action,' in queue
+    assert 'self.runnable' in queue and 'self.lanes[' in local
+    assert not re.search(r'\bq\.(?:runnable|parked)\b', queue)
+    assert 'self.deliver(ticket.pid, WakeSource::Futex(ticket)' in queue
+    deliver = local.split('fn deliver(', 1)[1].split('fn rotate(', 1)[0]
+    assert 'self.sleepers.for_pid(pid)' in deliver and 'self.lanes[' in deliver
+    assert 'self.queues.lock()' not in deliver
+    assert not re.search(r'\bq\.ready\b|\bready:\s*(?:alloc::collections::)?VecDeque', queue)
+    rotate = local.split('fn rotate(', 1)[1].split('fn bind_cpu(', 1)[0]
+    assert 'self.lanes[' in rotate and 'self.queues.lock()' not in rotate
+    assert '.insert_directed(pid, current)' in rotate
+    assert 'self.park_local(slot, job, action,' in queue
+    park = local.split('fn park_local(', 1)[1]
+    assert 'self.sleepers.for_pid(pid)' in park and 'self.sleep_lane(' in park
+    assert 'self.queues.lock()' not in park and 'self.wake_lane(' in deliver
+    assert 'q.sleeping_slots' not in queue and 'fn selected_return(' not in queue
+    attempt = direct.split('enum IoAttempt {', 1)[1].split('}', 1)[0]
+    assert 'Blocked(PendingIo)' in attempt
+    assert not re.search(r'\(\s*(?:Parked|RetainedSocket|RetainedByte)\s*\)', attempt)
+    assert not re.search(r'\b(?:Checked|memory\.check)\b', futex)
+    assert not re.search(r'(?:Box\s*<\s*(?:FileCopy|StreamTransfer)\s*>|retain_output_inputs\b)', files['file_work.rs'])
+    assert not re.search(r'\bcloexec\s*:\s*false\.into\(', files['file_work/context.rs'])
+    for file, code in files.items():
+        assert not re.search(r'\bVfs\s*::\s*empty\s*\(', code), file
+
+crates = root / 'crates'
+local = production((source / 'run_queue/local.rs').read_text())
+direct = production((crates / 'trames-linux/src/direct.rs').read_text())
+futex = production((crates / 'trames-kernel/src/futex/entry/legacy.rs').read_text())
+files = {name: production((crates / 'trames-vfs/src' / name).read_text())
+         for name in ('file_work.rs', 'file_work/context.rs', 'path_queries.rs', 'proc_file.rs', 'proc_source.rs', 'storage.rs')}
+args = dict(dispatch=dispatch, workers=workers, cold=cold, queue=queue, local=local,
+            direct=direct, futex=futex, files=files)
+task_contract(**args)
+# Exercise the rejection paths using in-memory copies, never the working tree.
+for field, damaged in (
+    ('dispatch', dispatch.replace('struct Step {', 'struct Step { io: Option<PendingIo>,')),
+    ('workers', workers + '\nlet pending = step.io;'),
+    ('workers', workers + '\nstats.native.merge(core::mem::take(&mut registry.metrics));'),
+    ('files', {**files, 'file_work.rs': 'transfer: Box<FileCopy>,'}),
+    ('files', {**files, 'file_work/context.rs': 'cloexec: false.into(),'}),
+    ('cold', cold + '\nlet pending = step.waiting;'),
+    ('workers', workers + '\nepoch.park_gpu(job, pending);'),
+    ('queue', queue.replace('returned: Option<(Box<Job<C>>, Return)>', 'returned: Option<(Box<Job<C>>, Option<WaitState>)>')),
+    ('queue', queue + '\nq.ready.push_back(job);'),
+    ('local', local.replace('fn rotate(', 'fn rotate( self.queues.lock() ')),
+    ('local', local.replace('fn deliver(', 'fn deliver( self.queues.lock() ')),
+    ('local', local.replace('fn park_local(', 'fn park_local( self.queues.lock() ')),
+    ('local', local.replace('self.wake_lane(', 'self.notify_slot(')),
+    ('queue', queue + '\nq.sleeping_slots |= 1;'),
+    ('queue', queue + '\nq.parked.insert(pid, job);'),
+    ('local', local.replace('.insert_directed(pid, current)', '.insert(pid, current)')),
+    ('direct', direct.replace('Blocked(PendingIo)', 'Blocked(Parked)')),
+    ('futex', futex + '\nmemory.check(address);'),
+    ('files', {**files, 'file_work.rs': 'let mut temporary = Vfs::empty(fs);'}),
+):
+    try:
+        task_contract(**{**args, field: damaged})
+    except AssertionError:
+        continue
+    raise AssertionError('old task execution route passed: ' + field)
+print('Task execution verified: common reply, original waits, CPU queues and 19 negative controls')
 process = production((source / 'process.rs').read_text())
+# Execution and cold return must use the same accepted request and mask.
+def ownership(process, admission, handler, queue, parked):
+    state = process.split('enum State {', 1)[1].split('pub(super) struct Continuation', 1)[0]
+    assert 'Waiting(WaitState)' in state and 'use crate::run_queue::WaitState;' in process
+    assert not re.search(r'Wait::prepare\(|ChildWait::new\(', admission)
+    assert not re.search(r'\b(?:Futex|Child|Signal|Page|Completion|Sigwait|PidfdWait|Suspend)\s*[(\{,]', state)
+    assert 'State::Waiting(wait) => wait' in admission
+    assert 'saved_wait_mask' not in handler + admission
+    assert not re.search(r'args:\s*\[operation,\s*0,\s*0\]', admission)
+    assert '.register(job.work.pid)' in queue
+    assert not re.search(r'\bmembers:\s*BTreeSet<u32>', queue)
+    for operation in ('insert_directed', 'insert', 'remove'):
+        body = parked.split('pub fn ' + operation + '(', 1)[1].split('\n    }', 1)[0]
+        assert not re.search(r'self\.slots\.(insert|remove)\(', body)
+
+sources = dict(process=process, admission=production((source / 'process_dispatch.rs').read_text()),
+               handler=production((source / 'worker_syscalls.rs').read_text()), queue=queue,
+               parked=production((crates / 'trames-kernel/src/parked.rs').read_text()))
+ownership(**sources)
+for key, old, bad in [
+        ('process', 'enum State {', 'enum State { Futex { },'),
+        ('admission', 'State::Waiting(wait) => wait', 'State::Waiting(wait) => reimport(wait)'),
+        ('admission', '', 'ChildWait::new(Wait::prepare(pid, 260, args))'),
+        ('handler', '', 'saved_wait_mask: Cell<Option<u64>>,'),
+        ('queue', '', 'members: BTreeSet<u32>,'),
+        ('parked', 'pub fn remove(', 'pub fn remove(self.slots.remove(')]:
+    try:
+        ownership(**{**sources, key: sources[key].replace(old, bad, 1)})
+    except AssertionError:
+        continue
+    raise AssertionError('duplicate task state accepted in ' + key)
+print('Task ownership verified: one accepted wait and 6 negative controls')
 assert 'source execution cannot return guest work to the host' in process
 mode = process.split('enum ExecutionMode {', 1)[1].split('}', 1)[0]
 assert mode.strip() == 'Source,'

@@ -259,7 +259,7 @@ pub(crate) fn complete_native<C: Cpu>(cpu: &mut C, pc: u64, value: u64, fallback
 }
 #[inline(always)]
 pub(crate) fn authorize_native(
-    registry: &mut trames_accel::native::Registry,
+    registry: &mut trames_accel::native::Invocation<'_>,
     memory: &impl trames_memory::NativeMemory,
     pc: u64,
     module: u64,
