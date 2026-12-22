@@ -17,7 +17,6 @@ impl<C: Cpu> Lifecycle<C> {
     pub(crate) fn activate_futexes(&self, epoch: &Epoch<C>) {
         let driver = self.futex_driver.get().expect("bound futex resource");
         driver.signal.reset();
-        let target = self.futexes.ready_target();
         for ticket in self.futexes.take_source_ready(&driver.signal) {
             if epoch.wake(&ticket) {
                 continue;
@@ -26,12 +25,20 @@ impl<C: Cpu> Lifecycle<C> {
             let Some(task) = self.tasks.handle(&pid) else {
                 continue;
             };
-            let _custody = match tasks::admit_one(&task, pid, &target) {
+            let mut deferred = None;
+            let _custody = match tasks::admit_one_with(&task, pid, || {
+                deferred
+                    .get_or_insert_with(|| self.futexes.prepare_retry())
+                    .target()
+            }) {
                 Ok(Some(custody)) => custody,
                 Ok(None) => continue,
                 Err(wait) => {
-                    self.futexes
-                        .defer_ready(ticket, wait.signal, wait.subscriptions);
+                    deferred.expect("subscribed custody").submit(
+                        crate::futex::Retry::Delivery(ticket),
+                        wait.signal,
+                        wait.subscriptions,
+                    );
                     continue;
                 }
             };

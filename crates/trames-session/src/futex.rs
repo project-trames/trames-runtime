@@ -6,13 +6,14 @@ use core::cell::Cell;
 #[cfg(all(test, trames_interpreter_conformance))]
 use core::sync::atomic::Ordering;
 #[cfg(all(test, trames_interpreter_conformance))]
+use std::sync::Mutex;
+#[cfg(all(test, trames_interpreter_conformance))]
 use trames_kernel::futex::queue::shard;
 use trames_kernel::futex::queue::{self, Selection, Table};
 use trames_kernel::futex::ready::{Driver, Inbox};
 #[cfg(test)]
 use trames_kernel::futex::State;
 use trames_shared::prelude::*;
-use trames_shared::sync::ControlMutex as Mutex;
 #[cfg(all(test, trames_interpreter_conformance))]
 use trames_vfs::Errno;
 
@@ -70,9 +71,11 @@ impl<C: crate::profile::Cpu> Wake for crate::run_queue::Epoch<C> {
 #[derive(Default)]
 struct Inner {
     table: Arc<Table<Backend>>,
-    ready: Mutex<Ready>,
+    ready: Ready,
 }
-enum Retry {
+pub(super) type Deferred =
+    trames_kernel::futex::ready::Deferred<Arc<Ticket>, Vec<trames_shared::IoSubscription>, Retry>;
+pub(super) enum Retry {
     Delivery(Arc<Ticket>),
     #[cfg(target_os = "none")]
     Exec(Key),
@@ -81,20 +84,19 @@ enum Retry {
 struct Ready {
     inbox: Inbox<Arc<Ticket>, ReadySource, Vec<trames_shared::IoSubscription>, Retry>,
     #[cfg(all(test, trames_interpreter_conformance))]
-    owner: Option<Arc<dyn Fn() + Send + Sync>>,
+    owner: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 struct ReadySource {
-    signal: Weak<trames_shared::IoSignal>,
-    control: Weak<crate::workers::Control>,
+    signal: Arc<trames_shared::IoSignal>,
+    control: Arc<crate::workers::Control>,
 }
 impl Driver for ReadySource {
     type Signal = trames_shared::IoSignal;
     fn owns(&self, signal: &Arc<Self::Signal>) -> bool {
-        self.signal.ptr_eq(&Arc::downgrade(signal))
+        Arc::ptr_eq(&self.signal, signal)
     }
-    fn active(&self) -> Option<Arc<trames_shared::IoSignal>> {
-        self.control.upgrade().filter(|c| !c.stopped())?;
-        self.signal.upgrade()
+    fn active(&self) -> Option<&Arc<trames_shared::IoSignal>> {
+        (!self.control.stopped()).then_some(&self.signal)
     }
 }
 enum Notify {
@@ -106,7 +108,7 @@ impl Ready {
     fn notifier(&self) -> Option<Notify> {
         let target = self.inbox.active().map(Notify::Source);
         #[cfg(all(test, trames_interpreter_conformance))]
-        let target = target.or_else(|| self.owner.clone().map(Notify::Owner));
+        let target = target.or_else(|| self.owner.lock().unwrap().clone().map(Notify::Owner));
         target
     }
 }
@@ -119,15 +121,8 @@ fn notify(target: Option<Notify>) {
     }
 }
 impl trames_shared::IoWake for Inner {
-    fn wake_io(&self, signal: &Arc<trames_shared::IoSignal>) {
-        let target = {
-            let mut ready = self.ready.lock().unwrap();
-            if !ready.inbox.release(signal) {
-                return;
-            }
-            ready.notifier()
-        };
-        notify(target);
+    fn wake_io(&self, _: &Arc<trames_shared::IoSignal>) {
+        notify(self.ready.notifier());
     }
 }
 pub(super) struct ReadyDriver {
@@ -137,7 +132,7 @@ pub(super) struct ReadyDriver {
 impl Drop for ReadyDriver {
     fn drop(&mut self) {
         let (retired, target) = {
-            let mut ready = self.table.0.ready.lock().unwrap();
+            let ready = &self.table.0.ready;
             let Some(retired) = ready.inbox.detach(&self.signal) else {
                 return;
             };
@@ -238,9 +233,10 @@ impl Futexes {
             }
             #[cfg(target_os = "none")]
             Err(Blocked(wait)) => {
-                let signal = trames_shared::IoSignal::new(0, self.ready_target());
+                let receipt = self.prepare_retry();
+                let signal = trames_shared::IoSignal::new(0, receipt.target());
                 let subscriptions = wait.subscribe(&signal);
-                self.defer(Retry::Exec(key), signal, subscriptions);
+                receipt.submit(Retry::Exec(key), signal, subscriptions);
             }
             #[cfg(not(target_os = "none"))]
             Err(never) => match never {},
@@ -299,7 +295,7 @@ impl Futexes {
         );
         if !unbound.is_empty() {
             let target = {
-                let mut ready = self.0.ready.lock().unwrap();
+                let ready = &self.0.ready;
                 ready.inbox.publish(unbound);
                 ready.notifier()
             };
@@ -313,7 +309,8 @@ impl Futexes {
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     pub fn bind_owner(&self, wake: Arc<dyn Fn() + Send + Sync>) {
-        self.0.ready.lock().unwrap().owner = Some(wake);
+        let old = self.0.ready.owner.lock().unwrap().replace(wake);
+        drop(old);
     }
     pub fn bind_source(
         &self,
@@ -321,10 +318,10 @@ impl Futexes {
         control: &Arc<crate::workers::Control>,
     ) -> ReadyDriver {
         let (retired, pending) = {
-            let mut ready = self.0.ready.lock().unwrap();
+            let ready = &self.0.ready;
             let retired = ready.inbox.bind(ReadySource {
-                signal: Arc::downgrade(&signal),
-                control: Arc::downgrade(control),
+                signal: signal.clone(),
+                control: control.clone(),
             });
             (retired, ready.inbox.runnable())
         };
@@ -341,7 +338,7 @@ impl Futexes {
         self.take_for(Some(signal))
     }
     pub fn source_pending(&self, signal: &Arc<trames_shared::IoSignal>) -> bool {
-        let ready = self.0.ready.lock().unwrap();
+        let ready = &self.0.ready;
         ready.inbox.pending()
             && ready
                 .inbox
@@ -349,7 +346,7 @@ impl Futexes {
                 .is_some_and(|current| Arc::ptr_eq(&current, signal))
     }
     fn take_for(&self, source: Option<&Arc<trames_shared::IoSignal>>) -> Vec<Arc<Ticket>> {
-        let delivery = self.0.ready.lock().unwrap().inbox.take(source);
+        let delivery = self.0.ready.inbox.take(source);
         // Receipt retirement can reenter the original resource.
         delivery.map_or_else(Vec::new, |batch| {
             batch.resume(|retry| match retry {
@@ -362,37 +359,11 @@ impl Futexes {
             })
         })
     }
-    pub fn ready_target(&self) -> Weak<dyn trames_shared::IoWake> {
-        Arc::downgrade(&(self.0.clone() as Arc<dyn trames_shared::IoWake>))
-    }
-    pub fn defer_ready(
-        &self,
-        ticket: Arc<Ticket>,
-        signal: Arc<trames_shared::IoSignal>,
-        subscriptions: Vec<trames_shared::IoSubscription>,
-    ) {
-        self.defer(Retry::Delivery(ticket), signal, subscriptions);
-    }
-    fn defer(
-        &self,
-        ticket: Retry,
-        signal: Arc<trames_shared::IoSignal>,
-        subscriptions: Vec<trames_shared::IoSubscription>,
-    ) {
-        let target = {
-            let mut ready = self.0.ready.lock().unwrap();
-            ready
-                .inbox
-                .defer(
-                    ticket,
-                    signal,
-                    subscriptions,
-                    trames_shared::IoSignal::ready,
-                )
-                .then(|| ready.notifier())
-                .flatten()
-        };
-        notify(target);
+    pub fn prepare_retry(&self) -> Deferred {
+        self.0
+            .ready
+            .inbox
+            .prepare(Arc::downgrade(&self.0) as Weak<dyn trames_shared::IoWake>)
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     pub fn requeue<E>(
@@ -502,7 +473,7 @@ mod tests {
         fn wake_many(&self, tickets: &[Arc<Ticket>]) -> Vec<Arc<Ticket>> {
             let table = self.table.upgrade().unwrap();
             assert!(table.table.buckets_available());
-            assert!(table.ready.try_lock().is_ok());
+            assert!(table.ready.inbox.selection_available());
             self.batches
                 .lock()
                 .unwrap()
@@ -683,7 +654,7 @@ mod tests {
             let table = self.table.upgrade().unwrap();
             // Both readiness and futex bucket locks must be released before
             // callbacks can enter the original executor queue.
-            assert!(table.ready.try_lock().is_ok());
+            assert!(table.ready.inbox.selection_available());
             assert!(table.table.buckets_available());
             self.hits.fetch_add(1, Ordering::Relaxed);
         }
@@ -708,10 +679,12 @@ mod tests {
         assert_eq!(table.wake(key, 1, 1), 1);
         let ticket = table.take_source_ready(&signal).pop().unwrap();
         signal.reset();
-        let retry = trames_shared::IoSignal::new(3, table.ready_target());
-        table.defer_ready(ticket, retry.clone(), Vec::new());
+        let receipt = table.prepare_retry();
+        let retry = trames_shared::IoSignal::new(3, receipt.target());
+        receipt.submit(Retry::Delivery(ticket), retry.clone(), Vec::new());
         // A subscription abandoned after successful recheck may still fire.
-        trames_shared::IoSignal::new(3, table.ready_target()).notify();
+        let abandoned = table.prepare_retry();
+        trames_shared::IoSignal::new(3, abandoned.target()).notify();
         assert!(!signal.ready());
         assert_eq!(wake.hits.load(Ordering::Relaxed), 1);
         assert!(table.source_pending(&signal));
@@ -749,15 +722,25 @@ mod tests {
         assert_eq!(ready.len(), 1);
         assert!(Arc::ptr_eq(&ready[0], &wait.ticket));
         assert!(!table.source_pending(&new_signal));
-        let retry = trames_shared::IoSignal::new(3, table.ready_target());
-        table.defer_ready(wait.ticket.clone(), retry.clone(), Vec::new());
+        let receipt = table.prepare_retry();
+        let retry = trames_shared::IoSignal::new(3, receipt.target());
+        receipt.submit(
+            Retry::Delivery(wait.ticket.clone()),
+            retry.clone(),
+            Vec::new(),
+        );
         assert!(table.source_pending(&new_signal));
         assert!(table.take_source_ready(&new_signal).is_empty());
         let owner_hits = Arc::new(core::sync::atomic::AtomicUsize::new(0));
         let hits = owner_hits.clone();
         let original = Arc::downgrade(&table.0);
         table.bind_owner(Arc::new(move || {
-            assert!(original.upgrade().unwrap().ready.try_lock().is_ok());
+            assert!(original
+                .upgrade()
+                .unwrap()
+                .ready
+                .inbox
+                .selection_available());
             hits.fetch_add(1, Ordering::Relaxed);
         }));
         new_control.stop();
@@ -772,7 +755,7 @@ mod tests {
         drop(owner);
         drop(ready);
         empty(&table);
-        assert!(!table.0.ready.lock().unwrap().inbox.pending());
+        assert!(!table.0.ready.inbox.pending());
     }
     #[test]
     fn deferred_futex_release_before_publication_and_final_driver_drop_cannot_lose_wakes() {
@@ -785,9 +768,10 @@ mod tests {
         let tickets = table.take_source_ready(&signal);
         assert_eq!(tickets.len(), 1);
         signal.reset();
-        let retry = trames_shared::IoSignal::new(3, table.ready_target());
+        let receipt = table.prepare_retry();
+        let retry = trames_shared::IoSignal::new(3, receipt.target());
         retry.notify();
-        table.defer_ready(tickets[0].clone(), retry, Vec::new());
+        receipt.submit(Retry::Delivery(tickets[0].clone()), retry, Vec::new());
         assert!(signal.ready());
         assert!(wake.hits.load(Ordering::Relaxed) >= 2);
         let owner_hits = Arc::new(core::sync::atomic::AtomicUsize::new(0));

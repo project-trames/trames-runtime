@@ -1006,8 +1006,10 @@ struct Queues<C: Cpu> {
     // One epoch consumer from selection until publication, including errors.
     // The protocol registry's internal guard ends before queue reacquisition.
     protocol_active: bool,
-    finished: Vec<Done<C>>,
-    retirement_notified: bool,
+    // A stopped execution returns to final collection. A thread exit must
+    // remain visible to exec and the original lifecycle until claimed.
+    stopped: Vec<Done<C>>,
+    exits: Vec<Done<C>>,
     initial_slots: Reservations,
     gpu_peak_pending: usize,
     host_waiting: bool,
@@ -1025,7 +1027,7 @@ impl<C: Cpu> Queues<C> {
         Service::next(|op| match op {
             Service::Host => lifecycle.host_ready(),
             Service::Layouts => lifecycle.layouts_ready(),
-            Service::Retirement => self.retirement_notified || lifecycle.retirement_ready(),
+            Service::Retirement => !self.exits.is_empty() || lifecycle.retirement_ready(),
             Service::Futex => lifecycle.futex_ready(),
             Service::Proc => lifecycle.proc_ready(),
             Service::Reclaim => lifecycle.memory_ready(),
@@ -1393,7 +1395,7 @@ impl<C: Cpu> Epoch<C> {
         }
         let maintenance = q.domains.has_ready_checkpoint()
             || q.domains.has_retired()
-            || q.retirement_notified
+            || !q.exits.is_empty()
             || q.custody_waits.iter().any(CustodyWait::ready)
             || self.lifecycle.get().is_some_and(|l| q.service(l).is_some());
         let external = q.events.external() || self.protocols.external();
@@ -1851,7 +1853,7 @@ impl<C: Cpu> Epoch<C> {
     pub(crate) fn finish_checkpoint_retired(&self, done: Done<C>) {
         assert!(done.thread_exit.is_some());
         let mut q = self.queues.lock();
-        q.finished.push(done);
+        q.exits.push(done);
         self.notify(&mut q);
         drop(q);
         self.lifecycle
@@ -1996,10 +1998,15 @@ impl<C: Cpu> Epoch<C> {
         task: &crate::process::tasks::Handle<C>,
     ) -> Option<Done<C>> {
         let mut q = self.queues.lock();
-        let index = q.finished.iter().position(|done| {
+        let original = |done: &Done<C>| {
             done.pid == pid && done.task.as_ref().is_some_and(|old| old.same(task))
-        })?;
-        let done = q.finished.swap_remove(index);
+        };
+        let done = if let Some(index) = q.exits.iter().position(original) {
+            q.exits.swap_remove(index)
+        } else {
+            let index = q.stopped.iter().position(original)?;
+            q.stopped.swap_remove(index)
+        };
         self.sleepers.for_pid(pid).lock().retire(pid);
         q.domains.retire(pid);
         Some(done)
@@ -2228,7 +2235,7 @@ impl<C: Cpu> Epoch<C> {
             && q.host_admissions.is_empty()
             && q.custody_waits.is_empty()
             && !q.host_waiting
-            && !q.retirement_notified
+            && q.exits.is_empty()
             && !q.domains.has_retired()
             && !self.protocols.pending()
             && q.events.next_deadline().is_none()
@@ -3018,21 +3025,22 @@ impl<C: Cpu> Epoch<C> {
         // mm checkpoint. Publish its quiescence without stopping other jobs.
         q.domains.notify_ready();
         let exited = done.thread_exit.is_some();
-        q.finished.push(done);
-        if exited && !q.retirement_notified {
-            q.retirement_notified = true;
+        if exited {
+            q.exits.push(done);
             #[cfg(all(test, trames_interpreter_conformance))]
             if let Some(events) = q
                 .domains
                 .events
                 .as_ref()
-                .filter(|_| self.lifecycle.get().is_none())
+                .filter(|_| self.lifecycle.get().is_none() && q.exits.len() == 1)
             {
                 let _ = events.send(crate::workers::Event::<C>::Retired);
             }
-        }
-        if !exited && !self.control.closing() {
-            self.test_handoff();
+        } else {
+            q.stopped.push(done);
+            if !self.control.closing() {
+                self.test_handoff();
+            }
         }
         self.notify(&mut q);
         drop(q);
@@ -3053,19 +3061,11 @@ impl<C: Cpu> Epoch<C> {
     }
     pub fn take_source_retired(&self) -> Vec<Done<C>> {
         let mut q = self.queues.lock();
-        let mut retired = Vec::new();
-        let mut i = 0;
-        while i < q.finished.len() {
-            if q.finished[i].thread_exit.is_some() {
-                let done = q.finished.swap_remove(i);
-                self.sleepers.for_pid(done.pid).lock().retire(done.pid);
-                q.domains.retire(done.pid);
-                retired.push(done);
-            } else {
-                i += 1;
-            }
+        let retired = core::mem::take(&mut q.exits);
+        for done in &retired {
+            self.sleepers.for_pid(done.pid).lock().retire(done.pid);
+            q.domains.retire(done.pid);
         }
-        q.retirement_notified = false;
         retired
     }
     #[cfg(all(test, trames_interpreter_conformance))]
@@ -3106,8 +3106,8 @@ impl<C: Cpu> Epoch<C> {
             q.completing, 0,
             "in-flight resource completion still owns a View"
         );
-        let done = core::mem::take(&mut q.finished);
-        q.retirement_notified = false;
+        let done = core::mem::take(&mut q.stopped);
+        let exiting = core::mem::take(&mut q.exits);
         let mut detached = self.drain_lanes(&mut q);
         q.initial_slots = Reservations::default();
         self.sleepers.drain(&mut q.events, &mut detached);
@@ -3127,7 +3127,7 @@ impl<C: Cpu> Epoch<C> {
             peer.resume();
         }
         // Final OFD release can notify another job in this same queue.
-        for result in done {
+        for result in done.into_iter().chain(exiting) {
             publish(result);
         }
         for mut job in detached.chain(checkpointed) {
@@ -3486,7 +3486,9 @@ mod tests {
                     epoch.sleepers.insert(&mut q.events, sleeper);
                 }
                 1 => {
-                    q.retirement_notified = true;
+                    let mut exiting = job(1, &epoch).finish(None, 0);
+                    exiting.thread_exit = Some(0);
+                    q.exits.push(exiting);
                 }
                 2 => {
                     q.host_admissions.insert(1);

@@ -5,14 +5,13 @@ use super::*;
 use crate::workers::Done;
 use alloc::collections::BTreeSet;
 
-pub(super) struct Retiring<C: Cpu> {
+struct Retiring<C: Cpu> {
     pid: u32,
     task: tasks::Handle<C>,
     retain_final_registers: bool,
     original: Option<Arc<trames_kernel::signal::IoTask>>,
     status: i32,
     done: Option<Done<C>>,
-    wait: Option<Wait>,
     close: Option<Arc<trames_linux::FileResult>>,
     retired: bool,
 }
@@ -23,6 +22,79 @@ mod tests {
     use crate::workers::{Control, Event};
     use trames_memory::CpuMemory;
 
+    #[test]
+    fn retirement_claims_only_the_selected_mm_or_original_subscription() {
+        let mut k = super::super::super::tests::kernel();
+        let mut root = super::super::super::tests::admitted_process(&k);
+        for _ in 0..4 {
+            k.syscall(
+                1,
+                &mut root,
+                220,
+                [17, 0, 0, 0, 0, 0],
+                &mut trames_linux::CapturedOutput::default(),
+            )
+            .unwrap();
+        }
+        k.publish_task(1, &root);
+        k.processes.insert(1, root);
+        let lifecycle = Lifecycle::capture(&k);
+        let work = |pid| {
+            Box::new(Retiring {
+                pid,
+                task: k.processes.handle(&pid).unwrap(),
+                retain_final_registers: false,
+                original: None,
+                status: 9,
+                done: None,
+                close: None,
+                retired: false,
+            })
+        };
+        let first = k.processes.read(&2).memory.coordinator_ownership().0;
+        let second = k.processes.read(&3).memory.coordinator_ownership().0;
+        assert_ne!(first, second);
+        lifecycle.retiring.park(first, work(2));
+        lifecycle.retiring.park(second, work(3));
+        let defer = |pid| {
+            let receipt = lifecycle
+                .retiring
+                .resources
+                .prepare(Arc::downgrade(&lifecycle.exit_groups)
+                    as alloc::sync::Weak<dyn trames_shared::IoWake>);
+            let signal = trames_shared::IoSignal::new(pid, receipt.target());
+            let wait = tasks::AdmissionWait {
+                signal: signal.clone(),
+                subscriptions: Vec::new(),
+            };
+            receipt.submit(signal.clone(), (work(pid), Some(wait)));
+            signal
+        };
+        let old = defer(4);
+        let current = defer(5);
+        let selected = || {
+            lifecycle
+                .retiring
+                .take()
+                .into_iter()
+                .map(|work| work.pid)
+                .collect::<Vec<_>>()
+        };
+        assert!(selected().is_empty());
+        current.notify();
+        assert_eq!(selected(), [5]);
+        lifecycle.retire_memory_domains(vec![second, second]);
+        assert_eq!(selected(), [3]);
+        assert!(lifecycle.retirements_pending());
+        let mut rest = lifecycle.retiring.detach();
+        old.notify();
+        assert!(!lifecycle.retirements_pending());
+        rest.sort_by_key(|w| w.pid);
+        assert_eq!(rest.iter().map(|w| w.pid).collect::<Vec<_>>(), [2, 4]);
+        for w in rest {
+            assert!(lifecycle.tasks.contains_original(w.pid, &w.task));
+        }
+    }
     #[test]
     fn dormant_exit_waits_for_original_custody_without_occupying_a_slot_and_survives_cancel() {
         for hold_memory in [false, true] {
@@ -247,26 +319,80 @@ enum Wait {
     Resource(tasks::AdmissionWait),
     Memory(u64),
 }
+use trames_shared::{
+    collections::CatalogMap,
+    queue::Completions,
+    state::{Catalog, Slot},
+};
+type Saved<C> = Arc<Slot<Option<Box<Retiring<C>>>>>;
+type Resume<C> = (Box<Retiring<C>>, Option<tasks::AdmissionWait>);
+
+// Resource callbacks move only the original continuation. Memory barriers
+// instead belong to a domain and are taken by the executor owning that mm.
+// The catalog holds handles only, so preparing another version cannot copy
+// a Done, retire subscriptions or run the exit continuation twice.
+pub(super) struct Retirements<C: Cpu> {
+    resources: Completions<Resume<C>>,
+    memory: Catalog<CatalogMap<u64, Vec<Saved<C>>>>,
+}
+impl<C: Cpu> Default for Retirements<C> {
+    fn default() -> Self {
+        Self {
+            resources: Default::default(),
+            memory: Default::default(),
+        }
+    }
+}
+impl<C: Cpu> Retirements<C> {
+    fn park(&self, id: u64, work: Box<Retiring<C>>) {
+        let item = Arc::new(Slot::new(Some(work)));
+        self.memory.edit(|by_mm| {
+            if let Some(queue) = by_mm.get_mut(&id) {
+                queue.push(item.clone());
+            } else {
+                by_mm.insert(id, vec![item.clone()]);
+            }
+        });
+    }
+    fn claim(&self, id: u64) -> impl Iterator<Item = Box<Retiring<C>>> {
+        self.memory
+            .edit(|by_mm| by_mm.remove(&id))
+            .into_iter()
+            .flatten()
+            .map(|slot| slot.take().expect("original memory retirement"))
+    }
+    fn take(&self) -> Vec<Box<Retiring<C>>> {
+        self.resources.take().map(|(work, _)| work).collect()
+    }
+    fn detach(&self) -> Vec<Box<Retiring<C>>> {
+        let mut work: Vec<_> = self.resources.detach().map(|(work, _)| work).collect();
+        let retired = self.memory.edit(core::mem::take);
+        for items in retired.values() {
+            work.extend(
+                items
+                    .iter()
+                    .map(|item| item.take().expect("final memory retirement")),
+            );
+        }
+        work
+    }
+}
 impl<C: Cpu> Lifecycle<C> {
     pub(crate) fn retire_memory_domains(&self, ids: Vec<u64>) {
-        let mut pending = self.retiring.lock().unwrap();
         let mut ready = false;
-        for work in &mut *pending {
-            if matches!(work.wait, Some(Wait::Memory(id)) if ids.contains(&id)) {
-                work.wait = None;
+        for id in ids {
+            for work in self.retiring.claim(id) {
+                self.retiring.resources.push((work, None));
                 ready = true;
             }
         }
-        drop(pending);
+        // Last CPU left after pause was accepted. No checkpoint will follow.
         if ready {
-            // A domain can disappear after pause_memory succeeded, when its
-            // last CPU return is collected. There will be no future byte
-            // checkpoint for it; retry the retained cold task directly.
             self.notify_retirement();
         }
     }
     pub(crate) fn retirements_pending(&self) -> bool {
-        !self.retiring.lock().unwrap().is_empty()
+        self.retiring.resources.pending() || self.retiring.memory.inspect(|m| !m.is_empty())
     }
     pub(crate) fn retirement_ready(&self) -> bool {
         self.exit_wake.get().is_some_and(|wake| wake.signal.ready())
@@ -292,7 +418,6 @@ impl<C: Cpu> Lifecycle<C> {
                             original: Some(original),
                             status,
                             done: None,
-                            wait: None,
                             close: None,
                             retired: false,
                         })
@@ -300,159 +425,122 @@ impl<C: Cpu> Lifecycle<C> {
             })
         })
     }
-    fn publish_retirements(&self, work: Vec<Retiring<C>>) {
-        let mut pending = self.retiring.lock().unwrap();
-        pending.extend(work);
-        // Publish before checking the latch. Another executor may consume the
-        // global wake while this request is still checked out; its original
-        // resource signal then remains the authority for a required retry.
-        let ready = pending
-            .iter()
-            .any(|work| matches!(&work.wait, Some(Wait::Resource(wait)) if wait.signal.ready()));
-        drop(pending);
-        if ready {
-            self.notify_retirement();
-        }
-    }
-    fn take_retirements(&self, mut ready: impl FnMut(&Retiring<C>) -> bool) -> Vec<Retiring<C>> {
-        let mut pending = self.retiring.lock().unwrap();
-        let mut work = Vec::new();
-        let mut i = 0;
-        while i < pending.len() {
-            if ready(&pending[i]) {
-                work.push(pending.swap_remove(i));
-            } else {
-                i += 1;
+    /// Only an actual resource subscription creates a receipt. A successful
+    /// recheck can abandon an earlier signal; the receipt binds the final one.
+    fn progress_exit(
+        &self,
+        epoch: &Epoch<C>,
+        mut work: Box<Retiring<C>>,
+        owned: &BTreeSet<u64>,
+    ) -> Result<Option<u64>, RuntimeError> {
+        let mut receipt = None;
+        let result = self.retire_task(epoch, &mut work, owned, || {
+            receipt
+                .get_or_insert_with(|| {
+                    self.retiring
+                        .resources
+                        .prepare(Arc::downgrade(&self.exit_groups)
+                            as alloc::sync::Weak<dyn trames_shared::IoWake>)
+                })
+                .target()
+        });
+        match result {
+            Ok(Some(Wait::Resource(wait))) => {
+                receipt
+                    .expect("subscribed exit")
+                    .submit(wait.signal.clone(), (work, Some(wait)));
+            }
+            Ok(Some(Wait::Memory(id))) => {
+                self.retiring.park(id, work);
+                return Ok(Some(id));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                self.retiring.resources.push((work, None));
+                return Err(error);
             }
         }
-        work
+        Ok(None)
     }
     pub(crate) fn retire_ready(&self, epoch: &Epoch<C>) {
         self.exit_wake.get().expect("bound exits").signal.reset();
-        let mut work = self.take_retirements(|work| match &work.wait {
-            Some(Wait::Resource(wait)) => wait.signal.ready(),
-            Some(Wait::Memory(_)) => false,
-            None => true,
-        });
+        let mut work = self.retiring.take();
         for cold in self.terminal_tasks(epoch) {
             if !work
                 .iter()
                 .any(|old| old.pid == cold.pid && old.task.same(&cold.task))
             {
-                work.push(cold);
+                work.push(Box::new(cold));
             }
         }
         work.extend(
             epoch
                 .take_source_retired()
                 .into_iter()
-                .map(|done| Retiring {
-                    retain_final_registers: false,
-                    pid: done.pid,
-                    task: done.task.as_ref().expect("original returned task").clone(),
-                    original: None,
-                    status: done.thread_exit.expect("source exit"),
-                    done: Some(done),
-                    wait: None,
-                    close: None,
-                    retired: false,
-                }),
+                .map(Retiring::returned),
         );
-        let mut pending = Vec::new();
         let mut pauses = BTreeSet::new();
-        for mut work in work {
-            if match &work.wait {
-                Some(Wait::Resource(wait)) => !wait.signal.ready(),
-                Some(Wait::Memory(_)) => true,
-                None => false,
-            } {
-                pending.push(work);
-                continue;
-            }
-            work.wait = None;
-            match self.retire_task(epoch, &mut work, &BTreeSet::new()) {
-                Ok(Some(wait)) => {
-                    if let Wait::Memory(id) = &wait {
-                        pauses.insert(*id);
-                    }
-                    work.wait = Some(wait);
-                    pending.push(work);
+        for work in work {
+            match self.progress_exit(epoch, work, &BTreeSet::new()) {
+                Ok(Some(id)) => {
+                    pauses.insert(id);
                 }
                 Ok(None) => {}
                 Err(error) => {
                     self.report.lock().unwrap().error = Some(error);
-                    pending.push(work);
                     epoch.fail();
                 }
             }
         }
-        self.publish_retirements(pending);
         for id in pauses {
             if !epoch.pause_memory(id) {
-                // Exec can retire the last actor between lookup and pause.
-                // Retry the retained body; it must not wait for a vanished mm.
-                for work in self.retiring.lock().unwrap().iter_mut() {
-                    if matches!(work.wait, Some(Wait::Memory(old)) if old == id) {
-                        work.wait = None;
-                    }
-                }
-                self.notify_retirement();
+                self.retire_memory_domains(vec![id]);
             }
         }
     }
-    /// The executor already owns only these returned mm domains. Busy cold
-    /// bodies defer that same checkpoint; unrelated address spaces keep running.
+    /// While this executor owns the mm, custody belongs to the checkpoint.
+    /// Wake that checkpoint directly, never a second retirement service.
     pub(super) fn retire_checkpoint(
         &self,
         epoch: &Epoch<C>,
         ids: &BTreeSet<u64>,
     ) -> Option<tasks::AdmissionWait> {
-        let work = self.take_retirements(
-            |work| matches!(work.wait, Some(Wait::Memory(id)) if ids.contains(&id)),
-        );
-        let mut pending = Vec::new();
-        let mut blocked = None;
-        for mut work in work {
-            let Some(Wait::Memory(id)) = work.wait else {
-                pending.push(work);
-                continue;
-            };
-            if !ids.contains(&id) || blocked.is_some() {
-                pending.push(work);
-                continue;
-            }
-            work.wait = None;
-            match self.retire_task(epoch, &mut work, ids) {
-                Ok(Some(Wait::Resource(wait))) => {
-                    blocked = Some(wait);
-                    work.wait = Some(Wait::Memory(id));
-                    pending.push(work);
-                }
-                Ok(Some(wait)) => {
-                    work.wait = Some(wait);
-                    pending.push(work);
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    self.report.lock().unwrap().error = Some(error);
-                    work.wait = Some(Wait::Memory(id));
-                    pending.push(work);
-                    epoch.fail();
+        for &id in ids {
+            let mut batch = self.retiring.claim(id);
+            while let Some(mut work) = batch.next() {
+                match self.retire_task(epoch, &mut work, ids, || epoch.io_target.clone()) {
+                    Ok(Some(Wait::Resource(wait))) => {
+                        self.retiring.park(id, work);
+                        for remaining in batch {
+                            self.retiring.park(id, remaining);
+                        }
+                        return Some(wait);
+                    }
+                    Ok(Some(Wait::Memory(next))) => {
+                        self.retiring.park(next, work);
+                        if !epoch.pause_memory(next) {
+                            self.retire_memory_domains(vec![next]);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        self.retiring.park(id, work);
+                        self.report.lock().unwrap().error = Some(error);
+                        epoch.fail();
+                    }
                 }
             }
         }
-        self.publish_retirements(pending);
-        blocked
+        None
     }
     fn retire_task(
         &self,
         epoch: &Epoch<C>,
         work: &mut Retiring<C>,
         owned: &BTreeSet<u64>,
+        mut target: impl FnMut() -> alloc::sync::Weak<dyn trames_shared::IoWake>,
     ) -> Result<Option<Wait>, RuntimeError> {
-        let target: Arc<dyn trames_shared::IoWake> = self.exit_groups.clone();
-        let target = Arc::downgrade(&target);
-        let _custody = match tasks::admit_one(&work.task, work.pid, &target) {
+        let _custody = match tasks::admit_one_with(&work.task, work.pid, &mut target) {
             Ok(Some(permit)) => permit,
             Ok(None) => return Ok(None),
             Err(wait) => {
@@ -487,7 +575,7 @@ impl<C: Cpu> Lifecycle<C> {
             Some(if let Some(permit) = leader.try_admit() {
                 permit
             } else {
-                let signal = trames_shared::IoSignal::new(p.tgid, target.clone());
+                let signal = trames_shared::IoSignal::new(p.tgid, target());
                 let subscription = leader.subscribe(&signal);
                 let Some(permit) = leader.try_admit() else {
                     return Ok(Some(Wait::Resource(tasks::AdmissionWait {
@@ -533,7 +621,7 @@ impl<C: Cpu> Lifecycle<C> {
                 let mut registry = self.registry.worker();
                 let mut view = C::Access::acquire(&mut p.memory, &mut registry)?;
                 if view.is_none() {
-                    let signal = trames_shared::IoSignal::new(work.pid, target);
+                    let signal = trames_shared::IoSignal::new(work.pid, target());
                     let subscriptions = layouts::wait_access(&p.memory, &signal);
                     return Ok(Some(Wait::Resource(tasks::AdmissionWait {
                         signal,
@@ -563,7 +651,7 @@ impl<C: Cpu> Lifecycle<C> {
                         source.sync_executor(),
                     );
                     let (number, args) = call.entry();
-                    match source.drain_aio_exit(call, view, work.pid, &target) {
+                    match source.drain_aio_exit(call, view, work.pid, &target()) {
                         trames_linux::IoAttempt::Complete(result) => {
                             p.signals.io.io.complete(number, args[3], result);
                             p.held_io.aio = None;
@@ -645,7 +733,7 @@ impl<C: Cpu> Lifecycle<C> {
             }
             let mut registry = self.registry.worker();
             let Some(mut view) = C::Access::acquire(&mut p.memory, &mut registry)? else {
-                let signal = trames_shared::IoSignal::new(work.pid, target);
+                let signal = trames_shared::IoSignal::new(work.pid, target());
                 let subscriptions = layouts::wait_access(&p.memory, &signal);
                 return Ok(Some(Wait::Resource(tasks::AdmissionWait {
                     signal,
@@ -659,7 +747,7 @@ impl<C: Cpu> Lifecycle<C> {
             });
             if let Some(wait) = wait {
                 drop(view);
-                let signal = trames_shared::IoSignal::new(work.pid, target);
+                let signal = trames_shared::IoSignal::new(work.pid, target());
                 let subscriptions = p.memory.subscribe_joined_fault(&wait, &signal)?;
                 return Ok(Some(Wait::Resource(tasks::AdmissionWait {
                     signal,
@@ -672,7 +760,7 @@ impl<C: Cpu> Lifecycle<C> {
             if !owned.contains(&id) && epoch.contains_memory(id) {
                 return Ok(Some(Wait::Memory(id)));
             }
-            let signal = trames_shared::IoSignal::new(work.pid, target.clone());
+            let signal = trames_shared::IoSignal::new(work.pid, target());
             let subscription = p.memory.subscribe_last_task(&signal);
             if !p.memory.reap_mapping_cleanup()? {
                 return Ok(Some(Wait::Resource(tasks::AdmissionWait {
@@ -696,7 +784,7 @@ impl<C: Cpu> Lifecycle<C> {
         }
         if let Some(close) = &work.close {
             if !close.ready() {
-                let signal = trames_shared::IoSignal::new(work.pid, target.clone());
+                let signal = trames_shared::IoSignal::new(work.pid, target());
                 let subscription = close.subscribe(&signal);
                 if !close.ready() {
                     return Ok(Some(Wait::Resource(tasks::AdmissionWait {
@@ -796,7 +884,7 @@ impl<C: Cpu> Lifecycle<C> {
             .iter()
             .map(|(_, task)| task.read().memory.coordinator_ownership().0)
             .collect();
-        let mut work = core::mem::take(&mut *self.retiring.lock().unwrap());
+        let mut work = self.retiring.detach();
         let returned: BTreeSet<_> = work
             .iter()
             .filter(|work| self.tasks.contains_original(work.pid, &work.task))
@@ -815,50 +903,40 @@ impl<C: Cpu> Lifecycle<C> {
                 original: Some(original),
                 status: 9,
                 done: None,
-                wait: None,
                 close: None,
                 retired: false,
             })
         });
         loop {
             wait.begin();
-            let mut pending = Vec::new();
-            for mut work in work
+            for work in work
                 .into_iter()
-                .chain(&mut survivors)
-                .chain(self.terminal_tasks(epoch))
+                .chain(survivors.by_ref().map(Box::new))
+                .chain(self.terminal_tasks(epoch).map(Box::new))
             {
-                // Each CPU has released its access. Only foreign resource
-                // custody/borrowers can defer this final source operation.
-                if let Some(wait) = self.retire_task(epoch, &mut work, &owned)? {
-                    work.wait = Some(wait);
-                    pending.push(work);
+                // All execution slots have returned. Only foreign custody
+                // can delay progress. Do not retry other sleeping exits.
+                if let Some(id) = self.progress_exit(epoch, work, &owned)? {
+                    self.retire_memory_domains(vec![id]);
                 }
             }
-            if pending.is_empty() {
+            if !self.retirements_pending() {
                 return Ok(());
             }
-            self.publish_retirements(pending);
-            wait.wait().map_err(|e| RuntimeError::HostIo(Arc::new(e)))?;
-            work = core::mem::take(&mut *self.retiring.lock().unwrap());
+            if !self.retiring.resources.runnable() {
+                wait.wait().map_err(|e| RuntimeError::HostIo(Arc::new(e)))?;
+            }
+            work = self.retiring.take();
         }
     }
     pub(super) fn retain_final_exit(&self, done: Done<C>) {
-        self.retiring.lock().unwrap().push(Retiring {
-            retain_final_registers: false,
-            pid: done.pid,
-            task: done.task.as_ref().expect("original returned task").clone(),
-            original: None,
-            status: done.thread_exit.expect("source exit"),
-            done: Some(done),
-            wait: None,
-            close: None,
-            retired: false,
-        });
+        self.retiring
+            .resources
+            .push((Retiring::returned(done), None));
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     pub(super) fn collect_retirements(&self, kernel: &mut Kernel<C>) {
-        for work in core::mem::take(&mut *self.retiring.lock().unwrap()) {
+        for work in self.retiring.detach() {
             if let Some(done) = work.done {
                 if let Err(error) = kernel.accept_source_return(done) {
                     self.report.lock().unwrap().error = Some(error);
@@ -867,5 +945,20 @@ impl<C: Cpu> Lifecycle<C> {
                 kernel.queue_exit_group(original.lifecycle().clone());
             }
         }
+    }
+}
+
+impl<C: Cpu> Retiring<C> {
+    fn returned(done: Done<C>) -> Box<Self> {
+        Box::new(Self {
+            retain_final_registers: false,
+            pid: done.pid,
+            task: done.task.as_ref().expect("original returned task").clone(),
+            original: None,
+            status: done.thread_exit.expect("source exit"),
+            done: Some(done),
+            close: None,
+            retired: false,
+        })
     }
 }

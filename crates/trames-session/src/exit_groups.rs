@@ -1,36 +1,34 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Original group termination readiness; no task body or executor is owned here.
-use alloc::collections::{BTreeMap, BTreeSet};
-use alloc::{sync::Arc, sync::Weak};
+//! An exit is routed to its original group. Watch membership changes on
+//! birth/reap. Callbacks only enqueue that watch, never look up a group.
+use alloc::sync::{Arc, Weak};
 use trames_kernel::task_control::Group;
 use trames_shared::prelude::*;
-use trames_shared::sync::ControlMutex as Mutex;
-use trames_shared::{IoSignal, IoSubscription, IoWake, Readiness};
+use trames_shared::{
+    collections::CatalogMap,
+    queue::{Prepared, Registration, Requests},
+    state::{Catalog, Slot},
+    IoSignal, IoSubscription, IoWake, Readiness,
+};
 
 #[derive(Default)]
 pub(crate) struct ExitGroups {
-    groups: Mutex<Groups>,
+    watches: Catalog<CatalogMap<usize, Arc<Watch>>>,
+    pending: Requests<Watch>,
     ready: Arc<Readiness>,
-}
-#[derive(Default)]
-struct Groups {
-    watches: BTreeMap<usize, Watch>,
-    pending: BTreeSet<usize>,
 }
 struct Watch {
     group: Weak<Group>,
     signal: Arc<IoSignal>,
-    _subscription: IoSubscription,
-    _target: Arc<dyn IoWake>,
-}
-struct GroupWake {
-    key: usize,
+    subscription: trames_shared::Published<IoSubscription>,
     groups: Weak<ExitGroups>,
+    this: Weak<Self>,
+    pending: Slot<Option<Registration<Self>>>,
 }
-impl IoWake for GroupWake {
+impl IoWake for Watch {
     fn wake_io(&self, _: &Arc<IoSignal>) {
-        if let Some(groups) = self.groups.upgrade() {
-            groups.request(self.key);
+        if let (Some(groups), Some(watch)) = (self.groups.upgrade(), self.this.upgrade()) {
+            groups.request(&watch);
         }
     }
 }
@@ -40,95 +38,150 @@ impl IoWake for ExitGroups {
     }
 }
 impl ExitGroups {
-    fn request(&self, key: usize) {
-        self.groups.lock().unwrap().pending.insert(key);
-        self.ready.notify_atomic();
+    fn request(&self, watch: &Arc<Watch>) {
+        let mut prepared = Prepared::new(watch);
+        // Directory snapshots are never held across a callback. Take only
+        // watch -> FIFO. A consumer detaches first, then resets the watch.
+        if watch.pending.with(|pending| {
+            if pending.is_some() || !watch.signal.ready() {
+                return false;
+            }
+            *pending = self.pending.submit_if(&mut prepared, || true);
+            true
+        }) {
+            self.notify();
+        }
     }
     pub fn watch(self: &Arc<Self>, group: &Arc<Group>) {
-        let key = Arc::as_ptr(group) as usize;
-        if self.groups.lock().unwrap().watches.contains_key(&key) {
+        let key = Arc::as_ptr(group).addr();
+        if self.watches.inspect(|all| all.contains_key(&key)) {
             return;
         }
-        let target: Arc<dyn IoWake> = Arc::new(GroupWake {
-            key,
-            groups: Arc::downgrade(self),
-        });
-        let signal = IoSignal::new(0, Arc::downgrade(&target));
-        let subscription = group.subscribe_exit(&signal);
-        let watch = Watch {
-            group: Arc::downgrade(group),
-            signal: signal.clone(),
-            _subscription: subscription,
-            _target: target,
-        };
-        let mut groups = self.groups.lock().unwrap();
-        let old = match groups.watches.entry(key) {
-            alloc::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(watch);
-                None
+        let watch = Arc::new_cyclic(|this: &Weak<Watch>| {
+            let signal = IoSignal::new(0, this.clone());
+            Watch {
+                group: Arc::downgrade(group),
+                signal,
+                subscription: Default::default(),
+                groups: Arc::downgrade(self),
+                this: this.clone(),
+                pending: Slot::default(),
             }
-            alloc::collections::btree_map::Entry::Occupied(_) => Some(watch),
-        };
-        drop(groups);
-        drop(old);
-        if signal.ready() {
-            self.request(key);
+        });
+        let installed = self.watches.edit(|all| {
+            if all.contains_key(&key) {
+                return false;
+            }
+            all.insert(key, watch.clone());
+            true
+        });
+        // Subscribe only the winning watch. Group::subscribe_exit checks
+        // terminal state after subscribing, including a kill during insertion.
+        if installed {
+            assert!(watch
+                .subscription
+                .set(group.subscribe_exit(&watch.signal))
+                .is_ok());
         }
     }
     pub fn subscribe(&self, signal: &Arc<IoSignal>) -> IoSubscription {
         let subscription = self.ready.subscribe(signal);
-        // A new epoch retries terminal groups, including a previous executor's
-        // cancelled custody/borrow wait. Actual task identities are revalidated.
-        let groups: Vec<_> = self
-            .groups
-            .lock()
-            .unwrap()
-            .watches
-            .values()
-            .filter_map(|watch| watch.group.upgrade().map(|g| (g, watch.signal.clone())))
-            .collect();
-        for (group, wake) in groups {
-            if group.termination().is_some() {
-                wake.reset();
-                wake.notify();
+        // Only executor replacement replays already-terminal original groups.
+        self.watches.with_snapshot(|all| {
+            for watch in all.values() {
+                if watch
+                    .group
+                    .upgrade()
+                    .is_some_and(|g| g.termination().is_some())
+                {
+                    watch.signal.reset();
+                    watch.signal.notify();
+                }
             }
+        });
+        if !self.pending.is_empty() {
+            self.notify();
         }
         subscription
     }
     pub fn take(&self) -> Vec<Arc<Group>> {
         let mut result = Vec::new();
-        let mut groups = self.groups.lock().unwrap();
-        let pending = core::mem::take(&mut groups.pending);
-        let mut dead = Vec::new();
-        for key in pending {
-            let Some(watch) = groups.watches.get(&key) else {
+        for watch in self.pending.drain() {
+            drop(watch.pending.with(|pending| {
+                watch.signal.reset();
+                pending.take()
+            }));
+            let key = watch.group.as_ptr().addr();
+            if !self
+                .watches
+                .inspect(|all| all.get(&key).is_some_and(|item| Arc::ptr_eq(item, &watch)))
+            {
                 continue;
-            };
-            watch.signal.reset();
+            }
             if let Some(group) = watch.group.upgrade() {
                 result.push(group);
             } else {
-                dead.push(key);
+                self.remove(key, Some(&watch));
             }
         }
-        let removed: Vec<_> = dead
-            .into_iter()
-            .filter_map(|key| groups.watches.remove(&key))
-            .collect();
-        drop(groups);
-        drop(removed);
         result
     }
     pub fn notify(&self) {
         self.ready.notify_atomic();
     }
+    fn remove(&self, key: usize, expected: Option<&Arc<Watch>>) {
+        let retired = self.watches.edit(|all| {
+            if expected
+                .is_some_and(|watch| !all.get(&key).is_some_and(|item| Arc::ptr_eq(item, watch)))
+            {
+                return None;
+            }
+            all.remove(&key)
+        });
+        drop(retired);
+    }
     pub fn retire(&self, group: &Arc<Group>) {
-        let key = Arc::as_ptr(group) as usize;
-        let removed = {
-            let mut groups = self.groups.lock().unwrap();
-            groups.pending.remove(&key);
-            groups.watches.remove(&key)
-        };
-        drop(removed);
+        self.remove(Arc::as_ptr(group).addr(), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn retirement_uses_original_watch_across_replacement_and_terminal_replay() {
+        let exits = Arc::new(ExitGroups::default());
+        let groups: Vec<_> = (0..64).map(|_| Arc::new(Group::default())).collect();
+        for group in &groups {
+            exits.watch(group);
+        }
+        let stale = exits
+            .watches
+            .inspect(|all| all[&Arc::as_ptr(&groups[2]).addr()].clone());
+        groups[2].request_exit(9);
+        exits.retire(&groups[2]);
+        exits.watch(&groups[2]);
+        stale.signal.reset();
+        stale.signal.notify();
+        groups[42].request_exit(17);
+        let selected = exits.take();
+        assert_eq!(selected.len(), 2);
+        for id in [2, 42] {
+            assert!(selected.iter().any(|g| Arc::ptr_eq(g, &groups[id])));
+        }
+        assert!(exits.take().is_empty());
+        exits.retire(&groups[42]);
+        // The subscribing executor may change while a terminal is waiting.
+        struct Target;
+        impl IoWake for Target {
+            fn wake_io(&self, _: &Arc<IoSignal>) {}
+        }
+        let target: Arc<dyn IoWake> = Arc::new(Target);
+        let reader = IoSignal::new(0, Arc::downgrade(&target));
+        let _guard = exits.subscribe(&reader);
+        assert!(reader.ready());
+        let replay = exits.take();
+        assert_eq!(replay.len(), 1);
+        assert!(Arc::ptr_eq(&replay[0], &groups[2]));
     }
 }

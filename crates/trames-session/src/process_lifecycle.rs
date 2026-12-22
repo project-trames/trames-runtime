@@ -42,7 +42,7 @@ pub(crate) struct Lifecycle<C: Cpu> {
     proc_driver: trames_shared::Published<crate::proc_views::ReadDriver>,
     exit_groups: Arc<crate::exit_groups::ExitGroups>,
     exit_wake: trames_shared::Published<MemoryWake>,
-    retiring: Mutex<Vec<retirement::Retiring<C>>>,
+    retiring: retirement::Retirements<C>,
     timers: Arc<trames_kernel::timers::Timers>,
     futexes: crate::futex::Futexes,
     futex_driver: trames_shared::Published<crate::futex::ReadyDriver>,
@@ -296,7 +296,7 @@ impl<C: Cpu> Lifecycle<C> {
     }
     /// Completed source lifecycle publishes diagnostics only, never task work.
     pub(crate) fn collect_closed(&self, kernel: &mut Kernel<C>) -> Option<RuntimeError> {
-        assert!(self.retiring.lock().unwrap().is_empty());
+        assert!(!self.retirements_pending());
         let error = self.collect_report(kernel);
         error.or_else(|| kernel.backend_error.take().map(RuntimeError::Backend))
     }

@@ -1283,7 +1283,8 @@ fn tls() -> Result<(), u32> {
 impl trames_kernel::futex::queue::Platform for BootCpu {
     type Target = u32;
     type Blocked = core::convert::Infallible;
-    type TicketLock<T> = <Local as trames_kernel::sync::ShortLocks>::Gate<T>;
+    // Deferred tickets cross an IoWake boundary, even in the single-CPU probe.
+    type TicketLock<T> = trames_shared::queue::Gate<T>;
     type Mutex<T> = Gate<T>;
 }
 
@@ -1510,8 +1511,8 @@ fn futex_delivery() -> Result<(), u32> {
     struct Route(Arc<u32>);
     impl Driver for Route {
         type Signal = u32;
-        fn active(&self) -> Option<Arc<u32>> {
-            Some(self.0.clone())
+        fn active(&self) -> Option<&Arc<u32>> {
+            Some(&self.0)
         }
         fn owns(&self, signal: &Arc<u32>) -> bool {
             Arc::ptr_eq(&self.0, signal)
@@ -1523,23 +1524,33 @@ fn futex_delivery() -> Result<(), u32> {
     let (_, rejected) = table
         .wake_regular(key, 1, 1, core::convert::identity)?
         .dispatch(|_, _| false, |_, _| unreachable!());
-    let mut inbox = Inbox::default();
+    let inbox = Inbox::default();
     inbox.bind(Route(target.clone()));
     inbox.publish(rejected);
     let mut rejected = inbox.take(Some(&target)).ok_or(183u32)?.into_tickets();
-    let permit = Arc::new(black_box(17));
-    if inbox.defer(rejected.pop().ok_or(184u32)?, permit.clone(), (), |_| false)
-        || inbox.runnable()
-        || !inbox.pending()
-    {
+    struct Notify(core::sync::atomic::AtomicUsize);
+    impl trames_shared::IoWake for Notify {
+        fn wake_io(&self, _: &Arc<trames_shared::IoSignal>) {
+            assert!(!PREEMPT.disabled());
+            self.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let notify = Arc::new(Notify(Default::default()));
+    let receipt =
+        inbox.prepare(Arc::downgrade(&notify) as alloc::sync::Weak<dyn trames_shared::IoWake>);
+    let permit = trames_shared::IoSignal::new(black_box(17), receipt.target());
+    receipt.submit(rejected.pop().ok_or(184u32)?, permit.clone(), ());
+    if inbox.runnable() || !inbox.pending() {
         return Err(185);
     }
     let next = Arc::new(*target);
     inbox.bind(Route(next.clone()));
+    permit.notify();
+    permit.reset();
+    permit.notify();
     if inbox.detach(&target).is_some()
         || inbox.take(Some(&target)).is_some()
-        || !inbox.release(&permit)
-        || inbox.release(&permit)
+        || notify.0.load(core::sync::atomic::Ordering::Relaxed) != 1
     {
         return Err(186);
     }

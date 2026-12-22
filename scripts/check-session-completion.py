@@ -134,6 +134,33 @@ for field, damaged in (
         continue
     raise AssertionError('old task execution route passed: ' + field)
 print('Task execution verified: common reply, original waits, CPU queues and 19 negative controls')
+# An unbound wake or a retirement is owned by its original registration.
+# A cold executor may claim ready work and its own memory domains only.
+def completion_routes(inbox, adapter, groups, exits, queue):
+    assert 'Completions<' in inbox and 'Completions<' in exits
+    assert not re.search(r'\b(?:ControlMutex|ControlRwLock|wait_control)\b', inbox + adapter + groups)
+    assert not re.search(r'\bBTreeMap\b|\.release\(signal\)', inbox)
+    assert not re.search(r'\bretirement_notified\b|\bq\.finished\b', queue)
+    assert not re.search(r'\b(?:take_retirements|publish_retirements)\b|retiring\.lock\(', exits)
+    assert 'self.retiring.claim(id)' in exits
+    assert 'self.retiring.resources.prepare(' in re.sub(r'\s+', '', exits)
+
+routes = [production(path.read_text()) for path in (
+    crates / 'trames-kernel/src/futex/ready.rs', source / 'futex.rs', source / 'exit_groups.rs',
+    source / 'process_lifecycle_retirement.rs', source / 'run_queue.rs')]
+completion_routes(*routes)
+for index, old in enumerate(('waiting: BTreeMap<usize, Batch<T>>', 'ready: ControlMutex<Ready>',
+                             'groups: ControlMutex<Groups>', 'self.retiring.lock().unwrap()',
+                             'q.retirement_notified = true;')):
+    damaged = routes.copy()
+    damaged[index] += '\n' + old
+    try:
+        completion_routes(*damaged)
+    except AssertionError:
+        continue
+    raise AssertionError('old completion route passed: ' + old)
+print('Completion routing verified: original registration, mm selection and 5 negative controls')
+
 process = production((source / 'process.rs').read_text())
 # Execution and cold return must use the same accepted request and mask.
 def ownership(process, admission, handler, queue, parked):

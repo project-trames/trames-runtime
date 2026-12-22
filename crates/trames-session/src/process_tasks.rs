@@ -94,11 +94,11 @@ impl AdmissionWait {
 fn obtain<T>(
     acquire: impl FnMut() -> Option<T>,
     subscribe: impl FnOnce(&Arc<trames_shared::IoSignal>) -> Vec<trames_shared::IoSubscription>,
-    target: &alloc::sync::Weak<dyn trames_shared::IoWake>,
+    target: &mut impl FnMut() -> alloc::sync::Weak<dyn trames_shared::IoWake>,
     pid: u32,
 ) -> Result<T, AdmissionWait> {
     try_or_wait(acquire, || {
-        let signal = trames_shared::IoSignal::new(pid, target.clone());
+        let signal = trames_shared::IoSignal::new(pid, target());
         let subscriptions = subscribe(&signal);
         AdmissionWait {
             signal,
@@ -139,10 +139,18 @@ pub(crate) fn admit_one<C: Cpu>(
     pid: u32,
     target: &alloc::sync::Weak<dyn trames_shared::IoWake>,
 ) -> Result<Option<(trames_memory::MemoryAdmission, Admission<C>)>, AdmissionWait> {
+    admit_one_with(task, pid, || target.clone())
+}
+/// Prepare a private wake route only when a real subscription is required.
+pub(crate) fn admit_one_with<C: Cpu>(
+    task: &Handle<C>,
+    pid: u32,
+    mut target: impl FnMut() -> alloc::sync::Weak<dyn trames_shared::IoWake>,
+) -> Result<Option<(trames_memory::MemoryAdmission, Admission<C>)>, AdmissionWait> {
     let permit = obtain(
         || task.try_admit(),
         |signal| vec![task.subscribe(signal)],
-        target,
+        &mut target,
         pid,
     )?;
     let Some(task) = task.try_read_body() else {
@@ -151,7 +159,7 @@ pub(crate) fn admit_one<C: Cpu>(
     let memory = obtain(
         || task.memory.try_admit(),
         |signal| task.memory.subscribe_custody(signal).into_iter().collect(),
-        target,
+        &mut target,
         pid,
     )?;
     Ok(Some((memory, permit)))
