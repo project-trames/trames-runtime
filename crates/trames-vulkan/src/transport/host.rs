@@ -8,9 +8,25 @@ use trames_memory::{Access, CpuMemory, MemoryError, ADDRESS_LIMIT};
 use trames_shared::time::Instant;
 use trames_shared::{IoSignal, IoWake};
 
-/// Bounded, revocable access to Guest supervisor heap RAM during a synchronous
-/// doorbell exit. No reference or pointer into VM memory survives a call.
+/// Synchronous DMA ranges expire at doorbell return. An optional, separately
+/// pinned allocation may instead remain live through driver destruction.
 pub trait GuestRam: Send + Sync {
+    /// Independent capability. The owner must retain RAM through the last
+    /// driver reference and acknowledge retirement using the wake ring.
+    fn supports_import(&self) -> bool {
+        false
+    }
+    fn pin_buffer(
+        &self,
+        _token: u64,
+        _offset: u64,
+        _len: usize,
+    ) -> Option<trames_memory::SharedMapping> {
+        None
+    }
+    fn retained(&self, _token: u64) -> bool {
+        false
+    }
     fn read_range(&self, offset: u64, dst: &mut [u8]) -> bool;
     fn write_range(&self, offset: u64, src: &[u8]) -> bool;
 }
@@ -458,9 +474,16 @@ impl Service {
             else {
                 return;
             };
+            // Match host_buffer_importable. On Windows the driver retains
+            // its BAR allocation and cannot consume a Guest RAM offer.
+            let imports = self
+                .ram
+                .as_ref()
+                .filter(|r| !cfg!(windows) && p.args[0] & RETAINED_RAM != 0 && r.supports_import());
             let entry = Arc::new(Binding {
                 context: Context::new(
                     Backend::staged(self.budget.clone())
+                        .with_ram(imports.cloned())
                         .with_wayland(self.display.as_ref().map(|d| d.server().clone())),
                 ),
                 jobs: Default::default(),
@@ -476,6 +499,7 @@ impl Service {
             p.args[0] = MAPPING_PLAN
                 | CALL_BATCH
                 | CLIENT_IDS
+                | if imports.is_some() { RETAINED_RAM } else { 0 }
                 | if self.ram.is_some() { DIRECT_DMA } else { 0 };
             p.args[2] = self.budget.max_allocation();
             p.finish(0);
@@ -702,6 +726,12 @@ impl Service {
                 self.advance(binding, op, p, image, token);
             }
             Ok(Invocation::Complete(value)) => {
+                if op == 14
+                    && p.args[8] != 0
+                    && !self.ram.as_ref().is_some_and(|r| r.retained(p.args[8]))
+                {
+                    p.args[8] = 0;
+                }
                 if value == 0 {
                     if matches!(op, 52 | 56 | 120 | 271) {
                         self.submissions.fetch_add(1, Ordering::Relaxed);

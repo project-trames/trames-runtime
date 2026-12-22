@@ -31,14 +31,8 @@ impl<T> Gate<T> {
 
 impl<T> Lock<T> for Gate<T> {
     fn guard(&self) -> impl DerefMut<Target = T> {
-        let cpu = current();
-        loop {
-            if let Some(guard) = self.0.try_lock(cpu, 12) {
-                return guard;
-            }
-            // The nesting order is request state, FIFO, individual link.
-            // A snapshot takes one link alone and never reverses that order.
-            core::hint::spin_loop();
-        }
+        // Queue state -> FIFO -> individual link. No barging or retry
+        // race with the next producer when a preempted owner resumes.
+        self.0.queue_guard(current())
     }
 }

@@ -188,7 +188,25 @@ pub enum Payload<'a> {
     /// Initialized request slots are overwritten by an equal-size response.
     Exchange(&'a mut [u8]),
 }
+#[cfg(any(target_os = "none", test))]
+mod page;
+#[cfg(any(target_os = "none", test))]
+pub use page::PageRead;
 pub trait Channel: Send + Sync {
+    /// A rejected submission has no physical effect. A busy lane returns
+    /// the operation that must finish before it is available again.
+    #[cfg(any(target_os = "none", test))]
+    fn async_pages(&self) -> bool {
+        false
+    }
+    #[cfg(any(target_os = "none", test))]
+    fn submit_page(
+        &self,
+        _request: Request,
+        _read: Arc<PageRead>,
+    ) -> core::result::Result<(), Arc<PageRead>> {
+        unreachable!("no page channel")
+    }
     /// Negotiated transfer granularity, independent of the size of an I/O.
     fn max_payload(&self) -> usize;
     /// A successful transfer returns exactly one completion. Never retry a
@@ -410,6 +428,10 @@ impl Store for Remote {
         } else {
             0
         }
+    }
+    #[cfg(any(target_os = "none", test))]
+    fn page_channel(&self) -> Option<&dyn Channel> {
+        (self.batch && self.channel.async_pages()).then_some(self.channel.as_ref())
     }
     fn single(&self, inode: u64, op: Single<'_>) -> Result<usize> {
         let (code, arg, len, payload) = match op {

@@ -617,6 +617,7 @@ pub struct Backend {
     native_images: bool,
     native_pointer_imports: bool,
     staged_only: bool,
+    guest_ram: Option<Arc<dyn crate::transport::GuestRam>>,
     image_files: Option<Arc<dyn trames_graphics::ImageFds>>,
     completion: Arc<trames_shared::Readiness>,
     waits: BTreeMap<u64, completion::Wait>,
@@ -679,12 +680,17 @@ impl Backend {
         backend.staged_only = true;
         backend
     }
+    pub(crate) fn with_ram(mut self, ram: Option<Arc<dyn crate::transport::GuestRam>>) -> Self {
+        self.guest_ram = ram;
+        self
+    }
     pub fn with_budget(budget: crate::Budget) -> Self {
         Self {
             budget,
             native_images: false,
             native_pointer_imports: true,
             staged_only: false,
+            guest_ram: None,
             image_files: None,
             domain: DOMAIN.fetch_add(1, Ordering::Relaxed),
             graphs: BTreeMap::new(),
@@ -2499,8 +2505,9 @@ impl Backend {
             200 => write(
                 m,
                 a[1],
-                &(u64::from(!self.staged_only && dev.host_alignment != 0)
-                    | (u64::from(completion::available()) << 1)
+                &(u64::from(
+                    (!self.staged_only || self.guest_ram.is_some()) && dev.host_alignment != 0,
+                ) | (u64::from(completion::available()) << 1)
                     | (u64::from(
                         !self.staged_only && self.virtual_wsi && completion::available(),
                     ) << 2)
@@ -2549,8 +2556,8 @@ impl Backend {
                     return unsupported();
                 };
                 let usage = vk::BufferUsageFlags::from_raw(a[2] as u32);
-                let host_import =
-                    !self.staged_only && shared_memory::host_buffer_importable(dev, usage);
+                let host_import = (!self.staged_only || self.guest_ram.is_some())
+                    && shared_memory::host_buffer_importable(dev, usage);
                 let mut external = vk::ExternalMemoryBufferCreateInfo::default()
                     .handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
                 let mut info = vk::BufferCreateInfo::default()
@@ -2643,9 +2650,14 @@ impl Backend {
                         .as_ref()
                         .is_some_and(|o| o.host_import.get())
                 {
-                    if let Some(Ok((raw, owner))) =
-                        self.allocate_shared(dev, a[1], a[2] as u32, a[4] as u32, shared_dedicated)
-                    {
+                    if let Some(Ok((raw, owner))) = self.allocate_shared(
+                        dev,
+                        a[1],
+                        a[2] as u32,
+                        a[4] as u32,
+                        shared_dedicated,
+                        [a[8], a[9]],
+                    ) {
                         let id = self.put(Kind::Memory, raw.as_raw(), vec![], a[1], flags.as_raw());
                         let object = &self.objects[&id];
                         object.state.set(a[2] as u8);
@@ -2776,6 +2788,14 @@ impl Backend {
                     let Some(owner) = mem.host_allocation.borrow().clone() else {
                         return Ok(false);
                     };
+                    // The supervisor installs the very same RAM pages in the
+                    // original mm. Never pass a driver pointer through Image.
+                    if let Some(token) = owner.guest_token() {
+                        if token != a[8] {
+                            return invalid();
+                        }
+                        return Ok(true);
+                    }
                     if !owner.importable(self.native_pointer_imports) {
                         return Ok(false);
                     }

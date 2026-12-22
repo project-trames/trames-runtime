@@ -85,6 +85,13 @@ mod time {
             core::arch::asm!("dsb oshst","str wzr, [{}]", "dsb osh",in(reg) super::ENDPOINT+0x110, in("x9") window, options(nostack))
         }
     }
+    pub fn release_ram() {
+        // SAFETY: the monitor owns this synchronous board endpoint.
+        unsafe {
+            core::arch::asm!("dsb oshst", "str wzr, [{}]", "dsb osh",
+            in(reg) super::ENDPOINT + 0x114, options(nostack))
+        }
+    }
     pub fn notify_disk() {
         // SAFETY: the board completes this ordered write before EL1 resumes.
         unsafe {

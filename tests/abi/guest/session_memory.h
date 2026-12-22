@@ -64,6 +64,34 @@ static unsigned session_cpus = 1;
 static size_t stack_base, stack_stride;
 static size_t cpu_top(unsigned cpu) { return stack_base + cpu * stack_stride; }
 static size_t entropy_page(unsigned cpu) { return session_cpus == 1 ? 0x101000 : cpu_top(cpu) + 4096; }
+// The mapping stays valid even when a host cannot discard physical pages.
+// Cache bounds after the last device reservation, before starting any CPU.
+// A release transfers only dead payload bytes. Future references fault backing
+// in normally under the same second-stage grant, with no userspace remap.
+static size_t ram_floor, ram_ceiling;
+static void ram_enable(void *memory, size_t size) {
+    uint64_t *h = (uint64_t *)((unsigned char *)memory + 0x100000);
+    ram_floor = h[5];
+    ram_ceiling = size;
+    h[41] = UINT64_C(0x5452414d52414d31);
+}
+static int ram_release(void *memory, unsigned cpu) {
+    unsigned char *base = (unsigned char *)memory;
+    if (cpu >= session_cpus || !ram_ceiling) return 0;
+    uint64_t range[2];
+    memcpy(range, base + entropy_page(cpu) + 64, sizeof range);
+    uint64_t at = range[0], length = range[1];
+    if (at < ram_floor || at >= ram_ceiling || !length ||
+        length > ram_ceiling - at || ((at | length) & 0x1fffff)) return 0;
+#ifdef _WIN32
+    (void)VirtualAlloc(base + at, (SIZE_T)length, MEM_RESET, PAGE_READWRITE);
+#elif defined(__APPLE__)
+    (void)madvise(base + at, length, MADV_FREE);
+#else
+    (void)madvise(base + at, length, MADV_DONTNEED);
+#endif
+    return 1;
+}
 static int report_cpus(const unsigned char *ram) {
     const uint64_t *s = (const uint64_t *)(ram + 0x100000) + 72;
     if (s[0] == UINT64_C(0x5452414d53434831))
@@ -113,7 +141,7 @@ static int read_session(void *ram, FILE *image, size_t size, uint64_t direct) {
     if (bytes != 0x200000 || !valid_prefix(h, size)) return 0;
     // Devices and CPU extensions are granted by the monitor only, never by a packed image.
     for (unsigned i = 19; i <= 36; ++i) if (h[i]) return 0;
-    if (h[110]) return 0;
+    if (h[41] || h[42] || h[43] || h[44] || h[110]) return 0;
     // Word 18 transfers the launch pages to the kernel after import.
     if (h[18] > 1 || (h[18] && (h[3] & 4095))) return 0;
     uint64_t linked;

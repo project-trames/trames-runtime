@@ -61,6 +61,26 @@ def check_resident(source):
         r'parallel_view|commit_parallel|QUIESCED|PARKABLE)\b', production(source))
     assert not forbidden, ('resident CPU requests a hosted operation', forbidden[0])
 
+# Each architecture has precisely one boot crate, tied to the original
+# resident Session. Keep archived input decoders independent of boot code.
+def check_boot_roots(sources):
+    entries = {name for name, src in sources.items() if re.search(r'#!\[no_main\]', src)}
+    assert entries == {'aarch64/session/main.rs', 'amd64/session/main.rs'}, entries
+    for name in entries:
+        assert '../../common/session.rs' in sources[name], name
+    assert 'session.run(' in sources['common/session.rs']
+    assert 'trames_session::' in sources['common/launch.rs']
+
+guest = root / 'guest'
+sources = {p.relative_to(guest).as_posix(): p.read_text() for p in guest.rglob('*.rs')}
+check_boot_roots(sources)
+try:
+    check_boot_roots({**sources, 'amd64/main.rs': '#![no_main]'})
+except AssertionError:
+    pass
+else:
+    raise AssertionError('second guest kernel accepted')
+
 check_resident((root / 'guest/common/cpu.rs').read_text())
 for operation in ['memory.parallel_view(registry)', 'control.claim(POLL_INSTRUCTIONS)',
                   'cpu.run_scheduled_memory_pause(engine)', 'dyn MemoryPause']:

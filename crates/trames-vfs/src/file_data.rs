@@ -479,6 +479,29 @@ impl PlainFile {
             Ok(data) => data,
             Err(e) => return Some(Err(e)),
         };
+        #[cfg(any(target_os = "none", test))]
+        if let Bytes::Disk(disk) = &*data {
+            let count = disk
+                .length
+                .saturating_sub(offset)
+                .min(trames_memory::PAGE_SIZE) as usize;
+            if count != 0 && disk.backing.direct_read(count) && resource_io::can_suspend() {
+                if let Some(channel) = disk.backing.store().ok().and_then(|s| s.page_channel()) {
+                    return Some(
+                        cache
+                            .fault(offset, || {
+                                crate::disk_provider::device::PageRead::submit(
+                                    &disk.backing,
+                                    channel,
+                                    offset,
+                                    count,
+                                )
+                            })
+                            .map(|page| page.bytes),
+                    );
+                }
+            }
+        }
         Some(
             cache
                 .load(offset, || {

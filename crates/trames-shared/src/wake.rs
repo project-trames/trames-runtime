@@ -14,6 +14,9 @@ pub trait IoWake: Send + Sync {
         Ok(())
     }
     fn wake_io(&self, signal: &Arc<IoSignal>);
+    /// Request a new scheduling decision on a tickless user CPU.
+    #[cfg(any(target_os = "none", test))]
+    fn interrupt_user(&self, _cpu: usize) {}
     #[cfg(feature = "hosted")]
     fn host_events(&self) -> crate::io::Result<Option<Arc<crate::HostEvents>>> {
         Ok(None)
@@ -78,6 +81,10 @@ pub struct IoSignal {
     // A routing hint for the task's own signal only. The target queue must
     // still match this exact Arc before withdrawing a runnable task.
     ready_cpu: core::sync::atomic::AtomicU8,
+    // Running and queued ownership are distinct. Only task control
+    // changes (signals, affinity) interrupt a running slice.
+    #[cfg(any(target_os = "none", test))]
+    executing: AtomicUsize,
     fired: AtomicBool,
     target: Weak<dyn IoWake>,
     exclusive: Option<Box<ExclusiveWake>>,
@@ -102,11 +109,39 @@ impl IoSignal {
     /// earlier wake. Either the rotator observes this update, or the callback
     /// sees its CPU and waits for that queue to finish transferring ownership.
     pub fn notify_affinity(self: &Arc<Self>) {
+        #[cfg(any(target_os = "none", test))]
+        self.interrupt_owner();
         self.ready_cpu.fetch_or(0, Ordering::Release);
         self.fired.store(true, Ordering::Release);
         if let Some(target) = self.target.upgrade() {
             target.wake_io(self);
         }
+    }
+    // Pair with interrupt_owner across migration. A control change
+    // published before dispatch is visible to the new owner's entry check.
+    #[cfg(any(target_os = "none", test))]
+    pub fn dispatch(&self, cpu: usize) {
+        self.executing.swap(cpu, Ordering::Acquire);
+    }
+    #[cfg(any(target_os = "none", test))]
+    pub fn deschedule(&self) {
+        self.executing.swap(usize::MAX, Ordering::Relaxed);
+    }
+    #[cfg(any(target_os = "none", test))]
+    fn interrupt_owner(&self) {
+        let cpu = self.executing.fetch_or(0, Ordering::Release);
+        if cpu != usize::MAX {
+            if let Some(target) = self.target.upgrade() {
+                target.interrupt_user(cpu);
+            }
+        }
+    }
+    pub fn notify_control(self: &Arc<Self>) {
+        // A coalesced file wake cannot stand in for an interrupt. The
+        // actual pending signal stays on the original task throughout.
+        #[cfg(any(target_os = "none", test))]
+        self.interrupt_owner();
+        self.notify();
     }
     pub fn ready_cpu(&self) -> Option<usize> {
         let slot = self.ready_cpu.load(Ordering::Relaxed);
@@ -133,6 +168,8 @@ impl IoSignal {
         Arc::new(Self {
             pid,
             ready_cpu: core::sync::atomic::AtomicU8::new(u8::MAX),
+            #[cfg(any(target_os = "none", test))]
+            executing: AtomicUsize::new(usize::MAX),
             fired: AtomicBool::new(false),
             target,
             exclusive: None,
@@ -149,6 +186,8 @@ impl IoSignal {
         Arc::new(Self {
             pid: parent.pid,
             ready_cpu: core::sync::atomic::AtomicU8::new(u8::MAX),
+            #[cfg(any(target_os = "none", test))]
+            executing: AtomicUsize::new(usize::MAX),
             fired: AtomicBool::new(false),
             target: parent.target.clone(),
             exclusive: Some(Box::new(ExclusiveWake {
@@ -373,6 +412,31 @@ mod tests {
         fn wake_io(&self, _: &Arc<IoSignal>) {
             self.0.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    #[test]
+    fn control_interrupt_tracks_the_running_owner_even_after_a_file_wake() {
+        struct Cpu(AtomicUsize);
+        impl IoWake for Cpu {
+            fn wake_io(&self, _: &Arc<IoSignal>) {}
+            fn interrupt_user(&self, cpu: usize) {
+                self.0.fetch_or(1 << cpu, Ordering::Relaxed);
+            }
+        }
+        let cpu = Arc::new(Cpu(AtomicUsize::new(0)));
+        let target: Arc<dyn IoWake> = cpu.clone();
+        let signal = IoSignal::new(2, Arc::downgrade(&target));
+        signal.dispatch(1);
+        signal.notify();
+        assert_eq!(cpu.0.load(Ordering::Relaxed), 0);
+        signal.notify_control();
+        assert_eq!(cpu.0.swap(0, Ordering::Relaxed), 2);
+        signal.deschedule();
+        signal.notify_control();
+        assert_eq!(cpu.0.load(Ordering::Relaxed), 0);
+        signal.dispatch(3);
+        signal.notify_affinity();
+        assert_eq!(cpu.0.load(Ordering::Relaxed), 8);
     }
 
     #[test]

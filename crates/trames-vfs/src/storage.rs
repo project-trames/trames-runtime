@@ -289,7 +289,7 @@ impl Access<'_> {
     }
 }
 impl DiskBacking {
-    fn store(&self) -> Result<&dyn StoreIo> {
+    pub(super) fn store(&self) -> Result<&dyn StoreIo> {
         self._store
             .as_ref()
             .map(|store| store.io.as_ref())

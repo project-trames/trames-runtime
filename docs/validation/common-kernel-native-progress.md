@@ -1,10 +1,10 @@
 # 通用内核全阶段进度
 
-**R2bb · [任务执行切换与删除清单](common-kernel-r2bb-20261222.md)** · [R2ba 文件传输](common-kernel-r2ba-20261222.md) · [R2az 的记录锁和 Firefox 退出](common-kernel-r2az-20261222.md) · [R2ay 的交接和设备计时](common-kernel-r2ay-20261222.md) · [R2ax 的在途授权与设备回包](common-kernel-mm-lifetime-20261221.md#18-r2ax-在途授权与设备回包) · [R2av](common-kernel-native-mm-cut-20261221.md) · [R2aw 的验证矩阵](common-kernel-mm-lifetime-20261221.md#15-r2aw-交付验证) · [交接数据与缺口](common-kernel-mm-lifetime-20261221.md#16-交接成本删项与剩余风险) · [切换计划](../roadmap/common-kernel-mm-lifetime-20261221.md)。
+**R2bc · [旧板删除、执行通知和设备生命周期](common-kernel-r2bc-20261222.md)** · [R2bb 任务执行切换与删除清单](common-kernel-r2bb-20261222.md) · [R2ba 文件传输](common-kernel-r2ba-20261222.md) · [R2az 的记录锁和 Firefox 退出](common-kernel-r2az-20261222.md) · [R2ay 的交接和设备计时](common-kernel-r2ay-20261222.md) · [R2ax 的在途授权与设备回包](common-kernel-mm-lifetime-20261221.md#18-r2ax-在途授权与设备回包) · [R2av](common-kernel-native-mm-cut-20261221.md) · [R2aw 的验证矩阵](common-kernel-mm-lifetime-20261221.md#15-r2aw-交付验证) · [交接数据与缺口](common-kernel-mm-lifetime-20261221.md#16-交接成本删项与剩余风险) · [切换计划](../roadmap/common-kernel-mm-lifetime-20261221.md)。
 
 每次交接先重读[完整计划](../roadmap/common-kernel-native-execution-20261220.md)，按[阶段复审](../roadmap/common-kernel-native-execution-20261220.md#阶段复审)逐行核对。此表只保留当前结论和证据入口。历史记录由 Git 及各批报告保留。
 
-**R2bb · 候选 34 和 35 完成执行计划所列生产切换及定向正确性回放。** [执行计划](../roadmap/common-kernel-task-execution-20261222.md)第 1 节覆盖之前的顺序。性能工作暂停。保留 Hosted 默认，未做 R7 放行。
+**R2bc · 两个 ISA 只保留正式 Session 启动，移除旧板与定长 futex 队列，接入执行中任务的信号通知、物理释放、文件缺页完成和设备内存引用。** [执行计划](../roadmap/common-kernel-task-execution-20261222.md)第 1 节覆盖之前的顺序。性能工作暂停。保留 Hosted 默认，未做 R7 放行。
 
 ## 阶段状态
 
@@ -20,6 +20,8 @@
 | R7 · 18–20 | 未放行 | [内存与进程调用族](common-kernel-mm-lifetime-20261221.md#15-r2aw-交付验证)在 HVF 复测 693 项，683 通过、10 跳过，沿用 67 项通过。修复 exec 导入后追加冷启 900 次无 EFAULT。R2az 文件锁 131 项通过，R2ba 文件传输 80 项通过、2 项原生分支跳过 | 仍缺原生与新旧 Hosted、Guest 同机对照、双 ABI 全量差分和五端产品演练 |
 
 ## 最近一次全计划复审
+
+2026-12-22，按单内核、no_std、执行、设备、原生内存和任务七份计划复核。[R2bc](common-kernel-r2bc-20261222.md)记录删除范围、回归和验收边界。[候选 39 的 69 次回放](common-kernel-r2bc-20261222/correctness.csv)全部通过，HVF 终端和冷盘重开通过。R1–R5 保留原任务、原 mm 与原现场，修复了远端终端信号无法打断无定时器用户态的遗漏。R6 复用 VFS、事件循环和 Vulkan 转发，保留未协商异步读页时的同步设备调用。未新增网络栈或外部调度器。运行时改变物理上限、长临界区与 CPU 掩码、实际驱动导入和产品矩阵不能按已验收计算。
 
 2026-12-22，按总计划、常驻 mm 和执行计划核对 R1–R6，集中处理迁移及删除。[候选 34 和 35](common-kernel-r2bb-20261222.md)含三端正式、诊断回放及最后子进程清理后的定向回放。[逐项记录](common-kernel-r2bb-20261222/correctness.csv)给出输入、镜像和结果。R7 尚未放行。兼容性数据按实际输入计数，未重跑浏览器或进行调优。
 

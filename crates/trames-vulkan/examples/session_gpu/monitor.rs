@@ -156,6 +156,11 @@ pub unsafe extern "C" fn session_gpu_memory(
         return 0;
     }
     let mem = Arc::new(Ram {
+        pins: Some(Arc::new(Pins {
+            irq: device.irq.clone(),
+            active: Default::default(),
+            drained: Default::default(),
+        })),
         base: std::sync::RwLock::new(Some(ram.expose_provenance())),
         size,
         floor,
@@ -215,6 +220,7 @@ impl Monitor {
             existing.clone()
         } else {
             let mem = Arc::new(Ram {
+                pins: None,
                 base: std::sync::RwLock::new(Some(base_addr)),
                 size,
                 floor: 0,
@@ -261,14 +267,114 @@ pub unsafe extern "C" fn session_gpu_close(device: *mut Monitor) {
         n(&d.downloads),
         n(&d.lost)
     );
+    // Stop admission before dropping contexts. Driver callbacks may retire
+    // resources on another executor. Keep the VM reservation until then.
+    let pins = monitor.ram.as_ref().and_then(|r| r.pins.clone());
+    drop(monitor);
+    if let Some(pins) = pins {
+        pins.drain();
+    }
+}
+
+struct Pins {
+    irq: Arc<Interrupt>,
+    active: Mutex<std::collections::BTreeMap<u64, std::ops::Range<usize>>>,
+    drained: std::sync::Condvar,
+}
+impl Pins {
+    fn drain(&self) {
+        let _all_returned = self
+            .drained
+            .wait_while(self.active.lock().unwrap(), |p| !p.is_empty())
+            .unwrap();
+    }
+}
+struct Pin(Arc<Pins>, u64);
+impl Drop for Pin {
+    fn drop(&mut self) {
+        let mut pins = self.0.active.lock().unwrap();
+        pins.remove(&self.1);
+        if pins.is_empty() {
+            self.0.drained.notify_all();
+        }
+        drop(pins);
+        let mut state = self.0.irq.0.lock().unwrap();
+        if let Some(target) = state.as_mut() {
+            target.post_ring(wire::WakeItem {
+                token: self.1,
+                flags: wire::WAKE_FLAG_RETIRE_RAM,
+                ..Default::default()
+            });
+        }
+    }
 }
 
 struct Ram {
+    pins: Option<Arc<Pins>>,
     base: std::sync::RwLock<Option<usize>>,
     size: usize,
     floor: usize,
 }
 impl GuestRam for Ram {
+    fn supports_import(&self) -> bool {
+        self.pins.as_ref().is_some_and(|pins| {
+            pins.irq
+                .0
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(Delivery::active_ring)
+                .is_some()
+        })
+    }
+    fn retained(&self, token: u64) -> bool {
+        self.pins
+            .as_ref()
+            .is_some_and(|pins| pins.active.lock().unwrap().contains_key(&token))
+    }
+    fn pin_buffer(
+        &self,
+        token: u64,
+        offset: u64,
+        len: usize,
+    ) -> Option<trames_memory::SharedMapping> {
+        let start = usize::try_from(offset).ok()?;
+        let end = start.checked_add(len)?;
+        let base = self.base.read().unwrap();
+        let address = (*base)?.checked_add(start)?;
+        let granule = trames_memory::host_mapping_granule();
+        if token == 0
+            || start < self.floor
+            || end > self.size
+            || len == 0
+            || !address.is_multiple_of(granule)
+            || !len.is_multiple_of(granule)
+            || !self.supports_import()
+        {
+            return None;
+        }
+        let pins = self.pins.as_ref()?;
+        let mut active = pins.active.lock().unwrap();
+        if active.contains_key(&token)
+            || active
+                .values()
+                .any(|old| start < old.end && old.start < end)
+        {
+            return None;
+        }
+        active.insert(token, start..end);
+        drop(active);
+        // SAFETY: the supervisor offers exclusively allocated, initialized
+        // whole pages. Admission holds base.read through insertion. Close
+        // revokes base under write exclusion and drains the final pins.
+        Some(unsafe {
+            trames_memory::SharedMapping::from_allocation(
+                std::ptr::with_exposed_provenance_mut(address),
+                len,
+                Pin(pins.clone(), token),
+            )
+        })
+    }
     fn read_range(&self, offset: u64, dst: &mut [u8]) -> bool {
         let Ok(start) = usize::try_from(offset) else {
             return false;
@@ -519,9 +625,60 @@ mod event_tests {
     }
 
     #[test]
+    fn buffer_owner_survives_revocation_and_releases_once() {
+        extern "C" fn notify(_: u32) {}
+        // SAFETY: all ring fields are zero-valid atomics or padding.
+        let ring = unsafe { Box::<wire::WakeRing>::new_zeroed().assume_init() };
+        let pins = Arc::new(Pins {
+            irq: Arc::new(Interrupt(Mutex::new(Some(Delivery {
+                notify,
+                page: None,
+                ring: Some(std::ptr::from_ref(&*ring).expose_provenance()),
+                cursor: 0,
+                spill: Vec::new(),
+            })))),
+            active: Default::default(),
+            drained: Default::default(),
+        });
+        let n = trames_memory::host_mapping_granule();
+        let mut backing = vec![0u8; n * 5];
+        let address = backing.as_mut_ptr().expose_provenance().next_multiple_of(n);
+        let ram = Ram {
+            base: std::sync::RwLock::new(Some(address)),
+            floor: n,
+            size: n * 4,
+            pins: Some(pins.clone()),
+        };
+        assert!(ram.pin_buffer(1, n as u64, n).is_none());
+        ring.activate();
+        assert!(ram.pin_buffer(0, n as u64, n).is_none());
+        assert!(ram.pin_buffer(1, 0, n).is_none());
+        assert!(ram.pin_buffer(1, n as u64 + 1, n).is_none());
+        assert!(ram.pin_buffer(1, n as u64, n * 4).is_none());
+        let allocation = ram.pin_buffer(1, n as u64, n * 2).unwrap();
+        assert!(ram.pin_buffer(1, (3 * n) as u64, n).is_none());
+        assert!(ram.pin_buffer(2, (2 * n) as u64, n).is_none());
+        let device = allocation.clone();
+        drop(allocation);
+        *ram.base.write().unwrap() = None;
+        assert!(ram.pin_buffer(3, (3 * n) as u64, n).is_none());
+        assert!(ram.retained(1));
+        // SAFETY: independent driver ownership is still live after detach.
+        unsafe { device.pointer().add(n).write_volatile(74) }
+        assert_eq!(backing[address - backing.as_ptr() as usize + 2 * n], 74);
+        drop(device);
+        pins.drain();
+        assert!(!ram.retained(1));
+        let mut notes = [wire::WakeItem::default(); 2];
+        assert_eq!(ring.drain_batch(&mut notes).0, 1);
+        assert_eq!(notes[0].token, 1);
+        assert_eq!(notes[0].flags, wire::WAKE_FLAG_RETIRE_RAM);
+    }
+    #[test]
     fn guest_ram_enforces_floor_bounds_and_revocation() {
         let mut storage = vec![0u8; 8192];
         let ram = Ram {
+            pins: None,
             base: std::sync::RwLock::new(Some(storage.as_mut_ptr().expose_provenance())),
             size: storage.len(),
             floor: 4096,

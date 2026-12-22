@@ -166,7 +166,7 @@ impl Arena {
     }
 }
 
-#[cfg(session_boot)]
+#[cfg(not(test))]
 pub(crate) fn descriptor(pa: u64) -> Option<Frame<'static>> {
     super::HEAP.frame_by_pa(crate::DIRECT as usize, pa)
 }

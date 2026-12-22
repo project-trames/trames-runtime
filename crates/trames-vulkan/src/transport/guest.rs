@@ -19,6 +19,12 @@ use trames_shared::sync::Mutex;
 use trames_shared::{time::Instant, IoSignal, Readiness};
 
 pub trait Channel: Send + Sync {
+    /// A successful offer transfers an independent reference to the board
+    /// until retirement, including after Linux closes the last descriptor.
+    fn offer(&self, _len: usize) -> Option<(u64, u64, trames_memory::SharedMapping)> {
+        None
+    }
+    fn retire(&self, _token: u64) {}
     fn capacity(&self) -> usize;
     fn exchange(&self, p: &mut Packet, input: &[u8]) -> Result<Vec<u8>, i32>;
     fn exchange_dma(
@@ -53,6 +59,9 @@ impl Connector {
             display: Default::default(),
             bells: Arc::new(core::array::from_fn(|_| Bell::default())),
         }
+    }
+    pub fn retire_ram(&self, token: u64) {
+        self.channel.retire(token);
     }
     pub fn events(&self) -> &Arc<Events> {
         &self.events
@@ -115,6 +124,7 @@ impl Packet {
 impl Device for Connector {
     fn open(&self, _: Budget) -> Result<Arc<dyn Graph>, i32> {
         let mut p = Packet::new(OPEN, 0, 0);
+        p.args[0] = RETAINED_RAM;
         self.channel.exchange(&mut p, &[])?;
         if p.status != DONE || p.context == 0 || p.value != 0 {
             return Err(-4);
@@ -126,6 +136,7 @@ impl Device for Connector {
             plans: p.args[0] & MAPPING_PLAN != 0,
             batching: p.args[0] & CALL_BATCH != 0,
             direct_dma: p.args[0] & DIRECT_DMA != 0,
+            retained_ram: p.args[0] & RETAINED_RAM != 0,
             client_ids: p.args[0] & CLIENT_IDS != 0,
             max_alloc: p.args[2],
             next_client_id: AtomicU64::new(1),
@@ -203,12 +214,14 @@ struct LocalState {
 #[derive(Clone, Default)]
 struct Memory {
     sizes: CatalogMap<u64, u64>,
+    shared: CatalogMap<u64, (u64, trames_memory::SharedMapping)>,
     active: CatalogMap<u64, Mapping>,
 }
 struct Session {
     plans: bool,
     batching: bool,
     direct_dma: bool,
+    retained_ram: bool,
     client_ids: bool,
     max_alloc: u64,
     next_client_id: AtomicU64,
@@ -771,8 +784,10 @@ impl Session {
                         mem.active.remove(&a[1]);
                         if op == 15 {
                             mem.sizes.remove(&a[1]);
+                            mem.shared.remove(&a[1]);
                         }
                     }
+                    17 if a[8] != 0 && mem.shared.contains_key(&a[1]) => (),
                     17 => {
                         if let Some(&size) = mem.sizes.get(&a[1]) {
                             mem.active.insert(
@@ -988,6 +1003,38 @@ impl Graph for Remote {
             return Ok(Submission::Complete(value));
         }
         let channel = &self.0.device.channel;
+        // The monitor never chooses a virtual address or follows user
+        // arguments as RAM offsets. Only this graph can attach an offer.
+        let a = &r.args;
+        let direct = if r.operation == 17 && a[5] == MAP_SHARED {
+            self.0.devices.with_snapshot(|devices| {
+                let mem = devices.get(&a[0])?;
+                let (token, mapping) = mem.shared.get(&a[1])?;
+                let size = *mem.sizes.get(&a[1])?;
+                let len = if a[3] == u64::MAX {
+                    size.checked_sub(a[2])?
+                } else {
+                    a[3]
+                };
+                let page = trames_memory::PAGE_SIZE;
+                let pad = a[2] % page;
+                if len == 0 || a[2].checked_add(len)? > size || a[4] % page != pad {
+                    return None;
+                }
+                let span = len.checked_add(pad)?.checked_next_multiple_of(page)?;
+                let view = mapping.with_offset((a[2] - pad) as usize)?;
+                Some((*token, a[4] - pad, span, view))
+            })
+        } else {
+            None
+        };
+        if let Some((_, address, len, _)) = &direct {
+            if !m.can_import() {
+                return Ok(Submission::Checkpoint);
+            }
+            m.check(*address, *len as usize, trames_memory::Access::Read)?;
+            m.check(*address, *len as usize, trames_memory::Access::Write)?;
+        }
         let mut snapshot = Snapshot {
             data: Vec::new(),
             limit: channel.capacity(),
@@ -1010,7 +1057,7 @@ impl Graph for Remote {
             Err(error) => return Err(error),
         }
         let command_len = snapshot.data.len();
-        let inline_plan = if Snapshot::uses_mappings(r.operation) {
+        let inline_plan = if direct.is_none() && Snapshot::uses_mappings(r.operation) {
             if matches!(r.operation, 17..=20) {
                 match self
                     .0
@@ -1102,7 +1149,33 @@ impl Graph for Remote {
         p.action = action;
         p.input = payload.len() as u64;
         r.metrics.upload_bytes += p.input;
-        let expected_out = self.0.expected_output(r.operation, &r.args);
+        let mut offer = None;
+        if r.operation == 14 {
+            p.args[8..10].fill(0);
+            if self.0.retained_ram
+                && a[5] == 1
+                && a[7] == 0
+                && a[1] != 0
+                && a[1] <= self.0.max_alloc
+                && a[1].is_multiple_of(trames_memory::PAGE_SIZE)
+            {
+                offer = channel.offer(a[1] as usize);
+                if let Some((token, offset, _)) = &offer {
+                    p.args[8] = *token;
+                    p.args[9] = *offset;
+                }
+            }
+        } else if r.operation == 17 {
+            p.args[8] = direct.as_ref().map_or(0, |d| d.0);
+            if direct.is_none() && p.args[5] == MAP_SHARED {
+                p.args[5] = 0;
+            }
+        }
+        let expected_out = if direct.is_some() {
+            0
+        } else {
+            self.0.expected_output(r.operation, &r.args)
+        };
         let mut reply = match self.0.exchange(&mut p, &payload, expected_out) {
             Ok(data) => data,
             Err(e) => {
@@ -1137,10 +1210,50 @@ impl Graph for Remote {
                 }
             };
         }
-        let command_slice = if snapshot.data.len() == command_len {
-            &snapshot.data[..]
+        let captured = snapshot.data;
+        if let Some((token, _, allocation)) = offer {
+            if p.status == DONE && p.value == 0 && p.args[8] == token {
+                let Some(id) = record(&reply).and_then(|(_, b, _)| word(b, 0)) else {
+                    return Ok(Submission::Complete(LOST));
+                };
+                self.0.devices.edit(|devices| {
+                    if devices.get(&a[0]).is_none() {
+                        devices.insert(a[0], Memory::default());
+                    }
+                    devices
+                        .get_mut(&a[0])
+                        .unwrap()
+                        .shared
+                        .insert(id, (token, allocation.clone()));
+                });
+            } else if p.status == DONE && p.args[8] == 0 {
+                // Only a confirmed rejection permits immediate reclamation.
+                // A lost reply must leave the driver reference intact.
+                channel.retire(token);
+            }
+        }
+        if let Some((_, address, len, view)) = direct {
+            if p.status == DONE && p.value == 0 {
+                if let Err(error) = m.import(address, len, view) {
+                    // Roll back the driver map before allowing a page wait
+                    // or a retry. No second vkMapMemory on a live mapping.
+                    let mut undo = Packet::new(CALL, self.0.id, 0);
+                    undo.operation = 18;
+                    undo.args[..2].copy_from_slice(&a[..2]);
+                    if channel.exchange(&mut undo, &[]).is_err()
+                        || undo.status != DONE
+                        || undo.value != 0
+                    {
+                        return Ok(Submission::Complete(LOST));
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        let command_slice = if captured.len() == command_len {
+            &captured[..]
         } else {
-            &snapshot.data[snapshot.data.len() - command_len..]
+            &captured[captured.len() - command_len..]
         };
         let targets = self.0.fences.begin(r.operation, &r.args, command_slice);
         let pending = p.status == PENDING && p.job != 0;

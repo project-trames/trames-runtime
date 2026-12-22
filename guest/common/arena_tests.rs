@@ -113,7 +113,7 @@ fn every_slab_fills_reuses_and_releases_a_single_page() {
                 pointers.push(p);
             }
             assert!(heap.alloc(layout).is_null());
-            assert_eq!(heap.used.load(Relaxed), count * layout.size());
+            assert_eq!(heap.used.load(Relaxed), (count * layout.size()) as isize);
             for i in (0..count).step_by(2) {
                 heap.dealloc(pointers[i], layout);
             }
@@ -596,7 +596,10 @@ fn cpu_cache_concurrent_cross_cpu_handoff() {
                     unsafe { p.write_bytes(tag, size) };
                     if round % 3 == 0 {
                         let peer = (cpu + 1) % workers;
-                        handoff[peer].lock().unwrap().push((p as usize, layout, tag));
+                        handoff[peer]
+                            .lock()
+                            .unwrap()
+                            .push((p as usize, layout, tag));
                     } else {
                         local.push((p, layout, tag));
                     }
@@ -745,7 +748,14 @@ fn segmented_page_directory_covers_partial_and_adjacent_grants() {
 #[ignore = "manual constant-work PFN lookup diagnostic"]
 fn physical_descriptor_lookup_by_grant_count() {
     use std::{hint::black_box, time::Instant};
-    println!("bytes Arena={} Pool={} Group={} Available={} Slots={}", size_of::<Arena>(), size_of::<Pool>(), size_of::<Group>(), size_of::<Available>(), size_of::<Slots>());
+    println!(
+        "bytes Arena={} Pool={} Group={} Available={} Slots={}",
+        size_of::<Arena>(),
+        size_of::<Pool>(),
+        size_of::<Group>(),
+        size_of::<Available>(),
+        size_of::<Slots>()
+    );
     let grant = Grant::new(32 << 20);
     let heap = Arena::new();
     let mut addresses = Vec::new();
@@ -928,5 +938,49 @@ fn former_slab_padding_cannot_look_like_a_pin() {
             heap.dealloc(p, page);
         }
     }
+    empty(&heap);
+}
+
+#[test]
+fn physical_discard_excludes_neighbours_and_is_reusable_after_rejection() {
+    let grant = Grant::new(16 << 20);
+    let heap = Arena::new();
+    attach(&heap, &grant);
+    let pool = heap.pools().next().unwrap();
+    let count = 4 * elastic::MIN_PAGES;
+    pool.claim(1, count + 1).unwrap();
+    for accept in [false, true] {
+        let mut sent = false;
+        pool.discard(1, count, |start, bytes| {
+            sent = true;
+            assert!(start >= pool.base + PAGE);
+            assert!(start + bytes <= pool.base + (count + 1) * PAGE);
+            assert_eq!((start | bytes) % (2 << 20), 0);
+            assert!(pool.claim(1, count + 1).is_err());
+            if accept {
+                unsafe { (start as *mut u8).write_bytes(0xa5, bytes) };
+            }
+        });
+        assert!(sent);
+        pool.release(1, count);
+        pool.claim(1, count + 1).unwrap();
+    }
+    pool.release(1, count);
+    empty(&heap);
+}
+
+#[test]
+fn cross_cpu_release_before_allocation_flush_never_wraps_peak() {
+    let heap = Arena::new();
+    let mut a = CpuCache::new();
+    let mut b = CpuCache::new();
+    a.used_delta = 8192;
+    b.used_delta = -8192;
+    heap.flush_accounting(&mut b);
+    heap.adjust(4096);
+    assert_eq!(heap.peak.load(Relaxed), 0);
+    heap.flush_accounting(&mut a);
+    assert_eq!(heap.peak.load(Relaxed), 4096);
+    heap.adjust(-4096);
     empty(&heap);
 }

@@ -47,9 +47,7 @@ fn wrmsr(msr: u32, value: u64) {
 fn rdmsr(msr: u32) -> u64 {
     let (lo, hi): (u32, u32);
     // SAFETY: validated APIC MSRs in CPL0.
-    unsafe {
-        asm!("rdmsr", in("ecx") msr, out("eax") lo, out("edx") hi, options(nostack))
-    }
+    unsafe { asm!("rdmsr", in("ecx") msr, out("eax") lo, out("edx") hi, options(nostack)) }
     (u64::from(hi) << 32) | u64::from(lo)
 }
 
@@ -87,6 +85,11 @@ pub fn reseed() {
 pub fn notify_gpu(window: *mut u8) {
     // SAFETY: this board reserves the port for a synchronous device exit.
     unsafe { asm!("out 0xfa, eax", in("eax") 1u32, in("rdi") window, options(nostack)) }
+}
+#[inline(never)]
+pub fn release_ram() {
+    // SAFETY: a physical grant request made with the supervisor CPU stopped.
+    unsafe { asm!("out 0xfb, eax", in("eax") 1u32, options(nostack)) }
 }
 pub fn notify_disk() {
     // SAFETY: this board reserves the port for a synchronous device exit.

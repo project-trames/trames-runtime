@@ -3,10 +3,10 @@
 //! Generic Vulkan memory stays driver-owned so image/buffer aliases keep their
 //! original layout and storage. Guest views retain the actual native owner.
 use super::*;
+pub(super) use crate::transport::MAP_SHARED;
 use std::alloc::Layout;
 #[cfg(not(target_os = "linux"))]
 use std::alloc::{alloc_zeroed, dealloc};
-pub(super) const MAP_SHARED: u64 = 0x5348_4152_4544;
 
 pub(super) fn dedicated_imports_enabled() -> bool {
     crate::acceleration::enabled()
@@ -42,6 +42,10 @@ pub(super) struct Allocation {
     budget: crate::Budget,
 }
 enum Storage {
+    Guest {
+        token: u64,
+        _pin: trames_memory::SharedMapping,
+    },
     #[cfg(not(target_os = "linux"))]
     Host(Layout),
     #[cfg(target_os = "linux")]
@@ -124,6 +128,13 @@ impl Allocation {
             budget: budget.clone(),
         })
     }
+    pub(super) fn guest_token(&self) -> Option<u64> {
+        if let Storage::Guest { token, .. } = &self.storage {
+            Some(*token)
+        } else {
+            None
+        }
+    }
     pub(super) fn owns_native(&self) -> bool {
         matches!(self.storage, Storage::Native { .. })
     }
@@ -172,6 +183,7 @@ impl Drop for Allocation {
         // Native mappings keep both device and instance alive until this point.
         unsafe {
             match &self.storage {
+                Storage::Guest { .. } => {}
                 #[cfg(not(target_os = "linux"))]
                 Storage::Host(layout) => dealloc(self.pointer(), *layout),
                 #[cfg(target_os = "linux")]
@@ -227,6 +239,7 @@ impl Backend {
         ty: u32,
         flags: u32,
         dedicated: vk::MemoryDedicatedAllocateInfo<'_>,
+        [token, offset]: [u64; 2],
     ) -> Option<Result<(vk::DeviceMemory, Arc<Allocation>)>> {
         // Only an explicit dedicated-buffer contract excludes future image
         // bindings. Generic allocations must retain native image/buffer aliases.
@@ -234,7 +247,35 @@ impl Backend {
             return None;
         }
         Some((|| {
-            let owner = Allocation::new(size, dev.host_alignment, &self.budget)?;
+            let owner = if self.staged_only {
+                let Some(ram) = &self.guest_ram else {
+                    return unsupported();
+                };
+                if token == 0 || !size.is_multiple_of(dev.host_alignment) {
+                    return unsupported();
+                }
+                let Some(pin) = ram.pin_buffer(token, offset, size as usize) else {
+                    return unsupported();
+                };
+                if !(pin.pointer() as u64).is_multiple_of(dev.host_alignment)
+                    || pin.allocation_len() != size as usize
+                    || !pin.writable()
+                    || pin.allocation_offset() != 0
+                    || !self.budget.reserve(size)
+                {
+                    return unsupported();
+                }
+                Arc::new(Allocation {
+                    pointer: pin.pointer() as usize,
+                    length: size as usize,
+                    revision: Default::default(),
+                    storage: Storage::Guest { token, _pin: pin },
+                    mapping: Default::default(),
+                    budget: self.budget.clone(),
+                })
+            } else {
+                Allocation::new(size, dev.host_alignment, &self.budget)?
+            };
             let api = &dev.commands.external_host;
             let mut props = vk::MemoryHostPointerPropertiesEXT::default();
             unsafe {

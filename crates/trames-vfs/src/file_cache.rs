@@ -89,6 +89,8 @@ pub(super) struct Page {
     pub owners: Arc<MappedResidents>,
     pub dirty: Arc<AtomicBool>,
     contents: Slot<Option<Contents>>,
+    #[cfg(any(target_os = "none", test))]
+    reading: Slot<Option<Arc<crate::disk_provider::device::PageRead>>>,
     fill: Exclusive,
 }
 impl Page {
@@ -99,6 +101,8 @@ impl Page {
         }
         // These bytes retire, rather than become a new allocation's identity.
         // A weak byte observer must see them die even when metadata is reused.
+        #[cfg(any(target_os = "none", test))]
+        drop(state.reading.replace(None));
         drop(state.contents.replace(None));
         state.dirty.store(false, Relaxed);
         Some(page)
@@ -108,6 +112,8 @@ impl Page {
             owners: Arc::new(MappedResidents::with_kind(kind)),
             dirty: Arc::default(),
             contents: Slot::default(),
+            #[cfg(any(target_os = "none", test))]
+            reading: Slot::default(),
             fill: Exclusive::default(),
         })
     }
@@ -165,12 +171,16 @@ impl Page {
         self.owners
             .publish_cache(&loaded.bytes)
             .map_err(crate::resource_io::memory_error)?;
+        #[cfg(any(target_os = "none", test))]
+        drop(self.reading.replace(None));
         drop(self.contents.replace(Some(loaded.clone())));
         Ok(loaded)
     }
     /// Only the enclosing inode byte writer changes valid lengths. Pin
     /// bytes across the copy, without holding the publication slot during IO.
     fn update(&self, write: impl FnOnce(&SharedPage, usize) -> usize) {
+        #[cfg(any(target_os = "none", test))]
+        drop(self.reading.replace(None));
         let Some(snapshot) = self.contents() else {
             return;
         };
@@ -191,6 +201,8 @@ impl Page {
         });
     }
     pub fn invalidate(&self) {
+        #[cfg(any(target_os = "none", test))]
+        drop(self.reading.replace(None));
         let retired = self.contents.replace(None);
         self.owners.invalidate_cache();
         self.dirty.store(false, Relaxed);
@@ -403,6 +415,32 @@ impl Cache {
         let resource: Arc<dyn CgroupReclaim> = self.clone();
         page.load(Some(resource), read)
     }
+    // Only a restartable page fault uses this path. The inode read guard
+    // and the page fill claim both end before the scheduler sees a wait.
+    // A byte writer detaches the original request before changing the page.
+    #[cfg(any(target_os = "none", test))]
+    pub(super) fn fault(
+        self: &Arc<Self>,
+        offset: u64,
+        read: impl FnOnce() -> Result<Arc<crate::disk_provider::device::PageRead>>,
+    ) -> Result<Contents> {
+        let page = self.page(offset);
+        page.load(Some(self.clone()), || {
+            let request = match page.reading.with(|r| r.clone()) {
+                Some(r) => r,
+                None => {
+                    let request = read()?;
+                    drop(page.reading.replace(Some(request.clone())));
+                    request
+                }
+            };
+            let Some(result) = request.take() else {
+                return Err(request.pending());
+            };
+            drop(page.reading.replace(None));
+            result
+        })
+    }
     /// Called under the original PlainFile byte-write transaction. IO is
     /// write-through, so all retained cache pages remain reconstructible.
     pub fn written(&self, offset: u64, input: &[u8]) {
@@ -461,6 +499,8 @@ impl Cache {
     }
     pub fn extended(&self, before: u64, length: u64) {
         self.visit(before & !(PAGE_SIZE - 1), length, |base, page| {
+            #[cfg(any(target_os = "none", test))]
+            drop(page.reading.replace(None));
             page.contents.with(|contents| {
                 if let Some(contents) = contents {
                     contents.valid = length.saturating_sub(base).min(PAGE_SIZE) as usize;

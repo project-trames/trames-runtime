@@ -24,13 +24,17 @@ static void screen_raise(void) {
 static void *screen_run(void *unused) {
     (void)unused;
     struct pollfd p[] = {{screen_done, POLLIN, 0}, {screen_bell, POLLIN, 0}, {screen_fd, POLLIN, 0}};
-    while (!screen_closed) {
+    for (;;) {
         int rc;
         do { rc = poll(p, 3, -1); } while (rc < 0 && errno == EINTR);
         if (rc < 0) exit(2);
         if (p[0].revents) break;
         eventfd_t kicks;
         if (p[1].revents && eventfd_read(screen_bell, &kicks)) exit(2);
+#ifdef SESSION_DISK
+        if (disk_service()) screen_raise();
+#endif
+        if (screen_closed) { p[2].fd = -1; continue; }
         int rd = 0, wr = 0;
         if (screen_pump(&rd, &wr)) screen_raise();
         p[2].events = (rd ? POLLIN : 0) | (wr ? POLLOUT : 0);
@@ -40,6 +44,9 @@ static void *screen_run(void *unused) {
 }
 static void screen_start(int vm) {
     screen_vm = vm;
+#ifdef SESSION_DISK
+    disk_enable_reads(screen_kick);
+#endif
     screen_bell = eventfd(0, EFD_CLOEXEC);
     screen_done = eventfd(0, EFD_CLOEXEC);
     screen_connect();

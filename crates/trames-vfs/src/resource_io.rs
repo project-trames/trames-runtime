@@ -169,6 +169,15 @@ impl Drop for Scope {
         drop(retired);
     }
 }
+#[cfg(any(target_os = "none", test))]
+pub(super) fn can_suspend() -> bool {
+    CURRENT.with(|current| {
+        current
+            .borrow()
+            .as_ref()
+            .is_some_and(|frame| frame.pending.is_none())
+    })
+}
 pub(super) fn waiting() -> bool {
     CURRENT.with(|current| {
         current

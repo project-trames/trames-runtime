@@ -12,7 +12,7 @@ import subprocess
 import tarfile
 import tempfile
 
-from arm import RAM, TEXT, TEXT_IPA
+from arm_layout import RAM, TEXT, TEXT_IPA
 
 INTERP = '/lib/ld-musl-aarch64.so.1'
 MIB = 1 << 20

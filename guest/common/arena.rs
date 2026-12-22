@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! One resident arena. A grant is published once and stays mapped until
-//! shutdown. A CPU may allocate, resize or return memory from any grant.
+//! Pools and direct-map addresses stay stable. Free physical extents may
+//! shed their host backing and fault it back in under the original grant.
 //! No allocation waits for a CPU to unlock a free list. A suspended CPU
 //! can only retain the pages or slots it has already claimed.
-#[cfg(session_boot)]
+#[cfg(not(test))]
 use core::cell::UnsafeCell;
 use core::{
     alloc::{GlobalAlloc, Layout},
@@ -11,7 +11,7 @@ use core::{
     ops::Range,
     ptr::null_mut,
     sync::atomic::{
-        AtomicPtr, AtomicU16, AtomicU64, AtomicUsize,
+        AtomicIsize, AtomicPtr, AtomicU16, AtomicU64, AtomicUsize,
         Ordering::{AcqRel, Acquire, Relaxed, Release},
     },
 };
@@ -95,30 +95,26 @@ const SLABS: [Block; BUCKETS] = {
     table
 };
 const CLASSES: usize = SLABS[0].class + 1;
-#[cfg(any(session_boot, test))]
 const PAGE_CLASS: usize = CLASSES;
-#[cfg(any(session_boot, test))]
 const CACHE_BINS: usize = CLASSES + 1;
-#[cfg(any(session_boot, test))]
 const ACCOUNT_BATCH: isize = 64 * 1024;
 const WORD: usize = u64::BITS as usize;
 const COUNT: u16 = (PAGE / MIN * 2 - 1) as u16;
 const _: () = assert!(CLASSES <= (u16::MAX / (COUNT + 1)) as usize);
 type Slots = [AtomicU64; PAGE / MIN / WORD];
 type Available = [AtomicU64; CLASSES];
+#[path = "elastic.rs"]
+mod elastic;
 #[path = "arena_index.rs"]
 mod index;
-#[cfg(any(session_boot, test))]
 #[path = "ram.rs"]
 pub(crate) mod ram;
 
-#[cfg(any(session_boot, test))]
 #[derive(Clone, Copy)]
 struct Bin {
     head: *mut u8,
     count: u16,
 }
-#[cfg(any(session_boot, test))]
 impl Bin {
     const EMPTY: Self = Self {
         head: null_mut(),
@@ -144,7 +140,6 @@ impl Bin {
     }
 }
 
-#[cfg(any(session_boot, test))]
 #[inline]
 const fn bin_cap(bytes: usize) -> u16 {
     if bytes >= PAGE {
@@ -161,7 +156,6 @@ const fn bin_cap(bytes: usize) -> u16 {
     }
 }
 
-#[cfg(any(session_boot, test))]
 #[inline]
 const fn bin_refill(block: Block) -> usize {
     if block.bytes >= PAGE {
@@ -178,7 +172,6 @@ const fn bin_refill(block: Block) -> usize {
     }
 }
 
-#[cfg(any(session_boot, test))]
 #[repr(align(128))]
 struct CpuCache {
     bins: [Bin; CACHE_BINS],
@@ -187,7 +180,6 @@ struct CpuCache {
     used_delta: isize,
     page_group_hint: usize,
 }
-#[cfg(any(session_boot, test))]
 impl CpuCache {
     const fn new() -> Self {
         Self {
@@ -200,18 +192,18 @@ impl CpuCache {
     }
 }
 
-#[cfg(session_boot)]
+#[cfg(not(test))]
 struct SyncCache(UnsafeCell<CpuCache>);
-// SAFETY: Under `session_boot`, `CACHES[cpu]` is accessed exclusively by
+// SAFETY: In the kernel, `CACHES[cpu]` is accessed exclusively by
 // `cpu == super::trames_guest_cpu()` while maskable interrupts are disabled in
 // supervisor mode, preventing both cross-CPU sharing and local reentrancy.
-#[cfg(session_boot)]
+#[cfg(not(test))]
 unsafe impl Sync for SyncCache {}
 
-#[cfg(session_boot)]
-static CACHES: [SyncCache; super::CPUS] = [const { SyncCache(UnsafeCell::new(CpuCache::new())) }; super::CPUS];
+#[cfg(not(test))]
+static CACHES: [SyncCache; super::CPUS] =
+    [const { SyncCache(UnsafeCell::new(CpuCache::new())) }; super::CPUS];
 
-#[cfg(any(session_boot, test))]
 const CLASS_BLOCKS: [Block; CLASSES] = {
     let mut blocks = [SLABS[0]; CLASSES];
     let mut i = 0;
@@ -240,9 +232,7 @@ struct Pool {
     pages: usize,
     // The boot archive is returned once. Any intervening supervisor
     // tables stay reserved for the whole board lifetime.
-    #[cfg(any(session_boot, test))]
     prefix: usize,
-    #[cfg(any(session_boot, test))]
     returned: AtomicUsize,
     groups: *mut Group,
     summary: *mut Available,
@@ -370,7 +360,6 @@ impl Pool {
                 summary.write_bytes(0, chunks + top);
                 // Session RAM arrives zeroed. For later non-pristine grants
                 // initialize the whole-page alias counter in the slab bytes.
-                #[cfg(any(session_boot, test))]
                 slots.write_bytes(0, pages);
             }
             pool.write(Self {
@@ -379,9 +368,7 @@ impl Pool {
                 end: range.end,
                 base,
                 pages,
-                #[cfg(any(session_boot, test))]
                 prefix,
-                #[cfg(any(session_boot, test))]
                 returned: AtomicUsize::new(0),
                 groups,
                 summary,
@@ -452,6 +439,12 @@ impl Pool {
         }
     }
     fn release(&self, start: usize, n: usize) {
+        #[cfg(not(test))]
+        if n >= elastic::MIN_PAGES && start >= self.prefix {
+            // Still exclusive, including against a simultaneous allocator.
+            // This call never touches a stale CPU alias or outstanding DMA.
+            self.discard(start, n, super::return_ram);
+        }
         account(&self.reserved, (n * PAGE).wrapping_neg());
         self.clear(start, start + n);
         // Reuse released multi-page buffers before extending the working set.
@@ -658,7 +651,6 @@ impl Pool {
         self.refresh(page, block);
         Some(self.base + page * PAGE)
     }
-    #[cfg(any(session_boot, test))]
     fn single_batch(
         &self,
         want: usize,
@@ -726,7 +718,6 @@ impl Pool {
         }
         None
     }
-    #[cfg(any(session_boot, test))]
     fn pin_batch(&self, page: usize, block: Block, want: usize, out: &mut Bin) -> Option<usize> {
         let state = &self.group(page / WORD).state[page % WORD];
         let mut seen = state.load(Relaxed);
@@ -797,7 +788,6 @@ impl Pool {
         }
         Some(first)
     }
-    #[cfg(any(session_boot, test))]
     fn slab_batch(
         &self,
         block: Block,
@@ -834,7 +824,11 @@ impl Pool {
         };
         if !self.chunk_summary.is_null() {
             let top_words = chunks.div_ceil(WORD);
-            let start_w = if top_words > 1 { cpu_hint % top_words } else { 0 };
+            let start_w = if top_words > 1 {
+                cpu_hint % top_words
+            } else {
+                0
+            };
             let crot = ((cpu_hint * 5) & 63) as u32;
             for step in 0..top_words {
                 let w = (start_w + step) % top_words;
@@ -869,11 +863,7 @@ impl Pool {
             let mut w = 0usize;
             while rem > 0 {
                 let n = rem.min(WORD);
-                let bits = if n == WORD {
-                    u64::MAX
-                } else {
-                    (1u64 << n) - 1
-                };
+                let bits = if n == WORD { u64::MAX } else { (1u64 << n) - 1 };
                 (*slots)[w].store((*slots)[w].load(Relaxed) | bits, Relaxed);
                 rem -= n;
                 w += 1;
@@ -895,7 +885,6 @@ impl Pool {
     #[inline]
     fn release_slab(&self, page: usize, block: Block) {
         self.refresh(page, block);
-        #[cfg(any(session_boot, test))]
         if block.capacity < WORD {
             // The first bitmap word doubles as the pin counter on a whole
             // page. Clear the padding bits when the last slab slot goes.
@@ -905,8 +894,13 @@ impl Pool {
         self.release(page, 1);
     }
 
-    #[cfg(any(session_boot, test))]
-    fn free_slab_mask(&self, page: usize, block: Block, masks: &[u64; PAGE / MIN / WORD], cnt: u16) {
+    fn free_slab_mask(
+        &self,
+        page: usize,
+        block: Block,
+        masks: &[u64; PAGE / MIN / WORD],
+        cnt: u16,
+    ) {
         let Block {
             class, capacity, ..
         } = block;
@@ -938,7 +932,6 @@ impl Pool {
             }
         }
     }
-    #[cfg(any(session_boot, test))]
     fn release_group_mask(&self, group: usize, bits: u64, n: usize) {
         account(&self.reserved, (n * PAGE).wrapping_neg());
         let old = clear_bits(&self.group(group).pages, bits);
@@ -982,14 +975,14 @@ impl Pool {
     }
 }
 
-#[cfg(session_boot)]
+#[cfg(not(test))]
 #[path = "scatter.rs"]
 mod scatter;
 
 struct Arena {
     first: AtomicPtr<Pool>,
     index: index::Index,
-    used: AtomicUsize,
+    used: AtomicIsize,
     peak: AtomicUsize,
     requests: AtomicU64,
     releases: AtomicU64,
@@ -999,7 +992,7 @@ impl Arena {
         Self {
             first: AtomicPtr::new(null_mut()),
             index: index::Index::new(),
-            used: AtomicUsize::new(0),
+            used: AtomicIsize::new(0),
             peak: AtomicUsize::new(0),
             requests: AtomicU64::new(0),
             releases: AtomicU64::new(0),
@@ -1036,7 +1029,6 @@ impl Arena {
     // launch bytes and a pristine tail. No writer may access the input
     // until the returned handle is dropped. The intervening table pages
     // are never accessed by the allocator.
-    #[cfg(any(session_boot, test))]
     unsafe fn boot(&self, start: usize, len: usize, tail: Range<usize>) -> Option<BootInput<'_>> {
         let bytes = tail.start.checked_sub(start)?;
         if !self.first.load(Relaxed).is_null() || !bytes.is_multiple_of(PAGE) || len > bytes {
@@ -1070,9 +1062,19 @@ impl Arena {
             (total + p.pages * PAGE, reserved + p.reserved.load(Relaxed))
         })
     }
-    fn increase(&self, bytes: usize) {
-        let used = account(&self.used, bytes);
-        if used > self.peak.load(Relaxed) {
+    // Per-CPU batches can publish a remote release before the original
+    // allocation. Carry the signed balance through zero until both flush.
+    // The direct map and all outstanding local batches fit in isize.
+    fn adjust(&self, delta: isize) {
+        let balance = if PARALLEL_HEAP {
+            self.used.fetch_add(delta, Relaxed) + delta
+        } else {
+            let value = self.used.load(Relaxed) + delta;
+            self.used.store(value, Relaxed);
+            value
+        };
+        let used = balance.max(0) as usize;
+        if delta > 0 && used > self.peak.load(Relaxed) {
             if PARALLEL_HEAP {
                 self.peak.fetch_max(used, Relaxed);
             } else {
@@ -1096,14 +1098,15 @@ impl Arena {
             }
         }
     }
-    #[cfg(any(session_boot, test))]
     fn flush_accounting(&self, cache: &mut CpuCache) {
         if cache.requests != 0 {
             if PARALLEL_HEAP {
                 self.requests.fetch_add(cache.requests, Relaxed);
             } else {
-                self.requests
-                    .store(self.requests.load(Relaxed).wrapping_add(cache.requests), Relaxed);
+                self.requests.store(
+                    self.requests.load(Relaxed).wrapping_add(cache.requests),
+                    Relaxed,
+                );
             }
             cache.requests = 0;
         }
@@ -1111,22 +1114,19 @@ impl Arena {
             if PARALLEL_HEAP {
                 self.releases.fetch_add(cache.releases, Relaxed);
             } else {
-                self.releases
-                    .store(self.releases.load(Relaxed).wrapping_add(cache.releases), Relaxed);
+                self.releases.store(
+                    self.releases.load(Relaxed).wrapping_add(cache.releases),
+                    Relaxed,
+                );
             }
             cache.releases = 0;
         }
         if cache.used_delta != 0 {
             let delta = cache.used_delta;
             cache.used_delta = 0;
-            if delta > 0 {
-                self.increase(delta as usize);
-            } else {
-                account(&self.used, delta as usize);
-            }
+            self.adjust(delta);
         }
     }
-    #[cfg(any(session_boot, test))]
     fn drain_bin(&self, bin: &mut Bin, class: usize, limit: u16) {
         let mut popped = 0u16;
         if class == PAGE_CLASS {
@@ -1195,7 +1195,6 @@ impl Arena {
             unsafe { &*p }.free_slab_mask(cur_page, block, &masks, cnt);
         }
     }
-    #[cfg(any(session_boot, test))]
     fn drain_cache(&self, cache: &mut CpuCache) {
         for class in 0..CACHE_BINS {
             let n = cache.bins[class].count;
@@ -1205,7 +1204,6 @@ impl Arena {
         }
         self.flush_accounting(cache);
     }
-    #[cfg(any(session_boot, test))]
     fn alloc_cached(&self, layout: Layout, cache: &mut CpuCache, cpu_hint: usize) -> *mut u8 {
         let block = charge(layout);
         let bytes = block.bytes;
@@ -1261,7 +1259,7 @@ impl Arena {
                         .map(|page| pool.base + page * PAGE)
                 })
             };
-            #[cfg(session_boot)]
+            #[cfg(not(test))]
             let found = found.or_else(|| {
                 if bytes > PAGE {
                     self.scatter(bytes, layout.align())
@@ -1279,7 +1277,6 @@ impl Arena {
         }
         addr as *mut u8
     }
-    #[cfg(any(session_boot, test))]
     fn dealloc_cached(&self, ptr: *mut u8, layout: Layout, cache: &mut CpuCache) {
         let block = charge(layout);
         let bytes = block.bytes;
@@ -1306,7 +1303,7 @@ impl Arena {
             unsafe { bin.push(ptr) };
             return;
         }
-        #[cfg(session_boot)]
+        #[cfg(not(test))]
         if bytes > PAGE && scatter::contains(ptr as usize) {
             self.unmap(ptr as usize, bytes);
             return;
@@ -1317,20 +1314,17 @@ impl Arena {
 
 /// The only borrow of the launch data is tied to this non-copyable
 /// handle. Loading an ELF or importing files must produce owned state.
-#[cfg(any(session_boot, test))]
 pub(crate) struct BootInput<'a> {
     start: usize,
     len: usize,
     owner: Option<&'a Pool>,
 }
-#[cfg(any(session_boot, test))]
 impl BootInput<'_> {
     pub(crate) fn bytes(&self) -> &[u8] {
         // SAFETY: the boot owner holds the complete initialized input.
         unsafe { core::slice::from_raw_parts(self.start as *const u8, self.len) }
     }
 }
-#[cfg(any(session_boot, test))]
 impl Drop for BootInput<'_> {
     fn drop(&mut self) {
         if let Some(pool) = self.owner {
@@ -1341,7 +1335,7 @@ impl Drop for BootInput<'_> {
     }
 }
 
-#[cfg(session_boot)]
+#[cfg(not(test))]
 pub(super) unsafe fn boot_input(
     start: usize,
     len: usize,
@@ -1363,18 +1357,18 @@ pub(super) unsafe fn boot_input(
 
 // SAFETY: all callers use the original layout, which distinguishes a
 // slab slot from a run. Ownership of the old allocation is exclusive
-// through resize. No operation waits on a host facility or another CPU.
+// through resize. Releasing a final large run can surrender physical backing.
 unsafe impl GlobalAlloc for Arena {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         self.prepare();
-        #[cfg(session_boot)]
+        #[cfg(not(test))]
         {
             let cpu = super::trames_guest_cpu();
             // SAFETY: exclusive per-CPU cache with interrupts masked in supervisor mode.
             let cache = unsafe { &mut *CACHES[cpu].0.get() };
             return self.alloc_cached(layout, cache, cpu);
         }
-        #[cfg(not(session_boot))]
+        #[cfg(test)]
         {
             let block = charge(layout);
             let bytes = block.bytes;
@@ -1393,13 +1387,13 @@ unsafe impl GlobalAlloc for Arena {
                 self.requests
                     .store(self.requests.load(Relaxed).wrapping_add(1), Relaxed);
             }
-            self.increase(bytes);
+            self.adjust(bytes as isize);
             addr as *mut u8
         }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         self.prepare();
-        #[cfg(session_boot)]
+        #[cfg(not(test))]
         {
             let cpu = super::trames_guest_cpu();
             // SAFETY: exclusive per-CPU cache with interrupts masked in supervisor mode.
@@ -1407,11 +1401,11 @@ unsafe impl GlobalAlloc for Arena {
             self.dealloc_cached(ptr, layout, cache);
             return;
         }
-        #[cfg(not(session_boot))]
+        #[cfg(test)]
         {
             let block = charge(layout);
             let bytes = block.bytes;
-            account(&self.used, bytes.wrapping_neg());
+            self.adjust(-(bytes as isize));
             if PARALLEL_HEAP {
                 self.releases.fetch_add(1, Relaxed);
             } else {
@@ -1429,15 +1423,15 @@ unsafe impl GlobalAlloc for Arena {
         if old == new {
             return ptr;
         }
-        #[cfg(session_boot)]
+        #[cfg(not(test))]
         let mapped = old > PAGE && scatter::contains(ptr as usize);
-        #[cfg(not(session_boot))]
+        #[cfg(test)]
         let mapped = false;
         if mapped && new > PAGE && new <= old {
-            #[cfg(session_boot)]
+            #[cfg(not(test))]
             if new < old {
                 self.unmap(ptr as usize + new, old - new);
-                account(&self.used, new.wrapping_sub(old));
+                self.adjust(new as isize - old as isize);
             }
             return ptr;
         }
@@ -1446,11 +1440,7 @@ unsafe impl GlobalAlloc for Arena {
             && new >= PAGE
             && self.find(ptr as usize).resize(ptr as usize, old, new)
         {
-            if new > old {
-                self.increase(new - old);
-            } else if old > new {
-                account(&self.used, new.wrapping_sub(old));
-            }
+            self.adjust(new as isize - old as isize);
             return ptr;
         }
         let replacement = unsafe { self.alloc(next) };
@@ -1472,22 +1462,9 @@ static HEAP: Arena = Arena::new();
 
 #[cfg(not(test))]
 #[allow(dead_code)]
-pub unsafe fn extend(range: Range<usize>) {
-    HEAP.prepare();
-    // SAFETY: the platform serializes fresh donations.
-    assert!(unsafe { HEAP.add(range) });
-}
-#[cfg(not(test))]
-#[allow(dead_code)]
 pub fn usage() -> (usize, usize) {
     HEAP.prepare();
     HEAP.usage()
-}
-#[cfg(not(test))]
-#[allow(dead_code)]
-pub fn metadata_room() -> usize {
-    let (capacity, reserved) = usage();
-    capacity - reserved
 }
 #[cfg(not(test))]
 #[allow(dead_code)]
@@ -1495,19 +1472,6 @@ pub fn peak() -> usize {
     HEAP.peak.load(Relaxed)
 }
 
-#[cfg(not(test))]
-#[allow(dead_code)]
-pub fn report() {
-    let requests = HEAP.requests.load(Relaxed);
-    let releases = HEAP.releases.load(Relaxed);
-    if HEAP.used.load(Relaxed) != 0 || HEAP.usage().1 != 0 || requests != releases {
-        super::finish(0xbadb)
-    }
-    // SAFETY: legacy monitor's permanently mapped result page, after join.
-    unsafe {
-        (0xa000 as *mut [u64; 3]).write_volatile([requests, releases, peak() as u64]);
-    }
-}
 #[cfg(arena_probe)]
 #[path = "arena_probe.rs"]
 pub(crate) mod probe;
@@ -1515,7 +1479,7 @@ pub(crate) mod probe;
 #[path = "arena_tests.rs"]
 mod tests;
 
-#[cfg(session_boot)]
+#[cfg(not(test))]
 pub(super) fn drain_local() {
     let cpu = super::trames_guest_cpu();
     // SAFETY: exclusive per-CPU cache with interrupts masked in supervisor mode.
@@ -1523,12 +1487,12 @@ pub(super) fn drain_local() {
     HEAP.drain_cache(cache);
 }
 
-#[cfg(session_boot)]
+#[cfg(not(test))]
 pub(super) fn direct_page(addr: usize) -> usize {
     scatter::backing(addr).unwrap_or(addr)
 }
 
-#[cfg(session_boot)]
+#[cfg(not(test))]
 pub(super) fn mapping_stats() -> [usize; 3] {
     scatter::stats()
 }
@@ -1536,7 +1500,7 @@ pub(super) fn mapping_stats() -> [usize; 3] {
 // A terminal capture uses the monitor's contiguous RAM-offset ABI. Preserve
 // direct outputs without copying. For a mapped result only, claim a physical
 // run after the Session drops its workers and keep it until board shutdown.
-#[cfg(session_boot)]
+#[cfg(not(test))]
 pub(super) fn terminal(bytes: &[u8]) -> Option<usize> {
     let address = bytes.as_ptr() as usize;
     if !scatter::contains(address) {

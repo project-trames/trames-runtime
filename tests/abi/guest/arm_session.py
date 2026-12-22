@@ -244,7 +244,7 @@ def pack(kernel, user, memory=None):
 
 def build(directory, amd64=False, cpus=1, *, scatter_probe=False, write_probe=False,
           register_probe=False, display_probe=False, exit_probe=False, exit_bench=False,
-          handoff_probe=False, file_probe=False):
+          handoff_probe=False, file_probe=False, boot_probe=None):
     # Mirror placement::CPU_BITS. The common scheduler's affinity word
     # and the set of CPUs which can be sent a wakeup must agree.
     if not 1 <= cpus <= struct.calcsize('<Q') * 8:
@@ -256,6 +256,10 @@ def build(directory, amd64=False, cpus=1, *, scatter_probe=False, write_probe=Fa
         features += ',trames-session/handoff-probe'
     args, _ = kernel_inputs('x86_64-unknown-none' if amd64 else 'aarch64-unknown-none-softfloat',
                             ['--features', features], full=True)
+    if boot_probe is not None:
+        if boot_probe not in ('arena', 'guard', 'pause') or cpus != (1 if boot_probe == 'guard' else 2):
+            raise ValueError('invalid boot diagnostic or CPU count')
+        args.extend(['--cfg', 'arena_probe' if boot_probe == 'arena' else 'session_' + boot_probe + '_probe'])
     if handoff_probe:
         args.extend(['--cfg', 'session_handoff_probe'])
     if file_probe:
@@ -274,7 +278,7 @@ def build(directory, amd64=False, cpus=1, *, scatter_probe=False, write_probe=Fa
         args.extend(['--cfg', 'session_exit_bench'])
     kernel = directory / 'kernel'
     base = AMD64_BASE if amd64 else ARM_BASE
-    subprocess.run([*args, '-Cno-redzone=yes', '--cfg', 'session_boot', f'-Clink-arg=--defsym=trames_boot_cpus={cpus}',
+    subprocess.run([*args, '-Cno-redzone=yes', f'-Clink-arg=--defsym=trames_boot_cpus={cpus}',
                     f'-Clink-arg=--defsym=trames_text={base + 0x200000:#x}',
                     '-Clink-arg=-Tguest/common/session.ld',
                     f'guest/{arch}/session/main.rs', '-o', kernel], check=True,
@@ -284,16 +288,18 @@ def build(directory, amd64=False, cpus=1, *, scatter_probe=False, write_probe=Fa
     return kernel
 
 
-def payload(directory, amd64=False, *, probe=False, threads=False):
+def payload(directory, amd64=False, *, probe=False, threads=False, workload=None, avx=False):
     tools = Path(subprocess.check_output(['rustc', '--print', 'target-libdir'],
                                          text=True).strip()).parent / 'bin'
     name = ('amd64_session' if probe else 'init') if amd64 else 'arm'
     if threads:
         name = 'amd64_threads' if amd64 else 'arm_threads'
+    if workload is not None:
+        name = workload
     isa = 'x86_64' if amd64 else 'aarch64'
     obj = directory / (name + '.o')
     user = directory / name
-    subprocess.run(['clang', f'--target={isa}-linux-gnu', '-DSESSION_BOOT', '-c', HERE / (name + '.S'), '-o', obj], check=True)
+    subprocess.run(['clang', f'--target={isa}-linux-gnu', '-DSESSION_BOOT', f'-DUSER_AVX={int(avx)}', '-c', HERE / (name + '.S'), '-o', obj], check=True)
     subprocess.run([tools / 'rust-lld', '-flavor', 'gnu', '-m', 'elf_x86_64' if amd64 else 'aarch64elf', '-z', 'max-page-size=4096',
                     '-T', HERE / 'user.ld', obj, '-o', user], check=True)
     inspect_elf(user, isa)

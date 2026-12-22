@@ -742,6 +742,10 @@ impl<C: Cpu> Job<C> {
     /// check under the run-queue lock. A previous STOP wake may remain fired
     /// while the stopped job parks; CONT must be able to notify it again.
     fn rearm_signals(&self) {
+        #[cfg(target_os = "none")]
+        if let Some(signal) = self.work.syscalls.as_ref().and_then(|s| s.io_wake.as_ref()) {
+            signal.deschedule();
+        }
         // A worker may yield to an mm pause before reviewing an existing
         // page wake. Only prepare_page may clear it and resample the provider
         // outside the queue lock. A completed page need never notify again.
@@ -3144,6 +3148,12 @@ impl<C: Cpu> trames_kernel::timers::TimerWake for Epoch<C> {
 }
 
 impl<C: Cpu> trames_vfs::IoWake for Epoch<C> {
+    #[cfg(target_os = "none")]
+    fn interrupt_user(&self, cpu: usize) {
+        if let Preemption::LocalTimer { kick: Some(kick) } = C::PREEMPTION {
+            kick(cpu);
+        }
+    }
     fn register_protocol(
         &self,
         protocol: Arc<dyn trames_shared::Protocol>,

@@ -1,19 +1,89 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! One monitor-owned transfer window per running vCPU. A physical call is
-//! synchronous on this board. Neither endpoint retains the transfer buffer.
+//! Synchronous control calls and independently owned cold page reads.
+//! Pending reads occupy a device lane, never a task stack or user buffer.
 use super::{time, trames_guest_cpu, word, CPUS, DIRECT};
 use alloc::{boxed::Box, sync::Arc};
 use core::mem::size_of;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use trames_shared::{state::Slot, Published};
 use trames_vfs::{
-    disk_provider::device::{Channel, Packet, Payload, Remote, Request, VERSION},
+    disk_provider::device::{Channel, Packet, PageRead, Payload, Remote, Request, VERSION},
     Errno, Vfs,
 };
+
+const PAGE_LANE: usize = 8192;
+type Lanes = [Slot<Option<Arc<PageRead>>>; CPUS];
+static LANES: Published<Lanes> = Published::new();
+static RUNNING: AtomicBool = AtomicBool::new(false);
+pub(super) fn running(active: bool) {
+    RUNNING.store(active, Ordering::Release);
+}
+
+fn page_window(cpu: usize) -> *mut Packet {
+    ((DIRECT + word(42)) as usize + cpu * PAGE_LANE) as *mut Packet
+}
+
+pub(super) fn interrupt() {
+    let Some(lanes) = LANES.get() else { return };
+    // SAFETY: the grant dedicates this aligned word to completion bits.
+    let bits = unsafe { &*(super::HEADER as *const AtomicU64).add(43) };
+    let mut done = bits.swap(0, Ordering::Acquire);
+    while done != 0 {
+        let cpu = done.trailing_zeros() as usize;
+        done &= done - 1;
+        let Some(lane) = lanes.get(cpu) else { continue };
+        let Some(read) = lane.with(|slot| slot.clone()) else {
+            continue;
+        };
+        let packet = page_window(cpu);
+        // SAFETY: acquire transfers the lane back. A new read cannot
+        // obtain it until the completed bytes have been copied out.
+        unsafe {
+            read.finish(
+                packet.read_volatile(),
+                core::slice::from_raw_parts(packet.add(1).cast::<u8>(), read.length()),
+            );
+        }
+        drop(lane.replace(None));
+    }
+}
 
 struct Board {
     start: usize,
     stride: usize,
 }
 impl Channel for Board {
+    fn async_pages(&self) -> bool {
+        RUNNING.load(Ordering::Acquire) && LANES.get().is_some()
+    }
+    fn submit_page(&self, request: Request, read: Arc<PageRead>) -> Result<(), Arc<PageRead>> {
+        let cpu = trames_guest_cpu();
+        let len = read.length();
+        let lane = &LANES.get().unwrap()[cpu];
+        lane.with(|slot| {
+            if let Some(other) = slot {
+                return Err(other.clone());
+            }
+            *slot = Some(read);
+            Ok(())
+        })?;
+        let control = (self.start + self.stride * cpu) as *mut Packet;
+        // SAFETY: exclusive until submission. Zero is reserved as a kick
+        // in the synchronous window. No borrowed data enters the request.
+        unsafe {
+            page_window(cpu).write_volatile(Packet {
+                request,
+                length: len as u64,
+                error: 5,
+                reply: [0; 3],
+            });
+            control.write_volatile(Packet::default());
+        }
+        #[cfg(session_write_probe)]
+        super::LOCAL[cpu].disk_calls.fetch_add(1, Ordering::Relaxed);
+        time::notify_disk();
+        Ok(())
+    }
     fn max_payload(&self) -> usize {
         self.stride - size_of::<Packet>()
     }
@@ -47,7 +117,9 @@ impl Channel for Board {
                 reply: [0; 3],
             });
             #[cfg(session_write_probe)]
-            super::LOCAL[cpu].disk_calls.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            super::LOCAL[cpu]
+                .disk_calls
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             time::notify_disk();
             let reply = header.read_volatile();
             if reply.error != 0 {
@@ -96,6 +168,13 @@ pub(super) fn root() -> Result<(Vfs, Option<Remote>), Box<dyn core::error::Error
             .is_none_or(|end| end > limit)
     {
         return Err("invalid disk grant".into());
+    }
+    if word(44) == 0x54524d5350475231 {
+        let base = start + stride * CPUS as u64;
+        if word(42) != base || CPUS > 64 || limit - base < (CPUS * PAGE_LANE) as u64 {
+            return Err("invalid page read grant".into());
+        }
+        assert!(LANES.set(core::array::from_fn(|_| Slot::new(None))).is_ok());
     }
     let board = Board {
         start: (DIRECT + start) as usize,

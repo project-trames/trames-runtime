@@ -9,7 +9,7 @@ import subprocess
 import tarfile
 import tempfile
 
-from arm import RAM, TEXT
+from arm_layout import RAM, TEXT
 from arm_debian import LD, bundle, run, userspace
 
 

@@ -85,6 +85,7 @@ impl EventPage {
 pub const WAKE_RING_BYTES: usize = 8192;
 pub const WAKE_RING_SLOTS: usize = 252;
 pub const WAKE_FLAG_DONE: u32 = 1;
+pub const WAKE_FLAG_RETIRE_RAM: u32 = 2;
 pub const WAKE_RECORD_BYTES: usize = 32;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

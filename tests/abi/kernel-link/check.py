@@ -202,6 +202,9 @@ def check_session_io(symbol, asm):
         port = operands[1]
         if port == '%dx' and 'notify_net' in (symbol or ''):
             return
+        if port.startswith('$') and int(port[1:], 0) == 0xfb and 'release_ram' in (symbol or ''):
+            # A single dedicated physical backing discard endpoint.
+            return
         if port.startswith('$') and int(port[1:], 0) in (0xf4, 0xf7, 0xf8, 0xf9, 0xfa):
             # Terminal report, physical reseed, disk, console and graphics.
             return

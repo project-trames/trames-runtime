@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Supervisor-only per-CPU staging windows. No user or driver mapping is
-//! exposed to the other endpoint. Completion interrupts can be coalesced.
+//! Per-CPU windows are synchronous. Dedicated coherent buffers use
+//! independently retained whole RAM pages until the driver's last release.
 use super::{time, trames_guest_cpu, word, CPUS, DIRECT, LOW};
 use alloc::{sync::Arc, vec::Vec};
 use trames_shared::{display_wire as wire, Published};
@@ -10,7 +10,21 @@ static DEVICE: Published<Arc<Connector>> = Published::new();
 static RING: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static CONSUMER: wire::WakeConsumer = wire::WakeConsumer::new();
 
+use core::alloc::Layout;
+use core::sync::atomic::{AtomicU64, Ordering};
+use trames_memory::SharedMapping;
+use trames_shared::{collections::CatalogMap, state::Catalog};
+
+struct Pages(usize, Layout);
+impl Drop for Pages {
+    fn drop(&mut self) {
+        // SAFETY: last mapping, CPU and device references have all retired.
+        unsafe { alloc::alloc::dealloc(self.0 as *mut u8, self.1) }
+    }
+}
 struct Board {
+    next: AtomicU64,
+    retained: Catalog<CatalogMap<u64, SharedMapping>>,
     start: usize,
     stride: usize,
 }
@@ -29,6 +43,34 @@ impl Board {
     }
 }
 impl Channel for Board {
+    fn offer(&self, len: usize) -> Option<(u64, u64, SharedMapping)> {
+        if len == 0 || !len.is_multiple_of(4096) || len > self.capacity() {
+            return None;
+        }
+        let layout = Layout::from_size_align(len, 4096).ok()?;
+        // SAFETY: only initialized pages are offered. A scattered virtual
+        // allocation cannot be pinned as a contiguous monitor interval.
+        let base = unsafe { alloc::alloc::alloc_zeroed(layout) };
+        if base.is_null() {
+            return None;
+        }
+        let owner = Pages(base as usize, layout);
+        let offset = Self::dma_offset(base, len)?;
+        let token = self
+            .next
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .ok()?;
+        // SAFETY: stable page-aligned storage with independent device and
+        // mm references. A release message removes only the device reference.
+        let memory = unsafe { SharedMapping::from_allocation(base, len, owner) };
+        self.retained.edit(|all| {
+            all.insert(token, memory.clone());
+        });
+        Some((token, offset, memory))
+    }
+    fn retire(&self, token: u64) {
+        drop(self.retained.edit(|all| all.remove(&token)));
+    }
     fn capacity(&self) -> usize {
         word(2) as usize
     }
@@ -76,7 +118,9 @@ impl Channel for Board {
     }
 }
 fn deliver_wake_item(device: &Connector, item: wire::WakeItem) {
-    if item.flags & wire::WAKE_FLAG_DONE != 0 {
+    if item.flags == wire::WAKE_FLAG_RETIRE_RAM {
+        device.retire_ram(item.token);
+    } else if item.flags & wire::WAKE_FLAG_DONE != 0 {
         let _ = device
             .events()
             .complete(item.token, item.value, item.clean_device);
@@ -200,6 +244,8 @@ pub(super) fn attach() -> Option<Arc<Connector>> {
     }
     let connector = Arc::new(Connector::new(
         Arc::new(Board {
+            next: AtomicU64::new(1),
+            retained: Catalog::new(Default::default()),
             start: (DIRECT + start) as usize,
             stride: stride as usize,
         }),

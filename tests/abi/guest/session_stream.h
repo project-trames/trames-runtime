@@ -148,6 +148,9 @@ static int net_wait(void) {
 }
 #endif
 static void net_open(void *ram) {
+#ifdef SESSION_DISK
+    disk_enable_reads(net_kick);
+#endif
 #ifdef _WIN32
     WSADATA data;
     if (WSAStartup(MAKEWORD(2, 2), &data)) net_error("WSAStartup");
@@ -275,6 +278,9 @@ static int net_pump(struct net_queue *q) {
     return (int)n;
 }
 static void net_service(void) {
+#ifdef SESSION_DISK
+    if (disk_service()) net_irq();
+#endif
 #ifdef SESSION_CONSOLE
     int rd = 0, wr = 0;
     if (screen_port && screen_pump(&rd, &wr)) net_irq();

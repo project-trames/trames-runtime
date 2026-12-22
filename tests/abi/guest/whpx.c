@@ -129,7 +129,7 @@ static DWORD WINAPI execute(void *arg) {
         int disk = session && io->PortNumber == 0xf8;
         if (!disk)
 #endif
-        if (!gpu && !screen && !bell && !p->pause && io->PortNumber != (session ? 0xf7 : 0xf6)) break;
+        if (!(session && io->PortNumber == 0xfb) && !gpu && !screen && !bell && !p->pause && io->PortNumber != (session ? 0xf7 : 0xf6)) break;
         // The NIC uses OUT DX,EAX. All other devices use OUT imm8,EAX.
         if (!io->AccessInfo.IsWrite || io->AccessInfo.AccessSize != 4 ||
             io->AccessInfo.StringOp || io->AccessInfo.RepPrefix || length != (bell ? 1 : 2)) {
@@ -154,7 +154,9 @@ static DWORD WINAPI execute(void *arg) {
             if (io->Rax != 1 || !disk_submit(p->index)) { p->hr = E_FAIL; return 1; }
         } else
 #endif
-        if (p->pause ? io->PortNumber != 0xf5 || io->Rax != (0x4d355000u | p->index)
+        if (session && io->PortNumber == 0xfb) {
+            if (io->Rax != 1 || !ram_release(p->provider->ram, p->index)) { p->hr = E_FAIL; return 1; }
+        } else if (p->pause ? io->PortNumber != 0xf5 || io->Rax != (0x4d355000u | p->index)
                      : session ? io->Rax != 1 || !replenish(p->provider->ram, p->index)
                      : !handle_extent(p->provider, (UINT32)io->Rax)) {
             p->hr = E_FAIL;
@@ -382,6 +384,7 @@ int main(int argc, char **argv) {
 #ifdef SESSION_SAMPLE
     if (session && !start_sampling(vm, count)) return 2;
 #endif
+    if (session) ram_enable(ram, size);
     struct stamp start = sample();
     for (UINT32 i = 1; i < count; ++i) {
         peers[i] = CreateThread(NULL, 0, execute, &cpus[i], 0, NULL);

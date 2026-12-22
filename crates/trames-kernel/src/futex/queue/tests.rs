@@ -854,3 +854,65 @@ fn a_selector_racing_the_final_return_has_exactly_one_delivery_owner() {
         .all(|(local, remote)| local != remote));
     assert!(table.is_empty());
 }
+
+// Run the former fixed-slot board's ordering checks against the actual
+// kernel table. The wake limit belongs to the caller, never to a bucket.
+#[test]
+fn fifo_masks_and_cancellation_across_multiple_wake_batches() {
+    let table: Arc<Table<Local>> = Arc::default();
+    let mut waits: Vec<Arc<Wait<Local>>> = Vec::new();
+    for i in 0..13 {
+        waits.push(
+            table
+                .wait_target(A, i, 1 + i % 2, None, || Ok::<_, u32>(()))
+                .unwrap(),
+        );
+        if i == 7 {
+            waits[0].cancel();
+            waits[6].cancel();
+        }
+    }
+    for (limit, bits, expected) in [
+        (4, 1, &[2, 4, 8, 10][..]),
+        (9, 1, &[12]),
+        (2, 3, &[1, 3]),
+        (9, 3, &[5, 7, 9, 11]),
+        (9, 3, &[]),
+    ] {
+        let winners = table.wake_regular(A, limit, bits).unwrap().tickets;
+        assert!(winners.iter().map(|t| t.pid).eq(expected.iter().copied()));
+    }
+    assert!(table.is_empty());
+}
+
+#[test]
+fn collision_mask_fifo_and_recycled_slot() {
+    use crate::futex::{entry::legacy::wake_parameters, WaitRequest};
+    let table: Arc<Table<Local>> = Arc::default();
+    assert_eq!(shard(A), shard(C));
+    let register = |key, pid, bits, word: Result<u32, u32>| {
+        let req = WaitRequest::parse([0, 9, 3, 0, 0, bits], |_| unreachable!()).unwrap();
+        table.wait_target(key, pid, req.bits, None, || {
+            req.compare(word?.to_le_bytes())
+        })
+    };
+    assert_eq!(register(A, 1, 1, Ok(4)).err(), Some(11));
+    assert_eq!(register(A, 1, 1, Err(14)).err(), Some(14));
+    let one = register(A, 1, 2, Ok(3)).unwrap();
+    let two = register(C, 2, 1, Ok(3)).unwrap();
+    let old = register(A, 3, 3, Ok(3)).unwrap();
+    let four = register(A, 4, 1, Ok(3)).unwrap();
+    let (limit, bits) = wake_parameters([0, 138, 0, 0, 0, 1]).unwrap();
+    let first = table.wake_regular(A, limit, bits).unwrap();
+    assert_eq!(first.tickets.len(), 1);
+    assert!(old.woken());
+    let new = register(A, 3, 2, Ok(3)).unwrap();
+    old.cancel();
+    two.cancel();
+    assert!(table.wake_regular(C, 4, 1).unwrap().tickets.is_empty());
+    let rest = table.wake_regular(A, 4, 3).unwrap();
+    assert!(rest.tickets.iter().map(|t| t.pid).eq([1, 4, 3]));
+    assert!(one.woken() && four.woken() && new.woken());
+    assert!(table.is_empty());
+    assert_eq!(wake_parameters([0, 10, 1, 0, 0, 0]), Err(22));
+}

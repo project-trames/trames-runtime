@@ -297,7 +297,7 @@ static void *execute(void *arg) {
 #ifdef SESSION_DISK
         disk = session && port == 0xf8;
 #endif
-        if (!gpu && !disk && !screen && port != (session ? 0xf7u : 0xf6u)) break;
+        if (!(session && port == 0xfb) && !gpu && !disk && !screen && port != (session ? 0xf7u : 0xf6u)) break;
         if (exit_info->io.direction != KVM_EXIT_IO_OUT || exit_info->io.count != 1 ||
             exit_info->io.size != 4) exit(2);
         uint32_t value;
@@ -318,7 +318,9 @@ static void *execute(void *arg) {
             if (value != 1 || !disk_submit(p->index)) exit(2);
         } else
 #endif
-        if (session ? value != 1 || !replenish(p->provider->ram, p->index)
+        if (session && port == 0xfb) {
+            if (value != 1 || !ram_release(p->provider->ram, p->index)) exit(2);
+        } else if (session ? value != 1 || !replenish(p->provider->ram, p->index)
                     : !handle_extent(p->provider, value)) exit(2);
         call(p->cpu, KVM_RUN, 0);
         ++p->entries;
@@ -459,7 +461,7 @@ int main(int argc, char **argv) {
     if (screen_port) screen_start(vm);
 #endif
     set_epoch(ram);
-    if (session) session_epoch(ram);
+    if (session) { ram_enable(ram, size); session_epoch(ram); }
 #ifdef SESSION_WATCHDOG_MS
     timer_t watchdog;
     if (session) {

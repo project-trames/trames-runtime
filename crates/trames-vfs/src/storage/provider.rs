@@ -200,6 +200,10 @@ pub trait Store: Send + Sync {
     fn single_limit(&self) -> usize {
         0
     }
+    #[cfg(any(target_os = "none", test))]
+    fn page_channel(&self) -> Option<&dyn device::Channel> {
+        None
+    }
     fn single(&self, _inode: u64, _op: Single<'_>) -> Result<usize> {
         Err(Errno(95))
     }

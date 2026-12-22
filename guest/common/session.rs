@@ -36,6 +36,7 @@ pub(crate) fn devices_enabled() -> bool {
     nic::enabled() || console::enabled() || gpu::enabled()
 }
 pub(crate) fn device_interrupt() {
+    disk::interrupt();
     console::interrupt();
     gpu::interrupt();
     nic::interrupt();
@@ -379,7 +380,9 @@ pub(crate) fn kick_tickless(cpu: usize) {
             EXEC_USER_TICKLESS,
             EXEC_USER_KICKED,
             core::sync::atomic::Ordering::SeqCst,
-            core::sync::atomic::Ordering::Relaxed,
+            // Even a missed kick must pair with the target's user
+            // publication before its final pending-control check.
+            core::sync::atomic::Ordering::SeqCst,
         )
         .is_ok()
     {
@@ -453,6 +456,28 @@ fn total(field: fn(&Local) -> &AtomicUsize) -> u64 {
         .iter()
         .map(|cpu| field(cpu).load(Relaxed) as u64)
         .sum()
+}
+/// A physical release is the sole operation of this port. Guest Linux
+/// addresses, page permissions and executable state never reach the host.
+fn return_ram(address: usize, bytes: usize) {
+    if word(41) != 0x5452414d52414d31 || trames_guest_preemption().disabled() {
+        return;
+    }
+    let offset = address as u64 - DIRECT;
+    if offset < word(5) {
+        return;
+    }
+    let page = if CPUS == 1 {
+        HEADER + 4096
+    } else {
+        stack_top() + 4096
+    };
+    // SAFETY: only this CPU can access the scratch area after its 32-byte
+    // key. A synchronous refill can overwrite it only outside this call.
+    unsafe {
+        ((page + 64) as *mut [u64; 2]).write_volatile([offset, bytes as u64]);
+        time::release_ram();
+    }
 }
 fn stack_top() -> usize {
     word(0) as usize + trames_guest_cpu() * word(17) as usize
@@ -774,6 +799,8 @@ fn report_cpu() {
     };
 }
 fn secondary() -> ! {
+    #[cfg(any(arena_probe, session_pause_probe))]
+    boot_probe(trames_guest_cpu());
     #[cfg(session_scatter_probe)]
     arena::scatter_probe::run(trames_guest_cpu());
     #[cfg(session_exit_bench)]
@@ -938,6 +965,13 @@ extern "C" fn start_session() -> ! {
     }) else {
         finish(0xbad0)
     };
+    #[cfg(any(arena_probe, session_pause_probe))]
+    boot_probe(0);
+    #[cfg(session_guard_probe)]
+    // Keep the normal Session entry and its linker-resident CPU locals in the image.
+    if core::hint::black_box(true) {
+        probe_guard();
+    }
     #[cfg(session_exit_bench)]
     exit_bench::primary();
     let mut key = [0; 16];
@@ -1012,7 +1046,10 @@ extern "C" fn start_session() -> ! {
             {
                 disk_start = total(|cpu| &cpu.disk_calls);
             }
-            let status = match session.run(&mut output, u64::MAX) {
+            disk::running(true);
+            let result = session.run(&mut output, u64::MAX);
+            disk::running(false);
+            let status = match result {
                 Ok(exit) => exit.code,
                 Err(trames_session::RuntimeError::Cancelled) if resident && init.is_none() => 0,
                 Err(err) => {
@@ -1301,4 +1338,61 @@ unsafe impl HardwareStorage for Imported {
     }
     fn begin_host_access(&self) {}
     fn end_host_access(&self) {}
+}
+
+#[cfg(arena_probe)]
+fn boot_probe(cpu: usize) {
+    arena::probe::run(cpu);
+}
+
+// Deschedule the exclusive owner at a real short-lock boundary. The peer
+// must fail bounded admission and progress on an independent object.
+#[cfg(session_pause_probe)]
+fn boot_probe(cpu: usize) {
+    use core::sync::atomic::Ordering::{Acquire, Release};
+    use trames_shared::spin::SpinLock;
+    static GATE: SpinLock<u32> = SpinLock::new(0);
+    static OTHER: SpinLock<u32> = SpinLock::new(0);
+    static STEP: AtomicUsize = AtomicUsize::new(0);
+    let wait = |n| {
+        for _ in 0..100_000_000 {
+            if STEP.load(Acquire) >= n {
+                return;
+            }
+            core::hint::spin_loop();
+        }
+        finish(0xbad9)
+    };
+    let local = trames_guest_preemption();
+    if cpu == 0 {
+        let mut guard = GATE.try_lock(local, 0).unwrap();
+        *guard = 1;
+        STEP.store(1, Release);
+        wait(2);
+        drop(guard);
+        STEP.store(3, Release);
+        wait(4);
+    } else {
+        wait(1);
+        assert!(GATE.try_lock(local, 12).is_none());
+        *OTHER.try_lock(local, 0).unwrap() = 1;
+        STEP.store(2, Release);
+        wait(3);
+        assert_eq!(*GATE.try_lock(local, 0).unwrap(), 1);
+        STEP.store(4, Release);
+    }
+}
+
+#[cfg(session_guard_probe)]
+fn probe_guard() {
+    // The first page below the stack must fault. Use asm to avoid creating
+    // a Rust pointer to an unmapped object, even in this negative control.
+    unsafe {
+        let guard = stack_top() - (2 << 20) - 8;
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("str xzr, [{}]", in(reg) guard, options(nostack));
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!("mov qword ptr [{}], 0", in(reg) guard, options(nostack));
+        finish(0xbad9)
+    }
 }

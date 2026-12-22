@@ -164,3 +164,84 @@ fn rearmed_wait_drops_the_old_deadline_and_releases_the_remote_job_once() {
         [OPEN, CALL, POLL, CANCEL, CLOSE]
     );
 }
+
+#[test]
+fn retained_ram_maps_the_offered_pages_and_discards_user_tokens() {
+    #[repr(align(16384))]
+    struct Pages([u8; 16384]);
+    struct Lane {
+        mapping: trames_memory::SharedMapping,
+    }
+    impl Channel for Lane {
+        fn capacity(&self) -> usize {
+            65536
+        }
+        fn offer(&self, len: usize) -> Option<(u64, u64, trames_memory::SharedMapping)> {
+            assert_eq!(len, 16384);
+            Some((22, 65536, self.mapping.clone()))
+        }
+        fn exchange(&self, p: &mut Packet, bytes: &[u8]) -> Result<Vec<u8>, i32> {
+            assert!(bytes.is_empty());
+            let mut out = Vec::new();
+            p.status = DONE;
+            p.value = 0;
+            match p.action {
+                OPEN => {
+                    p.context = 8;
+                    p.args[0] = RETAINED_RAM;
+                    p.args[2] = 65536
+                }
+                CLOSE => (),
+                CALL => match p.operation {
+                    14 => {
+                        assert_eq!(p.args[8..10], [22, 65536]);
+                        append(&mut out, self.capacity(), p.args[3], 8)
+                            .unwrap()
+                            .copy_from_slice(&5u64.to_le_bytes())
+                    }
+                    17 => assert_eq!(p.args[8], 22),
+                    18 | 15 => (),
+                    _ => unreachable!(),
+                },
+                _ => unreachable!(),
+            }
+            Ok(out)
+        }
+    }
+    let mut bytes = alloc::boxed::Box::new(Pages([0; 16384]));
+    bytes.0[4096] = 42;
+    let ptr = bytes.0.as_mut_ptr();
+    // SAFETY: initialized page-aligned heap storage stays with the mapping.
+    let mapping = unsafe { trames_memory::SharedMapping::from_allocation(ptr, 16384, bytes) };
+    let board = Arc::new(Lane { mapping });
+    let device = Arc::new(Connector::new(board.clone(), true));
+    let mut backend =
+        Backend::with_budget(Budget::default()).with_display(Display::with_device(device));
+    let mut memory = AddressSpace::default();
+    memory
+        .map(0x10000, 0x8000, trames_memory::Permissions::RW)
+        .unwrap();
+    let mut call = |op, fields: &[u64]| {
+        let mut args = [0; 16];
+        args[..fields.len()].copy_from_slice(fields);
+        args[8] = 99;
+        args[9] = 1;
+        assert!(matches!(
+            backend.invoke_graph(&mut memory, op, args, None, None, None),
+            Ok(Invocation::Complete(0))
+        ));
+    };
+    call(14, &[1, 16384, 0, 0x10000, 0, 1, 77]);
+    call(17, &[1, 5, 4096, 4096, 0x11000, MAP_SHARED]);
+    call(18, &[1, 5]);
+    call(15, &[1, 5]);
+    drop(backend);
+    drop(board);
+    let mut read = [0];
+    memory.read(0x11000, &mut read).unwrap();
+    assert_eq!(read, [42]);
+    memory.write(0x11001, &[99]).unwrap();
+    // SAFETY: the original mm retains the whole allocation.
+    assert_eq!(unsafe { ptr.add(4097).read_volatile() }, 99);
+    memory.unmap(0x11000, 4096).unwrap();
+}

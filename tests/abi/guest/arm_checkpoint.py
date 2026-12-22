@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import time
 
-from arm import RAM, TEXT_IPA
+from arm_layout import RAM, TEXT_IPA
 
 
 def row(out, label):

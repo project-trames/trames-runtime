@@ -50,6 +50,10 @@ const BATCH_POLL_PLAN: u64 = 15;
 const MAPPING_PLAN: u64 = 1;
 const CALL_BATCH: u64 = 2;
 const DIRECT_DMA: u64 = 4;
+// Dedicated, coherent buffers only. Never imply that a synchronous DMA
+// address survives its doorbell or that a generic image can be imported.
+const RETAINED_RAM: u64 = 16;
+pub(crate) const MAP_SHARED: u64 = 0x5348_4152_4544;
 const CLIENT_IDS: u64 = 8;
 const CLIENT_ID_BIT: u64 = 1 << 63;
 const DMA_FLAG: u64 = 1 << 63;

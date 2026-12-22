@@ -311,6 +311,7 @@ static bool launch_device(unsigned char *ram, uint64_t address) {
 #ifdef SESSION_GPU
     if (address == ENDPOINT + 0x110) return gpu_submit(0);
 #endif
+    if (address == ENDPOINT + 0x114) return ram_release(ram, 0);
     const size_t entropy = entropy_page(0);
 #else
     const size_t entropy = 0x132000;
@@ -446,6 +447,7 @@ static uint32_t run_primary(unsigned char *ram, uint64_t *elapsed) {
     CHECK(hv_vcpu_set_reg(cpu, HV_REG_CPSR, 0x3c5));
     CHECK(hv_vcpu_set_reg(cpu, HV_REG_X0, 0));
 #ifdef SESSION_BOOT
+    ram_enable(ram, ram_size);
     start_peers(ram, 0, 0);
 #endif
     target = cpu;
@@ -711,6 +713,7 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
     CALL(vm, KVM_ARM_PREFERRED_TARGET, &init);
     CALL(cpu, KVM_ARM_VCPU_INIT, &init);
 #ifdef SESSION_BOOT
+    ram_enable(ram, ram_size);
     start_peers(ram, vm, CALL(kvm, KVM_GET_VCPU_MMAP_SIZE, 0));
 #ifdef KVM_PRE_FAULT_MEMORY
     if (ioctl(vm, KVM_CHECK_EXTENSION, KVM_CAP_PRE_FAULT_MEMORY) > 0) {

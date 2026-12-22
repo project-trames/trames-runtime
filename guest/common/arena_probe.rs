@@ -3,9 +3,7 @@
 //! one batch while its peer does the same, then consumes the other batch.
 use super::*;
 
-// The two test boards boot with 128 KiB. Exercise every class in
-// rotating batches so concurrently live slabs and resize destinations
-// fit even when the two CPUs reserve different pages of the same class.
+// Exercise every class on the production heap, including per-CPU caches.
 const SLABS_PER_ROUND: usize = 8;
 const OBJECTS: usize = SLABS_PER_ROUND + 2;
 const ROUNDS: usize = 256;
@@ -38,6 +36,8 @@ pub(crate) fn run(cpu: usize) {
         HEAP.prepare();
     }
     barrier(cpu, 1);
+    let initial = HEAP.usage().1;
+    barrier(cpu, 2);
     for round in 0..ROUNDS {
         for i in 0..OBJECTS {
             let layout = layout(round, i);
@@ -49,7 +49,7 @@ pub(crate) fn run(cpu: usize) {
                 ROWS[cpu][i].store(ptr, Relaxed);
             }
         }
-        barrier(cpu, round * 2 + 2);
+        barrier(cpu, round * 2 + 3);
         for i in 0..OBJECTS {
             let layout = layout(round, i);
             let ptr = ROWS[cpu ^ 1][i].swap(null_mut(), Relaxed);
@@ -69,10 +69,13 @@ pub(crate) fn run(cpu: usize) {
                 );
             }
         }
-        barrier(cpu, round * 2 + 3);
+        barrier(cpu, round * 2 + 4);
     }
-    assert_eq!(HEAP.usage().1, 0);
+    drain_local();
+    barrier(cpu, ROUNDS * 2 + 3);
+    assert_eq!(HEAP.usage().1, initial);
     assert_eq!(HEAP.used.load(Relaxed), 0);
+    assert!(HEAP.peak.load(Relaxed) <= HEAP.usage().0);
     assert_eq!(HEAP.requests.load(Relaxed), HEAP.releases.load(Relaxed));
-    barrier(cpu, ROUNDS * 2 + 2);
+    barrier(cpu, ROUNDS * 2 + 4);
 }

@@ -523,6 +523,10 @@ impl<C: Cpu> Epoch<C> {
         }
         job.stats.worker = slot;
         if let Some(s) = &job.work.syscalls {
+            #[cfg(target_os = "none")]
+            if let Some(signal) = &s.io_wake {
+                signal.dispatch(slot);
+            }
             s.io_signals.proc_view.dispatched(slot);
         }
     }

@@ -356,7 +356,7 @@ impl IoTask {
         self.wake.notify(IoSignal::notify_affinity);
     }
     pub(crate) fn wake_control(&self) {
-        self.wake.notify(IoSignal::notify);
+        self.wake.notify(IoSignal::notify_control);
     }
     fn job_enqueue<T>(
         &self,
