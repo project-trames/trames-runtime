@@ -24,12 +24,38 @@ pub fn shard((a, b, c): Key) -> usize {
 }
 
 pub use crate::sync::Lock;
+
+/// A retry is owned by the caller, never a guard or a synthetic Linux errno.
+/// Synchronous embeddings cannot produce this outcome.
+pub trait Contention<E> {
+    fn suspend(self) -> E;
+}
+impl<E> Contention<E> for core::convert::Infallible {
+    fn suspend(self) -> E {
+        match self {}
+    }
+}
+
 /// Implementations permit distinct buckets in ascending order, then tickets.
 /// Bucket operations may touch guest memory and allocate, so these cannot
 /// simply be mapped to a Guest spinlock.
 pub trait Platform: Sized {
     type Target: ?Sized;
     type Mutex<T>: Lock<T>;
+    type Blocked;
+
+    /// Acquire the real bucket just once. Resident tasks must be able to
+    /// yield before a comparison, publication, or change to a user word.
+    fn enter<'a, T: 'a>(
+        lock: &'a Self::Mutex<T>,
+    ) -> Result<impl DerefMut<Target = T> + 'a, Self::Blocked> {
+        Ok(lock.guard())
+    }
+    /// Destructors cannot suspend. A failed attempt hands reclamation to
+    /// the current holder via the same lock's release ordering.
+    fn cleanup<'a, T: 'a>(lock: &'a Self::Mutex<T>) -> Option<impl DerefMut<Target = T> + 'a> {
+        Some(lock.guard())
+    }
     /// Only copy keys, replace a weak reference, or upgrade it under this
     /// gate. Never drop the retired reference or access a guest word here.
     type TicketLock<T>: Lock<T>;
@@ -42,6 +68,7 @@ mod hosted {
     pub struct Hosted<W: ?Sized>(core::marker::PhantomData<fn(&W)>);
     impl<W: ?Sized> Platform for Hosted<W> {
         type Target = W;
+        type Blocked = core::convert::Infallible;
         type TicketLock<T> = Self::Mutex<T>;
         #[cfg(target_vendor = "apple")]
         type Mutex<T> = std::sync::RwLock<T>;
@@ -77,7 +104,10 @@ pub trait Words {
         next: u32,
     ) -> Result<u32, Self::Error>;
     fn fence(&mut self, order: Ordering);
-    fn key(&self, vm: u64, address: u64) -> Result<Key, u32>;
+    fn key(&self, vm: u64, address: u64) -> Result<Key, Self::Error>;
+    fn retry(_error: &Self::Error) -> bool {
+        false
+    }
 }
 
 /// A successful CAS can lose its candidate to a simultaneous timeout.
@@ -85,8 +115,8 @@ pub trait Words {
 #[derive(Default)]
 pub struct Handoff(Option<(Key, u32, u32)>);
 
-enum PiRelease<'a> {
-    Unlock(&'a mut Handoff),
+enum PiRelease {
+    Unlock,
     RobustEntry,
     WaiterSnapshot,
 }
@@ -99,11 +129,14 @@ type Queues<P> = BTreeMap<Key, VecDeque<Arc<Ticket<P>>>>;
 struct Bucket<P: Platform> {
     queues: P::Mutex<Queues<P>>,
     pending: AtomicBool,
+    reclaim: AtomicBool,
 }
 
 struct Guard<'a, P: Platform, G: DerefMut<Target = Queues<P>>> {
-    bucket: &'a Bucket<P>,
+    // Fields drop in declaration order. Check for late cancellations only
+    // AFTER unlocking, even when a later shard or user access failed.
     held: G,
+    release: Released<'a, P>,
 }
 impl<P: Platform, G: DerefMut<Target = Queues<P>>> Deref for Guard<'_, P, G> {
     type Target = Queues<P>;
@@ -121,23 +154,88 @@ impl<P: Platform, G: DerefMut<Target = Queues<P>>> Drop for Guard<'_, P, G> {
         // Includes failed comparisons, cancellation, transfer and PI exit.
         // Only the lock holder clears the hint, before releasing the bucket.
         if self.held.is_empty() {
-            self.bucket.pending.store(false, Ordering::Relaxed);
+            self.release.0.pending.store(false, Ordering::Relaxed);
         }
     }
 }
 
+struct Released<'a, P: Platform>(&'a Bucket<P>);
+impl<P: Platform> Drop for Released<'_, P> {
+    fn drop(&mut self) {
+        self.0.reclaim_cancelled();
+    }
+}
+
 impl<P: Platform> Bucket<P> {
+    #[cfg(test)]
     fn guard(&self) -> impl DerefMut<Target = Queues<P>> + '_ {
         Guard {
-            bucket: self,
             held: self.queues.guard(),
+            release: Released(self),
         }
     }
 
-    fn register(&self) -> impl DerefMut<Target = Queues<P>> + '_ {
-        let held = self.guard();
+    fn enter<E>(&self) -> Result<impl DerefMut<Target = Queues<P>> + '_, E>
+    where
+        P::Blocked: Contention<E>,
+    {
+        self.try_enter().map_err(Contention::suspend)
+    }
+
+    fn try_enter(&self) -> Result<impl DerefMut<Target = Queues<P>> + '_, P::Blocked> {
+        Ok(Guard {
+            held: P::enter(&self.queues)?,
+            release: Released(self),
+        })
+    }
+
+    fn register<E>(&self) -> Result<impl DerefMut<Target = Queues<P>> + '_, E>
+    where
+        P::Blocked: Contention<E>,
+    {
+        let held = self.enter()?;
         self.announce();
-        held
+        Ok(held)
+    }
+
+    fn unlink(&self, key: Key, ticket: &Arc<Ticket<P>>) {
+        if let Some(held) = P::cleanup(&self.queues) {
+            let mut queues = Guard {
+                held,
+                release: Released(self),
+            };
+            if let Some(queue) = queues.get_mut(&key) {
+                queue.retain(|queued| !Arc::ptr_eq(queued, ticket));
+                if queue.is_empty() {
+                    queues.remove(&key);
+                }
+            }
+            return;
+        }
+        // Cancellation already won the decision. Close the unlock-before-
+        // publication race by making a second, nonblocking attempt.
+        self.reclaim.store(true, Ordering::Release);
+        self.reclaim_cancelled();
+    }
+
+    fn reclaim_cancelled(&self) {
+        // A failed acquisition is ordered by the same gate as unlock. The
+        // owner will observe our request after releasing, or we got the lock
+        // ourselves. Each iteration consumes actual work, never waits.
+        while self.reclaim.load(Ordering::Acquire) {
+            let Some(mut queues) = P::cleanup(&self.queues) else {
+                return;
+            };
+            if self.reclaim.swap(false, Ordering::Acquire) {
+                queues.retain(|_, queue| {
+                    queue.retain(|ticket| ticket.state() == State::Waiting);
+                    !queue.is_empty()
+                });
+                if queues.is_empty() {
+                    self.pending.store(false, Ordering::Relaxed);
+                }
+            }
+        }
     }
 
     // Called under the bucket lock, before the user-word comparison or
@@ -166,6 +264,7 @@ impl<P: Platform> Default for Table<P> {
             queues: core::array::from_fn(|_| Bucket {
                 queues: P::Mutex::from(Queues::new()),
                 pending: AtomicBool::new(false),
+                reclaim: AtomicBool::new(false),
             }),
         }
     }
@@ -353,23 +452,10 @@ impl<P: Platform> Wait<P> {
         }
     }
     fn unlink(&self, ticket: &Arc<Ticket<P>>) {
-        loop {
-            let key = *ticket.key.guard();
-            let mut queues = self.table.queues[shard(key)].guard();
-            // Requeue owns the old/new buckets before updating this key. A
-            // cancellation that raced that move retries the new bucket; it
-            // cannot strand a cancelled ticket there or invert key/bucket locks.
-            if *ticket.key.guard() != key {
-                continue;
-            }
-            if let Some(queue) = queues.get_mut(&key) {
-                queue.retain(|queued| !Arc::ptr_eq(queued, ticket));
-                if queue.is_empty() {
-                    queues.remove(&key);
-                }
-            }
-            break;
-        }
+        // Requeue must recheck the decision while holding this same key
+        // gate. Once cancelled, a ticket can no longer change buckets.
+        let key = *ticket.key.guard();
+        self.table.queues[shard(key)].unlink(key, ticket);
     }
 }
 impl<P: Platform> Drop for Wait<P> {
@@ -380,7 +466,9 @@ impl<P: Platform> Drop for Wait<P> {
 
 impl<P: Platform> Table<P> {
     pub fn is_empty(&self) -> bool {
-        self.queues.iter().all(|q| q.guard().is_empty())
+        self.queues
+            .iter()
+            .all(|q| q.try_enter().is_ok_and(|queues| queues.is_empty()))
     }
     pub fn wait_target<E>(
         self: &Arc<Self>,
@@ -389,7 +477,10 @@ impl<P: Platform> Table<P> {
         bits: u32,
         target: Option<Weak<P::Target>>,
         compare: impl FnOnce() -> Result<(), E>,
-    ) -> Result<Arc<Wait<P>>, E> {
+    ) -> Result<Arc<Wait<P>>, E>
+    where
+        P::Blocked: Contention<E>,
+    {
         // Construct the ticket before taking the bucket. On a mismatch
         // or a page wait the guard drops before the unpublished ticket.
         let ticket = Arc::new(Ticket {
@@ -401,7 +492,7 @@ impl<P: Platform> Table<P> {
             index: None,
             key: P::TicketLock::from(key),
         });
-        let mut queues = self.queues[shard(key)].register();
+        let mut queues = self.queues[shard(key)].register()?;
         // Compare and registration share the wake lock, so a concurrent wake
         // cannot fall between them. Mapping edits still require joined views.
         compare()?;
@@ -419,7 +510,10 @@ impl<P: Platform> Table<P> {
         pid: u32,
         target: Option<Weak<P::Target>>,
         compare: impl FnOnce() -> Result<(), E>,
-    ) -> Result<Arc<Wait<P>>, E> {
+    ) -> Result<Arc<Wait<P>>, E>
+    where
+        P::Blocked: Contention<E>,
+    {
         assert!(!keys.is_empty() && keys.len() <= 128);
         let mut shards: Vec<_> = keys.iter().map(|&key| shard(key)).collect();
         shards.sort_unstable();
@@ -448,7 +542,7 @@ impl<P: Platform> Table<P> {
         // order matches requeue and WAKE_OP, including duplicate keys.
         let mut queues = Vec::with_capacity(shards.len());
         for &index in &shards {
-            queues.push(self.queues[index].register());
+            queues.push(self.queues[index].register()?);
         }
         compare()?;
         for (&key, ticket) in keys.iter().zip(&tickets) {
@@ -514,23 +608,41 @@ impl<P: Platform> Table<P> {
         }
     }
 
-    pub fn wake_regular(&self, key: Key, count: u32, bits: u32) -> Result<Selection<P>, u32> {
-        self.wake(key, count, bits, true)
-    }
-
-    pub fn wake_local(&self, key: Key, count: u32, bits: u32) -> Selection<P> {
-        self.wake(key, count, bits, false).expect("internal wake")
-    }
-
-    fn wake(&self, key: Key, count: u32, bits: u32, ordinary: bool) -> Result<Selection<P>, u32> {
+    pub fn wake_regular<E>(
+        &self,
+        key: Key,
+        count: u32,
+        bits: u32,
+        errno: impl FnOnce(u32) -> E,
+    ) -> Result<Selection<P>, E>
+    where
+        P::Blocked: Contention<E>,
+    {
         let mut result = Selection::default();
         let bucket = &self.queues[shard(key)];
         if count != 0 && bucket.may_have_waiters() {
-            let mut queues = bucket.guard();
-            if ordinary && self.has_pi(&queues, key) {
-                return Err(22);
+            let mut queues = bucket.enter()?;
+            if self.has_pi(&queues, key) {
+                return Err(errno(22));
             }
             Self::select(&mut queues, key, count, Some(bits), &mut result.tickets);
+        }
+        Ok(result)
+    }
+
+    /// Internal notifications must not reject a PI waiter as an ordinary
+    /// WAKE would. Preserve a pending notification until selection succeeds.
+    pub fn wake_local(&self, key: Key, count: u32, bits: u32) -> Result<Selection<P>, P::Blocked> {
+        let mut result = Selection::default();
+        let bucket = &self.queues[shard(key)];
+        if count != 0 && bucket.may_have_waiters() {
+            Self::select(
+                &mut *bucket.try_enter()?,
+                key,
+                count,
+                Some(bits),
+                &mut result.tickets,
+            );
         }
         Ok(result)
     }
@@ -547,8 +659,11 @@ impl<P: Platform> Table<P> {
         tid: u32,
         target: Option<Weak<P::Target>>,
         try_only: bool,
-    ) -> Result<Option<Arc<Wait<P>>>, M::Error> {
-        let mut queues = self.queues[shard(key)].register();
+    ) -> Result<Option<Arc<Wait<P>>>, M::Error>
+    where
+        P::Blocked: Contention<M::Error>,
+    {
+        let mut queues = self.queues[shard(key)].register()?;
         // Do not allocate an empty queue on an uncontended lock or a
         // guest-word fault. A retry will check the same bucket again.
         if let Some(queue) = queues.get_mut(&key) {
@@ -609,44 +724,51 @@ impl<P: Platform> Table<P> {
         address: u64,
         tid: u32,
         handoff: &mut Handoff,
-    ) -> Result<Selection<P>, M::Error> {
-        self.pi_release(key, memory, address, tid, PiRelease::Unlock(handoff))
+    ) -> Result<Selection<P>, M::Error>
+    where
+        P::Blocked: Contention<M::Error>,
+    {
+        Self::pi_release(
+            self.queues[shard(key)].enter()?,
+            key,
+            memory,
+            address,
+            tid,
+            PiRelease::Unlock,
+            handoff,
+        )
     }
     fn pi_release<M: Words>(
-        &self,
+        mut queues: impl DerefMut<Target = Queues<P>>,
         key: Key,
         memory: &mut M,
         address: u64,
         tid: u32,
-        mut reason: PiRelease<'_>,
+        reason: PiRelease,
+        progress: &mut Handoff,
     ) -> Result<Selection<P>, M::Error> {
         let mut selected = Batch::Empty;
         {
-            let mut queues = self.queues[shard(key)].guard();
             let mut empty = VecDeque::new();
             let queue = queues.get_mut(&key).unwrap_or(&mut empty);
             queue.retain(|t| t.state() == State::Waiting);
             if queue.iter().any(|t| t.pi_tid == 0) {
                 return Err(M::error(22));
             }
-            if matches!(reason, PiRelease::WaiterSnapshot)
+            if progress.0.is_none()
+                && matches!(reason, PiRelease::WaiterSnapshot)
                 && !queue
                     .front()
                     .is_some_and(|ticket| ticket.pi_owner.load(Ordering::Relaxed) == tid)
             {
                 return Err(M::error(1));
             }
-            let owner_died = !matches!(reason, PiRelease::Unlock(_));
+            let owner_died = !matches!(reason, PiRelease::Unlock);
             memory.fence(Ordering::Release);
-            let mut expected = match &reason {
-                PiRelease::Unlock(progress) => match progress.0 {
-                    Some((original, caller, word)) if original == key && caller == tid => {
-                        Some(word)
-                    }
-                    Some(_) => return Err(M::error(1)),
-                    None => None,
-                },
-                _ => None,
+            let mut expected = match progress.0 {
+                Some((original, caller, word)) if original == key && caller == tid => Some(word),
+                Some(_) => return Err(M::error(1)),
+                None => None,
             };
             let mut owner = expected.map_or(tid, |word| word & 0x3fff_ffff);
             loop {
@@ -690,14 +812,10 @@ impl<P: Platform> Table<P> {
                 // still kernel-owned word onward before releasing this existing
                 // bucket lock. No callback/state change is replayed by CAS retry.
                 owner = ticket.pi_tid;
-                if let PiRelease::Unlock(progress) = &mut reason {
-                    expected = Some(next);
-                    progress.0 = Some((key, tid, next));
-                }
+                expected = Some(next);
+                progress.0 = Some((key, tid, next));
             }
-            if let PiRelease::Unlock(progress) = reason {
-                progress.0 = None;
-            }
+            progress.0 = None;
             if queue.is_empty() {
                 queues.remove(&key);
             }
@@ -709,18 +827,21 @@ impl<P: Platform> Table<P> {
     }
     /// Acquire the lower shard first, independently of the direction of
     /// transfer. The callback sees source first and None for a shared shard.
-    fn with_pair<R>(
+    fn with_pair<R, E>(
         &self,
         first: Key,
         second: Key,
-        run: impl FnOnce(&mut Queues<P>, Option<&mut Queues<P>>) -> R,
-    ) -> R {
+        run: impl FnOnce(&mut Queues<P>, Option<&mut Queues<P>>) -> Result<R, E>,
+    ) -> Result<R, E>
+    where
+        P::Blocked: Contention<E>,
+    {
         let (a, b) = (shard(first), shard(second));
-        let mut low = self.queues[a.min(b)].guard();
+        let mut low = self.queues[a.min(b)].enter()?;
         if a == b {
             return run(&mut low, None);
         }
-        let mut high = self.queues[a.max(b)].guard();
+        let mut high = self.queues[a.max(b)].enter()?;
         if a < b {
             run(&mut low, Some(&mut high))
         } else {
@@ -735,7 +856,10 @@ impl<P: Platform> Table<P> {
         counts: [u32; 2],
         update: impl FnOnce() -> Result<bool, E>,
         errno: impl FnOnce(u32) -> E,
-    ) -> Result<Selection<P>, E> {
+    ) -> Result<Selection<P>, E>
+    where
+        P::Blocked: Contention<E>,
+    {
         self.with_pair(first, second, |a, b| {
             // WAKE_OP applies the guest update before checking for PI waiters.
             let comparison = update()?;
@@ -761,7 +885,10 @@ impl<P: Platform> Table<P> {
         count: u32,
         compare: impl FnOnce() -> Result<(), E>,
         errno: impl FnOnce(u32) -> E,
-    ) -> Result<Selection<P>, E> {
+    ) -> Result<Selection<P>, E>
+    where
+        P::Blocked: Contention<E>,
+    {
         self.with_pair(old, new, |from, to| {
             if count != 0 && shard(old) != shard(new) {
                 self.queues[shard(new)].announce();
@@ -795,10 +922,13 @@ impl<P: Platform> Table<P> {
                 let Some(ticket) = source.pop_front() else {
                     break;
                 };
-                if ticket.state() != State::Waiting {
-                    continue;
+                {
+                    let mut key = ticket.key.guard();
+                    if ticket.state() != State::Waiting {
+                        continue;
+                    }
+                    *key = new;
                 }
-                *ticket.key.guard() = new;
                 target.push_back(ticket);
                 result.moved += 1;
             }
@@ -811,136 +941,10 @@ impl<P: Platform> Table<P> {
             Ok(result)
         })
     }
-
-    pub fn robust_exit(
-        &self,
-        memory: &mut impl Words,
-        head: u64,
-        tid: u32,
-        vm: u64,
-        mut publish: impl FnMut(Selection<P>),
-    ) {
-        // Private and anonymous same-mm keys carry the original virtual
-        // address. Never interpret a shared backing offset as a guest pointer.
-        let mut shards = self.pi_shards.load(Ordering::Relaxed);
-        while shards != 0 {
-            let i = shards.trailing_zeros() as usize;
-            shards &= shards - 1;
-            let mut owned = Vec::new();
-            {
-                let queues = self.queues[i].guard();
-                let mut active = false;
-                for (&key, queue) in queues.iter() {
-                    let Some(waiter) = queue
-                        .iter()
-                        .find(|t| t.pi_tid != 0 && t.state() == State::Waiting)
-                    else {
-                        continue;
-                    };
-                    active = true;
-                    if matches!(key.0, 0 | 2)
-                        && key.1 == vm
-                        && waiter.pi_owner.load(Ordering::Relaxed) == tid
-                    {
-                        owned.push(key);
-                    }
-                }
-                if !active {
-                    self.pi_shards.fetch_and(!(1 << i), Ordering::Relaxed);
-                }
-            }
-            for key in owned {
-                if let Ok(effect) =
-                    self.pi_release(key, memory, key.2, tid, PiRelease::WaiterSnapshot)
-                {
-                    publish(effect);
-                }
-            }
-        }
-        walk_robust(memory, head, tid, |memory, address, pi| {
-            if let Ok(key) = memory.key(vm, address) {
-                if pi {
-                    if let Ok(effect) =
-                        self.pi_release(key, memory, address, tid, PiRelease::RobustEntry)
-                    {
-                        publish(effect);
-                    }
-                } else {
-                    publish(self.wake_local(key, 1, u32::MAX));
-                }
-            }
-        });
-    }
 }
 
-/// Walk one user list, including the pending entry, with a bounded
-/// traversal. The callback either transfers a tagged PI lock (true) or
-/// wakes a waiter after a successful OWNER_DIED exchange (false).
-pub fn walk_robust<M: Words>(
-    memory: &mut M,
-    head: u64,
-    tid: u32,
-    mut notify: impl FnMut(&mut M, u64, bool),
-) {
-    if head == 0 {
-        return;
-    }
-    let Ok(header) = memory.read::<24>(head) else {
-        return;
-    };
-    let first = u64::from_le_bytes(header[..8].try_into().unwrap());
-    let offset = i64::from_le_bytes(header[8..16].try_into().unwrap());
-    let pending = u64::from_le_bytes(header[16..].try_into().unwrap());
-    let mut release = |memory: &mut M, entry: u64| {
-        // PI lists use bit zero as a tag. Ordinary robust pthread mutexes
-        // use the same atomic word and shared-key wake as Linux do_exit.
-        let address = (entry & !1).wrapping_add_signed(offset);
-        if address & 3 != 0 {
-            return;
-        }
-        // A tagged PI owner must pass ownership to the queued waiter
-        // and publish OWNER_DIED in the same CAS. A plain wake cannot
-        // complete FUTEX_LOCK_PI or give its caller the mutex.
-        if entry & 1 != 0 {
-            notify(memory, address, true);
-            return;
-        }
-        let old = (|| -> Result<(u32, bool), M::Error> {
-            loop {
-                let word = u32::from_le_bytes(memory.read(address)?);
-                if word & 0x3fff_ffff != tid {
-                    return Ok((word, false));
-                }
-                let next = (word & 0x8000_0000) | 0x4000_0000;
-                let observed = memory.compare_exchange(address, word, next)?;
-                if observed == word {
-                    return Ok((word, true));
-                }
-            }
-        })();
-        if let Ok((word, true)) = old {
-            if word & 0x8000_0000 != 0 {
-                notify(memory, address, false);
-            }
-        }
-    };
-    let mut entry = first;
-    for _ in 0..2048 {
-        if entry & !1 == head || entry & !1 == 0 {
-            break;
-        }
-        let Ok(next) = memory.read::<8>(entry & !1) else {
-            break;
-        };
-        if entry & !1 != pending & !1 {
-            release(memory, entry);
-        }
-        entry = u64::from_le_bytes(next);
-    }
-    if pending & !1 != 0 {
-        release(memory, pending);
-    }
-}
+mod exit;
+pub use exit::Retirement;
 
 #[cfg(test)]
 mod tests;

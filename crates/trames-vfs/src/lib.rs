@@ -91,9 +91,13 @@ pub use disk_io::{DiskRead, DiskReadCache, DiskReadJob, DiskSync, DiskSyncJob};
 mod direct_io;
 mod native_images;
 pub use direct_io::{NativeEvent, NativeEvents};
+#[cfg(all(target_os = "none", feature = "kernel-link"))]
+mod cache_probe;
 mod file_access;
 mod file_accounting;
 mod file_cache;
+#[cfg(all(target_os = "none", feature = "kernel-link"))]
+pub use cache_probe::check_file_cache;
 mod file_data;
 use file_access::{DataAccess, DataResources};
 mod file_work;

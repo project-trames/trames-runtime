@@ -16,6 +16,7 @@ enum {
     nr_82 = 74, nr_267 = 306, // fsync, syncfs
     nr_46 = 77, nr_47 = 285, // ftruncate, fallocate
     nr_80 = 5, nr_84 = 277, nr_93 = 60, nr_101 = 35, // fstat, sync_file_range, exit, nanosleep
+    nr_99 = 273, // set_robust_list
     nr_94 = 231, nr_95 = 247, nr_97 = 272, nr_98 = 202, // exit_group, waitid, unshare, futex
     nr_102 = 36, nr_103 = 38, // getitimer, setitimer
     nr_107 = 222, nr_110 = 223, nr_111 = 226, // timer_create, timer_settime, timer_delete

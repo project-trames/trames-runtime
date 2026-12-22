@@ -22,11 +22,32 @@ type Backend = queue::Hosted<dyn Wake>;
 #[cfg(target_os = "none")]
 pub(super) struct Backend;
 #[cfg(target_os = "none")]
+pub(super) struct Blocked(Arc<dyn trames_shared::ResourceWait>);
+#[cfg(target_os = "none")]
+impl queue::Contention<trames_kernel::user_access::Failure<Arc<trames_memory::PageWait>>>
+    for Blocked
+{
+    fn suspend(self) -> trames_kernel::user_access::Failure<Arc<trames_memory::PageWait>> {
+        trames_kernel::user_access::Failure::Page(trames_memory::PageWait::resource(self.0))
+    }
+}
+#[cfg(target_os = "none")]
 impl queue::Platform for Backend {
+    type Blocked = Blocked;
+    fn enter<'a, T: 'a>(
+        lock: &'a Self::Mutex<T>,
+    ) -> Result<impl core::ops::DerefMut<Target = T> + 'a, Blocked> {
+        lock.lock_or_wait().map_err(Blocked)
+    }
+    fn cleanup<'a, T: 'a>(
+        lock: &'a Self::Mutex<T>,
+    ) -> Option<impl core::ops::DerefMut<Target = T> + 'a> {
+        lock.try_lock().ok()
+    }
     type Target = dyn Wake;
     // Bucket access may allocate or access user words. Only ticket key
     // and wake-target swaps qualify for the non-preemptible gate.
-    type Mutex<T> = trames_shared::sync::ControlMutex<T>;
+    type Mutex<T> = trames_shared::sync::Mutex<T>;
     type TicketLock<T> = trames_shared::queue::Gate<T>;
 }
 pub(super) type Ticket = queue::Ticket<Backend>;
@@ -51,9 +72,14 @@ struct Inner {
     table: Arc<Table<Backend>>,
     ready: Mutex<Ready>,
 }
+enum Retry {
+    Delivery(Arc<Ticket>),
+    #[cfg(target_os = "none")]
+    Exec(Key),
+}
 #[derive(Default)]
 struct Ready {
-    inbox: Inbox<Arc<Ticket>, ReadySource, Vec<trames_shared::IoSubscription>>,
+    inbox: Inbox<Arc<Ticket>, ReadySource, Vec<trames_shared::IoSubscription>, Retry>,
     #[cfg(all(test, trames_interpreter_conformance))]
     owner: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -197,11 +223,28 @@ impl Futexes {
     ) -> Result<Arc<Wait>, E> {
         self.0.table.wait_vector(keys, pid, target, compare)
     }
+    #[cfg(test)]
     pub fn wake(&self, key: Key, count: u32, bits: u32) -> u64 {
-        self.wake_local(key, count, bits).woken
+        self.publish(self.0.table.wake_local(key, count, bits).unwrap())
+            .woken
     }
-    pub fn wake_local(&self, key: Key, count: u32, bits: u32) -> Effect {
-        self.publish(self.0.table.wake_local(key, count, bits))
+
+    // An exec peer has already been replaced. Retain the resolved key on
+    // its original table, never a pointer to the old mm or a reused PID.
+    pub fn wake_exec(&self, key: Key) {
+        match self.0.table.wake_local(key, 1, u32::MAX) {
+            Ok(selection) => {
+                self.publish(selection);
+            }
+            #[cfg(target_os = "none")]
+            Err(Blocked(wait)) => {
+                let signal = trames_shared::IoSignal::new(0, self.ready_target());
+                let subscriptions = wait.subscribe(&signal);
+                self.defer(Retry::Exec(key), signal, subscriptions);
+            }
+            #[cfg(not(target_os = "none"))]
+            Err(never) => match never {},
+        }
     }
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
@@ -308,7 +351,16 @@ impl Futexes {
     fn take_for(&self, source: Option<&Arc<trames_shared::IoSignal>>) -> Vec<Arc<Ticket>> {
         let delivery = self.0.ready.lock().unwrap().inbox.take(source);
         // Receipt retirement can reenter the original resource.
-        delivery.map_or_else(Vec::new, |batch| batch.into_tickets())
+        delivery.map_or_else(Vec::new, |batch| {
+            batch.resume(|retry| match retry {
+                Retry::Delivery(ticket) => Some(ticket),
+                #[cfg(target_os = "none")]
+                Retry::Exec(key) => {
+                    self.wake_exec(key);
+                    None
+                }
+            })
+        })
     }
     pub fn ready_target(&self) -> Weak<dyn trames_shared::IoWake> {
         Arc::downgrade(&(self.0.clone() as Arc<dyn trames_shared::IoWake>))
@@ -316,6 +368,14 @@ impl Futexes {
     pub fn defer_ready(
         &self,
         ticket: Arc<Ticket>,
+        signal: Arc<trames_shared::IoSignal>,
+        subscriptions: Vec<trames_shared::IoSubscription>,
+    ) {
+        self.defer(Retry::Delivery(ticket), signal, subscriptions);
+    }
+    fn defer(
+        &self,
+        ticket: Retry,
         signal: Arc<trames_shared::IoSignal>,
         subscriptions: Vec<trames_shared::IoSubscription>,
     ) {
@@ -406,17 +466,22 @@ impl Authority {
     }
 }
 
+#[cfg(test)]
 impl Authority {
     pub fn robust_exit(&self, memory: &mut impl trames_memory::CpuMemory, head: u64, tid: u32) {
-        self.table.0.table.robust_exit(
-            &mut crate::futex_entry::View(memory),
-            head,
-            tid,
-            self.vm,
-            |selection| {
-                self.record(&self.table.publish(selection), false);
-            },
-        );
+        let table = self.table.kernel();
+        table
+            .retire(
+                &mut table.retirement(head),
+                &mut crate::futex_entry::View(memory),
+                tid,
+                self.vm,
+                |_| Ok(None),
+                |selection| {
+                    self.record(&self.table.publish(selection), false);
+                },
+            )
+            .unwrap_or_else(|_| panic!("unexpected wait on resident test memory"));
     }
 }
 

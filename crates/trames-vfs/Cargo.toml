@@ -8,6 +8,7 @@ license.workspace = true
 [features]
 guest-amd64 = []
 hostfs = []
+kernel-link = []
 
 [[example]]
 name = "vfs-hot-bench"

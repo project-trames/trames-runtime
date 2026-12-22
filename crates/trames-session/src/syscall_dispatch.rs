@@ -258,9 +258,9 @@ fn execute_user<C: Cpu>(
         if matches!(job.entry.import.as_deref(), Some(PendingEntry::Futex(_)))
             || trames_kernel::futex::entry::handles(crate::profile::number(cpu))
         {
-            if let (Some(snapshot), Some(epoch)) = (work.syscalls.as_ref(), epoch) {
-                // The normal resident entry stays on the stack. Only a real
-                // backing fault allocates a retained call, never a coordinator.
+            if let Some(snapshot) = work.syscalls.as_ref() {
+                // The normal resident entry stays on the stack. A bucket conflict
+                // or backing wait retains only the call and its wake source.
                 let mut call = job.entry.import.take().map_or_else(
                     || {
                         crate::futex_entry::Call::new(
@@ -273,50 +273,54 @@ fn execute_user<C: Cpu>(
                         _ => unreachable!("original entry"),
                     },
                 );
-                match call.run(
-                    &snapshot.futex.table,
-                    &mut *memory,
-                    (snapshot.futex.vm, work.pid, snapshot.task_ids.tid),
-                    snapshot.started,
-                    snapshot.direct.monotonic(),
-                    || Some(epoch.futex_target()),
-                ) {
-                    Ok(crate::futex_entry::Ready::Wait(wait)) => {
-                        syscalls += 1;
-                        match wait.finish_if_woken() {
-                            Ok(value) => {
-                                #[cfg(all(target_os = "none", feature = "handoff-probe"))]
-                                crate::handoff::Event::Inline.record();
-                                work.trace.finish(cpu, value);
-                                break 'entry None;
-                            }
-                            Err(wait) => {
-                                job.waiting = Some(wait);
-                                break 'entry Some(SliceOutcome::Yield { instructions: 0 });
+                // A caller outside an epoch may still complete a queue
+                // operation, but must never publish an orphan registration.
+                if epoch.is_some() || !call.is_wait() {
+                    match call.run(
+                        &snapshot.futex.table,
+                        &mut *memory,
+                        (snapshot.futex.vm, work.pid, snapshot.task_ids.tid),
+                        snapshot.started,
+                        snapshot.direct.monotonic(),
+                        || epoch.map(|epoch| epoch.futex_target()),
+                    ) {
+                        Ok(crate::futex_entry::Ready::Wait(wait)) => {
+                            syscalls += 1;
+                            match wait.finish_if_woken() {
+                                Ok(value) => {
+                                    #[cfg(all(target_os = "none", feature = "handoff-probe"))]
+                                    crate::handoff::Event::Inline.record();
+                                    work.trace.finish(cpu, value);
+                                    break 'entry None;
+                                }
+                                Err(wait) => {
+                                    job.waiting = Some(wait);
+                                    break 'entry Some(SliceOutcome::Yield { instructions: 0 });
+                                }
                             }
                         }
-                    }
-                    Ok(crate::futex_entry::Ready::Queue(effect)) => {
-                        snapshot.futex.record(&effect, call.requeues());
-                        work.trace.finish(cpu, call.result(&effect));
-                        syscalls += 1;
-                        break 'entry None;
-                    }
-                    Err(crate::futex_entry::Error::Errno(error)) => {
-                        #[cfg(all(target_os = "none", feature = "handoff-probe"))]
-                        if call.is_wait() && error.0 == 11 {
-                            crate::handoff::Event::Mismatch.record();
+                        Ok(crate::futex_entry::Ready::Queue(effect)) => {
+                            snapshot.futex.record(&effect, call.requeues());
+                            work.trace.finish(cpu, call.result(&effect));
+                            syscalls += 1;
+                            break 'entry None;
                         }
-                        work.trace.finish(cpu, 0u64.wrapping_sub(error.0 as u64));
-                        syscalls += 1;
-                        break 'entry None;
-                    }
-                    Err(crate::futex_entry::Error::Page(fault)) => {
-                        job.entry.import = Some(Box::new(PendingEntry::Futex(call)));
-                        job.entry.outcome = Some(result);
-                        job.waiting =
-                            Some(WaitState::page(crate::run_queue::PageWait::new(fault.wait)));
-                        break 'entry Some(SliceOutcome::Yield { instructions: 0 });
+                        Err(crate::futex_entry::Error::Errno(error)) => {
+                            #[cfg(all(target_os = "none", feature = "handoff-probe"))]
+                            if call.is_wait() && error.0 == 11 {
+                                crate::handoff::Event::Mismatch.record();
+                            }
+                            work.trace.finish(cpu, 0u64.wrapping_sub(error.0 as u64));
+                            syscalls += 1;
+                            break 'entry None;
+                        }
+                        Err(crate::futex_entry::Error::Pending(wait)) => {
+                            job.entry.import = Some(Box::new(PendingEntry::Futex(call)));
+                            job.entry.outcome = Some(result);
+                            job.waiting =
+                                Some(WaitState::page(crate::run_queue::PageWait::new(wait)));
+                            break 'entry Some(SliceOutcome::Yield { instructions: 0 });
+                        }
                     }
                 }
             }

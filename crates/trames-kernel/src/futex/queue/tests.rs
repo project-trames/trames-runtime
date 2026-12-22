@@ -8,6 +8,7 @@ use core::cell::RefCell;
 struct Local;
 impl Platform for Local {
     type Target = u32;
+    type Blocked = core::convert::Infallible;
     type TicketLock<T> = RefCell<T>;
     type Mutex<T> = RefCell<T>;
 }
@@ -21,9 +22,11 @@ fn empty_wake_does_not_acquire_bucket_after_every_removal_path() {
     let empty = |key| {
         let _held = table.queues[shard(key)].guard();
         // A second borrow of this RefCell would panic.
-        let effect = table.wake_regular(key, 1, 1).unwrap();
+        let effect = table
+            .wake_regular(key, 1, 1, core::convert::identity)
+            .unwrap();
         assert!(effect.tickets.is_empty());
-        assert!(table.wake_local(key, 1, 1).tickets.is_empty());
+        assert!(table.wake_local(key, 1, 1).unwrap().tickets.is_empty());
     };
     empty(A);
     assert!(table.wait_target(A, 1, 1, None, || Err(11)).is_err());
@@ -37,13 +40,20 @@ fn empty_wake_does_not_acquire_bucket_after_every_removal_path() {
     let moved = table.requeue(A, B, 0, 1, || Ok(()), |e| e).unwrap();
     assert_eq!(moved.moved, 1);
     empty(A);
-    assert_eq!(table.wake_regular(B, 1, 1).unwrap().tickets.len(), 1);
+    assert_eq!(
+        table
+            .wake_regular(B, 1, 1, core::convert::identity)
+            .unwrap()
+            .tickets
+            .len(),
+        1
+    );
     assert!(wait.woken());
     empty(B);
     let wait = table
         .wait_vector(&[A, B, C], 1, None, || Ok::<_, u32>(()))
         .unwrap();
-    assert_eq!(table.wake_local(C, 1, 1).tickets.len(), 1);
+    assert_eq!(table.wake_local(C, 1, 1).unwrap().tickets.len(), 1);
     assert_eq!(wait.value(), 2);
     drop(wait);
     empty(A);
@@ -68,7 +78,11 @@ fn concurrent_compare_and_wake_cannot_both_miss() {
             for _ in 0..2048 {
                 gate.wait();
                 word.store(1, Ordering::Relaxed);
-                drop(table.wake_regular(A, 1, 1).unwrap());
+                drop(
+                    table
+                        .wake_regular(A, 1, 1, core::convert::identity)
+                        .unwrap(),
+                );
                 gate.wait();
             }
         });
@@ -145,20 +159,38 @@ fn resume_preserves_a_winning_index_and_defers_only_bucket_cleanup() {
     let single = table
         .wait_target(A, 1, 1, None, || Ok::<_, u32>(()))
         .unwrap();
-    assert_eq!(table.wake_regular(A, 1, 1).unwrap().tickets.len(), 1);
+    assert_eq!(
+        table
+            .wake_regular(A, 1, 1, core::convert::identity)
+            .unwrap()
+            .tickets
+            .len(),
+        1
+    );
     assert_eq!(single.complete(Resume::Wake, |_| panic!()), 0);
     for winner in [false, true] {
         let wait = table
             .wait_vector(&[A, B], 3, None, || Ok::<_, u32>(()))
             .unwrap();
         if winner {
-            assert_eq!(table.wake_regular(B, 1, 1).unwrap().tickets.len(), 1);
+            assert_eq!(
+                table
+                    .wake_regular(B, 1, 1, core::convert::identity)
+                    .unwrap()
+                    .tickets
+                    .len(),
+                1
+            );
         }
         let mut retired = None;
         let value = wait.complete(Resume::Deadline, |wait| retired = Some(wait));
         assert_eq!(value, if winner { 1 } else { 0u64.wrapping_sub(110) });
         assert!(retired.is_some() && !table.is_empty());
-        assert!(table.wake_regular(A, 1, 1).unwrap().tickets.is_empty());
+        assert!(table
+            .wake_regular(A, 1, 1, core::convert::identity)
+            .unwrap()
+            .tickets
+            .is_empty());
         drop(retired);
         assert!(table.is_empty());
     }
@@ -176,7 +208,11 @@ fn waitv_routes_a_requeued_member_once_to_the_latest_target() {
     wait.ticket.bind(Arc::downgrade(&target));
     let moved = table.requeue(B, C, 0, 1, || Ok(()), |n| n).unwrap();
     assert_eq!(moved.moved, 1);
-    let Batch::One(winner) = table.wake_regular(C, 1, 1).unwrap().tickets else {
+    let Batch::One(winner) = table
+        .wake_regular(C, 1, 1, core::convert::identity)
+        .unwrap()
+        .tickets
+    else {
         panic!("one inline waitv winner")
     };
     let (ticket, destination) = winner.delivery().unwrap();
@@ -184,7 +220,11 @@ fn waitv_routes_a_requeued_member_once_to_the_latest_target() {
     assert!(Arc::ptr_eq(&target, &destination.unwrap()));
     assert_eq!(wait.value(), 1);
     assert!(!wait.timeout());
-    assert!(table.wake_regular(A, 3, 1).unwrap().tickets.is_empty());
+    assert!(table
+        .wake_regular(A, 3, 1, core::convert::identity)
+        .unwrap()
+        .tickets
+        .is_empty());
     drop(wait);
     assert!(table.is_empty());
 }
@@ -226,6 +266,9 @@ struct Word {
     delay_after_cancel: bool,
 }
 impl Words for Word {
+    fn retry(error: &u32) -> bool {
+        *error == 14 || *error == u32::MAX
+    }
     type Error = u32;
     fn error(n: u32) -> u32 {
         n
@@ -269,7 +312,9 @@ fn one_wake_skips_expired_and_masked_waiters_and_keeps_rejected_delivery() {
     let masked = add(2, 2);
     let first = add(3, 1);
     let last = add(4, 1);
-    let selection = table.wake_regular(A, 1, 1).unwrap();
+    let selection = table
+        .wake_regular(A, 1, 1, core::convert::identity)
+        .unwrap();
     assert!(matches!(selection.tickets, Batch::One(_)));
     let (effect, rejected) = selection.dispatch(
         |dest, ticket| {
@@ -283,9 +328,18 @@ fn one_wake_skips_expired_and_masked_waiters_and_keeps_rejected_delivery() {
     assert_eq!(rejected.len(), 1);
     assert!(Arc::ptr_eq(&rejected[0], &first.ticket));
     assert!(first.woken() && !masked.woken() && !last.woken());
-    let next = table.wake_regular(A, 1, 3).unwrap();
+    let next = table
+        .wake_regular(A, 1, 3, core::convert::identity)
+        .unwrap();
     assert_eq!(next.tickets[0].pid, 2);
-    assert_eq!(table.wake_regular(A, 1, 1).unwrap().tickets[0].pid, 4);
+    assert_eq!(
+        table
+            .wake_regular(A, 1, 1, core::convert::identity)
+            .unwrap()
+            .tickets[0]
+            .pid,
+        4
+    );
     drop(expired);
     assert!(table.is_empty());
 }
@@ -305,15 +359,32 @@ fn pi_hint_does_not_reject_an_unrelated_key_in_the_same_bucket() {
     let other = table
         .wait_target(C, 3, 1, None, || Ok::<_, u32>(()))
         .unwrap();
-    assert!(matches!(table.wake_regular(A, 1, 1), Err(22)));
-    assert_eq!(table.wake_regular(C, 1, 1).unwrap().tickets[0].pid, 3);
+    assert!(matches!(
+        table.wake_regular(A, 1, 1, core::convert::identity),
+        Err(22)
+    ));
+    assert_eq!(
+        table
+            .wake_regular(C, 1, 1, core::convert::identity)
+            .unwrap()
+            .tickets[0]
+            .pid,
+        3
+    );
     assert!(other.woken() && !pi.woken());
     assert!(pi.timeout());
     drop(pi);
     let first = table
         .wait_target(A, 4, 1, None, || Ok::<_, u32>(()))
         .unwrap();
-    assert_eq!(table.wake_regular(A, 1, 1).unwrap().tickets[0].pid, 4);
+    assert_eq!(
+        table
+            .wake_regular(A, 1, 1, core::convert::identity)
+            .unwrap()
+            .tickets[0]
+            .pid,
+        4
+    );
     assert!(first.woken() && table.is_empty());
 }
 
@@ -331,7 +402,10 @@ fn pi_faults_leave_no_bucket_and_timeout_retries_the_owner_transfer() {
     assert!(lock(&mut word, 1).unwrap().is_none());
     let two = lock(&mut word, 2).unwrap().unwrap();
     let three = lock(&mut word, 3).unwrap().unwrap();
-    assert!(matches!(table.wake_regular(A, 1, 1), Err(22)));
+    assert!(matches!(
+        table.wake_regular(A, 1, 1, core::convert::identity),
+        Err(22)
+    ));
     assert!(matches!(
         table.requeue(B, A, 1, 1, || panic!(), |n| n),
         Err(22)
@@ -360,10 +434,19 @@ fn exiting_pi_owner_wakes_after_unlock_and_preserves_owner_died() {
         .unwrap()
         .unwrap();
     let mut wakes = 0;
-    table.robust_exit(&mut word, 0, 1, A.1, |result| {
-        assert!(table.is_empty());
-        wakes += result.tickets.len();
-    });
+    table
+        .retire(
+            &mut table.retirement(0),
+            &mut word,
+            1,
+            A.1,
+            |_| Ok(None),
+            |result| {
+                assert!(table.is_empty());
+                wakes += result.tickets.len();
+            },
+        )
+        .unwrap();
     assert_eq!(wakes, 1);
     assert!(wait.woken());
     assert_eq!(word.value, 0xc000_0002);
@@ -380,7 +463,9 @@ fn same_target_broadcast_reuses_selection_and_allows_immediate_rebinding() {
                 .unwrap()
         })
         .collect();
-    let selected = table.wake_regular(A, 128, 1).unwrap();
+    let selected = table
+        .wake_regular(A, 128, 1, core::convert::identity)
+        .unwrap();
     let buffer = selected.tickets.as_ptr();
     let mut callbacks = 0;
     let (effect, unbound) = selected.dispatch(
@@ -429,22 +514,25 @@ fn dispatch_routes_by_identity_in_original_order_and_returns_unaccepted_tickets_
         .collect();
     drop(expired);
     let mut index = 0;
-    let (effect, unbound) = table.wake_regular(A, 100, 1).unwrap().dispatch(
-        |_, _| unreachable!(),
-        |target, tickets| {
-            assert!(core::ptr::eq(target, targets[index].as_ref()));
-            assert!(tickets
-                .iter()
-                .map(|t| t.pid)
-                .eq([index as u32, index as u32 + 32]));
-            index += 1;
-            if index == 3 {
-                alloc::vec![tickets[1].clone()]
-            } else {
-                Vec::new()
-            }
-        },
-    );
+    let (effect, unbound) = table
+        .wake_regular(A, 100, 1, core::convert::identity)
+        .unwrap()
+        .dispatch(
+            |_, _| unreachable!(),
+            |target, tickets| {
+                assert!(core::ptr::eq(target, targets[index].as_ref()));
+                assert!(tickets
+                    .iter()
+                    .map(|t| t.pid)
+                    .eq([index as u32, index as u32 + 32]));
+                index += 1;
+                if index == 3 {
+                    alloc::vec![tickets[1].clone()]
+                } else {
+                    Vec::new()
+                }
+            },
+        );
     assert_eq!(index, 32);
     assert!(unbound.iter().map(|t| t.pid).eq([64, 65, 34]));
     assert_eq!(effect.total(), 66);
@@ -461,11 +549,18 @@ fn invalid_amd64_wake_cannot_alias_a_private_waiter() {
         .unwrap();
     for bad in [0xab00_0000_0000_1000, (1u64 << 47) - 4096, u64::MAX - 3] {
         let result = resolve_key(1, bad, true, |_| panic!(), || 14u32)
-            .and_then(|key| table.wake_regular(key, 1, 1));
+            .and_then(|key| table.wake_regular(key, 1, 1, core::convert::identity));
         assert!(!wait.woken(), "aliased private wait at {bad:#x}");
         assert!(matches!(result, Err(14)));
     }
-    assert_eq!(table.wake_regular(A, 1, 1).unwrap().tickets.len(), 1);
+    assert_eq!(
+        table
+            .wake_regular(A, 1, 1, core::convert::identity)
+            .unwrap()
+            .tickets
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -510,7 +605,7 @@ fn futex2_reuses_only_accepted_input_and_resolves_live_keys_on_resume() {
             Ok(Some(self.key.get()))
         }
     }
-    let table: Arc<Table<Local>> = Arc::default();
+    let table: Arc<Table<Yielding>> = Arc::default();
     let memory = Input {
         step: Cell::new(0),
         record_reads: Cell::new(0),
@@ -529,12 +624,26 @@ fn futex2_reuses_only_accepted_input_and_resolves_live_keys_on_resume() {
     assert!(matches!(resume(), Err(Failure::Page(0x4000))));
     assert!(table.is_empty());
     memory.key.set(B);
+    let held = table.queues[shard(B)].guard();
+    assert!(matches!(resume(), Err(Failure::Page(BUSY))));
+    drop(held);
     let Ok(Ready::Wait(wait, Some(18))) = resume() else {
         panic!("missing timed wait")
     };
     assert_eq!(memory.record_reads.get(), 1);
-    assert!(table.wake_regular(A, 1, 1).unwrap().tickets.is_empty());
-    assert_eq!(table.wake_regular(B, 1, 1).unwrap().tickets.len(), 1);
+    assert!(table
+        .wake_regular(A, 1, 1, core::convert::identity)
+        .unwrap()
+        .tickets
+        .is_empty());
+    assert_eq!(
+        table
+            .wake_regular(B, 1, 1, core::convert::identity)
+            .unwrap()
+            .tickets
+            .len(),
+        1
+    );
     assert!(wait.woken());
 }
 
@@ -633,7 +742,7 @@ fn legacy_page_wait_retains_the_deadline_and_wake_op_commits_once() {
             Ok(self.value - 1)
         }
     }
-    let table: Arc<Table<Local>> = Arc::default();
+    let table: Arc<Table<Yielding>> = Arc::default();
     let mut memory = Memory::default();
     let mut call = Call::new(98, [A.2, 128, 0, 0x2ff8, 0, 0]);
     let mut run = || {
@@ -647,15 +756,25 @@ fn legacy_page_wait_retains_the_deadline_and_wake_op_commits_once() {
         })
     };
     assert!(matches!(run(), Err(Failure::Page(0x3000))));
+    let held = table.queues[shard(A)].guard();
+    assert!(matches!(run(), Err(Failure::Page(BUSY))));
+    drop(held);
     assert!(matches!(run(), Err(Failure::Page(0x1000))));
     assert!(table.is_empty());
     let Ok(Ready::Wait(wait, Some(9))) = run() else {
         panic!("deadline was lost")
     };
     let other = table
-        .wait_target(B, 2, 1, None, || Ok::<_, ()>(()))
+        .wait_target(B, 2, 1, None, || Ok::<_, u32>(()))
         .unwrap();
     let wake = Call::<()>::new(98, [A.2, 133, 0, 0, B.2, 0x10001000]);
+    let held = table.queues[shard(A).max(shard(B))].guard();
+    assert!(matches!(
+        wake.legacy_queue(&table, &mut memory, 1),
+        Err(Failure::Page(BUSY))
+    ));
+    assert_eq!(memory.updates, 0);
+    drop(held);
     assert!(matches!(
         wake.legacy_queue(&table, &mut memory, 1),
         Err(Failure::Page(0x1004))
@@ -784,7 +903,9 @@ fn returning_owner_and_remote_dispatch_partition_all_committed_wakes() {
     assert!(!normal.ticket.end_return());
     let selected = table.requeue(B, C, 0, 2, || Ok(()), |n| n).unwrap();
     assert_eq!(selected.moved, 2);
-    let selected = table.wake_regular(C, 2, 1).unwrap();
+    let selected = table
+        .wake_regular(C, 2, 1, core::convert::identity)
+        .unwrap();
     assert!(local.ticket.end_return());
     assert_eq!(local.interrupt(), Ok(1));
     assert!(!local.timeout());
@@ -827,7 +948,9 @@ fn a_selector_racing_the_final_return_has_exactly_one_delivery_owner() {
         workers.spawn(|| {
             for delivery in &mut dispatched {
                 gate.wait();
-                let selected = table.wake_regular(A, 1, 1).unwrap();
+                let selected = table
+                    .wake_regular(A, 1, 1, core::convert::identity)
+                    .unwrap();
                 let _ = selected.dispatch(
                     |_, _| {
                         *delivery = true;
@@ -879,7 +1002,10 @@ fn fifo_masks_and_cancellation_across_multiple_wake_batches() {
         (9, 3, &[5, 7, 9, 11]),
         (9, 3, &[]),
     ] {
-        let winners = table.wake_regular(A, limit, bits).unwrap().tickets;
+        let winners = table
+            .wake_regular(A, limit, bits, core::convert::identity)
+            .unwrap()
+            .tickets;
         assert!(winners.iter().map(|t| t.pid).eq(expected.iter().copied()));
     }
     assert!(table.is_empty());
@@ -903,16 +1029,264 @@ fn collision_mask_fifo_and_recycled_slot() {
     let old = register(A, 3, 3, Ok(3)).unwrap();
     let four = register(A, 4, 1, Ok(3)).unwrap();
     let (limit, bits) = wake_parameters([0, 138, 0, 0, 0, 1]).unwrap();
-    let first = table.wake_regular(A, limit, bits).unwrap();
+    let first = table
+        .wake_regular(A, limit, bits, core::convert::identity)
+        .unwrap();
     assert_eq!(first.tickets.len(), 1);
     assert!(old.woken());
     let new = register(A, 3, 2, Ok(3)).unwrap();
     old.cancel();
     two.cancel();
-    assert!(table.wake_regular(C, 4, 1).unwrap().tickets.is_empty());
-    let rest = table.wake_regular(A, 4, 3).unwrap();
+    assert!(table
+        .wake_regular(C, 4, 1, core::convert::identity)
+        .unwrap()
+        .tickets
+        .is_empty());
+    let rest = table
+        .wake_regular(A, 4, 3, core::convert::identity)
+        .unwrap();
     assert!(rest.tickets.iter().map(|t| t.pid).eq([1, 4, 3]));
     assert!(one.woken() && four.woken() && new.woken());
     assert!(table.is_empty());
     assert_eq!(wake_parameters([0, 10, 1, 0, 0, 0]), Err(22));
+}
+
+// The holder stays on this test thread. Any synchronous bucket acquisition
+// in the contended paths below would trip RefCell's second mutable borrow.
+struct Yielding;
+#[derive(Debug)]
+struct Conflict;
+const BUSY: u64 = u64::MAX;
+impl Contention<crate::user_access::Failure<u64>> for Conflict {
+    fn suspend(self) -> crate::user_access::Failure<u64> {
+        crate::user_access::Failure::Page(BUSY)
+    }
+}
+impl Contention<u32> for Conflict {
+    fn suspend(self) -> u32 {
+        u32::MAX
+    }
+}
+impl Platform for Yielding {
+    type Target = u32;
+    type Blocked = Conflict;
+    type Mutex<T> = RefCell<T>;
+    type TicketLock<T> = RefCell<T>;
+    fn enter<'a, T: 'a>(
+        lock: &'a Self::Mutex<T>,
+    ) -> Result<impl DerefMut<Target = T> + 'a, Conflict> {
+        lock.try_borrow_mut().map_err(|_| Conflict)
+    }
+    fn cleanup<'a, T: 'a>(lock: &'a Self::Mutex<T>) -> Option<impl DerefMut<Target = T> + 'a> {
+        lock.try_borrow_mut().ok()
+    }
+}
+
+#[test]
+fn busy_shard_releases_every_earlier_bucket_and_cancellation_needs_no_turn() {
+    let table: Arc<Table<Yielding>> = Arc::default();
+    let (low, high) = if shard(A) < shard(B) { (A, B) } else { (B, A) };
+    let wait = table
+        .wait_vector(&[low, high, high], 1, None, || Ok::<_, u32>(()))
+        .unwrap();
+    let survivor = table
+        .wait_target(high, 2, 1, None, || Ok::<_, u32>(()))
+        .unwrap();
+    let held = table.queues[shard(high)].guard();
+    assert!(matches!(
+        table.wait_vector(&[high, low, low], 3, None, || -> Result<(), u32> {
+            panic!()
+        }),
+        Err(u32::MAX)
+    ));
+    for (from, to) in [(low, high), (high, low), (high, high)] {
+        assert!(matches!(
+            table.requeue(from, to, 1, 1, || panic!(), core::convert::identity),
+            Err(u32::MAX)
+        ));
+    }
+    assert!(matches!(
+        table.wake_regular(high, 1, 1, core::convert::identity),
+        Err(u32::MAX)
+    ));
+    assert!(table.wake_local(high, 1, 1).is_err());
+    assert!(wait.timeout());
+    drop(wait);
+    assert!(!table.queues[shard(low)].may_have_waiters());
+    assert!(!survivor.woken());
+    drop(held);
+    assert_eq!(table.queues[shard(high)].guard()[&high].len(), 1);
+    assert_eq!(table.wake_local(high, 1, 1).unwrap().tickets[0].pid, 2);
+    assert!(survivor.woken() && table.is_empty());
+}
+
+#[test]
+fn pending_pi_admission_and_exit_do_not_lose_transfer_or_replay_clear_tid() {
+    let table: Arc<Table<Yielding>> = Arc::default();
+    let mut word = Word {
+        value: 1,
+        ..Default::default()
+    };
+    let held = table.queues[shard(A)].guard();
+    assert!(matches!(
+        table.pi_lock(A, &mut word, A.2, 2, 2, None, false),
+        Err(u32::MAX)
+    ));
+    assert!(matches!(
+        table.pi_unlock(A, &mut word, A.2, 1, &mut Handoff::default()),
+        Err(u32::MAX)
+    ));
+    assert_eq!(word.value, 1);
+    drop(held);
+    let pi = table
+        .pi_lock(A, &mut word, A.2, 2, 2, None, false)
+        .unwrap()
+        .unwrap();
+    let held = table.queues[shard(A)].guard();
+    let mut state = table.retirement(0);
+    assert_eq!(
+        table.retire(&mut state, &mut word, 1, A.1, |_| panic!(), |_| panic!()),
+        Err(u32::MAX)
+    );
+    assert!(!pi.woken());
+    drop(held);
+    table
+        .retire(
+            &mut state,
+            &mut word,
+            1,
+            A.1,
+            |_| Ok(None),
+            |_| assert!(table.is_empty()),
+        )
+        .unwrap();
+    assert!(pi.woken());
+    assert_eq!(word.value, 0xc0000002);
+
+    let join = table
+        .wait_target(A, 3, 1, None, || Ok::<_, u32>(()))
+        .unwrap();
+    let mut state = table.retirement(0);
+    let mut held = None;
+    assert_eq!(
+        table.retire(
+            &mut state,
+            &mut word,
+            1,
+            A.1,
+            |memory| {
+                memory.value = 0;
+                held = Some(table.queues[shard(A)].guard());
+                Ok(Some(A.2))
+            },
+            |_| panic!()
+        ),
+        Err(u32::MAX)
+    );
+    assert!(!join.woken());
+    drop(held);
+    word.value = 42;
+    table
+        .retire(
+            &mut state,
+            &mut word,
+            1,
+            A.1,
+            |_| panic!(),
+            |result| assert_eq!(result.tickets.len(), 1),
+        )
+        .unwrap();
+    assert!(join.woken() && table.is_empty());
+    assert_eq!(word.value, 42);
+}
+
+#[test]
+fn owner_death_after_cancelled_pi_cas_resumes_the_exact_word() {
+    let table: Arc<Table<Local>> = Arc::default();
+    let mut word = Word {
+        value: 1,
+        delay_after_cancel: true,
+        ..Default::default()
+    };
+    let two = table
+        .pi_lock(A, &mut word, A.2, 2, 2, None, false)
+        .unwrap()
+        .unwrap();
+    let three = table
+        .pi_lock(A, &mut word, A.2, 3, 3, None, false)
+        .unwrap()
+        .unwrap();
+    word.cancel_during_transfer = Some(two.clone());
+    let mut state = table.retirement(0);
+    assert_eq!(
+        table.retire(&mut state, &mut word, 1, A.1, |_| panic!(), |_| panic!()),
+        Err(14)
+    );
+    assert_eq!(word.value, 0xc0000002);
+    assert!(!three.woken());
+    word.fault = false;
+    table
+        .retire(
+            &mut state,
+            &mut word,
+            1,
+            A.1,
+            |_| Ok(None),
+            |r| assert_eq!(r.tickets[0].pid, 3),
+        )
+        .unwrap();
+    assert_eq!(word.value, 0xc0000003);
+    assert!(three.woken() && table.is_empty());
+}
+
+#[test]
+fn cancellation_racing_requeue_and_unlock_reclaims_the_last_member() {
+    extern crate std;
+    use std::sync::{Barrier, Mutex};
+    struct Shared;
+    impl Platform for Shared {
+        type Target = u32;
+        type Blocked = Conflict;
+        type Mutex<T> = Mutex<T>;
+        type TicketLock<T> = Mutex<T>;
+        fn enter<'a, T: 'a>(
+            lock: &'a Self::Mutex<T>,
+        ) -> Result<impl DerefMut<Target = T> + 'a, Conflict> {
+            lock.try_lock().map_err(|_| Conflict)
+        }
+        fn cleanup<'a, T: 'a>(lock: &'a Self::Mutex<T>) -> Option<impl DerefMut<Target = T> + 'a> {
+            lock.try_lock().ok()
+        }
+    }
+    let table: Arc<Table<Shared>> = Arc::default();
+    let barrier = Barrier::new(2);
+    let (send, recv) = std::sync::mpsc::channel::<Arc<Wait<Shared>>>();
+    std::thread::scope(|s| {
+        let start = &barrier;
+        s.spawn(move || {
+            for wait in recv {
+                start.wait();
+                wait.cancel();
+                drop(wait);
+                start.wait();
+            }
+        });
+        for i in 0..512 {
+            let (from, to) = if i & 1 == 0 { (A, B) } else { (B, A) };
+            let wait = table
+                .wait_vector(&[from, from, C], 1, None, || Ok::<_, u32>(()))
+                .unwrap();
+            send.send(wait.clone()).unwrap();
+            barrier.wait();
+            let moved = table.requeue(from, to, 0, 2, || Ok(()), core::convert::identity);
+            assert!(moved.is_ok() || matches!(moved, Err(u32::MAX)));
+            barrier.wait();
+            // Keep the original Wait alive until after checking reclamation.
+            // A final Drop cannot repair a missed cleanup in this assertion.
+            assert_eq!(wait.ticket.state(), State::Cancelled);
+            assert!(table.is_empty());
+            assert!(table.queues.iter().all(|bucket| !bucket.may_have_waiters()));
+        }
+        drop(send);
+    });
 }

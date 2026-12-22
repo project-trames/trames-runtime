@@ -14,26 +14,55 @@ pub(super) struct Exit {
     pub status: i32,
     pub groups: Vec<Arc<trames_kernel::task_control::Group>>,
 }
-// Exit owns these addresses exclusively after try_exit. A permanent user
-// fault is best effort, but a transient page loan is not a failed user
-// store: waking now could let join repark forever on the old value.
-pub(super) fn clear_tid(
-    addresses: &trames_execution::ThreadAddresses,
+// try_exit transfers exclusive ownership to this worker, then to the
+// original task's retirement job. Store no memory view across a suspension.
+pub(super) fn exit_futexes(
+    task: &trames_kernel::signal::IoTask,
     futex: &crate::futex::Authority,
     memory: &mut impl CpuMemory,
 ) -> Option<Arc<trames_memory::PageWait>> {
-    let address = addresses.clear_tid();
-    if address == 0 {
-        return None;
+    use trames_kernel::user_access::Failure;
+    let addresses = task.thread_addresses()?;
+    let table = futex.table.kernel();
+    let mut state = match task.futex_exit.take() {
+        Some(pending) if !pending.1.ready() => {
+            let wait = pending.1.clone();
+            drop(task.futex_exit.replace(Some(pending)));
+            return Some(wait);
+        }
+        Some(pending) => pending.0,
+        None => table.retirement(addresses.take_robust()),
+    };
+    let result = table.retire(
+        &mut state,
+        &mut crate::futex_entry::View(memory),
+        task.local_tid(),
+        futex.vm,
+        |view| {
+            let address = addresses.clear_tid();
+            if address == 0 {
+                return Ok(None);
+            }
+            if let Err(trames_memory::MemoryError::Pending(fault)) = view.0.write(address, &[0; 4])
+            {
+                return Err(Failure::Page(fault.wait));
+            }
+            addresses.set_clear_tid(0);
+            Ok(Some(address))
+        },
+        |selection| futex.record(&futex.table.publish(selection), false),
+    );
+    match result {
+        Ok(()) => None,
+        Err(Failure::Page(wait)) => {
+            let prior = task
+                .futex_exit
+                .replace(Some(Box::new((state, wait.clone()))));
+            debug_assert!(prior.is_none());
+            Some(wait)
+        }
+        Err(Failure::Error(_)) => unreachable!("exit consumes permanent word faults"),
     }
-    if let Err(trames_memory::MemoryError::Pending(fault)) = memory.write(address, &[0; 4]) {
-        return Some(fault.wait);
-    }
-    addresses.set_clear_tid(0);
-    if let Ok(key) = futex_key(memory, futex.vm, address, false) {
-        futex.record(&futex.table.wake_local(key, 1, u32::MAX), false);
-    }
-    None
 }
 
 /// Actual shared resources, used by worker exit and quiescent cold peers.
@@ -64,13 +93,8 @@ impl ExitResources<'_> {
         if let Some(task) = self.task.cgroup() {
             task.exit();
         }
-        if let Some(addresses) = self.task.thread_addresses() {
-            self.futex
-                .robust_exit(memory, addresses.take_robust(), self.task.local_tid());
-            // A contended word remains on the original task. The existing
-            // retirement queue resumes just that store before releasing mm.
-            let _ = clear_tid(addresses, self.futex, memory);
-        }
+        // The retirement job owns any continuation after this turn.
+        let _ = exit_futexes(self.task, self.futex, memory);
         self.session_keys.retire();
         self.files.retire(self.task.tgid());
         if let Some(context) = self.context {
@@ -1223,9 +1247,10 @@ impl Snapshot {
                 memory,
                 core::array::from_fn(|i| crate::profile::argument(cpu, i)),
             ),
+            // Synchronous snapshot tests have no Job or epoch. Production
+            // dispatch always carries pending queue operations on the Job.
+            #[cfg(all(test, trames_interpreter_conformance))]
             number if trames_kernel::futex::entry::handles(number) => {
-                // A resident caller without an execution epoch can only
-                // complete queue operations. Never register an orphan wait.
                 let mut call =
                     crate::futex_entry::Call::new(number, crate::profile::arguments(cpu));
                 if call.is_wait() {

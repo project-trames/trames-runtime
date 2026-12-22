@@ -636,12 +636,9 @@ impl<C: Cpu> Lifecycle<C> {
             }
             work.retired = true;
         }
-        // The worker may have lost byte admission to another exiting
-        // thread on the same cache line. Resume before mapping cleanup
-        // without repeating robust-list, descriptor or family retirement.
-        // Only the original addresses and a subscription survive a wait.
-        if p.linux.clear_tid_address() != 0 {
-            // A deferred store needs the same mm custody as cold retirement.
+        // Resume the original exit before releasing mm. A completed store
+        // can still owe a key lookup or notification after clear_tid is zero.
+        if p.signals.io.futex_exit.with(|progress| progress.is_some()) {
             let id = p.memory.coordinator_ownership().0;
             if !owned.contains(&id) && epoch.contains_memory(id) {
                 return Ok(Some(Wait::Memory(id)));
@@ -658,7 +655,7 @@ impl<C: Cpu> Lifecycle<C> {
             C::bind_access(&mut view);
             let futex = crate::futex::Authority::new(self.futexes.clone(), p.vm_id);
             let wait = crate::profile::user(&mut view, |memory| {
-                crate::worker_syscalls::clear_tid(p.linux.thread_addresses(), &futex, memory)
+                crate::worker_syscalls::exit_futexes(&p.signals.io, &futex, memory)
             });
             if let Some(wait) = wait {
                 drop(view);

@@ -158,6 +158,9 @@ pub struct IoTask {
     process: trames_shared::Published<Arc<Inbox>>,
     lifecycle: trames_shared::Published<Arc<crate::task_control::Group>>,
     cgroup: trames_shared::Published<trames_vfs::CgroupTask>,
+    // Only the winner of try_exit and then its retirement job can advance
+    // this cursor. Allocate on a real conflict, never on ordinary entry.
+    pub futex_exit: trames_shared::state::Slot<Option<alloc::boxed::Box<FutexExit>>>,
     thread_addresses: trames_shared::Published<Arc<trames_execution::ThreadAddresses>>,
     pub rseq: crate::rseq::Rseq,
     parentage: trames_shared::Published<Arc<crate::task_parent::Parentage>>,
@@ -183,6 +186,13 @@ enum ThreadWait {
     Open(Arc<crate::children::Child>),
     Retired,
 }
+// Keep the original provider request alive through worker-to-retirement
+// handoff. A mapping demand can have only weak references in its provider.
+type FutexExit = (
+    crate::futex::queue::Retirement,
+    Arc<trames_memory::PageWait>,
+);
+
 impl Default for IoTask {
     fn default() -> Self {
         Self {
@@ -207,6 +217,7 @@ impl Default for IoTask {
             process: Default::default(),
             lifecycle: Default::default(),
             cgroup: Default::default(),
+            futex_exit: Default::default(),
             thread_addresses: Default::default(),
             rseq: Default::default(),
             parentage: Default::default(),

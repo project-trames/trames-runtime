@@ -22,26 +22,40 @@ struct Retry<T, S, H> {
 
 /// Drop subscriptions and their notification targets outside the delivery lock.
 #[must_use]
-pub struct Delivery<T, S, H> {
+pub struct Delivery<T, S, H, R = T> {
     direct: Vec<T>,
-    retries: Vec<Retry<T, S, H>>,
+    retries: Vec<Retry<R, S, H>>,
 }
 impl<T, S, H> Delivery<T, S, H> {
-    pub fn into_tickets(mut self) -> Vec<T> {
-        self.direct
-            .extend(self.retries.into_iter().map(|r| r.ticket));
+    pub fn into_tickets(self) -> Vec<T> {
+        self.resume(Some)
+    }
+}
+impl<T, S, H, R> Delivery<T, S, H, R> {
+    /// A deferred notification may still need bucket selection. Unsubscribe
+    /// before retrying and never run a callback under the inbox lock.
+    pub fn resume(mut self, mut retry: impl FnMut(R) -> Option<T>) -> Vec<T> {
+        self.direct.extend(self.retries.into_iter().filter_map(|r| {
+            let Retry {
+                ticket,
+                _hold,
+                _signal,
+            } = r;
+            drop((_hold, _signal));
+            retry(ticket)
+        }));
         self.direct
     }
 }
 
 type Index<T, S, H> = BTreeMap<usize, Batch<Retry<T, S, H>>>;
-pub struct Inbox<T, D: Driver, H> {
+pub struct Inbox<T, D: Driver, H, R = T> {
     driver: Option<D>,
-    waiting: Index<T, D::Signal, H>,
+    waiting: Index<R, D::Signal, H>,
     direct: Vec<T>,
-    retries: Vec<Retry<T, D::Signal, H>>,
+    retries: Vec<Retry<R, D::Signal, H>>,
 }
-impl<T, D: Driver, H> Default for Inbox<T, D, H> {
+impl<T, D: Driver, H, R> Default for Inbox<T, D, H, R> {
     fn default() -> Self {
         Self {
             driver: None,
@@ -51,7 +65,7 @@ impl<T, D: Driver, H> Default for Inbox<T, D, H> {
         }
     }
 }
-impl<T, D: Driver, H> Inbox<T, D, H> {
+impl<T, D: Driver, H, R> Inbox<T, D, H, R> {
     pub fn active(&self) -> Option<Arc<D::Signal>> {
         self.driver.as_ref().and_then(Driver::active)
     }
@@ -84,7 +98,7 @@ impl<T, D: Driver, H> Inbox<T, D, H> {
     /// discovers the ticket already admitted. Never recheck unrelated latches.
     pub fn defer(
         &mut self,
-        ticket: T,
+        ticket: R,
         signal: Arc<D::Signal>,
         hold: H,
         fired: impl FnOnce(&D::Signal) -> bool,
@@ -112,7 +126,10 @@ impl<T, D: Driver, H> Inbox<T, D, H> {
     }
 
     /// None requests the original owner path when no active driver exists.
-    pub fn take(&mut self, source: Option<&Arc<D::Signal>>) -> Option<Delivery<T, D::Signal, H>> {
+    pub fn take(
+        &mut self,
+        source: Option<&Arc<D::Signal>>,
+    ) -> Option<Delivery<T, D::Signal, H, R>> {
         match (source, self.active()) {
             (Some(requested), Some(current)) if Arc::ptr_eq(requested, &current) => {}
             (None, None) => {}

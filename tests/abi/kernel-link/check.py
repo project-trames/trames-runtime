@@ -137,7 +137,8 @@ def check_native_mm(args, folder):
 
 
 def build(target, features):
-    args, directory = kernel_inputs(target, features, full=True)
+    args, directory = kernel_inputs(
+        target, [*features, '-p', 'trames-vfs', '--features', 'trames-vfs/kernel-link'], full=True)
     image = directory / 'trames-kernel-link'
     source = Path(__file__).parent / 'src' / 'main.rs'
     # This one-shot test has no runtime provider or host syscall. Inject an

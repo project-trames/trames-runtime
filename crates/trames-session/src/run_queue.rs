@@ -4652,7 +4652,10 @@ mod tests {
             let claim = epoch.prepare_return(&mut running, Return::Wait);
             let mut q = epoch.return_task(running, Return::Wait, claim, &mut exits, &mut candidate);
             assert!(Arc::ptr_eq(&candidate.unwrap(), &ticket));
-            let delayed = table.kernel().wake_regular(key, 1, 1).unwrap();
+            let delayed = table
+                .kernel()
+                .wake_regular(key, 1, 1, core::convert::identity)
+                .unwrap();
             running = epoch.select_return(&mut q, 0, &ticket, &mut exits).unwrap();
             assert_eq!(core::ptr::from_ref(&*running), ptr);
             assert!(running.waiting.is_none());
@@ -4702,7 +4705,10 @@ mod tests {
                     deadline: None,
                 }),
             );
-            let delayed = table.kernel().wake_regular(key, 1, 1).unwrap();
+            let delayed = table
+                .kernel()
+                .wake_regular(key, 1, 1, core::convert::identity)
+                .unwrap();
             let mut exits = ExitRequests::default();
             let mut q = epoch.queues.lock();
             assert!(epoch
@@ -4822,7 +4828,10 @@ mod tests {
             };
             let pending = first.finish_if_woken().expect_err("not selected");
             let index = usize::from(vector);
-            let delivery = table.kernel().wake_regular(keys[index], 1, 1).unwrap();
+            let delivery = table
+                .kernel()
+                .wake_regular(keys[index], 1, 1, core::convert::identity)
+                .unwrap();
             // No scheduler callback yet. Even an expired deadline cannot
             // replace this winner. The running CPU has no reason to yield.
             assert_eq!(pending.finish_if_woken().ok(), Some(index as u64));

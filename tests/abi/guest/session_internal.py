@@ -21,7 +21,7 @@ from session_writes import verify_monitor_returns
 
 
 def programs(directory, amd64, *, short_timeout=False):
-    names = ('session_entropy', 'session_rights', 'session_returns', 'session_uaccess')
+    names = ('session_entropy', 'session_rights', 'session_returns', 'session_uaccess', 'session_futex')
     for probe in build_probes(directory, amd64, names):
         yield probe.name.removeprefix('session_'), probe.read_bytes(), 0
     threads = bytearray(payload(directory, amd64, threads=True).read_bytes())

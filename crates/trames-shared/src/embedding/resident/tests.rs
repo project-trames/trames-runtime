@@ -524,3 +524,66 @@ fn idle_signal_reuses_delivered_generations_and_isolates_late_timer_races() {
         })
         .unwrap();
 }
+
+#[test]
+fn task_mutex_returns_the_lane_before_unlock_and_resumes_after_release() {
+    let (armed, sleeping) = mpsc::channel();
+    let board = board(Arc::new(Events {
+        armed: Some(armed),
+        ..Default::default()
+    }));
+    let state = Arc::new(crate::sync::Mutex::new(0usize));
+    let (park, parked) = mpsc::channel();
+    let (later, ran) = mpsc::channel();
+    let (completed, done) = mpsc::channel();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            INDEX.with(|c| c.set(72));
+            board.serve().unwrap();
+        });
+        let limit = Duration::from_secs(5);
+        sleeping.recv_timeout(limit).unwrap();
+        board
+            .boot(|| {
+                let mut owner = state.lock().unwrap();
+                let sender = executors().unwrap();
+                let remote = state.clone();
+                sender
+                    .dispatch(
+                        72,
+                        Box::new(move || {
+                            let release = remote.lock_or_wait().err().unwrap();
+                            let mut waiting = EmbeddingWait::new().unwrap();
+                            waiting.retain(release.subscribe(waiting.signal()));
+                            park.send((waiting, release)).unwrap();
+                        }),
+                    )
+                    .unwrap();
+                let (waiting, release) = parked.recv_timeout(limit).unwrap();
+                sender
+                    .dispatch(
+                        72,
+                        Box::new(move || later.send(INDEX.with(Cell::get)).unwrap()),
+                    )
+                    .unwrap();
+                assert_eq!(ran.recv_timeout(limit).unwrap(), 72);
+                assert!(!release.ready() && !waiting.signal().ready());
+                *owner = 41;
+                drop(owner);
+                let remote = state.clone();
+                sender
+                    .dispatch(
+                        72,
+                        Box::new(move || {
+                            assert!(release.ready() && waiting.signal().ready());
+                            let mut value = remote.lock_or_wait().unwrap();
+                            *value += 1;
+                            completed.send(*value).unwrap();
+                        }),
+                    )
+                    .unwrap();
+                assert_eq!(done.recv_timeout(limit).unwrap(), 42);
+            })
+            .unwrap();
+    });
+}

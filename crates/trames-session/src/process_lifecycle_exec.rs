@@ -294,7 +294,7 @@ impl<C: Cpu> Lifecycle<C> {
                         if let Ok(key) =
                             crate::worker_syscalls::futex_key(&t.memory, t.vm_id, address, false)
                         {
-                            self.futexes.wake(key, 1, u32::MAX);
+                            self.futexes.wake_exec(key);
                         }
                     }
                     t.linux.vfs.release_descriptors();

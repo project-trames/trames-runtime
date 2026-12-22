@@ -20,8 +20,6 @@ mod bytes;
 #[path = "../../../../crates/trames-memory/src/parallel/mapping/domain.rs"]
 mod domain;
 mod epoll;
-#[path = "../../../../crates/trames-vfs/src/file_cache.rs"]
-mod file_cache;
 #[path = "../../../../crates/trames-vfs/src/fs_context/registry.rs"]
 mod fs_registry;
 #[path = "../../../../crates/trames-vfs/src/sysv_ipc/directory.rs"]
@@ -172,7 +170,7 @@ pub extern "C" fn kernel_probe() -> u32 {
     arena::isolated(fs_registry);
     arena::isolated(overlay_copies);
     arena::isolated(pty_registry);
-    arena::isolated(cache::file);
+    arena::isolated(trames_vfs::check_file_cache);
     arena::isolated(cache::shmem);
     arena::isolated(epoll::admission);
     arena::isolated(identity::publication);
@@ -1284,6 +1282,7 @@ fn tls() -> Result<(), u32> {
 
 impl trames_kernel::futex::queue::Platform for BootCpu {
     type Target = u32;
+    type Blocked = core::convert::Infallible;
     type TicketLock<T> = <Local as trames_kernel::sync::ShortLocks>::Gate<T>;
     type Mutex<T> = Gate<T>;
 }
@@ -1489,7 +1488,7 @@ fn futex_delivery() -> Result<(), u32> {
             })?,
         );
     }
-    let selected = table.wake_regular(key, 16, 1)?;
+    let selected = table.wake_regular(key, 16, 1, core::convert::identity)?;
     let before = arena::remaining();
     let mut calls = 0;
     let (effect, unbound) = selected.dispatch(
@@ -1522,7 +1521,7 @@ fn futex_delivery() -> Result<(), u32> {
         Ok::<_, u32>(())
     })?;
     let (_, rejected) = table
-        .wake_regular(key, 1, 1)?
+        .wake_regular(key, 1, 1, core::convert::identity)?
         .dispatch(|_, _| false, |_, _| unreachable!());
     let mut inbox = Inbox::default();
     inbox.bind(Route(target.clone()));
@@ -1678,8 +1677,8 @@ fn futex_delivery() -> Result<(), u32> {
         fn fence(&mut self, order: core::sync::atomic::Ordering) {
             core::sync::atomic::fence(order);
         }
-        fn key(&self, _: u64, _: u64) -> Result<(u64, u64, u64), u32> {
-            Err(14)
+        fn key(&self, _: u64, _: u64) -> Result<(u64, u64, u64), Self::Error> {
+            Err(Failure::Error(14))
         }
     }
     use core::time::Duration;

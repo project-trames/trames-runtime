@@ -190,7 +190,10 @@ fn directed_wait_selection_and_late_delivery_do_not_acquire_control() {
                 .unwrap()
         };
         let wait = register();
-        let delayed = table.kernel().wake_regular(key, 1, 1).unwrap();
+        let delayed = table
+            .kernel()
+            .wake_regular(key, 1, 1, core::convert::identity)
+            .unwrap();
         a.waiting = Some(WaitState::Futex {
             wait,
             deadline: None,

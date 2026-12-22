@@ -312,6 +312,11 @@ impl<T> Mutex<T> {
     pub fn lock(&self) -> LockResult<MutexGuard<'_, T>> {
         self.0.write()
     }
+    /// Acquire for one task transaction. Only the release event can outlive
+    /// this attempt. A failed attempt never idles the current executor.
+    pub fn lock_or_wait(&self) -> Result<MutexGuard<'_, T>, Arc<dyn crate::ResourceWait>> {
+        self.0.write_or_wait()
+    }
     pub fn lock_on(&self, signal: &Arc<IoSignal>) -> Result<MutexGuard<'_, T>, IoSubscription> {
         self.0.write_on(signal)
     }

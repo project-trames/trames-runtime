@@ -4,7 +4,7 @@
 use super::{compare, key, Access, Call, Ready};
 use crate::{
     futex::{
-        queue::{Key, Platform, Table, Words},
+        queue::{Contention, Key, Platform, Table, Words},
         Timeout, WaitRequest,
     },
     user_access::Failure,
@@ -61,7 +61,10 @@ impl<D> Call<D> {
         (vm, pid, tid): (u64, u32, u32),
         target: Option<Weak<P::Target>>,
         deadline: impl FnOnce(Duration) -> Result<D, u32>,
-    ) -> Result<Ready<P, D>, Failure<M::Fault>> {
+    ) -> Result<Ready<P, D>, Failure<M::Fault>>
+    where
+        P::Blocked: Contention<Failure<M::Fault>>,
+    {
         let a = self.args;
         let key = parameters(memory, vm, a)?;
         match a[1] & 127 {
@@ -91,7 +94,10 @@ impl<D> Call<D> {
         (vm, pid): (u64, u32),
         target: Option<Weak<P::Target>>,
         deadline: impl FnOnce(Timeout) -> Result<D, u32>,
-    ) -> Result<Ready<P, D>, Failure<M::Fault>> {
+    ) -> Result<Ready<P, D>, Failure<M::Fault>>
+    where
+        P::Blocked: Contention<Failure<M::Fault>>,
+    {
         let mut a = self.args;
         let first = parameters(memory, vm, a)?;
         // The first completed timeout sets the deadline, even if comparison
@@ -126,13 +132,16 @@ impl<D> Call<D> {
         table: &Table<P>,
         memory: &mut M,
         vm: u64,
-    ) -> Result<Ready<P, D>, Failure<M::Fault>> {
+    ) -> Result<Ready<P, D>, Failure<M::Fault>>
+    where
+        P::Blocked: Contention<Failure<M::Fault>>,
+    {
         let a = self.args;
         let first = parameters(memory, vm, a)?;
         let selected = match a[1] & 127 {
             1 | 10 => {
                 let (count, bits) = wake_parameters(a).map_err(Error)?;
-                table.wake_regular(first, count, bits).map_err(Error)?
+                table.wake_regular(first, count, bits, Error)?
             }
             op @ (3 | 4) => {
                 if a[4] & 3 != 0 || a[2] > i32::MAX as u64 || a[3] > i32::MAX as u64 {
