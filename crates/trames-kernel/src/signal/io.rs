@@ -156,6 +156,7 @@ pub struct IoTask {
     pub scheduling: crate::scheduling::Attributes,
     pub inbox: Inbox,
     process: trames_shared::Published<Arc<Inbox>>,
+    pub(crate) execution: crate::task_control::Execution,
     lifecycle: trames_shared::Published<Arc<crate::task_control::Group>>,
     cgroup: trames_shared::Published<trames_vfs::CgroupTask>,
     // Only the winner of try_exit and then its retirement job can advance
@@ -215,6 +216,7 @@ impl Default for IoTask {
             scheduling: Default::default(),
             inbox: Default::default(),
             process: Default::default(),
+            execution: Default::default(),
             lifecycle: Default::default(),
             cgroup: Default::default(),
             futex_exit: Default::default(),

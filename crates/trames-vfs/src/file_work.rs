@@ -7,8 +7,15 @@ use trames_kernel_files::io::{self as file_io_policy, Transfer};
 mod context;
 use context::Context;
 mod open;
+#[cfg(any(target_os = "none", test))]
+mod stat;
+enum Continuation {
+    Open(ResourceOpen),
+    #[cfg(any(target_os = "none", test))]
+    Stat(stat_ops::Attributes, Option<StatMount>),
+}
 mod read;
-pub(super) use open::Request as ResourceOpen;
+pub(super) use open::{Pending as PendingOpen, Phase as OpenPhase, Request as ResourceOpen};
 mod memory_control;
 mod resize;
 mod write;
@@ -541,7 +548,7 @@ pub struct FileWork {
     active: Option<FileActive>,
     input_active: Option<FileActive>,
     open: Option<Box<PreparedOpen>>,
-    resource_open: Option<Box<ResourceOpen>>,
+    continuation: Option<Box<Continuation>>,
     path_retry: Option<Box<PathRevalidation>>,
     sync_targets: Option<Vec<storage::FilesystemSync>>,
     namespace: Option<Box<namespace_work::NamespaceWork>>,
@@ -728,6 +735,14 @@ impl FileWork {
         self.fuse_signal_request().is_some()
     }
     pub fn interruptible_wait(&self) -> bool {
+        // Completion can race a signal before the original cursor collects it.
+        if self
+            .write
+            .as_ref()
+            .is_some_and(|write| !write.interruptible())
+        {
+            return false;
+        }
         if self
             .namespace
             .as_ref()
@@ -746,11 +761,7 @@ impl FileWork {
                 && !self
                     .command
                     .transfer_io(transfer_io::Io::retained)
-                    .unwrap_or(false)
-                && self
-                    .write
-                    .as_ref()
-                    .is_none_or(|write| write.interruptible());
+                    .unwrap_or(false);
         }
         // These are original inode/OFD mutex transactions. Caught handlers
         // cannot cross their retained operation and replay its source inputs.
@@ -1191,7 +1202,7 @@ impl FileWork {
             active: None,
             input_active: None,
             open: None,
-            resource_open: None,
+            continuation: None,
             path_retry: None,
             sync_targets: None,
             namespace: None,
@@ -1588,8 +1599,12 @@ impl FileWork {
         // intervening layout/owner handoff; a new wait replaces it only after
         // the actual resource body has resumed. Ready receipts do not override
         // other readiness or subscription sources above.
-        if self.resource_open.is_some() {
-            return self.run_resource_open();
+        if let Some(next) = self.continuation.take() {
+            return match *next {
+                Continuation::Open(request) => self.run_resource_open(request),
+                #[cfg(any(target_os = "none", test))]
+                Continuation::Stat(stat, mount) => self.run_stat(stat, mount),
+            };
         }
         if self
             .command
@@ -1703,14 +1718,24 @@ impl FileWork {
                 return self.run_inner(report);
             }
             if matches!(&value, Some(Err(_))) {
-                let open = {
+                let (opening, open, work) = {
                     let view = self.context.paths().view.borrow();
                     let query = view.query.as_ref().unwrap();
-                    query
-                        .take_deferred()
-                        .then(|| query.prepared.with(|p| p.open.take()))
-                        .flatten()
+                    if query.take_deferred() {
+                        query
+                            .prepared
+                            .with(|p| (p.opening.take(), p.open.take(), p.work.take()))
+                    } else {
+                        (None, None, None)
+                    }
                 };
+                if let Some(next) = opening {
+                    self.fuse_stat = None;
+                    return FileOutcome::Waiting(self.attach_open(*next));
+                }
+                if let Some(work) = work {
+                    return work.run();
+                }
                 if let Some(open) = open {
                     if let FileCommand::Truncate(length) = self.command {
                         // A daemon symlink/magic link reached an ordinary file.
@@ -1897,6 +1922,10 @@ impl FileWork {
         }
         if self.write.is_some() || self.cursor_write() {
             return self.run_write(report);
+        }
+        #[cfg(any(target_os = "none", test))]
+        if matches!(self.command, FileCommand::Stat) && matches!(self.context, Context::Data(_)) {
+            return self.stat_description();
         }
         let resource_scope = resource_io::Scope::enter();
         let reply = if let Some(targets) = &mut self.sync_targets {
@@ -2164,6 +2193,23 @@ impl PathQueries {
         Some(work)
     }
     pub fn take_open_work(&self) -> Option<FileWork> {
+        let opening = self
+            .view
+            .borrow()
+            .query
+            .as_ref()?
+            .prepared
+            .with(|p| p.opening.take());
+        if let Some(next) = opening {
+            return Some(
+                FileWork::accepted(
+                    Context::Paths(Box::new(self.retain_context())),
+                    None,
+                    FileCommand::TruncateOpen,
+                )
+                .attach_open(*next),
+            );
+        }
         if let Some(work) = self.take_fuse_stat() {
             return Some(work);
         }

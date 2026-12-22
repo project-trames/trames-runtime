@@ -29,11 +29,8 @@ impl<C: Cpu> Lifecycle<C> {
             for group in published.groups {
                 self.exit_groups.watch(&group);
             }
-            self.report.lock().unwrap().workers.merge(published.stats);
+            self.reports.record(|r| r.workers.merge(published.stats));
         });
-        for group in core::mem::take(&mut self.report.lock().unwrap().exit_groups) {
-            self.exit_groups.watch(&group);
-        }
         self.finish_retirements(epoch)?;
         let mut committed = alloc::collections::BTreeSet::new();
         for (id, task) in self.tasks.entries().iter() {

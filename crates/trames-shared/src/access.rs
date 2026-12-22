@@ -212,6 +212,9 @@ struct Drain(Arc<Gate<false>>);
 
 #[cfg(not(feature = "hosted"))]
 impl ResourceWait for Drain {
+    fn event_only(&self) -> bool {
+        true
+    }
     fn ready(&self) -> bool {
         // Quiescence is an edge. A fresh admission need not keep the
         // previous cohort waiting. The caller retries the full transaction.
@@ -278,6 +281,9 @@ impl Gate<true> {
     }
 }
 impl<const W: bool> ResourceWait for Gate<W> {
+    fn event_only(&self) -> bool {
+        true
+    }
     fn ready(&self) -> bool {
         #[cfg(feature = "hosted")]
         {

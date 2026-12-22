@@ -16,7 +16,7 @@ static size_t disk_stride;
 #if defined(SESSION_STREAM) || defined(SESSION_CONSOLE)
 // A second, independently owned lane remains valid after vCPU return.
 // Only the existing external event loop services it. One outstanding
-// read per slot. The monitor owns all sizes and offsets after attach.
+// transfer per slot. The monitor owns all sizes and offsets after attach.
 enum { PAGE_LANE = 8192 };
 static unsigned char *disk_pages;
 static uint64_t *disk_header;
@@ -25,11 +25,14 @@ static uint64_t *disk_maps;
 static size_t disk_slots, disk_words;
 #ifdef SESSION_DISK_STATS
 static uint64_t page_completions, page_errors, barrier_completions;
+static uint64_t write_completions, metadata_completions;
+static uint64_t manifest_completions, journal_positions, created_objects, block_queries;
 #endif
 static void disk_enable_reads(void (*kick)(void)) {
     if (!disk_pages) return;
     disk_bell = kick;
     disk_header[44] = UINT64_C(0x54524d5350475232);
+    disk_header[49] = UINT64_C(0x54524d5357525433);
 }
 static void disk_post(uint64_t *word, uint64_t bit) {
 #ifdef _WIN32
@@ -56,14 +59,26 @@ static int disk_service(void) {
             uint64_t op, len;
             memcpy(&op, window, 8);
             memcpy(&len, window + 11 * 8, 8);
-            if (!((op == 29 && len && len <= 4096) || (op == 31 && !len))) exit(2);
+            // Input bytes are copied into the original lane before release.
+            // Only these bounded operations belong to the event loop.
+            if (!(((op == 29 || op == 30 || op == 14 || op == 32) && len && len <= 4096) ||
+                  ((op == 31 || op == 17 || op == 11 || op == 12 || op == 7 || op == 16 ||
+                    op == 8 || op == 33 || op == 20) && !len))) exit(2);
             session_disk_submit(disk_device, window, PAGE_LANE);
 #ifdef SESSION_DISK_STATS
             uint64_t error;
             memcpy(&error, window + 12 * 8, 8);
             if (op == 29) ++page_completions;
-            else ++barrier_completions;
-            page_errors += error != 0;
+            else if (op == 31) ++barrier_completions;
+            else if (op == 30) ++write_completions;
+            else {
+                ++metadata_completions;
+                if (op == 32) ++manifest_completions;
+                if (op == 33) ++created_objects;
+                if (op == 20) ++block_queries;
+                if (op == 7 || op == 16) ++journal_positions;
+            }
+            page_errors += error != 0 && !((op == 8 || op == 11) && error == 2);
 #endif
         }
         disk_post(disk_maps + disk_words + group, bits);
@@ -108,8 +123,9 @@ static int trace_open(void) {
 #ifdef SESSION_DISK_STATS
 // Monitor-only breakdown, one writer per lane. Bucket zero covers unknown
 // opcodes. Neither request validation nor device service depends on it.
-enum { DISK_OPS = 33 };
-struct disk_sample { uint64_t calls, requested, errors; };
+enum { DISK_OPS = 34 };
+struct disk_sample { uint64_t calls, requested, errors, running, shutdown; };
+static uint64_t *disk_phase;
 static struct disk_sample (*disk_stats)[DISK_OPS];
 #endif
 
@@ -183,6 +199,8 @@ static int disk_attach(void *ram) {
     if (!trace_open()) return 0;
 #endif
 #ifdef SESSION_DISK_STATS
+    disk_phase = h + 50;
+    if (*disk_phase) return 0;
     disk_stats = calloc(session_cpus, sizeof *disk_stats);
     if (!disk_stats) return 0;
 #endif
@@ -239,6 +257,15 @@ static int disk_submit(unsigned cpu) {
 #ifdef SESSION_DISK_STATS
     uint64_t error;
     struct disk_sample *bucket = &disk_stats[cpu][op < DISK_OPS ? op : 0];
+    // A diagnostic Guest marks the actual Session interval. Doorbells
+    // have returned already. Only synchronous requests reach this point.
+#ifdef _WIN32
+    uint64_t phase = (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)disk_phase, 0, 0);
+#else
+    uint64_t phase = __atomic_load_n(disk_phase, __ATOMIC_ACQUIRE);
+#endif
+    bucket->running += phase == 1;
+    bucket->shutdown += phase == 2;
     bucket->calls++;
     bucket->requested += bytes;
 #endif
@@ -272,19 +299,27 @@ static void disk_detach(void) {
 #ifdef SESSION_DISK_STATS
     if (!disk_stats) return;
 #if defined(SESSION_STREAM) || defined(SESSION_CONSOLE)
-    printf("DISK_PAGES completed=%llu errors=%llu barriers=%llu\n",
+    printf("DISK_PAGES completed=%llu errors=%llu barriers=%llu writes=%llu metadata=%llu manifests=%llu positions=%llu created=%llu blocks=%llu\n",
            (unsigned long long)page_completions, (unsigned long long)page_errors,
-           (unsigned long long)barrier_completions);
+           (unsigned long long)barrier_completions, (unsigned long long)write_completions,
+           (unsigned long long)metadata_completions, (unsigned long long)manifest_completions,
+           (unsigned long long)journal_positions, (unsigned long long)created_objects,
+           (unsigned long long)block_queries);
 #endif
     for (unsigned op = 0; op < DISK_OPS; ++op) {
-        unsigned long long calls = 0, bytes = 0, errors = 0;
+        unsigned long long calls = 0, bytes = 0, errors = 0, running = 0, shutdown = 0;
         for (unsigned i = 0; i < session_cpus; ++i) {
             calls += disk_stats[i][op].calls;
+            running += disk_stats[i][op].running;
+            shutdown += disk_stats[i][op].shutdown;
             bytes += disk_stats[i][op].requested;
             errors += disk_stats[i][op].errors;
         }
         if (calls) printf("DISK op=%u calls=%llu requested=%llu errors=%llu\n",
                           op, calls, bytes, errors);
+        if (calls && *disk_phase == 2)
+            printf("DISK_INLINE op=%u startup=%llu running=%llu shutdown=%llu\n",
+                   op, calls - running - shutdown, running, shutdown);
     }
     free(disk_stats);
     disk_stats = NULL;

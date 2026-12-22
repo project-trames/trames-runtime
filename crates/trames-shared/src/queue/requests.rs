@@ -7,12 +7,12 @@ use crate::Lock;
 use alloc::sync::{Arc, Weak};
 
 type Node<T> = Ticket<Resident, Weak<T>>;
-struct State<T> {
+struct State<T: ?Sized> {
     pending: Batch<T>,
     generation: u64,
 }
-pub struct Requests<T>(Arc<Gate<State<T>>>);
-impl<T> Default for Requests<T> {
+pub struct Requests<T: ?Sized>(Arc<Gate<State<T>>>);
+impl<T: ?Sized> Default for Requests<T> {
     fn default() -> Self {
         Self(Arc::new(Gate::from(State {
             pending: Batch(List::default()),
@@ -21,8 +21,8 @@ impl<T> Default for Requests<T> {
     }
 }
 
-pub struct Prepared<T>(Option<Arc<Node<T>>>);
-impl<T> Prepared<T> {
+pub struct Prepared<T: ?Sized>(Option<Arc<Node<T>>>);
+impl<T: ?Sized> Prepared<T> {
     /// Allocate before taking any of the slot or queue guards.
     pub fn new(request: &Arc<T>) -> Self {
         Self(Some(Ticket::new(Arc::downgrade(request))))
@@ -30,12 +30,12 @@ impl<T> Prepared<T> {
 }
 
 #[must_use = "retain in the original request until completion or cancellation"]
-pub struct Registration<T> {
+pub struct Registration<T: ?Sized> {
     queue: Arc<Gate<State<T>>>,
     generation: u64,
     node: Arc<Node<T>>,
 }
-impl<T> Drop for Registration<T> {
+impl<T: ?Sized> Drop for Registration<T> {
     fn drop(&mut self) {
         let mut state = self.queue.guard();
         if state.generation == self.generation {
@@ -45,7 +45,11 @@ impl<T> Drop for Registration<T> {
     }
 }
 
-impl<T> Requests<T> {
+impl<T: ?Sized> Requests<T> {
+    /// A weak owner that needs no additional admission predicate.
+    pub fn register(&self, target: &Arc<T>) -> Registration<T> {
+        self.submit_if(&mut Prepared::new(target), || true).unwrap()
+    }
     /// The readiness check may only observe resident atomic metadata.
     /// A failed check leaves the node with its caller for unlocked disposal.
     pub fn submit_if(
@@ -95,8 +99,8 @@ impl<T> Requests<T> {
     }
 }
 
-pub struct Batch<T>(List<Resident, Weak<T>>);
-impl<T> Iterator for Batch<T> {
+pub struct Batch<T: ?Sized>(List<Resident, Weak<T>>);
+impl<T: ?Sized> Iterator for Batch<T> {
     type Item = Arc<T>;
     fn next(&mut self) -> Option<Self::Item> {
         while let Some((ticket, _)) = self.0.pop() {
@@ -107,7 +111,7 @@ impl<T> Iterator for Batch<T> {
         None
     }
 }
-impl<T> Drop for Batch<T> {
+impl<T: ?Sized> Drop for Batch<T> {
     fn drop(&mut self) {
         // Even an abandoned large batch must fit on one kernel stack.
         while self.0.pop().is_some() {}

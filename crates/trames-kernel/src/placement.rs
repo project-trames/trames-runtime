@@ -224,60 +224,27 @@ pub fn assign_into<const N: usize>(
     &output[..selected]
 }
 
-/// One first-dispatch preference per runnable job. Only ready jobs own a
-/// claim. Leaving the queue, including for a checkpoint, releases the bit.
+/// A CPU owns the first dispatch of at most its queue head. Removing that
+/// head releases the preference. An affinity change revokes it immediately.
 #[derive(Default)]
 pub struct Claim(u64);
-
 impl Claim {
-    /// An affinity update may precede its queue notification.
-    pub fn slot(&self, affinity: impl FnOnce() -> u64) -> Option<usize> {
-        (self.0 != 0 && self.0 & affinity() != 0).then(|| self.0.trailing_zeros() as usize)
+    pub fn slot(&self, affinity: u64) -> Option<usize> {
+        (self.0 & affinity != 0).then(|| self.0.trailing_zeros() as usize)
     }
-
-    pub fn target(&self, affinity: u64) -> u64 {
-        if self.0 & affinity != 0 {
-            self.0
-        } else {
-            affinity
-        }
-    }
-}
-
-/// Queue-local reservation bits. Mutate together with the original job under
-/// the queue's existing lock. No allocation or lookup by numeric task ID.
-#[derive(Default)]
-pub struct Reservations(u64);
-
-impl Reservations {
-    pub fn is_empty(&self) -> bool {
-        self.0 == 0
-    }
-
-    pub fn assign(&mut self, claim: &mut Claim, slot: usize, affinity: u64) -> bool {
+    pub fn assign(&mut self, slot: usize, affinity: u64) -> bool {
         let bit = 1u64 << slot;
-        if bit & affinity == 0 || bit & self.0 != 0 || claim.0 != 0 {
+        if bit & affinity == 0 || self.0 != 0 {
             return false;
         }
-        self.0 |= bit;
-        claim.0 = bit;
+        self.0 = bit;
         true
     }
-
-    /// Prefer a returning task's cache only when there is idle capacity.
-    pub fn returning(
-        &mut self,
-        claim: &mut Claim,
-        slot: usize,
-        affinity: u64,
-        sleeping: u64,
-        ready: usize,
-    ) -> bool {
-        ready < sleeping.count_ones() as usize && self.assign(claim, slot, affinity & sleeping)
+    pub fn returning(&mut self, slot: usize, affinity: u64, sleeping: u64, ready: usize) -> bool {
+        ready < sleeping.count_ones() as usize && self.assign(slot, affinity & sleeping)
     }
-
-    pub fn release(&mut self, claim: &mut Claim) {
-        self.0 &= !core::mem::take(&mut claim.0);
+    pub fn release(&mut self) {
+        self.0 = 0;
     }
 }
 
@@ -382,23 +349,17 @@ mod tests {
 
     #[test]
     fn claims_require_idle_capacity_and_live_affinity() {
-        let mut claims = Reservations::default();
-        let mut a = Claim::default();
-        let mut b = Claim::default();
-        assert!(!claims.returning(&mut a, 1, 3, 2, 1));
-        assert!(!claims.returning(&mut a, 1, 3, 1, 0));
-        assert!(claims.returning(&mut a, 1, 3, 2, 0));
-        assert!(!claims.assign(&mut b, 1, 2));
-        assert_eq!(a.slot(|| 3), Some(1));
-        assert_eq!(a.target(3), 2);
-        assert_eq!(a.slot(|| 1), None);
-        assert_eq!(a.target(1), 1);
-        claims.release(&mut a);
-        assert!(claims.assign(&mut b, 1, 2));
-        claims.release(&mut a);
-        assert!(!claims.is_empty());
-        claims.release(&mut b);
-        assert!(claims.is_empty());
+        let mut head = Claim::default();
+        assert!(!head.returning(1, 3, 2, 1));
+        assert!(!head.returning(1, 3, 1, 0));
+        assert!(head.returning(1, 3, 2, 0));
+        assert!(!head.assign(1, 2));
+        assert_eq!(head.slot(3), Some(1));
+        assert_eq!(head.slot(1), None);
+        head.release();
+        assert!(head.assign(1, 2));
+        head.release();
+        assert_eq!(head.slot(3), None);
     }
 
     #[test]

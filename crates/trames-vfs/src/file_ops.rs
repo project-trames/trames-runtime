@@ -705,6 +705,21 @@ impl DataAccess<'_> {
                     let (start, requested) =
                         policy.map_or((at, bytes.len()), |p| p.progress.original_range());
                     Vfs::check_io_range(start, requested as u64)?;
+                    #[cfg(any(target_os = "none", test))]
+                    if let Some(p) = policy.filter(|_| resource_io::can_suspend()) {
+                        let user = file_data::DeviceWrite::User {
+                            open: &o.shared,
+                            credentials: self.credentials,
+                            append,
+                            limit: file_size_limit,
+                            signal: self.file_size_signal,
+                        };
+                        if let Some(io) = data.submit_write(at, bytes, user, Vec::new())? {
+                            let error = io.request.pending();
+                            p.issued.set(Some(io));
+                            return Err(error);
+                        }
+                    }
                     let result = data.write_limited(at, bytes, append, file_size_limit, || {
                         self.file_size_signal.set(true)
                     });
@@ -819,6 +834,21 @@ impl DataAccess<'_> {
                     }
                     bytes
                 };
+                #[cfg(any(target_os = "none", test))]
+                if let Some(p) = policy.filter(|_| seals.is_none()) {
+                    let user = file_data::DeviceWrite::User {
+                        open: &o.shared,
+                        credentials: self.credentials,
+                        append,
+                        limit: file_size_limit,
+                        signal: self.file_size_signal,
+                    };
+                    if let Some(io) = b.submit_write(position, bytes, user)? {
+                        let error = io.request.pending();
+                        p.issued.set(Some(io));
+                        return Err(error);
+                    }
+                }
                 let (written, end) =
                     b.write_transfer(position, bytes, append, file_size_limit, || {
                         self.file_size_signal.set(true)
@@ -1077,12 +1107,20 @@ impl Vfs {
         };
         file_position.seek(kind, length, offset, whence)
     }
-    pub(super) fn stat_node(&self, node: &Node, mount: Option<&OpenMount>) -> Result<[u8; 128]> {
+    pub(super) fn stat_node(
+        &self,
+        node: &Node,
+        mount: Option<&OpenMount>,
+    ) -> Result<stat_ops::Attributes> {
         self.file_access().stat_node(node, mount)
     }
 }
 impl DataAccess<'_> {
-    pub(super) fn stat_node(&self, node: &Node, mount: Option<&OpenMount>) -> Result<[u8; 128]> {
+    pub(super) fn stat_node(
+        &self,
+        node: &Node,
+        mount: Option<&OpenMount>,
+    ) -> Result<stat_ops::Attributes> {
         let mut out = Vfs::stat_node_fields(node, node.stat_device(mount));
         let ids = self.open_ids(mount);
         if ids.is_mapped() {
@@ -1090,12 +1128,12 @@ impl DataAccess<'_> {
             out[24..28].copy_from_slice(&uid.to_le_bytes());
             out[28..32].copy_from_slice(&gid.to_le_bytes());
         }
-        let blocks = match &node.content {
-            Content::File(data) if !node.volatile => data.blocks()?,
-            _ => 0,
-        };
-        out[64..72].copy_from_slice(&blocks.to_le_bytes());
-        Ok(out)
+        match &node.content {
+            Content::File(data) if !node.volatile => {
+                Ok(stat_ops::Attributes::file(out, data.allocation()?))
+            }
+            _ => Ok(out.into()),
+        }
     }
 }
 impl Vfs {

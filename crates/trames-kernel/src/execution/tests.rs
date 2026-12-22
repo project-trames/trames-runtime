@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 use crate::{
+    barrier::Dispatch,
     completion::Local,
     sync::{mutex::Wake, Hosted},
 };
@@ -37,8 +38,10 @@ fn earlier_barrier_rejects_handoff_without_taking_the_view() {
     let pending = Arc::default();
     let mut lease = Running::enter(&pending, false, false, false).unwrap();
     let request = Dispatch::begin();
-    assert_eq!(lease.barrier(&request, 2, 1), None);
-    assert!(lease.park(|| panic!("must retain the view")).is_none());
+    assert_eq!(lease.barrier(&mut request.participant(2, 1)), None);
+    let view = Arc::new(42);
+    assert!(!lease.park(&view));
+    assert_eq!(Arc::strong_count(&view), 1);
     assert_eq!(lease.bind(8, false), (None, false));
     let request = request.publish();
     assert!(!request.ready());
@@ -52,8 +55,9 @@ fn only_original_handoff_may_clear_mapping_request() {
     for stopped in [false, true] {
         let mut lease = Running::enter(&pending, false, false, false).unwrap();
         assert_eq!(lease.interrupt(), (None, None));
-        let original = lease.park(|| Arc::new(9)).unwrap();
-        assert!(lease.park(|| panic!("already parked")).is_none());
+        let original = Arc::new(9);
+        assert!(lease.park(&original));
+        assert!(!lease.park(&Arc::new(10)));
         lease.resume(&Arc::new(9), false);
         assert!(pending.load(Relaxed));
         assert!(Arc::ptr_eq(lease.interrupt().1.unwrap(), &original));
@@ -72,10 +76,11 @@ fn late_barrier_survives_successful_mapping_handoff() {
     let mut lease = Running::enter(&pending, false, false, false).unwrap();
     assert_eq!(lease.bind(42, false), (None, true));
     lease.interrupt();
-    let record = lease.park(|| Arc::new(1)).unwrap();
+    let record = Arc::new(1);
+    assert!(lease.park(&record));
     let barrier = Dispatch::begin();
-    assert_eq!(lease.barrier(&barrier, 2, 2), None);
-    assert_eq!(lease.barrier(&barrier, 2, 3), Some(&42));
+    assert_eq!(lease.barrier(&mut barrier.participant(2, 2)), None);
+    assert_eq!(lease.barrier(&mut barrier.participant(2, 3)), Some(&42));
     let request = barrier.publish();
     lease.resume(&record, false);
     assert!(pending.load(Relaxed));

@@ -501,6 +501,82 @@ fn rotate_one_mm_preserves_original_jobs_and_running_custody() {
 }
 
 #[test]
+fn affinity_moves_the_running_owner_and_preserves_only_a_real_sibling_admission() {
+    for sibling in [false, true] {
+        let e = epoch::<false>(3);
+        let mut m = memory();
+        for pid in 1..=if sibling { 3 } else { 2 } {
+            let mut task = job(pid, &e, &mut m);
+            task.affinity = if pid == 2 { 2 } else { 1 };
+            e.add(task);
+        }
+        let mut a = e.take_with_engine(0, &mut ()).unwrap();
+        let b = e.take_with_engine(1, &mut ()).unwrap();
+        let original = core::ptr::from_ref(a.as_ref());
+        let domain = a.domain.clone().unwrap();
+        assert_eq!(domain.running(), 2);
+        a.affinity = 2;
+        let handoff = |task| {
+            e.park_local(
+                0,
+                task,
+                Return::Yield,
+                &mut None,
+                &mut ExitRequests::default(),
+                &mut CpuIdle::default(),
+            )
+        };
+        // Never block with two opposing source locks. The original
+        // allocation and all counts must be intact if the target is busy.
+        let destination = e.lanes[1].lock();
+        let a = handoff(a)
+            .err()
+            .expect("contended lane returns the original");
+        assert_eq!(original, core::ptr::from_ref(a.as_ref()));
+        assert_eq!(domain.running(), 2);
+        drop(destination);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (start, started) = std::sync::mpsc::channel();
+        let owner = e.clone();
+        let controller = std::thread::spawn(move || {
+            let guard = owner.queues.lock();
+            start.send(()).unwrap();
+            let result = rx.recv_timeout(Duration::from_secs(3));
+            drop(guard);
+            result
+        });
+        started.recv().unwrap();
+        let c = handoff(a).ok().expect("direct migration");
+        let _ = tx.send(());
+        controller
+            .join()
+            .unwrap()
+            .expect("migration required the control owner");
+        assert_eq!(c.as_ref().map(|job| job.work.pid), sibling.then_some(3));
+        assert_eq!(domain.running(), 1 + usize::from(sibling));
+        assert_eq!(e.running(), if sibling { 3 } else { 2 });
+        assert_eq!(e.runnable.occupied(), 2);
+        let a = e
+            .take_turn(
+                1,
+                &mut (),
+                &mut CpuIdle::default(),
+                Some((b, Return::Yield)),
+            )
+            .unwrap();
+        assert_eq!(original, core::ptr::from_ref(a.as_ref()));
+        assert_eq!(a.stats.worker, 1);
+        assert_eq!(a.stats.yields, 1);
+        if let Some(c) = c {
+            e.park(c, None);
+        }
+        e.park(a, None);
+        e.cancel();
+        assert_eq!(domain.running(), 0);
+    }
+}
+
+#[test]
 fn first_active_cpu_adopts_unreserved_cold_work_even_when_already_occupied() {
     let mut m = memory();
     let e = epoch::<false>(0);
@@ -512,7 +588,7 @@ fn first_active_cpu_adopts_unreserved_cold_work_even_when_already_occupied() {
     }
     e.assign(&[(5, 3)]);
     e.active_slots.store(1, Ordering::Relaxed);
-    e.adopt(&mut e.queues.lock(), 0);
+    e.adopt(0);
     let first = e.take_with_engine(0, &mut ()).unwrap();
     assert_eq!(first.work.pid, 1);
     let second = e

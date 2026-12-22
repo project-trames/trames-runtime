@@ -1,12 +1,76 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! VFS stat ops; original resource and namespace boundaries.
 use super::*;
+
+/// Metadata is captured at one resolution. The block count can come from
+/// the physical store later; incomplete attributes never reach user memory.
+pub(super) struct Attributes {
+    pub(super) bytes: [u8; 128],
+    #[cfg(any(target_os = "none", test))]
+    pub(super) allocation: Option<storage::Blocks>,
+}
+impl From<[u8; 128]> for Attributes {
+    fn from(bytes: [u8; 128]) -> Self {
+        Self {
+            bytes,
+            #[cfg(any(target_os = "none", test))]
+            allocation: None,
+        }
+    }
+}
+impl Attributes {
+    pub(super) fn file(mut bytes: [u8; 128], blocks: storage::Blocks) -> Self {
+        match blocks {
+            storage::Blocks::Ready(n) => {
+                bytes[64..72].copy_from_slice(&n.to_le_bytes());
+                bytes.into()
+            }
+            #[cfg(any(target_os = "none", test))]
+            pending => Self {
+                bytes,
+                allocation: Some(pending),
+            },
+        }
+    }
+    pub(super) fn inline(self) -> Option<[u8; 128]> {
+        #[cfg(any(target_os = "none", test))]
+        if self.allocation.is_some() {
+            return None;
+        }
+        Some(self.bytes)
+    }
+    pub(super) fn resolve(self) -> Result<[u8; 128]> {
+        #[cfg(any(target_os = "none", test))]
+        if let Some(blocks) = self.allocation {
+            let mut bytes = self.bytes;
+            bytes[64..72].copy_from_slice(&blocks.resolve()?.to_le_bytes());
+            return Ok(bytes);
+        }
+        Ok(self.bytes)
+    }
+    pub(super) fn mapped(mut self, credentials: &Credentials) -> Self {
+        self.bytes = credentials.user_namespace.stat(self.bytes);
+        self
+    }
+    fn publish(self, _view: &Vfs, mount: StatMount) -> Result<([u8; 128], StatMount)> {
+        #[cfg(any(target_os = "none", test))]
+        if self.allocation.is_some() {
+            if let Some(query) = &_view.query {
+                let work = FileWork::path_stat(_view.file_access().retain(), self, mount);
+                query.prepare(|p| &mut p.work, Some(Box::new(work)));
+                return query.defer();
+            }
+        }
+        self.resolve().map(|bytes| (bytes, mount))
+    }
+}
+
 impl Vfs {
     pub(super) fn stat_inode(
         &self,
         inode: &NodeRef,
         mount: Option<&OpenMount>,
-    ) -> Result<[u8; 128]> {
+    ) -> Result<Attributes> {
         if let Some((m, fs)) = mount.and_then(|m| m.fs.fuse.as_ref().map(|fs| (m, fs))) {
             let query = self.query.as_ref().ok_or(Errno(95))?;
             let pending = fuse::Metadata::stat_inode(self, m, fs, inode.clone())?;
@@ -45,7 +109,7 @@ impl Vfs {
                         .iter()
                         .filter(|task| ns.local(task.pid()) != 0)
                         .count();
-                    out[20..24].copy_from_slice(&(2 + count as u32).to_le_bytes());
+                    out.bytes[20..24].copy_from_slice(&(2 + count as u32).to_le_bytes());
                     return Ok(out);
                 }
             }
@@ -101,7 +165,7 @@ impl Vfs {
                         directories.insert(name);
                     }
                 }
-                out[20..24].copy_from_slice(&(2 + directories.len() as u32).to_le_bytes());
+                out.bytes[20..24].copy_from_slice(&(2 + directories.len() as u32).to_le_bytes());
             }
         }
         Ok(out)
@@ -130,14 +194,14 @@ impl Vfs {
         nofollow: bool,
     ) -> Result<([u8; 128], StatMount)> {
         self.stat_at_raw(dirfd, path, nofollow)
-            .map(|(stat, mount)| (self.credentials.user_namespace.stat(stat), mount))
+            .and_then(|(stat, mount)| stat.mapped(&self.credentials).publish(self, mount))
     }
-    pub(super) fn stat_at_raw(
+    fn stat_at_raw(
         &self,
         dirfd: i32,
         path: &[u8],
         nofollow: bool,
-    ) -> Result<([u8; 128], StatMount)> {
+    ) -> Result<(Attributes, StatMount)> {
         let (p, magic) = self.resolve_entry_operation(
             dirfd,
             path,
@@ -148,7 +212,7 @@ impl Vfs {
             Some(ResolveOperation::Fuse(fuse::PathOperation::Stat)),
             None,
         )?;
-        let result = self.stat_resolved((p, magic));
+        let result = self.stat_fields((p, magic));
         fuse::PathRetry::arm(
             self,
             dirfd,
@@ -163,15 +227,16 @@ impl Vfs {
         );
         result
     }
-    pub(super) fn stat_resolved(
-        &self,
-        (p, magic): ResolvedEntry,
-    ) -> Result<([u8; 128], StatMount)> {
+    pub(super) fn stat_resolved(&self, entry: ResolvedEntry) -> Result<([u8; 128], StatMount)> {
+        self.stat_fields(entry)
+            .and_then(|(stat, mount)| stat.resolve().map(|bytes| (bytes, mount)))
+    }
+    fn stat_fields(&self, (p, magic): ResolvedEntry) -> Result<(Attributes, StatMount)> {
         match magic {
             Some(ResolvedTarget::Descriptor(open)) => {
                 let open = open.borrow();
                 return self
-                    .stat_open(&open)
+                    .open_attributes(&open)
                     .map(|stat| (stat, StatMount::for_open(&open)));
             }
             Some(ResolvedTarget::Inode(file)) => {
@@ -205,7 +270,7 @@ impl Vfs {
                         .as_ref()
                         .is_some_and(|mount| Arc::ptr_eq(node, &mount.root))
                 });
-                return Ok((stat, StatMount::mounted(id, is_root)));
+                return Ok((stat.into(), StatMount::mounted(id, is_root)));
             }
             let stat = host.stat_at(&p.key)?;
             let is_root = p
@@ -214,7 +279,7 @@ impl Vfs {
                 .and_then(|m| m.root.host.get())
                 .is_some_and(|root| root.matches_stat(&stat));
             return Ok((
-                stat,
+                stat.into(),
                 StatMount {
                     id,
                     is_root,
@@ -275,12 +340,9 @@ impl Vfs {
                 }
             }
         }
-        self.stat_open(open).map(|stat| {
-            (
-                self.credentials.user_namespace.stat(stat),
-                StatMount::for_open(open),
-            )
-        })
+        self.open_attributes(open)?
+            .mapped(&self.credentials)
+            .publish(self, StatMount::for_open(open))
     }
     pub(super) fn namespace_stat(id: u64) -> [u8; 128] {
         let mut stat = [0; 128];
@@ -314,17 +376,20 @@ impl Vfs {
         self.cache_file_type(&self.descriptor(fd)?.open.borrow(), reading)
     }
     pub(super) fn stat_open(&self, o: &OpenDescription) -> Result<[u8; 128]> {
+        self.open_attributes(o)?.resolve()
+    }
+    fn open_attributes(&self, o: &OpenDescription) -> Result<Attributes> {
         if let Some(events::SharedControl::FuseFile(file)) = &o.control {
             let q = self.query.as_ref().ok_or(Errno(95))?;
             q.prepare(|p| &mut p.fuse, Some(Box::new(file.stat(self)?)));
             return q.defer();
         }
         if let Some(namespace) = &o.namespace_resource {
-            return Ok(Self::namespace_stat(namespace.id()));
+            return Ok(Self::namespace_stat(namespace.id()).into());
         }
         #[cfg(all(feature = "hostfs", unix))]
         if let Some(file) = &o.host_file {
-            return file.stat();
+            return file.stat().map(Into::into);
         }
         if let Some(image) = &o.native_image {
             let mut stat = [0; 128];
@@ -338,7 +403,7 @@ impl Vfs {
             stat[48..56].copy_from_slice(&info.size.to_le_bytes());
             stat[56..60].copy_from_slice(&4096u32.to_le_bytes());
             stat[64..72].copy_from_slice(&info.size.div_ceil(512).to_le_bytes());
-            return Ok(stat);
+            return Ok(stat.into());
         }
         if let Some(n) = o.metadata_node() {
             return DataAccess::stat_source(o, self.stat_inode(&n, o.mount.as_ref())?);
@@ -414,20 +479,20 @@ impl Vfs {
 }
 
 impl DataAccess<'_> {
-    pub(super) fn stat_file(&self, o: &OpenDescription) -> Result<[u8; 128]> {
+    pub(super) fn stat_file(&self, o: &OpenDescription) -> Result<Attributes> {
         #[cfg(all(feature = "hostfs", unix))]
         if let Some(file) = &o.host_file {
-            return file.stat();
+            return file.stat().map(Into::into);
         }
         let node = o.metadata_node().ok_or(Errno(9))?;
         let stat = self.stat_node(&node.borrow(), o.mount.as_ref())?;
         Self::stat_source(o, stat)
     }
-    fn stat_source(o: &OpenDescription, mut stat: [u8; 128]) -> Result<[u8; 128]> {
+    fn stat_source(o: &OpenDescription, mut stat: Attributes) -> Result<Attributes> {
         if let Some(source) = &o.read_node {
             if let Content::File(data) = &source.borrow().content {
-                stat[48..56].copy_from_slice(&data.len().to_le_bytes());
-                stat[64..72].copy_from_slice(&data.blocks()?.to_le_bytes());
+                stat.bytes[48..56].copy_from_slice(&data.len().to_le_bytes());
+                return Ok(Attributes::file(stat.bytes, data.allocation()?));
             }
         }
         Ok(stat)

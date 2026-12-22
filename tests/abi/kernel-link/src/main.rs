@@ -56,7 +56,6 @@ mod pending;
 mod perf;
 #[path = "../../../../crates/trames-vfs/src/file_data/position.rs"]
 mod position;
-mod private_store;
 #[path = "../../../../crates/trames-vfs/src/pty/registry.rs"]
 mod pty_registry;
 #[path = "../../../../crates/trames-memory/src/region_layout.rs"]
@@ -187,7 +186,7 @@ pub extern "C" fn kernel_probe() -> u32 {
     arena::isolated(pending_faults);
     arena::isolated(page_publication);
     arena::isolated(retained_layout);
-    arena::isolated(private_store::check);
+    arena::isolated(trames_vfs::check_private_store);
     arena::isolated(cgroup::check);
     arena::isolated(retry_handover);
     arena::isolated(driver_handover);
@@ -2795,12 +2794,12 @@ fn child_copy() -> Result<(), u32> {
 fn group_exit() -> Result<(), u32> {
     use trames_kernel::{
         lifecycle::{
-            group::{Accounting, TaskGroup, Termination},
+            group::{Execution, Participant, TaskGroup, Termination},
             Task,
         },
         usage::IoUsage,
     };
-    struct Thread(u32);
+    struct Thread(u32, Execution<(), u32>);
     impl Task for Thread {
         fn tid(&self) -> u32 {
             self.0
@@ -2815,7 +2814,12 @@ fn group_exit() -> Result<(), u32> {
             false
         }
     }
-    impl Accounting for Thread {
+    impl Participant for Thread {
+        type Wait = ();
+        type Interrupt = u32;
+        fn execution(&self) -> &Execution<(), u32> {
+            &self.1
+        }
         fn cpu_time(&self) -> core::time::Duration {
             core::time::Duration::ZERO
         }
@@ -2823,16 +2827,15 @@ fn group_exit() -> Result<(), u32> {
             IoUsage::default()
         }
     }
-    let task = Arc::new(Thread(black_box(4)));
-    let mut group = TaskGroup::<Thread, (), u32>::default();
+    let task = Arc::new(Thread(black_box(4), Default::default()));
+    let mut group = TaskGroup::<Thread>::default();
     let termination = Termination::default();
-    group.enter(&task, 4);
-    group
-        .bind_interrupt(4, &Arc::downgrade(&task), 23)
-        .map_err(|_| 162u32)?;
+    group.register(&task, 4);
+    task.1.enter(None).map_err(|_| 162u32)?;
+    task.1.bind_interrupt(23).map_err(|_| 162u32)?;
     group.register(&task, 3);
     let before = arena::remaining();
-    if group.quiescent(&task) || group.interrupt_target(&task) != Some(&23) {
+    if task.1.quiescent() || task.1.interrupt_target() != Some(23) {
         return Err(163);
     }
     let (status, targets) = group.request_exit(&termination, black_box(-1));

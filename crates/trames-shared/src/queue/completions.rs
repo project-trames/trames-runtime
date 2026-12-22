@@ -46,6 +46,17 @@ struct Listener<T> {
 pub struct Receipt<T>(Arc<Listener<T>>);
 
 impl<T: Send + 'static> IoWake for Listener<T> {
+    fn register_protocol(&self, protocol: Arc<dyn crate::Protocol>) -> crate::io::Result<()> {
+        self.target
+            .upgrade()
+            .map_or(Ok(()), |target| target.register_protocol(protocol))
+    }
+    #[cfg(feature = "hosted")]
+    fn host_events(&self) -> crate::io::Result<Option<Arc<crate::HostEvents>>> {
+        self.target
+            .upgrade()
+            .map_or(Ok(None), |target| target.host_events())
+    }
     fn wake_io(&self, signal: &Arc<IoSignal>) {
         let Some(queue) = self.queue.upgrade() else {
             return;
@@ -140,6 +151,12 @@ impl<T> Completions<T> {
     }
     pub fn runnable(&self) -> bool {
         self.0.with(|state| !state.ready.is_empty())
+    }
+    /// Select one operation. Release the detached record and its callback
+    /// outside the queue gate. Other ready records stay visible to peers.
+    pub fn pop(&self) -> Option<T> {
+        let node = self.0.with(|state| state.ready.pop())?;
+        Some(node.target.value.take().expect("one completion consumer"))
     }
     pub fn take(&self) -> Completed<T> {
         self.0

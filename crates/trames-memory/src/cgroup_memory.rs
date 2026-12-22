@@ -520,6 +520,9 @@ struct HighWait {
     high: usize,
 }
 impl trames_shared::ResourceWait for HighWait {
+    fn event_only(&self) -> bool {
+        self.wait.event_only()
+    }
     fn ready(&self) -> bool {
         self.wait.ready() || self.group.high() != self.high
     }
@@ -541,6 +544,9 @@ struct QuotaWait {
     bytes: usize,
 }
 impl trames_shared::ResourceWait for QuotaWait {
+    fn event_only(&self) -> bool {
+        self.wait.event_only()
+    }
     fn ready(&self) -> bool {
         if self.wait.ready() {
             return true;

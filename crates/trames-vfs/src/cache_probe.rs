@@ -50,7 +50,7 @@ pub fn check_file_cache() {
     let page = cache.load(0, || Ok(vec![7; 3])).unwrap();
     assert!(cache.resident(1));
     cache.extended(3, 8);
-    cache.written(7, &[9]);
+    cache.written_from(7, &[9], None);
     let mut data = Vec::new();
     cache.read_resident_into(0, 8, &mut data).unwrap().unwrap();
     assert_eq!(data, [7, 7, 7, 0, 0, 0, 0, 9]);

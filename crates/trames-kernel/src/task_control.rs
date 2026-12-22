@@ -11,6 +11,16 @@ use trames_shared::prelude::*;
 use trames_shared::sync::ControlMutex as Mutex;
 
 type InterruptTarget = Arc<dyn trames_execution::ExecutionInterrupt>;
+pub(crate) type Execution =
+    crate::lifecycle::group::Execution<crate::completion::Completion, InterruptTarget>;
+type Release = crate::lifecycle::group::Release<crate::completion::Completion, InterruptTarget>;
+
+fn complete(release: Release) {
+    drop(release.interrupt);
+    if let Some(wait) = release.migration {
+        wait.finish();
+    }
+}
 
 #[derive(Default)]
 pub struct Group {
@@ -28,21 +38,14 @@ pub struct Group {
 }
 #[derive(Default)]
 struct State {
-    group:
-        crate::lifecycle::group::TaskGroup<IoTask, crate::completion::Completion, InterruptTarget>,
+    group: crate::lifecycle::group::TaskGroup<IoTask>,
     child: Weak<Child>,
     tgid: u32,
-}
-fn complete_migrations(migrations: Vec<Weak<crate::completion::Completion>>) {
-    for wait in migrations.into_iter().filter_map(|wait| wait.upgrade()) {
-        wait.finish();
-    }
 }
 // ExecutionInterrupt is supplied by the backend; no CPU itself crosses here.
 pub struct Lease {
     group: Arc<Group>,
-    pid: u32,
-    task: Weak<IoTask>,
+    task: Arc<IoTask>,
     held: Option<bool>,
 }
 struct Publication {
@@ -56,7 +59,12 @@ impl Publication {
         }
     }
 }
-impl crate::lifecycle::group::Accounting for IoTask {
+impl crate::lifecycle::group::Participant for IoTask {
+    type Wait = crate::completion::Completion;
+    type Interrupt = InterruptTarget;
+    fn execution(&self) -> &Execution {
+        &self.execution
+    }
     fn cpu_time(&self) -> core::time::Duration {
         self.proc_view.elapsed()
     }
@@ -198,8 +206,7 @@ impl Group {
             let cleanup = state.group.finish_exit(pid, task)?;
             (state.acknowledge(), cleanup)
         };
-        drop(cleanup.interrupt);
-        complete_migrations(cleanup.migrations);
+        complete(cleanup.release);
         if let Some(notice) = notice {
             notice.publish();
         }
@@ -221,30 +228,21 @@ impl Group {
     pub fn has_live_members(&self) -> bool {
         self.state.lock().unwrap().group.has_live_members()
     }
-    /// Mask publication and execution entry share the original task-control
-    /// lock. An accepted migration waits only for this original running lease.
+    /// Mask publication and execution entry meet on the original task. An
+    /// already assigned caller waits for departure without holding a CPU.
     pub fn affinity(
         &self,
         task: &Arc<IoTask>,
         mask: u64,
     ) -> Option<Arc<crate::completion::Completion>> {
-        let mut state = self.state.lock().unwrap();
-        if !task.scheduling.replace_affinity(mask) {
-            return None;
+        let migration = task
+            .execution
+            .migrate(|| task.scheduling.replace_affinity(mask), Arc::default)?;
+        if let Some(target) = migration.target {
+            target.request_exit();
         }
-        let migration = state
-            .group
-            .migrate(task, Arc::default)
-            .map(|(wait, target)| (wait, target.cloned()));
-        drop(state);
-        let wait = migration.map(|(wait, target)| {
-            if let Some(target) = target {
-                target.request_exit();
-            }
-            wait
-        });
         task.wake_affinity();
-        wait
+        migration.wait
     }
     /// End a tickless user slice when another member arms CPU accounting.
     /// The interrupt may synchronously re-enter the group.
@@ -253,19 +251,13 @@ impl Group {
         active.drain(|target| target.request_exit());
     }
     pub fn interrupt_member(&self, task: &IoTask) {
-        let target = self
-            .state
-            .lock()
-            .unwrap()
-            .group
-            .interrupt_target(task)
-            .cloned();
+        let target = task.execution.interrupt_target();
         if let Some(target) = target {
             target.request_exit();
         }
     }
     pub fn quiescent(&self, task: &IoTask) -> bool {
-        self.state.lock().unwrap().group.quiescent(task)
+        task.execution.quiescent()
     }
     /// Counts actual guest group-stop transitions, never host execution yields.
     pub fn stop_generation(&self) -> u64 {
@@ -300,65 +292,63 @@ impl Group {
         state.tgid = tgid;
     }
     pub fn register(&self, task: &Arc<IoTask>, pid: u32) {
-        let mut state = self.state.lock().unwrap();
-        if let Some(displaced) = state.group.register(task, pid) {
-            drop(state);
-            complete_migrations(displaced.migrations);
+        let displaced = self.state.lock().unwrap().group.register(task, pid);
+        if let Some(release) = displaced.and_then(|old| old.release) {
+            complete(release);
         }
     }
     pub fn enter(self: &Arc<Self>, task: &Arc<IoTask>, pid: u32) -> Lease {
-        self.state.lock().unwrap().group.enter(task, pid);
-        Lease {
-            group: self.clone(),
-            pid,
-            task: Arc::downgrade(task),
-            held: None,
-        }
+        self.enter_with_interrupt(task, pid, None).0
     }
-    /// Enter the control lease and optionally bind a pre-allocated interrupt
-    /// handle under the same lock acquisition. Returns `(lease, ready)`.
     pub fn enter_with_interrupt(
         self: &Arc<Self>,
         task: &Arc<IoTask>,
         pid: u32,
         interrupt: Option<InterruptTarget>,
     ) -> (Lease, bool) {
-        let weak = Arc::downgrade(task);
-        let (pending, ready) = {
-            let mut state = self.state.lock().unwrap();
-            state.group.enter(task, pid);
-            if let Some(interrupt) = interrupt {
-                let result = state.group.bind_interrupt(pid, &weak, interrupt);
-                let ready = result.is_ok() && (!self.stopped() || !task.job_stopped());
-                let pending = result.ok().and_then(|binding| binding.pending);
-                (pending, ready)
-            } else {
-                (None, true)
+        let binding = interrupt.is_some();
+        let pending = match task.execution.enter(interrupt) {
+            Ok(target) => target,
+            Err(interrupt) => {
+                // Only a previously unpublished thread needs membership.
+                // The directory, initial hold and first lease are one birth.
+                let mut state = self.state.lock().unwrap();
+                state.group.hold(pid, task, false);
+                task.execution
+                    .enter(interrupt)
+                    .unwrap_or_else(|_| panic!("unregistered execution"))
             }
         };
+        let ready = !binding || !task.job_stopped();
         if let Some(target) = pending {
             target.request_exit();
         }
         (
             Lease {
                 group: self.clone(),
-                pid,
-                task: weak,
+                task: task.clone(),
                 held: None,
             },
             ready,
         )
     }
-    /// Publish membership and the original task's kernel hold together.
-    /// No stop observer can acknowledge a new member between these updates.
+    /// The stop publisher visits each member slot after publishing the
+    /// generation. It either sees the returned hold or the returning CPU
+    /// observes that generation and retries group acknowledgement.
+    fn acknowledge_stop(&self) {
+        if self.stopped() {
+            let notice = self.state.lock().unwrap().acknowledge();
+            if let Some(notice) = notice {
+                notice.publish();
+            }
+        }
+    }
     pub fn publish_hold(&self, pid: u32, task: &Arc<IoTask>, held: bool) {
-        let notice = {
-            let mut s = self.state.lock().unwrap();
-            s.group.hold(pid, task, held);
-            s.acknowledge()
-        };
-        if let Some(notice) = notice {
-            notice.publish();
+        if !task.execution.hold(held) {
+            self.state.lock().unwrap().group.hold(pid, task, held);
+        }
+        if !held {
+            self.acknowledge_stop();
         }
     }
     pub(crate) fn retire(&self, pid: u32, original: &IoTask, mark: impl FnOnce()) {
@@ -370,8 +360,9 @@ impl Group {
             };
             (s.acknowledge(), removed)
         };
-        drop(removed.interrupt);
-        complete_migrations(removed.migrations);
+        if let Some(release) = removed.release {
+            complete(release);
+        }
         if let Some(notice) = notice {
             notice.publish();
         }
@@ -551,32 +542,15 @@ impl Group {
         let mut members = state.group.live_members();
         members.find(|(_, task)| task.ready()).map(|(_, task)| task)
     }
-    fn finish(&self, pid: u32, task: &Weak<IoTask>, held: Option<bool>) {
-        let (notice, release) = {
-            let mut state = self.state.lock().unwrap();
-            let Some(release) = state.group.finish(pid, task, held) else {
-                return;
-            };
-            (state.acknowledge(), release)
-        };
-        drop(release.interrupt);
-        complete_migrations(release.migrations);
-        if let Some(notice) = notice {
-            notice.publish();
-        }
-    }
 }
 impl Lease {
     pub fn bind_interrupt(&self, interrupt: InterruptTarget) -> bool {
-        let mut state = self.group.state.lock().unwrap();
-        let result = state.group.bind_interrupt(self.pid, &self.task, interrupt);
-        let ready = result.is_ok()
-            && (!self.group.stopped() || self.task.upgrade().is_some_and(|t| !t.job_stopped()));
-        drop(state);
-        if let Ok(binding) = result {
-            if let Some(target) = binding.pending {
-                target.request_exit();
-            }
+        let Ok(binding) = self.task.execution.bind_interrupt(interrupt) else {
+            return false;
+        };
+        let ready = !self.task.job_stopped();
+        if let Some(target) = binding.pending {
+            target.request_exit();
         }
         ready
     }
@@ -586,7 +560,10 @@ impl Lease {
 }
 impl Drop for Lease {
     fn drop(&mut self) {
-        self.group.finish(self.pid, &self.task, self.held);
+        if let Some(release) = self.task.execution.finish(self.held) {
+            complete(release);
+            self.group.acknowledge_stop();
+        }
     }
 }
 
@@ -688,6 +665,40 @@ mod tests {
     }
 
     #[test]
+    fn registered_cpus_can_change_affinity_and_return_during_a_membership_transaction() {
+        let (a, _b, _child) = family();
+        let group = a.lifecycle();
+        let directory = group.state.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let owner = group.clone();
+        let a = a.clone();
+        let actor = std::thread::spawn(move || {
+            let lease = owner.enter(&a, 42);
+            let one = owner.affinity(&a, 2).unwrap();
+            let two = owner.affinity(&a, 4).unwrap();
+            assert!(Arc::ptr_eq(&one, &two));
+            assert!(!two.finished());
+            lease.finish(Some(true));
+            assert!(two.finished());
+            assert!(!owner.quiescent(&a));
+            owner.publish_hold(42, &a, false);
+            assert!(owner.quiescent(&a));
+            let next = owner.enter(&a, 42);
+            let three = owner.affinity(&a, 1).unwrap();
+            assert!(!Arc::ptr_eq(&one, &three));
+            one.finish();
+            assert!(!three.finished());
+            drop(next);
+            assert!(three.finished());
+            let _ = tx.send(());
+        });
+        let result = rx.recv_timeout(core::time::Duration::from_secs(3));
+        drop(directory);
+        actor.join().unwrap();
+        result.expect("an existing execution required the membership transaction");
+    }
+
+    #[test]
     fn affinity_wait_callbacks_can_reenter_the_original_group_after_departure() {
         struct Wake {
             group: Arc<Group>,
@@ -712,13 +723,19 @@ mod tests {
         let erased: Arc<dyn trames_vfs::IoWake> = wake.clone();
         let signal = trames_vfs::IoSignal::new(7, Arc::downgrade(&erased));
         let _subscription = wait.listen(&signal).unwrap();
+        let second = group.affinity(&a, 4).unwrap();
+        let other = trames_vfs::IoSignal::new(8, Arc::downgrade(&erased));
+        let cancelled = trames_vfs::IoSignal::new(9, Arc::downgrade(&erased));
+        let _observer = second.listen(&other).unwrap();
+        drop(second.listen(&cancelled).unwrap());
         drop(lease);
+        assert!(signal.ready() && other.ready() && !cancelled.ready());
         assert!(wait.finished());
         signal.reset();
         assert!(wait.listen(&signal).is_none());
         wait.finish();
         assert!(!signal.ready());
-        assert_eq!(wake.seen.load(Ordering::Relaxed), 1);
+        assert_eq!(wake.seen.load(Ordering::Relaxed), 2);
     }
 
     #[test]

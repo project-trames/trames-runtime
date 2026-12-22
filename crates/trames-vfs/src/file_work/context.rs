@@ -135,6 +135,9 @@ impl Caller<'_> {
                         | FileCommand::Seals(Some(_))
                 );
         if data
+            || cfg!(any(target_os = "none", test))
+                && matches!(command, FileCommand::Stat)
+                && target.local_data()
             || target.proc_memory_command(&command)
             || target.position_busy(&command)
             || target.daemon_backed()

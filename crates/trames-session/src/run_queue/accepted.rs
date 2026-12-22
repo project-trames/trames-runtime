@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Hosted bindings for accepted child, signal and control calls.
+//! Task-local bindings for accepted child, signal and control calls.
 use alloc::sync::Arc;
 use trames_kernel::{
     children::{Children, WaitCall as ChildCall},
@@ -9,8 +9,8 @@ use trames_kernel::{
 };
 use trames_memory::PageFault;
 use trames_shared::prelude::*;
-use trames_shared::sync::ControlMutex;
 use trames_shared::time::Instant;
+use trames_shared::{queue::Gate, Lock};
 use trames_vfs::{Errno, IoSignal, IoSubscription, PidNamespace};
 
 #[derive(Clone)]
@@ -77,7 +77,7 @@ fn deadline(subs: Option<Arc<Vec<IoSubscription>>>) -> Option<Instant> {
 pub(crate) struct ChildWait {
     // Receipt moves the call out for execution. Only its phase and
     // subscription race with cancellation and readiness checks.
-    call: ControlMutex<Slot<ChildCall>>,
+    call: Gate<Slot<ChildCall>>,
 }
 impl ChildWait {
     #[cfg(all(test, trames_interpreter_conformance))]
@@ -85,7 +85,7 @@ impl ChildWait {
         self.call.try_lock().is_ok()
     }
     pub(super) fn deadline(&self) -> Option<Instant> {
-        let subs = self.call.lock().unwrap().subscription().cloned();
+        let subs = self.call.guard().subscription().cloned();
         deadline(subs)
     }
     #[cfg(all(test, trames_interpreter_conformance))]
@@ -94,7 +94,7 @@ impl ChildWait {
     }
     pub fn accepted(call: ChildCall) -> Arc<Self> {
         Arc::new(Self {
-            call: ControlMutex::new(Slot::new(call)),
+            call: Gate::from(Slot::new(call)),
         })
     }
     /// Complete local waits before allocating a receipt or touching any
@@ -145,7 +145,7 @@ impl ChildWait {
     }
     pub fn ready(&self, family: &Arc<Children>, namespace: &PidNamespace, group: u32) -> bool {
         let check = {
-            let slot = self.call.lock().unwrap();
+            let slot = self.call.guard();
             let Some(call) = slot.pending() else {
                 return slot.terminal();
             };
@@ -155,15 +155,13 @@ impl ChildWait {
     }
     pub fn interruptible(&self) -> bool {
         self.call
-            .lock()
-            .unwrap()
+            .guard()
             .pending()
             .is_some_and(ChildCall::interruptible)
     }
     pub fn external(&self) -> bool {
         self.call
-            .lock()
-            .unwrap()
+            .guard()
             .pending()
             .is_some_and(|c| c.fault().is_some())
     }
@@ -194,7 +192,7 @@ impl ChildWait {
 }
 
 pub(crate) struct SignalWait {
-    call: ControlMutex<Slot<SignalCall>>,
+    call: Gate<Slot<SignalCall>>,
 }
 enum SignalCall {
     Wait(trames_kernel::signal::WaitCall),
@@ -326,7 +324,7 @@ impl SignalWait {
     }
     fn from_call(call: SignalCall) -> Arc<Self> {
         Arc::new(Self {
-            call: ControlMutex::new(Slot::new(call)),
+            call: Gate::from(Slot::new(call)),
         })
     }
     pub fn cancel(&self) {
@@ -345,7 +343,7 @@ impl SignalWait {
     }
     pub fn deadline(&self) -> Option<Instant> {
         let (when, subs) = {
-            let slot = self.call.lock().unwrap();
+            let slot = self.call.guard();
             (
                 slot.pending().and_then(SignalCall::deadline),
                 slot.subscription().cloned(),
@@ -355,7 +353,7 @@ impl SignalWait {
     }
     pub fn ready(&self, task: &IoTask) -> bool {
         let (source, request) = {
-            let slot = self.call.lock().unwrap();
+            let slot = self.call.guard();
             let Some(call) = slot.pending() else {
                 return slot.terminal();
             };
@@ -371,15 +369,13 @@ impl SignalWait {
     }
     pub fn interruptible(&self) -> bool {
         self.call
-            .lock()
-            .unwrap()
+            .guard()
             .pending()
             .is_some_and(SignalCall::interruptible)
     }
     pub fn external(&self) -> bool {
         self.call
-            .lock()
-            .unwrap()
+            .guard()
             .pending()
             .is_some_and(|call| call.fault().is_some())
     }

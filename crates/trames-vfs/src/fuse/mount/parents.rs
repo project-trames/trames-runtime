@@ -235,6 +235,7 @@ impl Parent {
 
 pub(crate) enum ParentStep {
     Waiting,
+    Resource(Arc<trames_memory::PageWait>),
     Host,
     Mutation(Box<Metadata>),
     Complete(FileValue),
@@ -286,7 +287,11 @@ impl PendingNamespace {
     pub(crate) fn host_work(&self) -> bool {
         self.request().map_or(self.host, Metadata::host_work)
     }
-    pub(crate) fn run(&mut self, v: &mut Vfs) -> Result<ParentStep> {
+    pub(crate) fn run(
+        &mut self,
+        v: &mut Vfs,
+        creation: &mut crate::storage::Creation,
+    ) -> Result<ParentStep> {
         let native = self.host_work();
         if !self.source.advance(v)? {
             return Ok(ParentStep::Waiting);
@@ -373,8 +378,15 @@ impl PendingNamespace {
         }
         match self.action.take().unwrap() {
             Action::Mkdir { mode, .. } => v.mkdir_resolved(source, mode)?,
-            Action::Mknod { mode, device, .. } => {
-                v.mknod_resolved(source, mode, device as u64, self.source.trailing)?
+            action @ Action::Mknod { mode, device, .. } => {
+                let scope = crate::resource_io::Scope::enter();
+                let result =
+                    v.mknod_resolved(source, mode, device as u64, self.source.trailing, creation);
+                if let Some(pending) = scope.finish() {
+                    self.action = Some(action);
+                    return Ok(ParentStep::Resource(pending.wait));
+                }
+                result?
             }
             Action::SocketBind { socket, name, .. } => {
                 v.local_bind_resolved(&socket, name, source, self.source.trailing)?

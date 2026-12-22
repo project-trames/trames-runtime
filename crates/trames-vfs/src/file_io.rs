@@ -609,9 +609,19 @@ impl DirectFile {
         Some(position.seek(file_data::Seek::File, length, offset, whence))
     }
     pub fn stat(&self) -> Result<[u8; 128]> {
+        self.stat_fields()?.resolve()
+    }
+    /// An incomplete query remains on the original file work path.
+    pub fn stat_inline(&self) -> Option<Result<[u8; 128]>> {
+        match self.stat_fields() {
+            Err(error) => Some(Err(error)),
+            Ok(stat) => stat.inline().map(Ok),
+        }
+    }
+    fn stat_fields(&self) -> Result<stat_ops::Attributes> {
         #[cfg(all(feature = "hostfs", unix))]
         if let Some(result) = self.data.host_stat() {
-            return result;
+            return result.map(Into::into);
         }
         let file = self
             .file
@@ -633,8 +643,7 @@ impl DirectFile {
             }
         }
         drop(node);
-        out[64..72].copy_from_slice(&self.data.blocks()?.to_le_bytes());
-        Ok(out)
+        Ok(stat_ops::Attributes::file(out, self.data.allocation()?))
     }
 }
 

@@ -90,7 +90,7 @@ pub(super) struct Page {
     pub dirty: Arc<AtomicBool>,
     contents: Slot<Option<Contents>>,
     #[cfg(any(target_os = "none", test))]
-    reading: Slot<Option<Arc<crate::disk_provider::device::PageRead>>>,
+    reading: Slot<Option<Arc<crate::disk_provider::device::Submission>>>,
     fill: Exclusive,
 }
 impl Page {
@@ -430,7 +430,7 @@ impl Cache {
     pub(super) fn fault(
         self: &Arc<Self>,
         offset: u64,
-        read: impl FnOnce() -> Result<Arc<crate::disk_provider::device::PageRead>>,
+        read: impl FnOnce() -> Result<Arc<crate::disk_provider::device::Submission>>,
     ) -> Result<Contents> {
         let page = self.page(offset);
         page.load(Some(self.clone()), || {
@@ -451,16 +451,24 @@ impl Cache {
     }
     /// Called under the original PlainFile byte-write transaction. IO is
     /// write-through, so all retained cache pages remain reconstructible.
+    #[cfg(test)]
     pub fn written(&self, offset: u64, input: &[u8]) {
+        self.written_from(offset, input, None)
+    }
+    pub fn written_from(&self, offset: u64, input: &[u8], source: Option<&SharedPage>) {
         let end = offset + input.len() as u64;
         self.visit(offset & !(PAGE_SIZE - 1), end, |base, page| {
             page.update(|bytes, valid| {
                 let from = offset.max(base);
                 let to = end.min(base + PAGE_SIZE);
-                bytes.copy_write(
-                    (from - base) as usize,
-                    &input[(from - offset) as usize..(to - offset) as usize],
-                );
+                // MAP_SHARED stores can race this older device snapshot.
+                // It must never be copied back over its own live source.
+                if !source.is_some_and(|page| core::ptr::eq(page, bytes)) {
+                    bytes.copy_write(
+                        (from - base) as usize,
+                        &input[(from - offset) as usize..(to - offset) as usize],
+                    );
+                }
                 valid.max((to - base) as usize)
             });
         });

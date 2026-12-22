@@ -945,27 +945,174 @@ fn former_slab_padding_cannot_look_like_a_pin() {
 fn physical_discard_excludes_neighbours_and_is_reusable_after_rejection() {
     let grant = Grant::new(16 << 20);
     let heap = Arena::new();
-    attach(&heap, &grant);
+    let total = attach(&heap, &grant);
     let pool = heap.pools().next().unwrap();
     let count = 4 * elastic::MIN_PAGES;
-    pool.claim(1, count + 1).unwrap();
+    pool.claim(0, count + 2).unwrap();
+    let low = pool.base + PAGE;
+    let high = pool.base + (count + 1) * PAGE;
     for accept in [false, true] {
-        let mut sent = false;
-        pool.discard(1, count, |start, bytes| {
-            sent = true;
-            assert!(start >= pool.base + PAGE);
-            assert!(start + bytes <= pool.base + (count + 1) * PAGE);
-            assert_eq!((start | bytes) % (2 << 20), 0);
-            assert!(pool.claim(1, count + 1).is_err());
-            if accept {
-                unsafe { (start as *mut u8).write_bytes(0xa5, bytes) };
-            }
-        });
-        assert!(sent);
+        let mut sent = 0;
         pool.release(1, count);
+        assert_eq!(
+            heap.reclaim(
+                || 0,
+                |start, bytes| {
+                    sent += bytes;
+                    assert!(start >= low);
+                    assert!(start + bytes <= high);
+                    assert_eq!((start | bytes) % elastic::BLOCK, 0);
+                    assert!(pool.claim(1, count + 1).is_err());
+                    assert!(heap.frame_at(start).is_none());
+                    if accept {
+                        unsafe { (start as *mut u8).write_bytes(0xa5, bytes) };
+                    }
+                    accept
+                },
+                |bytes| assert_eq!(bytes, 0)
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            sent,
+            (high & !(elastic::BLOCK - 1)) - low.next_multiple_of(elastic::BLOCK)
+        );
+        assert_eq!(heap.usage(), (total, 2 * PAGE));
+        heap.reclaim(|| 0, |_, _| panic!("old hint replayed"), |_| {});
         pool.claim(1, count + 1).unwrap();
     }
-    pool.release(1, count);
+    pool.release(0, count + 2);
+    empty(&heap);
+}
+
+#[test]
+fn fragmented_final_release_can_withdraw_and_regrow_the_original_grant() {
+    let grant = Grant::new(10 << 20);
+    let heap = Arena::new();
+    let total = attach(&heap, &grant);
+    let pool = heap.pools().next().unwrap();
+    let start = pool.run(elastic::MIN_PAGES, elastic::BLOCK).unwrap();
+    let address = pool.base + start * PAGE;
+    let limit = start + elastic::MIN_PAGES;
+    let last = limit - 11;
+    let frame = heap.frame_at(pool.base + last * PAGE).unwrap();
+    let device = std::sync::Arc::new(42);
+    unsafe { frame.pin(|| device.clone()) };
+    // A mixed sequence of whole pages and cache batches leaves the
+    // translation and device reference in place until their last owner.
+    pool.release(start, last - start);
+    for page in last + 1..limit {
+        pool.release_group_mask(page / WORD, 1 << (page % WORD), 1);
+    }
+    heap.reclaim(|| 0, |_, _| panic!("live device page returned"), |_| {});
+    assert_eq!(*unsafe { frame.unpin::<i32>() }.unwrap(), 42);
+    pool.release_group_mask(last / WORD, 1 << (last % WORD), 1);
+    let lent = heap.reclaim(
+        || elastic::BLOCK,
+        |at, bytes| {
+            assert_eq!((at, bytes), (address, elastic::BLOCK));
+            assert_eq!(
+                heap.reclaim(|| 0, |_, _| unreachable!(), |_| unreachable!()),
+                None
+            );
+            assert!(pool.claim(start, limit).is_err());
+            true
+        },
+        |bytes| assert_eq!(bytes, elastic::BLOCK),
+    );
+    assert_eq!(lent, Some(elastic::BLOCK));
+    assert_eq!(heap.usage(), (total - elastic::BLOCK, 0));
+    assert!(pool.claim(start, limit).is_err());
+    for page in start..limit {
+        assert!(heap.frame_at(pool.base + page * PAGE).is_none());
+    }
+    heap.reclaim(|| 0, |_, _| panic!("reactivation needs no device"), |_| {});
+    assert_eq!(heap.usage(), (total, 0));
+    pool.claim(start, limit).unwrap();
+    assert!(heap.frame_at(address).is_some());
+    pool.release(start, elastic::MIN_PAGES);
+    empty(&heap);
+}
+
+#[test]
+fn a_new_request_can_retry_a_rejected_grant_without_polling_the_host() {
+    let grant = Grant::new(12 << 20);
+    let heap = Arena::new();
+    let total = attach(&heap, &grant);
+    let block = elastic::BLOCK;
+    let mut attempts = 0;
+    heap.reclaim(
+        || 2 * block + 1,
+        |_, _| {
+            attempts += 1;
+            attempts == 1
+        },
+        |bytes| assert_eq!(bytes, block),
+    );
+    assert!(attempts > 1);
+    heap.reclaim(
+        || 2 * block + 1,
+        |_, _| panic!("idle must not retry a failed offer"),
+        |bytes| assert_eq!(bytes, block),
+    );
+    heap.reclaim(
+        || 2 * block + 2,
+        |_, _| true,
+        |bytes| assert_eq!(bytes, 2 * block),
+    );
+    assert_eq!(heap.usage(), (total - 2 * block, 0));
+    heap.reclaim(
+        || block + 3,
+        |_, _| unreachable!(),
+        |bytes| assert_eq!(bytes, block),
+    );
+    heap.reclaim(|| 4, |_, _| unreachable!(), |bytes| assert_eq!(bytes, 0));
+    assert_eq!(heap.usage(), (total, 0));
+    empty(&heap);
+}
+
+#[test]
+fn short_grants_and_busy_collectors_never_block_unrelated_pages() {
+    use std::sync::mpsc::channel;
+    let grant = Grant::new(8 << 20);
+    let heap = Arena::new();
+    let total = attach(&heap, &grant);
+    let pool = heap.pools().next().unwrap();
+    std::thread::scope(|scope| {
+        let (tx, rx) = channel();
+        let (go, done) = channel();
+        let shared = &heap;
+        let collector = scope.spawn(move || {
+            let mut first = true;
+            shared.reclaim(
+                || 2 * elastic::BLOCK,
+                |at, _| {
+                    if !core::mem::take(&mut first) {
+                        return false;
+                    }
+                    tx.send(at).unwrap();
+                    done.recv_timeout(std::time::Duration::from_secs(3))
+                        .unwrap();
+                    true
+                },
+                |_| {},
+            )
+        });
+        let address = rx.recv().unwrap();
+        let page = pool.single(false).unwrap();
+        let other = pool.base + page * PAGE;
+        assert!(!(address..address + elastic::BLOCK).contains(&other));
+        assert!(heap.frame_at(other).is_some());
+        assert_eq!(
+            heap.reclaim(|| 0, |_, _| unreachable!(), |_| unreachable!()),
+            None
+        );
+        go.send(()).unwrap();
+        assert_eq!(collector.join().unwrap(), Some(elastic::BLOCK));
+        assert_eq!(heap.usage(), (total - elastic::BLOCK, PAGE));
+        pool.release(page, 1);
+    });
+    heap.reclaim(|| 0, |_, _| true, |_| {});
     empty(&heap);
 }
 

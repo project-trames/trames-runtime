@@ -6,10 +6,8 @@ use alloc::{boxed::Box, sync::Arc};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use trames_shared::io::{self, Seek, SeekFrom, Write};
 
-#[path = "../../../../crates/trames-vfs/src/storage/log_file.rs"]
-mod log_file;
+use super::{log_file, provider};
 use provider::{Key, Stage};
-use trames_vfs::disk_provider as provider;
 
 #[derive(Default)]
 struct Device {
@@ -56,7 +54,7 @@ impl provider::RecordIo for File {
         Ok(())
     }
 }
-pub fn check() {
+pub fn check_private_store() {
     for key in [
         Key::Data(0),
         Key::Grant(u64::MAX),

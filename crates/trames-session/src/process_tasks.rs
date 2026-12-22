@@ -28,6 +28,11 @@ impl<C: Cpu> Handle<C> {
     pub fn same(&self, other: &Self) -> bool {
         self.0.same(&other.0)
     }
+    /// The original group remains authoritative even if the numeric task
+    /// ID is reused while its creator is waiting for body admission.
+    pub fn request_exit(&self, status: i32) {
+        self.1.request_exit(status);
+    }
     fn try_read_body(&self) -> Option<Read<C>> {
         let value = self.0.read_owned();
         value.is_some().then_some(Read { value })
@@ -108,14 +113,14 @@ fn obtain<T>(
 }
 pub(crate) fn admit<C: Cpu>(
     jobs: &[Box<crate::run_queue::Job<C>>],
-    target: &alloc::sync::Weak<dyn trames_shared::IoWake>,
+    route: &crate::run_queue::CheckpointRoute<'_, C>,
 ) -> Result<Cohort<C>, AdmissionWait> {
     let mut cohort = Cohort {
         _permits: Vec::with_capacity(jobs.len()),
     };
     for job in jobs {
         let task = job.work.task.as_ref().expect("original checkpoint task");
-        assert!(cohort.include(task, target)?, "original checkpoint body");
+        assert!(cohort.include(task, route)?, "original checkpoint body");
     }
     Ok(cohort)
 }
@@ -123,9 +128,9 @@ impl<C: Cpu> Cohort<C> {
     pub fn include(
         &mut self,
         task: &Handle<C>,
-        target: &alloc::sync::Weak<dyn trames_shared::IoWake>,
+        route: &crate::run_queue::CheckpointRoute<'_, C>,
     ) -> Result<bool, AdmissionWait> {
-        let Some(permit) = admit_one(task, 0, target)? else {
+        let Some(permit) = admit_one_with(task, 0, || route.target())? else {
             return Ok(false);
         };
         self._permits.push(permit);

@@ -18,6 +18,9 @@ pub(super) fn holding<T: Send + Sync + 'static>(
         _owner: Arc<T>,
     }
     impl<T: Send + Sync> trames_shared::ResourceWait for Held<T> {
+        fn event_only(&self) -> bool {
+            self.wait.event_only()
+        }
         fn ready(&self) -> bool {
             self.wait.ready()
         }
@@ -169,7 +172,6 @@ impl Drop for Scope {
         drop(retired);
     }
 }
-#[cfg(any(target_os = "none", test))]
 pub(super) fn can_suspend() -> bool {
     CURRENT.with(|current| {
         current

@@ -114,14 +114,14 @@ impl Seccomp {
     }
     pub(super) fn admit_birth(
         &self,
-        target: &alloc::sync::Weak<dyn trames_shared::IoWake>,
+        target: impl FnOnce() -> alloc::sync::Weak<dyn trames_shared::IoWake>,
         pid: u32,
     ) -> Result<trames_shared::Admission<Vec<alloc::sync::Weak<Policy>>>, super::tasks::AdmissionWait>
     {
         if let Some(permit) = self.group.try_admit() {
             return Ok(permit);
         }
-        let signal = trames_shared::IoSignal::new(pid, target.clone());
+        let signal = trames_shared::IoSignal::new(pid, target());
         let subscriptions = vec![self.group.subscribe(&signal)];
         self.group.try_admit().ok_or(super::tasks::AdmissionWait {
             signal,

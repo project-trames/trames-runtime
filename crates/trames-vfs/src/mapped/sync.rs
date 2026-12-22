@@ -21,6 +21,9 @@ impl Ticket {
     }
 }
 impl ResourceWait for Ticket {
+    fn event_only(&self) -> bool {
+        true
+    }
     fn ready(&self) -> bool {
         self.ready()
     }
@@ -34,6 +37,8 @@ struct Page {
     ticket: Option<Arc<Ticket>>,
     generation: u64,
     written: usize,
+    #[cfg(any(target_os = "none", test))]
+    issued: Option<file_data::Issued>,
     done: bool,
     write: bool,
     resources: Option<CgroupResourceContext>,
@@ -46,6 +51,8 @@ impl Page {
             ticket: None,
             generation: 0,
             written: 0,
+            #[cfg(any(target_os = "none", test))]
+            issued: None,
             done: false,
             write,
             resources: None,
@@ -88,6 +95,18 @@ impl Page {
                 .load(Ordering::Relaxed)
                 .wrapping_add(self.page.external_version());
         }
+        #[cfg(any(target_os = "none", test))]
+        if let Some(issued) = &self.issued {
+            let Some(result) = issued.request.take() else {
+                return Err(issued.request.pending());
+            };
+            self.issued = None;
+            let n = result?.len();
+            if n == 0 {
+                return Err(Errno(5));
+            }
+            self.written += n;
+        }
         if self.generation
             != self
                 .page
@@ -104,15 +123,25 @@ impl Page {
             // their dirty publication; an older parked snapshot must not be
             // copied back into the canonical page after a newer write.
             let mut bytes = [0; PAGE_SIZE as usize];
-            self.page
-                .bytes
-                .load()
-                .copy_read(self.written, &mut bytes[self.written..count]);
+            let Some(source) = self.page.resident_page() else {
+                self.complete();
+                return Ok(());
+            };
+            source.copy_read(self.written, &mut bytes[self.written..count]);
+            let at = self.offset + self.written as u64;
+            let input = &bytes[self.written..count];
+            // Only a retained caller can resume a detached device operation.
+            // Keep a short write's suffix in this ticket, outside the guard.
+            #[cfg(any(target_os = "none", test))]
+            if let Some(issued) =
+                data.submit_write(at, input, file_data::DeviceWrite::Mapped(source))?
+            {
+                let error = issued.request.pending();
+                self.issued = Some(issued);
+                return Err(error);
+            }
             let scope = resource_io::Scope::enter();
-            let result = data.write_at(
-                self.offset + self.written as u64,
-                &bytes[self.written..count],
-            );
+            let result = data.write_at(at, input);
             let pending = scope.finish();
             let progress = match &result {
                 Ok(count) => *count,
@@ -160,12 +189,8 @@ impl Drop for Page {
     }
 }
 
-/// The tree contains original data capabilities, including every mapped layer.
-/// Capturing once prevents a resumed sync from marking finished pages dirty.
-#[cfg(any(target_os = "none", test))]
-pub(crate) type Barrier = Option<(u64, Arc<crate::disk_provider::device::PageRead>)>;
-#[cfg(not(any(target_os = "none", test)))]
-pub(crate) type Barrier = ();
+/// The original plain provider owns each physical barrier, including when
+/// reached through mmap, reclamation, a layer, or a filesystem-wide sync.
 pub(crate) struct DataSync {
     operation: Operation,
     step: Step,
@@ -187,7 +212,11 @@ pub(crate) enum Operation {
     },
 }
 enum Step {
-    Plain(Arc<file_data::PlainFile>),
+    Plain {
+        data: Arc<file_data::PlainFile>,
+        #[cfg(any(target_os = "none", test))]
+        barrier: file_data::Barrier,
+    },
     Layer {
         node: NodeRef,
         backing: Box<DataSync>,
@@ -264,7 +293,11 @@ impl DataSync {
             });
         }
         let step = match data {
-            FileData::Plain(data) if backend => Step::Plain(data.clone()),
+            FileData::Plain(data) if backend => Step::Plain {
+                data: data.clone(),
+                #[cfg(any(target_os = "none", test))]
+                barrier: Default::default(),
+            },
             FileData::Plain(_) => Step::Done,
             FileData::Mapped(mapped) => Step::Mapped {
                 data: mapped.data.clone(),
@@ -312,22 +345,22 @@ impl DataSync {
         })
     }
     pub(crate) fn run(&mut self) -> Result<()> {
-        self.run_inner(None)
-    }
-    pub(crate) fn run_inner(&mut self, cursor: Option<&mut Barrier>) -> Result<()> {
         if self.done {
             return Ok(());
         }
         match &mut self.step {
-            Step::Plain(data) => match self.operation {
+            Step::Plain {
+                data,
+                #[cfg(any(target_os = "none", test))]
+                barrier,
+            } => match self.operation {
+                #[cfg(any(target_os = "none", test))]
+                Operation::Dirty => data.sync_cursor(false, true, barrier)?,
+                #[cfg(not(any(target_os = "none", test)))]
                 Operation::Dirty => data.sync_dirty()?,
                 Operation::File(data_only) => {
                     #[cfg(any(target_os = "none", test))]
-                    if let Some(saved) = cursor {
-                        data.sync_cursor(data_only, saved)?;
-                    } else {
-                        data.sync(data_only)?;
-                    }
+                    data.sync_cursor(data_only, false, barrier)?;
                     #[cfg(not(any(target_os = "none", test)))]
                     data.sync(data_only)?;
                 }
@@ -338,12 +371,12 @@ impl DataSync {
                 } => data.sync_range(offset, length, flags)?,
             },
             Step::Layer { node, backing } => {
-                let _node = if cursor.is_some() {
+                let _node = if resource_io::can_suspend() {
                     node.state.read_for_io()?
                 } else {
                     node.borrow()
                 };
-                backing.run_inner(cursor)?;
+                backing.run()?;
             }
             Step::Mapped {
                 data,
@@ -355,7 +388,7 @@ impl DataSync {
                     page.step(data, state)?;
                     self.retired.push_back(pages.pop_front().unwrap());
                 }
-                backing.run_inner(cursor)?;
+                backing.run()?;
             }
             Step::Done => {}
         }
@@ -433,7 +466,11 @@ impl Resource {
             .collect();
         let backing = DataSync {
             operation: Operation::File(false),
-            step: Step::Plain(plain),
+            step: Step::Plain {
+                data: plain,
+                #[cfg(any(target_os = "none", test))]
+                barrier: Default::default(),
+            },
             done: false,
             retired: PageQueue::default(),
         };

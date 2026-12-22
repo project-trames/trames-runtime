@@ -11,7 +11,7 @@ struct File {
     data: Arc<file_data::PlainFile>,
 }
 type Wait = Arc<trames_memory::PageWait>;
-struct Provider<'a>(&'a FsHandle, u64);
+struct Provider<'a>(&'a FsHandle, u64, &'a RefCell<storage::Creation>);
 
 fn capture<T>(operation: impl FnOnce() -> Result<T>) -> Completion<T, Wait> {
     let scope = resource_io::Scope::enter();
@@ -29,7 +29,7 @@ impl<R: Read> staging::Backend<R, File, Wait> for Provider<'_> {
     fn create(&self) -> Completion<File, Wait> {
         capture(|| {
             let storage::FileData::Plain(data) =
-                Vfs::filesystem_empty_data(&mut self.0.borrow_mut())?
+                Vfs::filesystem_empty_data(&mut self.0.borrow_mut(), &mut self.2.borrow_mut())?
             else {
                 return Err(Errno(5));
             };
@@ -53,12 +53,14 @@ impl<R: Read> staging::Backend<R, File, Wait> for Provider<'_> {
 pub(crate) struct StagedImport<R> {
     work: staging::StagedImport<R, File, Wait>,
     pub(super) expected: Option<u64>,
+    creation: RefCell<storage::Creation>,
 }
 impl<R: Read> StagedImport<R> {
     pub(crate) fn new(reader: R) -> Self {
         Self {
             work: staging::StagedImport::new(reader),
             expected: None,
+            creation: Default::default(),
         }
     }
     pub(crate) fn wait(&self) -> Option<&Wait> {
@@ -71,12 +73,14 @@ impl<R: Read> StagedImport<R> {
         self.work.bytes()
     }
     pub(crate) fn discard(&mut self) {
+        *self.creation.get_mut() = Default::default();
         self.work.discard()
     }
     pub(crate) fn run(&mut self, fs: &FsHandle, cancelled: &impl Fn() -> bool) -> Result<bool> {
-        let complete = self
-            .work
-            .run(&Provider(fs, self.expected.unwrap_or(0)), cancelled)?;
+        let complete = self.work.run(
+            &Provider(fs, self.expected.unwrap_or(0), &self.creation),
+            cancelled,
+        )?;
         if complete && self.expected.is_some_and(|size| size != self.work.bytes()) {
             // A short indexed read cannot publish an incomplete inode.
             return Err(Errno(5));

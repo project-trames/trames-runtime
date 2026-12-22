@@ -65,6 +65,9 @@ struct TargetPage {
     page: Arc<PageWait>,
 }
 impl trames_shared::ResourceWait for TargetPage {
+    fn event_only(&self) -> bool {
+        self.page.event_only()
+    }
     fn ready(&self) -> bool {
         !self.report.alive() || self.page.ready()
     }

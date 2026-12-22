@@ -103,14 +103,14 @@ struct Conflict {
     at: Option<u64>,
 }
 impl trames_shared::ResourceWait for Conflict {
+    fn event_only(&self) -> bool {
+        true
+    }
     fn ready(&self) -> bool {
         !self.layout.state.inspect(|s| s.blocked(self.at))
     }
     fn subscribe(&self, signal: &Arc<IoSignal>) -> Vec<IoSubscription> {
         vec![self.layout.subscribe(signal)]
-    }
-    fn deadline(&self) -> Option<trames_shared::time::Instant> {
-        None
     }
 }
 

@@ -982,6 +982,9 @@ struct MemoryWait {
     stalled: PressureStall,
 }
 impl trames_shared::ResourceWait for MemoryWait {
+    fn event_only(&self) -> bool {
+        self.resource.event_only()
+    }
     fn ready(&self) -> bool {
         let ready = self.resource.ready();
         if ready {

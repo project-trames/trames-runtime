@@ -13,6 +13,7 @@ impl Vfs {
         mode: u32,
         publication: Option<&DirectFiles>,
         reservation: fd_table::ReservedFd,
+        creation: storage::Creation,
     ) -> Result<u32> {
         let (directory, parent) = self.directory_resolved(entry)?;
         directory.writable()?;
@@ -53,52 +54,72 @@ impl Vfs {
             );
             (inherited.unwrap_or(gid), attrs)
         };
-        let content = Content::File(self.empty_data_at(&directory)?);
-        let _namespace = fs.namespace.for_caller()?;
-        let mut data = fs.borrow_mut();
-        data.admit_inode()?;
-        let object_inode = match &content {
-            Content::File(file) => file.inode(),
-            _ => None,
-        };
-        let inode = if let Some(inode) = object_inode {
-            inode
-        } else if let Some(o) = &data.overlay {
-            o.allocate_inode()?
-        } else {
-            let inode = data.next_inode;
-            data.next_inode = inode.checked_add(1).ok_or(Errno(28))?;
-            inode
-        };
-        let mut node = Inode::new(Node {
-            identity: 0,
-            record_locks: Default::default(),
-            whole_locks: Default::default(),
-            notifications: Default::default(),
-            path_hint: Default::default(),
-            device: directory.mount.as_ref().map_or(0xfd01, |m| m.device),
-            content,
-            mode: file_mode,
-            uid,
-            gid,
-            volatile: false,
-            inode,
-            links: 0,
-            times: [storage::Timestamp::now(); 3],
-            xattrs: attrs,
-            seals: None,
-        });
-        node.tmpfile = initial(flags).into();
-        let node = Arc::new(node);
-        data.track_inode(&node)?;
-        drop(data);
-        drop(_namespace);
-        if let Some(o) = fs.overlay_handle() {
-            o.prepare_tmpfile(&node)?;
-        }
-        if let Content::File(data) = &mut node.borrow_mut().content {
-            data.orphan(true);
-        }
+        let mut reservation = Some(reservation);
+        let (inode, node) = self.create_file(
+            &directory,
+            creation,
+            |_, file| {
+                let content = Content::File(file);
+                let _namespace = fs.namespace.for_caller()?;
+                let mut data = fs.borrow_mut();
+                data.admit_inode()?;
+                let object_inode = match &content {
+                    Content::File(file) => file.inode(),
+                    _ => None,
+                };
+                let inode = if let Some(inode) = object_inode {
+                    inode
+                } else if let Some(o) = &data.overlay {
+                    o.allocate_inode()?
+                } else {
+                    let inode = data.next_inode;
+                    data.next_inode = inode.checked_add(1).ok_or(Errno(28))?;
+                    inode
+                };
+                let mut node = Inode::new(Node {
+                    identity: 0,
+                    record_locks: Default::default(),
+                    whole_locks: Default::default(),
+                    notifications: Default::default(),
+                    path_hint: Default::default(),
+                    device: directory.mount.as_ref().map_or(0xfd01, |m| m.device),
+                    content,
+                    mode: file_mode,
+                    uid,
+                    gid,
+                    volatile: false,
+                    inode,
+                    links: 0,
+                    times: [storage::Timestamp::now(); 3],
+                    xattrs: attrs,
+                    seals: None,
+                });
+                node.tmpfile = initial(flags).into();
+                let node = Arc::new(node);
+                data.track_inode(&node)?;
+                drop(data);
+                drop(_namespace);
+                if let Some(o) = fs.overlay_handle() {
+                    o.prepare_tmpfile(&node)?;
+                }
+                if let Content::File(data) = &mut node.borrow_mut().content {
+                    data.orphan(true);
+                }
+                Ok((inode, node))
+            },
+            |creation| {
+                let original = Self::original_inode(&directory, &parent);
+                file_work::ResourceOpen {
+                    entry: (directory.clone(), Some(ResolvedTarget::Inode(original))),
+                    flags,
+                    mode,
+                    path_truncate: PATH_TRUNCATE,
+                    phase: file_work::OpenPhase::New(creation),
+                    publication: publication.cloned(),
+                    reservation: reservation.take(),
+                }
+            },
+        )?;
         let mut label = directory.key.clone();
         if label != b"/" {
             label.push(b'/');
@@ -128,7 +149,7 @@ impl Vfs {
             flags,
             mode,
             publication,
-            reservation,
+            reservation.unwrap(),
         )
     }
 }

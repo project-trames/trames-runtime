@@ -47,7 +47,7 @@ impl<C: Cpu> Lifecycle<C> {
                 }
                 p.cpu.clear_parked_reservation();
                 if let Err(error) = p.memory.publish_joined() {
-                    self.report.lock().unwrap().error = Some(error.into());
+                    self.reports.fail(error.into());
                     epoch.fail();
                     return;
                 }

@@ -97,6 +97,9 @@ impl PageWait {
         subscriptions.push(self.completion(signal));
         subscriptions
     }
+    pub fn event_only(&self) -> bool {
+        self.resource.as_ref().is_none_or(|wait| wait.event_only())
+    }
     pub fn deadline(&self) -> Option<trames_shared::time::Instant> {
         self.resource
             .as_ref()
@@ -110,6 +113,9 @@ impl PageWait {
     }
 }
 impl trames_shared::ResourceWait for PageWait {
+    fn event_only(&self) -> bool {
+        self.event_only()
+    }
     fn ready(&self) -> bool {
         self.ready()
     }

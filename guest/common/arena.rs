@@ -238,6 +238,7 @@ struct Pool {
     summary: *mut Available,
     chunk_summary: *mut Available,
     slots: *mut Slots,
+    returns: elastic::Returns,
     reserved: AtomicUsize,
     low: AtomicUsize,
     high: AtomicUsize,
@@ -319,7 +320,8 @@ impl Pool {
             let need = size_of::<Self>()
                 + n * (PAGE + size_of::<Slots>())
                 + groups * size_of::<Group>()
-                + (chunks + top) * size_of::<Available>();
+                + (chunks + top) * size_of::<Available>()
+                + elastic::Returns::words(n) * size_of::<AtomicU64>();
             if need <= bytes {
                 lo = n;
             } else {
@@ -355,7 +357,9 @@ impl Pool {
                 null_mut()
             };
             let slots = summary.add(chunks + top).cast::<Slots>();
+            let hints = slots.add(pages).cast::<AtomicU64>();
             if !zeroed {
+                hints.write_bytes(0, elastic::Returns::words(pages));
                 groups.write_bytes(0, n);
                 summary.write_bytes(0, chunks + top);
                 // Session RAM arrives zeroed. For later non-pristine grants
@@ -374,6 +378,7 @@ impl Pool {
                 summary,
                 chunk_summary,
                 slots,
+                returns: elastic::Returns::new(base, prefix, pages, hints),
                 reserved: AtomicUsize::new(0),
                 low: AtomicUsize::new(prefix / WORD),
                 high: AtomicUsize::new(n - 1),
@@ -439,14 +444,9 @@ impl Pool {
         }
     }
     fn release(&self, start: usize, n: usize) {
-        #[cfg(not(test))]
-        if n >= elastic::MIN_PAGES && start >= self.prefix {
-            // Still exclusive, including against a simultaneous allocator.
-            // This call never touches a stale CPU alias or outstanding DMA.
-            self.discard(start, n, super::return_ram);
-        }
         account(&self.reserved, (n * PAGE).wrapping_neg());
         self.clear(start, start + n);
+        self.returns.note(start, start + n);
         // Reuse released multi-page buffers before extending the working set.
         if n > 1 && start < self.extent.load(Relaxed) {
             if PARALLEL_HEAP {
@@ -936,6 +936,10 @@ impl Pool {
         account(&self.reserved, (n * PAGE).wrapping_neg());
         let old = clear_bits(&self.group(group).pages, bits);
         debug_assert_eq!(old & bits, bits);
+        self.returns.note(
+            group * WORD + bits.trailing_zeros() as usize,
+            (group + 1) * WORD - bits.leading_zeros() as usize,
+        );
     }
     fn free(&self, addr: usize, block: Block) {
         let Block {
@@ -980,6 +984,7 @@ impl Pool {
 mod scatter;
 
 struct Arena {
+    collector: elastic::Collector,
     first: AtomicPtr<Pool>,
     index: index::Index,
     used: AtomicIsize,
@@ -990,6 +995,7 @@ struct Arena {
 impl Arena {
     const fn new() -> Self {
         Self {
+            collector: elastic::Collector::new(),
             first: AtomicPtr::new(null_mut()),
             index: index::Index::new(),
             used: AtomicIsize::new(0),
@@ -1058,9 +1064,11 @@ impl Arena {
         self.index.get(addr).expect("outside resident grants")
     }
     fn usage(&self) -> (usize, usize) {
-        self.pools().fold((0, 0), |(total, reserved), p| {
+        let (total, reserved) = self.pools().fold((0, 0), |(total, reserved), p| {
             (total + p.pages * PAGE, reserved + p.reserved.load(Relaxed))
-        })
+        });
+        let lent = self.collector.withheld.load(Acquire);
+        (total.saturating_sub(lent), reserved.saturating_sub(lent))
     }
     // Per-CPU batches can publish a remote release before the original
     // allocation. Carry the signed balance through zero until both flush.
@@ -1357,7 +1365,7 @@ pub(super) unsafe fn boot_input(
 
 // SAFETY: all callers use the original layout, which distinguishes a
 // slab slot from a run. Ownership of the old allocation is exclusive
-// through resize. Releasing a final large run can surrender physical backing.
+// through resize. Deallocation only schedules physical reclamation.
 unsafe impl GlobalAlloc for Arena {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         self.prepare();
@@ -1478,6 +1486,16 @@ pub(crate) mod probe;
 #[cfg(test)]
 #[path = "arena_tests.rs"]
 mod tests;
+
+#[cfg(not(test))]
+pub(super) fn reclaim(requested: impl Fn() -> usize, publish: impl FnOnce(usize)) {
+    // Only the owner may surrender its cache. A different CPU can still
+    // provide the entire collection pass without waiting for this one.
+    if requested() & !(elastic::BLOCK - 1) > HEAP.collector.withheld.load(Acquire) {
+        drain_local();
+    }
+    HEAP.reclaim(requested, super::return_ram, publish);
+}
 
 #[cfg(not(test))]
 pub(super) fn drain_local() {

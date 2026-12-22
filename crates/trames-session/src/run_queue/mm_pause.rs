@@ -45,6 +45,11 @@ impl<M> Paused<M> {
             self.state.lock()
         }
     }
+    /// The owning CPU lost admission before publishing the record.
+    #[cfg(not(target_os = "none"))]
+    pub fn withdraw(&self) -> Box<M> {
+        self.state().retire().expect("unpublished handoff")
+    }
     /// Safe under the queue/domain locks: notification never drops a task attachment.
     pub fn abort(&self) {
         self.state().abort();

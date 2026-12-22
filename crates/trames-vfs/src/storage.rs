@@ -14,9 +14,15 @@ pub(super) use native_io::sync_backing_range;
 use trames_shared::io;
 use trames_shared::{io::Read, io::Write};
 use trames_shared::{time::SystemTime, time::UNIX_EPOCH};
+mod allocation;
+pub(crate) use allocation::Blocks;
 mod cap_record;
+mod creation;
+pub(super) use creation::Creation;
 mod io_write;
 mod journal;
+#[cfg(all(target_os = "none", feature = "kernel-link"))]
+pub(crate) mod link_probe;
 mod log_file;
 use log_file::LogFile;
 #[cfg(test)]
@@ -139,7 +145,10 @@ mod version;
 pub(super) use version::{DataVersion, Validation};
 pub(super) struct DiskObject {
     pub(super) capabilities: Option<file_caps::FileCaps>,
-    pub(super) length: u64,
+    #[cfg(any(target_os = "none", test))]
+    pub(super) issued: Option<alloc::sync::Weak<provider::device::Submission>>,
+    #[cfg(any(target_os = "none", test))]
+    pub(super) writeback: Option<Box<crate::file_data::Barrier>>,
     pub(super) backing: Arc<DiskBacking>,
 }
 // Backing identity, weak handles and its scalar charge cross the I/O boundary.
@@ -165,6 +174,8 @@ impl FileHandles {
     }
 }
 pub(super) struct DiskBacking {
+    // A disk completion and the inode use the very same logical end.
+    pub(super) length: core::sync::atomic::AtomicU64,
     pub(super) remove_on_drop: core::sync::atomic::AtomicBool,
     // An open-unlinked file must keep the store's exclusive lock alive.
     pub(super) _store: Option<Arc<DiskStore>>,
@@ -295,6 +306,15 @@ impl DiskBacking {
             .map(|store| store.io.as_ref())
             .ok_or(Errno(95))
     }
+    #[cfg(any(target_os = "none", test))]
+    pub(super) fn write_channel(&self) -> Option<&dyn provider::device::Channel> {
+        self._store
+            .as_ref()
+            .filter(|s| s.exclusive_data)?
+            .io
+            .page_channel()
+            .filter(|channel| channel.async_writes())
+    }
     fn sync_needs_write(&self) -> bool {
         self._store
             .as_ref()
@@ -310,6 +330,8 @@ impl DiskBacking {
         Ok(())
     }
     pub(super) fn mark_caps_dirty(&self) {
+        #[cfg(any(target_os = "none", test))]
+        self.allocation_changed();
         self.mark_dirty(2);
         if let Some(store) = &self._store {
             store.objects_generation.fetch_add(1, Ordering::Relaxed);
@@ -347,11 +369,7 @@ impl DiskBacking {
             }
         };
         if self.exclusive_data() {
-            self.files.with(|files| {
-                if files.allocation_revision == revision {
-                    files.blocks = Some(blocks);
-                }
-            });
+            self.publish_blocks(revision, blocks);
         }
         Ok(blocks)
     }
@@ -645,14 +663,18 @@ impl FileData {
             }
         }
     }
+    #[cfg(test)]
     pub fn blocks(&self) -> Result<u64> {
+        self.allocation()?.resolve()
+    }
+    pub(super) fn allocation(&self) -> Result<Blocks> {
         match self {
-            Self::Plain(data) => data.blocks(),
-            Self::Mapped(data) => data.blocks(),
-            Self::Layer(file) => file.read(FileData::blocks),
-            Self::Shared(file) => Ok(file.allocated().div_ceil(512) as u64),
+            Self::Plain(data) => data.allocation(),
+            Self::Mapped(data) => data.allocation(),
+            Self::Layer(file) => file.read(FileData::allocation),
+            Self::Shared(file) => Ok(Blocks::Ready(file.allocated().div_ceil(512) as u64)),
             Self::Lower(node) => match &node.borrow().content {
-                Content::File(data) => data.blocks(),
+                Content::File(data) => data.allocation(),
                 _ => Err(Errno(5)),
             },
         }
@@ -905,6 +927,14 @@ struct ManifestSnapshot {
     // image may be used for further publication or orphan reclamation.
     uncertain: bool,
     wal_file: Option<LogFile>,
+    #[cfg(any(target_os = "none", test))]
+    directory: Option<journal::DirectorySync>,
+    #[cfg(any(target_os = "none", test))]
+    removal: Option<journal::Removal>,
+    #[cfg(any(target_os = "none", test))]
+    opening: Option<provider::device::Opening>,
+    #[cfg(any(target_os = "none", test))]
+    publication: Option<Box<journal::Publication>>,
     scratch: Vec<u8>,
     operations: Vec<journal::Op>,
 }
@@ -966,41 +996,6 @@ impl DiskStore {
             newborn: Default::default(),
         })
     }
-    pub fn create(self: &Arc<Self>, inode: u64) -> Result<FileData> {
-        // Only failed unpublished allocations can reuse an inode. Serialize
-        // their removal with a durable sweep, rechecking after admission.
-        // An unrelated or hostile path is always subject to create_new.
-        if self.objects.contains(inode) {
-            let checkpoint = self.checkpoint.acquire()?;
-            if checkpoint.as_ref().is_some_and(ManifestSnapshot::failed) {
-                return Err(Errno(5));
-            }
-            self.objects.reclaim(inode, |ino| self.remove_object(ino))?;
-        }
-        let file = self.io.create_object(inode)?;
-        drop(self.newborn.replace(Some((inode, file.clone()))));
-        self.objects_generation.fetch_add(1, Ordering::Relaxed);
-        Ok(FileData::disk(DiskObject {
-            capabilities: None,
-            length: 0,
-            backing: Arc::new(DiskBacking {
-                files: trames_shared::state::Slot::new(FileHandles {
-                    entries: [None, Some(Arc::downgrade(&file))],
-                    newborn: true,
-                    ..Default::default()
-                }),
-                charge: trames_shared::Published::new(),
-                preallocated_on_load: 0,
-                // Even a newly created empty object needs its first barrier.
-                dirty: 1.into(),
-                remove_on_drop: core::sync::atomic::AtomicBool::new(true),
-                _store: Some(self.clone()),
-                #[cfg(all(feature = "hostfs", unix))]
-                host: None,
-                inode,
-            }),
-        }))
-    }
     fn load(self: &Arc<Self>, inode: u64, info: Option<provider::Info>) -> Result<FileData> {
         let info = info.ok_or(Errno(2))?;
         let length = info.length;
@@ -1014,8 +1009,12 @@ impl DiskStore {
         };
         Ok(FileData::disk(DiskObject {
             capabilities: None,
-            length,
+            #[cfg(any(target_os = "none", test))]
+            issued: None,
+            #[cfg(any(target_os = "none", test))]
+            writeback: None,
             backing: Arc::new(DiskBacking {
+                length: length.into(),
                 files: trames_shared::state::Slot::new(FileHandles {
                     blocks: if self.exclusive_data {
                         info.blocks
@@ -1047,52 +1046,6 @@ impl DiskStore {
         Ok(())
     }
 
-    fn commit_admitted(
-        &self,
-        state: &mut Option<ManifestSnapshot>,
-        bytes: &[u8],
-        permit: Option<cgroup::IoPermit>,
-    ) -> Result<Option<Errno>> {
-        use provider::Publication;
-        let objects = self.objects_generation.load(Ordering::Relaxed);
-        let sync_objects = self.objects_synced.load(Ordering::Relaxed) < objects;
-        let outcome = self.io.replace_manifest(bytes, sync_objects);
-        let prefix = match outcome {
-            Publication::NotStarted(e) => return Err(e),
-            Publication::Rejected(n, _) | Publication::Unknown(n, _) => n,
-            _ => bytes.len(),
-        };
-        if let Some(permit) = permit {
-            permit.complete(prefix as u64);
-        }
-        match outcome {
-            Publication::Rejected(_, e) => return Err(e),
-            Publication::Unknown(_, e) => {
-                if let Some(snapshot) = state {
-                    snapshot.uncertain = true;
-                }
-                return Err(e);
-            }
-            _ => {}
-        }
-        if sync_objects {
-            #[cfg(test)]
-            self.sync_trace.lock().unwrap().push("objects");
-            self.objects_synced.fetch_max(objects, Ordering::Relaxed);
-        }
-        let root = self.directory_generation.fetch_add(1, Ordering::Relaxed) + 1;
-        if matches!(outcome, Publication::Durable) {
-            #[cfg(test)]
-            self.sync_trace.lock().unwrap().push("directory");
-            self.directory_synced.fetch_max(root, Ordering::Relaxed);
-        }
-        // Always publish the committed image before reporting a root error.
-        Ok(if let Publication::Unsynced(e) = outcome {
-            Some(e)
-        } else {
-            None
-        })
-    }
     pub(super) fn sync_directory(&self) -> Result<()> {
         let generation = self.directory_generation.load(Ordering::Relaxed);
         if self.directory_synced.load(Ordering::Relaxed) >= generation {
@@ -1219,12 +1172,21 @@ impl Filesystem {
         node: Option<&NodeRef>,
         overlay: Option<&overlay::Overlay>,
     ) -> Result<()> {
+        self.sync_metadata_cursor(data_only, node, overlay, &mut false)
+    }
+    pub(super) fn sync_metadata_cursor(
+        &self,
+        data_only: bool,
+        node: Option<&NodeRef>,
+        overlay: Option<&overlay::Overlay>,
+        checkpointed: &mut bool,
+    ) -> Result<()> {
         // The v4 manifest contains identity/permissions/timestamps, not file
         // length. Private data length is recovered from the original host
         // object. fdatasync therefore needs that object's existing data sync,
         // not a timestamp-only namespace replacement. Overlay writeback keeps
         // its original checkpoint (it can still need to publish copy-up).
-        if !data_only || self.disk.is_none() || overlay.is_some() {
+        if !*checkpointed && (!data_only || self.disk.is_none() || overlay.is_some()) {
             let patched = match (overlay, node) {
                 (None, Some(node)) => self.checkpoint_inode(node)?,
                 _ => false,
@@ -1233,6 +1195,7 @@ impl Filesystem {
                 self.checkpoint(overlay)?;
             }
         }
+        *checkpointed = true;
         if let Some(disk) = &self.disk {
             // Retry a previously failed post-rename directory flush. A clean
             // generation is already durable and requires no additional I/O.
@@ -1267,6 +1230,7 @@ impl Filesystem {
         // One manifest transaction per store, including snapshot construction.
         // Other filesystems and ordinary byte I/O remain independent.
         let mut commit = disk.checkpoint.acquire()?;
+        disk.resume_publication(&mut commit)?;
         let sequence = commit.as_ref().map_or(0, |state| state.image.sequence);
         let mut nodes = BTreeMap::new();
         for n in self.paths.values() {
@@ -1958,15 +1922,13 @@ impl Vfs {
     }
     pub(super) fn filesystem_empty_data(
         fs: &mut FsBorrow<'_, impl core::ops::DerefMut<Target = Filesystem>>,
+        creation: &mut Creation,
     ) -> Result<FileData> {
         if let Some(overlay) = &fs.overlay {
-            return overlay.empty_data();
+            return overlay.empty_data(creation);
         }
-        let data = if let Some(d) = &fs.disk {
-            let next = fs.next_inode.checked_add(1).ok_or(Errno(28))?;
-            let data = d.create(fs.next_inode)?;
-            fs.next_inode = next;
-            data
+        let data = if let Some(d) = fs.disk.clone() {
+            creation.create(&d, fs.next_inode, Some(&mut fs.next_inode))?
         } else {
             Self::ram_file(fs.quota)?
         };
@@ -2345,18 +2307,11 @@ impl FilesystemSync {
         while let Some(node) = self.nodes.get(self.index) {
             if self.current.is_none() {
                 if let Content::File(data) = &node.borrow().content {
-                    match data {
-                        // Private regular files track writes under their byte
-                        // guard. Mappings and overlays still drain their pages.
-                        FileData::Plain(file) => file.sync_dirty()?,
-                        _ => {
-                            self.current = Some(mapped::DataSync::capture_operation(
-                                data,
-                                mapped::SyncOperation::Dirty,
-                                true,
-                            )?)
-                        }
-                    }
+                    self.current = Some(mapped::DataSync::capture_operation(
+                        data,
+                        mapped::SyncOperation::Dirty,
+                        true,
+                    )?);
                 }
             }
             if let Some(current) = &mut self.current {

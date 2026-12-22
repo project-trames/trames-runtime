@@ -457,15 +457,41 @@ fn total(field: fn(&Local) -> &AtomicUsize) -> u64 {
         .map(|cpu| field(cpu).load(Relaxed) as u64)
         .sum()
 }
-/// A physical release is the sole operation of this port. Guest Linux
-/// addresses, page permissions and executable state never reach the host.
-fn return_ram(address: usize, bytes: usize) {
+/// The monitor may request a smaller working grant, never a forced
+/// removal. Only this collector can acknowledge surrendered bytes. Older
+/// monitors retain the original discard/refault contract.
+fn balance_ram() {
+    use core::sync::atomic::{AtomicU64, Ordering};
     if word(41) != 0x5452414d52414d31 || trames_guest_preemption().disabled() {
         return;
     }
+    let elastic = word(48) == 0x5452414d52414d32;
+    // SAFETY: aligned, independent host request and Guest reply words in
+    // the reserved Session header. The first version has neither field.
+    let header = HEADER as *const AtomicU64;
+    arena::reclaim(
+        || {
+            if elastic {
+                unsafe { (*header.add(46)).load(Ordering::Acquire) as usize }
+            } else {
+                0
+            }
+        },
+        |bytes| {
+            if elastic {
+                unsafe {
+                    (*header.add(47)).store(bytes as u64, Ordering::Release);
+                }
+            }
+        },
+    );
+}
+/// Only physical offsets reach this endpoint. No allocation, lock or
+/// page-table edit is needed on either side of the ownership exchange.
+fn return_ram(address: usize, bytes: usize) -> bool {
     let offset = address as u64 - DIRECT;
     if offset < word(5) {
-        return;
+        return false;
     }
     let page = if CPUS == 1 {
         HEADER + 4096
@@ -475,8 +501,10 @@ fn return_ram(address: usize, bytes: usize) {
     // SAFETY: only this CPU can access the scratch area after its 32-byte
     // key. A synchronous refill can overwrite it only outside this call.
     unsafe {
-        ((page + 64) as *mut [u64; 2]).write_volatile([offset, bytes as u64]);
+        let command = (page + 64) as *mut [u64; 3];
+        command.write_volatile([offset, bytes as u64, 0]);
         time::release_ram();
+        command.read_volatile()[2] == 1
     }
 }
 fn stack_top() -> usize {
@@ -691,6 +719,12 @@ impl CpuEvents for Events {
         }
     }
     fn sleep(&self, deadline: Option<Instant>, reason: IdleReason) {
+        if matches!(
+            reason,
+            IdleReason::Executor | IdleReason::Queue { ready: 0, .. }
+        ) {
+            balance_ram();
+        }
         // An untimed idle is valid even on a single execution slot.
         // Hardware interrupts wake it. Only the monitor owns test deadlines.
         let sequence = local().waits.fetch_add(1, Relaxed) + 1;
@@ -1048,7 +1082,10 @@ extern "C" fn start_session() -> ! {
             }
             disk::running(true);
             let result = session.run(&mut output, u64::MAX);
-            disk::running(false);
+            disk::quiesce().unwrap_or_else(|err| {
+                diagnostic(format_args!("disk drain {err}"));
+                finish(0xbad8)
+            });
             let status = match result {
                 Ok(exit) => exit.code,
                 Err(trames_session::RuntimeError::Cancelled) if resident && init.is_none() => 0,

@@ -3,7 +3,7 @@
 //! with entry and removal. No backend callback or wake runs in these methods
 //! except retire, which consumes a detached lease on its original actor.
 use crate::{
-    barrier::{Dispatch, Participants},
+    barrier::{Participant, Participants},
     completion::Events,
 };
 use alloc::sync::Arc;
@@ -54,8 +54,8 @@ impl<I, P, E: Events> Lease<I, P, E> {
         )
     }
 
-    pub fn barrier(&mut self, request: &Dispatch<E>, slot: usize, caller: usize) -> Option<&I> {
-        if !self.barriers.enlist(request, slot, caller, &self.pending) {
+    pub fn barrier(&mut self, participant: &mut Participant<'_, E>) -> Option<&I> {
+        if !self.barriers.enlist(participant, &self.pending) {
             return None;
         }
         self.target.as_ref()
@@ -66,15 +66,14 @@ impl<I, P, E: Events> Lease<I, P, E> {
         (self.target.as_ref(), self.parked.as_ref())
     }
 
-    /// Check and publish under the same domain guard as barrier enlistment.
+    /// Check and publish under the same execution gate as barrier enlistment.
     /// No view changes hands on refusal.
-    pub fn park(&mut self, make: impl FnOnce() -> Arc<P>) -> Option<Arc<P>> {
+    pub fn park(&mut self, record: &Arc<P>) -> bool {
         if self.parked.is_some() || !self.barriers.is_empty() {
-            return None;
+            return false;
         }
-        let record = make();
         self.parked = Some(record.clone());
-        Some(record)
+        true
     }
 
     /// Slot numbers can be reused. Only a successful mapping handoff to

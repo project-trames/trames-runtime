@@ -251,6 +251,9 @@ struct Victims {
     limit: usize,
 }
 impl ResourceWait for Victims {
+    fn event_only(&self) -> bool {
+        true
+    }
     fn ready(&self) -> bool {
         self.group.limit() != self.limit
             || self
@@ -280,6 +283,9 @@ struct Configured {
     limit: (bool, usize),
 }
 impl ResourceWait for Configured {
+    fn event_only(&self) -> bool {
+        self.wait.event_only()
+    }
     fn ready(&self) -> bool {
         self.wait.ready()
             || (if self.limit.0 {

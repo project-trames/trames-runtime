@@ -18,6 +18,9 @@ impl<T> ControlLock<T> {
     pub(super) fn lock(&self) -> ControlGuard<'_, T> {
         self.0.lock().unwrap()
     }
+    pub(super) fn try_lock(&self) -> Option<ControlGuard<'_, T>> {
+        self.0.try_lock().ok()
+    }
 }
 
 /// The selected CPU may run as soon as its signal is published. Release

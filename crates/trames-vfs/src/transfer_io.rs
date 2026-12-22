@@ -32,7 +32,7 @@ impl Session<'_> {
         let open = file.borrow();
         match self {
             Self::Task(v) => v.stat_open(&open),
-            Self::Data(data) => data.stat_file(&open),
+            Self::Data(data) => data.stat_file(&open)?.resolve(),
         }
     }
     pub fn read(

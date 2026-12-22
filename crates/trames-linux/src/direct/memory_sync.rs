@@ -154,6 +154,11 @@ struct MappingClose {
     withdrawal: trames_memory::MappingCompletion,
 }
 impl trames_shared::ResourceWait for MappingClose {
+    fn event_only(&self) -> bool {
+        self.withdrawal
+            .as_ref()
+            .is_none_or(|wait| wait.event_only())
+    }
     fn ready(&self) -> bool {
         self.file.ready() && self.withdrawal.as_ref().is_none_or(|w| w.ready())
     }

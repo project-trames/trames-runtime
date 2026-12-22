@@ -22,10 +22,11 @@ impl<C: Cpu> Kernel<C> {
         io: &mut impl GuestOutput,
         proc_waits: &mut Vec<super::proc::ProcReadWait<C>>,
     ) -> Result<bool, RuntimeError> {
-        let _custody = match tasks::admit(&checkpoint.jobs, &epoch.io_target) {
+        let route = epoch.checkpoint_route(&checkpoint);
+        let _custody = match tasks::admit(&checkpoint.jobs, &route) {
             Ok(custody) => custody,
             Err(wait) => {
-                epoch.defer_checkpoint(checkpoint, wait.signal, wait.subscriptions);
+                route.defer(checkpoint, wait);
                 return Ok(true);
             }
         };

@@ -75,6 +75,9 @@ struct Retry {
     changed: Arc<Readiness>,
 }
 impl crate::ResourceWait for Retry {
+    fn event_only(&self) -> bool {
+        true
+    }
     fn ready(&self) -> bool {
         self.released.load(core::sync::atomic::Ordering::Relaxed)
     }
@@ -435,6 +438,9 @@ impl IoWake for Control {
 // A failed exclusive admission can be retained by a resource operation.
 // Readiness never takes a loan and therefore cannot wake its own subscriber.
 impl<T: Send> crate::ResourceWait for Mutex<T> {
+    fn event_only(&self) -> bool {
+        true
+    }
     fn ready(&self) -> bool {
         self.0
             .access

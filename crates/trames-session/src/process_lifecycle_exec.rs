@@ -8,7 +8,7 @@ impl<C: Cpu> Lifecycle<C> {
     /// CPU slot, so cancellation can still return the original CPUs unchanged.
     pub(super) fn prepare_images(
         &self,
-        epoch: &Epoch<C>,
+        route: &CheckpointRoute<'_, C>,
         checkpoint: &mut Checkpoint<C>,
         report: &mut Report,
         slot: usize,
@@ -73,7 +73,7 @@ impl<C: Cpu> Lifecycle<C> {
                 continue;
             };
             let wait = wait.get_or_insert_with(|| tasks::AdmissionWait {
-                signal: trames_shared::IoSignal::new(0, epoch.io_target.clone()),
+                signal: trames_shared::IoSignal::new(0, route.target()),
                 subscriptions: Vec::new(),
             });
             wait.subscriptions.extend(result.subscribe(&wait.signal));
@@ -85,7 +85,7 @@ impl<C: Cpu> Lifecycle<C> {
         &self,
         checkpoint: &Checkpoint<C>,
         custody: &mut tasks::Cohort<C>,
-        target: &alloc::sync::Weak<dyn trames_shared::IoWake>,
+        route: &CheckpointRoute<'_, C>,
     ) -> Result<Groups<C>, tasks::AdmissionWait> {
         let mut groups = Groups::new();
         for job in checkpoint
@@ -110,7 +110,7 @@ impl<C: Cpu> Lifecycle<C> {
             let mut members = Vec::new();
             for (id, task) in self.tasks.group(&group) {
                 if !checkpoint.jobs.iter().any(|job| job.work.pid == id)
-                    && !custody.include(&task, target)?
+                    && !custody.include(&task, route)?
                 {
                     continue;
                 }

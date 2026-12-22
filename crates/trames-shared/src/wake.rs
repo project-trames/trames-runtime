@@ -60,18 +60,28 @@ impl DriverSlot {
         reader: Option<(&DriverKey, &IoSignal)>,
         owner: Option<&IoSignal>,
     ) -> bool {
+        self.select_with(reader, owner, || ()).is_some()
+    }
+    /// Atomically detach ready FIFOs with reader replacement. The closure
+    /// must only move list heads, never run work, subscribe or drop owners.
+    pub fn select_with<T>(
+        &self,
+        reader: Option<(&DriverKey, &IoSignal)>,
+        owner: Option<&IoSignal>,
+        detach: impl FnOnce() -> T,
+    ) -> Option<T> {
         self.0.with(|(generation, current)| {
             if let Some((key, signal)) = reader {
                 if *generation != key.0 || !core::ptr::eq(current.as_ptr(), signal) {
-                    return false;
+                    return None;
                 }
                 signal.reset();
             } else if current.strong_count() != 0 {
-                return false;
+                return None;
             } else if let Some(signal) = owner {
                 signal.reset();
             }
-            true
+            Some(detach())
         })
     }
 }

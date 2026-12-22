@@ -1764,8 +1764,12 @@ impl Vfs {
             .as_ref()
             .is_some_and(|m| path.key.as_slice() == m.root_path_view().as_ref())
     }
-    pub(super) fn empty_data_at(&self, path: &ResolvedPath) -> Result<storage::FileData> {
-        Self::filesystem_empty_data(&mut path.filesystem(self).borrow_mut())
+    pub(super) fn empty_data_at(
+        &self,
+        path: &ResolvedPath,
+        creation: &mut storage::Creation,
+    ) -> Result<storage::FileData> {
+        Self::filesystem_empty_data(&mut path.filesystem(self).borrow_mut(), creation)
     }
     pub(super) fn fd_writable(&self, fd: u32) -> Result<()> {
         self.descriptor(fd)?

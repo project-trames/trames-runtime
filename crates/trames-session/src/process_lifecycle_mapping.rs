@@ -99,7 +99,7 @@ impl<C: Cpu> Lifecycle<C> {
     pub(super) fn wait_mapping_borrowers(
         &self,
         checkpoint: &Checkpoint<C>,
-        target: &alloc::sync::Weak<dyn trames_shared::IoWake>,
+        route: &CheckpointRoute<'_, C>,
     ) -> Option<tasks::AdmissionWait> {
         let mut ids = alloc::collections::BTreeSet::new();
         let mut wait: Option<tasks::AdmissionWait> = None;
@@ -115,7 +115,7 @@ impl<C: Cpu> Lifecycle<C> {
                 continue;
             }
             let wait = wait.get_or_insert_with(|| tasks::AdmissionWait {
-                signal: trames_shared::IoSignal::new(0, target.clone()),
+                signal: trames_shared::IoSignal::new(0, route.target()),
                 subscriptions: Vec::new(),
             });
             wait.subscriptions
@@ -133,6 +133,7 @@ impl<C: Cpu> Lifecycle<C> {
         report: &mut Report,
         slot: usize,
         engine: &mut C::Engine,
+        route: &CheckpointRoute<'_, C>,
     ) -> Option<tasks::AdmissionWait> {
         // Retain the existing bounded batching rule: this CPU can execute
         // quiesced guest instructions only when there is no unrelated job to
@@ -167,8 +168,7 @@ impl<C: Cpu> Lifecycle<C> {
                     .linux
                     .admit_mmap_for::<crate::profile::GuestAbi>(args, &p.memory)
                 {
-                    let signal =
-                        trames_shared::IoSignal::new(job.work.pid, epoch.io_target.clone());
+                    let signal = trames_shared::IoSignal::new(job.work.pid, route.target());
                     let subscription = layout.subscribe(&signal);
                     if p.linux
                         .admit_mmap_for::<crate::profile::GuestAbi>(args, &p.memory)

@@ -875,8 +875,12 @@ impl HostFs {
                     }
                     _ => Content::File(storage::FileData::disk(storage::DiskObject {
                         capabilities: None,
-                        length: meta.st_size.max(0) as u64,
+                        #[cfg(test)]
+                        issued: None,
+                        #[cfg(any(target_os = "none", test))]
+                        writeback: None,
                         backing: Arc::new(storage::DiskBacking {
+                            length: (meta.st_size.max(0) as u64).into(),
                             files: trames_shared::state::Slot::new(Default::default()),
                             charge: trames_shared::Published::new(),
                             preallocated_on_load: 0,

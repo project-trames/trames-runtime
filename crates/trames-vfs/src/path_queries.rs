@@ -9,6 +9,7 @@ pub(super) struct PreparedPath {
     pub work: Option<Box<FileWork>>,
     pub capabilities: Option<Box<xattr::CapabilitiesWork>>,
     pub open: Option<file_work::PreparedOpen>,
+    pub opening: Option<Box<file_work::PendingOpen>>,
     pub fuse: Option<Box<fuse::Metadata>>,
     pub namespace: Option<Box<fuse::PendingNamespace>>,
     pub continuation: Option<Box<(PathWalk, fuse::PathOperation)>>,
@@ -396,21 +397,26 @@ impl PathQueries {
                 v.open_to::<false>(dirfd, path, how, Some(files), output)
             }
         };
-        let result = self.uring_query(operation);
-        if result.is_some() {
-            return result;
+        self.uring_path(operation)
+    }
+    /// A retained request already owns the resolved object. Only an
+    /// unaccepted resolver fallback can enter original resources again.
+    fn uring_path<T>(&self, mut operation: impl FnMut(&mut Vfs) -> Result<T>) -> Option<Result<T>> {
+        if let Some(result) = self.uring_query(&mut operation) {
+            return Some(result);
         }
+        if self
+            .view
+            .borrow()
+            .query
+            .as_ref()
+            .unwrap()
+            .prepared
+            .with(|p| {
+                p.open.is_some() || p.opening.is_some() || p.work.is_some() || p.fuse.is_some()
+            })
         {
-            let view = self.view.borrow();
-            if view
-                .query
-                .as_ref()
-                .unwrap()
-                .prepared
-                .with(|p| p.open.is_some() || p.fuse.is_some())
-            {
-                return None;
-            }
+            return None;
         }
         self.uring_original(None, operation).0
     }
@@ -449,8 +455,7 @@ impl PathQueries {
                 operation(v, dirfd)
             }
         };
-        self.uring_query(operation)
-            .or_else(|| self.uring_original(None, operation).0)
+        self.uring_path(operation)
     }
     /// Execute accepted original-resource operations in this source task's
     /// sealed resolver. Existing query admission remains in force; retaining

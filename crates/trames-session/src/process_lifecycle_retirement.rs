@@ -487,7 +487,7 @@ impl<C: Cpu> Lifecycle<C> {
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    self.report.lock().unwrap().error = Some(error);
+                    self.reports.fail(error);
                     epoch.fail();
                 }
             }
@@ -504,11 +504,12 @@ impl<C: Cpu> Lifecycle<C> {
         &self,
         epoch: &Epoch<C>,
         ids: &BTreeSet<u64>,
+        route: &CheckpointRoute<'_, C>,
     ) -> Option<tasks::AdmissionWait> {
         for &id in ids {
             let mut batch = self.retiring.claim(id);
             while let Some(mut work) = batch.next() {
-                match self.retire_task(epoch, &mut work, ids, || epoch.io_target.clone()) {
+                match self.retire_task(epoch, &mut work, ids, || route.target()) {
                     Ok(Some(Wait::Resource(wait))) => {
                         self.retiring.park(id, work);
                         for remaining in batch {
@@ -525,7 +526,7 @@ impl<C: Cpu> Lifecycle<C> {
                     Ok(None) => {}
                     Err(error) => {
                         self.retiring.park(id, work);
-                        self.report.lock().unwrap().error = Some(error);
+                        self.reports.fail(error);
                         epoch.fail();
                     }
                 }
@@ -550,11 +551,8 @@ impl<C: Cpu> Lifecycle<C> {
         if !self.tasks.contains_original(work.pid, &work.task) {
             // A nonleader exec already consumed this exact body's resources.
             if let Some(done) = &mut work.done {
-                self.report
-                    .lock()
-                    .unwrap()
-                    .workers
-                    .merge(core::mem::take(&mut done.stats));
+                self.reports
+                    .record(|r| r.workers.merge(core::mem::take(&mut done.stats)));
             }
             return Ok(None);
         }
@@ -862,11 +860,8 @@ impl<C: Cpu> Lifecycle<C> {
         }
         self.tasks.restore(work.pid, work.pid, &custody);
         if let Some(done) = &mut work.done {
-            self.report
-                .lock()
-                .unwrap()
-                .workers
-                .merge(core::mem::take(&mut done.stats));
+            self.reports
+                .record(|r| r.workers.merge(core::mem::take(&mut done.stats)));
         }
         Ok(None)
     }
@@ -939,7 +934,7 @@ impl<C: Cpu> Lifecycle<C> {
         for work in self.retiring.detach() {
             if let Some(done) = work.done {
                 if let Err(error) = kernel.accept_source_return(done) {
-                    self.report.lock().unwrap().error = Some(error);
+                    self.reports.fail(error);
                 }
             } else if let Some(original) = work.original {
                 kernel.queue_exit_group(original.lifecycle().clone());

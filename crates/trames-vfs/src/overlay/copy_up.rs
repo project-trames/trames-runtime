@@ -23,6 +23,7 @@ impl Drop for Copy {
 }
 struct Stage {
     inode: u64,
+    creation: storage::Creation,
     length: u64,
     caps: Option<file_caps::FileCaps>,
     sparse: Option<(Arc<file_data::PlainFile>, Arc<file_accounting::FileQuota>)>,
@@ -81,16 +82,15 @@ impl Copy {
                 None,
             )
         } else {
-            let copy = if let Some(disk) = &fs.disk {
-                let copy = disk.create(inode)?;
-                copy.bind_quota(fs.quota)?;
-                copy
+            let copy = if fs.disk.is_some() {
+                None
             } else {
-                Vfs::ram_file(fs.quota)?
+                Some(Vfs::ram_file(fs.quota)?)
             };
-            (None, None, Some(copy))
+            (None, None, copy)
         };
         Ok(Some(Stage {
+            creation: Default::default(),
             inode,
             length,
             caps,
@@ -120,6 +120,16 @@ impl Copy {
                 stage.copy = Some(file.copy_up_tmpfs(quota)?);
                 stage.offset = stage.length;
             }
+        }
+        if stage.copy.is_none() {
+            let upper = overlay.upper.as_ref().ok_or(Errno(30))?;
+            let fs = upper.fs.borrow();
+            let copy =
+                stage
+                    .creation
+                    .create(fs.disk.as_ref().ok_or(Errno(5))?, stage.inode, None)?;
+            copy.bind_quota(fs.quota)?;
+            stage.copy = Some(copy);
         }
         while stage.offset < stage.length {
             let goal = (stage.length - stage.offset).min(65536) as usize;

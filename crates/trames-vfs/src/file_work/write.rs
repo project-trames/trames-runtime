@@ -8,6 +8,8 @@ use trames_shared::FileTransactionLease;
 pub(crate) struct Policy<'a> {
     pub progress: &'a WriteProgress,
     pub end: &'a core::cell::Cell<Option<u64>>,
+    #[cfg(any(target_os = "none", test))]
+    pub issued: &'a core::cell::Cell<Option<file_data::Issued>>,
 }
 pub(super) struct CopyTail {
     from: u64,
@@ -17,6 +19,10 @@ pub(super) struct Cursor {
     lease: Option<FileTransactionLease>,
     position: Option<Position>,
     progress: WriteProgress,
+    #[cfg(any(target_os = "none", test))]
+    issued: Option<file_data::Issued>,
+    #[cfg(any(target_os = "none", test))]
+    notice: Option<Arc<SharedOpenDescription>>,
     sync: Option<Sync>,
     signal: bool,
 }
@@ -42,8 +48,41 @@ impl Drop for Position {
         self.file.open.file_position.finish(self.end);
     }
 }
+#[cfg(any(target_os = "none", test))]
+fn notify_write(open: Option<Arc<SharedOpenDescription>>, changed: bool) {
+    if let Some(open) = open.filter(|_| changed) {
+        open.notify_file_io(open.node.as_ref().unwrap(), inotify::MODIFY);
+    }
+}
 impl Drop for Cursor {
     fn drop(&mut self) {
+        #[cfg(any(target_os = "none", test))]
+        {
+            let notice = self.notice.take();
+            let changed = self.progress.done() != 0;
+            if let Some(issued) = self.issued.take() {
+                // A fatal exit need not wait on the device, but it cannot
+                // return the OFD position to a dup while the result is unknown.
+                let mut position = self.position.take();
+                let prefix = self.progress.committed_end();
+                let synchronous = self.sync.is_some();
+                let offset = issued.offset;
+                issued.request.abandon(Box::new(move |n, _| {
+                    if let Some(p) = &mut position {
+                        p.end = if synchronous {
+                            None
+                        } else if n != 0 {
+                            Some(offset + n as u64)
+                        } else {
+                            prefix
+                        };
+                    }
+                    notify_write(notice, changed || n != 0);
+                }));
+                return;
+            }
+            notify_write(notice, changed);
+        }
         // Position releases after the data transaction on every exit path.
         if let Some(position) = &mut self.position {
             position.end = self.progress.committed_end();
@@ -54,7 +93,7 @@ pub(super) struct Sync {
     operation: mapped::SyncOperation,
     plan: Option<mapped::DataSync>,
     data_done: bool,
-    barrier: mapped::Barrier,
+    checkpointed: bool,
 }
 impl Sync {
     fn new(data_only: bool) -> Self {
@@ -62,7 +101,7 @@ impl Sync {
             operation: mapped::SyncOperation::File(data_only),
             plan: None,
             data_done: false,
-            barrier: Default::default(),
+            checkpointed: false,
         }
     }
     fn step(&mut self, v: DataAccess<'_>, target: &FileTarget) -> Result<()> {
@@ -99,7 +138,7 @@ impl Sync {
             let plan = self.plan.as_mut().unwrap();
             let result = {
                 let _node = node.state.read_for_io()?;
-                plan.run_inner(Some(&mut self.barrier))
+                plan.run()
             };
             plan.notify();
             result?;
@@ -129,21 +168,26 @@ impl Sync {
             .map_or(v.fs, |mount| &mount.fs)
             .clone();
         drop(n);
-        if linked {
-            filesystem
-                .borrow_for_io()?
-                .sync_file_metadata(data_only, Some(node))?;
+        if linked || self.checkpointed {
+            filesystem.borrow_for_io()?.sync_metadata_cursor(
+                data_only,
+                node,
+                &mut self.checkpointed,
+            )?;
         }
         Ok(())
     }
 }
 enum Start {
-    Ready(Cursor),
     Wait(Option<Arc<trames_memory::PageWait>>),
     Error(Errno),
 }
 impl Cursor {
     pub(super) fn interruptible(&self) -> bool {
+        #[cfg(any(target_os = "none", test))]
+        if self.issued.is_some() {
+            return false;
+        }
         self.progress.writing() && !self.signal
     }
     pub(super) fn progress(&self) -> usize {
@@ -152,7 +196,10 @@ impl Cursor {
     pub(super) fn file_size_signal(&self) -> bool {
         self.signal
     }
-    fn begin(work: &mut FileWork, report: Option<&mut transfer_io::WriteReport>) -> Start {
+    fn begin(
+        work: &mut FileWork,
+        report: Option<&mut transfer_io::WriteReport>,
+    ) -> core::result::Result<Self, Start> {
         let target = work.target.as_ref().unwrap();
         let (explicit, requested_sync) = match &work.command {
             FileCommand::Write { offset, .. } => (*offset, None),
@@ -164,21 +211,23 @@ impl Cursor {
         let node = target.0.open.node.as_ref().unwrap();
         let node = match node.state.read_for_cursor() {
             Ok(node) => node,
-            Err(wait) => return Start::Wait(Some(trames_memory::PageWait::resource(wait))),
+            Err(wait) => return Err(Start::Wait(Some(trames_memory::PageWait::resource(wait)))),
         };
         let Content::File(data) = &node.content else {
-            return Start::Error(Errno(22));
+            return Err(Start::Error(Errno(22)));
         };
         let lease = match data.begin_transaction() {
             Ok(Ok(lease)) => lease,
-            Ok(Err(wait)) => return Start::Wait(Some(trames_memory::PageWait::resource(wait))),
-            Err(error) => return Start::Error(error),
+            Ok(Err(wait)) => {
+                return Err(Start::Wait(Some(trames_memory::PageWait::resource(wait))))
+            }
+            Err(error) => return Err(Start::Error(error)),
         };
         let position = if explicit.is_none() {
             match Position::begin(target.0.clone()) {
                 Ok(position) => Some(position),
-                Err(Errno(11)) => return Start::Wait(None),
-                Err(error) => return Start::Error(error),
+                Err(Errno(11)) => return Err(Start::Wait(None)),
+                Err(error) => return Err(Start::Error(error)),
             }
         } else {
             None
@@ -204,9 +253,13 @@ impl Cursor {
                 report.offered = bytes.len().min(storage::MAX_TRANSFER);
             }
         }
-        Start::Ready(Self {
+        Ok(Self {
             lease,
             position,
+            #[cfg(any(target_os = "none", test))]
+            issued: None,
+            #[cfg(any(target_os = "none", test))]
+            notice: None,
             progress: WriteProgress::new(
                 range_offset,
                 bytes.len().min(crate::MAX_FILE_WRITE),
@@ -220,6 +273,8 @@ impl Cursor {
     fn finish_data(&mut self) {
         self.progress.finish_data(self.sync.is_some());
         self.lease.take();
+        #[cfg(any(target_os = "none", test))]
+        notify_write(self.notice.take(), self.progress.done() != 0);
     }
 }
 impl FileWork {
@@ -228,9 +283,14 @@ impl FileWork {
         self
     }
     pub(crate) fn cancelled_write_progress(&self) -> usize {
-        self.write
-            .as_ref()
-            .map_or(0, |cursor| cursor.progress.visible_prefix())
+        self.write.as_ref().map_or(0, |cursor| {
+            let count = cursor.progress.visible_prefix();
+            #[cfg(any(target_os = "none", test))]
+            if let Some(issued) = &cursor.issued {
+                return count + issued.request.confirmed();
+            }
+            count
+        })
     }
     pub(super) fn cursor_sync(&self) -> bool {
         let valid = match self.command {
@@ -267,7 +327,7 @@ impl FileWork {
             operation,
             plan: None,
             data_done: false,
-            barrier: Default::default(),
+            checkpointed: false,
         });
         let scope = resource_io::Scope::enter();
         let reply = self.context.file_operation(self.exclusive, |v| {
@@ -325,16 +385,44 @@ impl FileWork {
             Progress::Saved(cursor)
         } else {
             match Cursor::begin(&mut self, report.as_deref_mut()) {
-                Start::Ready(cursor) => Progress::Local(cursor),
-                Start::Wait(wait) => {
+                Ok(cursor) => Progress::Local(cursor),
+                Err(Start::Wait(wait)) => {
                     self.resource_wait = wait;
                     return FileOutcome::Waiting(self);
                 }
-                Start::Error(error) => return self.finish_write(Err(error), false),
+                Err(Start::Error(error)) => return self.finish_write(Err(error), false),
             }
         };
         let target = self.target.as_ref().unwrap().clone();
         let cursor = state.current();
+        #[cfg(any(target_os = "none", test))]
+        if let Some(issued) = cursor.issued.take() {
+            let Some(result) = issued.request.take() else {
+                self.resource_wait =
+                    Some(trames_memory::PageWait::resource(issued.request.clone()));
+                cursor.issued = Some(issued);
+                self.write = Some(state.park());
+                return FileOutcome::Waiting(self);
+            };
+            let count = match result {
+                Ok(bytes) => bytes.len(),
+                Err(error) if cursor.progress.done() == 0 => {
+                    return self.finish_write(Err(error), cursor.signal)
+                }
+                Err(_) => 0,
+            };
+            cursor
+                .progress
+                .record(count, Some(issued.offset + count as u64));
+            if count != 0 {
+                if let Some(report) = report.as_deref_mut() {
+                    report.end = Some(cursor.progress.offset());
+                }
+            }
+            if !issued.continues(count) {
+                cursor.finish_data();
+            }
+        }
         if cursor.progress.writing() {
             let scope = resource_io::Scope::enter();
             let _transaction = cursor.lease.as_ref().map(FileTransactionLease::enter);
@@ -343,7 +431,11 @@ impl FileWork {
                 _ => unreachable!(),
             };
             let end = core::cell::Cell::new(None);
+            #[cfg(any(target_os = "none", test))]
+            let issued = core::cell::Cell::new(None);
             let policy = Policy {
+                #[cfg(any(target_os = "none", test))]
+                issued: &issued,
                 progress: &cursor.progress,
                 end: &end,
             };
@@ -361,6 +453,11 @@ impl FileWork {
                 .map(|count| FileValue::Count(count as u64))
             });
             let pending = scope.finish();
+            #[cfg(any(target_os = "none", test))]
+            if let Some(accepted) = issued.into_inner() {
+                cursor.issued = Some(accepted);
+                cursor.notice = Some(target.0.open.clone());
+            }
             if reply.is_none() && pending.is_none() {
                 drop(_transaction);
                 self.write = Some(state.park());
@@ -751,11 +848,11 @@ mod tests {
                 offset: None,
             },
         );
-        let Start::Ready(cursor) = Cursor::begin(&mut work) else {
+        let Ok(cursor) = Cursor::begin(&mut work, None) else {
             panic!("original append admission");
         };
         assert_eq!(cursor.progress.offset(), 4);
-        work.write = Some(cursor);
+        work.write = Some(Box::new(cursor));
         std::fs::OpenOptions::new()
             .append(true)
             .open(&path)

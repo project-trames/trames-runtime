@@ -417,6 +417,16 @@ impl Vfs {
                 device,
             });
         }
+        self.mknod_file(dirfd, path, mode, device, &mut Default::default())
+    }
+    pub(super) fn mknod_file(
+        &mut self,
+        dirfd: i32,
+        path: &[u8],
+        mode: u32,
+        device: u64,
+        creation: &mut storage::Creation,
+    ) -> Result<()> {
         let type_ = mode & 0o170000;
         if type_ == 0o040000 {
             return Err(Errno(1));
@@ -443,7 +453,7 @@ impl Vfs {
                 landlock::make(mode),
             );
         }
-        self.mknod_resolved(p, mode, device, path.ends_with(b"/"))
+        self.mknod_resolved(p, mode, device, path.ends_with(b"/"), creation)
     }
     pub(super) fn mknod_resolved(
         &mut self,
@@ -451,6 +461,7 @@ impl Vfs {
         mode: u32,
         device: u64,
         trailing: bool,
+        creation: &mut storage::Creation,
     ) -> Result<()> {
         let type_ = mode & 0o170000;
         match self.node(&p) {
@@ -471,7 +482,7 @@ impl Vfs {
             }
             0o140000 => Content::Socket(ipc::PathBinding::default()),
             0o10000 => Content::Fifo(Pipe::new(self.open_id())),
-            _ => Content::File(self.empty_data_at(&p)?),
+            _ => Content::File(self.empty_data_at(&p, creation)?),
         };
         let type_ = if type_ == 0 { 0o100000 } else { type_ };
         self.insert_entry(p, content, type_ | (mode & 0o7777), true)

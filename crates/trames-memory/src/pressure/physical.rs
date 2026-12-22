@@ -320,6 +320,9 @@ struct ReclaimWait {
     pass: Slot<Option<Pass>>,
 }
 impl ResourceWait for ReclaimWait {
+    fn event_only(&self) -> bool {
+        self.wait.event_only()
+    }
     fn ready(&self) -> bool {
         if !self.wait.ready() {
             return false;

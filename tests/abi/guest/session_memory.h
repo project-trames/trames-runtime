@@ -74,6 +74,10 @@ static void ram_enable(void *memory, size_t size) {
     ram_floor = h[5];
     ram_ceiling = size;
     h[41] = UINT64_C(0x5452414d52414d31);
+    // Absolute requested and accepted loan bytes in h[46] and h[47].
+    // h[46]'s low 21 alignment bits identify a fresh pressure request.
+    // Only the pre-mapped aperture can be offered back to the same VM.
+    h[48] = UINT64_C(0x5452414d52414d32);
 }
 static int ram_release(void *memory, unsigned cpu) {
     unsigned char *base = (unsigned char *)memory;
@@ -83,13 +87,17 @@ static int ram_release(void *memory, unsigned cpu) {
     uint64_t at = range[0], length = range[1];
     if (at < ram_floor || at >= ram_ceiling || !length ||
         length > ram_ceiling - at || ((at | length) & 0x1fffff)) return 0;
+    // Acknowledgement means the backend accepted this advice. In
+    // particular MEM_RESET / MADV_FREE do not promise immediate eviction.
+    uint64_t accepted;
 #ifdef _WIN32
-    (void)VirtualAlloc(base + at, (SIZE_T)length, MEM_RESET, PAGE_READWRITE);
+    accepted = VirtualAlloc(base + at, (SIZE_T)length, MEM_RESET, PAGE_READWRITE) != NULL;
 #elif defined(__APPLE__)
-    (void)madvise(base + at, length, MADV_FREE);
+    accepted = madvise(base + at, length, MADV_FREE) == 0;
 #else
-    (void)madvise(base + at, length, MADV_DONTNEED);
+    accepted = madvise(base + at, length, MADV_DONTNEED) == 0;
 #endif
+    memcpy(base + entropy_page(cpu) + 80, &accepted, sizeof accepted);
     return 1;
 }
 static int report_cpus(const unsigned char *ram) {
@@ -141,7 +149,7 @@ static int read_session(void *ram, FILE *image, size_t size, uint64_t direct) {
     if (bytes != 0x200000 || !valid_prefix(h, size)) return 0;
     // Devices and CPU extensions are granted by the monitor only, never by a packed image.
     for (unsigned i = 19; i <= 36; ++i) if (h[i]) return 0;
-    if (h[41] || h[42] || h[43] || h[44] || h[45] || h[110]) return 0;
+    if (h[41] || h[42] || h[43] || h[44] || h[45] || h[46] || h[47] || h[48] || h[49] || h[110]) return 0;
     // Word 18 transfers the launch pages to the kernel after import.
     if (h[18] > 1 || (h[18] && (h[3] & 4095))) return 0;
     uint64_t linked;
@@ -179,6 +187,11 @@ static int valid_output(const uint64_t *h, size_t size) {
     return 1;
 }
 static void report_memory(const uint64_t *h, size_t size) {
+#ifdef SESSION_DISK_STATS
+    if (h[46])
+        printf("RAM_GRANT requested=%llu accepted=%llu\n",
+               (unsigned long long)(h[46] & ~UINT64_C(0x1fffff)), (unsigned long long)h[47]);
+#endif
     if (h[100] == UINT64_C(0x5452414d57525431)) {
         printf("WRITES candidates=%llu marked=%llu\n",
                (unsigned long long)h[101], (unsigned long long)h[102]);

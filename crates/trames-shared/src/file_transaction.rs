@@ -110,6 +110,9 @@ impl Drop for FileTransactionScope {
     }
 }
 impl ResourceWait for Wait {
+    fn event_only(&self) -> bool {
+        true
+    }
     fn ready(&self) -> bool {
         self.0.owner.load(Relaxed) == 0
     }

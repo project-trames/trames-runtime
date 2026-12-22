@@ -22,6 +22,7 @@ static int screen_closed, screen_eof;
 #ifdef _WIN32
 static WSAPROTOCOL_INFOW screen_info;
 #endif
+static uint64_t *screen_ram_target;
 static int screen_grant(void) {
     uint16_t size[2];
     if (fread(size, sizeof size, 1, stdin) != 1 || !size[0] || !size[1]) return 0;
@@ -51,6 +52,11 @@ static int screen_options(int argc, char **argv) {
 static int screen_reserve(void *ram) {
     if (!screen_port) return 1;
     uint64_t *h = (uint64_t *)((unsigned char *)ram + 0x100000);
+#ifdef SESSION_DISK
+    // The paired launcher alone may request a working-grant change.
+    // Never accept memory control from the standalone TCP terminal.
+    if (disk_command) screen_ram_target = h + 46;
+#endif
     uint64_t size = 4096 + 3ull * screen_bytes;
     if (size > h[2]-8192-h[5] || (h[5] < LOW_RAM && size > LOW_RAM-h[5])) return 0;
     screen_area = (unsigned char *)ram + h[5];
@@ -159,7 +165,7 @@ static unsigned screen_span(unsigned index, uint32_t pos, char **where) {
     return room < screen_bytes-offset ? room : screen_bytes-offset;
 }
 // Wire input uses a one-byte kind and a big-endian u32 (data length,
-// rows << 16 | columns, signal, or EOF). Output is an unframed byte stream.
+// rows << 16 | columns, signal, EOF, or paired grant). Output is an unframed byte stream.
 // Preserve a partial header, never allocate or wait for an entire payload.
 static int screen_input(int *readable) {
     static unsigned char header[5];
@@ -175,6 +181,39 @@ static int screen_input(int *readable) {
             value = ntohl(value);
         }
         unsigned kind = header[0];
+#ifdef SESSION_DISK
+        // Kind 4 is an absolute number of 2 MiB blocks to return. Zero
+        // restores the original grant. No terminal event or stdin byte.
+        if (kind == 4 && screen_ram_target) {
+            static unsigned serial;
+            uint64_t bytes = (uint64_t)value << 21;
+            if (ram_ceiling < ram_floor || bytes > ram_ceiling - ram_floor) {
+                have = 0;
+                continue;
+            }
+            // Reissuing the same target retries rejected offers once.
+            uint64_t request = bytes | (++serial & 0x1fffff);
+#ifdef SESSION_DISK_STATS
+#ifdef _WIN32
+            uint64_t previous = (uint64_t)InterlockedCompareExchange64(
+                (volatile LONG64 *)(screen_ram_target + 1), 0, 0);
+#else
+            uint64_t previous = __atomic_load_n(screen_ram_target + 1, __ATOMIC_ACQUIRE);
+#endif
+            printf("RAM_REQUEST previous=%llu requested=%llu\n",
+                   (unsigned long long)previous, (unsigned long long)bytes);
+            fflush(stdout);
+#endif
+#ifdef _WIN32
+            InterlockedExchange64((volatile LONG64 *)screen_ram_target, (LONG64)request);
+#else
+            __atomic_store_n(screen_ram_target, request, __ATOMIC_RELEASE);
+#endif
+            have = 0;
+            progress = 1;
+            continue;
+        }
+#endif
         if (kind == 3 && !value && !screen_eof) {
             screen_eof = 1;
             screen_store(6, 1);

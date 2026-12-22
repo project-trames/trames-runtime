@@ -11,7 +11,6 @@ mod pressure;
 #[cfg(test)]
 mod pressure_tests;
 mod sync;
-pub(crate) use sync::Barrier;
 mod writers;
 use storage::FileData;
 pub(super) use sync::{DataSync, Operation as SyncOperation};
@@ -563,13 +562,40 @@ impl MappingState {
         (expected == current).then_some(ranges)
     }
 }
+type FilePages = MetadataCell<BTreeMap<u64, alloc::sync::Weak<FilePage>>>;
+#[cfg(any(target_os = "none", test))]
+pub(crate) struct WriteTarget {
+    pages: Arc<FilePages>,
+    state: Arc<MappingState>,
+    before: u64,
+}
+#[cfg(any(target_os = "none", test))]
+impl WriteTarget {
+    pub(crate) fn publish(
+        self,
+        offset: u64,
+        input: &[u8],
+        length: u64,
+        source: Option<&SharedPage>,
+    ) {
+        MappedData::publish(
+            &self.pages,
+            &self.state,
+            offset,
+            input,
+            self.before,
+            length,
+            source,
+        )
+    }
+}
 pub(super) struct MappedData {
     state: Arc<MappingState>,
     // Mapping installs the backing once. PlainFile, SharedFile and the
     // overlay provider already serialize byte changes and transactions.
     // A metadata lookup must never borrow a second, exclusive I/O gate.
     data: Arc<FileData>,
-    pages: Arc<MetadataCell<BTreeMap<u64, alloc::sync::Weak<FilePage>>>>,
+    pages: Arc<FilePages>,
     pressure: trames_shared::Published<Arc<pressure::Provider>>,
     writers: Arc<Writers>,
 }
@@ -711,8 +737,8 @@ impl MappedData {
     pub(super) fn inode(&self) -> Option<u64> {
         self.data.inode()
     }
-    pub(super) fn blocks(&self) -> Result<u64> {
-        self.data.blocks()
+    pub(super) fn allocation(&self) -> Result<storage::Blocks> {
+        self.data.allocation()
     }
     pub(super) fn orphan(&self, value: bool) {
         self.data.orphan(value);
@@ -847,7 +873,43 @@ impl MappedData {
         }
         let end = offset + count as u64;
         self.refresh_shared_pages(offset & !(PAGE_SIZE - 1), end - 1);
-        for (&base, p) in self.pages.borrow().range((offset & !(PAGE_SIZE - 1))..end) {
+        Self::publish(
+            &self.pages,
+            &self.state,
+            offset,
+            &bytes[..count],
+            old_len,
+            self.len(),
+            None,
+        );
+        Ok(count)
+    }
+    #[cfg(any(target_os = "none", test))]
+    pub(crate) fn submit_through(
+        &self,
+        offset: u64,
+        bytes: &[u8],
+        user: file_data::DeviceWrite<'_>,
+        mut projections: Vec<WriteTarget>,
+    ) -> Result<Option<file_data::Issued>> {
+        projections.push(WriteTarget {
+            state: self.state.clone(),
+            pages: self.pages.clone(),
+            before: self.len(),
+        });
+        self.data.submit_through(offset, bytes, user, projections)
+    }
+    fn publish(
+        pages: &FilePages,
+        state: &MappingState,
+        offset: u64,
+        bytes: &[u8],
+        old_len: u64,
+        length: u64,
+        source: Option<&SharedPage>,
+    ) {
+        let end = offset + bytes.len() as u64;
+        for (&base, p) in pages.borrow().range((offset & !(PAGE_SIZE - 1))..end) {
             if let Some(p) = p.upgrade() {
                 let start = base.max(offset);
                 let to = (base + PAGE_SIZE).min(end);
@@ -864,7 +926,9 @@ impl MappedData {
                 let Some(storage) = storage else {
                     continue;
                 };
-                if !storage.is_shared() {
+                if !storage.is_shared()
+                    && !matches!(&*storage, PageStorage::Published { bytes, .. } if source.is_some_and(|page| core::ptr::eq(page, &**bytes)))
+                {
                     storage.copy_write(
                         (start - base) as usize,
                         &bytes[(start - offset) as usize..(to - offset) as usize],
@@ -873,9 +937,8 @@ impl MappedData {
                 p.changed();
             }
         }
-        self.state.resized(old_len, self.len());
-        self.state.changed(Some(offset..end));
-        Ok(count)
+        state.resized(old_len, length);
+        state.changed(Some(offset..end));
     }
     pub(super) fn flush(&self, offset: u64, page: &FilePage) -> Result<()> {
         if !page.dirty.load(Ordering::Relaxed) {

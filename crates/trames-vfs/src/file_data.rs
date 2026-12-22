@@ -2,9 +2,16 @@
 //! Plain file bytes are shared independently of namespace and mapping owners.
 use super::*;
 use core::sync::atomic::AtomicBool;
+#[cfg(any(target_os = "none", test))]
+mod writeback;
+#[cfg(not(any(target_os = "none", test)))]
 use resource_io::Data;
 use storage::{DiskObject, Timestamp};
 use trames_shared::state::Slot;
+#[cfg(any(target_os = "none", test))]
+use writeback::Data;
+#[cfg(any(target_os = "none", test))]
+pub(crate) use writeback::{Barrier, Issued, Write as DeviceWrite};
 mod position;
 pub(crate) use position::{FilePosition, PositionGuard, Seek};
 mod projection_caps;
@@ -43,7 +50,7 @@ pub(super) struct PlainFile {
     host: Option<Arc<hostfs::HostFile>>,
     bytes: Data<Bytes>,
     pub tmpfs: bool,
-    length: AtomicU64,
+    local_length: AtomicU64,
     charge: trames_shared::Published<Arc<file_accounting::FileCharge>>,
     logical_size: Slot<Option<trames_shared::LogicalSize>>,
     backing: Option<Arc<storage::DiskBacking>>,
@@ -122,8 +129,10 @@ impl PlainFile {
                 .expect("registered disk charge")
                 .bind(quota);
         } else if self.charge.get().is_none() {
-            let charge =
-                file_accounting::FileCharge::admit(quota, self.length.load(Ordering::Relaxed))?;
+            let charge = file_accounting::FileCharge::admit(
+                quota,
+                self.size_cell().load(Ordering::Relaxed),
+            )?;
             let _ = self.charge.set(charge);
         }
         Ok(())
@@ -140,7 +149,7 @@ impl PlainFile {
         // A later registration must never reset an outstanding reservation.
         self.logical_size.with(|_| {
             if self.charge.get().is_none() {
-                charge.publish(self.length.load(Ordering::Relaxed));
+                charge.publish(self.size_cell().load(Ordering::Relaxed));
                 let _ = self.charge.set(charge.clone());
             }
         });
@@ -166,7 +175,7 @@ impl PlainFile {
         let length = match &bytes {
             Bytes::Memory(data) => data.len() as u64,
             Bytes::Tmpfs(data) => data.length,
-            Bytes::Disk(data) => data.length,
+            Bytes::Disk(_) => 0,
         };
         let backing = match &bytes {
             Bytes::Disk(d) => Some(d.backing.clone()),
@@ -183,7 +192,7 @@ impl PlainFile {
             host: backing.as_ref().and_then(|b| b.host.clone()),
             tmpfs: matches!(bytes, Bytes::Tmpfs(_)),
             bytes: Data::new(bytes),
-            length: AtomicU64::new(length),
+            local_length: AtomicU64::new(length),
             charge: trames_shared::Published::new(),
             logical_size: Slot::default(),
             backing,
@@ -287,18 +296,23 @@ impl PlainFile {
             }
         }
     }
+    fn size_cell(&self) -> &AtomicU64 {
+        self.backing
+            .as_ref()
+            .map_or(&self.local_length, |b| &b.length)
+    }
     // Metadata/quota scans need only a scalar, not a byte-data lock. Relaxed
     // length does not publish file bytes; their access still uses the RwLock.
     pub fn len(&self) -> u64 {
         #[cfg(all(feature = "hostfs", unix))]
         if let Some(host) = &self.host {
             let size = host.len();
-            if self.length.load(Ordering::Relaxed) != size {
+            if self.size_cell().load(Ordering::Relaxed) != size {
                 self.publish_length(size);
             }
             return size;
         }
-        self.length.load(Ordering::Relaxed)
+        self.size_cell().load(Ordering::Relaxed)
     }
     pub fn logical_size(&self) -> trames_shared::LogicalSize {
         if let Some(size) = self.logical_size.with(|size| size.clone()) {
@@ -310,7 +324,7 @@ impl PlainFile {
             let length = self.len();
             let candidate = trames_shared::LogicalSize::new(length);
             if let Some(size) = self.logical_size.with(|slot| {
-                if slot.is_none() && self.length.load(Ordering::Relaxed) == length {
+                if slot.is_none() && self.size_cell().load(Ordering::Relaxed) == length {
                     *slot = Some(candidate.clone());
                 }
                 slot.clone()
@@ -322,9 +336,9 @@ impl PlainFile {
     fn publish_length(&self, length: u64) {
         // Overwrites never need the observer slot. Actual length changes
         // are serialized by the same byte authority as the data mutation.
-        let size = if self.length.load(Ordering::Relaxed) != length {
+        let size = if self.size_cell().load(Ordering::Relaxed) != length {
             self.logical_size.with(|slot| {
-                self.length.store(length, Ordering::Relaxed);
+                self.size_cell().store(length, Ordering::Relaxed);
                 slot.clone()
             })
         } else {
@@ -354,16 +368,16 @@ impl PlainFile {
             .as_ref()
             .map(|backing| (backing.clone(), self.len()))
     }
-    pub fn blocks(&self) -> Result<u64> {
+    pub(super) fn allocation(&self) -> Result<storage::Blocks> {
         if let Some(backing) = &self.backing {
-            return backing.blocks();
+            return backing.allocation();
         }
         if self.tmpfs {
             if let Bytes::Tmpfs(file) = &*self.bytes.read()? {
-                return Ok(file.charge.size() / 512);
+                return Ok(storage::Blocks::Ready(file.charge.size() / 512));
             }
         }
-        Ok(self.len().div_ceil(512))
+        Ok(storage::Blocks::Ready(self.len().div_ceil(512)))
     }
     pub fn inode(&self) -> Option<u64> {
         self.backing.as_ref().map(|backing| backing.inode)
@@ -502,15 +516,15 @@ impl PlainFile {
         #[cfg(any(target_os = "none", test))]
         if resumable && resource_io::can_suspend() {
             if let Bytes::Disk(disk) = data {
-                let count = disk
-                    .length
+                let count = data
+                    .len()
                     .saturating_sub(offset)
                     .min(trames_memory::PAGE_SIZE) as usize;
                 if count != 0 && disk.backing.direct_read(count) {
                     if let Some(channel) = disk.backing.store().ok().and_then(|s| s.page_channel())
                     {
                         return cache.fault(offset, || {
-                            crate::disk_provider::device::PageRead::submit(
+                            crate::disk_provider::device::Submission::submit(
                                 &disk.backing,
                                 channel,
                                 offset,
@@ -692,17 +706,46 @@ impl PlainFile {
         let result = data
             .write_at(position, bytes, cache)
             .map(|n| (n, position + n as u64));
-        if let (Some(cache), Ok((count, end))) = (&self.cache, &result) {
-            cache.written(*end - *count as u64, &bytes[..*count]);
-            if data.len() > old_length {
-                cache.extended(old_length, data.len());
-            }
+        let length = if self.private_disk() {
+            result.as_ref().map_or(old_length, |&(n, end)| {
+                if n == 0 {
+                    old_length
+                } else {
+                    old_length.max(end)
+                }
+            })
+        } else {
+            data.len()
+        };
+        if let Ok((count, end)) = result {
+            self.publish_write(
+                end - count as u64,
+                &bytes[..count],
+                old_length,
+                length,
+                None,
+            );
         }
         if let Some(growth) = growth {
-            growth.commit(data.len());
+            growth.commit(length);
         }
-        self.publish_length(data.len());
+        self.publish_length(length);
         result
+    }
+    fn publish_write(
+        &self,
+        at: u64,
+        bytes: &[u8],
+        before: u64,
+        length: u64,
+        source: Option<&trames_memory::SharedPage>,
+    ) {
+        if let Some(cache) = &self.cache {
+            cache.written_from(at, bytes, source);
+            if length > before {
+                cache.extended(before, length);
+            }
+        }
     }
     /// None is before effects. Busy native data or long host transfers are
     /// handed to the existing file executor; RAM and cached short writes stay
@@ -714,6 +757,16 @@ impl PlainFile {
         append: bool,
         cache: &mut DiskReadCache,
     ) -> Option<Result<(usize, u64)>> {
+        // A queued disk mutation must keep the task's position and byte
+        // cursor until the device confirms a prefix, even for one byte.
+        #[cfg(any(target_os = "none", test))]
+        if self
+            .backing
+            .as_ref()
+            .is_some_and(|b| b.write_channel().is_some())
+        {
+            return None;
+        }
         let mut data = self.bytes.try_write()?;
         if self
             .transaction
@@ -862,7 +915,6 @@ impl PlainFile {
                 let result = d.open(true)?.set_len(length);
                 d.backing.allocation_changed();
                 result.map_err(storage::host_errno)?;
-                d.length = length;
             }
         }
         if shrinks {
@@ -891,44 +943,6 @@ impl PlainFile {
         }
         Ok(())
     }
-    // A saved FileWork owns this barrier across waits. Concurrent writers
-    // advance the existing allocation revision under the byte guard.
-    #[cfg(any(target_os = "none", test))]
-    pub(super) fn sync_cursor(
-        &self,
-        data_only: bool,
-        saved: &mut Option<(u64, Arc<crate::disk_provider::device::PageRead>)>,
-    ) -> Result<()> {
-        let bytes = self.bytes.read()?;
-        let Bytes::Disk(disk) = &*bytes else {
-            return Ok(());
-        };
-        let backing = &disk.backing;
-        if saved.is_none() {
-            if !resource_io::can_suspend() || !backing.direct_read(1) {
-                return disk.sync_content(data_only);
-            }
-            let Some(channel) = backing.store()?.page_channel() else {
-                return disk.sync_content(data_only);
-            };
-            *saved = Some((
-                backing.allocation_revision(),
-                crate::disk_provider::device::PageRead::barrier(backing, channel, data_only)?,
-            ));
-        }
-        let (revision, request) = saved.as_ref().unwrap();
-        let Some(result) = request.take() else {
-            return Err(request.pending());
-        };
-        let unchanged = backing.allocation_revision() == *revision;
-        backing.allocation_changed();
-        result?;
-        backing.sync_caps()?;
-        if unchanged && !data_only {
-            backing.dirty.store(0, Ordering::Relaxed);
-        }
-        Ok(())
-    }
     pub fn sync(&self, data_only: bool) -> Result<()> {
         if let Bytes::Disk(d) = &*self.bytes.read()? {
             d.sync_content(data_only)?;
@@ -936,6 +950,10 @@ impl PlainFile {
         Ok(())
     }
     pub(super) fn sync_dirty(&self) -> Result<()> {
+        #[cfg(any(target_os = "none", test))]
+        if self.private_disk() {
+            return self.sync_store();
+        }
         let data = self.bytes.read()?;
         if let Bytes::Disk(d) = &*data {
             // External host files can change outside the VFS byte guard.
@@ -965,7 +983,7 @@ impl Bytes {
                 if let Some(host) = &d.backing.host {
                     return host.len();
                 }
-                d.length
+                d.backing.length.load(Ordering::Relaxed)
             }
         }
     }
@@ -1000,7 +1018,8 @@ impl Bytes {
             Self::Disk(d) => {
                 // A complete cache fill has no following device window to
                 // amortize a new handle. Keep pinned handles for larger reads.
-                let whole = offset == 0 && count as u64 == d.length && d.backing.direct_read(count);
+                let whole =
+                    offset == 0 && count as u64 == self.len() && d.backing.direct_read(count);
                 let file = if let Some(cache) = cache.filter(|_| !whole) {
                     storage::Access::Pinned(cache.file(&d.backing, false)?)
                 } else {
@@ -1066,7 +1085,6 @@ impl Bytes {
                 let result = file.write_at(bytes, offset);
                 d.backing.allocation_changed();
                 let n = cgroup::complete_io(permit, result).map_err(storage::host_errno)?;
-                d.length = d.length.max(offset + n as u64);
                 Ok(n)
             }
         }

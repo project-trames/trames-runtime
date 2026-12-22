@@ -36,6 +36,7 @@ impl<C: Cpu> Lifecycle<C> {
         epoch: &Epoch<C>,
         mut checkpoint: Checkpoint<C>,
         custody: tasks::Cohort<C>,
+        route: CheckpointRoute<'_, C>,
     ) {
         let began = Instant::now();
         for job in &mut checkpoint.jobs {
@@ -55,7 +56,7 @@ impl<C: Cpu> Lifecycle<C> {
                     p.memory.publish_joined()?;
                 } else {
                     let wait = wait.get_or_insert_with(|| tasks::AdmissionWait {
-                        signal: trames_shared::IoSignal::new(0, epoch.io_target.clone()),
+                        signal: trames_shared::IoSignal::new(0, route.target()),
                         subscriptions: Vec::new(),
                     });
                     wait.subscriptions
@@ -69,21 +70,20 @@ impl<C: Cpu> Lifecycle<C> {
         .unwrap_or(Err(RuntimeError::Arguments(
             "layout byte completion panicked",
         )));
-        let mut report = self.report.lock().unwrap();
-        report.time[2] += began.elapsed();
+        let elapsed = began.elapsed();
+        self.reports.record(|report| report.time[2] += elapsed);
         let pending = match result {
             Ok(pending) => pending,
             Err(error) => {
-                report.error = Some(error);
+                self.reports.fail(error);
                 epoch.fail();
                 false
             }
         };
-        drop(report);
         drop(custody);
         if pending && !epoch.control.stopped() {
             let wait = wait.expect("original byte borrower");
-            epoch.defer_checkpoint(checkpoint, wait.signal, wait.subscriptions);
+            route.defer(checkpoint, wait);
         } else {
             // Keep every accepted syscall untouched. Its original closure is
             // still required before structural mutation; only bytes returned.
@@ -93,7 +93,7 @@ impl<C: Cpu> Lifecycle<C> {
     pub(super) fn admit_layouts(
         &self,
         checkpoint: &Checkpoint<C>,
-        target: &alloc::sync::Weak<dyn trames_shared::IoWake>,
+        route: &CheckpointRoute<'_, C>,
     ) -> Result<Option<tasks::AdmissionWait>, RuntimeError> {
         let mut ready = true;
         for job in &checkpoint.jobs {
@@ -108,18 +108,18 @@ impl<C: Cpu> Lifecycle<C> {
         if ready {
             Ok(None)
         } else {
-            self.wait_layout_publication(checkpoint, target)
+            self.wait_layout_publication(checkpoint, route)
         }
     }
     pub(crate) fn layouts_ready(&self) -> bool {
         self.layout_driver
             .get()
-            .is_some_and(|driver| driver.ready())
+            .is_some_and(|driver| driver.ready_hint())
     }
     pub(crate) fn layouts_deadline(&self) -> Option<trames_shared::time::Instant> {
         self.layout_driver
             .get()
-            .and_then(|driver| driver.deadline())
+            .and_then(|driver| driver.deadline_hint())
     }
     pub(crate) fn layouts_pending(&self) -> bool {
         self.layouts.pending()
@@ -133,7 +133,7 @@ impl<C: Cpu> Lifecycle<C> {
         for mut request in requests {
             if let Err(error) = join_layout(&self.tasks, Some(epoch), &mut request) {
                 self.layouts.fail(request, 5);
-                self.report.lock().unwrap().error = Some(error.into());
+                self.reports.fail(error.into());
                 epoch.fail();
                 continue;
             }
@@ -145,7 +145,7 @@ impl<C: Cpu> Lifecycle<C> {
     pub(super) fn wait_layout_publication(
         &self,
         checkpoint: &Checkpoint<C>,
-        target: &alloc::sync::Weak<dyn trames_shared::IoWake>,
+        route: &CheckpointRoute<'_, C>,
     ) -> Result<Option<tasks::AdmissionWait>, RuntimeError> {
         let mut layouts = BTreeMap::new();
         for job in &checkpoint.jobs {
@@ -157,7 +157,7 @@ impl<C: Cpu> Lifecycle<C> {
         if layouts.is_empty() {
             return Ok(None);
         }
-        let signal = trames_shared::IoSignal::new(0, target.clone());
+        let signal = trames_shared::IoSignal::new(0, route.target());
         let mut subscriptions = Vec::new();
         self.commit_layout_roots(checkpoint, &signal, &mut subscriptions)?;
         for layout in layouts.into_values() {

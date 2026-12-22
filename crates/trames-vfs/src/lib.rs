@@ -98,6 +98,8 @@ mod file_accounting;
 mod file_cache;
 #[cfg(all(target_os = "none", feature = "kernel-link"))]
 pub use cache_probe::check_file_cache;
+#[cfg(all(target_os = "none", feature = "kernel-link"))]
+pub use storage::link_probe::check_private_store;
 mod file_data;
 use file_access::{DataAccess, DataResources};
 mod file_work;

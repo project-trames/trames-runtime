@@ -6,10 +6,12 @@ use super::*;
 use crate::workers::Done;
 #[cfg(all(test, trames_interpreter_conformance))]
 use crate::workers::Event;
+#[cfg(all(test, trames_interpreter_conformance))]
 use trames_kernel::task_control::Group;
 
 #[derive(Default)]
 pub(super) struct Retirements {
+    #[cfg(all(test, trames_interpreter_conformance))]
     groups: BTreeMap<usize, Arc<Group>>,
     #[cfg(all(test, trames_interpreter_conformance))]
     waits: BTreeMap<u32, Wait>,
@@ -79,7 +81,6 @@ impl<C: Cpu> Kernel<C> {
             Arc::new(Wake {
                 events: self.workers.events(),
                 #[cfg(all(test, trames_interpreter_conformance))]
-                #[cfg(all(test, trames_interpreter_conformance))]
                 owner: std::thread::current(),
             })
         });
@@ -92,6 +93,7 @@ impl<C: Cpu> Kernel<C> {
     ) -> Result<(), trames_memory::MemoryError> {
         self.memory_retirements().retire(memory)
     }
+    #[cfg(all(test, trames_interpreter_conformance))]
     pub(super) fn queue_exit_group(&mut self, group: Arc<Group>) {
         self.exits
             .groups

@@ -2,28 +2,32 @@
 //! Thread group policy. The caller owns the group lock and delivers migration
 //! completions and child notifications outside it.
 mod control;
+mod execution;
 use super::Task;
 use crate::usage::{IoUsage, Usage};
 pub use control::{Targets, Termination};
 use core::time::Duration;
+pub use execution::{Binding, Execution, Migration, Release};
 
 use alloc::{
     collections::BTreeMap,
     sync::{Arc, Weak},
-    vec::Vec,
 };
 
 /// Read only local counters inside the existing membership transaction.
 /// Implementations must not call an executor or take another group lock.
-pub trait Accounting: Task {
+pub trait Participant: Task {
+    type Wait;
+    type Interrupt: Clone;
+    fn execution(&self) -> &Execution<Self::Wait, Self::Interrupt>;
     fn cpu_time(&self) -> Duration;
     fn io_usage(&self) -> IoUsage;
 }
 
-/// I is an owned target selected under the membership transaction.
-/// Guest can use a slot token. Only the deployment delivers interrupts.
-pub struct TaskGroup<T, W, I = ()> {
-    members: BTreeMap<u32, Member<T, W, I>>,
+/// The group owns membership, stop state and final usage. Running state
+/// belongs to the thread and remains valid through a nonleader exec.
+pub struct TaskGroup<T> {
+    members: BTreeMap<u32, Member<T>>,
     retired: Usage,
     live: usize,
     killed: bool,
@@ -31,7 +35,7 @@ pub struct TaskGroup<T, W, I = ()> {
     exit_status: Option<i32>,
     completed: bool,
 }
-impl<T, W, I> Default for TaskGroup<T, W, I> {
+impl<T> Default for TaskGroup<T> {
     fn default() -> Self {
         Self {
             members: BTreeMap::new(),
@@ -44,47 +48,16 @@ impl<T, W, I> Default for TaskGroup<T, W, I> {
         }
     }
 }
-struct Member<T, W, I> {
+struct Member<T> {
     task: Weak<T>,
-    running: bool,
-    held: bool,
-    interrupt: Option<I>,
     retiring: bool,
-    migrations: Vec<Weak<W>>,
 }
-impl<T, W, I> Member<T, W, I> {
-    fn new(task: &Arc<T>) -> Self {
-        Self {
-            task: Arc::downgrade(task),
-            running: false,
-            held: false,
-            interrupt: None,
-            retiring: false,
-            migrations: Vec::new(),
-        }
-    }
-}
-/// Return final handles to the caller. Dropping the last reference may
-/// run backend teardown and must also happen outside the transaction.
-#[must_use]
-pub struct Release<W, I> {
-    pub interrupt: Option<I>,
-    pub migrations: Vec<Weak<W>>,
-}
-/// The target replaced by a new entry and, if a request won before
-/// binding, a retained target to notify after releasing the group lock.
-pub struct Binding<I> {
-    pub previous: Option<I>,
-    pub pending: Option<I>,
-}
-pub struct Departure<T, W, I> {
-    pub interrupt: Option<I>,
+pub struct Departure<T: Participant> {
     pub task: Option<Arc<T>>,
-    pub migrations: Vec<Weak<W>>,
+    pub release: Option<Release<T::Wait, T::Interrupt>>,
 }
-pub struct Cleanup<W, I> {
-    pub interrupt: Option<I>,
-    pub migrations: Vec<Weak<W>>,
+pub struct Cleanup<T: Participant> {
+    pub release: Release<T::Wait, T::Interrupt>,
     /// Emitted once, by the last original member to finish cleanup.
     pub status: Option<i32>,
 }
@@ -94,7 +67,7 @@ pub struct Continuation {
     pub code: i32,
 }
 
-impl<T: Accounting, W, I> TaskGroup<T, W, I> {
+impl<T: Participant> TaskGroup<T> {
     pub fn live_members(&self) -> impl Iterator<Item = (u32, Arc<T>)> + '_ {
         self.members
             .iter()
@@ -130,7 +103,7 @@ impl<T: Accounting, W, I> TaskGroup<T, W, I> {
     pub fn has_live_members(&self) -> bool {
         self.live != 0
     }
-    fn depart(&mut self, m: Member<T, W, I>) -> Departure<T, W, I> {
+    fn depart(&mut self, m: Member<T>) -> Departure<T> {
         if !m.retiring {
             self.live -= 1;
         }
@@ -139,16 +112,13 @@ impl<T: Accounting, W, I> TaskGroup<T, W, I> {
             self.retired
                 .include_thread(original.cpu_time(), original.io_usage());
         }
-        Departure {
-            interrupt: m.interrupt,
-            task,
-            migrations: m.migrations,
-        }
+        let release = task.as_ref().map(|t| t.execution().detach());
+        Departure { task, release }
     }
     /// A displaced leader can release its last projection after exec has
     /// assigned the same number to another thread. The number is only a hint.
-    pub fn retire(&mut self, pid: u32, original: &T) -> Option<Departure<T, W, I>> {
-        let same = |m: &Member<T, W, I>| core::ptr::eq(m.task.as_ptr(), original);
+    pub fn retire(&mut self, pid: u32, original: &T) -> Option<Departure<T>> {
+        let same = |m: &Member<T>| core::ptr::eq(m.task.as_ptr(), original);
         let key = if self.members.get(&pid).is_some_and(same) {
             pid
         } else {
@@ -161,7 +131,7 @@ impl<T: Accounting, W, I> TaskGroup<T, W, I> {
     }
     /// Rekey the original member on nonleader exec, including its running
     /// lease and migration waits. Late projections cannot resurrect a task.
-    pub fn register(&mut self, task: &Arc<T>, pid: u32) -> Option<Departure<T, W, I>> {
+    pub fn register(&mut self, task: &Arc<T>, pid: u32) -> Option<Departure<T>> {
         if !task.live() {
             return None;
         }
@@ -177,109 +147,35 @@ impl<T: Accounting, W, I> TaskGroup<T, W, I> {
             .members
             .iter()
             .find_map(|(&id, m)| m.task.ptr_eq(&identity).then_some(id));
-        let member = old
-            .and_then(|id| self.members.remove(&id))
-            .unwrap_or_else(|| {
-                self.live += 1;
-                Member::new(task)
-            });
+        let member = if let Some(id) = old {
+            self.members.remove(&id).unwrap()
+        } else {
+            if !task.execution().attach(self.killed, false) {
+                return None;
+            }
+            self.live += 1;
+            Member {
+                task: identity,
+                retiring: false,
+            }
+        };
         let displaced = self.members.insert(pid, member)?;
         Some(self.depart(displaced))
     }
-    pub fn enter(&mut self, task: &Arc<T>, pid: u32) {
-        let m = self.members.entry(pid).or_insert_with(|| {
-            self.live += 1;
-            Member::new(task)
-        });
-        assert!(
-            m.task.as_ptr() == Arc::as_ptr(task) && !m.running,
-            "one executor per original task"
-        );
-        m.running = true;
-    }
-    // During nonleader exec the group can already be rekeyed while the
-    // directory still presents both old TIDs. A numeric slot is only a hint.
-    // The retained Weak keeps this address unique for the membership lifetime.
-    fn original(&self, task: &T) -> Option<&Member<T, W, I>> {
-        let same = |m: &&Member<T, W, I>| core::ptr::eq(m.task.as_ptr(), task);
-        self.members
-            .get(&task.tid())
-            .filter(same)
-            .or_else(|| self.members.values().find(same))
-    }
-    fn lease(&mut self, pid: u32, task: *const T) -> Option<&mut Member<T, W, I>> {
-        match self.members.get_mut(&pid) {
-            Some(m) if m.task.as_ptr() == task => Some(m),
-            _ => self.members.values_mut().find(|m| m.task.as_ptr() == task),
-        }
-    }
-    pub fn bind_interrupt(
-        &mut self,
-        pid: u32,
-        task: &Weak<T>,
-        interrupt: I,
-    ) -> Result<Binding<I>, I>
-    where
-        I: Clone,
-    {
-        let killed = self.killed;
-        let Some(m) = self.lease(pid, task.as_ptr()).filter(|m| m.running) else {
-            return Err(interrupt);
-        };
-        let pending = (killed || !m.migrations.is_empty()).then(|| interrupt.clone());
-        Ok(Binding {
-            previous: m.interrupt.replace(interrupt),
-            pending,
-        })
-    }
-    pub fn finish(
-        &mut self,
-        pid: u32,
-        task: &Weak<T>,
-        held: Option<bool>,
-    ) -> Option<Release<W, I>> {
-        let m = self.lease(pid, task.as_ptr())?;
-        m.running = false;
-        if let Some(held) = held {
-            m.held = held;
-        }
-        Some(Release {
-            interrupt: m.interrupt.take(),
-            migrations: core::mem::take(&mut m.migrations),
-        })
-    }
-    /// A stop projection may be the first publication, but it is never
-    /// authority to displace a member or undo an exec rekey.
+    /// A stop projection can establish a new member but never displace one.
     pub fn hold(&mut self, pid: u32, task: &Arc<T>, held: bool) {
-        if let Some(m) = self.lease(pid, Arc::as_ptr(task)) {
-            m.held = held;
-        } else if task.live() {
-            if let alloc::collections::btree_map::Entry::Vacant(slot) = self.members.entry(pid) {
-                let mut member = Member::new(task);
-                member.held = held;
-                slot.insert(member);
+        if task.execution().hold(held) || !task.live() {
+            return;
+        }
+        if let alloc::collections::btree_map::Entry::Vacant(slot) = self.members.entry(pid) {
+            if task.execution().attach(self.killed, held) {
+                slot.insert(Member {
+                    task: Arc::downgrade(task),
+                    retiring: false,
+                });
                 self.live += 1;
             }
         }
-    }
-    pub fn migrate(
-        &mut self,
-        task: &Arc<T>,
-        create: impl FnOnce() -> Arc<W>,
-    ) -> Option<(Arc<W>, Option<&I>)> {
-        let m = self
-            .lease(task.tid(), Arc::as_ptr(task))
-            .filter(|m| m.running)?;
-        let wait = create();
-        m.migrations.retain(|w| w.strong_count() != 0);
-        m.migrations.push(Arc::downgrade(&wait));
-        Some((wait, m.interrupt.as_ref()))
-    }
-    pub fn interrupt_target(&self, task: &T) -> Option<&I> {
-        self.original(task)?.interrupt.as_ref()
-    }
-    pub fn quiescent(&self, task: &T) -> bool {
-        self.original(task).is_none_or(|m| !m.running && !m.held)
     }
     pub fn begin_exit(
         &mut self,
@@ -305,12 +201,12 @@ impl<T: Accounting, W, I> TaskGroup<T, W, I> {
         *self.exit_status.get_or_insert(status)
     }
     /// Only a successful cleanup can publish the final status.
-    pub fn finish_exit(&mut self, pid: u32, task: &Arc<T>) -> Option<Cleanup<W, I>> {
+    pub fn finish_exit(&mut self, pid: u32, task: &Arc<T>) -> Option<Cleanup<T>> {
         let m = self.members.get(&pid)?;
         if !m.retiring || m.task.as_ptr() != Arc::as_ptr(task) {
             return None;
         }
-        let removed = self.members.remove(&pid)?;
+        self.members.remove(&pid)?;
         self.retired
             .include_thread(task.cpu_time(), task.io_usage());
         let status = if self.members.is_empty() && !self.completed {
@@ -320,8 +216,7 @@ impl<T: Accounting, W, I> TaskGroup<T, W, I> {
             None
         };
         Some(Cleanup {
-            interrupt: removed.interrupt,
-            migrations: removed.migrations,
+            release: task.execution().detach(),
             status,
         })
     }
@@ -333,6 +228,9 @@ impl<T: Accounting, W, I> TaskGroup<T, W, I> {
     }
     pub fn kill(&mut self) {
         self.killed = true;
+        for task in self.originals() {
+            task.execution().kill();
+        }
     }
     pub fn stop(&self) -> Option<(u32, bool)> {
         self.stop
@@ -353,7 +251,7 @@ impl<T: Accounting, W, I> TaskGroup<T, W, I> {
         let mut live = false;
         for m in self.members.values() {
             if let Some(t) = m.task.upgrade().filter(|t| t.live()) {
-                if m.running || m.held || t.kill_pending() {
+                if !t.execution().quiescent() || t.kill_pending() {
                     return None;
                 }
                 live = true;

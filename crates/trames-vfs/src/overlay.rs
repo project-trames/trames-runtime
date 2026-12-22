@@ -592,9 +592,9 @@ impl Overlay {
         fs.next_inode = inode.checked_add(1).ok_or(Errno(28))?;
         Ok(inode)
     }
-    pub(super) fn empty_data(&self) -> Result<storage::FileData> {
+    pub(super) fn empty_data(&self, creation: &mut storage::Creation) -> Result<storage::FileData> {
         let upper = self.upper.as_ref().ok_or(Errno(30))?;
-        Vfs::filesystem_empty_data(&mut upper.fs.borrow_mut())
+        Vfs::filesystem_empty_data(&mut upper.fs.borrow_mut(), creation)
     }
     pub(super) fn uncopied_inode(&self, node: &NodeRef) -> bool {
         self.copying.lower(pointer(node))

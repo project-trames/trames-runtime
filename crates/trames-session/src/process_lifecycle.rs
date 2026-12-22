@@ -2,8 +2,9 @@
 //! Structural task work on an existing executor, with original task/mm custody.
 //! This authority has no Kernel, process-table projection or resource thread.
 use super::*;
-use crate::run_queue::{Checkpoint, Epoch, Job};
-use trames_shared::sync::ControlMutex as Mutex;
+use crate::run_queue::{Checkpoint, CheckpointRoute, Epoch, Job};
+#[cfg(all(test, trames_interpreter_conformance))]
+use std::sync::Mutex;
 #[path = "process_lifecycle_completion.rs"]
 mod completion;
 #[path = "process_lifecycle_dispatch.rs"]
@@ -33,7 +34,7 @@ pub(crate) struct Lifecycle<C: Cpu> {
     dispatch: dispatch::Dispatch,
     tasks: tasks::Directory<C>,
     registry: crate::profile::MemoryContext<C>,
-    report: Mutex<Report>,
+    reports: Reports,
     memory: Arc<crate::retired_memory::RetiredMemory>,
     memory_wake: trames_shared::Published<crate::retired_memory::Driver>,
     layouts: Arc<trames_linux::FileLayouts>,
@@ -54,6 +55,7 @@ struct MemoryWake {
 }
 #[derive(Default)]
 struct Report {
+    next: Option<Box<Report>>,
     groups: u64,
     spaces: u64,
     time: [Duration; 7],
@@ -66,6 +68,71 @@ struct Report {
     mapping_calls: [u64; 10],
     mapping_batch: [u64; 3],
     mapping_syscalls: u64,
+}
+
+/// Each simultaneous producer works on its own reusable aggregate. The gate
+/// only moves the head link. Vector growth, merging and final release are
+/// outside it. The number of aggregates follows concurrent writers, not calls.
+#[derive(Default)]
+struct Reports(trames_shared::state::Slot<Option<Box<Report>>>);
+impl Reports {
+    fn record<R>(&self, apply: impl FnOnce(&mut Report) -> R) -> R {
+        let mut report = self
+            .0
+            .with(|head| {
+                let mut first = head.take()?;
+                *head = first.next.take();
+                Some(first)
+            })
+            .unwrap_or_default();
+        let result = apply(&mut report);
+        self.0.with(|head| {
+            report.next = head.take();
+            *head = Some(report);
+        });
+        result
+    }
+    fn fail(&self, error: RuntimeError) {
+        self.record(|report| report.error = Some(error));
+    }
+    /// Terminal collection runs after the last execution slot returns.
+    fn take(&self) -> Box<Report> {
+        let mut total = self.0.take().unwrap_or_default();
+        let mut tail = total.next.take();
+        while let Some(mut entry) = tail {
+            tail = entry.next.take();
+            total.merge(*entry);
+        }
+        total
+    }
+}
+impl Report {
+    fn merge(&mut self, report: Self) {
+        self.workers.merge(report.workers);
+        debug_assert!(report.exit_groups.is_empty());
+        self.groups += report.groups;
+        self.spaces += report.spaces;
+        self.mapping_syscalls += report.mapping_syscalls;
+        for (target, value) in self.mapping_calls.iter_mut().zip(report.mapping_calls) {
+            *target += value;
+        }
+        for (target, value) in self.mapping_batch.iter_mut().zip(report.mapping_batch) {
+            *target += value;
+        }
+        for (target, value) in self.time.iter_mut().zip(report.time) {
+            *target += value;
+        }
+        for (target, value) in self.waits.iter_mut().zip(report.waits) {
+            *target += value;
+        }
+        self.memory.merge(report.memory);
+        if report.error.is_some() {
+            self.error = report.error;
+        }
+        if report.backend_error.is_some() {
+            self.backend_error = report.backend_error;
+        }
+    }
 }
 
 /// Work performed on behalf of a stopped assignment still belongs to its
@@ -187,7 +254,7 @@ impl<C: Cpu> Lifecycle<C> {
             dispatch: dispatch::Dispatch::capture(kernel),
             tasks: kernel.processes.directory(),
             registry: kernel.parallel_memory.worker(),
-            report: Mutex::default(),
+            reports: Reports::default(),
             memory,
             memory_wake: Default::default(),
             layouts,
@@ -285,7 +352,7 @@ impl<C: Cpu> Lifecycle<C> {
         if let Err(error) = self.memory.pump_with_pause(|id| {
             epoch.pause_memory(id);
         }) {
-            self.report.lock().unwrap().error = Some(error.into());
+            self.reports.fail(error.into());
             epoch.fail();
         }
     }
@@ -301,11 +368,8 @@ impl<C: Cpu> Lifecycle<C> {
         error.or_else(|| kernel.backend_error.take().map(RuntimeError::Backend))
     }
     fn collect_report(&self, kernel: &mut Kernel<C>) -> Option<RuntimeError> {
-        let report = core::mem::take(&mut *self.report.lock().unwrap());
+        let report = self.reports.take();
         kernel.account_worker_stats(report.workers);
-        for group in report.exit_groups {
-            kernel.queue_exit_group(group);
-        }
         kernel.vm_checkpoint_groups += report.groups;
         kernel.vm_checkpoint_spaces += report.spaces;
         for (target, value) in kernel.vm_checkpoint_time.iter_mut().zip(report.time) {
@@ -344,32 +408,33 @@ impl<C: Cpu> Lifecycle<C> {
         slot: usize,
         engine: &mut C::Engine,
     ) {
-        let mut custody = match tasks::admit(&checkpoint.jobs, &epoch.io_target) {
+        let route = epoch.checkpoint_route(&checkpoint);
+        let mut custody = match tasks::admit(&checkpoint.jobs, &route) {
             Ok(custody) => custody,
             Err(wait) => {
-                epoch.defer_checkpoint(checkpoint, wait.signal, wait.subscriptions);
+                route.defer(checkpoint, wait);
                 return;
             }
         };
         for peer in &checkpoint.peers {
             let task = self.tasks.handle(&peer.pid).expect("original paused task");
-            match custody.include(&task, &epoch.io_target) {
+            match custody.include(&task, &route) {
                 Ok(true) => {}
                 Ok(false) => unreachable!("paused original task is still live"),
                 Err(wait) => {
-                    epoch.defer_checkpoint(checkpoint, wait.signal, wait.subscriptions);
+                    route.defer(checkpoint, wait);
                     return;
                 }
             }
         }
         if checkpoint.layout_only {
-            self.release_layout_bytes(epoch, checkpoint, custody);
+            self.release_layout_bytes(epoch, checkpoint, custody, route);
             return;
         }
-        let groups = match self.admit_groups(&checkpoint, &mut custody, &epoch.io_target) {
+        let groups = match self.admit_groups(&checkpoint, &mut custody, &route) {
             Ok(groups) => groups,
             Err(wait) => {
-                epoch.defer_checkpoint(checkpoint, wait.signal, wait.subscriptions);
+                route.defer(checkpoint, wait);
                 return;
             }
         };
@@ -386,8 +451,8 @@ impl<C: Cpu> Lifecycle<C> {
         for peer in &checkpoint.peers {
             peer.retire_access();
         }
-        if let Some(wait) = self.retire_checkpoint(epoch, &checkpoint.ids) {
-            epoch.defer_checkpoint(checkpoint, wait.signal, wait.subscriptions);
+        if let Some(wait) = self.retire_checkpoint(epoch, &checkpoint.ids, &route) {
+            route.defer(checkpoint, wait);
             return;
         }
         let metadata = checkpoint.proc_reads
@@ -395,8 +460,8 @@ impl<C: Cpu> Lifecycle<C> {
             || !checkpoint.mm_only
             || checkpoint.jobs.iter().any(|job| job.checkpoint().is_some());
         if metadata && !lifecycle_only {
-            if let Some(wait) = self.wait_mapping_borrowers(&checkpoint, &epoch.io_target) {
-                epoch.defer_checkpoint(checkpoint, wait.signal, wait.subscriptions);
+            if let Some(wait) = self.wait_mapping_borrowers(&checkpoint, &route) {
+                route.defer(checkpoint, wait);
                 return;
             }
         }
@@ -428,6 +493,7 @@ impl<C: Cpu> Lifecycle<C> {
                 engine,
                 lifecycle_only,
                 &mut pending_image,
+                &route,
             )
         }))
         .unwrap_or(Err(RuntimeError::Arguments("lifecycle worker panicked")));
@@ -438,7 +504,7 @@ impl<C: Cpu> Lifecycle<C> {
         drop(custody);
         let began = Instant::now();
         if let Some(wait) = pending_image {
-            epoch.defer_checkpoint(checkpoint, wait.signal, wait.subscriptions);
+            route.defer(checkpoint, wait);
         } else {
             epoch.restore_checkpoint(checkpoint, matches!(result, Ok(true)));
         }
@@ -448,33 +514,12 @@ impl<C: Cpu> Lifecycle<C> {
             report.error = result.err();
             epoch.fail();
         }
-        // Accounting is collected independently, after work has completed.
-        // No task operation or queue notification runs under this mutex.
-        let mut total = self.report.lock().unwrap();
-        total.workers.merge(report.workers);
-        total.exit_groups.extend(report.exit_groups);
-        total.groups += report.groups;
-        total.spaces += report.spaces;
-        total.mapping_syscalls += report.mapping_syscalls;
-        for (target, value) in total.mapping_calls.iter_mut().zip(report.mapping_calls) {
-            *target += value;
+        // Task state is published while the source is still a live producer.
+        // Accounting never owns a pending group notification.
+        for group in report.exit_groups.drain(..) {
+            self.exit_groups.watch(&group);
         }
-        for (target, value) in total.mapping_batch.iter_mut().zip(report.mapping_batch) {
-            *target += value;
-        }
-        for (target, value) in total.time.iter_mut().zip(report.time) {
-            *target += value;
-        }
-        for (target, value) in total.waits.iter_mut().zip(report.waits) {
-            *target += value;
-        }
-        total.memory.merge(report.memory);
-        if report.error.is_some() {
-            total.error = report.error;
-        }
-        if report.backend_error.is_some() {
-            total.backend_error = report.backend_error;
-        }
+        self.reports.record(|total| total.merge(report));
     }
     #[allow(clippy::too_many_arguments)]
     fn execute(
@@ -488,6 +533,7 @@ impl<C: Cpu> Lifecycle<C> {
         engine: &mut C::Engine,
         lifecycle_only: bool,
         pending_image: &mut Option<tasks::AdmissionWait>,
+        route: &CheckpointRoute<'_, C>,
     ) -> Result<bool, RuntimeError> {
         // Birth and exec credential publication share policy group admission.
         // Resource contention parks before any structural effects. Image I/O
@@ -504,7 +550,7 @@ impl<C: Cpu> Lifecycle<C> {
                 .as_ref()
                 .expect("original lifecycle policy")
                 .read();
-            match task.seccomp.admit_birth(&epoch.io_target, job.work.pid) {
+            match task.seccomp.admit_birth(|| route.target(), job.work.pid) {
                 Ok(permit) => policy_permits.push(permit),
                 Err(wait) => {
                     *pending_image = Some(wait);
@@ -538,14 +584,14 @@ impl<C: Cpu> Lifecycle<C> {
         }
         report.time[2] += began.elapsed();
         self.dispatch_calls(epoch, checkpoint, report, slot)?;
-        *pending_image = self.prepare_images(epoch, checkpoint, report, slot);
+        *pending_image = self.prepare_images(route, checkpoint, report, slot);
         if pending_image.is_some() {
             report.time[0] = Duration::ZERO;
             report.time[1] = Duration::ZERO;
             report.waits = [0; 8];
             return Ok(true);
         }
-        *pending_image = self.admit_layouts(checkpoint, &epoch.io_target)?;
+        *pending_image = self.admit_layouts(checkpoint, route)?;
         if pending_image.is_some() {
             checkpoint.source_retry = true;
             return Ok(true);
@@ -559,7 +605,7 @@ impl<C: Cpu> Lifecycle<C> {
         let replaced = self.replace_images(epoch, checkpoint, groups, report, slot)?;
         self.capture_created(epoch, checkpoint, replaced);
         self.native_calls(epoch, checkpoint, report, slot);
-        *pending_image = self.edit_mappings(epoch, checkpoint, report, slot, engine);
+        *pending_image = self.edit_mappings(epoch, checkpoint, report, slot, engine, route);
         if let Some(wait) = pending_image {
             self.commit_layout_roots(checkpoint, &wait.signal, &mut wait.subscriptions)?;
             checkpoint.source_retry = true;
@@ -662,7 +708,7 @@ impl<C: Cpu> Lifecycle<C> {
             lifecycle_only || !metadata,
             &mut report.backend_error,
         ) else {
-            *pending_image = self.wait_layout_publication(checkpoint, &epoch.io_target)?;
+            *pending_image = self.wait_layout_publication(checkpoint, route)?;
             if pending_image.is_some() {
                 checkpoint.source_retry = true;
                 return Ok(true);
@@ -803,7 +849,7 @@ mod tests {
             assert_eq!(counters.times(1, Instant::now()), [prior + elapsed]);
             assert_eq!(caller.stats.cpu_times[0], elapsed);
             assert_eq!(
-                epoch.lifecycle_for_test().report.lock().unwrap().time[3],
+                epoch.lifecycle_for_test().reports.record(|r| r.time[3]),
                 elapsed
             );
             if n == 222 {
@@ -906,25 +952,26 @@ mod tests {
         caller.work.cpu.set_x(8, 222);
         put_args(&mut *caller.work.cpu, [0x8000, 4096, 3, 0x32, u64::MAX, 0]);
         let lifecycle = epoch.lifecycle_for_test();
-        let accounting = lifecycle.report.lock().unwrap();
-        epoch.checkpoint(caller, SliceOutcome::Syscall { instructions: 0 });
-        let worker_epoch = epoch.clone();
-        let worker = std::thread::spawn(move || worker_epoch.take(0));
-        epoch.await_ready_job(1);
-        // The original handler is now held at its cold accounting lock, after
-        // publishing the resumed job. Another executor must already be able
-        // to acquire that task and mm for the next additive mapping syscall.
-        let admitted = matches!(
-            tasks::admit_one(&original, 1, &epoch.io_target),
-            Ok(Some(_))
-        );
-        epoch.stop();
-        drop(accounting);
-        assert!(worker.join().unwrap().is_none());
-        assert!(
-            admitted,
-            "published mapping job still waits on completed scope custody"
-        );
+        lifecycle.reports.record(|report| {
+            report.groups += 7;
+            epoch.checkpoint(caller, SliceOutcome::Syscall { instructions: 0 });
+            let worker_epoch = epoch.clone();
+            let worker = std::thread::spawn(move || worker_epoch.take(0));
+            // An unrelated accounting owner cannot keep the completing CPU
+            // from resuming this task or retaining its independent statistics.
+            let resumed = worker.join().unwrap().expect("resumed mapping");
+            assert_eq!(resumed.work.pid, 1);
+            assert!(
+                matches!(
+                    tasks::admit_one(&original, 1, &epoch.io_target),
+                    Ok(Some(_))
+                ),
+                "published mapping job still waits on completed scope custody"
+            );
+            epoch.park(resumed, None);
+            epoch.stop();
+        });
+        assert_eq!(lifecycle.reports.take().groups, 8);
         assert_eq!(epoch.drain().len(), 2);
     }
 

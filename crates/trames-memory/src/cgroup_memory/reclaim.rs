@@ -146,6 +146,9 @@ impl Request {
     }
 }
 impl trames_shared::ResourceWait for Request {
+    fn event_only(&self) -> bool {
+        true
+    }
     fn ready(&self) -> bool {
         self.done.load(Acquire)
     }

@@ -4,18 +4,25 @@ use super::super::host::{Launch, Phase};
 use super::*;
 impl<C: Cpu> Lifecycle<C> {
     pub(crate) fn host_error(&self, error: RuntimeError) {
-        self.report.lock().unwrap().error = Some(error);
+        self.reports.fail(error);
     }
     pub(crate) fn host_ready(&self) -> bool {
-        self.host_driver
-            .get()
-            .is_some_and(|driver| driver.signal.ready())
-            || self
-                .host_deadline()
-                .is_some_and(|deadline| deadline <= Instant::now())
+        self.host_driver.get().is_some_and(|driver| driver.ready())
     }
     pub(crate) fn host_deadline(&self) -> Option<Instant> {
-        self.host_launches.deadline()
+        self.host_driver.get().and_then(|driver| driver.deadline())
+    }
+    pub(crate) fn timed_resources(&self) -> bool {
+        self.host_driver.get().is_some_and(|d| d.timed())
+            || self.layout_driver.get().is_some_and(|d| d.timed())
+    }
+    pub(crate) fn sample_resources(&self) {
+        if let Some(driver) = self.host_driver.get() {
+            driver.sample();
+        }
+        if let Some(driver) = self.layout_driver.get() {
+            driver.sample();
+        }
     }
     pub(crate) fn host_pending(&self) -> bool {
         self.host_launches.pending()
@@ -24,26 +31,34 @@ impl<C: Cpu> Lifecycle<C> {
         self.host_launches.submit(request);
     }
     pub(crate) fn pump_host(&self, epoch: &Epoch<C>, slot: usize) -> Result<(), RuntimeError> {
-        let signal = self.host_driver.get().map(|driver| &driver.signal);
-        let mut pending = Vec::new();
-        let mut ready = self.host_launches.take(signal).into_iter();
-        while let Some(mut work) = ready.next() {
-            // Subscription destruction and every handler run outside the
-            // resource list/run-queue locks. No original body is loaned by RPC.
-            work.wait.take();
-            let result = self.host_step(&mut work, epoch, slot);
+        let Some(mut ready) = self.host_launches.take(self.host_driver.get()) else {
+            return Ok(());
+        };
+        while let Some((mut work, registration)) = ready.next() {
+            drop(registration);
+            let receipt = core::cell::OnceCell::new();
+            let result = self.host_step(&mut work, epoch, slot, || {
+                receipt
+                    .get_or_init(|| self.host_launches.prepare())
+                    .target()
+            });
             match result {
-                Ok(true) => self.host_launches.completed(),
-                Ok(false) => pending.push(work),
+                Ok(None) => self.host_launches.completed(),
+                Ok(Some(wait)) => self.host_launches.defer(
+                    work,
+                    wait,
+                    receipt.into_inner().expect("original launch subscription"),
+                ),
                 Err(error) => {
-                    pending.push(work);
-                    pending.extend(ready);
-                    self.host_launches.retain(pending);
+                    self.host_launches.requeue(work);
+                    for (work, registration) in ready {
+                        drop(registration);
+                        self.host_launches.requeue(work);
+                    }
                     return Err(error);
                 }
             }
         }
-        self.host_launches.retain(pending);
         Ok(())
     }
     fn host_step(
@@ -51,30 +66,28 @@ impl<C: Cpu> Lifecycle<C> {
         work: &mut Launch<C>,
         epoch: &Epoch<C>,
         slot: usize,
-    ) -> Result<bool, RuntimeError> {
-        let target: Arc<dyn trames_shared::IoWake> = self.host_launches.clone();
-        let target = Arc::downgrade(&target);
+        mut target: impl FnMut() -> alloc::sync::Weak<dyn trames_shared::IoWake>,
+    ) -> Result<Option<tasks::AdmissionWait>, RuntimeError> {
         loop {
             if work.process.cancelled() && !matches!(work.phase, Phase::Published(..)) {
                 work.process.fail(125);
-                return Ok(true);
+                return Ok(None);
             }
             match core::mem::replace(&mut work.phase, Phase::Taken) {
                 Phase::Request(request) => {
                     let Some(root) = self.tasks.handle(&1) else {
                         work.process.fail(3);
-                        return Ok(true);
+                        return Ok(None);
                     };
-                    let _custody = match tasks::admit_one(&root, 1, &target) {
+                    let _custody = match tasks::admit_one_with(&root, 1, &mut target) {
                         Ok(Some(permit)) => permit,
                         Ok(None) => {
                             work.process.fail(3);
-                            return Ok(true);
+                            return Ok(None);
                         }
                         Err(wait) => {
                             work.phase = Phase::Request(request);
-                            work.wait = Some(wait);
-                            return Ok(false);
+                            return Ok(Some(wait));
                         }
                     };
                     let prepared = {
@@ -85,7 +98,7 @@ impl<C: Cpu> Lifecycle<C> {
                         Ok(value) => value,
                         Err(error) => {
                             work.process.fail(error.0);
-                            return Ok(true);
+                            return Ok(None);
                         }
                     };
                     drop(_custody);
@@ -96,29 +109,28 @@ impl<C: Cpu> Lifecycle<C> {
                 Phase::Image(child, result) => {
                     result.resume(self.images.as_ref());
                     if !result.ready() {
-                        work.signal.reset();
-                        let subscriptions = result.subscribe(&work.signal);
+                        let signal = trames_shared::IoSignal::new(0, target());
+                        let subscriptions = result.subscribe(&signal);
                         if !result.ready() {
-                            work.wait = Some(tasks::AdmissionWait {
-                                signal: work.signal.clone(),
-                                subscriptions,
-                            });
                             work.phase = Phase::Image(child, result);
-                            return Ok(false);
+                            return Ok(Some(tasks::AdmissionWait {
+                                signal,
+                                subscriptions,
+                            }));
                         }
                     }
                     let image = match result.take().map_err(exec::ImageError::launch_errno) {
                         Ok(image) => image,
                         Err(error) => {
                             work.process.fail(error.0);
-                            return Ok(true);
+                            return Ok(None);
                         }
                     };
                     let child = match self.birth.finish_host(child, image) {
                         Ok(child) => child,
                         Err(error) => {
                             work.process.fail(error.0);
-                            return Ok(true);
+                            return Ok(None);
                         }
                     };
                     let id = child.id;
@@ -130,33 +142,32 @@ impl<C: Cpu> Lifecycle<C> {
                     let admission = epoch.reserve_host(id);
                     self.tasks.publish(id, task.clone());
                     if !work.process.publish(id) {
-                        task.read().signals.io.lifecycle().request_exit(1);
-                        return Ok(true);
+                        task.request_exit(1);
+                        return Ok(None);
                     }
                     work.phase = Phase::Published(id, task, admission);
                 }
                 Phase::Published(id, task, admission) => {
                     if !self.tasks.contains_original(id, &task) {
-                        return Ok(true);
+                        return Ok(None);
                     }
-                    let _custody = match tasks::admit_one(&task, id, &target) {
+                    if work.process.cancelled() {
+                        task.request_exit(1);
+                        return Ok(None);
+                    }
+                    let _custody = match tasks::admit_one_with(&task, id, &mut target) {
                         Ok(Some(permit)) => permit,
-                        Ok(None) => return Ok(true),
+                        Ok(None) => return Ok(None),
                         Err(wait) => {
                             work.phase = Phase::Published(id, task, admission);
-                            work.wait = Some(wait);
-                            return Ok(false);
+                            return Ok(Some(wait));
                         }
                     };
                     if !task.read().signals.io.live() {
-                        return Ok(true);
+                        return Ok(None);
                     }
                     if epoch.contains(id) {
-                        return Ok(true);
-                    }
-                    if work.process.cancelled() {
-                        task.read().signals.io.lifecycle().request_exit(1);
-                        return Ok(true);
+                        return Ok(None);
                     }
                     let mut registry = self.registry.worker();
                     let mut error = None;
@@ -172,9 +183,9 @@ impl<C: Cpu> Lifecycle<C> {
                         return Err(RuntimeError::Backend(error));
                     }
                     if views.is_none() {
-                        work.signal.reset();
-                        let subscriptions = layouts::wait_access(&task.read().memory, &work.signal);
-                        if work.signal.ready() {
+                        let signal = trames_shared::IoSignal::new(0, target());
+                        let subscriptions = layouts::wait_access(&task.read().memory, &signal);
+                        if signal.ready() {
                             // A provider/borrow may have become available while
                             // subscribing. Retry once, never spin on an actually
                             // excluded legacy backing. Its original Ready task
@@ -191,15 +202,14 @@ impl<C: Cpu> Lifecycle<C> {
                                 return Err(RuntimeError::Backend(error));
                             }
                             if views.is_none() {
-                                return Ok(true);
+                                return Ok(None);
                             }
                         } else {
-                            work.wait = Some(tasks::AdmissionWait {
-                                signal: work.signal.clone(),
-                                subscriptions,
-                            });
                             work.phase = Phase::Published(id, task, admission);
-                            return Ok(false);
+                            return Ok(Some(tasks::AdmissionWait {
+                                signal,
+                                subscriptions,
+                            }));
                         }
                     }
                     let mut views = views.expect("ready source host child");
@@ -219,12 +229,9 @@ impl<C: Cpu> Lifecycle<C> {
                         &mut Default::default(),
                     );
                     epoch.admit_live(job);
-                    self.report
-                        .lock()
-                        .unwrap()
-                        .memory
-                        .merge(registry.statistics());
-                    return Ok(true);
+                    self.reports
+                        .record(|r| r.memory.merge(registry.statistics()));
+                    return Ok(None);
                 }
                 Phase::Taken => unreachable!("original host operation retained"),
             }
@@ -323,6 +330,63 @@ mod tests {
         k.processes.insert(1, root);
         (k, output, process)
     }
+    #[test]
+    fn a_reused_launch_signal_cannot_select_from_a_replacement_or_revive_an_old_wait() {
+        struct Target;
+        impl trames_shared::IoWake for Target {
+            fn wake_io(&self, _: &Arc<trames_shared::IoSignal>) {}
+        }
+        let target: Arc<dyn trames_shared::IoWake> = Arc::new(Target);
+        let (k, mut output, process) = setup(false);
+        let launches = &k.host_launches;
+        let signal = trames_shared::IoSignal::new(0, Arc::downgrade(&target));
+        let old = launches.bind(signal.clone());
+        launches.submit(output.0.take().unwrap());
+        let current = launches.bind(signal);
+        assert!(launches.take(Some(&old)).is_none());
+        drop(old);
+        assert!(current.ready());
+        let (work, _) = launches.take(Some(&current)).unwrap().next().unwrap();
+        let receipt = launches.prepare();
+        let stale = trames_shared::IoSignal::new(0, receipt.target());
+        launches.defer(
+            work,
+            tasks::AdmissionWait {
+                signal: stale.clone(),
+                subscriptions: Vec::new(),
+            },
+            receipt,
+        );
+        assert!(!current.ready());
+        stale.notify();
+        let (work, registration) = launches.take(Some(&current)).unwrap().next().unwrap();
+        drop(registration);
+        let receipt = launches.prepare();
+        let active = trames_shared::IoSignal::new(0, receipt.target());
+        launches.defer(
+            work,
+            tasks::AdmissionWait {
+                signal: active,
+                subscriptions: Vec::new(),
+            },
+            receipt,
+        );
+        stale.reset();
+        stale.notify();
+        assert!(!current.ready());
+        assert!(launches.pending());
+        assert!(launches.take(Some(&current)).unwrap().next().is_none());
+        process.cancel();
+        assert!(current.ready());
+        let mut ready = launches.take(Some(&current)).unwrap();
+        let (work, _) = ready.next().unwrap();
+        assert!(Arc::ptr_eq(&work.process, &process));
+        assert!(ready.next().is_none());
+        work.process.fail(125);
+        launches.completed();
+        assert!(!launches.pending());
+    }
+
     #[test]
     fn host_launch_uses_configured_execution_without_borrowing_the_running_parent() {
         use trames_engine::Cpu as _;

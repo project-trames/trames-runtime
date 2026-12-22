@@ -78,6 +78,9 @@ struct Retry {
     _binding: IoSubscription,
 }
 impl trames_shared::ResourceWait for Retry {
+    fn event_only(&self) -> bool {
+        true
+    }
     fn ready(&self) -> bool {
         self.signal.ready()
     }

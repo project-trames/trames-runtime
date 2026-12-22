@@ -283,6 +283,9 @@ impl Event {
     }
 }
 impl trames_shared::ResourceWait for Event {
+    fn event_only(&self) -> bool {
+        true
+    }
     fn ready(&self) -> bool {
         false
     }

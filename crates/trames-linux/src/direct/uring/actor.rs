@@ -332,17 +332,35 @@ impl Execution {
                 if let Err(e) = Linux::check(memory, s.offset(), 256, Access::Write) {
                     return Some(Err(e));
                 }
-                self.paths
-                    .lock()
-                    .unwrap()
-                    .uring_statx(
+                let work = if call.file.is_none() {
+                    let paths = self.paths.lock().unwrap();
+                    if let Some(result) = paths.uring_statx(
                         request.file.as_ref(),
                         s.fd(),
                         request.path.as_deref()?,
                         s.op_flags(),
-                    )?
-                    .and_then(|(stat, mount)| Linux::finish_statx(a, memory, stat, mount))
-                    .map(|n| (n as i32, true))
+                    ) {
+                        return Some(
+                            result
+                                .and_then(|(stat, mount)| {
+                                    Linux::finish_statx(a, memory, stat, mount)
+                                })
+                                .map(|n| (n as i32, true)),
+                        );
+                    }
+                    Some(paths.take_fuse_stat()?)
+                } else {
+                    None
+                };
+                match file::namespace(self, &mut call.file, work)? {
+                    file::NamespaceReply::Waiting => return Some(Err(Errno(11))),
+                    file::NamespaceReply::Complete(Ok(trames_vfs::FileValue::FuseStat(
+                        stat,
+                        mount,
+                    ))) => Linux::finish_statx(a, memory, stat, mount).map(|n| (n as i32, true)),
+                    file::NamespaceReply::Complete(Err(error)) => Err(error),
+                    file::NamespaceReply::Complete(Ok(_)) => Err(Errno(5)),
+                }
             }
             45 => {
                 if s.op_flags() & !(trames_vfs::O_CLOEXEC | trames_vfs::O_NONBLOCK) != 0

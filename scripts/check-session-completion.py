@@ -161,6 +161,68 @@ for index, old in enumerate(('waiting: BTreeMap<usize, Batch<T>>', 'ready: Contr
     raise AssertionError('old completion route passed: ' + old)
 print('Completion routing verified: original registration, mm selection and 5 negative controls')
 
+# Completion selection and CPU placement are separate ownership decisions.
+# A release selects an exact registration. Only the coordinator's genuine
+# stop, activation or contention paths can recover an unplaced task.
+def original_routes(queue, local, checkpoints, domains, lifecycle, receipts, task, execution, resources, launches, layouts):
+    assert not re.search(r'\bcustody_waits\b|\bReservations\b', queue + local + checkpoints)
+    assert 'ResourceQueue<Checkpoint<C>>' in checkpoints and 'receipt.submit(' in resources
+    assert 'records.pop()' in ''.join(checkpoints.split()) and 'records.detach()' in checkpoints
+    assert 'IoSubscription::timer_source' in resources and '.with_snapshot(' in resources
+    assert 'ResourceQueue<Launch<C>>' in launches and 'ResourceQueue<PendingLayout>' in layouts
+    assert 'ResourceQueue<WaitingHost>' in layouts and 'Requests<dyn trames_memory::SyncResource>' in layouts
+    for driver in (launches, layouts):
+        assert '.select_with(' in driver
+        assert not re.search(r'\b(?:ControlMutex|BTreeMap|BTreeSet|State)\b|pending:\s*Vec<', driver)
+    assert not re.search(r'\.sleepers\b|\.io_target\(', checkpoints)
+    assert 'self.migrate_ready(signal)' in queue and 'self.migrate_running(slot, job)' in local
+    migration = local.split('fn destination_lane(', 1)[1].split('fn deliver(', 1)[0]
+    assert 'self.lanes[to].try_lock()' in migration and 'self.queues.lock()' not in migration
+    assert 'source.unlink(index)' in migration and 'destination.push(job, to)' in migration
+    assert 'self.interrupts.with_snapshot(' in domains and 'Slot<Option<Active<M>>>' in domains
+    assert not re.search(r'\bControl(?:RwLock|Mutex)\b|\.interrupts\.lock\(', domains + receipts + execution)
+    assert 'Slot<Option<Box<Report>>>' in lifecycle and 'reports.lock()' not in lifecycle
+    affinity = task.split('pub fn affinity(', 1)[1].split('fn cpu_deadline_changed(', 1)[0]
+    assert '.migrate(' in affinity and '.state.lock()' not in affinity
+    assert 'departure: Option<Arc<W>>' in execution and 'self.departure.take()' in execution
+
+paths = (source / 'run_queue/checkpoints.rs', source / 'run_queue/domains.rs',
+         source / 'process_lifecycle.rs', source / 'run_queue/accepted.rs',
+         source / 'run_queue/delivery.rs', crates / 'trames-kernel/src/task_control.rs',
+         crates / 'trames-kernel/src/lifecycle/group/execution.rs',
+         crates / 'trames-kernel/src/completion/queue.rs', source / 'process_host.rs',
+         crates / 'trames-linux/src/file_layouts.rs')
+checkpoints, domains, lifecycle, accepted, delivery, task, execution, resources, launches, layouts = (
+    production(path.read_text()) for path in paths)
+owners = [queue, local, checkpoints, domains, lifecycle, accepted + delivery, task, execution, resources, launches, layouts]
+original_routes(*owners)
+damages = (
+    (0, '', 'let waits = q.custody_waits;'),
+    (1, '', 'let cpu = Reservations::default();'),
+    (1, 'self.lanes[to].try_lock()', 'self.lanes[to].lock()'),
+    (1, 'fn migrate_ready(', 'fn migrate_ready( self.queues.lock() '),
+    (2, '.pop()', '.take()'),
+    (2, '', 'epoch.sleepers.for_pid(pid);'),
+    (3, 'self.interrupts.with_snapshot(', 'self.interrupts.lock('),
+    (4, '', 'self.reports.lock();'),
+    (5, '', 'call: ControlMutex<Slot<SignalCall>>,'),
+    (6, 'pub fn affinity(', 'pub fn affinity( self.state.lock() '),
+    (7, 'self.departure.take()', 'self.departure.clone()'),
+    (8, 'IoSubscription::timer_source', 'IoSubscription::resource_wait'),
+    (9, '', 'pending: Vec<Launch<C>>,'),
+    (10, '', 'live: BTreeSet<u64>,'),
+    (10, '.select_with(', '.select('),
+)
+for index, old, new in damages:
+    attempt = owners.copy()
+    attempt[index] = attempt[index].replace(old, new) if old else attempt[index] + new
+    try:
+        original_routes(*attempt)
+    except AssertionError:
+        continue
+    raise AssertionError('reintroduced completion or placement owner passed: ' + new)
+print(f'Original registrations, execution and migration verified with {len(damages)} negative controls')
+
 process = production((source / 'process.rs').read_text())
 # Execution and cold return must use the same accepted request and mask.
 def ownership(process, admission, handler, queue, parked):

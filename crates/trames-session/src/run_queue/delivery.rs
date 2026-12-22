@@ -9,14 +9,14 @@ use trames_kernel::sync::receipt::{Receipt, Source};
 use trames_kernel::{clock::sleep::Remainder, user_access::Failure};
 use trames_memory::{CpuMemory, MemoryError, PageFault};
 use trames_shared::prelude::*;
-use trames_shared::sync::ControlMutex;
 use trames_shared::time::Instant;
+use trames_shared::{queue::Gate, Lock};
 use trames_vfs::{Errno, IoSignal, IoSubscription};
 
 pub(crate) struct Delivery {
     // Only receipt transitions run here. User copies and page waits
     // run after taking the operation out of its slot.
-    state: ControlMutex<Slot>,
+    state: Gate<Slot>,
 }
 type Slot = Receipt<State, Watch, core::convert::Infallible>;
 #[derive(PartialEq)]
@@ -91,7 +91,7 @@ impl Delivery {
 
     pub fn deadline(&self) -> Option<Instant> {
         let (subscriptions, page) = {
-            let slot = self.state.lock().unwrap();
+            let slot = self.state.guard();
             (
                 slot.subscription().cloned().flatten(),
                 slot.pending().and_then(|state| state.pending.clone()),
@@ -136,7 +136,7 @@ impl Delivery {
             }
         };
         Arc::new(Self {
-            state: ControlMutex::new(Slot::new(State {
+            state: Gate::from(Slot::new(State {
                 pending: None,
                 sig,
                 info,
@@ -147,7 +147,7 @@ impl Delivery {
     }
     pub fn ready(&self) -> bool {
         let pending = {
-            let slot = self.state.lock().unwrap();
+            let slot = self.state.guard();
             let Some(state) = slot.pending() else {
                 return false;
             };
@@ -157,8 +157,7 @@ impl Delivery {
     }
     pub fn external(&self) -> bool {
         self.state
-            .lock()
-            .unwrap()
+            .guard()
             .pending()
             .is_some_and(|state| state.pending.is_some())
     }

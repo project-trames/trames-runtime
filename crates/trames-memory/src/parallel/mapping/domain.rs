@@ -81,6 +81,9 @@ struct Completion {
     target: u64,
 }
 impl ResourceWait for Completion {
+    fn event_only(&self) -> bool {
+        true
+    }
     fn ready(&self) -> bool {
         !self.domain.journal.with(|j| j.pending(self.target))
     }

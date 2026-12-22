@@ -304,6 +304,19 @@ impl<G: DerefMut<Target = Filesystem>> FsBorrow<'_, G> {
     }
 }
 impl<G: Deref<Target = Filesystem>> FsBorrow<'_, G> {
+    pub fn sync_metadata_cursor(
+        &self,
+        data_only: bool,
+        node: &NodeRef,
+        checkpointed: &mut bool,
+    ) -> Result<()> {
+        self.guard.sync_metadata_cursor(
+            data_only,
+            Some(node),
+            self.overlay.as_deref(),
+            checkpointed,
+        )
+    }
     pub fn sync_file_metadata(&self, data_only: bool, node: Option<&NodeRef>) -> Result<()> {
         self.guard
             .sync_file_metadata(data_only, node, self.overlay.as_deref())

@@ -111,6 +111,12 @@ pub enum Position {
 }
 
 pub trait RecordIo: Write + Seek + Send + Sync {
+    /// A leased sequential journal. The caller retains this file, its exact
+    /// cursor and the complete frame until the device has replied.
+    #[cfg(any(target_os = "none", test))]
+    fn journal_queue(&self) -> Option<device::RecordQueue<'_>> {
+        None
+    }
     fn resize_at(&mut self, end: u64, sync: bool) -> Position {
         resize_at(self, end, sync)
     }
@@ -203,6 +209,18 @@ pub trait Store: Send + Sync {
     #[cfg(any(target_os = "none", test))]
     fn page_channel(&self) -> Option<&dyn device::Channel> {
         None
+    }
+    #[cfg(any(target_os = "none", test))]
+    fn object_channel(&self) -> Option<&dyn device::Channel> {
+        None
+    }
+    #[cfg(any(target_os = "none", test))]
+    fn upload(&self, _objects: bool) -> Option<device::Upload> {
+        None
+    }
+    #[cfg(any(target_os = "none", test))]
+    fn begin_journal(&self, _clear: bool) -> Result<Option<device::Opening>> {
+        Ok(None)
     }
     fn single(&self, _inode: u64, _op: Single<'_>) -> Result<usize> {
         Err(Errno(95))
