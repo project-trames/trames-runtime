@@ -71,17 +71,18 @@ impl FileWork {
         };
         let cursor = progress.current();
         let scope = resource_io::Scope::enter();
-        let result = {
-            let node = cursor.node.borrow();
-            match &node.content {
+        let result = cursor
+            .node
+            .state
+            .read_for_io()
+            .and_then(|node| match &node.content {
                 Content::File(data) => data.read_into(
                     cursor.offset + cursor.bytes.len() as u64,
                     cursor.requested - cursor.bytes.len(),
                     &mut cursor.bytes,
                 ),
                 _ => Err(Errno(5)),
-            }
-        };
+            });
         if let Some(pending) = scope.finish() {
             self.read = Some(progress.park());
             self.resource_wait = Some(pending.wait);

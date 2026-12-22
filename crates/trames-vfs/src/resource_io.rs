@@ -134,7 +134,7 @@ impl<T> Data<T> {
         }
     }
 }
-fn blocked(wait: Arc<dyn trames_shared::ResourceWait>) -> Errno {
+pub(super) fn blocked(wait: Arc<dyn trames_shared::ResourceWait>) -> Errno {
     memory_error(PageWait::resource(wait).fault(0))
 }
 

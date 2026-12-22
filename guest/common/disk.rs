@@ -2,7 +2,7 @@
 //! Synchronous control calls and independently owned cold page reads.
 //! Pending reads occupy a device lane, never a task stack or user buffer.
 use super::{time, trames_guest_cpu, word, CPUS, DIRECT};
-use alloc::{boxed::Box, sync::Arc};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use trames_shared::{state::Slot, Published};
@@ -12,39 +12,80 @@ use trames_vfs::{
 };
 
 const PAGE_LANE: usize = 8192;
-type Lanes = [Slot<Option<Arc<PageRead>>>; CPUS];
+// The grant, not vCPU affinity or a machine word, bounds outstanding IO.
+// Submission and completion maps occupy separate words before the payload.
+struct Lanes {
+    slots: Box<[Slot<Option<Arc<PageRead>>>]>,
+    base: usize,
+    payload: usize,
+    words: usize,
+}
+impl Lanes {
+    fn flags(&self, word: usize) -> &AtomicU64 {
+        // SAFETY: the negotiated bitmap region is aligned and permanently reserved.
+        unsafe { &*(self.base as *const AtomicU64).add(word) }
+    }
+    fn packet(&self, index: usize) -> *mut Packet {
+        (self.payload + index * PAGE_LANE) as *mut Packet
+    }
+    fn reserve(&self, cpu: usize, read: &Arc<PageRead>) -> Result<usize, Arc<PageRead>> {
+        let mut busy = None;
+        let start = cpu * self.slots.len() / CPUS;
+        for index in (start..self.slots.len()).chain(0..start) {
+            if self.slots[index].with(|slot| match slot {
+                Some(peer) => {
+                    busy.get_or_insert_with(|| peer.clone());
+                    false
+                }
+                None => {
+                    *slot = Some(read.clone());
+                    true
+                }
+            }) {
+                return Ok(index);
+            }
+        }
+        Err(busy.expect("nonempty IO grant"))
+    }
+}
 static LANES: Published<Lanes> = Published::new();
 static RUNNING: AtomicBool = AtomicBool::new(false);
 pub(super) fn running(active: bool) {
     RUNNING.store(active, Ordering::Release);
 }
 
-fn page_window(cpu: usize) -> *mut Packet {
-    ((DIRECT + word(42)) as usize + cpu * PAGE_LANE) as *mut Packet
-}
-
 pub(super) fn interrupt() {
     let Some(lanes) = LANES.get() else { return };
-    // SAFETY: the grant dedicates this aligned word to completion bits.
-    let bits = unsafe { &*(super::HEADER as *const AtomicU64).add(43) };
-    let mut done = bits.swap(0, Ordering::Acquire);
-    while done != 0 {
-        let cpu = done.trailing_zeros() as usize;
-        done &= done - 1;
-        let Some(lane) = lanes.get(cpu) else { continue };
-        let Some(read) = lane.with(|slot| slot.clone()) else {
-            continue;
-        };
-        let packet = page_window(cpu);
-        // SAFETY: acquire transfers the lane back. A new read cannot
-        // obtain it until the completed bytes have been copied out.
-        unsafe {
-            read.finish(
-                packet.read_volatile(),
-                core::slice::from_raw_parts(packet.add(1).cast::<u8>(), read.length()),
-            );
+    // SAFETY: the board posts a coalesced summary after publishing reply words.
+    let summary = unsafe { &*(super::HEADER as *const AtomicU64).add(43) };
+    if summary.swap(0, Ordering::Acquire) == 0 {
+        return;
+    }
+    for group in 0..lanes.words {
+        let mut done = lanes.flags(lanes.words + group).swap(0, Ordering::Acquire);
+        while done != 0 {
+            let index = group * 64 + done.trailing_zeros() as usize;
+            done &= done - 1;
+            let Some(lane) = lanes.slots.get(index) else {
+                continue;
+            };
+            let Some(read) = lane.with(|slot| slot.clone()) else {
+                continue;
+            };
+            let packet = lanes.packet(index);
+            // SAFETY: completion transferred the entire window back. Release
+            // its slot after copying, before waking anyone who may reuse it.
+            let completed = unsafe {
+                read.complete(
+                    packet.read_volatile(),
+                    core::slice::from_raw_parts(packet.add(1).cast::<u8>(), read.length()),
+                )
+            };
+            drop(lane.replace(None));
+            if completed {
+                read.wake();
+            }
         }
-        drop(lane.replace(None));
     }
 }
 
@@ -59,24 +100,27 @@ impl Channel for Board {
     fn submit_page(&self, request: Request, read: Arc<PageRead>) -> Result<(), Arc<PageRead>> {
         let cpu = trames_guest_cpu();
         let len = read.length();
-        let lane = &LANES.get().unwrap()[cpu];
-        lane.with(|slot| {
-            if let Some(other) = slot {
-                return Err(other.clone());
-            }
-            *slot = Some(read);
-            Ok(())
-        })?;
+        let lanes = LANES.get().unwrap();
+        let index = lanes.reserve(cpu, &read)?;
         let control = (self.start + self.stride * cpu) as *mut Packet;
         // SAFETY: exclusive until submission. Zero is reserved as a kick
         // in the synchronous window. No borrowed data enters the request.
         unsafe {
-            page_window(cpu).write_volatile(Packet {
+            lanes.packet(index).write_volatile(Packet {
                 request,
                 length: len as u64,
                 error: 5,
                 reply: [0; 3],
             });
+            // The host swaps a whole word on receipt. A second producer
+            // either joins that batch or owns the next doorbell.
+            if lanes
+                .flags(index / 64)
+                .fetch_or(1 << (index % 64), Ordering::Release)
+                != 0
+            {
+                return Ok(());
+            }
             control.write_volatile(Packet::default());
         }
         #[cfg(session_write_probe)]
@@ -169,12 +213,33 @@ pub(super) fn root() -> Result<(Vfs, Option<Remote>), Box<dyn core::error::Error
     {
         return Err("invalid disk grant".into());
     }
-    if word(44) == 0x54524d5350475231 {
+    if word(44) == 0x54524d5350475232 {
         let base = start + stride * CPUS as u64;
-        if word(42) != base || CPUS > 64 || limit - base < (CPUS * PAGE_LANE) as u64 {
+        let n = word(45) as usize;
+        let words = n.div_ceil(64);
+        let maps = (words * 16).next_multiple_of(4096);
+        if word(42) != base
+            || n == 0
+            || n.checked_mul(PAGE_LANE)
+                .and_then(|v| v.checked_add(maps))
+                .is_none_or(|v| v as u64 > limit - base)
+        {
             return Err("invalid page read grant".into());
         }
-        assert!(LANES.set(core::array::from_fn(|_| Slot::new(None))).is_ok());
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(n)
+            .map_err(|_| "page queue allocation")?;
+        slots.resize_with(n, || Slot::new(None));
+        let base = (DIRECT + base) as usize;
+        assert!(LANES
+            .set(Lanes {
+                slots: slots.into_boxed_slice(),
+                base,
+                payload: base + maps,
+                words
+            })
+            .is_ok());
     }
     let board = Board {
         start: (DIRECT + start) as usize,

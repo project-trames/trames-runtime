@@ -48,30 +48,31 @@ pub(super) fn update<C: Cpu>(queue: &mut Parked<C>, pid: u32, operation: impl Fn
 // The original wait, including a timed one, lives in exactly one bucket.
 // PID selects a lock, never an identity. Every asynchronous removal still
 // validates its generation under that lock.
-use super::{ControlLock, Instant, CPU_BITS};
+use super::{ControlLock, Instant};
 
 pub(super) struct Buckets<C: Cpu>(Box<[ControlLock<Parked<C>>]>);
-impl<C: Cpu> Default for Buckets<C> {
-    fn default() -> Self {
+impl<C: Cpu> Buckets<C> {
+    pub(super) fn new(count: usize) -> Self {
         Self(
-            (0..CPU_BITS)
+            (0..count)
                 .map(|_| ControlLock::new(Parked::default()))
                 .collect(),
         )
     }
 }
 
+#[derive(Default)]
 pub(super) struct Events {
     timed: Vec<(Instant, usize)>,
-    external: u64,
-    device: u64,
+    external: usize,
+    device: usize,
     compiling: usize,
 }
-impl Default for Events {
-    fn default() -> Self {
+impl Events {
+    pub(super) fn new(count: usize) -> Self {
         // At most one timer frontier per bucket, regardless of task count.
         Self {
-            timed: Vec::with_capacity(CPU_BITS),
+            timed: Vec::with_capacity(count),
             external: 0,
             device: 0,
             compiling: 0,
@@ -105,11 +106,12 @@ impl<C: Cpu> Buckets<C> {
         let mut jobs = self.0[bucket].lock();
         let before = jobs.next_deadline();
         let compiling = jobs.compile_count();
+        let external = usize::from(jobs.external());
+        let device = usize::from(jobs.device_pending());
         let result = change(&mut jobs);
         let after = jobs.next_deadline();
-        let mask = 1u64 << bucket;
-        events.external = (events.external & !mask) | if jobs.external() { mask } else { 0 };
-        events.device = (events.device & !mask) | if jobs.device_pending() { mask } else { 0 };
+        events.external = events.external - external + usize::from(jobs.external());
+        events.device = events.device - device + usize::from(jobs.device_pending());
         events.compiling = events.compiling - compiling + jobs.compile_count();
         drop(jobs);
         if before != after {

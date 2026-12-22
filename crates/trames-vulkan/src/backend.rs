@@ -2560,15 +2560,28 @@ impl Backend {
                     && shared_memory::host_buffer_importable(dev, usage);
                 let mut external = vk::ExternalMemoryBufferCreateInfo::default()
                     .handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
-                let mut info = vk::BufferCreateInfo::default()
+                let info = vk::BufferCreateInfo::default()
                     .size(a[1])
                     .usage(vk::BufferUsageFlags::from_raw(a[2] as u32))
                     .sharing_mode(vk::SharingMode::from_raw(a[4] as i32))
                     .queue_family_indices(&families);
-                if host_import {
-                    info = info.push_next(&mut external);
-                }
-                let raw = unsafe { d.create_buffer(&info, None) }?;
+                // Import is an optional transport choice. Some drivers
+                // advertise HOST_ALLOCATION_EXT for this usage but reject
+                // its actual create chain. Keep the original usage and
+                // sharing contract and never import into the plain buffer.
+                let (raw, host_import) = if host_import {
+                    let imported = info.push_next(&mut external);
+                    match unsafe { d.create_buffer(&imported, None) } {
+                        Ok(buffer) => (buffer, true),
+                        Err(
+                            vk::Result::ERROR_FEATURE_NOT_PRESENT
+                            | vk::Result::ERROR_INVALID_EXTERNAL_HANDLE,
+                        ) => (unsafe { d.create_buffer(&info, None) }?, false),
+                        Err(error) => return Err(error.into()),
+                    }
+                } else {
+                    (unsafe { d.create_buffer(&info, None) }?, false)
+                };
                 let id = self.put_at(
                     client_id,
                     Kind::Buffer,

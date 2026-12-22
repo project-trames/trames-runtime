@@ -206,6 +206,13 @@ impl FsHandle {
             overlay: Some(overlay),
         }))
     }
+    pub(super) fn borrow_for_io(&self) -> Result<FsBorrow<'_, RwLockReadGuard<'_, Filesystem>>> {
+        Ok(FsBorrow {
+            guard: self.shared.read_for_io()?,
+            overlay: &self.overlay,
+            quota: &self.quota,
+        })
+    }
     pub fn borrow(&self) -> FsBorrow<'_, RwLockReadGuard<'_, Filesystem>> {
         FsBorrow {
             guard: self.shared.borrow(),

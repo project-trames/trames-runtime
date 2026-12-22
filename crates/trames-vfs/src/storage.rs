@@ -360,6 +360,10 @@ impl DiskBacking {
             .as_ref()
             .is_some_and(|s| s.exclusive_data && count <= s.io.single_limit())
     }
+    #[cfg(any(target_os = "none", test))]
+    pub(super) fn allocation_revision(&self) -> u64 {
+        self.files.with(|files| files.allocation_revision)
+    }
     fn exclusive_data(&self) -> bool {
         self._store
             .as_ref()

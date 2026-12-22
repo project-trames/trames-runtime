@@ -135,6 +135,7 @@ impl Device for Connector {
             id: p.context,
             plans: p.args[0] & MAPPING_PLAN != 0,
             batching: p.args[0] & CALL_BATCH != 0,
+            queue_events: p.args[0] & QUEUE_EVENTS != 0,
             direct_dma: p.args[0] & DIRECT_DMA != 0,
             retained_ram: p.args[0] & RETAINED_RAM != 0,
             client_ids: p.args[0] & CLIENT_IDS != 0,
@@ -220,6 +221,7 @@ struct Memory {
 struct Session {
     plans: bool,
     batching: bool,
+    queue_events: bool,
     direct_dma: bool,
     retained_ram: bool,
     client_ids: bool,
@@ -1113,7 +1115,8 @@ impl Graph for Remote {
         // CALL.job is otherwise reserved for authenticated surfaces on
         // 110/111. Only operations that can suspend need a subscription.
         let route = if self.0.device.job_events
-            && matches!(r.operation, 2 | 9 | 27 | 70 | 201 | 202 | 251)
+            && (matches!(r.operation, 2 | 9 | 27 | 70 | 201 | 202 | 251)
+                || self.0.queue_events && queue_call(r.operation))
         {
             let Ok(route) = self.0.device.events.register::<1>() else {
                 return Ok(Submission::Complete(OOM));
@@ -1301,7 +1304,7 @@ impl Graph for Remote {
                 Some(output)
             }
             Err(error) => {
-                if pending {
+                if pending && !queue_call(p.operation) {
                     self.0.release(CANCEL, p.job);
                 }
                 return Err(error);
@@ -1416,6 +1419,11 @@ impl Ticket {
                 .response((self.op, &self.args), &p, &[], &[], &self.targets, true);
             return Ok(Some(value));
         }
+        // Ring-only replies carry the complete result. A racing wake
+        // cannot be converted to a POLL against a driver job with that id.
+        if queue_call(self.op) {
+            return Ok(None);
+        }
         // The host subscribed before its own deciding poll. Until this
         // job is signalled or its timer expires no new exit is needed.
         let generation = self.bell().generation();
@@ -1516,7 +1524,9 @@ impl Ticket {
         result
     }
     fn release(&self, current: Progress) {
-        if current.id != 0 {
+        // An accepted queue submission owns its resources even when the
+        // caller goes away. Dropping the route retires only the listener.
+        if current.id != 0 && !queue_call(self.op) {
             self.session.release(CANCEL, current.id);
         }
     }

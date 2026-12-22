@@ -1743,7 +1743,7 @@ impl Mappings {
                     if access == Some(Access::Write)
                         && (previous.is_some()
                             || frozen.permissions.execute
-                            || mm.userfaults_active())
+                            || mm.userfault_range(address, address.saturating_add(1)))
                     {
                         frozen
                             .charge

@@ -16,7 +16,7 @@ def run(monitor, kernel, archive, directory):
     image = directory / 'boot.ram'
     for reopen in (False, True):
         root = b'' if reopen else filesystem(archive)
-        script = ('set -e; ' + ('' if reopen else 'cp /bin/busybox /root/busybox; sync; ') +
+        script = ('set -e; ' + ('' if reopen else 'dd if=/bin/busybox of=/root/busybox bs=16381 conv=fsync; chmod 755 /root/busybox; sync; ') +
                   'cmp /bin/busybox /root/busybox; /root/busybox sh -c "echo pages-ok"; exit 37')
         user = launch(root, ['/bin/sh', '-c', script], ['PATH=/bin:/usr/bin'], b'', reopen=reopen)
         image.write_bytes(pack(kernel, user, 512 << 20))
@@ -41,9 +41,9 @@ def run(monitor, kernel, archive, directory):
                 print(report.decode(errors='replace'), flush=True)
                 if proc.returncode or b'CAPTURE 37 0 0' not in report or b'pages-ok' not in output:
                     raise RuntimeError(output[-512:])
-                match = re.search(rb'DISK_PAGES completed=(\d+) errors=0\b', report)
-                if not match or (reopen and int(match[1]) == 0):
-                    raise RuntimeError('expected successful asynchronous reads with SESSION_DISK_STATS')
+                match = re.search(rb'DISK_PAGES completed=(\d+) errors=0 barriers=(\d+)\b', report)
+                if not match or not int(match[1]) or (not reopen and not int(match[2])):
+                    raise RuntimeError('expected successful asynchronous reads and initial fsync with SESSION_DISK_STATS')
 
 
 if __name__ == '__main__':

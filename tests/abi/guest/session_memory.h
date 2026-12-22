@@ -141,7 +141,7 @@ static int read_session(void *ram, FILE *image, size_t size, uint64_t direct) {
     if (bytes != 0x200000 || !valid_prefix(h, size)) return 0;
     // Devices and CPU extensions are granted by the monitor only, never by a packed image.
     for (unsigned i = 19; i <= 36; ++i) if (h[i]) return 0;
-    if (h[41] || h[42] || h[43] || h[44] || h[110]) return 0;
+    if (h[41] || h[42] || h[43] || h[44] || h[45] || h[110]) return 0;
     // Word 18 transfers the launch pages to the kernel after import.
     if (h[18] > 1 || (h[18] && (h[3] & 4095))) return 0;
     uint64_t linked;

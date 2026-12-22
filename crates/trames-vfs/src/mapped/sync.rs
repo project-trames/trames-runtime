@@ -162,6 +162,10 @@ impl Drop for Page {
 
 /// The tree contains original data capabilities, including every mapped layer.
 /// Capturing once prevents a resumed sync from marking finished pages dirty.
+#[cfg(any(target_os = "none", test))]
+pub(crate) type Barrier = Option<(u64, Arc<crate::disk_provider::device::PageRead>)>;
+#[cfg(not(any(target_os = "none", test)))]
+pub(crate) type Barrier = ();
 pub(crate) struct DataSync {
     operation: Operation,
     step: Step,
@@ -308,13 +312,25 @@ impl DataSync {
         })
     }
     pub(crate) fn run(&mut self) -> Result<()> {
+        self.run_inner(None)
+    }
+    pub(crate) fn run_inner(&mut self, cursor: Option<&mut Barrier>) -> Result<()> {
         if self.done {
             return Ok(());
         }
         match &mut self.step {
             Step::Plain(data) => match self.operation {
                 Operation::Dirty => data.sync_dirty()?,
-                Operation::File(data_only) => data.sync(data_only)?,
+                Operation::File(data_only) => {
+                    #[cfg(any(target_os = "none", test))]
+                    if let Some(saved) = cursor {
+                        data.sync_cursor(data_only, saved)?;
+                    } else {
+                        data.sync(data_only)?;
+                    }
+                    #[cfg(not(any(target_os = "none", test)))]
+                    data.sync(data_only)?;
+                }
                 Operation::Range {
                     offset,
                     length,
@@ -322,8 +338,12 @@ impl DataSync {
                 } => data.sync_range(offset, length, flags)?,
             },
             Step::Layer { node, backing } => {
-                let _node = node.borrow();
-                backing.run()?;
+                let _node = if cursor.is_some() {
+                    node.state.read_for_io()?
+                } else {
+                    node.borrow()
+                };
+                backing.run_inner(cursor)?;
             }
             Step::Mapped {
                 data,
@@ -335,7 +355,7 @@ impl DataSync {
                     page.step(data, state)?;
                     self.retired.push_back(pages.pop_front().unwrap());
                 }
-                backing.run()?;
+                backing.run_inner(cursor)?;
             }
             Step::Done => {}
         }

@@ -177,13 +177,13 @@ impl Space {
     }
 }
 
-// Each leaf only names authorized user RAM. The processor accesses one
-// page at a time, with no Rust reference to the user's alias. The assembly
+// Each leaf only names authorized user RAM. Assembly reports the uncopied
+// suffix at the faulting operand, with no Rust reference to the user's alias. The assembly
 // handlers recognize only the faulting user-side instructions, never the
 // kernel source or destination. No callback or wait occurs in a fixup.
 unsafe extern "C" {
-    fn trames_get_user(dst: *mut u8, user: u64, len: usize) -> u64;
-    fn trames_put_user(user: u64, src: *const u8, len: usize) -> u64;
+    fn trames_get_user(dst: *mut u8, user: u64, len: usize) -> usize;
+    fn trames_put_user(user: u64, src: *const u8, len: usize) -> usize;
 }
 impl Space {
     // A restartable kernel store must not publish a prefix then park.
@@ -228,7 +228,7 @@ impl Space {
         va: u64,
         len: usize,
         access: Access,
-        mut transfer: impl FnMut() -> u64,
+        mut transfer: impl FnMut(usize) -> usize,
     ) -> Result<bool, MemoryError> {
         if len == 0 {
             return Ok(true);
@@ -255,22 +255,27 @@ impl Space {
             // A partial store cannot be replayed after a provider wait.
             let root = task.mm().read_root().map_err(|wait| wait.fault(va))?;
             self.prepare_store(&root, task, va, va + len as u64)?;
-            if transfer() == 0 {
+            let left = transfer(0);
+            if left != 0 {
                 return Err(MemoryError::Permission {
-                    address: va,
+                    address: va + (len - left) as u64,
                     access,
                 });
             }
-        } else if transfer() == 0 {
-            // A live CPU pins the translation through shootdown. Take the
-            // mapping reader only after the CPU reports a real fault.
-            let root = task.mm().read_root().map_err(|wait| wait.fault(va))?;
-            self.install_fault(&root, task, va, access)?;
-            if transfer() == 0 {
-                return Err(MemoryError::Permission {
-                    address: va,
-                    access,
-                });
+        } else {
+            // The exception fixup reports the suffix, so a miss on page N
+            // never re-reads the preceding N-1 pages from a racing writer.
+            let mut left = transfer(0);
+            while left != 0 {
+                let done = len - left;
+                let address = va + done as u64;
+                let root = task.mm().read_root().map_err(|wait| wait.fault(address))?;
+                self.install_fault(&root, task, address, access)?;
+                let next = transfer(done);
+                if next == left {
+                    return Err(MemoryError::Permission { address, access });
+                }
+                left = next;
             }
         }
         #[cfg(session_write_probe)]
@@ -285,22 +290,12 @@ impl ExecutionState for Space {
         address: u64,
         bytes: &mut [u8],
     ) -> Result<bool, MemoryError> {
-        let mut at = address;
-        let mut rest = bytes;
-        while !rest.is_empty() {
-            let n = rest.len().min(4096 - (at as usize & 4095));
-            let (part, next) = rest.split_at_mut(n);
-            if !self.transfer_current(task, at, n, Access::Read, || {
-                // SAFETY: only the bounded user operand can fault. The
-                // destination is a kernel slice live through this call.
-                unsafe { trames_get_user(part.as_mut_ptr(), at, n) }
-            })? {
-                return Ok(false);
-            }
-            rest = next;
-            at += n as u64;
-        }
-        Ok(true)
+        self.transfer_current(task, address, bytes.len(), Access::Read, |done| {
+            let rest = &mut bytes[done..];
+            // SAFETY: only the user source may fault. The kernel slice
+            // and the hardware copy cursor are live for this call only.
+            unsafe { trames_get_user(rest.as_mut_ptr(), address + done as u64, rest.len()) }
+        })
     }
     fn write_current(
         &self,
@@ -308,21 +303,11 @@ impl ExecutionState for Space {
         address: u64,
         bytes: &[u8],
     ) -> Result<bool, MemoryError> {
-        self.transfer_current(task, address, bytes.len(), Access::Write, || {
-            // Keep each faultable operand within one translation even
-            // if the beginning of the user's buffer is unaligned.
-            let mut at = address;
-            let mut remaining = bytes;
-            while !remaining.is_empty() {
-                let n = remaining.len().min(4096 - (at as usize & 4095));
-                // SAFETY: as above, with a read-only kernel source.
-                if unsafe { trames_put_user(at, remaining.as_ptr(), n) } == 0 {
-                    return 0;
-                }
-                remaining = &remaining[n..];
-                at += n as u64;
-            }
-            1
+        self.transfer_current(task, address, bytes.len(), Access::Write, |done| {
+            let rest = &bytes[done..];
+            // SAFETY: the kernel source has no user alias. Cross-page
+            // writes still resolve every potentially sleeping fault first.
+            unsafe { trames_put_user(address + done as u64, rest.as_ptr(), rest.len()) }
         })
     }
     fn atomic_current(

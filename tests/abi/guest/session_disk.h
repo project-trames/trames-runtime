@@ -16,19 +16,20 @@ static size_t disk_stride;
 #if defined(SESSION_STREAM) || defined(SESSION_CONSOLE)
 // A second, independently owned lane remains valid after vCPU return.
 // Only the existing external event loop services it. One outstanding
-// read per lane, no polling thread and no guest-selected host addresses.
+// read per slot. The monitor owns all sizes and offsets after attach.
 enum { PAGE_LANE = 8192 };
 static unsigned char *disk_pages;
 static uint64_t *disk_header;
 static void (*disk_bell)(void);
-static uint64_t disk_pending;
+static uint64_t *disk_maps;
+static size_t disk_slots, disk_words;
 #ifdef SESSION_DISK_STATS
-static uint64_t page_completions, page_errors;
+static uint64_t page_completions, page_errors, barrier_completions;
 #endif
 static void disk_enable_reads(void (*kick)(void)) {
     if (!disk_pages) return;
     disk_bell = kick;
-    disk_header[44] = UINT64_C(0x54524d5350475231);
+    disk_header[44] = UINT64_C(0x54524d5350475232);
 }
 static void disk_post(uint64_t *word, uint64_t bit) {
 #ifdef _WIN32
@@ -39,30 +40,37 @@ static void disk_post(uint64_t *word, uint64_t bit) {
 }
 static int disk_service(void) {
     if (!disk_bell) return 0;
+    int completed = 0;
+    for (size_t group = 0; group < disk_words; ++group) {
 #ifdef _WIN32
-    uint64_t bits = (uint64_t)InterlockedExchange64((volatile LONG64 *)&disk_pending, 0);
+        uint64_t bits = (uint64_t)InterlockedExchange64((volatile LONG64 *)(disk_maps + group), 0);
 #else
-    uint64_t bits = __atomic_exchange_n(&disk_pending, 0, __ATOMIC_ACQUIRE);
+        uint64_t bits = __atomic_exchange_n(disk_maps + group, 0, __ATOMIC_ACQUIRE);
 #endif
-    if (!bits) return 0;
-    for (unsigned cpu = 0; cpu < session_cpus; ++cpu) {
-        if (!(bits & (UINT64_C(1) << cpu))) continue;
-        unsigned char *window = disk_pages + cpu * PAGE_LANE;
-        uint64_t op, len;
-        memcpy(&op, window, 8);
-        memcpy(&len, window + 11 * 8, 8);
-        if (op != 29 || !len || len > 4096) exit(2);
-        session_disk_submit(disk_device, window, PAGE_LANE);
+        if (!bits) continue;
+        for (unsigned bit = 0; bit < 64; ++bit) {
+            if (!(bits & (UINT64_C(1) << bit))) continue;
+            size_t index = group * 64 + bit;
+            if (index >= disk_slots) exit(2);
+            unsigned char *window = disk_pages + index * PAGE_LANE;
+            uint64_t op, len;
+            memcpy(&op, window, 8);
+            memcpy(&len, window + 11 * 8, 8);
+            if (!((op == 29 && len && len <= 4096) || (op == 31 && !len))) exit(2);
+            session_disk_submit(disk_device, window, PAGE_LANE);
 #ifdef SESSION_DISK_STATS
-        uint64_t error;
-        memcpy(&error, window + 12 * 8, 8);
-        ++page_completions;
-        page_errors += error != 0;
+            uint64_t error;
+            memcpy(&error, window + 12 * 8, 8);
+            if (op == 29) ++page_completions;
+            else ++barrier_completions;
+            page_errors += error != 0;
 #endif
+        }
+        disk_post(disk_maps + disk_words + group, bits);
+        completed = 1;
     }
-    // Never access these windows after publication until resubmitted.
-    disk_post(disk_header + 43, bits);
-    return 1;
+    if (completed) disk_post(disk_header + 43, 1);
+    return completed;
 }
 #endif
 
@@ -187,11 +195,24 @@ static int disk_attach(void *ram) {
     h[26] = disk_create;
     h[5] += (uint64_t)session_cpus * disk_stride;
 #if defined(SESSION_STREAM) || defined(SESSION_CONSOLE)
-    if (session_cpus <= 64 && room >= disk_stride + PAGE_LANE) {
+    // Reserve at most the synchronous transfer budget. Keep the same
+    // minimum headroom as before for boot and other device windows.
+    size_t available = (size_t)(h[2] - 8192 - h[5]);
+    size_t budget = (size_t)session_cpus * disk_stride;
+    if (available < budget) budget = available;
+    size_t slots = budget / PAGE_LANE;
+    size_t maps = ((slots + 63) / 64 * 16 + 4095) & ~(size_t)4095;
+    if (budget >= maps + PAGE_LANE) {
+        disk_slots = (budget - maps) / PAGE_LANE;
+        disk_words = (disk_slots + 63) / 64;
+        maps = (disk_words * 16 + 4095) & ~(size_t)4095;
         disk_header = h;
         h[42] = h[5];
-        disk_pages = (unsigned char *)ram + h[5];
-        h[5] += (uint64_t)session_cpus * PAGE_LANE;
+        h[45] = disk_slots;
+        disk_maps = (uint64_t *)((unsigned char *)ram + h[5]);
+        memset(disk_maps, 0, maps);
+        disk_pages = (unsigned char *)disk_maps + maps;
+        h[5] += maps + disk_slots * PAGE_LANE;
     }
 #endif
     return 1;
@@ -204,7 +225,6 @@ static int disk_submit(unsigned cpu) {
         uint64_t opcode;
         memcpy(&opcode, window, sizeof opcode);
         if (!opcode) {
-            disk_post(&disk_pending, UINT64_C(1) << cpu);
             disk_bell();
             return 1;
         }
@@ -252,8 +272,9 @@ static void disk_detach(void) {
 #ifdef SESSION_DISK_STATS
     if (!disk_stats) return;
 #if defined(SESSION_STREAM) || defined(SESSION_CONSOLE)
-    printf("DISK_PAGES completed=%llu errors=%llu\n", (unsigned long long)page_completions,
-           (unsigned long long)page_errors);
+    printf("DISK_PAGES completed=%llu errors=%llu barriers=%llu\n",
+           (unsigned long long)page_completions, (unsigned long long)page_errors,
+           (unsigned long long)barrier_completions);
 #endif
     for (unsigned op = 0; op < DISK_OPS; ++op) {
         unsigned long long calls = 0, bytes = 0, errors = 0;

@@ -115,7 +115,10 @@ impl TaskMemory {
             page => page,
         };
         if let PhysicalSource::Ready(p) = &mut page {
-            if p.can_split && !p.permissions.execute && !self.mm().userfaults_active() {
+            if p.can_split
+                && !p.permissions.execute
+                && !self.mm().userfault_range(at, at.saturating_add(1))
+            {
                 if let Some(result) = root.try_exclusive(|| {
                     // An exported allocation can still back a real PTE,
                     // including on a dormant CPU. Only the fault owner or
@@ -481,12 +484,11 @@ impl CpuMemory for TaskMemory {
             return Ok(());
         }
         #[cfg(target_os = "none")]
-        if let Some(state) = self
-            .mm()
-            .state
-            .as_ref()
-            .filter(|_| !self.mm().userfaults_active())
-        {
+        if let Some(state) = self.mm().state.as_ref().filter(|_| {
+            !self
+                .mm()
+                .userfault_range(at, at.saturating_add(out.len() as u64))
+        }) {
             if state.read_current(&self.guest_fault(), at, out)? {
                 return Ok(());
             }
@@ -500,12 +502,11 @@ impl CpuMemory for TaskMemory {
             return Ok(());
         }
         #[cfg(target_os = "none")]
-        if let Some(state) = self
-            .mm()
-            .state
-            .as_ref()
-            .filter(|_| !self.mm().userfaults_active())
-        {
+        if let Some(state) = self.mm().state.as_ref().filter(|_| {
+            !self
+                .mm()
+                .userfault_range(at, at.saturating_add(input.len() as u64))
+        }) {
             if state.write_current(&self.guest_fault(), at, input)? {
                 return Ok(());
             }
@@ -635,7 +636,7 @@ impl CpuMemory for TaskMemory {
             .mm()
             .state
             .as_ref()
-            .filter(|_| !self.mm().userfaults_active())
+            .filter(|_| !self.mm().userfault_range(at, at.saturating_add(len as u64)))
         {
             if let Some(old) = state.atomic_current(&self.guest_fault(), at, len, operation)? {
                 return Ok(old);

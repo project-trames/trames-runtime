@@ -127,6 +127,18 @@ pub extern "C" fn session_gpu_open(bytes: usize, notify: extern "C" fn(u32)) -> 
     }))
 }
 /// # Safety
+/// Called once before the event owner and vCPUs start.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn session_gpu_enable_queue(device: &mut Monitor, kick: extern "C" fn()) {
+    device.service.queue_kick = Some(kick);
+}
+/// # Safety
+/// The event owner is joined before the board revokes the monitor.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn session_gpu_service(device: &Monitor) {
+    device.service.service_submissions();
+}
+/// # Safety
 /// Called by the board before attaching the display. The zeroed, aligned
 /// page remains exclusively reserved for events through session_gpu_close.
 #[unsafe(no_mangle)]
@@ -250,6 +262,7 @@ impl Monitor {
 pub unsafe extern "C" fn session_gpu_close(device: *mut Monitor) {
     // SAFETY: the monitor owns the Box returned by session_gpu_open.
     let monitor = unsafe { Box::from_raw(device) };
+    monitor.service.service_submissions();
     *monitor.irq.0.lock().unwrap() = None;
     if let Some(ram) = &monitor.ram {
         *ram.base.write().unwrap() = None;
@@ -267,6 +280,9 @@ pub unsafe extern "C" fn session_gpu_close(device: *mut Monitor) {
         n(&d.downloads),
         n(&d.lost)
     );
+    if d.queue_kick.is_some() {
+        eprintln!("GPU queued={}", n(&d.queued_submissions));
+    }
     // Stop admission before dropping contexts. Driver callbacks may retire
     // resources on another executor. Keep the VM reservation until then.
     let pins = monitor.ram.as_ref().and_then(|r| r.pins.clone());

@@ -53,6 +53,11 @@ const DIRECT_DMA: u64 = 4;
 // Dedicated, coherent buffers only. Never imply that a synchronous DMA
 // address survives its doorbell or that a generic image can be imported.
 const RETAINED_RAM: u64 = 16;
+// Queue calls consume their entire input on admission and return only VkResult.
+const QUEUE_EVENTS: u64 = 32;
+fn queue_call(op: u64) -> bool {
+    matches!(op, 52 | 56 | 120 | 271)
+}
 pub(crate) const MAP_SHARED: u64 = 0x5348_4152_4544;
 const CLIENT_IDS: u64 = 8;
 const CLIENT_ID_BIT: u64 = 1 << 63;

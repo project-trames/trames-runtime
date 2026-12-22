@@ -53,8 +53,7 @@ impl Budget {
             .ok()?;
         Some(CompilePermit(self.compiling.clone()))
     }
-    /// Hold a byte charge for the lifetime of the original device allocation.
-    #[cfg(target_os = "none")]
+    /// Account for device allocations and captured asynchronous inputs until release.
     pub fn charge(&self, size: u64) -> Option<Charge> {
         self.reserve(size).then(|| Charge(self.clone(), size))
     }
@@ -80,9 +79,7 @@ impl Drop for CompilePermit {
         self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
-#[cfg(target_os = "none")]
 pub struct Charge(Budget, u64);
-#[cfg(target_os = "none")]
 impl Drop for Charge {
     fn drop(&mut self) {
         self.0.release(self.1);

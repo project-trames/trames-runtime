@@ -101,7 +101,12 @@ impl<const E: bool, const LOCAL: bool> trames_engine::Cpu<Abi> for Fixture<E, LO
     }
 }
 fn epoch<const E: bool>(active: u64) -> Arc<Epoch<Fixture<E>>> {
-    let epoch = Epoch::configured(Arc::new(Control::with_budget(u64::MAX, false)), None, true);
+    let epoch = Epoch::configured(
+        Arc::new(Control::with_budget(u64::MAX, false)),
+        None,
+        true,
+        CPU_BITS,
+    );
     epoch.active_slots.store(active, Ordering::Relaxed);
     epoch
 }
@@ -805,6 +810,7 @@ fn only_external_timers_hold_interrupt_handles_and_enter_the_host_deadline_loop(
             Arc::new(Control::with_budget(u64::MAX, false)),
             None,
             true,
+            2,
         );
         local.active_slots.store(active, Ordering::Relaxed);
         assert!(local.preemption_slots.is_none());
@@ -843,6 +849,7 @@ fn resident_mapping_kick_uses_the_original_lease_and_cannot_cancel_a_successor()
         Arc::new(Control::with_budget(u64::MAX, false)),
         None,
         true,
+        2,
     );
     e.active_slots.store(3, Ordering::Relaxed);
     let mut first = memory();

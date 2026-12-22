@@ -16,6 +16,14 @@ fn an_unregistered_or_closed_probe_does_not_lock_ordinary_memory_accesses() {
     finish(&mut memory, file.register(0x10000, PAGE_SIZE).unwrap());
     let faults = file.faults.get().unwrap().clone();
     assert!(memory.userfaults_active());
+    let mm = &memory.owner.mm;
+    assert!(!mm.userfault_range(0, 0x10000));
+    assert!(!mm.userfault_range(0x11000, u64::MAX));
+    assert!(!mm.userfault_range(0x10001, 0x10001));
+    assert!(mm.userfault_range(0xfffe, 0x10001));
+    assert!(mm.userfault_range(0x10fff, 0x11002));
+    assert!(mm.userfault_range(0x10800, 0x10801));
+    assert!(mm.userfault_range(0x8000, 0x18000));
     assert!(memory.async_faults_possible());
     drop(file);
     faults.0.edit(|_| {

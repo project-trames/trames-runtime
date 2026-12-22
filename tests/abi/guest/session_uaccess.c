@@ -101,6 +101,21 @@ int main(void) {
     }
     check(reap(child));
     check(edge[0] == 'e' && edge[3] == 'h');
+    // An unaligned span starts in a resident page. The next two pages
+    // are untouched and the last has a sentinel. Exercise suffix recovery
+    // and full-length copyout with every user alignment.
+    for (int off = 1; off <= 8; ++off) {
+        check(six(222, base, PAGE * 4, RW, PRIVATE | FIXED, -1, 0) == (long)base);
+        int length = PAGE * 3 + 9 - off;
+        base[off] = 'Q';
+        base[3 * PAGE + 8] = 'Z';
+        check(call(62, fd, 0, 0) == 0);
+        check(call(64, fd, base + off, length) == length);
+        check(six(222, base, PAGE * 4, RW, PRIVATE | FIXED, -1, 0) == (long)base);
+        check(four(67, fd, base + off, length, 0) == length);
+        check(base[off] == 'Q' && base[3 * PAGE + 8] == 'Z');
+        for (int i = off + 1; i < PAGE * 3 + 8; ++i) check(base[i] == 0);
+    }
     closefd(fd);
     closefd(fds[0]);
     closefd(fds[1]);

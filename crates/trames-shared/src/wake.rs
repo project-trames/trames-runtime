@@ -110,7 +110,7 @@ impl IoSignal {
     /// sees its CPU and waits for that queue to finish transferring ownership.
     pub fn notify_affinity(self: &Arc<Self>) {
         #[cfg(any(target_os = "none", test))]
-        self.interrupt_owner();
+        let _ = self.interrupt_owner();
         self.ready_cpu.fetch_or(0, Ordering::Release);
         self.fired.store(true, Ordering::Release);
         if let Some(target) = self.target.upgrade() {
@@ -125,22 +125,35 @@ impl IoSignal {
     }
     #[cfg(any(target_os = "none", test))]
     pub fn deschedule(&self) {
-        self.executing.swap(usize::MAX, Ordering::Relaxed);
+        self.executing.swap(usize::MAX, Ordering::Acquire);
     }
     #[cfg(any(target_os = "none", test))]
-    fn interrupt_owner(&self) {
+    fn interrupt_owner(&self) -> bool {
         let cpu = self.executing.fetch_or(0, Ordering::Release);
         if cpu != usize::MAX {
             if let Some(target) = self.target.upgrade() {
                 target.interrupt_user(cpu);
             }
+            return true;
         }
+        false
     }
     pub fn notify_control(self: &Arc<Self>) {
         // A coalesced file wake cannot stand in for an interrupt. The
         // actual pending signal stays on the original task throughout.
         #[cfg(any(target_os = "none", test))]
-        self.interrupt_owner();
+        {
+            // The owner checks the original pending state after deschedule
+            // and before parking. Racing dispatch observes this publication.
+            // A running task cannot also belong to a sleeper bucket.
+            let fired = self.fired.swap(true, Ordering::Release);
+            if !self.interrupt_owner() && !fired {
+                if let Some(target) = self.target.upgrade() {
+                    target.wake_io(self);
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "none", test)))]
         self.notify();
     }
     pub fn ready_cpu(&self) -> Option<usize> {
@@ -416,23 +429,31 @@ mod tests {
 
     #[test]
     fn control_interrupt_tracks_the_running_owner_even_after_a_file_wake() {
-        struct Cpu(AtomicUsize);
+        struct Cpu(AtomicUsize, AtomicUsize);
         impl IoWake for Cpu {
-            fn wake_io(&self, _: &Arc<IoSignal>) {}
+            fn wake_io(&self, _: &Arc<IoSignal>) {
+                self.1.fetch_add(1, Ordering::Relaxed);
+            }
             fn interrupt_user(&self, cpu: usize) {
                 self.0.fetch_or(1 << cpu, Ordering::Relaxed);
             }
         }
-        let cpu = Arc::new(Cpu(AtomicUsize::new(0)));
+        let cpu = Arc::new(Cpu(AtomicUsize::new(0), AtomicUsize::new(0)));
         let target: Arc<dyn IoWake> = cpu.clone();
         let signal = IoSignal::new(2, Arc::downgrade(&target));
         signal.dispatch(1);
+        signal.notify_control();
+        assert_eq!(cpu.1.load(Ordering::Relaxed), 0);
+        assert_eq!(cpu.0.swap(0, Ordering::Relaxed), 2);
+        signal.reset();
         signal.notify();
         assert_eq!(cpu.0.load(Ordering::Relaxed), 0);
         signal.notify_control();
         assert_eq!(cpu.0.swap(0, Ordering::Relaxed), 2);
         signal.deschedule();
+        signal.reset();
         signal.notify_control();
+        assert_eq!(cpu.1.load(Ordering::Relaxed), 2);
         assert_eq!(cpu.0.load(Ordering::Relaxed), 0);
         signal.dispatch(3);
         signal.notify_affinity();

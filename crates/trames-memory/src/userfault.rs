@@ -126,6 +126,19 @@ impl Faults {
     pub(super) fn active(&self) -> bool {
         self.1.load(Ordering::Relaxed)
     }
+    /// Registrations are disjoint. Only the last interval starting before
+    /// the end can overlap the access. An empty registry takes no loan.
+    pub(super) fn intersects(&self, start: u64, end: u64) -> bool {
+        start < end
+            && self.active()
+            && self.0.inspect(|state| {
+                state
+                    .ranges
+                    .range(..end)
+                    .next_back()
+                    .is_some_and(|(_, r)| r.end > start)
+            })
+    }
     pub(super) fn missing(&self, page: u64) -> bool {
         self.active()
             && self.0.inspect(|state| {

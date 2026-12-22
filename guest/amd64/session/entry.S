@@ -231,62 +231,74 @@ vector14:
 // store may recover from a missing translation or insufficient permission.
 .global trames_get_user
 trames_get_user:
+    // RCX remains the exact residual count on either fault path.
+    // A scalar straddling two pages must use byte-string progress.
+    mov rcx, rdx
+    lea rax, [rsi+rdx-1]
+    xor rax, rsi
+    shr rax, 12
+    jnz .Luload
     cmp rdx, 4
     je .Luload_dword
     cmp rdx, 8
     je .Luload_qword
     cmp rdx, 2
     je .Luload_word
-    mov rcx, rdx
 .Luload:
     rep movsb
-    mov eax, 1
+    xor eax, eax
     ret
 .Luload_dword:
     mov eax, dword ptr [rsi]
     mov dword ptr [rdi], eax
-    mov eax, 1
+    xor eax, eax
     ret
 .Luload_qword:
     mov rax, qword ptr [rsi]
     mov qword ptr [rdi], rax
-    mov eax, 1
+    xor eax, eax
     ret
 .Luload_word:
     mov ax, word ptr [rsi]
     mov word ptr [rdi], ax
-    mov eax, 1
+    xor eax, eax
     ret
 .global trames_put_user
 trames_put_user:
+    // RCX remains the exact residual count on either fault path.
+    // A scalar straddling two pages must use byte-string progress.
+    mov rcx, rdx
+    lea rax, [rdi+rdx-1]
+    xor rax, rdi
+    shr rax, 12
+    jnz .Lustore
     cmp rdx, 4
     je .Lustore_dword_copy
     cmp rdx, 8
     je .Lustore_qword_copy
     cmp rdx, 2
     je .Lustore_word_copy
-    mov rcx, rdx
 .Lustore:
     rep movsb
-    mov eax, 1
+    xor eax, eax
     ret
 .Lustore_dword_copy:
     mov eax, dword ptr [rsi]
 .Lustore_dword:
     mov dword ptr [rdi], eax
-    mov eax, 1
+    xor eax, eax
     ret
 .Lustore_qword_copy:
     mov rax, qword ptr [rsi]
 .Lustore_qword:
     mov qword ptr [rdi], rax
-    mov eax, 1
+    xor eax, eax
     ret
 .Lustore_word_copy:
     mov ax, word ptr [rsi]
 .Lustore_word:
     mov word ptr [rdi], ax
-    mov eax, 1
+    xor eax, eax
     ret
 
 copy_page_fault:
@@ -336,7 +348,7 @@ copy_page_fault:
     add rsp, 8
     iretq
 .Lucopy_miss:
-    xor eax, eax
+    mov rax, rcx
     ret
 
 stopped:

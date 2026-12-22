@@ -139,6 +139,12 @@ impl Mm {
     }
 
     #[inline]
+    pub(super) fn userfault_range(&self, start: u64, end: u64) -> bool {
+        self.userfaults
+            .as_ref()
+            .is_some_and(|f| f.intersects(start, end))
+    }
+    #[inline]
     pub(super) fn userfaults_active(&self) -> bool {
         self.userfaults
             .as_ref()

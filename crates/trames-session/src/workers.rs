@@ -420,6 +420,9 @@ impl<C: Cpu> Pool<C> {
             profile_native_overlap,
         }
     }
+    pub fn capacity(&self) -> usize {
+        self.workers.len()
+    }
     pub fn starter(&self) -> Starter<C> {
         Starter {
             #[cfg(not(target_os = "none"))]

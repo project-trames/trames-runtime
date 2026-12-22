@@ -553,7 +553,12 @@ impl Inode {
         self.state.try_borrow()
     }
     fn borrow_mut(&self) -> InodeWrite<'_> {
-        let mut state_guard = self.state.borrow_mut();
+        self.begin_edit(self.state.borrow_mut())
+    }
+    fn begin_edit<'a>(
+        &'a self,
+        mut state_guard: trames_shared::sync::RwLockWriteGuard<'a, Node>,
+    ) -> InodeWrite<'a> {
         let canonical = state_guard.file_metadata();
         state_guard.mode = canonical.mode;
         state_guard.times = canonical.times;

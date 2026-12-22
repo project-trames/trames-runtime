@@ -65,10 +65,10 @@ impl HardwareFault<'_> {
         else {
             return Ok(false);
         };
-        if mm.userfaults_active() {
+        let address = fault.address;
+        if mm.userfault_range(address, address.saturating_add(1)) {
             return Ok(false);
         }
-        let address = fault.address;
         let root = mm.hosted_root();
         let mut page = match root.fault_page(address, Some(Access::Write))? {
             Some(FaultPage::Sparse(page)) => page,
@@ -391,7 +391,7 @@ impl crate::anonymous::Physical {
                 .map_err(|e| e.at_access(address))?;
             if actors == HardwareActors::Unverified
                 || self.permissions.execute
-                || mm.userfaults_active()
+                || mm.userfault_range(address, address.saturating_add(1))
             {
                 return Err(mm.request_fork_write(address, self.charge()));
             }
@@ -667,13 +667,23 @@ impl RootRead<'_> {
         import: impl FnOnce(SharedMapping) -> Result<Arc<dyn HardwareStorage>, MemoryError>,
         withdraw: impl FnOnce(u64),
     ) -> Result<HardwareAdmission, MemoryError> {
-        if access == Access::Write && page.borrowed_file() && !self.mm().userfaults_active() {
+        if access == Access::Write
+            && page.borrowed_file()
+            && !self
+                .mm()
+                .userfault_range(address, address.saturating_add(1))
+        {
             self.with_split_custody(actors, || {
                 page.split_file(self.mm())?;
                 withdraw(page.base);
                 Ok(Some(()))
             })?;
-        } else if page.can_split && !page.permissions.execute && !self.mm().userfaults_active() {
+        } else if page.can_split
+            && !page.permissions.execute
+            && !self
+                .mm()
+                .userfault_range(address, address.saturating_add(1))
+        {
             let copied = self.with_split_custody(actors, || {
                 self.copy_private(
                     &mut page,
@@ -1143,16 +1153,16 @@ impl RootRead<'_> {
         access: Access,
         output: &mut [Option<(u64, HardwareAdmission)>],
     ) -> usize {
-        if access == Access::Write
-            || self.mm().userfaults_active()
-            || Memory::end(address, 1).is_err()
-        {
+        if access == Access::Write || Memory::end(address, 1).is_err() {
             return 0;
         }
         let base = address & !(PAGE_SIZE - 1);
         let end = base
             .saturating_add((output.len() as u64).saturating_mul(PAGE_SIZE))
             .min(ADDRESS_LIMIT);
+        if self.mm().userfault_range(base, end) {
+            return 0;
+        }
         let mut count = 0;
         self.visit_present(
             base,
@@ -1335,7 +1345,7 @@ impl RootRead<'_> {
         permissions: Permissions,
         mut visit: impl FnMut(u64, &Arc<dyn HardwareStorage>, HardwarePageInfo) -> bool,
     ) {
-        if self.mm().userfaults_active() {
+        if self.mm().userfault_range(start, end) {
             return;
         }
         self.visit_present(

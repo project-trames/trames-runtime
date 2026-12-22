@@ -31,6 +31,9 @@ static void *screen_run(void *unused) {
         if (p[0].revents) break;
         eventfd_t kicks;
         if (p[1].revents && eventfd_read(screen_bell, &kicks)) exit(2);
+#ifdef SESSION_GPU
+        if (gpu_device) session_gpu_service(gpu_device);
+#endif
 #ifdef SESSION_DISK
         if (disk_service()) screen_raise();
 #endif
@@ -44,6 +47,9 @@ static void *screen_run(void *unused) {
 }
 static void screen_start(int vm) {
     screen_vm = vm;
+#ifdef SESSION_GPU
+    if (gpu_device) session_gpu_enable_queue(gpu_device, screen_kick);
+#endif
 #ifdef SESSION_DISK
     disk_enable_reads(screen_kick);
 #endif

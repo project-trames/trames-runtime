@@ -78,6 +78,17 @@ vectors:
 // words. Byte assembly could observe a word that was never stored.
 .global trames_get_user
 trames_get_user:
+    // Keep the fault address equal to the current user operand.
+    // Peel an unaligned prefix only for a transfer spanning pages.
+    add x5, x1, x2
+    sub x5, x5, #1
+    eor x5, x5, x1
+    lsr x5, x5, #12
+    cbz x5, .Lget_aligned
+.Lget_align:
+    tst x1, #7
+    b.ne .Lget_byte
+.Lget_aligned:
     cmp x2, #8
     b.lo .Lget_tail
 .Lget_word:
@@ -108,11 +119,22 @@ trames_get_user:
     strb w4, [x0], #1
     add x1, x1, #1
     subs x2, x2, #1
-    b.ne .Lget_byte
+    b.ne .Lget_align
     b .Lcopy_ok
 
 .global trames_put_user
 trames_put_user:
+    // Keep the fault address equal to the current user operand.
+    // Peel an unaligned prefix only for a transfer spanning pages.
+    add x5, x0, x2
+    sub x5, x5, #1
+    eor x5, x5, x0
+    lsr x5, x5, #12
+    cbz x5, .Lput_aligned
+.Lput_align:
+    tst x0, #7
+    b.ne .Lput_last
+.Lput_aligned:
     cmp x2, #8
     b.lo .Lput_tail
 .Lput_next:
@@ -145,12 +167,12 @@ trames_put_user:
     sttrb w4, [x0]
     add x0, x0, #1
     subs x2, x2, #1
-    b.ne .Lput_last
+    b.ne .Lput_align
 .Lcopy_ok:
-    mov x0, #1
+    mov x0, #0
     ret
 .Lcopy_miss:
-    mov x0, #0
+    mov x0, x2
     ret
 
 .Luaccess_abort:

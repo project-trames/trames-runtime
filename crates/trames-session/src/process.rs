@@ -4011,8 +4011,7 @@ impl<C: Cpu> Kernel<C> {
             // A root already retired before admission still uses the existing
             // source completion executor. The host receives only its result.
             let control = Arc::new(crate::workers::Control::with_budget(u64::MAX, true));
-            let epoch =
-                crate::run_queue::Epoch::with_events(control.clone(), self.workers.events(), true);
+            let epoch = crate::run_queue::Epoch::for_pool(control.clone(), &self.workers, true);
             epoch.bind_session(true);
             epoch.bind_lifecycle(lifecycle::Lifecycle::capture(self));
             control.close(crate::execution_control::End::Exited);
@@ -4302,11 +4301,8 @@ impl<C: Cpu> Kernel<C> {
         }
         let control =
             alloc::sync::Arc::new(crate::workers::Control::with_budget(remaining, terminal));
-        let epoch = crate::run_queue::Epoch::<C>::with_events(
-            control.clone(),
-            self.workers.events(),
-            persistent,
-        );
+        let epoch =
+            crate::run_queue::Epoch::<C>::for_pool(control.clone(), &self.workers, persistent);
         #[cfg(all(test, trames_interpreter_conformance))]
         if let Some(observer) = &self.execution_epoch_for_test {
             assert!(observer.set(Arc::downgrade(&epoch)).is_ok());

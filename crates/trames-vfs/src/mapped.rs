@@ -11,6 +11,7 @@ mod pressure;
 #[cfg(test)]
 mod pressure_tests;
 mod sync;
+pub(crate) use sync::Barrier;
 mod writers;
 use storage::FileData;
 pub(super) use sync::{DataSync, Operation as SyncOperation};

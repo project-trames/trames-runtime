@@ -681,16 +681,20 @@ impl DataAccess<'_> {
             return Err(Errno(22));
         }
         let node = o.node.clone().ok_or(Errno(29))?;
-        Vfs::pseudo_immutable_node(&node.borrow()).map_err(|e| {
-            // proc_reg_write returns EIO when the entry has no write operation.
-            if node.seq_file {
-                Errno(5)
-            } else {
-                e
-            }
-        })?;
         {
-            let n = node.borrow();
+            let n = if policy.is_some() {
+                node.state.read_for_io()?
+            } else {
+                node.borrow()
+            };
+            Vfs::pseudo_immutable_node(&n).map_err(|e| {
+                // proc_reg_write returns EIO when the entry has no write operation.
+                if node.seq_file {
+                    Errno(5)
+                } else {
+                    e
+                }
+            })?;
             if !COPY_TAIL && n.seals.is_none() {
                 if let Content::File(storage::FileData::Plain(data)) = &n.content {
                     let bytes = &bytes[..bytes.len().min(crate::MAX_FILE_WRITE)];
@@ -739,7 +743,11 @@ impl DataAccess<'_> {
                 }
             }
         }
-        let mut n = node.borrow_mut();
+        let mut n = if policy.is_some() {
+            node.begin_edit(node.state.write_for_io()?)
+        } else {
+            node.borrow_mut()
+        };
         let seals = n.seals;
         let count = bytes.len().min(if matches!(n.content, Content::File(_)) {
             crate::MAX_FILE_WRITE

@@ -224,6 +224,14 @@ impl Entry {
         if page.retained() {
             return false;
         }
+        #[cfg(any(target_os = "none", test))]
+        if clean_only
+            && page
+                .reading
+                .with(|r| r.as_ref().is_some_and(|io| Arc::strong_count(io) > 1))
+        {
+            return false;
+        }
         !clean_only
             || (!page.dirty.load(Relaxed)
                 && page.contents.with(|contents| {
@@ -415,7 +423,7 @@ impl Cache {
         let resource: Arc<dyn CgroupReclaim> = self.clone();
         page.load(Some(resource), read)
     }
-    // Only a restartable page fault uses this path. The inode read guard
+    // Restartable reads and page faults share a fill. The inode read guard
     // and the page fill claim both end before the scheduler sees a wait.
     // A byte writer detaches the original request before changing the page.
     #[cfg(any(target_os = "none", test))]

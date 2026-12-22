@@ -33,7 +33,11 @@ impl PageRead {
     fn new(source: Arc<DiskBacking>, len: usize) -> Result<Arc<Self>> {
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(len).map_err(|_| Errno(12))?;
-        let permit = cgroup::admit_io(len as u64, false).map_err(resource_io::host_errno)?;
+        let permit = if len == 0 {
+            None
+        } else {
+            cgroup::admit_io(len as u64, false).map_err(resource_io::host_errno)?
+        };
         Ok(Arc::new(Self {
             _source: source,
             state: Slot::new(State::Issued(bytes, permit)),
@@ -55,9 +59,28 @@ impl PageRead {
             .map_err(|busy| busy.wait())?;
         Ok(read)
     }
+    pub(crate) fn barrier(
+        source: &Arc<DiskBacking>,
+        channel: &dyn Channel,
+        data_only: bool,
+    ) -> Result<Arc<Self>> {
+        let barrier = Self::new(source.clone(), 0)?;
+        let mut request = Request::key(SYNC_ONCE, Key::Data(source.inode));
+        request.args[0] = u64::from(data_only);
+        channel
+            .submit_page(request, barrier.clone())
+            .map_err(|busy| busy.wait())?;
+        Ok(barrier)
+    }
     // Consume only the reply to this lane's one outstanding request.
     // Never turn an unexpected short device read into a zero-filled tail.
+    #[cfg(test)]
     pub fn finish(&self, packet: Packet, bytes: &[u8]) {
+        if self.complete(packet, bytes) {
+            self.wake();
+        }
+    }
+    pub fn complete(&self, packet: Packet, bytes: &[u8]) -> bool {
         let Some((mut buffer, permit)) = self.state.with(|s| {
             if !matches!(s, State::Issued(..)) {
                 return None;
@@ -67,7 +90,7 @@ impl PageRead {
             };
             Some((buffer, permit))
         }) else {
-            return;
+            return false;
         };
         let result = if packet.error != 0 {
             Err(Errno(u32::try_from(packet.error).unwrap_or(5)))
@@ -81,6 +104,10 @@ impl PageRead {
             permit.complete(result.as_ref().map_or(0, |b| b.len() as u64));
         }
         drop(self.state.replace(State::Done(result)));
+        true
+    }
+    /// The board has released the DMA grant and may accept a new request.
+    pub fn wake(&self) {
         self.signal.notify_atomic();
     }
     fn wait(self: Arc<Self>) -> Errno {
@@ -118,6 +145,19 @@ mod tests {
             preallocated_on_load: 0,
             dirty: Default::default(),
         })
+    }
+    #[test]
+    fn barrier_is_published_once_and_has_no_byte_payload() {
+        let barrier = PageRead::new(source(), 0).unwrap();
+        assert!(!barrier.ready());
+        barrier.finish(reply(0), &[]);
+        barrier.finish(reply(1), &[]);
+        assert!(barrier.ready());
+        assert!(barrier.take().unwrap().unwrap().is_empty());
+        assert!(barrier.take().is_none());
+        let invalid = PageRead::new(source(), 0).unwrap();
+        invalid.finish(reply(1), &[1]);
+        assert!(matches!(invalid.take(), Some(Err(Errno(5)))));
     }
     fn reply(n: u64) -> Packet {
         Packet {

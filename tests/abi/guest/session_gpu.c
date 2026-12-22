@@ -35,7 +35,9 @@ int main(void) {
     VK(8,physical,family,PTR(&dev));
     word bridge=0;
     VK(200,dev,PTR(&bridge));
-    check(!(bridge & 5));
+    // Bit 0 is negotiated independently for retained coherent buffers.
+    // This compute-only session must never advertise virtual presentation.
+    check((bridge & 12) == 8);
     VK(10,dev,family,0,PTR(&queue));
     VK(11,dev,FILLS*4,2,PTR(&buffer));
     VK(13,dev,buffer,PTR(req));

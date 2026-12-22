@@ -11,6 +11,8 @@ extern void *session_gpu_lane(void);
 extern void session_gpu_free(void *);
 extern void session_gpu_submit(void *, void *, void *, size_t);
 extern void session_gpu_close(void *);
+extern void session_gpu_enable_queue(void *, void (*)(void));
+extern void session_gpu_service(void *);
 
 static void *gpu_device, **gpu_lanes;
 static unsigned char *gpu_windows;

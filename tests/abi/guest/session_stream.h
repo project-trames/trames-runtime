@@ -24,6 +24,12 @@ static struct net_queue net_rx, net_tx;
 static int net_enabled(void) { return net_outbound || net_port; }
 
 static int stream_active(void) {
+#ifdef SESSION_GPU
+    if (gpu_device) return 1;
+#endif
+#ifdef SESSION_DISK
+    if (disk_pages) return 1;
+#endif
 #ifdef SESSION_CONSOLE
     if (screen_port) return 1;
 #endif
@@ -148,6 +154,9 @@ static int net_wait(void) {
 }
 #endif
 static void net_open(void *ram) {
+#ifdef SESSION_GPU
+    if (gpu_device) session_gpu_enable_queue(gpu_device, net_kick);
+#endif
 #ifdef SESSION_DISK
     disk_enable_reads(net_kick);
 #endif
@@ -278,6 +287,9 @@ static int net_pump(struct net_queue *q) {
     return (int)n;
 }
 static void net_service(void) {
+#ifdef SESSION_GPU
+    if (gpu_device) session_gpu_service(gpu_device);
+#endif
 #ifdef SESSION_DISK
     if (disk_service()) net_irq();
 #endif

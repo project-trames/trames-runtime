@@ -17,6 +17,32 @@ impl<T> MetadataCell<T> {
     pub fn borrow_mut(&self) -> RwLockWriteGuard<'_, T> {
         self.0.write().unwrap()
     }
+    pub(super) fn read_for_cursor(
+        &self,
+    ) -> core::result::Result<
+        RwLockReadGuard<'_, T>,
+        alloc::sync::Arc<dyn trames_shared::ResourceWait>,
+    > {
+        #[cfg(target_os = "none")]
+        return self.0.read_or_wait();
+        #[cfg(not(target_os = "none"))]
+        Ok(self.borrow())
+    }
+    /// Only callers retaining a continuation may unwind on contention.
+    pub(super) fn read_for_io(&self) -> crate::Result<RwLockReadGuard<'_, T>> {
+        #[cfg(target_os = "none")]
+        if crate::resource_io::can_suspend() {
+            return self.read_for_cursor().map_err(crate::resource_io::blocked);
+        }
+        Ok(self.borrow())
+    }
+    pub(super) fn write_for_io(&self) -> crate::Result<RwLockWriteGuard<'_, T>> {
+        #[cfg(target_os = "none")]
+        if crate::resource_io::can_suspend() {
+            return self.0.write_or_wait().map_err(crate::resource_io::blocked);
+        }
+        Ok(self.borrow_mut())
+    }
     pub fn try_borrow(&self) -> Option<RwLockReadGuard<'_, T>> {
         match self.0.try_read() {
             Ok(guard) => Some(guard),

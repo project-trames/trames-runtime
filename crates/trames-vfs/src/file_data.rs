@@ -384,7 +384,7 @@ impl PlainFile {
         descriptors: Option<&mut DiskReadCache>,
     ) -> Result<Vec<u8>> {
         let mut out = Vec::new();
-        self.read_bytes_into(data, offset, count, descriptors, &mut out)?;
+        self.read_bytes_into(data, offset, count, descriptors, &mut out, false)?;
         Ok(out)
     }
     pub(super) fn read_into(
@@ -394,7 +394,7 @@ impl PlainFile {
         out: &mut Vec<u8>,
         handles: Option<&mut DiskReadCache>,
     ) -> Result<()> {
-        self.read_bytes_into(&*self.bytes.read()?, offset, count, handles, out)
+        self.read_bytes_into(&*self.bytes.read()?, offset, count, handles, out, true)
     }
     fn read_bytes_into(
         &self,
@@ -403,6 +403,7 @@ impl PlainFile {
         count: usize,
         mut descriptors: Option<&mut DiskReadCache>,
         out: &mut Vec<u8>,
+        resumable: bool,
     ) -> Result<()> {
         let Some(cache) = &self.cache else {
             return data.read_into(offset, count, descriptors, out);
@@ -415,7 +416,7 @@ impl PlainFile {
         while out.len() - before < count {
             let at = offset + (out.len() - before) as u64;
             let base = at & !(trames_memory::PAGE_SIZE - 1);
-            let page = cache.load(base, || {
+            let page = self.cache_read(cache, data, base, resumable, || {
                 window.page(cache, base, end, data.len(), |at, n| {
                     data.read_at(at, n, descriptors.as_deref_mut())
                 })
@@ -479,36 +480,48 @@ impl PlainFile {
             Ok(data) => data,
             Err(e) => return Some(Err(e)),
         };
+        Some(
+            self.cache_read(cache, &data, offset, true, || {
+                data.read_at(offset, trames_memory::PAGE_SIZE as usize, None)
+            })
+            .map(|page| page.bytes),
+        )
+    }
+    /// A file cursor and an mmap fault join exactly the same physical fill.
+    /// A synchronous caller without a saved cursor cannot replay a prefix.
+    fn cache_read(
+        &self,
+        cache: &Arc<file_cache::Cache>,
+        data: &Bytes,
+        offset: u64,
+        resumable: bool,
+        fallback: impl FnOnce() -> Result<Vec<u8>>,
+    ) -> Result<file_cache::Contents> {
+        #[cfg(not(any(target_os = "none", test)))]
+        let _ = (data, resumable);
         #[cfg(any(target_os = "none", test))]
-        if let Bytes::Disk(disk) = &*data {
-            let count = disk
-                .length
-                .saturating_sub(offset)
-                .min(trames_memory::PAGE_SIZE) as usize;
-            if count != 0 && disk.backing.direct_read(count) && resource_io::can_suspend() {
-                if let Some(channel) = disk.backing.store().ok().and_then(|s| s.page_channel()) {
-                    return Some(
-                        cache
-                            .fault(offset, || {
-                                crate::disk_provider::device::PageRead::submit(
-                                    &disk.backing,
-                                    channel,
-                                    offset,
-                                    count,
-                                )
-                            })
-                            .map(|page| page.bytes),
-                    );
+        if resumable && resource_io::can_suspend() {
+            if let Bytes::Disk(disk) = data {
+                let count = disk
+                    .length
+                    .saturating_sub(offset)
+                    .min(trames_memory::PAGE_SIZE) as usize;
+                if count != 0 && disk.backing.direct_read(count) {
+                    if let Some(channel) = disk.backing.store().ok().and_then(|s| s.page_channel())
+                    {
+                        return cache.fault(offset, || {
+                            crate::disk_provider::device::PageRead::submit(
+                                &disk.backing,
+                                channel,
+                                offset,
+                                count,
+                            )
+                        });
+                    }
                 }
             }
         }
-        Some(
-            cache
-                .load(offset, || {
-                    data.read_at(offset, trames_memory::PAGE_SIZE as usize, None)
-                })
-                .map(|page| page.bytes),
-        )
+        cache.load(offset, fallback)
     }
     pub(super) fn restore_disk_caps(&self, caps: file_caps::FileCaps) -> Result<()> {
         let mut data = self.bytes.write()?;
@@ -610,11 +623,15 @@ impl PlainFile {
         }
         if let Some(resident) = &self.cache {
             let count = count.min(data.len().saturating_sub(offset) as usize);
-            if count > (trames_memory::PAGE_SIZE - offset % trames_memory::PAGE_SIZE) as usize {
+            // Speculative short reads have no cursor. A cold Guest disk
+            // read belongs to retained FileWork even when it fits one page.
+            if cfg!(target_os = "none")
+                || count > (trames_memory::PAGE_SIZE - offset % trames_memory::PAGE_SIZE) as usize
+            {
                 return resident.read_resident_into(offset, count, out);
             }
         }
-        Some(self.read_bytes_into(&data, offset, count, Some(cache), out))
+        Some(self.read_bytes_into(&data, offset, count, Some(cache), out, false))
     }
     pub fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<usize> {
         self.write_transfer(offset, bytes, false, None)
@@ -871,6 +888,44 @@ impl PlainFile {
     pub(super) fn sync_range(&self, offset: u64, length: u64, flags: u32) -> Result<()> {
         if let Bytes::Disk(d) = &*self.bytes.read()? {
             d.sync_range(offset, length, flags)?;
+        }
+        Ok(())
+    }
+    // A saved FileWork owns this barrier across waits. Concurrent writers
+    // advance the existing allocation revision under the byte guard.
+    #[cfg(any(target_os = "none", test))]
+    pub(super) fn sync_cursor(
+        &self,
+        data_only: bool,
+        saved: &mut Option<(u64, Arc<crate::disk_provider::device::PageRead>)>,
+    ) -> Result<()> {
+        let bytes = self.bytes.read()?;
+        let Bytes::Disk(disk) = &*bytes else {
+            return Ok(());
+        };
+        let backing = &disk.backing;
+        if saved.is_none() {
+            if !resource_io::can_suspend() || !backing.direct_read(1) {
+                return disk.sync_content(data_only);
+            }
+            let Some(channel) = backing.store()?.page_channel() else {
+                return disk.sync_content(data_only);
+            };
+            *saved = Some((
+                backing.allocation_revision(),
+                crate::disk_provider::device::PageRead::barrier(backing, channel, data_only)?,
+            ));
+        }
+        let (revision, request) = saved.as_ref().unwrap();
+        let Some(result) = request.take() else {
+            return Err(request.pending());
+        };
+        let unchanged = backing.allocation_revision() == *revision;
+        backing.allocation_changed();
+        result?;
+        backing.sync_caps()?;
+        if unchanged && !data_only {
+            backing.dirty.store(0, Ordering::Relaxed);
         }
         Ok(())
     }

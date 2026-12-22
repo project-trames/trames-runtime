@@ -54,6 +54,7 @@ pub(super) struct Sync {
     operation: mapped::SyncOperation,
     plan: Option<mapped::DataSync>,
     data_done: bool,
+    barrier: mapped::Barrier,
 }
 impl Sync {
     fn new(data_only: bool) -> Self {
@@ -61,6 +62,7 @@ impl Sync {
             operation: mapped::SyncOperation::File(data_only),
             plan: None,
             data_done: false,
+            barrier: Default::default(),
         }
     }
     fn step(&mut self, v: DataAccess<'_>, target: &FileTarget) -> Result<()> {
@@ -80,7 +82,7 @@ impl Sync {
         let node = open.node.as_ref().ok_or(Errno(22))?;
         if !self.data_done {
             if self.plan.is_none() {
-                let n = node.borrow();
+                let n = node.state.read_for_io()?;
                 let Content::File(data) = &n.content else {
                     return Err(Errno(22));
                 };
@@ -96,8 +98,8 @@ impl Sync {
             }
             let plan = self.plan.as_mut().unwrap();
             let result = {
-                let _node = node.borrow();
-                plan.run()
+                let _node = node.state.read_for_io()?;
+                plan.run_inner(Some(&mut self.barrier))
             };
             plan.notify();
             result?;
@@ -119,7 +121,7 @@ impl Sync {
             }
             return Ok(());
         };
-        let n = node.borrow();
+        let n = node.state.read_for_io()?;
         let linked = n.links != 0;
         let filesystem = open
             .mount_resource
@@ -129,7 +131,7 @@ impl Sync {
         drop(n);
         if linked {
             filesystem
-                .borrow()
+                .borrow_for_io()?
                 .sync_file_metadata(data_only, Some(node))?;
         }
         Ok(())
@@ -160,8 +162,11 @@ impl Cursor {
             _ => unreachable!("regular write cursor"),
         };
         let node = target.0.open.node.as_ref().unwrap();
-        let mut node = node.borrow_mut();
-        let Content::File(data) = &mut node.content else {
+        let node = match node.state.read_for_cursor() {
+            Ok(node) => node,
+            Err(wait) => return Start::Wait(Some(trames_memory::PageWait::resource(wait))),
+        };
+        let Content::File(data) = &node.content else {
             return Start::Error(Errno(22));
         };
         let lease = match data.begin_transaction() {
@@ -262,6 +267,7 @@ impl FileWork {
             operation,
             plan: None,
             data_done: false,
+            barrier: Default::default(),
         });
         let scope = resource_io::Scope::enter();
         let reply = self.context.file_operation(self.exclusive, |v| {

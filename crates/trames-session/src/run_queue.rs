@@ -16,7 +16,9 @@ use parking_lot::{Condvar as IdleSlot, Mutex as ControlLock, MutexGuard as Guard
 use std::sync::{Condvar, OnceLock};
 use trames_engine::{DecodeStats, Preemption};
 use trames_kernel::parked::Review;
-use trames_kernel::placement::{cpu_mask, Claim, Reservations, Runnable, Slots, CPU_BITS};
+#[cfg(test)]
+use trames_kernel::placement::CPU_BITS;
+use trames_kernel::placement::{cpu_mask, Claim, Reservations, Runnable, Slots};
 use trames_kernel::sync::binding::Binding;
 use trames_kernel::wake::idle::{Decision, Idle, Service};
 use trames_kernel::{clock::deadline::Deadline, sync::batch::Batch};
@@ -1061,7 +1063,7 @@ pub(super) struct Epoch<C: Cpu> {
     #[cfg(all(test, trames_interpreter_conformance))]
     changed: parking_lot::Condvar,
     #[cfg(not(target_os = "none"))]
-    slot_changed: [IdleSlot; CPU_BITS],
+    slot_changed: Box<[IdleSlot]>,
     // Only an external timer owner needs per-assignment exit handles.
     preemption_slots: Option<Box<ControlLock<preemption::Slots>>>,
     #[cfg(test)]
@@ -1114,30 +1116,32 @@ impl<C: Cpu> Epoch<C> {
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     pub fn new(control: Arc<Control>) -> Arc<Self> {
-        Self::configured(control, None, false)
+        Self::configured(control, None, false, CPU_BITS)
     }
     fn configured(
         control: Arc<Control>,
         events: Option<crate::workers::Sender<crate::workers::Event<C>>>,
         persistent: bool,
+        capacity: usize,
     ) -> Arc<Self> {
         let domains = domains::Domains::<C>::new(events.clone());
         let host_pause = domains.host_pause.clone();
         Arc::new_cyclic(|me: &Weak<Self>| Self {
             control,
             host_pause,
-            lanes: (0..CPU_BITS)
+            lanes: (0..capacity)
                 .map(|_| ControlLock::new(local::Lane::default()))
                 .collect(),
             queues: QueueLock::new(Queues::<C> {
-                sleep_deadlines: vec![None; CPU_BITS].into_boxed_slice(),
+                sleep_deadlines: vec![None; capacity].into_boxed_slice(),
+                events: parked::Events::new(capacity),
                 domains,
                 ..Default::default()
             }),
             #[cfg(all(test, trames_interpreter_conformance))]
             changed: parking_lot::Condvar::new(),
             #[cfg(not(target_os = "none"))]
-            slot_changed: core::array::from_fn(|_| IdleSlot::default()),
+            slot_changed: (0..capacity).map(|_| IdleSlot::default()).collect(),
             preemption_slots: matches!(C::PREEMPTION, Preemption::ExternalInterrupt)
                 .then(|| Box::new(ControlLock::new(preemption::Slots::default()))),
             #[cfg(test)]
@@ -1160,7 +1164,7 @@ impl<C: Cpu> Epoch<C> {
             deadline_origin: Instant::now(),
             next_deadline: AtomicU64::new(u64::MAX),
             runnable: Runnable::default(),
-            sleepers: parked::Buckets::default(),
+            sleepers: parked::Buckets::new(capacity),
             running_slots: AtomicU64::new(0),
             sleeping_slots: AtomicU64::new(0),
             maintenance: AtomicBool::new(false),
@@ -1174,12 +1178,20 @@ impl<C: Cpu> Epoch<C> {
             host_external: AtomicBool::new(false),
         })
     }
+    pub fn for_pool(
+        control: Arc<Control>,
+        pool: &crate::workers::Pool<C>,
+        persistent: bool,
+    ) -> Arc<Self> {
+        Self::configured(control, Some(pool.events()), persistent, pool.capacity())
+    }
+    #[cfg(all(test, trames_interpreter_conformance))]
     pub fn with_events(
         control: Arc<Control>,
         events: crate::workers::Sender<crate::workers::Event<C>>,
         persistent: bool,
     ) -> Arc<Self> {
-        Self::configured(control, Some(events), persistent)
+        Self::configured(control, Some(events), persistent, CPU_BITS)
     }
     /// Suspend guest dispatch without returning CPUs, Views or accepted waits.
     /// The original execution leases close both pause/pre-entry orders. Existing

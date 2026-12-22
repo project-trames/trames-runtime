@@ -373,6 +373,12 @@ impl<T> ControlRwLock<T> {
     pub fn new(value: T) -> Self {
         Self(RwLock::new(value))
     }
+    pub fn read_or_wait(&self) -> Result<RwLockReadGuard<'_, T>, Arc<dyn crate::ResourceWait>> {
+        self.0.read_or_wait()
+    }
+    pub fn write_or_wait(&self) -> Result<RwLockWriteGuard<'_, T>, Arc<dyn crate::ResourceWait>> {
+        self.0.write_or_wait()
+    }
     /// Retain normal scheduler admission on resumable paths. Only the
     /// synchronous metadata callers use the control wait below.
     pub fn reserve_on(&self, signal: &Arc<IoSignal>) -> Result<Reservation<'_>, IoSubscription> {
