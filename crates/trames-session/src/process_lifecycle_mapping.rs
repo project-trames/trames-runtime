@@ -152,223 +152,229 @@ impl<C: Cpu> Lifecycle<C> {
                 .expect("original mapping task")
                 .clone();
             let p = &mut *original.write();
-            let _file_actor = trames_vfs::FileActorScope::enter_with_sync(
-                p.signals.io.credentials().clone(),
-                job.work.pid,
-                Some(self.layouts.sync_executor()),
-            );
-            let batch = batch.filter(|_| !p.signals.io.is_traced());
-            if p.signals.io.lifecycle().termination().is_some() {
-                job.complete_checkpoint();
-                continue;
-            }
-            if call.mapping() {
-                let args = args(&*job.work.cpu);
-                if let Err(layout) = p
-                    .linux
-                    .admit_mmap_for::<crate::profile::GuestAbi>(args, &p.memory)
-                {
-                    let signal = trames_shared::IoSignal::new(job.work.pid, route.target());
-                    let subscription = layout.subscribe(&signal);
-                    if p.linux
+            let current = p.signals.io.clone();
+            if let Some(wait) = current.kernel_stack.run(|| {
+                let _file_actor = trames_vfs::FileActorScope::enter_with_sync(
+                    p.signals.io.credentials().clone(),
+                    job.work.pid,
+                    Some(self.layouts.sync_executor()),
+                );
+                let batch = batch.filter(|_| !p.signals.io.is_traced());
+                if p.signals.io.lifecycle().termination().is_some() {
+                    job.complete_checkpoint();
+                    return None;
+                }
+                if call.mapping() {
+                    let args = args(&*job.work.cpu);
+                    if let Err(layout) = p
+                        .linux
                         .admit_mmap_for::<crate::profile::GuestAbi>(args, &p.memory)
-                        .is_err()
                     {
-                        return Some(tasks::AdmissionWait {
-                            signal,
-                            subscriptions: vec![subscription],
-                        });
+                        let signal = trames_shared::IoSignal::new(job.work.pid, route.target());
+                        let subscription = layout.subscribe(&signal);
+                        if p.linux
+                            .admit_mmap_for::<crate::profile::GuestAbi>(args, &p.memory)
+                            .is_err()
+                        {
+                            return Some(tasks::AdmissionWait {
+                                signal,
+                                subscriptions: vec![subscription],
+                            });
+                        }
                     }
                 }
-            }
-            job.complete_checkpoint();
-            let pid = job.work.pid;
-            p.linux.vfs.sync_task_namespaces();
-            p.linux.vfs.set_process_context(pid);
-            p.linux.vfs.set_lock_owner(p.tgid);
-            job.work.cpu.transfer_to(&mut p.cpu);
-            p.state = State::Ready;
-            let control = p.signals.io.lifecycle().enter(&p.signals.io, pid);
-            // A metadata scope can briefly execute guest code with its root mm.
-            // It participates in global barriers even while its queue domain is
-            // structurally paused; retaining Views is not the execution lease.
-            let execution = batch.map(|_| {
-                job.domain
-                    .as_ref()
-                    .expect("mapping domain")
-                    .enter_scoped(slot)
-            });
-            let mut extra = false;
-            let mut used_window = false;
-            loop {
-                let call = crate::structural::Call::from_cpu(&*p.cpu)
-                    .and_then(|call| call.memory())
-                    .expect("accepted original memory operation");
-                let number = call.number();
-                let kind = call.index();
-                let _memory_scope = p
-                    .signals
-                    .io
-                    .cgroup()
-                    .map(trames_vfs::CgroupTask::memory_scope);
-                let operation = ExecutionTime::begin(p, slot);
-                // The selected mapping ABI has no host terminal/output effects.
-                // Use the same Linux implementation as the joined caller.
-                job.work.trace.begin(pid, number, args(&*p.cpu));
-                if matches!(
-                    call,
-                    crate::structural::Memory::AioSetup | crate::structural::Memory::AioDestroy
-                    // Even non-pinning commands may have already imported data
-                    // or installed slots before an asynchronous memory fault.
-                    | crate::structural::Memory::Register { .. }
-                ) {
-                    let attempt = if let Some(call) = job.io.take_retry() {
-                        let file = call
-                            .held
-                            .file_checkpoint
-                            .expect("accepted mapping checkpoint");
-                        let original_args = args(&*p.cpu);
-                        self.file_boundary(epoch, job, p, file, number, original_args)
+                job.complete_checkpoint();
+                let pid = job.work.pid;
+                p.linux.vfs.sync_task_namespaces();
+                p.linux.vfs.set_process_context(pid);
+                p.linux.vfs.set_lock_owner(p.tgid);
+                job.work.cpu.transfer_to(&mut p.cpu);
+                p.state = State::Ready;
+                let control = p.signals.io.lifecycle().enter(&p.signals.io, pid);
+                // A metadata scope can briefly execute guest code with its root mm.
+                // It participates in global barriers even while its queue domain is
+                // structurally paused; retaining Views is not the execution lease.
+                let execution = batch.map(|_| {
+                    job.domain
+                        .as_ref()
+                        .expect("mapping domain")
+                        .enter_scoped(slot)
+                });
+                let mut extra = false;
+                let mut used_window = false;
+                loop {
+                    let call = crate::structural::Call::from_cpu(&*p.cpu)
+                        .and_then(|call| call.memory())
+                        .expect("accepted original memory operation");
+                    let number = call.number();
+                    let kind = call.index();
+                    let _memory_scope = p
+                        .signals
+                        .io
+                        .cgroup()
+                        .map(trames_vfs::CgroupTask::memory_scope);
+                    let operation = ExecutionTime::begin(p, slot);
+                    // The selected mapping ABI has no host terminal/output effects.
+                    // Use the same Linux implementation as the joined caller.
+                    job.work.trace.begin(pid, number, args(&*p.cpu));
+                    if matches!(
+                        call,
+                        crate::structural::Memory::AioSetup | crate::structural::Memory::AioDestroy
+                        // Even non-pinning commands may have already imported data
+                        // or installed slots before an asynchronous memory fault.
+                        | crate::structural::Memory::Register { .. }
+                    ) {
+                        let attempt = if let Some(call) = job.io.take_retry() {
+                            let file = call
+                                .held
+                                .file_checkpoint
+                                .expect("accepted mapping checkpoint");
+                            let original_args = args(&*p.cpu);
+                            self.file_boundary(epoch, job, p, file, number, original_args)
+                        } else {
+                            let direct = &job
+                                .work
+                                .syscalls
+                                .as_ref()
+                                .expect("original memory registration domain")
+                                .direct;
+                            crate::profile::start_memory(
+                                direct,
+                                &mut p.memory,
+                                number,
+                                args(&*p.cpu),
+                                pid,
+                                &epoch.io_target,
+                            )
+                            .expect("accepted original memory operation")
+                        };
+                        match attempt {
+                            trames_linux::IoAttempt::Complete(result) => p
+                                .cpu
+                                .set_syscall_result(result.unwrap_or_else(super::super::error)),
+                            trames_linux::IoAttempt::Blocked(mut wait) => {
+                                // Only this task waits for the accepted import or
+                                // detached context; peers resume to finish its I/O.
+                                p.memory.memory_report();
+                                let closed = p.memory.take_closed_resources();
+                                if !closed.is_empty() {
+                                    wait.retain_aio_mapping_close(
+                                        self.layouts.close_mappings(closed, 0),
+                                    );
+                                }
+                                job.io = crate::run_queue::Io::Armed(wait);
+                                operation.syscall(job, report);
+                                break;
+                            }
+                            _ => unreachable!("original AIO mapping authority"),
+                        }
                     } else {
+                        crate::profile::dispatch_task_untraced(
+                            pid,
+                            &mut p.linux,
+                            &mut *p.cpu,
+                            &mut p.memory,
+                            &mut trames_linux::CapturedOutput::default(),
+                        );
+                    }
+                    let closed = p.memory.take_closed_resources();
+                    if !closed.is_empty() {
                         let direct = &job
                             .work
                             .syscalls
                             .as_ref()
-                            .expect("original memory registration domain")
+                            .expect("original mapping source")
                             .direct;
-                        crate::profile::start_memory(
-                            direct,
-                            &mut p.memory,
+                        match direct.start_mapping_close(
+                            closed,
+                            p.cpu.syscall_result(),
                             number,
                             args(&*p.cpu),
+                            &mut p.memory,
                             pid,
                             &epoch.io_target,
-                        )
-                        .expect("accepted original memory operation")
-                    };
-                    match attempt {
-                        trames_linux::IoAttempt::Complete(result) => p
-                            .cpu
-                            .set_syscall_result(result.unwrap_or_else(super::super::error)),
-                        trames_linux::IoAttempt::Blocked(mut wait) => {
-                            // Only this task waits for the accepted import or
-                            // detached context; peers resume to finish its I/O.
-                            p.memory.memory_report();
-                            let closed = p.memory.take_closed_resources();
-                            if !closed.is_empty() {
-                                wait.retain_aio_mapping_close(
-                                    self.layouts.close_mappings(closed, 0),
-                                );
+                        ) {
+                            trames_linux::IoAttempt::Complete(value) => {
+                                p.cpu
+                                    .set_syscall_result(value.unwrap_or_else(super::super::error));
                             }
-                            job.io = crate::run_queue::Io::Armed(wait);
-                            operation.syscall(job, report);
-                            break;
-                        }
-                        _ => unreachable!("original AIO mapping authority"),
-                    }
-                } else {
-                    crate::profile::dispatch_task_untraced(
-                        pid,
-                        &mut p.linux,
-                        &mut *p.cpu,
-                        &mut p.memory,
-                        &mut trames_linux::CapturedOutput::default(),
-                    );
-                }
-                let closed = p.memory.take_closed_resources();
-                if !closed.is_empty() {
-                    let direct = &job
-                        .work
-                        .syscalls
-                        .as_ref()
-                        .expect("original mapping source")
-                        .direct;
-                    match direct.start_mapping_close(
-                        closed,
-                        p.cpu.syscall_result(),
-                        number,
-                        args(&*p.cpu),
-                        &mut p.memory,
-                        pid,
-                        &epoch.io_target,
-                    ) {
-                        trames_linux::IoAttempt::Complete(value) => {
-                            p.cpu
-                                .set_syscall_result(value.unwrap_or_else(super::super::error));
-                        }
-                        trames_linux::IoAttempt::Blocked(wait) => {
-                            job.io = crate::run_queue::Io::Armed(wait);
-                        }
-                        _ => unreachable!("retained VMA-close completion"),
-                    }
-                }
-                p.memory.memory_report();
-                operation.syscall(job, report);
-                job.work.trace.record(p.cpu.syscall_result());
-                job.work.trace.flush();
-                job.stats.syscalls += 1;
-                report.mapping_calls[kind] += 1;
-                report.mapping_syscalls += 1;
-                report.mapping_batch[2] += u64::from(extra);
-                let Some((enter, deadline)) = batch else {
-                    break;
-                };
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if job.io.active()
-                    || p.stopped()
-                    || p.frozen(pid)
-                    || p.seccomp.mode() != 0
-                    || remaining.is_zero()
-                    || epoch.control.stopped()
-                    || execution.as_ref().is_some_and(|guard| guard.pending())
-                {
-                    break;
-                }
-                match C::execution_interrupt(engine) {
-                    Ok(Some(interrupt)) => {
-                        if execution
-                            .as_ref()
-                            .is_some_and(|guard| !guard.bind_interrupt(interrupt))
-                        {
-                            break;
+                            trames_linux::IoAttempt::Blocked(wait) => {
+                                job.io = crate::run_queue::Io::Armed(wait);
+                            }
+                            _ => unreachable!("retained VMA-close completion"),
                         }
                     }
-                    Ok(None) => {}
-                    Err(error) => {
-                        report.backend_error = Some(error.to_string());
-                        job.entry.outcome = Some(SliceOutcome::Fault(error));
+                    p.memory.memory_report();
+                    operation.syscall(job, report);
+                    job.work.trace.record(p.cpu.syscall_result());
+                    job.work.trace.flush();
+                    job.stats.syscalls += 1;
+                    report.mapping_calls[kind] += 1;
+                    report.mapping_syscalls += 1;
+                    report.mapping_batch[2] += u64::from(extra);
+                    let Some((enter, deadline)) = batch else {
+                        break;
+                    };
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if job.io.active()
+                        || p.stopped()
+                        || p.frozen(pid)
+                        || p.seccomp.mode() != 0
+                        || remaining.is_zero()
+                        || epoch.control.stopped()
+                        || execution.as_ref().is_some_and(|guard| guard.pending())
+                    {
                         break;
                     }
+                    match C::execution_interrupt(engine) {
+                        Ok(Some(interrupt)) => {
+                            if execution
+                                .as_ref()
+                                .is_some_and(|guard| !guard.bind_interrupt(interrupt))
+                            {
+                                break;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            report.backend_error = Some(error.to_string());
+                            job.entry.outcome = Some(SliceOutcome::Fault(error));
+                            break;
+                        }
+                    }
+                    let user = ExecutionTime::begin(p, slot);
+                    let outcome = {
+                        let _guest_access =
+                            trames_memory::userfault::UserAccessScope::for_memory(&p.memory);
+                        enter(&mut *p.cpu, engine, &mut p.memory, remaining)
+                    };
+                    report.time[6] += user.finish(&mut job.stats);
+                    report.mapping_batch[0] += u64::from(!used_window);
+                    report.mapping_batch[1] += 1;
+                    used_window = true;
+                    if matches!(outcome, SliceOutcome::Syscall { .. })
+                        && crate::structural::Call::from_cpu(&*p.cpu)
+                            .and_then(|call| call.memory())
+                            .is_some_and(|call| !call.mapping())
+                    {
+                        p.cpu.clear_exclusive();
+                        extra = true;
+                        continue;
+                    }
+                    if !matches!(outcome, SliceOutcome::Yield { .. }) {
+                        job.entry.outcome = Some(outcome);
+                    }
+                    break;
                 }
-                let user = ExecutionTime::begin(p, slot);
-                let outcome = {
-                    let _guest_access =
-                        trames_memory::userfault::UserAccessScope::for_memory(&p.memory);
-                    enter(&mut *p.cpu, engine, &mut p.memory, remaining)
-                };
-                report.time[6] += user.finish(&mut job.stats);
-                report.mapping_batch[0] += u64::from(!used_window);
-                report.mapping_batch[1] += 1;
-                used_window = true;
-                if matches!(outcome, SliceOutcome::Syscall { .. })
-                    && crate::structural::Call::from_cpu(&*p.cpu)
-                        .and_then(|call| call.memory())
-                        .is_some_and(|call| !call.mapping())
-                {
-                    p.cpu.clear_exclusive();
-                    extra = true;
-                    continue;
+                p.publish_stop_hold(pid);
+                p.cpu.transfer_to(&mut job.work.cpu);
+                control.finish(job.stop_hold());
+                if let Some(cgroup) = p.signals.io.cgroup() {
+                    cgroup.acknowledge();
                 }
-                if !matches!(outcome, SliceOutcome::Yield { .. }) {
-                    job.entry.outcome = Some(outcome);
-                }
-                break;
-            }
-            p.publish_stop_hold(pid);
-            p.cpu.transfer_to(&mut job.work.cpu);
-            control.finish(job.stop_hold());
-            if let Some(cgroup) = p.signals.io.cgroup() {
-                cgroup.acknowledge();
+                None
+            }) {
+                return Some(wait);
             }
         }
         None

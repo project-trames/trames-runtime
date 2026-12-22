@@ -12,8 +12,8 @@ use trames_vfs::{DirectFds, Errno};
 use trames_vfs::{IoSignal, IoSubscription, IoWake};
 mod accepted;
 mod suspension;
-use suspension::WaitSlot;
 pub use suspension::{DetachedIo, PendingIo};
+use suspension::{Operand, WaitSlot};
 mod aio;
 mod binder;
 #[cfg(test)]
@@ -110,14 +110,11 @@ pub struct Parked {
     process_vm: Option<Box<process_vm::Copy>>,
     pub binder: Option<RetainedBinder>,
     pub aio: Option<RetainedAio>,
-    pub message: Option<RetainedMessage>,
+    operand: Option<Operand>,
     pub number: u32,
     pub args: [u64; 6],
     pub deadline: Option<Instant>,
     pub signal: Arc<IoSignal>,
-    pub flock: Option<trames_vfs::FlockRequest>,
-    pub record: Option<trames_vfs::RecordWait>,
-    pub retained_byte: Option<RetainedByte>,
     pub retained_socket: Option<RetainedSocket>,
     // The original TCP lease outlives the current wake subscriptions.
     native_tcp: Option<trames_vfs::DirectTcpFd>,
@@ -286,7 +283,7 @@ impl RetainedByte {
 impl Parked {
     /// Invalidate accepted copy/control receipts before replacing task state.
     pub fn cancel_copies(&self) {
-        if let Some(file) = &self.retained_byte {
+        if let Some(file) = self.retained_byte() {
             file.cancel_read_copy();
         }
         if let Some(call) = &self.binder {
@@ -308,8 +305,7 @@ impl Parked {
     #[cfg(not(target_os = "none"))]
     pub fn native_wait_fds(&self) -> Vec<trames_vfs::HostFd> {
         let mut fds = self
-            .retained_byte
-            .as_ref()
+            .retained_byte()
             .map_or_else(Vec::new, |file| file.fd.native_wait_fds());
         if let Some(file) = &self.file {
             fds.extend(file.native_wait_fds());
@@ -1725,16 +1721,13 @@ impl DirectSyscalls {
                 process_vm: None,
                 binder: None,
                 aio: None,
-                message: None,
+                operand: None,
                 number,
                 args,
                 deadline,
                 signal,
                 native_tcp: original.take(),
                 retained_socket: None,
-                retained_byte: None,
-                flock: None,
-                record: None,
                 resource_deadline: None,
                 epoll_revision: None,
                 retained_poll: None,
@@ -2077,8 +2070,7 @@ impl DirectSyscalls {
     ) -> IoAttempt {
         let result = if result == Err(Errno(11)) {
             pending
-                .retained_byte
-                .as_ref()
+                .retained_byte()
                 .and_then(|file| file.interrupted(memory))
                 .unwrap_or(result)
         } else {
@@ -2096,7 +2088,7 @@ impl DirectSyscalls {
         {
             return self.park_event_page(wait.clone(), fault, pending.signal.pid, &pending.target);
         }
-        if let Some(file) = &pending.retained_byte {
+        if let Some(file) = pending.retained_byte() {
             if let Some(fault) = file.take_input_fault() {
                 return self.park_byte_page(
                     file.clone(),
@@ -2110,7 +2102,7 @@ impl DirectSyscalls {
         }
         if pending.native_tcp.is_some() {
             self.complete_tcp(result)
-        } else if let Some(file) = &pending.retained_byte {
+        } else if let Some(file) = pending.retained_byte() {
             self.complete_byte(file, result)
         } else {
             self.complete(pending.number, pending.args, result)
@@ -2320,7 +2312,7 @@ impl DirectSyscalls {
                 process_vm: None,
                 binder: None,
                 aio: None,
-                message: None,
+                operand: None,
                 number,
                 args,
                 deadline,
@@ -2328,10 +2320,7 @@ impl DirectSyscalls {
                 epoll_revision: None,
                 retained_poll: None,
                 resource_deadline: None,
-                flock: None,
-                record: None,
                 retained_socket: None,
-                retained_byte: None,
                 native_tcp,
                 terminal_job: false,
                 _subscriptions: subscriptions,
@@ -2490,7 +2479,7 @@ impl DirectSyscalls {
             process_vm: None,
             binder: None,
             aio: None,
-            message: None,
+            operand: None,
             number: wait.number,
             args: wait.args,
             deadline: wait.deadline,
@@ -2498,10 +2487,7 @@ impl DirectSyscalls {
             retained_poll: Some(wait),
             epoll_revision: revision,
             retained_socket: None,
-            retained_byte: None,
             native_tcp: None,
-            flock: None,
-            record: None,
             resource_deadline: None,
             terminal_job: false,
             _subscriptions: subscriptions,
@@ -2858,15 +2844,12 @@ impl DirectSyscalls {
                 process_vm: None,
                 binder: None,
                 aio: None,
-                message: None,
+                operand: Some(Operand::Byte(file)),
                 number,
                 args,
                 deadline,
                 signal,
-                flock: None,
-                record: None,
                 retained_socket: None,
-                retained_byte: Some(file),
                 native_tcp: None,
                 resource_deadline: None,
                 epoll_revision: None,
@@ -2908,15 +2891,12 @@ impl DirectSyscalls {
                 process_vm: None,
                 binder: None,
                 aio: None,
-                message: None,
+                operand: Some(Operand::Flock(request)),
                 number: 32,
                 args,
                 deadline: None,
                 signal,
-                flock: Some(request),
-                record: None,
                 retained_socket: None,
-                retained_byte: None,
                 native_tcp: None,
                 resource_deadline: None,
                 epoll_revision: None,
@@ -2961,7 +2941,7 @@ impl DirectSyscalls {
         self.resume_inner_in(pending, memory, true, None)
     }
     pub fn resume_owned_byte(&self, pending: PendingIo, memory: &mut impl CpuMemory) -> IoAttempt {
-        assert!(pending.retained_byte.is_some());
+        assert!(pending.retained_byte().is_some());
         self.resume_inner_in(self.suspension.resume(pending), memory, false, None)
     }
     fn resume_inner_in(
@@ -2972,7 +2952,7 @@ impl DirectSyscalls {
         original_paths: Option<&trames_vfs::Vfs>,
     ) -> IoAttempt {
         self.terminal_stop.set(false);
-        if let Some(message) = pending.message.take() {
+        if let Some(Operand::Message(message)) = pending.operand {
             return self.start_retained_message(
                 message,
                 memory,
@@ -3039,13 +3019,13 @@ impl DirectSyscalls {
             }
         }
 
-        if let Some(request) = &pending.flock {
+        if let Some(request) = pending.flock_request() {
             return match request.try_lock() {
                 Err(Errno(11)) => self.park(pending),
                 result => self.complete(32, pending.args, result.map(|()| 0)),
             };
         }
-        if let Some(request) = &pending.record {
+        if let Some(request) = pending.record_request() {
             return match request.try_lock() {
                 Err(Errno(11)) => self.park(pending),
                 result => self.complete(25, pending.args, result.map(|()| 0)),
@@ -3090,7 +3070,7 @@ impl DirectSyscalls {
         // already-subscribed signal, so no second resource scan is necessary.
         let resource_deadline = if pending.native_tcp.is_some() {
             None
-        } else if let Some(file) = &pending.retained_byte {
+        } else if let Some(file) = pending.retained_byte() {
             file.fd.next_deadline()
         } else if pending.number == 116 {
             None
@@ -3109,7 +3089,7 @@ impl DirectSyscalls {
         }
         let result = if let Some(fd) = &pending.native_tcp {
             self.transfer_tcp(fd, pending.number, pending.args, memory)
-        } else if let Some(file) = &pending.retained_byte {
+        } else if let Some(file) = pending.retained_byte() {
             if file.fd.local_kind() == 1
                 && matches!(pending.number, 63 | 65)
                 && pending.deadline.is_some_and(|d| Instant::now() >= d)
@@ -3133,7 +3113,7 @@ impl DirectSyscalls {
                 self.transfer_retained(file, pending.number, pending.args, memory, original_paths)
             else {
                 if let Some(work) = file.take_datagram_work() {
-                    let file = pending.retained_byte.take().unwrap();
+                    let file = pending.take_retained_byte();
                     return self.submit_file_work(
                         work,
                         FileOutput::LocalMessage(Box::new(file)),
@@ -3144,7 +3124,7 @@ impl DirectSyscalls {
                         &pending.target,
                     );
                 }
-                return IoAttempt::ByteCheckpoint(Box::new(pending.retained_byte.take().unwrap()));
+                return IoAttempt::ByteCheckpoint(Box::new(pending.take_retained_byte()));
             };
             result
         } else if let Some(poll) = &pending.retained_poll {
@@ -3166,12 +3146,11 @@ impl DirectSyscalls {
             return IoAttempt::WaitCheckpoint(wait.clone());
         }
         if let Some(fault) = pending
-            .retained_byte
-            .as_ref()
+            .retained_byte()
             .and_then(RetainedByte::take_input_fault)
         {
             return self.park_byte_page(
-                pending.retained_byte.take().unwrap(),
+                pending.take_retained_byte(),
                 fault,
                 pending.number,
                 pending.args,
@@ -3215,7 +3194,7 @@ impl DirectSyscalls {
             Err(Errno(11)) => {
                 if !self.terminal_stop.get()
                     && ((matches!(pending.number, 63..=66 | 206 | 207 | 210..=212 | 243 | 269 | 286 | 287)
-                        && pending.retained_byte.as_ref().map_or_else(
+                        && pending.retained_byte().map_or_else(
                             || {
                                 pending.native_tcp.as_ref().map_or_else(
                                     || self.nonblocking(pending.number, pending.args),
@@ -3247,7 +3226,7 @@ impl DirectSyscalls {
             }
             result => {
                 let result = if checkpoint_pipe {
-                    if let Some(file) = &pending.retained_byte {
+                    if let Some(file) = pending.retained_byte() {
                         self.byte_pipe_signal(&file.fd, pending.number, pending.args, result)
                     } else {
                         self.pipe_signal(pending.number, pending.args, result)

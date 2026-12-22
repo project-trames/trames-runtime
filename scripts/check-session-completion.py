@@ -256,6 +256,47 @@ for key, old, bad in [
         continue
     raise AssertionError('duplicate task state accepted in ' + key)
 print('Task ownership verified: one accepted wait and 6 negative controls')
+
+# The same entry and suspension contract applies to every engine. Source
+# checks catch bypasses which a successful single-CPU round trip can miss.
+def task_stacks(worker, scheduler, stack, birth, exit_group):
+    assert 'owner.kernel_stack.dispatch(' in worker
+    turn = worker.split('owner.kernel_stack.dispatch(', 1)[1].split('returned=Some(', 1)[0]
+    assert 'materialize_execution_state(' in turn and 'job.schedule(' in turn
+    assert turn.rindex('materialize_execution_state(') < turn.index('drop(execution_guard)')
+    assert turn.index('drop(execution_guard)') < turn.index('job.schedule(')
+    assert '.kernel_stack.withdraw(' in scheduler
+    assert scheduler.index('.kernel_stack.withdraw(') < scheduler.index('self.io.close(')
+    assert 'WaitState::prepare_page(' in scheduler and 'PendingIo::suspend_task' in scheduler
+    assert 'Stack::allocate(' not in stack.split('fntake(', 1)[1] + scheduler + worker
+    assert 'cx.suspend(' in stack and 'finish(None)' in stack
+    withdraw = stack.split('fnwithdraw<', 1)[1].split('structTurn<', 1)[0]
+    assert 'self.take(true)' in withdraw and 'self.state.' not in withdraw
+    assert 'prepare_task()?' in birth and 'task.kernel_stack.retire()' in exit_group
+
+def compact(text):
+    return re.sub(r'\s+', '', production(text))
+
+stack_routes = list(map(compact, [workers, queue,
+    (crates / 'trames-shared/src/kernel_stack/task.rs').read_text(),
+    (source / 'process_birth.rs').read_text(),
+    (crates / 'trames-kernel/src/task_control.rs').read_text()]))
+task_stacks(*stack_routes)
+stack_damage = [(0, 'owner.kernel_stack.dispatch('), (0, 'drop(execution_guard)'),
+                (1, '.kernel_stack.withdraw('), (1, 'PendingIo::suspend_task'),
+                (2, 'cx.suspend('), (2, 'finish(None)'), (2, 'self.take(true)'),
+                (3, 'prepare_task()?'),
+                (4, 'task.kernel_stack.retire()')]
+for index, removed in stack_damage:
+    broken = stack_routes.copy()
+    broken[index] = broken[index].replace(removed, '')
+    try:
+        task_stacks(*broken)
+    except (AssertionError, ValueError):
+        continue
+    raise AssertionError('task stack bypass accepted: ' + removed)
+print(f'Task stack ownership and release verified with {len(stack_damage)} negative controls')
+
 assert 'source execution cannot return guest work to the host' in process
 mode = process.split('enum ExecutionMode {', 1)[1].split('}', 1)[0]
 assert mode.strip() == 'Source,'
@@ -271,7 +312,7 @@ assert re.search(r'Complete\(Arc<crate::run_queue::Epoch<C>>,\s*mpsc::Sender<\(\
 process = (source / 'process.rs').read_text()
 closed = production(process).split('        if control.closing() {', 1)[1]
 assert not re.search(r'finish_slice|restore_worker_return|adopt_worker_return|process_exits|cancel_host_io_requests|\.drain\(', closed)
-print('Session completion verified: source-only completion, original providers, zero production suspension routes')
+print('Session completion verified: source-only completion, original providers, no host-dispatched guest checkpoints')
 
 # A release host cannot consume or dispatch a guest checkpoint at all.
 assert not re.search(r'fn (?:vm_checkpoint|parallel_timeout(?:_for)?|call|call_with|finish_slice|pump_guest_ptys)\b', production(process))

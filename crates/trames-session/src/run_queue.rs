@@ -186,6 +186,7 @@ pub(super) enum WaitState {
 pub(super) struct PageWait {
     pub(super) mapping_result: Option<u64>,
     pending: Arc<trames_memory::PageWait>,
+    #[cfg(test)]
     subscription: Gate<Binding<(Arc<trames_vfs::IoSignal>, Vec<trames_vfs::IoSubscription>)>>,
 }
 impl PageWait {
@@ -199,6 +200,7 @@ impl PageWait {
         Arc::new(Self {
             pending,
             mapping_result,
+            #[cfg(test)]
             subscription: Default::default(),
         })
     }
@@ -208,6 +210,7 @@ impl PageWait {
     pub fn deadline(&self) -> Option<Instant> {
         self.pending.deadline()
     }
+    #[cfg(test)]
     fn subscribe(&self, signal: &Arc<trames_vfs::IoSignal>) -> bool {
         Binding::bind(&self.subscription, || {
             Some((signal.clone(), self.pending.subscribe(signal)))
@@ -295,24 +298,24 @@ impl WaitState {
         Self::Page(wait, Review::Pending(None))
     }
 
-    /// The notification stays latched from the last provider read through
-    /// queue publication. An unrelated wake may request one harmless review.
+    /// Only the task owns a live page subscription. The queue sees the
+    /// latched signal and the sample taken *after* subscribing. On migration
+    /// a new turn first releases the old registration outside scheduler locks.
     fn prepare_page(
         slot: &mut Option<Self>,
         signal: Option<&Arc<trames_vfs::IoSignal>>,
-        bind: bool,
-    ) {
-        if let Some(Self::Page(wait, review)) = slot {
-            if let Some(signal) = signal {
-                if signal.ready() {
-                    signal.reset();
-                }
-                if bind {
-                    wait.subscribe(signal);
-                }
+    ) -> Vec<trames_vfs::IoSubscription> {
+        let Some(Self::Page(wait, review)) = slot else {
+            return Vec::new();
+        };
+        let subscriptions = signal.map_or_else(Vec::new, |signal| {
+            if signal.ready() {
+                signal.reset();
             }
-            *review = Review::sample(|| wait.ready(), || wait.deadline());
-        }
+            wait.pending.subscribe(signal)
+        });
+        *review = Review::sample(|| wait.ready(), || wait.deadline());
+        subscriptions
     }
 
     pub fn copy_pending(&self) -> bool {
@@ -500,6 +503,50 @@ enum Scope {
     Entry,
 }
 impl<C: Cpu> Job<C> {
+    /// A page can already be missing on initial admission, before a CPU
+    /// turn. Even an engine with no syscall endpoint must sample its deadline.
+    fn arm_page(&mut self) {
+        if !matches!(self.waiting, Some(WaitState::Page(..))) {
+            return;
+        }
+        if let Some(task) = self.work.syscalls.as_ref().map(|s| s.io_signals.clone()) {
+            task.kernel_stack
+                .dispatch(self, |job| ((), job.schedule(Return::Wait)));
+        } else {
+            WaitState::prepare_page(&mut self.waiting, None);
+        }
+    }
+
+    /// Called from the task stack after spilling the CPU and releasing
+    /// execution leases. The subscription lives through schedule(), including
+    /// the gap before queue publication. Neither a producer nor a queue lock
+    /// is responsible for running the provider's final release.
+    pub(super) fn schedule(
+        &mut self,
+        action: Return,
+    ) -> Option<impl FnOnce(Option<&mut Self>) + Send + 'static + use<C>> {
+        let pages = WaitState::prepare_page(
+            &mut self.waiting,
+            self.work.syscalls.as_ref().and_then(|s| s.io_wake.as_ref()),
+        );
+        if matches!(action, Return::Yield | Return::Maintenance)
+            && !self.guest_waiting()
+            && pages.is_empty()
+        {
+            return None;
+        }
+        let call = self
+            .io
+            .waiting_mut()
+            .map(trames_linux::PendingIo::suspend_task);
+        Some(move |next: Option<&mut Self>| {
+            drop(pages);
+            if let Some(call) = call {
+                call(next.and_then(|job| job.io.waiting_mut()));
+            }
+        })
+    }
+
     pub fn request_checkpoint(&mut self, outcome: SliceOutcome) {
         debug_assert!(matches!(self.scope, Scope::None));
         self.scope = if matches!(outcome, SliceOutcome::Yield { instructions: 0 }) {
@@ -935,7 +982,10 @@ impl<C: Cpu> Job<C> {
             ring.signal.ready() || ring.deadline().is_some_and(|d| d <= Instant::now())
         })
     }
-    pub fn finish(self, outcome: Option<SliceOutcome>, peer: u64) -> Done<C> {
+    pub fn finish(mut self, outcome: Option<SliceOutcome>, peer: u64) -> Done<C> {
+        if let Some(task) = self.work.syscalls.as_ref().map(|s| s.io_signals.clone()) {
+            task.kernel_stack.withdraw(&mut self);
+        }
         // Cancellation can join a ready job before a worker consumes its
         // accepted CPU exit. Preserve it rather than skipping a past-PC SVC.
         let mut entry = self.entry;
@@ -1694,11 +1744,7 @@ impl<C: Cpu> Epoch<C> {
             }
             job.uring = snapshot.direct.uring_background(pid, &self.io_target);
         }
-        WaitState::prepare_page(
-            &mut job.waiting,
-            job.work.syscalls.as_ref().and_then(|s| s.io_wake.as_ref()),
-            true,
-        );
+        job.arm_page();
     }
     pub fn add(self: &Arc<Self>, job: Box<Job<C>>) {
         self.add_inner(job, None);
@@ -2119,7 +2165,15 @@ impl<C: Cpu> Epoch<C> {
         self.notify(q);
         true
     }
-    pub fn restore_checkpoint(&self, checkpoint: Checkpoint<C>, resume: bool) {
+    pub fn restore_checkpoint(&self, mut checkpoint: Checkpoint<C>, resume: bool) {
+        // A cold syscall can discover a page wait, or the CPU can have
+        // relinquished its previous registration to enter this checkpoint.
+        // Never inspect or subscribe a page provider under the queue lock.
+        if resume {
+            for job in &mut checkpoint.jobs {
+                job.arm_page();
+            }
+        }
         let mut exits = ExitRequests::default();
         let mut q = self.queues.lock();
         let (jobs, peers) = q.domains.restore(checkpoint, resume, &mut exits);
@@ -2655,6 +2709,8 @@ impl<C: Cpu> Epoch<C> {
     }
     #[cfg(test)]
     fn publish_return(&self, mut job: Box<Job<C>>, action: Return) {
+        // Synthetic queue tests bypass the worker dispatch.
+        job.arm_page();
         let mut exits = ExitRequests::default();
         let claim = self.prepare_return(&mut job, action);
         drop(self.return_task(job, action, claim, &mut exits, &mut None));
@@ -2731,11 +2787,6 @@ impl<C: Cpu> Epoch<C> {
                         }
                     }
                 }
-                WaitState::prepare_page(
-                    &mut job.waiting,
-                    job.work.syscalls.as_ref().and_then(|s| s.io_wake.as_ref()),
-                    action == Return::Wait,
-                );
             }
             Return::Io => job.stats.io_waits += 1,
             Return::Gpu => job.stats.gpu.waits += 1,
@@ -4372,7 +4423,7 @@ mod tests {
             panic!("flock wait");
         };
         let signal = Arc::downgrade(&pending.signal);
-        let request = pending.flock.as_ref().unwrap().clone();
+        let request = pending.flock_request().unwrap().clone();
         running.io = crate::run_queue::Io::Armed(pending);
         epoch.park_io(running);
         epoch.stop();

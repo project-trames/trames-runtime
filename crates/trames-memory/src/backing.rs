@@ -183,6 +183,13 @@ pub trait WriteDomain {
     fn changed_range(&self, bytes: core::ops::Range<u64>);
 }
 
+/// An accepted file write can outlive the last writable mapping. The
+/// publication owner only needs the original page and its change domain.
+/// It cannot grant access, reopen a file or extend the VMA's write lease.
+pub trait FilePublication: Send + Sync {
+    fn dirty(&self, batch: &mut JoinedWrites);
+}
+
 #[derive(Default)]
 pub struct JoinedWrites(Option<(Arc<dyn WriteDomain>, core::ops::Range<u64>)>);
 impl JoinedWrites {
@@ -410,6 +417,11 @@ pub trait PageBacking: Send + Sync {
     /// Called only for a provider that returned shared_page().
     fn publish_write(&self, _offset: usize, _len: usize) -> Result<(), MemoryError> {
         Err(MemoryError::BackingIo(95))
+    }
+    /// Sparse file grants may separate infallible whole-page notifications
+    /// from the VMA. Other providers retain their exact range/error contract.
+    fn file_publication(&self) -> Option<alloc::sync::Weak<dyn FilePublication>> {
+        None
     }
     /// Default providers retain the original ordering and error contract.
     fn publish_joined_write(

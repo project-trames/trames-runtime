@@ -1290,7 +1290,7 @@ fn filtered_unix_rights_resume_on_one_worker_after_owner_fd_reuse_without_rechec
     assert!(p
         .byte_wait
         .as_ref()
-        .and_then(|w| w.retained_byte.as_ref())
+        .and_then(|w| w.retained_byte())
         .or(p.held_io.byte.as_ref())
         .is_some_and(|f| f.local_message_entry().is_some()));
     Kernel::queue_one(1, &mut p, 19, 0);
@@ -2056,7 +2056,7 @@ fn local_message_resume_uses_the_worker_accepted_ofd_after_membership_reuse() {
         )
         .unwrap()
     {
-        trames_linux::IoAttempt::Blocked(mut wait) => wait.retained_byte.take().unwrap(),
+        trames_linux::IoAttempt::Blocked(mut wait) => wait.take_retained_byte(),
         _ => panic!("expected original message wait"),
     };
     let identity = file.ofd_identity();
@@ -2530,7 +2530,7 @@ fn unix_packet_bytes_messages_and_capacity_waits_run_on_workers_with_one_entry_d
                         let limit = k.instructions + 100_000;
                         assert!(k
                         .parallel_round(&mut trames_linux::CapturedOutput::default(), limit)
-                        .unwrap(), "send={send} filtered={filtered} slots={slots} syscalls={} services={} states={:?}", k.syscalls, k.service_requests, k.processes.iter().map(|(id,p)| (id, match p.state { State::Blocked(n,_) => n, State::Waiting(crate::run_queue::WaitState::Futex{..}) => 98, State::Ready=>0, _=>999 }, p.cpu.x(0), p.cpu.x(8), p.byte_wait.as_ref().map(|w| (w.signal.ready(),w.retained_byte.as_ref().and_then(|f|f.local_message_entry()).map(|e|e.0))), p.linux.vfs.readable_bytes(rx), p.held_io.byte.as_ref().map(|f| f.local_message_entry()))).collect::<Vec<_>>());
+                        .unwrap(), "send={send} filtered={filtered} slots={slots} syscalls={} services={} states={:?}", k.syscalls, k.service_requests, k.processes.iter().map(|(id,p)| (id, match p.state { State::Blocked(n,_) => n, State::Waiting(crate::run_queue::WaitState::Futex{..}) => 98, State::Ready=>0, _=>999 }, p.cpu.x(0), p.cpu.x(8), p.byte_wait.as_ref().map(|w| (w.signal.ready(),w.retained_byte().and_then(|f|f.local_message_entry()).map(|e|e.0))), p.linux.vfs.readable_bytes(rx), p.held_io.byte.as_ref().map(|f| f.local_message_entry()))).collect::<Vec<_>>());
                         assert!(Instant::now()<until,"send={send} filtered={filtered} slots={slots}: datagram wait did not progress");
                     }
                     assert_eq!(

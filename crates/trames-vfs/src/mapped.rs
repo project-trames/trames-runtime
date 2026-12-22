@@ -1215,20 +1215,37 @@ pub(super) fn executable_page(
     )?))
 }
 struct FileMapping {
+    // Release the page before the lease in the ordinary (unpublished) case.
+    // Pending writes retain only this page, never the OFD or write admission.
+    cached: Arc<CachedPage>,
     // The VMA pins its original OFD even after private COW. Page bytes alone
     // cannot preserve flock, close notification or owner-control lifetime.
     open: MappingOpen,
     // Retain the original mount identity/flags, not an owner topology projection.
     mount: Option<MappingMount>,
-    node: NodeRef,
-    page: Arc<FilePage>,
-    state: Arc<MappingState>,
-    offset: u64,
     writable: bool,
     writer: Option<MappingWriter>,
     executable: bool,
 }
-impl FileMapping {
+struct CachedPage {
+    node: NodeRef,
+    page: Arc<FilePage>,
+    state: Arc<MappingState>,
+    offset: u64,
+}
+impl core::ops::Deref for FileMapping {
+    type Target = CachedPage;
+    fn deref(&self) -> &Self::Target {
+        &self.cached
+    }
+}
+impl trames_memory::FilePublication for CachedPage {
+    fn dirty(&self, batch: &mut trames_memory::JoinedWrites) {
+        self.changed_page();
+        batch.append(self.state.clone(), self.file_range());
+    }
+}
+impl CachedPage {
     fn with_bytes<T>(
         &self,
         f: impl FnOnce(&PageStorage) -> T,
@@ -1265,6 +1282,8 @@ impl FileMapping {
         }
         self.page.changed();
     }
+}
+impl FileMapping {
     #[cfg(test)]
     fn create(
         open: OpenHandle,
@@ -1330,10 +1349,12 @@ impl FileMapping {
         Ok(Arc::new(Self {
             open,
             mount,
-            node,
-            page,
-            state,
-            offset,
+            cached: Arc::new(CachedPage {
+                node,
+                page,
+                state,
+                offset,
+            }),
             writable,
             writer,
             executable,
@@ -1500,6 +1521,14 @@ impl PageBacking for FileMapping {
     fn page_source(&self) -> Option<Arc<dyn trames_memory::PageSource>> {
         Some(self.page.clone() as Arc<dyn trames_memory::PageSource>)
     }
+    fn file_publication(&self) -> Option<alloc::sync::Weak<dyn trames_memory::FilePublication>> {
+        if self.writable {
+            Some(Arc::downgrade(&self.cached)
+                as alloc::sync::Weak<dyn trames_memory::FilePublication>)
+        } else {
+            None
+        }
+    }
     fn publish_joined_write(
         &self,
         _: usize,
@@ -1509,8 +1538,7 @@ impl PageBacking for FileMapping {
         if !self.writable {
             return Err(MemoryError::BackingIo(13));
         }
-        self.changed_page();
-        batch.append(self.state.clone(), self.file_range());
+        trames_memory::FilePublication::dirty(&*self.cached, batch);
         Ok(())
     }
     fn publish_write(&self, _: usize, _: usize) -> core::result::Result<(), MemoryError> {
@@ -1623,7 +1651,7 @@ impl PageBacking for FileMapping {
         resource_io::memory_result(scope.finish(), page).map(|page| page as Arc<dyn PageBacking>)
     }
 }
-impl Drop for FileMapping {
+impl Drop for CachedPage {
     fn drop(&mut self) {
         // Closing the descriptor/unlinking the path never invalidates this inode.
         if let Content::File(FileData::Mapped(data)) = &self.node.borrow().content {
@@ -1633,8 +1661,6 @@ impl Drop for FileMapping {
                 pages.remove(&self.offset);
             }
         }
-        // Release only after the existing writeback/cleanup attempt.
-        drop(self.writer.take());
     }
 }
 pub(crate) struct UringPages {
@@ -3274,6 +3300,82 @@ mod tests {
             assert!(data.pages.borrow().is_empty());
         };
     }
+    #[test]
+    fn retiring_sparse_file_writes_do_not_extend_memfd_write_admission() {
+        use trames_memory::{
+            AnonymousEdit, CpuMemory, ExecutionState, HardwareWrites, MappingProgress,
+            MappingWithdrawal,
+        };
+        struct Backend(std::sync::Mutex<HardwareWrites>);
+        impl ExecutionState for Backend {
+            fn invalidate_instructions(&self) {}
+            fn concurrent_mappings(&self) -> bool {
+                true
+            }
+            fn invalidate_mappings(
+                &self,
+                ranges: &[Range<u64>],
+            ) -> core::result::Result<MappingWithdrawal, MemoryError> {
+                let mut writes = self.0.lock().unwrap();
+                for range in ranges {
+                    writes.withdraw_conservative(range.clone())?;
+                }
+                Ok(MappingWithdrawal {
+                    generation: 1,
+                    wait: None,
+                })
+            }
+            fn complete_mapping_edit(&self, _: u64) -> core::result::Result<(), MemoryError> {
+                Ok(())
+            }
+        }
+
+        let mut v = Vfs::default();
+        let fd = v.memfd_create(b"dirty-after-unmap", 2).unwrap();
+        v.truncate_fd(fd, PAGE_SIZE).unwrap();
+        let mut mm = Memory::unprojected(1 << 26);
+        let backend = mm
+            .get_or_init_execution_state(|| Ok(Arc::new(Backend(Default::default()))))
+            .unwrap();
+        let aliases = [0x1000, 0x5000];
+        for va in aliases {
+            let file = v
+                .mapping_file(fd)
+                .unwrap()
+                .source_for_memory(0, PAGE_SIZE, true, true, &mm)
+                .unwrap();
+            mm.map_linear(va, PAGE_SIZE, file, true, Permissions::RW, false)
+                .unwrap();
+        }
+        let mut task = mm.task_memory().unwrap();
+        for (i, va) in aliases.into_iter().enumerate() {
+            task.write_array(va + i as u64, [65 + i as u8]).unwrap();
+            let grant = task.mm().hosted_root().hardware_write_frame(va).unwrap();
+            backend.0.lock().unwrap().replace(va, Some(grant));
+        }
+        for va in aliases {
+            assert_eq!(v.seals(fd, Some(8)), Err(Errno(16)));
+            assert!(matches!(
+                mm.edit_anonymous_live(va, PAGE_SIZE, AnonymousEdit::Unmap),
+                Some(Ok(MappingProgress::Committed {
+                    completion: None,
+                    ..
+                }))
+            ));
+        }
+        // There is still a live CPU, and both aliases have pending writes.
+        // Neither notification grants permission to write another byte.
+        assert_eq!(v.seals(fd, Some(8)), Ok(0));
+        assert_eq!(v.pread(fd, 2, 0).unwrap(), b"AB");
+        assert!(matches!(
+            v.mapping_pages(fd, 0, PAGE_SIZE, true, true),
+            Err(Errno(1))
+        ));
+        drop(task);
+        mm.publish_joined().unwrap();
+        assert_eq!(v.pread(fd, 2, 0).unwrap(), b"AB");
+    }
+
     #[test]
     fn hardware_memfd_versions_reach_late_executable_peers_and_reject_reused_slots() {
         use trames_memory::{CpuMemory, HardwareWrites};

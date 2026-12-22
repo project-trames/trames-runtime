@@ -389,7 +389,7 @@ impl<C: Cpu> Birth<C> {
             plan.share_fs,
             plan.share_sighand,
             Arc::new(slot.into_presence()),
-        );
+        )?;
         if plan.share_sem_undo {
             child.linux.vfs.share_sem_undo_from(&p.linux.vfs);
         }
@@ -872,14 +872,21 @@ impl<C: Cpu> Birth<C> {
         let slot = self.reserve_task(&root.linux.vfs)?;
         let id = self.ids.allocate().ok_or(Errno(11))?;
         let parent = root.signals.io.lifecycle().clone();
-        let mut child = root.child_state(
-            Memory::default(),
-            false,
-            false,
-            false,
-            Arc::new(slot.into_presence()),
-            |_| crate::registers::Registers::AwaitingImage(self.launch_options),
-        );
+        // A host spawn starts with fresh signal state and inherits only
+        // the admitted CPU mask, not the parent's signal dispositions.
+        let signals = Signals {
+            presence: Arc::new(slot.into_presence()),
+            io_directory: root.signals.io_directory.clone(),
+            ..Signals::default()
+        }
+        .prepare_task()?;
+        signals
+            .io
+            .scheduling
+            .set_affinity(root.signals.io.scheduling.affinity());
+        let mut child = root.child_state(Memory::default(), false, false, false, signals, |_| {
+            crate::registers::Registers::AwaitingImage(self.launch_options)
+        });
         child
             .memory
             .inherit_total_limit(&root.memory)
@@ -893,15 +900,6 @@ impl<C: Cpu> Birth<C> {
         child.tgid = id;
         child.set_session(id);
         child.set_group(id);
-        // Reset signal dispositions for a host launch without replacing the
-        // affinity inherited at fork with Scheduling's unbounded default.
-        let affinity = child.signals.io.scheduling.affinity();
-        child.signals = Signals {
-            presence: child.signals.presence.clone(),
-            io_directory: root.signals.io_directory.clone(),
-            ..Signals::default()
-        };
-        child.signals.io.scheduling.set_affinity(affinity);
         child.linux.vfs.set_controlling_terminal(None)?;
         let terminal = child
             .linux

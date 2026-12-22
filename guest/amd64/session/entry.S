@@ -111,8 +111,8 @@ initial_fp:
     call start_session
     ud2
 
-// Always return to the original Rust caller before a scheduling decision.
-// RSP0 points to a 16-byte aligned set of four arguments followed by the
+// Reload RSP0 from this task's kernel stack on every user entry, including
+// after migration. It points to four 16-byte aligned arguments followed by the
 // callee-saved kernel registers. No kernel pointer is held in user state.
 .global enter_user
 enter_user:

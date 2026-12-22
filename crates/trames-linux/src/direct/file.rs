@@ -447,7 +447,7 @@ pub(super) enum PreparedAction {
         work: trames_vfs::FileWork,
         output: FileOutput,
     },
-    Host {
+    Work {
         work: trames_vfs::FileWork,
         output: FileOutput,
     },
@@ -548,7 +548,7 @@ impl DirectSyscalls {
                     *self.file_prepared.borrow_mut() = Some(PreparedFileCall {
                         number: 57,
                         args,
-                        action: PreparedAction::Host {
+                        action: PreparedAction::Work {
                             work,
                             output: FileOutput::None,
                         },
@@ -660,14 +660,11 @@ impl DirectSyscalls {
             process_vm: None,
             binder: None,
             aio: None,
-            message: None,
+            operand: None,
             number,
             args,
             deadline: None,
             signal: IoSignal::new(pid, target.clone()),
-            flock: None,
-            record: None,
-            retained_byte: None,
             retained_socket: None,
             native_tcp: None,
             resource_deadline: None,
@@ -718,7 +715,7 @@ impl DirectSyscalls {
         memory: &mut impl CpuMemory,
     ) -> Option<Result<u64, Errno>> {
         let action = if work.host_work() {
-            PreparedAction::Host { work, output }
+            PreparedAction::Work { work, output }
         } else {
             match work.run() {
                 trames_vfs::FileOutcome::Complete(reply)
@@ -733,7 +730,7 @@ impl DirectSyscalls {
                 trames_vfs::FileOutcome::Complete(reply) => PreparedAction::Reply { reply, output },
                 trames_vfs::FileOutcome::Layout(work) => PreparedAction::Layout { work, output },
                 trames_vfs::FileOutcome::Owner(work) => PreparedAction::Owner { work, output },
-                trames_vfs::FileOutcome::Waiting(work) => PreparedAction::Host { work, output },
+                trames_vfs::FileOutcome::Waiting(work) => PreparedAction::Work { work, output },
             }
         };
         *self.file_prepared.borrow_mut() = Some(PreparedFileCall {
@@ -768,7 +765,7 @@ impl DirectSyscalls {
             );
         }
         let action = if target.host_work(&command) {
-            PreparedAction::Host {
+            PreparedAction::Work {
                 work: trames_vfs::FileWork::new(paths, target, command),
                 output,
             }
@@ -782,7 +779,7 @@ impl DirectSyscalls {
                 trames_vfs::FileOutcome::Complete(reply) => PreparedAction::Reply { reply, output },
                 trames_vfs::FileOutcome::Layout(work) => PreparedAction::Layout { work, output },
                 trames_vfs::FileOutcome::Owner(work) => PreparedAction::Owner { work, output },
-                trames_vfs::FileOutcome::Waiting(work) => PreparedAction::Host { work, output },
+                trames_vfs::FileOutcome::Waiting(work) => PreparedAction::Work { work, output },
             }
         };
         *self.file_prepared.borrow_mut() = Some(PreparedFileCall {
@@ -1006,7 +1003,7 @@ impl DirectSyscalls {
             PreparedAction::Owner { work, output } => {
                 IoAttempt::FileCheckpoint(FileCheckpoint::new(FileBoundary::Owner { work, output }))
             }
-            PreparedAction::Host { work, output } => {
+            PreparedAction::Work { work, output } => {
                 self.submit_file_work(work, output, number, args, memory, pid, target)
             }
         })
@@ -1022,9 +1019,23 @@ impl DirectSyscalls {
         pid: u32,
         target: &Weak<dyn IoWake>,
     ) -> IoAttempt {
-        // Ready local work completes on this existing guest worker. Allocate
-        // notification state only when its actual outcome needs a boundary.
-        let work = if !work.waiting() && !work.host_work() {
+        // Run synchronous work on the current task. A wait is already an
+        // accepted operation. Only a real executor publishes a FileResult.
+        let work = if work.waiting() {
+            work
+        } else if work.host_work() {
+            let Some(executor) = &self.file_executor else {
+                return IoAttempt::FileCheckpoint(FileCheckpoint::new(FileBoundary::Layout {
+                    work,
+                    output,
+                }));
+            };
+            let pending = FilePending::new(Arc::default(), output, work.target().cloned());
+            let signal = IoSignal::new(pid, target.clone());
+            let subscriptions = vec![pending.result.subscribe(&signal)];
+            executor.submit_file(work, pending.result.clone());
+            return self.resume_file(pending, number, args, signal, subscriptions, memory, target);
+        } else {
             match work.run() {
                 trames_vfs::FileOutcome::Complete(reply) => {
                     if let Some(open) = self.fifo_reply(number, &reply) {
@@ -1055,35 +1066,11 @@ impl DirectSyscalls {
                 }
                 trames_vfs::FileOutcome::Waiting(work) => work,
             }
-        } else {
-            work
         };
-        let result = Arc::new(FileResult::default());
-        let original = work.target().cloned();
         let signal = IoSignal::new(pid, target.clone());
-        let subscriptions = vec![result.subscribe(&signal)];
-        if work.waiting() {
-            result.complete(trames_vfs::FileOutcome::Waiting(work));
-        } else if work.host_work() {
-            let Some(executor) = &self.file_executor else {
-                return IoAttempt::FileCheckpoint(FileCheckpoint::new(FileBoundary::Layout {
-                    work,
-                    output,
-                }));
-            };
-            executor.submit_file(work, result.clone());
-        } else {
-            result.complete(work.run());
-        }
-        self.resume_file(
-            FilePending::new(result, output, original),
-            number,
-            args,
-            signal,
-            subscriptions,
-            memory,
-            target,
-        )
+        // The work itself owns its OFD until completion or cancellation.
+        let pending = FilePending::new(Arc::default(), output, None);
+        self.park_file(pending, work, number, args, signal, target)
     }
     #[allow(clippy::too_many_arguments)] // Caller-owned VFS/Memory, no retained references cross host work.
     pub fn start_owned_file(
@@ -1507,12 +1494,12 @@ impl DirectSyscalls {
             .waiting
             .as_ref()
             .and_then(|w| w.lock().unwrap().take());
-        if let Some(work) = waiting {
+        let outcome = if let Some(work) = waiting {
             if !work.ready() {
-                return self.park_file(pending, work, number, args, signal, memory, target);
+                return self.park_file(pending, work, number, args, signal, target);
             }
-            pending.result.begin();
             if work.host_work() {
+                pending.result.begin();
                 let Some(executor) = &self.file_executor else {
                     return IoAttempt::FileCheckpoint(FileCheckpoint::new(FileBoundary::Layout {
                         work,
@@ -1520,13 +1507,16 @@ impl DirectSyscalls {
                     }));
                 };
                 executor.submit_file(work, pending.result.clone());
+                pending.result.take()
             } else {
-                pending.result.complete(work.run());
+                Some(work.run())
             }
-        }
-        match pending.result.take() {
+        } else {
+            pending.result.take()
+        };
+        match outcome {
             Some(trames_vfs::FileOutcome::Waiting(work)) => {
-                self.park_file(pending, work, number, args, signal, memory, target)
+                self.park_file(pending, work, number, args, signal, target)
             }
             Some(trames_vfs::FileOutcome::Complete(reply)) => {
                 if let Some(open) = self.fifo_reply(number, &reply) {
@@ -1917,14 +1907,11 @@ impl DirectSyscalls {
             process_vm: None,
             binder: None,
             aio: None,
-            message: None,
+            operand: None,
             number,
             args,
             deadline: None,
             signal,
-            flock: None,
-            record: None,
-            retained_byte: None,
             retained_socket: None,
             native_tcp: None,
             resource_deadline: None,
@@ -1942,7 +1929,6 @@ impl DirectSyscalls {
             target: target.clone(),
         })
     }
-    #[allow(clippy::too_many_arguments)]
     fn park_file(
         &self,
         mut pending: FilePending,
@@ -1950,17 +1936,16 @@ impl DirectSyscalls {
         number: u32,
         args: [u64; 6],
         signal: Arc<IoSignal>,
-        memory: &mut impl CpuMemory,
         target: &Weak<dyn IoWake>,
     ) -> IoAttempt {
-        let _ = memory;
         signal.reset();
         let wait = match work.wait_sources(&signal) {
             Ok(wait) => wait,
             Err(error) => return IoAttempt::HostError(error),
         };
-        let mut subscriptions = vec![pending.result.subscribe(&signal)];
-        subscriptions.extend(wait.subscriptions);
+        // Cancellation can race registration, independently of the provider.
+        let mut subscriptions = wait.subscriptions;
+        subscriptions.push(pending.result.subscribe(&signal));
         #[cfg(not(target_os = "none"))]
         let native = {
             let mut native = Vec::new();
@@ -1977,7 +1962,7 @@ impl DirectSyscalls {
             }
             native
         };
-        if work.ready() {
+        if work.ready() || pending.result.cancelled() {
             signal.notify();
         }
         pending.result.begin();
@@ -1990,14 +1975,11 @@ impl DirectSyscalls {
             process_vm: None,
             binder: None,
             aio: None,
-            message: None,
+            operand: None,
             number,
             args,
             deadline: None,
             signal,
-            flock: None,
-            record: None,
-            retained_byte: None,
             retained_socket: None,
             native_tcp: None,
             resource_deadline: wait.deadline,

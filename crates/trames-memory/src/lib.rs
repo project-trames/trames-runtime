@@ -151,9 +151,9 @@ mod writeback;
 use alloc::{collections::BTreeMap, collections::BTreeSet, sync::Arc};
 use backing::Backed;
 pub use backing::{
-    backing_changed, backing_invalidated, external_memory_changed, JoinedWrites, MappingRemap,
-    PageBacking, PageSource, SyncCompletion, SyncExecutor, SyncRange, SyncResource, WriteDomain,
-    WriteTracking,
+    backing_changed, backing_invalidated, external_memory_changed, FilePublication, JoinedWrites,
+    MappingRemap, PageBacking, PageSource, SyncCompletion, SyncExecutor, SyncRange, SyncResource,
+    WriteDomain, WriteTracking,
 };
 use core::{cell::Cell, fmt, sync::atomic::AtomicU64, sync::atomic::Ordering};
 pub use cpu_memory::{

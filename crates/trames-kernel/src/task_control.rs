@@ -206,6 +206,7 @@ impl Group {
             let cleanup = state.group.finish_exit(pid, task)?;
             (state.acknowledge(), cleanup)
         };
+        task.kernel_stack.retire();
         complete(cleanup.release);
         if let Some(notice) = notice {
             notice.publish();

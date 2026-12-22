@@ -229,7 +229,7 @@ impl Vfs {
     }
     pub(super) fn stat_resolved(&self, entry: ResolvedEntry) -> Result<([u8; 128], StatMount)> {
         self.stat_fields(entry)
-            .and_then(|(stat, mount)| stat.resolve().map(|bytes| (bytes, mount)))
+            .and_then(|(stat, mount)| stat.mapped(&self.credentials).publish(self, mount))
     }
     fn stat_fields(&self, (p, magic): ResolvedEntry) -> Result<(Attributes, StatMount)> {
         match magic {

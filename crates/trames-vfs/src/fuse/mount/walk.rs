@@ -178,9 +178,9 @@ impl Metadata {
                 self.resolved = Some(Box::new(directory));
                 Ok(FileValue::Count(0))
             }
-            PathOperation::Stat => v.stat_resolved(entry).map(|(stat, mount)| {
-                FileValue::FuseStat(v.credentials.user_namespace.stat(stat), mount)
-            }),
+            PathOperation::Stat => v
+                .stat_resolved(entry)
+                .map(|(stat, mount)| FileValue::FuseStat(stat, mount)),
             PathOperation::Statfs => v
                 .statfs_resolved(entry)
                 .map(|stat| FileValue::Bytes(stat.to_vec())),

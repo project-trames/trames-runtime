@@ -642,57 +642,60 @@ impl<C: Cpu> Lifecycle<C> {
                 crate::structural::Call::from_cpu(&*job.work.cpu),
                 Some(crate::structural::Call::Clone | crate::structural::Call::Clone3)
             ));
-            let execution = ExecutionTime::begin(p, slot);
-            p.linux.vfs.sync_task_namespaces();
-            p.linux.vfs.set_process_context(job.work.pid);
-            p.linux.vfs.set_lock_owner(p.tgid);
-            job.work.cpu.transfer_to(&mut p.cpu);
-            p.state = State::Ready;
-            let control = p.signals.io.lifecycle().enter(&p.signals.io, job.work.pid);
-            // The accepted BPF result already allowed this exact entry. Never
-            // reevaluate it or replay a policy action during the custody handoff.
-            job.entry.decision.take();
-            p.signals.finish_io();
-            match self.birth.clone_entry(
-                job.work.pid,
-                p,
-                crate::profile::number(&*p.cpu),
-                args(&*p.cpu),
-            ) {
-                Ok(child) => {
-                    let id = child.id;
-                    let value = child.value;
-                    let child: tasks::Handle<C> = child.process.into();
-                    let permit = child.try_admit().expect("unpublished child");
-                    self.tasks.publish(id, child);
-                    child_custody.push(permit);
-                    created.push((id, job.stats.worker));
-                    if let Some(value) = value {
-                        p.cpu.set_syscall_result(value);
+            let current = p.signals.io.clone();
+            current.kernel_stack.run(|| {
+                let execution = ExecutionTime::begin(p, slot);
+                p.linux.vfs.sync_task_namespaces();
+                p.linux.vfs.set_process_context(job.work.pid);
+                p.linux.vfs.set_lock_owner(p.tgid);
+                job.work.cpu.transfer_to(&mut p.cpu);
+                p.state = State::Ready;
+                let control = p.signals.io.lifecycle().enter(&p.signals.io, job.work.pid);
+                // The accepted BPF result already allowed this exact entry. Never
+                // reevaluate it or replay a policy action during the custody handoff.
+                job.entry.decision.take();
+                p.signals.finish_io();
+                match self.birth.clone_entry(
+                    job.work.pid,
+                    p,
+                    crate::profile::number(&*p.cpu),
+                    args(&*p.cpu),
+                ) {
+                    Ok(child) => {
+                        let id = child.id;
+                        let value = child.value;
+                        let child: tasks::Handle<C> = child.process.into();
+                        let permit = child.try_admit().expect("unpublished child");
+                        self.tasks.publish(id, child);
+                        child_custody.push(permit);
+                        created.push((id, job.stats.worker));
+                        if let Some(value) = value {
+                            p.cpu.set_syscall_result(value);
+                        }
                     }
+                    Err(error) => p.cpu.set_syscall_result(super::error(error)),
                 }
-                Err(error) => p.cpu.set_syscall_result(super::error(error)),
-            }
-            if !matches!(
-                p.state,
-                State::Waiting(crate::run_queue::WaitState::Completion(_))
-            ) {
-                job.work.trace.record(p.cpu.syscall_result());
-            }
-            p.bind_parent_wait(job);
-            p.signals.begin_io();
-            p.signals
-                .io
-                .proc_view
-                .waiting(job.waiting.is_some() || !matches!(p.state, State::Ready));
-            p.memory.memory_report();
-            p.cpu.transfer_to(&mut job.work.cpu);
-            control.finish(job.stop_hold());
-            if let Some(cgroup) = p.signals.io.cgroup() {
-                cgroup.acknowledge();
-            }
-            job.stats.syscalls += 1;
-            execution.syscall(job, report);
+                if !matches!(
+                    p.state,
+                    State::Waiting(crate::run_queue::WaitState::Completion(_))
+                ) {
+                    job.work.trace.record(p.cpu.syscall_result());
+                }
+                p.bind_parent_wait(job);
+                p.signals.begin_io();
+                p.signals
+                    .io
+                    .proc_view
+                    .waiting(job.waiting.is_some() || !matches!(p.state, State::Ready));
+                p.memory.memory_report();
+                p.cpu.transfer_to(&mut job.work.cpu);
+                control.finish(job.stop_hold());
+                if let Some(cgroup) = p.signals.io.cgroup() {
+                    cgroup.acknowledge();
+                }
+                job.stats.syscalls += 1;
+                execution.syscall(job, report);
+            });
         }
         drop(policy_permits);
         let began = Instant::now();

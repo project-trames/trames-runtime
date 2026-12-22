@@ -151,30 +151,37 @@ impl Arena {
         }
     }
     pub(super) fn scatter(&self, bytes: usize, align: usize) -> Option<usize> {
+        self.map_run(bytes, align, 0)
+    }
+    fn map_run(&self, bytes: usize, align: usize, guard: usize) -> Option<usize> {
         let base = first();
-        if base == 0 || bytes > DIRS - base {
+        let extent = bytes.checked_add(guard * 2)?;
+        if base == 0 || extent > DIRS - base {
             return None;
         }
         let (capacity, reserved) = self.usage();
-        if bytes > capacity - reserved {
+        if bytes > capacity.saturating_sub(reserved) {
             return None;
         }
         let safe = arch::reusable();
-        let limit = DIRS - bytes + PAGE;
+        let limit = DIRS - extent + PAGE;
         let hint = NEXT.load(Relaxed).max(base).min(limit);
         let align = align.max(PAGE);
         // On wrap or metadata exhaustion inspect the entire window,
         // including holes skipped by another CPU's tentative cursor.
-        let start = self
-            .reserve(hint, limit, bytes, align, safe, true)
-            .or_else(|| self.reserve(base, limit, bytes, align, safe, false))?;
+        // A stack owns the two outer leaves for its full lifetime. They
+        // remain HELD (nonpresent) and consume no physical frame.
+        let claimed = self
+            .reserve(hint, limit, extent, align, safe, true)
+            .or_else(|| self.reserve(base, limit, extent, align, safe, false))?;
+        let start = claimed + guard;
         let end = start + bytes;
         // Prepare the whole run before making even one translation valid.
         // Failed attempts can therefore roll back without a shootdown.
         for va in (start..end).step_by(PAGE) {
             let Some(frame) = self.frame() else {
-                self.rollback(start, end);
-                NEXT.fetch_min(start, Relaxed);
+                self.rollback(claimed, claimed + extent);
+                NEXT.fetch_min(claimed, Relaxed);
                 return None;
             };
             self.leaf(va, false)
@@ -203,6 +210,42 @@ impl Arena {
         NEXT.fetch_min(start, Relaxed);
         UNMAPPED.fetch_add(bytes / PAGE, Relaxed);
     }
+}
+
+#[unsafe(no_mangle)]
+pub fn trames_kernel_stack_allocate(bytes: usize) -> usize {
+    let arena = &super::HEAP;
+    arena.prepare();
+    let Some(base) = arena.map_run(bytes, PAGE, PAGE) else {
+        return 0;
+    };
+    #[cfg(session_scatter_probe)]
+    {
+        for va in [base - PAGE, base + bytes] {
+            assert_eq!(arena.leaf(va, false).unwrap().load(Acquire), HELD);
+            assert!(backing(va).is_none());
+        }
+        for va in (base..base + bytes).step_by(PAGE) {
+            assert!(backing(va).is_some());
+        }
+        super::scatter_probe::prepare_stack(base, bytes);
+    }
+    arena.adjust(bytes as isize);
+    base
+}
+
+#[unsafe(no_mangle)]
+pub fn trames_kernel_stack_release(base: usize, bytes: usize) {
+    let arena = &super::HEAP;
+    #[cfg(session_scatter_probe)]
+    super::scatter_probe::measure_stack(base, bytes);
+    arena.unmap(base, bytes);
+    // Neither guard had a valid translation. The interior remains retired
+    // until every CPU has crossed the existing supervisor TLB epoch.
+    arena.rollback(base - PAGE, base);
+    arena.rollback(base + bytes, base + bytes + PAGE);
+    NEXT.fetch_min(base - PAGE, Relaxed);
+    arena.adjust(-(bytes as isize));
 }
 
 pub(super) fn backing(addr: usize) -> Option<usize> {

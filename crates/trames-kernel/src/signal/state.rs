@@ -22,6 +22,13 @@ pub struct Signals {
     pub alt_stack: AltStack,
 }
 impl Signals {
+    /// Only Linux threads with an execution context need a kernel stack.
+    /// Admit it before publishing the thread, even if its first turn is cold.
+    pub fn prepare_task(self) -> Result<Self, Errno> {
+        self.io.kernel_stack.prepare().ok_or(Errno(12))?;
+        Ok(self)
+    }
+
     /// A fork starts with empty queues. CLONE_SIGHAND shares dispositions;
     /// CLONE_THREAD additionally adopts the existing process pending queue.
     pub fn fork(&self, shared_actions: bool) -> Self {

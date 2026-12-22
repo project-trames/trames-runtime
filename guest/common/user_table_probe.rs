@@ -40,7 +40,8 @@ fn map(pin: &Arc<Pin>, va: u64, owner: &Arc<dyn HardwareStorage>) {
 fn clear(pin: &Arc<Pin>, ranges: &[Range<u64>]) -> Vec<Retired> {
     let root = Table::root(pin);
     let mut changed = false;
-    root.clear(0, ranges, &mut changed);
+    // The probe installs only read-only leaves, without any write grants.
+    root.clear(0, ranges, &mut changed, None);
     assert!(changed);
     pin.revoke();
     let mut held = Vec::new();

@@ -277,8 +277,8 @@ enter_el0:
     ldr x30, [x30,#240]
     eret
 
-// Spill only LR to free a scratch register. The saved stack belongs to
-// this vCPU and contains the exclusive state pointer until this call returns.
+// EL1 retains the current task stack. The exclusive state pointer is live
+// only through this user entry, before a scheduler handoff can occur.
 irq_entry:
     str x30, [sp,#112]
     mov x30, #-1

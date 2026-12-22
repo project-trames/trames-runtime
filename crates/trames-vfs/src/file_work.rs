@@ -1588,164 +1588,182 @@ impl FileWork {
             .retain_output(scope.finish())
     }
     fn run_inner(mut self, report: Option<&mut transfer_io::WriteReport>) -> FileOutcome {
-        if self
-            .resource_wait
-            .as_ref()
-            .is_some_and(|wait| !wait.ready())
-        {
-            return FileOutcome::Waiting(self);
-        }
-        // A ready receipt can own cold copy-up progress. Keep it through an
-        // intervening layout/owner handoff; a new wait replaces it only after
-        // the actual resource body has resumed. Ready receipts do not override
-        // other readiness or subscription sources above.
-        if let Some(next) = self.continuation.take() {
-            return match *next {
-                Continuation::Open(request) => self.run_resource_open(request),
-                #[cfg(any(target_os = "none", test))]
-                Continuation::Stat(stat, mount) => self.run_stat(stat, mount),
-            };
-        }
-        if self
-            .command
-            .transfer_io(transfer_io::Io::owner)
-            .unwrap_or(false)
-        {
-            return FileOutcome::Owner(self);
-        }
-        if self.sync_targets.is_none()
-            && self.fuse_stat.is_none()
-            && (matches!(self.command, FileCommand::SyncAll)
-                || matches!(self.command, FileCommand::SyncFilesystem)
-                    && self
-                        .target
-                        .as_ref()
-                        .is_some_and(|target| target.status_flags() & O_PATH == 0))
-        {
-            self = self.queued();
-        }
-        if !self.exclusive {
-            let layout = if let Some(metadata) = &self.fuse_stat {
-                if !metadata.ready() {
-                    return FileOutcome::Waiting(self);
-                }
-                metadata.layout()
-            } else {
-                self.target
-                    .as_ref()
-                    .and_then(|target| match &target.0.open.control {
-                        Some(events::SharedControl::FuseFile(file)) => file.mapped_layout(),
-                        _ => None,
-                    })
-            };
-            if let Some(layout) = layout {
-                self.fuse_layout = Some(layout);
-                return FileOutcome::Layout(self);
-            }
-        }
-        if let Some(result) = self.proc_memory_step() {
-            return match result {
-                Ok(None) => FileOutcome::Waiting(self),
-                result => FileOutcome::Complete(FileReply {
-                    resources: Default::default(),
-                    result: result.map(Option::unwrap),
-                    file_size_signal: false,
-                    scratch: None,
-                }),
-            };
-        }
-        if self.read.is_none()
-            && self.write.is_none()
-            && self.memory_control.is_none()
-            && self
-                .target
+        // A chain of ready FUSE replies or copy chunks is one operation.
+        // Re-enter its next phase without growing the task kernel stack.
+        loop {
+            if self
+                .resource_wait
                 .as_ref()
-                .is_some_and(|t| t.position_busy(&self.command))
-        {
-            return FileOutcome::Waiting(self);
-        }
-
-        if let Some(wait) = &self.linger {
-            return if wait.ready() {
-                FileOutcome::Complete(FileReply {
-                    resources: Default::default(),
-                    result: Ok(FileValue::Count(0)),
-                    file_size_signal: false,
-                    scratch: None,
-                })
-            } else {
-                FileOutcome::Waiting(self)
-            };
-        }
-        if self
-            .fuse_stat
-            .as_ref()
-            .is_some_and(|pending| pending.owner_work())
-        {
-            return FileOutcome::Owner(self);
-        }
-        if let Some(p) = &mut self.fuse_stat {
-            let value = p.take(&mut self.context.paths().view.borrow_mut());
-            if self.write.is_some() || self.sync.is_some() || self.mutation.is_some() {
-                return match value {
-                    Some(Ok(_)) => {
-                        self.fuse_stat = None;
-                        self.run_inner(report)
-                    }
-                    Some(Err(error)) if self.write.is_some() => self.fail_write(error, report),
-                    Some(Err(error)) => FileOutcome::Complete(Self::descriptor_result(
-                        Err(error),
-                        &mut self.command,
-                    )),
-                    None => FileOutcome::Waiting(self),
+                .is_some_and(|wait| !wait.ready())
+            {
+                return FileOutcome::Waiting(self);
+            }
+            // A ready receipt can own cold copy-up progress. Keep it through an
+            // intervening layout/owner handoff; a new wait replaces it only after
+            // the actual resource body has resumed. Ready receipts do not override
+            // other readiness or subscription sources above.
+            if let Some(next) = self.continuation.take() {
+                return match *next {
+                    Continuation::Open(request) => self.run_resource_open(request),
+                    #[cfg(any(target_os = "none", test))]
+                    Continuation::Stat(stat, mount) => self.run_stat(stat, mount),
                 };
             }
             if self
                 .command
-                .transfer_io(transfer_io::Io::pending)
+                .transfer_io(transfer_io::Io::owner)
                 .unwrap_or(false)
             {
-                let Some(value) = value else {
-                    return FileOutcome::Waiting(self);
-                };
-                self.command.complete_transfer_io(value);
-                self.fuse_stat = None;
-                // One copy can cross different mapped source/target inodes.
-                // Admission for a completed step cannot authorize the next one.
-                self.layout_exclusive = None;
-                self.fuse_layout = None;
-                self.exclusive = false;
-                return self.run_inner(report);
+                return FileOutcome::Owner(self);
             }
-            if matches!(&value, Some(Err(_))) {
-                let (opening, open, work) = {
-                    let view = self.context.paths().view.borrow();
-                    let query = view.query.as_ref().unwrap();
-                    if query.take_deferred() {
-                        query
-                            .prepared
-                            .with(|p| (p.opening.take(), p.open.take(), p.work.take()))
-                    } else {
-                        (None, None, None)
+            if self.sync_targets.is_none()
+                && self.fuse_stat.is_none()
+                && (matches!(self.command, FileCommand::SyncAll)
+                    || matches!(self.command, FileCommand::SyncFilesystem)
+                        && self
+                            .target
+                            .as_ref()
+                            .is_some_and(|target| target.status_flags() & O_PATH == 0))
+            {
+                self = self.queued();
+            }
+            if !self.exclusive {
+                let layout = if let Some(metadata) = &self.fuse_stat {
+                    if !metadata.ready() {
+                        return FileOutcome::Waiting(self);
                     }
+                    metadata.layout()
+                } else {
+                    self.target
+                        .as_ref()
+                        .and_then(|target| match &target.0.open.control {
+                            Some(events::SharedControl::FuseFile(file)) => file.mapped_layout(),
+                            _ => None,
+                        })
                 };
-                if let Some(next) = opening {
+                if let Some(layout) = layout {
+                    self.fuse_layout = Some(layout);
+                    return FileOutcome::Layout(self);
+                }
+            }
+            if let Some(result) = self.proc_memory_step() {
+                return match result {
+                    Ok(None) => FileOutcome::Waiting(self),
+                    result => FileOutcome::Complete(FileReply {
+                        resources: Default::default(),
+                        result: result.map(Option::unwrap),
+                        file_size_signal: false,
+                        scratch: None,
+                    }),
+                };
+            }
+            if self.read.is_none()
+                && self.write.is_none()
+                && self.memory_control.is_none()
+                && self
+                    .target
+                    .as_ref()
+                    .is_some_and(|t| t.position_busy(&self.command))
+            {
+                return FileOutcome::Waiting(self);
+            }
+
+            if let Some(wait) = &self.linger {
+                return if wait.ready() {
+                    FileOutcome::Complete(FileReply {
+                        resources: Default::default(),
+                        result: Ok(FileValue::Count(0)),
+                        file_size_signal: false,
+                        scratch: None,
+                    })
+                } else {
+                    FileOutcome::Waiting(self)
+                };
+            }
+            if self
+                .fuse_stat
+                .as_ref()
+                .is_some_and(|pending| pending.owner_work())
+            {
+                return FileOutcome::Owner(self);
+            }
+            if let Some(p) = &mut self.fuse_stat {
+                let value = p.take(&mut self.context.paths().view.borrow_mut());
+                if self.write.is_some() || self.sync.is_some() || self.mutation.is_some() {
+                    return match value {
+                        Some(Ok(_)) => {
+                            self.fuse_stat = None;
+                            continue;
+                        }
+                        Some(Err(error)) if self.write.is_some() => self.fail_write(error, report),
+                        Some(Err(error)) => FileOutcome::Complete(Self::descriptor_result(
+                            Err(error),
+                            &mut self.command,
+                        )),
+                        None => FileOutcome::Waiting(self),
+                    };
+                }
+                if self
+                    .command
+                    .transfer_io(transfer_io::Io::pending)
+                    .unwrap_or(false)
+                {
+                    let Some(value) = value else {
+                        return FileOutcome::Waiting(self);
+                    };
+                    self.command.complete_transfer_io(value);
                     self.fuse_stat = None;
-                    return FileOutcome::Waiting(self.attach_open(*next));
+                    // One copy can cross different mapped source/target inodes.
+                    // Admission for a completed step cannot authorize the next one.
+                    self.layout_exclusive = None;
+                    self.fuse_layout = None;
+                    self.exclusive = false;
+                    continue;
                 }
-                if let Some(work) = work {
-                    return work.run();
-                }
-                if let Some(open) = open {
-                    if let FileCommand::Truncate(length) = self.command {
-                        // A daemon symlink/magic link reached an ordinary file.
-                        // Keep its accepted inode, drop the unused reservation,
-                        // and enter the ordinary layout-aware truncate path.
+                if matches!(&value, Some(Err(_))) {
+                    let (opening, open, work) = {
+                        let view = self.context.paths().view.borrow();
+                        let query = view.query.as_ref().unwrap();
+                        if query.take_deferred() {
+                            query
+                                .prepared
+                                .with(|p| (p.opening.take(), p.open.take(), p.work.take()))
+                        } else {
+                            (None, None, None)
+                        }
+                    };
+                    if let Some(next) = opening {
+                        self.fuse_stat = None;
+                        return FileOutcome::Waiting(self.attach_open(*next));
+                    }
+                    if let Some(work) = work {
+                        return work.run();
+                    }
+                    if let Some(open) = open {
+                        if let FileCommand::Truncate(length) = self.command {
+                            // A daemon symlink/magic link reached an ordinary file.
+                            // Keep its accepted inode, drop the unused reservation,
+                            // and enter the ordinary layout-aware truncate path.
+                            let mut next = FileWork::new(
+                                self.context.paths(),
+                                open.target.clone(),
+                                FileCommand::Truncate(length),
+                            );
+                            if let Some(pending) = self.fuse_stat.take().filter(|p| p.retry_armed())
+                            {
+                                next.path_retry = Some(Box::new(PathRevalidation {
+                                    paths: self.context.into_paths(),
+                                    pending,
+                                }));
+                            }
+                            return next.run();
+                        }
                         let mut next = FileWork::new(
                             self.context.paths(),
                             open.target.clone(),
-                            FileCommand::Truncate(length),
+                            FileCommand::TruncateOpen,
                         );
+                        next.open = Some(Box::new(open));
                         if let Some(pending) = self.fuse_stat.take().filter(|p| p.retry_armed()) {
                             next.path_retry = Some(Box::new(PathRevalidation {
                                 paths: self.context.into_paths(),
@@ -1754,118 +1772,23 @@ impl FileWork {
                         }
                         return next.run();
                     }
-                    let mut next = FileWork::new(
-                        self.context.paths(),
-                        open.target.clone(),
-                        FileCommand::TruncateOpen,
-                    );
-                    next.open = Some(Box::new(open));
-                    if let Some(pending) = self.fuse_stat.take().filter(|p| p.retry_armed()) {
-                        next.path_retry = Some(Box::new(PathRevalidation {
-                            paths: self.context.into_paths(),
-                            pending,
-                        }));
-                    }
-                    return next.run();
                 }
-            }
-            if value.as_ref().is_some_and(FileResources::needed) {
-                p.retain_output();
-            }
-            if matches!(
-                self.command,
-                FileCommand::SyncAll | FileCommand::SyncFilesystem
-            ) && self.sync_targets.is_some()
-                && matches!(&value, Some(Ok(_)))
-            {
-                self.fuse_stat = None;
-                return self.run_inner(report);
-            }
-            return match value {
-                Some(result) => FileOutcome::Complete(FileReply {
-                    resources: Default::default(),
-                    result,
-                    file_size_signal: self.context.paths().view.borrow().take_file_size_signal(),
-                    scratch: None,
-                }),
-                None => FileOutcome::Waiting(self),
-            };
-        }
-        if let Some(target) = &self.target {
-            if let (
-                Some(events::SharedControl::Fuse(device)),
-                FileCommand::Write { bytes, .. } | FileCommand::WriteSync { bytes, .. },
-            ) = (&target.0.open.control, &self.command)
-            {
-                let pending = if fd_can_write(target.0.open.flags.get()) {
-                    device.notification(&self.context.paths().view.borrow(), bytes)
-                } else {
-                    Err(Errno(9))
-                };
-                match pending {
-                    Ok(Some(pending)) => {
-                        self.fuse_stat = Some(Box::new(pending));
-                        return FileOutcome::Waiting(self);
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        return FileOutcome::Complete(FileReply {
-                            resources: Default::default(),
-                            result: Err(error),
-                            file_size_signal: false,
-                            scratch: None,
-                        })
-                    }
+                if value.as_ref().is_some_and(FileResources::needed) {
+                    p.retain_output();
                 }
-            }
-            if let Some(events::SharedControl::FuseFile(file)) =
-                target.0.open.control.as_ref().filter(|_| {
-                    !matches!(
-                        self.command,
-                        FileCommand::SyncFilesystem
-                            | FileCommand::Copy { .. }
-                            | FileCommand::Transfer(_)
-                    )
-                })
-            {
-                if let FileCommand::Seek { offset, whence } = self.command {
-                    return match file.seek(&target.0.open.file_position, offset, whence) {
-                        Ok(None) => FileOutcome::Waiting(self),
-                        result => FileOutcome::Complete(FileReply {
-                            resources: Default::default(),
-                            result: result.map(|value| FileValue::Count(value.unwrap())),
-                            file_size_signal: false,
-                            scratch: None,
-                        }),
-                    };
-                }
-                let pending = if matches!(
+                if matches!(
                     self.command,
-                    FileCommand::Truncate(_) | FileCommand::TruncateOpen
-                ) && target.0.open.landlock_denied & landlock::TRUNCATE != 0
+                    FileCommand::SyncAll | FileCommand::SyncFilesystem
+                ) && self.sync_targets.is_some()
+                    && matches!(&value, Some(Ok(_)))
                 {
-                    Err(Errno(13))
-                } else {
-                    file.operation(
-                        &self.context.paths().view.borrow(),
-                        &self.command,
-                        &target.0,
-                    )
-                };
-                return match pending {
-                    Ok(op) => {
-                        self.fuse_stat = op.map(Box::new);
-                        if self.fuse_stat.as_ref().is_some_and(|pending| {
-                            pending.daemon_request().is_none() && pending.ready()
-                        }) {
-                            self.run_inner(report)
-                        } else {
-                            FileOutcome::Waiting(self)
-                        }
-                    }
-                    Err(error) => FileOutcome::Complete(FileReply {
+                    self.fuse_stat = None;
+                    continue;
+                }
+                return match value {
+                    Some(result) => FileOutcome::Complete(FileReply {
                         resources: Default::default(),
-                        result: Err(error),
+                        result,
                         file_size_signal: self
                             .context
                             .paths()
@@ -1874,133 +1797,221 @@ impl FileWork {
                             .take_file_size_signal(),
                         scratch: None,
                     }),
+                    None => FileOutcome::Waiting(self),
                 };
             }
-        }
-        if let Some(result) = self
-            .target
-            .as_ref()
-            .and_then(|target| target.proc_read(&self.command))
-        {
-            return Self::proc_outcome(result, || self);
-        }
-        if let Some(namespace) = &mut self.namespace {
-            return match namespace.run(self.context.paths()) {
-                namespace_work::NamespaceRun::Complete(result) => {
-                    FileOutcome::Complete(FileReply {
-                        resources: Default::default(),
-                        result,
-                        file_size_signal: false,
-                        scratch: None,
-                    })
-                }
-                namespace_work::NamespaceRun::Owner => FileOutcome::Owner(self),
-                namespace_work::NamespaceRun::Waiting => FileOutcome::Waiting(self),
-            };
-        }
-        if self.memory_control.is_some()
-            || self
-                .target
-                .as_ref()
-                .is_some_and(|target| target.memory_control(&self.command))
-        {
-            return self.run_memory_control();
-        }
-        if self.read.is_some()
-            || self
-                .target
-                .as_ref()
-                .is_some_and(|target| target.cursor_read(&self.command))
-        {
-            return self.run_read();
-        }
-        if self.mutation.is_some() || self.cursor_resize() {
-            return self.run_resize();
-        }
-        if self.sync.is_some() || self.cursor_sync() {
-            return self.run_sync();
-        }
-        if self.write.is_some() || self.cursor_write() {
-            return self.run_write(report);
-        }
-        #[cfg(any(target_os = "none", test))]
-        if matches!(self.command, FileCommand::Stat) && matches!(self.context, Context::Data(_)) {
-            return self.stat_description();
-        }
-        let resource_scope = resource_io::Scope::enter();
-        let reply = if let Some(targets) = &mut self.sync_targets {
-            Some((
-                targets
-                    .iter_mut()
-                    .try_for_each(storage::FilesystemSync::run)
-                    .map(|()| FileValue::Count(0)),
-                false,
-            ))
-        } else if let Some(target) = &self.target {
-            self.context
-                .file_command(target, &mut self.command, self.exclusive)
-        } else {
-            Some((
-                self.context
-                    .paths()
-                    .view
-                    .borrow()
-                    .sync()
-                    .map(|()| FileValue::Count(0)),
-                false,
-            ))
-        };
-        if let Some(pending) = resource_scope.finish() {
-            self.resource_wait = Some(pending.wait);
-            return FileOutcome::Waiting(self);
-        }
-        if reply.is_none() {
-            return self.defer_operation();
-        }
-        match reply {
-            Some((mut result, signal)) => {
-                if matches!(result, Err(Errno(116))) {
-                    if let Some(mut original) = self.path_retry.take() {
-                        let slot = self.open.take().map(|open| open.reservation);
-                        if original.pending.native_stale(slot) {
-                            let mut next = FileWork::sync_all(*original.paths);
-                            next.command =
-                                core::mem::replace(&mut self.command, FileCommand::SyncAll);
-                            next.fuse_stat = Some(original.pending);
-                            // Release the failed native OFD, writer and layout
-                            // admission before rewalking the original pathname.
-                            drop(self);
-                            return next.run();
+            if let Some(target) = &self.target {
+                if let (
+                    Some(events::SharedControl::Fuse(device)),
+                    FileCommand::Write { bytes, .. } | FileCommand::WriteSync { bytes, .. },
+                ) = (&target.0.open.control, &self.command)
+                {
+                    let pending = if fd_can_write(target.0.open.flags.get()) {
+                        device.notification(&self.context.paths().view.borrow(), bytes)
+                    } else {
+                        Err(Errno(9))
+                    };
+                    match pending {
+                        Ok(Some(pending)) => {
+                            self.fuse_stat = Some(Box::new(pending));
+                            return FileOutcome::Waiting(self);
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            return FileOutcome::Complete(FileReply {
+                                resources: Default::default(),
+                                result: Err(error),
+                                file_size_signal: false,
+                                scratch: None,
+                            })
                         }
                     }
                 }
-                if result.as_ref().is_err_and(|e| e.0 == 11)
-                    && (self.console_wait().is_some()
-                        || self.waiting()
-                        || self.target.as_ref().is_some_and(|target| {
-                            // Another accepted I/O can reserve f_pos after
-                            // the optimistic position_busy probe above.
-                            // Its internal EAGAIN parks seeks and writes too.
-                            target.position_command(&self.command)
-                        }))
+                if let Some(events::SharedControl::FuseFile(file)) =
+                    target.0.open.control.as_ref().filter(|_| {
+                        !matches!(
+                            self.command,
+                            FileCommand::SyncFilesystem
+                                | FileCommand::Copy { .. }
+                                | FileCommand::Transfer(_)
+                        )
+                    })
                 {
-                    return FileOutcome::Waiting(self);
-                }
-                result = self.publish_open(result);
-                let scratch = match &mut self.command {
-                    FileCommand::Write { bytes, .. } | FileCommand::WriteSync { bytes, .. } => {
-                        Some(core::mem::take(bytes))
+                    if let FileCommand::Seek { offset, whence } = self.command {
+                        return match file.seek(&target.0.open.file_position, offset, whence) {
+                            Ok(None) => FileOutcome::Waiting(self),
+                            result => FileOutcome::Complete(FileReply {
+                                resources: Default::default(),
+                                result: result.map(|value| FileValue::Count(value.unwrap())),
+                                file_size_signal: false,
+                                scratch: None,
+                            }),
+                        };
                     }
-                    _ => None,
-                };
-                FileOutcome::Complete(FileReply {
-                    resources: Default::default(),
-                    result,
-                    file_size_signal: signal,
-                    scratch,
-                })
+                    let pending = if matches!(
+                        self.command,
+                        FileCommand::Truncate(_) | FileCommand::TruncateOpen
+                    ) && target.0.open.landlock_denied & landlock::TRUNCATE != 0
+                    {
+                        Err(Errno(13))
+                    } else {
+                        file.operation(
+                            &self.context.paths().view.borrow(),
+                            &self.command,
+                            &target.0,
+                        )
+                    };
+                    return match pending {
+                        Ok(op) => {
+                            self.fuse_stat = op.map(Box::new);
+                            if self.fuse_stat.as_ref().is_some_and(|pending| {
+                                pending.daemon_request().is_none() && pending.ready()
+                            }) {
+                                continue;
+                            } else {
+                                FileOutcome::Waiting(self)
+                            }
+                        }
+                        Err(error) => FileOutcome::Complete(FileReply {
+                            resources: Default::default(),
+                            result: Err(error),
+                            file_size_signal: self
+                                .context
+                                .paths()
+                                .view
+                                .borrow()
+                                .take_file_size_signal(),
+                            scratch: None,
+                        }),
+                    };
+                }
             }
-            None => FileOutcome::Layout(self),
+            if let Some(result) = self
+                .target
+                .as_ref()
+                .and_then(|target| target.proc_read(&self.command))
+            {
+                return Self::proc_outcome(result, || self);
+            }
+            if let Some(namespace) = &mut self.namespace {
+                return match namespace.run(self.context.paths()) {
+                    namespace_work::NamespaceRun::Complete(result) => {
+                        FileOutcome::Complete(FileReply {
+                            resources: Default::default(),
+                            result,
+                            file_size_signal: false,
+                            scratch: None,
+                        })
+                    }
+                    namespace_work::NamespaceRun::Owner => FileOutcome::Owner(self),
+                    namespace_work::NamespaceRun::Waiting => FileOutcome::Waiting(self),
+                };
+            }
+            if self.memory_control.is_some()
+                || self
+                    .target
+                    .as_ref()
+                    .is_some_and(|target| target.memory_control(&self.command))
+            {
+                return self.run_memory_control();
+            }
+            if self.read.is_some()
+                || self
+                    .target
+                    .as_ref()
+                    .is_some_and(|target| target.cursor_read(&self.command))
+            {
+                return self.run_read();
+            }
+            if self.mutation.is_some() || self.cursor_resize() {
+                return self.run_resize();
+            }
+            if self.sync.is_some() || self.cursor_sync() {
+                return self.run_sync();
+            }
+            if self.write.is_some() || self.cursor_write() {
+                return self.run_write(report);
+            }
+            #[cfg(any(target_os = "none", test))]
+            if matches!(self.command, FileCommand::Stat) && matches!(self.context, Context::Data(_))
+            {
+                return self.stat_description();
+            }
+            let resource_scope = resource_io::Scope::enter();
+            let reply = if let Some(targets) = &mut self.sync_targets {
+                Some((
+                    targets
+                        .iter_mut()
+                        .try_for_each(storage::FilesystemSync::run)
+                        .map(|()| FileValue::Count(0)),
+                    false,
+                ))
+            } else if let Some(target) = &self.target {
+                self.context
+                    .file_command(target, &mut self.command, self.exclusive)
+            } else {
+                Some((
+                    self.context
+                        .paths()
+                        .view
+                        .borrow()
+                        .sync()
+                        .map(|()| FileValue::Count(0)),
+                    false,
+                ))
+            };
+            if let Some(pending) = resource_scope.finish() {
+                self.resource_wait = Some(pending.wait);
+                return FileOutcome::Waiting(self);
+            }
+            if reply.is_none() {
+                return self.defer_operation();
+            }
+            return match reply {
+                Some((mut result, signal)) => {
+                    if matches!(result, Err(Errno(116))) {
+                        if let Some(mut original) = self.path_retry.take() {
+                            let slot = self.open.take().map(|open| open.reservation);
+                            if original.pending.native_stale(slot) {
+                                let mut next = FileWork::sync_all(*original.paths);
+                                next.command =
+                                    core::mem::replace(&mut self.command, FileCommand::SyncAll);
+                                next.fuse_stat = Some(original.pending);
+                                // Release the failed native OFD, writer and layout
+                                // admission before rewalking the original pathname.
+                                drop(self);
+                                return next.run();
+                            }
+                        }
+                    }
+                    if result.as_ref().is_err_and(|e| e.0 == 11)
+                        && (self.console_wait().is_some()
+                            || self.waiting()
+                            || self.target.as_ref().is_some_and(|target| {
+                                // Another accepted I/O can reserve f_pos after
+                                // the optimistic position_busy probe above.
+                                // Its internal EAGAIN parks seeks and writes too.
+                                target.position_command(&self.command)
+                            }))
+                    {
+                        return FileOutcome::Waiting(self);
+                    }
+                    result = self.publish_open(result);
+                    let scratch = match &mut self.command {
+                        FileCommand::Write { bytes, .. } | FileCommand::WriteSync { bytes, .. } => {
+                            Some(core::mem::take(bytes))
+                        }
+                        _ => None,
+                    };
+                    FileOutcome::Complete(FileReply {
+                        resources: Default::default(),
+                        result,
+                        file_size_signal: signal,
+                        scratch,
+                    })
+                }
+                None => FileOutcome::Layout(self),
+            };
         }
     }
     fn defer_operation(mut self) -> FileOutcome {

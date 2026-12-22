@@ -1,25 +1,27 @@
 # 通用内核全阶段进度
 
-**R2bg · [任务迁移、设备事务与内存归还](common-kernel-r2bg-20261222.md)** · [R2bf 未绑定唤醒与退出交接](common-kernel-r2bf-20261222.md) · [R2be futex 竞争、取消与退出](common-kernel-r2be-20261222.md) · [R2bd 任务等待与设备完成](common-kernel-r2bd-20261222.md) · [R2bc 旧板删除与执行通知](common-kernel-r2bc-20261222.md) · [R2bb 任务执行切换与删除清单](common-kernel-r2bb-20261222.md) · [R2ba 文件传输](common-kernel-r2ba-20261222.md) · [R2az 的记录锁和 Firefox 退出](common-kernel-r2az-20261222.md) · [R2ay 的交接和设备计时](common-kernel-r2ay-20261222.md) · [R2ax 的在途授权与设备回包](common-kernel-mm-lifetime-20261221.md#18-r2ax-在途授权与设备回包) · [R2av](common-kernel-native-mm-cut-20261221.md) · [R2aw 的验证矩阵](common-kernel-mm-lifetime-20261221.md#15-r2aw-交付验证) · [交接数据与缺口](common-kernel-mm-lifetime-20261221.md#16-交接成本删项与剩余风险) · [切换计划](../roadmap/common-kernel-mm-lifetime-20261221.md)。
+**R2bh · [任务内核栈与文件写回寿命](common-kernel-r2bh-20261222.md)** · R2bg · [任务迁移、设备事务与内存归还](common-kernel-r2bg-20261222.md) · [R2bf 未绑定唤醒与退出交接](common-kernel-r2bf-20261222.md) · [R2be futex 竞争、取消与退出](common-kernel-r2be-20261222.md) · [R2bd 任务等待与设备完成](common-kernel-r2bd-20261222.md) · [R2bc 旧板删除与执行通知](common-kernel-r2bc-20261222.md) · [R2bb 任务执行切换与删除清单](common-kernel-r2bb-20261222.md) · [R2ba 文件传输](common-kernel-r2ba-20261222.md) · [R2az 的记录锁和 Firefox 退出](common-kernel-r2az-20261222.md) · [R2ay 的交接和设备计时](common-kernel-r2ay-20261222.md) · [R2ax 的在途授权与设备回包](common-kernel-mm-lifetime-20261221.md#18-r2ax-在途授权与设备回包) · [R2av](common-kernel-native-mm-cut-20261221.md) · [R2aw 的验证矩阵](common-kernel-mm-lifetime-20261221.md#15-r2aw-交付验证) · [交接数据与缺口](common-kernel-mm-lifetime-20261221.md#16-交接成本删项与剩余风险) · [切换计划](../roadmap/common-kernel-mm-lifetime-20261221.md)。
 
 每次交接先重读[完整计划](../roadmap/common-kernel-native-execution-20261220.md)，按[阶段复审](../roadmap/common-kernel-native-execution-20261220.md#阶段复审)逐行核对。此表只保留当前结论和证据入口。历史记录由 Git 及各批报告保留。
 
-**R2bg · 原任务迁移、检查点等待、设备写回及内存归还已接入，保留每 vCPU 栈作为切换前基线。** [执行计划](../roadmap/common-kernel-task-execution-20261222.md)第 1 节覆盖之前的顺序。性能工作暂停。保留 Hosted 默认，未做 R7 放行。
+**R2bh · Hosted 和 Guest 由同一线程对象持有和切换内核栈。** [执行计划](../roadmap/common-kernel-task-execution-20261222.md#栈现场与后端边界)规定栈的分配、调度与回收。调度器仍保留每执行槽的栈。性能工作暂停，默认部署为 Hosted，R7 未放行。
 
 ## 阶段状态
 
 | 阶段与目标 | 状态 | 已有证据与缺口 | 下一项及验收 |
 |---|---|---|---|
 | R0 · 1–3 | 已验收基本运行 | [改前版本](#版本和复现)与[正式镜像结果](common-kernel-r0-mounts-20261220.md)。双架构 no_std、Hosted 检查、HVF/KVM/WHPX 重启通过 | 后续按受影响路径回放。Windows 整包重建、完整版本矩阵归 R7 |
-| R1 · 4–5 | 原任务和一份等待 | 移除重复等待、掩码、子进程调用和最大等待载荷返回。685 项通过，7 项忽略，含修夹具后单项复验 | 继续从原文件、原任务和最后一个授权的回收核对产品 |
-| R2 · 6–8 | 真实 PTE 和原 mm 统一持有映射依赖 | [常驻与撤销](common-kernel-mm-lifetime-20261221.md)，硬件切回软件后遗留的文件依赖已修复。独立硬件旧清单零项 | 扩展真实设备撤销、重置和极端内存压力 |
+| R1 · 4–5 | 原任务持有一份内核栈和等待 | [R2bh](common-kernel-r2bh-20261222.md)将运行、检查点、暂停与退出接到同一线程。解释器会话按用例核对 691 通过、7 忽略 | 区分仍需对外可见的等待条件与只在原线程恢复时消费的数据 |
+| R2 · 6–8 | 真实 PTE 和原 mm 统一持有映射依赖 | [常驻与撤销](common-kernel-mm-lifetime-20261221.md)，[文件页与写入权分离](common-kernel-r2bh-20261222.md#文件页写入与封印)。硬件旧入口零项 | 扩展真实设备撤销、重置和极端内存压力 |
 | R3 · 9–10 | 当前 Guest 原子操作接入真实叶表项 | 保留 COW、用户缺页与远端访问。三端回放用户访问、传输 49 点、并发改权及记录锁 | 双 ABI 全量差分仍归 R7 |
-| R4 · 11–13 | 每 CPU 选取和定向唤醒，等待登记随任务存续，futex 桶竞争可暂停 | 移除普通入睡、唤醒的树节点增删。[未绑定唤醒与退出](common-kernel-r2bf-20261222.md)删除按信号地址查表及退出等待全表扫描。三端时钟 18 项通过，HVF 原进程时钟超时回归通过 | [R2bg](common-kernel-r2bg-20261222.md)按任务接管跨核迁移与检查点等待，仍有控制锁占用执行槽。保留旧版公平性与跨核退化记录 |
-| R5 · 14–15 | 陷入按事件续行，异常直接使用原记录 | 双 ISA 寄存器和调度回放通过。Hosted HVF 连续取消和撤销回放通过。保留必要的 FP、SIMD、TLS 和异步观察点 | 核对持续嵌套与完整产品运行 |
+| R4 · 11–13 | 每 CPU 选取、定向唤醒及原栈恢复 | [R2bg](common-kernel-r2bg-20261222.md)移交跨核迁移与检查点。[R2bh](common-kernel-r2bh-20261222.md)将页等待订阅和同步操作数留在可迁移的任务栈上 | 部分控制等待仍占用执行槽。保留公平性、CPU 拓扑和旧跨核退化记录 |
+| R5 · 14–15 | 原线程陷入和返回，执行槽保留引擎和硬件现场 | 双 ISA 入口使用当前任务栈，保留 ABI 要求的 FP、SIMD、TLS 和异步观察点。独立验证跨执行槽转移和信号现场 | 核对持续嵌套、栈驻留压力及完整产品运行 |
 | R6 · 16–17 | 原文件资源、设备按来源完成 | 设备队列已接管数据写回和主要元数据提交。移除临时 VFS、显示排空自旋和无关网卡唤醒。HVF 终端、网络、临时磁盘及 64 客户端同步通过 | 保留[混合设备基线](common-kernel-mixed-devices-20261218.md)及[R2az 反例](common-kernel-r2az-20261222.md)，仍需真实设备和桌面验收 |
 | R7 · 18–20 | 未放行 | [内存与进程调用族](common-kernel-mm-lifetime-20261221.md#15-r2aw-交付验证)在 HVF 复测 693 项，683 通过、10 跳过，沿用 67 项通过。修复 exec 导入后追加冷启 900 次无 EFAULT。R2az 文件锁 131 项通过，R2ba 文件传输 80 项通过、2 项原生分支跳过 | 仍缺原生与新旧 Hosted、Guest 同机对照、双 ABI 全量差分和五端产品演练 |
 
 ## 最近一次全计划复审
+
+2026-12-22，[R2bh](common-kernel-r2bh-20261222.md)复核每线程栈。R1、R4、R5 共同使用原任务的运行权、上下文和登记。R2、R3 继续使用原 mm 和真实用户访问，文件写回不延长可写映射。R6 保留独立设备请求，移除同步文件调用在本地制造的完成通知。[候选 50](common-kernel-r2bh-20261222/correctness.csv)在 HVF、KVM、WHPX 上的单核和四核用例合计 120/120，临时磁盘、重开与内存归还共 9/9。R0 基本运行继续满足，R7 未放行。
 
 2026-12-22，[R2bg](common-kernel-r2bg-20261222.md)沿用 R0、R3、R5 的双 ISA 入口及原 mm。R1 和 R4 收回线程运行状态、检查点与迁移，R2 在原授权内归还及重新接纳，R6 处理写回、事务和取消。[候选 45](common-kernel-r2bg-20261222/correctness.csv)三端 75 项通过，另有九次真实磁盘启动。R7 未放行。
 
@@ -31,7 +33,7 @@
 
 2026-12-22，按总计划、常驻 mm 和执行计划核对 R1–R6，集中处理迁移及删除。[候选 34 和 35](common-kernel-r2bb-20261222.md)含三端正式、诊断回放及最后子进程清理后的定向回放。[逐项记录](common-kernel-r2bb-20261222/correctness.csv)给出输入、镜像和结果。R7 尚未放行。兼容性数据按实际输入计数，未重跑浏览器或进行调优。
 
-**下一项。** 同一份内核按任务处理阻塞与恢复。复核每 CPU 状态、任务局部状态、同步调用和独立设备请求的生命周期。保留旧设备重置、授权上限、CPU 拓扑和产品验收缺口。
+**下一项。** 审查仍持有调度器或原任务元数据的控制等待及未迁移的显式恢复状态。先区分能否交还执行槽和哪些外部请求必须独立存续，再处理这些边界。保留设备重置、授权上限、CPU 拓扑和产品验收缺口。
 
 ### 先前候选和历史对照
 

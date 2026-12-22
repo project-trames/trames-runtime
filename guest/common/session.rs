@@ -1024,9 +1024,9 @@ extern "C" fn start_session() -> ! {
             interrupt(cpu);
         }
     }
-    #[cfg(session_write_probe)]
+    #[cfg(all(session_write_probe, not(session_scatter_probe)))]
     let mut disk_start = 0;
-    #[cfg(session_write_probe)]
+    #[cfg(all(session_write_probe, not(session_scatter_probe)))]
     let mut disk_end = 0;
     let status = board
         .boot(|| {
@@ -1076,7 +1076,7 @@ extern "C" fn start_session() -> ! {
                         finish(0xbad8)
                     });
             }
-            #[cfg(session_write_probe)]
+            #[cfg(all(session_write_probe, not(session_scatter_probe)))]
             {
                 disk_start = total(|cpu| &cpu.disk_calls);
             }
@@ -1094,7 +1094,7 @@ extern "C" fn start_session() -> ! {
                     finish(0xbad7)
                 }
             };
-            #[cfg(session_write_probe)]
+            #[cfg(all(session_write_probe, not(session_scatter_probe)))]
             {
                 disk_end = total(|cpu| &cpu.disk_calls);
             }
@@ -1186,7 +1186,7 @@ extern "C" fn start_session() -> ! {
         (HEADER as *mut u64)
             .add(111)
             .write(total(|cpu| &cpu.shared_roots));
-        #[cfg(session_write_probe)]
+        #[cfg(all(session_write_probe, not(session_scatter_probe)))]
         if disk::present() {
             (HEADER as *mut u64).add(112).cast::<[u64; 4]>().write([
                 0x5452414d44494f31,
@@ -1202,6 +1202,11 @@ extern "C" fn start_session() -> ! {
                 total(|cpu| &cpu.translations.drains),
             ]);
         }
+        #[cfg(session_scatter_probe)]
+        (HEADER as *mut u64)
+            .add(112)
+            .cast::<[u64; 4]>()
+            .write(arena::scatter_probe::stack_usage());
         #[cfg(all(session_write_probe, not(session_exit_probe)))]
         (HEADER as *mut u64).add(116).cast::<[u64; 12]>().write([
             0x5452414d544c4231,

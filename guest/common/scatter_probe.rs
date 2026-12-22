@@ -7,6 +7,52 @@ use crate::session::CPUS;
 static STEP: [AtomicUsize; CPUS] = [const { AtomicUsize::new(0) }; CPUS];
 static ROW: [AtomicPtr<u8>; CPUS] = [const { AtomicPtr::new(null_mut()) }; CPUS];
 
+static LIVE_STACKS: AtomicUsize = AtomicUsize::new(0);
+static STACK_BYTES: AtomicUsize = AtomicUsize::new(0);
+static STACK_USED: AtomicUsize = AtomicUsize::new(0);
+static STACKS_RELEASED: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) fn prepare_stack(base: usize, bytes: usize) {
+    // SAFETY: the fresh, resident interior is private until admission.
+    unsafe { (base as *mut u8).write_bytes(0xa5, bytes) }
+    STACK_BYTES.store(bytes, Relaxed);
+    LIVE_STACKS.fetch_add(1, Relaxed);
+}
+
+pub(super) fn measure_stack(base: usize, bytes: usize) {
+    // A write watermark, not an SP bound. A dead stack can contain padding
+    // with no Rust value. Inspect only the underlying machine words, after
+    // the final switch out and before releasing the still-mapped pages.
+    for offset in (0..bytes).step_by(8) {
+        let word: u64;
+        // SAFETY: aligned supervisor RAM, with no remaining concurrent user.
+        unsafe {
+            #[cfg(target_arch = "aarch64")]
+            core::arch::asm!("ldr {}, [{}]", out(reg) word, in(reg) base + offset,
+                options(readonly, nostack, preserves_flags));
+            #[cfg(target_arch = "x86_64")]
+            core::arch::asm!("mov {}, [{}]", out(reg) word, in(reg) base + offset,
+                options(readonly, nostack, preserves_flags));
+        }
+        if word != 0xa5a5_a5a5_a5a5_a5a5 {
+            STACK_USED.fetch_max(bytes - offset, Relaxed);
+            break;
+        }
+    }
+    STACKS_RELEASED.fetch_add(1, Relaxed);
+    assert_ne!(LIVE_STACKS.fetch_sub(1, Relaxed), 0);
+}
+
+pub(crate) fn stack_usage() -> [u64; 4] {
+    assert_eq!(LIVE_STACKS.load(Relaxed), 0);
+    [
+        0x5452414d53544b31,
+        STACK_BYTES.load(Relaxed) as u64,
+        STACK_USED.load(Relaxed) as u64,
+        STACKS_RELEASED.load(Relaxed) as u64,
+    ]
+}
+
 fn rendezvous(cpu: usize, stage: usize) {
     STEP[cpu].store(stage, Release);
     for peer in &STEP {
@@ -136,6 +182,60 @@ pub(crate) fn run(cpu: usize) {
         assert_eq!(pool.reserved.load(Relaxed), (prefix + tables) * PAGE);
     }
     rendezvous(cpu, 35);
+    migrate_kernel_stack(cpu);
+}
+
+/// Use the production task switch, with a different caller and record on
+/// every CPU. No user root, simulator or host task supplies the saved stack.
+fn migrate_kernel_stack(cpu: usize) {
+    use trames_shared::kernel_stack::TaskStack;
+    static OWNER: trames_shared::Published<TaskStack> = trames_shared::Published::new();
+    let owner = OWNER.get_or_publish(TaskStack::default);
+    static STACK: AtomicUsize = AtomicUsize::new(0);
+    if cpu == 0 {
+        // A failed stack allocation must not leave held guard leaves.
+        with_pressure(2, &mut || assert!(owner.prepare().is_none()));
+        owner.prepare().expect("resident kernel stack");
+    }
+    rendezvous(cpu, 36);
+    for turn in 0..CPUS * 2 {
+        if turn % CPUS == cpu {
+            let mut local = 0usize;
+            owner.dispatch(&mut local, |value| {
+                assert_eq!(*value, turn);
+                let marker = core::hint::black_box([turn; 128]);
+                let address = core::hint::black_box(marker.as_ptr()) as usize;
+                assert!(scatter::backing(address).is_some());
+                let previous = STACK.swap(address, Relaxed);
+                assert!(turn == 0 || previous == address);
+                (
+                    (),
+                    Some(move |next: Option<&mut usize>| {
+                        let n = marker[turn % marker.len()] + 1;
+                        assert_eq!(crate::session::trames_guest_cpu(), n % CPUS);
+                        *next.unwrap() = n;
+                    }),
+                )
+            });
+            owner.run(|| {
+                let nested = core::hint::black_box(1u64);
+                assert!(
+                    scatter::backing(core::hint::black_box(&nested) as *const _ as usize).is_some()
+                );
+            });
+        }
+        rendezvous(cpu, 37 + turn);
+    }
+    if cpu == 0 {
+        let mut value = 0usize;
+        owner.withdraw(&mut value);
+        assert_eq!(value, CPUS * 2);
+        owner.retire();
+        assert!(scatter::backing(STACK.load(Relaxed)).is_none());
+        let [mapped, unmapped, _] = mapping_stats();
+        assert_eq!(mapped, unmapped);
+    }
+    rendezvous(cpu, 37 + CPUS * 2);
 }
 
 // All other CPUs remain at the test barrier. Leave exactly n real

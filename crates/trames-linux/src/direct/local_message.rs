@@ -1443,7 +1443,7 @@ mod tests {
             d.start(211, args, &mut m, 1, &Arc::downgrade(&target), None)
                 .unwrap(),
         );
-        let file = wait.retained_byte.clone().unwrap();
+        let file = wait.retained_byte().cloned().unwrap();
         drop(wait);
         let files = v.shared_files();
         std::thread::spawn(move || files.close(event, 1).unwrap().unwrap())
@@ -1478,7 +1478,7 @@ mod tests {
             d.start(212, args, &mut m, 1, &Arc::downgrade(&target), None)
                 .unwrap(),
         );
-        let file = wait.retained_byte.clone().unwrap();
+        let file = wait.retained_byte().cloned().unwrap();
         drop(wait);
         let owner = v.retain_uring_fd(rx).unwrap();
         assert!(owner.ofd_identity() == file.ofd_identity());
@@ -1643,7 +1643,7 @@ mod tests {
                 d.start(recv_number, args, &mut m, 1, &Arc::downgrade(&target), None)
                     .unwrap(),
             );
-            let file = wait.retained_byte.clone().unwrap();
+            let file = wait.retained_byte().cloned().unwrap();
             drop(wait);
             // Freeze outputs once; neither an edited iovec nor changed capacity
             // may redirect copyout after wait/owner handoff.
@@ -1745,7 +1745,7 @@ mod tests {
             if flags == 0 {
                 let mut wait = blocked(attempt);
                 assert_eq!(
-                    wait.retained_byte.as_ref().unwrap().interrupted(&mut m),
+                    wait.retained_byte().unwrap().interrupted(&mut m),
                     Some(Ok(1))
                 );
                 wait.deadline = Some(Instant::now());
@@ -2003,7 +2003,7 @@ mod tests {
             if flags == 0 {
                 let wait = blocked(attempt);
                 assert_eq!(
-                    wait.retained_byte.as_ref().unwrap().interrupted(&mut m),
+                    wait.retained_byte().unwrap().interrupted(&mut m),
                     Some(Ok(2))
                 );
             } else {

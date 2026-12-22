@@ -92,7 +92,7 @@ impl From<Parked> for IoCall {
             !io.process_transfer(),
             "process copy requires its original request"
         );
-        Self {
+        let mut call = Self {
             number: io.number,
             args: io.args,
             deadline: io.deadline,
@@ -101,17 +101,22 @@ impl From<Parked> for IoCall {
                 native_tcp: io.native_tcp,
                 fifo_open: io.fifo_open,
                 binder: io.binder,
-                record: io.record,
-                byte: io.retained_byte,
                 socket: io.retained_socket,
                 poll: io.retained_poll,
                 file: io.file,
-                file_checkpoint: None,
                 aio: io.aio,
-                message: io.message,
+                ..Default::default()
             },
-            flock: io.flock,
+            flock: None,
+        };
+        match io.operand {
+            Some(Operand::Record(request)) => call.held.record = Some(request),
+            Some(Operand::Byte(file)) => call.held.byte = Some(file),
+            Some(Operand::Message(message)) => call.held.message = Some(message),
+            Some(Operand::Flock(request)) => call.flock = Some(request),
+            None => (),
         }
+        call
     }
 }
 impl IoCall {

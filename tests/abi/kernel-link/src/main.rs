@@ -67,6 +67,7 @@ mod session;
 mod shared_account;
 mod status;
 mod stream;
+mod task_stack;
 #[path = "../../../../crates/trames-session/src/video.rs"]
 mod video;
 #[path = "../../../../crates/trames-memory/src/hardware_writes/writers.rs"]
@@ -153,6 +154,7 @@ pub extern "C" fn kernel_probe() -> u32 {
     if !trames_kernel::hash::initialize(black_box([67; 16])) {
         return 246;
     }
+    task_stack::probe();
     arena::isolated(memory::regions);
     arena::isolated(memory::load);
     arena::isolated(memory::fork);

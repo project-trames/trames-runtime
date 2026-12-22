@@ -15,9 +15,14 @@ pub(crate) struct FileWrites {
     pub(crate) stamp: AtomicU64,
 }
 
+enum Target<P, F> {
+    Exact(P),
+    File(F),
+}
+
 pub(crate) struct FileWrite {
     queue: Weak<FileWrites>,
-    provider: Weak<dyn PageBacking>,
+    target: Target<Weak<dyn PageBacking>, Weak<dyn FilePublication>>,
     storage: Weak<SharedPage>,
     observers: Arc<crate::hardware_writes::PageWriters>,
     link: Slot<Option<Pending>>,
@@ -26,7 +31,7 @@ pub(crate) struct FileWrite {
 // The queue, not the hardware token, pins both original owners. Removed
 // bindings therefore consume no physical memory after the last publication.
 struct Pending {
-    provider: Arc<dyn PageBacking>,
+    target: Target<Arc<dyn PageBacking>, Arc<dyn FilePublication>>,
     storage: Arc<SharedPage>,
     mask: u64,
     next: Option<Arc<FileWrite>>,
@@ -46,7 +51,10 @@ impl FileWrite {
     ) -> Result<Arc<Self>, MemoryError> {
         crate::fork::try_arc(Self {
             queue: Arc::downgrade(&mm.file_writes),
-            provider: Arc::downgrade(provider),
+            target: match provider.file_publication() {
+                Some(file) => Target::File(file),
+                None => Target::Exact(Arc::downgrade(provider)),
+            },
             storage: Arc::downgrade(bytes),
             observers: bytes
                 .hardware_writers
@@ -61,12 +69,15 @@ impl FileWrite {
     }
     pub(crate) fn mark(self: &Arc<Self>, mask: u64) -> Result<(), MemoryError> {
         let queue = self.queue.upgrade().ok_or(MemoryError::InvalidRange)?;
-        let provider = self.provider.upgrade().ok_or(MemoryError::InvalidRange)?;
+        let target = match &self.target {
+            Target::Exact(p) => Target::Exact(p.upgrade().ok_or(MemoryError::InvalidRange)?),
+            Target::File(p) => Target::File(p.upgrade().ok_or(MemoryError::InvalidRange)?),
+        };
         let storage = self.storage.upgrade().ok_or(MemoryError::InvalidRange)?;
         self.enqueue(
             &queue,
             Pending {
-                provider,
+                target,
                 storage,
                 mask,
                 next: None,
@@ -125,11 +136,17 @@ impl FileWrites {
             }
             if result.is_ok() {
                 let before = entry.mask;
-                result = publish_fragments(&mut entry.mask, |offset, len| {
-                    entry
-                        .provider
-                        .publish_joined_write(offset, len, &mut batch.joined)
-                });
+                match &entry.target {
+                    Target::File(file) => {
+                        file.dirty(&mut batch.joined);
+                        entry.mask = 0;
+                    }
+                    Target::Exact(provider) => {
+                        result = publish_fragments(&mut entry.mask, |offset, len| {
+                            provider.publish_joined_write(offset, len, &mut batch.joined)
+                        });
+                    }
+                }
                 if batch.coalesce {
                     *batch.published.entry(key).or_default() |= before & !entry.mask;
                 }

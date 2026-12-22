@@ -11,11 +11,19 @@ use core::{
 // send/receive buffers. The allocator never reuses still-live local storage.
 pub const IMPORT_BYTES: usize = 64 * 1024;
 const NETWORK: usize = 16 * 1024 * 1024;
-const CAPACITY: usize = NETWORK + 128 * 1024 + IMPORT_BYTES;
+pub const CAPACITY: usize = NETWORK + 128 * 1024 + IMPORT_BYTES;
 static FLOOR: AtomicUsize = AtomicUsize::new(NETWORK);
 
 pub fn begin_network() {
     FLOOR.store(0, Relaxed);
+}
+
+/// The task stack is larger than the small-transaction budget. Temporarily
+/// borrow the existing large span, then restore the same admission limit.
+pub fn with_capacity(bytes: usize, run: fn()) {
+    let previous = FLOOR.swap(CAPACITY - bytes, Relaxed);
+    isolated(run);
+    FLOOR.store(previous, Relaxed);
 }
 #[repr(C, align(4096))]
 struct Arena(UnsafeCell<[u8; CAPACITY]>);

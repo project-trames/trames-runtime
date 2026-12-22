@@ -47,49 +47,52 @@ impl<C: Cpu> Lifecycle<C> {
                 index += 1;
                 continue;
             }
-            if job.maintenance_scope {
-                if let Some(background) = &mut job.uring {
-                    crate::profile::user(&mut p.memory, |memory| {
-                        background.progress_original(&mut p.linux, memory)
-                    })
-                    .map_err(|e| RuntimeError::Backend(e.to_string()))?;
-                } else {
-                    crate::profile::user(&mut p.memory, |memory| {
-                        p.linux.progress_uring(memory, job.work.pid)
-                    });
+            let task = p.signals.io.clone();
+            let result = task.kernel_stack.run(|| -> Result<_, RuntimeError> {
+                if job.maintenance_scope {
+                    if let Some(background) = &mut job.uring {
+                        crate::profile::user(&mut p.memory, |memory| {
+                            background.progress_original(&mut p.linux, memory)
+                        })
+                        .map_err(|e| RuntimeError::Backend(e.to_string()))?;
+                    } else {
+                        crate::profile::user(&mut p.memory, |memory| {
+                            p.linux.progress_uring(memory, job.work.pid)
+                        });
+                    }
+                    job.maintenance_scope = false;
+                    if !matches!(
+                        job.checkpoint(),
+                        Some(SliceOutcome::Syscall { .. } | SliceOutcome::NativeCall { .. })
+                    ) {
+                        job.complete_checkpoint();
+                    }
+                    if job.checkpoint_syscall().is_none() || job.structural_call().is_some() {
+                        return Ok(None);
+                    }
                 }
-                job.maintenance_scope = false;
-                if !matches!(
-                    job.checkpoint(),
-                    Some(SliceOutcome::Syscall { .. } | SliceOutcome::NativeCall { .. })
-                ) {
-                    job.complete_checkpoint();
+                let _memory_scope = p
+                    .signals
+                    .io
+                    .cgroup()
+                    .map(trames_vfs::CgroupTask::memory_scope);
+                let execution = ExecutionTime::begin(p, slot);
+                p.linux.vfs.sync_task_namespaces();
+                p.linux.vfs.set_process_context(job.work.pid);
+                p.linux.vfs.set_lock_owner(p.tgid);
+                let control = p.signals.io.lifecycle().enter(&p.signals.io, job.work.pid);
+                let number = crate::profile::number(&*job.work.cpu);
+                let args = core::array::from_fn(|i| crate::profile::argument(&*job.work.cpu, i));
+                let result = self.dispatch_call(epoch, job, p, number, args);
+                execution.syscall(job, report);
+                let result = result?;
+                p.memory.memory_report();
+                control.finish(job.stop_hold());
+                if let Some(cgroup) = p.signals.io.cgroup() {
+                    cgroup.acknowledge();
                 }
-                if job.checkpoint_syscall().is_none() || job.structural_call().is_some() {
-                    index += 1;
-                    continue;
-                }
-            }
-            let _memory_scope = p
-                .signals
-                .io
-                .cgroup()
-                .map(trames_vfs::CgroupTask::memory_scope);
-            let execution = ExecutionTime::begin(p, slot);
-            p.linux.vfs.sync_task_namespaces();
-            p.linux.vfs.set_process_context(job.work.pid);
-            p.linux.vfs.set_lock_owner(p.tgid);
-            let control = p.signals.io.lifecycle().enter(&p.signals.io, job.work.pid);
-            let number = crate::profile::number(&*job.work.cpu);
-            let args = core::array::from_fn(|i| crate::profile::argument(&*job.work.cpu, i));
-            let result = self.dispatch_call(epoch, job, p, number, args);
-            execution.syscall(job, report);
-            let result = result?;
-            p.memory.memory_report();
-            control.finish(job.stop_hold());
-            if let Some(cgroup) = p.signals.io.cgroup() {
-                cgroup.acknowledge();
-            }
+                Ok(result)
+            })?;
             match result {
                 None => {
                     index += 1;

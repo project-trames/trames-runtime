@@ -44,35 +44,22 @@ impl<C: Cpu> Lifecycle<C> {
                 job.work.control.refund(1);
                 continue;
             }
-            let _memory_scope = p
-                .signals
-                .io
-                .cgroup()
-                .map(trames_vfs::CgroupTask::memory_scope);
-            let execution = ExecutionTime::begin(p, slot);
-            let _execution = job.domain.as_ref().expect("native mm").enter_scoped(slot);
-            let control = p.signals.io.lifecycle().enter(&p.signals.io, job.work.pid);
-            let a = crate::profile::native_arguments(&*job.work.cpu);
-            // A changed backing may invalidate a stub observation. Retry before
-            // effects with the same bounded rule as solo execution; an unstable
-            // entry becomes its original guest fault, never an owner handoff.
-            let mut registry = cache.worker(&mut job.stats.native);
-            let mut attempt = invoke(
-                p,
-                &job.work,
-                &mut registry,
-                pc,
-                module,
-                function,
-                a,
-                epoch,
-                &mut job.stats.gpu,
-            );
-            for _ in 0..2 {
-                if !matches!(attempt, crate::gpu::Attempt::Checkpoint) {
-                    break;
-                }
-                attempt = invoke(
+            let current = p.signals.io.clone();
+            current.kernel_stack.run(|| {
+                let _memory_scope = p
+                    .signals
+                    .io
+                    .cgroup()
+                    .map(trames_vfs::CgroupTask::memory_scope);
+                let execution = ExecutionTime::begin(p, slot);
+                let _execution = job.domain.as_ref().expect("native mm").enter_scoped(slot);
+                let control = p.signals.io.lifecycle().enter(&p.signals.io, job.work.pid);
+                let a = crate::profile::native_arguments(&*job.work.cpu);
+                // A changed backing may invalidate a stub observation. Retry before
+                // effects with the same bounded rule as solo execution; an unstable
+                // entry becomes its original guest fault, never an owner handoff.
+                let mut registry = cache.worker(&mut job.stats.native);
+                let mut attempt = invoke(
                     p,
                     &job.work,
                     &mut registry,
@@ -83,54 +70,70 @@ impl<C: Cpu> Lifecycle<C> {
                     epoch,
                     &mut job.stats.gpu,
                 );
-            }
-            match attempt {
-                crate::gpu::Attempt::Complete(Ok(value)) => {
-                    crate::profile::complete_native(
-                        &mut *job.work.cpu,
-                        pc,
-                        value.value,
-                        value.fallback,
-                    );
-                    job.stats.instructions += 1;
-                }
-                crate::gpu::Attempt::Blocked(pending) => {
-                    // Compile/fence acceptance retires exactly once. Waiting
-                    // for the context before acceptance returns the reservation.
-                    if pending.compile.is_some() {
-                        job.stats.instructions += 1;
-                    } else {
-                        job.work.control.refund(1);
+                for _ in 0..2 {
+                    if !matches!(attempt, crate::gpu::Attempt::Checkpoint) {
+                        break;
                     }
-                    p.signals.io.proc_view.waiting(true);
-                    job.stats.gpu.waits += 1;
-                    job.gpu_pending = Some(pending);
+                    attempt = invoke(
+                        p,
+                        &job.work,
+                        &mut registry,
+                        pc,
+                        module,
+                        function,
+                        a,
+                        epoch,
+                        &mut job.stats.gpu,
+                    );
                 }
-                failed => {
-                    let error = match failed {
-                        crate::gpu::Attempt::Complete(Err(error)) => error,
-                        crate::gpu::Attempt::Checkpoint => Error::InvalidEntry,
-                        _ => unreachable!(),
-                    };
-                    job.work.control.refund(1);
-                    job.entry.outcome = Some(crate::profile::SliceOutcome::Fault(
-                        crate::workers::native_fault(
+                match attempt {
+                    crate::gpu::Attempt::Complete(Ok(value)) => {
+                        crate::profile::complete_native(
                             &mut *job.work.cpu,
-                            error,
                             pc,
-                            module,
-                            function,
-                            &mut job.stats.rejected_native,
-                        ),
-                    ));
+                            value.value,
+                            value.fallback,
+                        );
+                        job.stats.instructions += 1;
+                    }
+                    crate::gpu::Attempt::Blocked(pending) => {
+                        // Compile/fence acceptance retires exactly once. Waiting
+                        // for the context before acceptance returns the reservation.
+                        if pending.compile.is_some() {
+                            job.stats.instructions += 1;
+                        } else {
+                            job.work.control.refund(1);
+                        }
+                        p.signals.io.proc_view.waiting(true);
+                        job.stats.gpu.waits += 1;
+                        job.gpu_pending = Some(pending);
+                    }
+                    failed => {
+                        let error = match failed {
+                            crate::gpu::Attempt::Complete(Err(error)) => error,
+                            crate::gpu::Attempt::Checkpoint => Error::InvalidEntry,
+                            _ => unreachable!(),
+                        };
+                        job.work.control.refund(1);
+                        job.entry.outcome = Some(crate::profile::SliceOutcome::Fault(
+                            crate::workers::native_fault(
+                                &mut *job.work.cpu,
+                                error,
+                                pc,
+                                module,
+                                function,
+                                &mut job.stats.rejected_native,
+                            ),
+                        ));
+                    }
                 }
-            }
-            p.memory.memory_report();
-            control.finish(job.stop_hold());
-            if let Some(cgroup) = p.signals.io.cgroup() {
-                cgroup.acknowledge();
-            }
-            report.time[3] += execution.finish(&mut job.stats);
+                p.memory.memory_report();
+                control.finish(job.stop_hold());
+                if let Some(cgroup) = p.signals.io.cgroup() {
+                    cgroup.acknowledge();
+                }
+                report.time[3] += execution.finish(&mut job.stats);
+            });
         }
     }
 }

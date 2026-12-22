@@ -133,6 +133,8 @@ impl Inbox {
     }
 }
 pub struct IoTask {
+    /// Follows the original thread through worker migration and exec.
+    pub kernel_stack: trames_shared::kernel_stack::TaskStack,
     pub(crate) posix_timers: trames_shared::Published<Arc<crate::timers::CpuSchedule>>,
     // Synchronous task control, including exec rebind and tracer exit.
     // A competing vCPU must observe the completed transition. No tracee
@@ -197,6 +199,7 @@ type FutexExit = (
 impl Default for IoTask {
     fn default() -> Self {
         Self {
+            kernel_stack: Default::default(),
             posix_timers: Default::default(),
             trace: Default::default(),
             thread_wait: Default::default(),

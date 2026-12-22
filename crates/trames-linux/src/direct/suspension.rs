@@ -23,7 +23,70 @@ pub struct PendingIo(Box<State>);
 /// copies remain armed and never acquire this representation.
 pub struct DetachedIo(Box<State>);
 
+/// A synchronous Linux call retains its original operands on the task stack.
+/// The queue sees its wake sources and the independently observable parts
+/// (signal policy, FUSE interrupt, deadlines and submitted requests). It never
+/// needs to borrow this frame. The direct embedding and async interfaces keep
+/// using the same accepted operation, without requiring a scheduler.
+pub(super) enum Operand {
+    Byte(super::RetainedByte),
+    Message(super::RetainedMessage),
+    Flock(trames_vfs::FlockRequest),
+    Record(trames_vfs::RecordWait),
+}
+
+impl Parked {
+    pub fn retained_byte(&self) -> Option<&super::RetainedByte> {
+        match &self.operand {
+            Some(Operand::Byte(file)) => Some(file),
+            _ => None,
+        }
+    }
+    pub fn take_retained_byte(&mut self) -> super::RetainedByte {
+        let Some(Operand::Byte(file)) = self.operand.take() else {
+            unreachable!()
+        };
+        file
+    }
+    pub fn retained_message(&self) -> Option<&super::RetainedMessage> {
+        match &self.operand {
+            Some(Operand::Message(message)) => Some(message),
+            _ => None,
+        }
+    }
+    pub fn flock_request(&self) -> Option<&trames_vfs::FlockRequest> {
+        match &self.operand {
+            Some(Operand::Flock(request)) => Some(request),
+            _ => None,
+        }
+    }
+    pub(crate) fn record_request(&self) -> Option<&trames_vfs::RecordWait> {
+        match &self.operand {
+            Some(Operand::Record(request)) => Some(request),
+            _ => None,
+        }
+    }
+}
 impl PendingIo {
+    pub fn suspend_task(&mut self) -> impl FnOnce(Option<&mut Self>) + Send + 'static + use<> {
+        // Independent file completion can outlive us. Keep only the original
+        // output destination on the stack while its request remains visible.
+        let operand = self.operand.take();
+        let output = self
+            .file
+            .as_mut()
+            .map(|file| core::mem::replace(&mut file.output, super::FileOutput::None));
+        move |next| {
+            if let Some(wait) = next {
+                wait.operand = operand;
+                if let Some(output) = output {
+                    wait.file.as_mut().expect("original file wait").output = output;
+                }
+            } else if let Some(Operand::Byte(file)) = operand {
+                file.cancel_read_copy();
+            }
+        }
+    }
     pub(super) fn detach(self) -> Parked {
         let State::Armed(state) = *self.0 else {
             unreachable!()

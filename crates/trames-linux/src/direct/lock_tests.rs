@@ -114,7 +114,7 @@ fn handoff_preserves_original_range_and_rechecks_posix_membership() {
         else {
             panic!("original record wait must release the execution slot")
         };
-        let request = pending.record.as_ref().unwrap().clone();
+        let request = pending.record_request().unwrap().clone();
         peer.close(b).unwrap();
         assert_eq!(peer.open_at(-100, b"/replacement", 0x42, 0o600).unwrap(), b);
         memory.write_array(0x1000, flock(2)).unwrap();
@@ -250,7 +250,7 @@ fn range_input_keeps_the_original_file_and_copied_prefix_across_reuse() {
             d.start(25, args, &mut m, 2, &Arc::downgrade(&target), None)
                 .unwrap(),
         );
-        assert!(wait.record.is_none());
+        assert!(wait.record_request().is_none());
         v.close(fd).unwrap();
         assert_eq!(v.open_at(-100, b"/new", 0x42, 0o600).unwrap(), fd);
         m.memory.write_array(0x2ff0, 2u16.to_le_bytes()).unwrap();
@@ -346,7 +346,7 @@ fn range_page_wait_cancels_or_transfers_once_to_the_inode_wait() {
             let IoAttempt::Blocked(wait) = next else {
                 panic!("SETLKW did not wait")
             };
-            assert!(wait.record.is_some() && wait.file_pending_ref().is_none());
+            assert!(wait.record_request().is_some() && wait.file_pending_ref().is_none());
             m.memory.write_array(0x2ff0, flock(2)).unwrap();
             v.record_lock_set(fd, trames_vfs::RecordLock { kind: 2, ..lock })
                 .unwrap();

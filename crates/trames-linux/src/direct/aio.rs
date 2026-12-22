@@ -1298,7 +1298,7 @@ impl DirectSyscalls {
             call.deadline
         };
         self.park(Parked {
-            message: None,
+            operand: None,
             process_vm: None,
             binder: None,
             aio: Some(call),
@@ -1306,9 +1306,6 @@ impl DirectSyscalls {
             args: a,
             deadline,
             signal,
-            flock: None,
-            record: None,
-            retained_byte: None,
             retained_socket: None,
             native_tcp: None,
             resource_deadline: None,

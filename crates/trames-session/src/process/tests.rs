@@ -52,7 +52,9 @@ fn linux_unshare_vm_and_sighand_track_separate_processes_and_retirement() {
         let mut p = process();
         let mut io = trames_linux::CapturedOutput::default();
         let memory = p.memory.share();
-        let peer = p.fork_state(memory, false, false, shared, Arc::default());
+        let peer = p
+            .fork_state(memory, false, false, shared, Arc::default())
+            .unwrap();
         let observer = peer.space.clone();
         let snapshot = p.space.clone();
         for retired in [false, true] {
@@ -140,7 +142,8 @@ fn reset_hand_is_published_before_another_shared_thread_can_deliver_it() {
     let mut p = process();
     k.processes.insert(
         2,
-        p.fork_state(p.memory.clone(), false, false, true, Default::default()),
+        p.fork_state(p.memory.clone(), false, false, true, Default::default())
+            .unwrap(),
     );
     let mut io = trames_linux::CapturedOutput::default();
     for (offset, value) in [(0, 0x4000u64), (8, 0x80000000), (16, 0), (24, 0)] {
@@ -1707,7 +1710,7 @@ fn process_with_presence(presence: Arc<trames_kernel::task::Presence>) -> Box<Pr
         state: State::Ready,
         signals: Signals {
             presence,
-            ..Signals::default()
+            ..Signals::default().prepare_task().unwrap()
         },
         wait_event: Default::default(),
         children: Default::default(),
@@ -4294,7 +4297,8 @@ fn close_range_unshare_detaches_only_callers_shared_table() {
     let fd = p.linux.vfs.open_at(-100, b"/file", 0x42, 0o600).unwrap();
     k.processes.insert(
         2,
-        p.fork_state(p.memory.clone(), true, true, true, Default::default()),
+        p.fork_state(p.memory.clone(), true, true, true, Default::default())
+            .unwrap(),
     );
     assert_eq!(
         k.syscall(

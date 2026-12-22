@@ -144,7 +144,7 @@ fn shared_anonymous_waits_keep_original_event_timer_and_inotify_after_fd_reuse()
                 )
                 .unwrap(),
         );
-        assert!(wait.retained_byte.is_some());
+        assert!(wait.retained_byte().is_some());
         assert_eq!(v.shared_files().close(fd, 1), Some(Ok(())));
         assert_eq!(v.eventfd(9, O_NONBLOCK).unwrap(), fd);
         match kind {
@@ -1291,7 +1291,7 @@ fn blocking_flock_notification_and_retry_keep_original_lease_after_fd_reuse() {
     assert!(direct.invoke_file(32, args, &mut m).is_none());
     assert_eq!(v.flock(b, 6), Err(Errno(11)));
     v.flock(b, 5).unwrap();
-    let wait = pending(
+    let mut wait = pending(
         direct
             .start(32, args, &mut m, 1, &Arc::downgrade(&target), None)
             .unwrap(),
@@ -1299,7 +1299,11 @@ fn blocking_flock_notification_and_retry_keep_original_lease_after_fd_reuse() {
     assert!(!wait.signal.ready());
     // The failed EX conversion released a's SH, allowing b to convert.
     v.flock(b, 6).unwrap();
-    let request = wait.flock.as_ref().unwrap().clone();
+    let request = wait.flock_request().unwrap().clone();
+    let task = trames_shared::kernel_stack::TaskStack::default();
+    task.prepare().unwrap();
+    task.dispatch(&mut wait, |w| ((), Some(w.suspend_task())));
+    assert!(wait.flock_request().is_none());
     let (_, retained) = v.retain_flock(a, 2).unwrap();
     v.close(a).unwrap();
     let reused = v.open_at(-100, b"/new", 0x42, 0o600).unwrap();
@@ -1307,6 +1311,8 @@ fn blocking_flock_notification_and_retry_keep_original_lease_after_fd_reuse() {
     v.flock(reused, 6).unwrap();
     v.flock(b, 8).unwrap();
     assert!(wait.signal.ready());
+    task.withdraw(&mut wait);
+    assert!(wait.flock_request().unwrap().same_owner(&request));
     assert_eq!(complete(direct.resume(wait, &mut m)), Ok(0));
     assert_eq!(v.flock(b, 6), Err(Errno(11)));
     assert_eq!(direct.fd_control_completed(), 1);
@@ -1586,6 +1592,50 @@ fn parked_epoll_subscribes_to_a_new_interest_without_a_cohort_restart() {
     );
 }
 #[test]
+fn sleeping_reader_owns_the_original_pipe_until_rejoin_or_retirement() {
+    for cancel in [false, true] {
+        let mut v = Vfs::default();
+        let [reader, writer] = v.pipe(0).unwrap();
+        let direct = DirectSyscalls::default().with_membership(v.shared_files());
+        let target: Arc<dyn IoWake> = Arc::new(Target);
+        let mut m = memory();
+        let args = [reader as u64, 0x1100, 1, 0, 0, 0];
+        let mut wait = pending(
+            direct
+                .start(63, args, &mut m, 1, &Arc::downgrade(&target), None)
+                .unwrap(),
+        );
+        let stack = trames_shared::kernel_stack::TaskStack::default();
+        stack.prepare().unwrap();
+        stack.dispatch(&mut wait, |w| ((), Some(w.suspend_task())));
+        assert!(wait.retained_byte().is_none());
+        v.close(reader).unwrap();
+        let [other, other_writer] = v.pipe(0).unwrap();
+        assert_eq!(other, reader);
+        v.write(other_writer, b"n").unwrap();
+        assert!(!wait.signal.ready());
+        v.write(writer, b"o").unwrap();
+        assert!(wait.signal.ready());
+        if cancel {
+            stack.retire();
+            assert!(wait.retained_byte().is_none());
+        } else {
+            let wait = std::thread::spawn(move || {
+                stack.withdraw(&mut wait);
+                wait
+            })
+            .join()
+            .unwrap();
+            assert!(wait.retained_byte().is_some());
+            assert_eq!(complete(direct.resume(wait, &mut m)), Ok(1));
+            assert_eq!(m.read_array::<1>(0x1100).unwrap(), *b"o");
+        }
+        assert_eq!(v.write(writer, b"x"), Err(Errno(32)));
+        assert_eq!(v.read(other, 1).unwrap(), b"n");
+    }
+}
+
+#[test]
 fn shared_byte_wait_and_fresh_dispatch_keep_original_ofd_after_close_and_reuse() {
     let mut vfs = Vfs::default();
     let [reader, writer] = vfs.pipe(0).unwrap();
@@ -1598,14 +1648,14 @@ fn shared_byte_wait_and_fresh_dispatch_keep_original_ofd_after_close_and_reuse()
             .start(63, args, &mut m, 1, &Arc::downgrade(&target), None)
             .unwrap(),
     );
-    assert!(wait.retained_byte.is_some());
+    assert!(wait.retained_byte().is_some());
     assert!(!wait.signal.ready());
     vfs.close(reader).unwrap();
     let [replacement, replacement_writer] = vfs.pipe(0).unwrap();
     assert_eq!(replacement, reader);
     vfs.write(replacement_writer, b"n").unwrap();
     assert!(!wait.signal.ready());
-    let retained = wait.retained_byte.clone().unwrap();
+    let retained = wait.retained_byte().cloned().unwrap();
     drop(wait); // checkpoint drops subscriptions, not accepted authority.
     let fresh = DirectSyscalls::default();
     let wait =
@@ -1644,10 +1694,7 @@ fn blocking_pipe_scalar_and_vector_writes_retain_progress_without_replaying_byte
                     .start_owned_byte(None, number, args, &mut memory, 1, &Arc::downgrade(&target))
                     .unwrap(),
             );
-            assert_eq!(
-                wait.retained_byte.as_ref().unwrap().partial_write(),
-                Some(65536)
-            );
+            assert_eq!(wait.retained_byte().unwrap().partial_write(), Some(65536));
             if close_reader {
                 vfs.close(reader).unwrap();
                 assert_eq!(
@@ -1703,8 +1750,7 @@ fn unix_stream_resumes_the_original_vectors_and_returns_partial_progress() {
                     .unwrap(),
             );
             let count = wait
-                .retained_byte
-                .as_ref()
+                .retained_byte()
                 .unwrap()
                 .interrupted(&mut memory)
                 .unwrap()

@@ -333,17 +333,15 @@ impl<C: Cpu> Process<C> {
             || self
                 .byte_wait
                 .as_ref()
-                .and_then(|wait| wait.retained_byte.as_ref())
+                .and_then(|wait| wait.retained_byte())
                 .is_some_and(|byte| byte.shares_resources(fds))
     }
     /// Original accepted calls can rearm their actual event source. New calls
     /// still use Snapshot::admit and evaluate policy only at their SVC entry.
     fn worker_event_wait(&self, id: u32) -> bool {
-        if self
-            .byte_wait
-            .as_ref()
-            .is_some_and(|w| w.process_transfer() || w.message.is_some() || w.binder.is_some())
-        {
+        if self.byte_wait.as_ref().is_some_and(|w| {
+            w.process_transfer() || w.retained_message().is_some() || w.binder.is_some()
+        }) {
             return true;
         }
         if self.held_io.file.is_some()
@@ -396,11 +394,9 @@ impl<C: Cpu> Process<C> {
     }
 
     fn worker_io_candidate(&self, id: u32) -> bool {
-        if self
-            .byte_wait
-            .as_ref()
-            .is_some_and(|w| w.process_transfer() || w.message.is_some() || w.binder.is_some())
-        {
+        if self.byte_wait.as_ref().is_some_and(|w| {
+            w.process_transfer() || w.retained_message().is_some() || w.binder.is_some()
+        }) {
             return true;
         }
         if matches!(
@@ -444,11 +440,7 @@ impl<C: Cpu> Process<C> {
                 .held_io
                 .byte
                 .as_ref()
-                .or_else(|| {
-                    self.byte_wait
-                        .as_ref()
-                        .and_then(|w| w.retained_byte.as_ref())
-                })
+                .or_else(|| self.byte_wait.as_ref().and_then(|w| w.retained_byte()))
                 .is_some_and(|file| file.local_message_entry().is_some() || file.is_pty())
             {
                 return true;
@@ -590,13 +582,17 @@ impl<C: Cpu> Process<C> {
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     fn fork(&self) -> Box<Self> {
-        let child = self.fork_state(self.memory.clone(), false, false, false, Default::default());
+        let child = self
+            .fork_state(self.memory.clone(), false, false, false, Default::default())
+            .unwrap();
         child.bind_signals();
         child
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     fn fork_with_memory(&self, memory: Memory) -> Box<Self> {
-        let child = self.fork_state(memory, true, true, true, Default::default());
+        let child = self
+            .fork_state(memory, true, true, true, Default::default())
+            .unwrap();
         child.bind_signals();
         child
     }
@@ -607,15 +603,17 @@ impl<C: Cpu> Process<C> {
         shared_fs: bool,
         shared_actions: bool,
         presence: Arc<trames_kernel::task::Presence>,
-    ) -> Box<Self> {
-        self.child_state(
+    ) -> Result<Box<Self>, Errno> {
+        let mut signals = self.signals.fork(shared_actions).prepare_task()?;
+        signals.presence = presence;
+        Ok(self.child_state(
             memory,
             shared_files,
             shared_fs,
             shared_actions,
-            presence,
+            signals,
             |shared_vm| self.cpu.fork_cpu(shared_vm).into(),
-        )
+        ))
     }
     fn child_state(
         &self,
@@ -623,7 +621,7 @@ impl<C: Cpu> Process<C> {
         shared_files: bool,
         shared_fs: bool,
         shared_actions: bool,
-        presence: Arc<trames_kernel::task::Presence>,
+        signals: Signals,
         registers: impl FnOnce(bool) -> crate::registers::Registers<C>,
     ) -> Box<Self> {
         // Bind allocation metadata to actual Memory identity, including test
@@ -636,8 +634,6 @@ impl<C: Cpu> Process<C> {
         linux.vfs.credentials.caps.no_new_privs =
             self.linux.vfs.credentials.caps.no_new_privs.fork();
         let limits = self.limits.fork(&linux.vfs);
-        let mut signals = self.signals.fork(shared_actions);
-        signals.presence = presence;
         Box::new(Self {
             trace: Default::default(),
             entry: Default::default(),
@@ -2950,7 +2946,7 @@ impl<C: Cpu> Kernel<C> {
         let local = p
             .byte_wait
             .as_ref()
-            .and_then(|wait| wait.retained_byte.as_ref())
+            .and_then(|wait| wait.retained_byte())
             .or(p.held_io.byte.as_ref())
             .filter(|file| file.local_message_entry().is_some())
             .cloned();
@@ -3200,7 +3196,7 @@ impl<C: Cpu> Kernel<C> {
                     .is_some_and(trames_linux::RetainedByte::is_pty)
                     || p.byte_wait
                         .as_ref()
-                        .and_then(|w| w.retained_byte.as_ref())
+                        .and_then(|w| w.retained_byte())
                         .is_some_and(trames_linux::RetainedByte::is_pty)
                     || p.linux.vfs.pty(a[0] as u32).ok().flatten().is_some())
                 && p.linux.vfs.terminal_task().is_some()
@@ -5094,6 +5090,9 @@ pub(super) fn run<C: Cpu>(
     runtime.linux.vfs.monotonic.epoch(started);
     runtime.linux.set_uring_clock(started);
     super::clock::initialize::<C>(&mut runtime.memory, &mut runtime.linux, started)?;
+    let root_signals = Signals::default()
+        .prepare_task()
+        .map_err(|_| trames_memory::MemoryError::Limit)?;
     let mut linux = core::mem::replace(&mut runtime.linux, Linux::new(0));
     linux.vfs.reset_terminal_task();
     let limits = trames_kernel::limits::Limits::new(&linux.vfs);
@@ -5129,7 +5128,7 @@ pub(super) fn run<C: Cpu>(
         state: State::Ready,
         signals: Signals {
             presence: root_presence,
-            ..Signals::default()
+            ..root_signals
         },
         wait_event: Default::default(),
         children: Default::default(),

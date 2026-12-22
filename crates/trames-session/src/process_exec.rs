@@ -273,6 +273,7 @@ impl<C: Cpu> Kernel<C> {
                 p.cpu_time += t.cpu_time;
 
                 t.signals.io.exit();
+                t.signals.io.kernel_stack.retire();
                 Self::cancel_native_task(&t);
                 {
                     let task = &mut *t;

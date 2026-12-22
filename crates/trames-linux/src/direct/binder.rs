@@ -178,16 +178,13 @@ impl DirectSyscalls {
         self.resume_binder(
             Parked {
                 aio: None,
-                message: None,
+                operand: None,
                 process_vm: None,
                 binder: Some(call),
                 number: 29,
                 args,
                 deadline: None,
                 signal,
-                flock: None,
-                record: None,
-                retained_byte: None,
                 retained_socket: None,
                 native_tcp: None,
                 resource_deadline: None,

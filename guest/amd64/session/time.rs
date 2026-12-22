@@ -313,10 +313,13 @@ pub fn sleep(at: u64) {
         // Peer IPI or device beat an armed deadline: keep the hardware timer
         // lazily armed (zero disarm trap) and clear only the logical deadline.
         super::session::local().timer.store(0, Relaxed);
+        // The device completion may touch a freshly reused supervisor alias.
+        // Rejoin the kernel mapping epoch before accessing any such object.
+        crate::arch::kernel_map::resume(previous);
         if session::devices_enabled() && (fired & 4 != 0) {
             session::device_interrupt();
         }
-        break;
+        return;
     }
     crate::arch::kernel_map::resume(previous);
 }

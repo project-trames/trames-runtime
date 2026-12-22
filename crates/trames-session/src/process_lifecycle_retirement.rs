@@ -586,284 +586,290 @@ impl<C: Cpu> Lifecycle<C> {
         } else {
             None
         };
-        if !work.retired {
-            if let Some(done) = &mut work.done {
-                if let Some(wait) = done.waiting.take() {
-                    wait.retire();
+        let current = p.signals.io.clone();
+        current.kernel_stack.run(|| {
+            let p = &mut *custody;
+            if !work.retired {
+                if let Some(done) = &mut work.done {
+                    if let Some(wait) = done.waiting.take() {
+                        wait.retire();
+                    }
+                    if let Some(call) = done.io.retry().and_then(|io| io.held.binder.as_ref()) {
+                        call.cancel();
+                    }
+                    Kernel::<C>::log_worker_diagnostics(p, done);
+                    p.linux.vfs.sync_task_namespaces();
+                    done.cpu.transfer_to(&mut p.cpu);
+                    p.trace = core::mem::take(&mut done.trace);
+                    p.signals.finish_io();
+                    p.last_cpu = done.stats.worker;
+                    p.cpu_time += done.stats.elapsed;
+                    for group in core::mem::take(&mut done.exit_groups) {
+                        self.exit_groups.watch(&group);
+                    }
+                } else {
+                    if epoch.contains(work.pid) {
+                        return Ok(None);
+                    }
+                    let id = p.memory.coordinator_ownership().0;
+                    if !owned.contains(&id) && epoch.contains_memory(id) {
+                        if !p.aio_must_finish_on_exit() {
+                            Kernel::<C>::cancel_native_task(p);
+                        }
+                        p.state = State::Zombie(work.status);
+                        return Ok(Some(Wait::Memory(id)));
+                    }
+                    let mut registry = self.registry.worker();
+                    let mut view = C::Access::acquire(&mut p.memory, &mut registry)?;
+                    if view.is_none() {
+                        let signal = trames_shared::IoSignal::new(work.pid, target());
+                        let subscriptions = layouts::wait_access(&p.memory, &signal);
+                        return Ok(Some(Wait::Resource(tasks::AdmissionWait {
+                            signal,
+                            subscriptions,
+                        })));
+                    }
+                    let view = view.as_mut().unwrap();
+                    C::bind_access(view);
+                    if let Some(call) = p
+                        .held_io
+                        .aio
+                        .as_ref()
+                        .or_else(|| p.byte_wait.as_ref()?.aio.as_ref())
+                        .filter(|call| call.must_finish_on_exit())
+                        .cloned()
+                    {
+                        let source =
+                            trames_linux::DirectSyscalls::new(p.linux.vfs.direct_descriptors())
+                                .with_task_aio(&p.linux)
+                                .with_file_executor(self.layouts.file_executor())
+                                .with_file_layouts(self.layouts.clone())
+                                .with_paths(p.linux.vfs.path_queries())
+                                .with_task_signal(p.signals.io.clone());
+                        let _actor = trames_vfs::FileActorScope::enter_with_sync(
+                            p.signals.io.credentials().clone(),
+                            work.pid,
+                            source.sync_executor(),
+                        );
+                        let (number, args) = call.entry();
+                        match source.drain_aio_exit(call, view, work.pid, &target()) {
+                            trames_linux::IoAttempt::Complete(result) => {
+                                p.signals.io.io.complete(number, args[3], result);
+                                p.held_io.aio = None;
+                                p.byte_wait = None;
+                            }
+                            trames_linux::IoAttempt::Blocked(wait) => {
+                                let signal = wait.signal.clone();
+                                p.held_io.aio = None;
+                                p.byte_wait = Some(wait);
+                                return Ok(Some(Wait::Resource(tasks::AdmissionWait {
+                                    signal,
+                                    subscriptions: Vec::new(),
+                                })));
+                            }
+                            trames_linux::IoAttempt::HostError(error) => {
+                                return Err(RuntimeError::Backend(error.to_string()))
+                            }
+                            _ => unreachable!("accepted AIO exit owns no structural import"),
+                        }
+                    }
+                    if let State::Waiting(crate::run_queue::WaitState::Futex { wait, .. }) =
+                        &p.state
+                    {
+                        wait.cancel();
+                    }
+                    let task = p.signals.io.clone();
+                    if let Some(call) = p
+                        .held_io
+                        .binder
+                        .as_ref()
+                        .or_else(|| p.byte_wait.as_ref()?.binder.as_ref())
+                    {
+                        call.cancel();
+                    }
+                    let Some(last) = task.try_exit(work.pid, work.status) else {
+                        return Ok(None);
+                    };
+                    p.linux.vfs.sync_task_namespaces();
+                    p.linux.vfs.set_lock_owner(p.tgid);
+                    p.linux.vfs.binder_exit(work.pid, last);
+                    if last {
+                        p.linux.vfs.release_process_locks();
+                        self.timers.clear_process(p.tgid, false);
+                    }
+                    Kernel::<C>::cancel_native_task(p);
+                    p.linux.cancel_uring(&mut p.memory, work.pid);
+                    let files = p.linux.vfs.file_table_owner();
+                    let context = p.linux.vfs.context_owner();
+                    let futex = crate::futex::Authority::new(self.futexes.clone(), p.vm_id);
+                    p.linux.vfs.retire_sem_undo(p.tgid);
+                    let exit = crate::worker_syscalls::ExitResources {
+                        session_keys: &p.linux.session_keys,
+                        task: &task,
+                        files: &files,
+                        context: context.as_ref(),
+                        parents: &p.signals.io_directory.parents,
+                        uid: p.linux.vfs.credentials.uid,
+                        futex: &futex,
+                        native: Some(&p.space),
+                    }
+                    .retire(work.status, last, view);
+                    for group in exit.groups {
+                        self.exit_groups.watch(&group);
+                    }
+                    // Drop access before the final publication of this mm.
                 }
-                if let Some(call) = done.io.retry().and_then(|io| io.held.binder.as_ref()) {
-                    call.cancel();
+                p.linux.vfs.set_lock_owner(p.tgid);
+                p.linux.vfs.collect_retired_descriptors();
+                Kernel::<C>::clear_exit_resources(p);
+                if let Some(done) = &mut work.done {
+                    done.io = crate::run_queue::Io::Idle;
                 }
-                Kernel::<C>::log_worker_diagnostics(p, done);
-                p.linux.vfs.sync_task_namespaces();
-                done.cpu.transfer_to(&mut p.cpu);
-                p.trace = core::mem::take(&mut done.trace);
-                p.signals.finish_io();
-                p.last_cpu = done.stats.worker;
-                p.cpu_time += done.stats.elapsed;
-                for group in core::mem::take(&mut done.exit_groups) {
-                    self.exit_groups.watch(&group);
-                }
-            } else {
-                if epoch.contains(work.pid) {
-                    return Ok(None);
-                }
+                work.retired = true;
+            }
+            // Resume the original exit before releasing mm. A completed store
+            // can still owe a key lookup or notification after clear_tid is zero.
+            if p.signals.io.futex_exit.with(|progress| progress.is_some()) {
                 let id = p.memory.coordinator_ownership().0;
                 if !owned.contains(&id) && epoch.contains_memory(id) {
-                    if !p.aio_must_finish_on_exit() {
-                        Kernel::<C>::cancel_native_task(p);
-                    }
-                    p.state = State::Zombie(work.status);
                     return Ok(Some(Wait::Memory(id)));
                 }
                 let mut registry = self.registry.worker();
-                let mut view = C::Access::acquire(&mut p.memory, &mut registry)?;
-                if view.is_none() {
+                let Some(mut view) = C::Access::acquire(&mut p.memory, &mut registry)? else {
                     let signal = trames_shared::IoSignal::new(work.pid, target());
                     let subscriptions = layouts::wait_access(&p.memory, &signal);
                     return Ok(Some(Wait::Resource(tasks::AdmissionWait {
                         signal,
                         subscriptions,
                     })));
-                }
-                let view = view.as_mut().unwrap();
-                C::bind_access(view);
-                if let Some(call) = p
-                    .held_io
-                    .aio
-                    .as_ref()
-                    .or_else(|| p.byte_wait.as_ref()?.aio.as_ref())
-                    .filter(|call| call.must_finish_on_exit())
-                    .cloned()
-                {
-                    let source =
-                        trames_linux::DirectSyscalls::new(p.linux.vfs.direct_descriptors())
-                            .with_task_aio(&p.linux)
-                            .with_file_executor(self.layouts.file_executor())
-                            .with_file_layouts(self.layouts.clone())
-                            .with_paths(p.linux.vfs.path_queries())
-                            .with_task_signal(p.signals.io.clone());
-                    let _actor = trames_vfs::FileActorScope::enter_with_sync(
-                        p.signals.io.credentials().clone(),
-                        work.pid,
-                        source.sync_executor(),
-                    );
-                    let (number, args) = call.entry();
-                    match source.drain_aio_exit(call, view, work.pid, &target()) {
-                        trames_linux::IoAttempt::Complete(result) => {
-                            p.signals.io.io.complete(number, args[3], result);
-                            p.held_io.aio = None;
-                            p.byte_wait = None;
-                        }
-                        trames_linux::IoAttempt::Blocked(wait) => {
-                            let signal = wait.signal.clone();
-                            p.held_io.aio = None;
-                            p.byte_wait = Some(wait);
-                            return Ok(Some(Wait::Resource(tasks::AdmissionWait {
-                                signal,
-                                subscriptions: Vec::new(),
-                            })));
-                        }
-                        trames_linux::IoAttempt::HostError(error) => {
-                            return Err(RuntimeError::Backend(error.to_string()))
-                        }
-                        _ => unreachable!("accepted AIO exit owns no structural import"),
-                    }
-                }
-                if let State::Waiting(crate::run_queue::WaitState::Futex { wait, .. }) = &p.state {
-                    wait.cancel();
-                }
-                let task = p.signals.io.clone();
-                if let Some(call) = p
-                    .held_io
-                    .binder
-                    .as_ref()
-                    .or_else(|| p.byte_wait.as_ref()?.binder.as_ref())
-                {
-                    call.cancel();
-                }
-                let Some(last) = task.try_exit(work.pid, work.status) else {
-                    return Ok(None);
                 };
-                p.linux.vfs.sync_task_namespaces();
-                p.linux.vfs.set_lock_owner(p.tgid);
-                p.linux.vfs.binder_exit(work.pid, last);
-                if last {
-                    p.linux.vfs.release_process_locks();
-                    self.timers.clear_process(p.tgid, false);
-                }
-                Kernel::<C>::cancel_native_task(p);
-                p.linux.cancel_uring(&mut p.memory, work.pid);
-                let files = p.linux.vfs.file_table_owner();
-                let context = p.linux.vfs.context_owner();
+                C::bind_access(&mut view);
                 let futex = crate::futex::Authority::new(self.futexes.clone(), p.vm_id);
-                p.linux.vfs.retire_sem_undo(p.tgid);
-                let exit = crate::worker_syscalls::ExitResources {
-                    session_keys: &p.linux.session_keys,
-                    task: &task,
-                    files: &files,
-                    context: context.as_ref(),
-                    parents: &p.signals.io_directory.parents,
-                    uid: p.linux.vfs.credentials.uid,
-                    futex: &futex,
-                    native: Some(&p.space),
+                let wait = crate::profile::user(&mut view, |memory| {
+                    crate::worker_syscalls::exit_futexes(&p.signals.io, &futex, memory)
+                });
+                if let Some(wait) = wait {
+                    drop(view);
+                    let signal = trames_shared::IoSignal::new(work.pid, target());
+                    let subscriptions = p.memory.subscribe_joined_fault(&wait, &signal)?;
+                    return Ok(Some(Wait::Resource(tasks::AdmissionWait {
+                        signal,
+                        subscriptions,
+                    })));
                 }
-                .retire(work.status, last, view);
-                for group in exit.groups {
-                    self.exit_groups.watch(&group);
+            }
+            if p.memory.mapping_cleanup_pending() {
+                let id = p.memory.coordinator_ownership().0;
+                if !owned.contains(&id) && epoch.contains_memory(id) {
+                    return Ok(Some(Wait::Memory(id)));
                 }
-                // Drop access before the final publication of this mm.
-            }
-            p.linux.vfs.set_lock_owner(p.tgid);
-            p.linux.vfs.collect_retired_descriptors();
-            Kernel::<C>::clear_exit_resources(p);
-            if let Some(done) = &mut work.done {
-                done.io = crate::run_queue::Io::Idle;
-            }
-            work.retired = true;
-        }
-        // Resume the original exit before releasing mm. A completed store
-        // can still owe a key lookup or notification after clear_tid is zero.
-        if p.signals.io.futex_exit.with(|progress| progress.is_some()) {
-            let id = p.memory.coordinator_ownership().0;
-            if !owned.contains(&id) && epoch.contains_memory(id) {
-                return Ok(Some(Wait::Memory(id)));
-            }
-            let mut registry = self.registry.worker();
-            let Some(mut view) = C::Access::acquire(&mut p.memory, &mut registry)? else {
                 let signal = trames_shared::IoSignal::new(work.pid, target());
-                let subscriptions = layouts::wait_access(&p.memory, &signal);
-                return Ok(Some(Wait::Resource(tasks::AdmissionWait {
-                    signal,
-                    subscriptions,
-                })));
-            };
-            C::bind_access(&mut view);
-            let futex = crate::futex::Authority::new(self.futexes.clone(), p.vm_id);
-            let wait = crate::profile::user(&mut view, |memory| {
-                crate::worker_syscalls::exit_futexes(&p.signals.io, &futex, memory)
-            });
-            if let Some(wait) = wait {
-                drop(view);
-                let signal = trames_shared::IoSignal::new(work.pid, target());
-                let subscriptions = p.memory.subscribe_joined_fault(&wait, &signal)?;
-                return Ok(Some(Wait::Resource(tasks::AdmissionWait {
-                    signal,
-                    subscriptions,
-                })));
-            }
-        }
-        if p.memory.mapping_cleanup_pending() {
-            let id = p.memory.coordinator_ownership().0;
-            if !owned.contains(&id) && epoch.contains_memory(id) {
-                return Ok(Some(Wait::Memory(id)));
-            }
-            let signal = trames_shared::IoSignal::new(work.pid, target());
-            let subscription = p.memory.subscribe_last_task(&signal);
-            if !p.memory.reap_mapping_cleanup()? {
-                return Ok(Some(Wait::Resource(tasks::AdmissionWait {
-                    signal,
-                    subscriptions: vec![subscription],
-                })));
-            }
-        }
-        let last_mm = p.memory.coordinator_ownership().1 == 1;
-        // exit_files precedes exit_mmap. In particular a dying daemon must
-        // release /dev/fuse before waiting for its own mapped inode writeback.
-        // Final family publication still follows the original writeback wait.
-        if work.close.is_none() {
-            let mut resources = p.memory.take_closed_resources();
-            if last_mm {
-                resources.extend(p.memory.close_resources());
-            }
-            if !resources.is_empty() {
-                work.close = Some(self.layouts.close_mappings(resources, 0));
-            }
-        }
-        if let Some(close) = &work.close {
-            if !close.ready() {
-                let signal = trames_shared::IoSignal::new(work.pid, target());
-                let subscription = close.subscribe(&signal);
-                if !close.ready() {
+                let subscription = p.memory.subscribe_last_task(&signal);
+                if !p.memory.reap_mapping_cleanup()? {
                     return Ok(Some(Wait::Resource(tasks::AdmissionWait {
                         signal,
                         subscriptions: vec![subscription],
                     })));
                 }
             }
-        }
-        // Sibling threads keep observing the same mm. Sample native residency
-        // only when this mm or this thread group is actually going away.
-        if last_mm || !p.signals.io.lifecycle().has_live_members() {
-            p.signals
-                .io
-                .lifecycle()
-                .retain_image_peak(p.memory.peak_resident_bytes());
-        }
-        if last_mm {
-            p.memory.retire_memory_report();
-        }
-        let borrowed = last_mm && !p.memory.tasks_idle();
-        if borrowed {
+            let last_mm = p.memory.coordinator_ownership().1 == 1;
+            // exit_files precedes exit_mmap. In particular a dying daemon must
+            // release /dev/fuse before waiting for its own mapped inode writeback.
+            // Final family publication still follows the original writeback wait.
+            if work.close.is_none() {
+                let mut resources = p.memory.take_closed_resources();
+                if last_mm {
+                    resources.extend(p.memory.close_resources());
+                }
+                if !resources.is_empty() {
+                    work.close = Some(self.layouts.close_mappings(resources, 0));
+                }
+            }
+            if let Some(close) = &work.close {
+                if !close.ready() {
+                    let signal = trames_shared::IoSignal::new(work.pid, target());
+                    let subscription = close.subscribe(&signal);
+                    if !close.ready() {
+                        return Ok(Some(Wait::Resource(tasks::AdmissionWait {
+                            signal,
+                            subscriptions: vec![subscription],
+                        })));
+                    }
+                }
+            }
+            // Sibling threads keep observing the same mm. Sample native residency
+            // only when this mm or this thread group is actually going away.
+            if last_mm || !p.signals.io.lifecycle().has_live_members() {
+                p.signals
+                    .io
+                    .lifecycle()
+                    .retain_image_peak(p.memory.peak_resident_bytes());
+            }
+            if last_mm {
+                p.memory.retire_memory_report();
+            }
+            let borrowed = last_mm && !p.memory.tasks_idle();
+            if borrowed {
+                if work.pid != 1 {
+                    self.memory.retire(p.memory.take_address_space())?;
+                } else {
+                    p.memory.publish_retiring()?;
+                }
+            } else if p.memory.tasks_idle() {
+                p.memory.publish_joined()?;
+            }
             if work.pid != 1 {
-                self.memory.retire(p.memory.take_address_space())?;
-            } else {
-                p.memory.publish_retiring()?;
+                p.linux.vfs.retire_task_namespace();
+                if !borrowed {
+                    drop(p.memory.take_address_space());
+                }
             }
-        } else if p.memory.tasks_idle() {
-            p.memory.publish_joined()?;
-        }
-        if work.pid != 1 {
-            p.linux.vfs.retire_task_namespace();
-            if !borrowed {
-                drop(p.memory.take_address_space());
-            }
-        }
-        p.state = State::Zombie(work.status);
-        let completed = p.signals.io.finish_exit(work.pid);
-        Kernel::<C>::release_vfork(p);
-        p.auto_reap = work.pid != p.tgid;
-        if work.pid == p.tgid {
-            p.signals.io.inbox.clear();
-        }
-        if let Some(status) = completed {
-            self.exit_groups.retire(p.signals.io.lifecycle());
-            let reaped = p
-                .family
-                .registry()
-                .is_some_and(|registry| registry.complete(&p.family, status));
-            if let Some(leader) = &leader {
-                let leader = &mut *leader.write();
-                leader.state = State::Zombie(status);
-                leader.auto_reap = reaped;
-            } else {
-                p.state = State::Zombie(status);
-                p.auto_reap = reaped;
-            }
-            if p.tgid == 1 {
-                // PID 1 group completion ends this session, just as the
-                // outside-epoch driver does. No owner retirement RPC is needed.
-                epoch.complete();
-            }
-        }
-        if work.pid != 1 && !work.retain_final_registers {
+            p.state = State::Zombie(work.status);
+            let completed = p.signals.io.finish_exit(work.pid);
+            Kernel::<C>::release_vfork(p);
+            p.auto_reap = work.pid != p.tgid;
             if work.pid == p.tgid {
-                self.tasks
-                    .retire_on_wait(work.pid, &work.task, p, &self.birth.limits);
-            } else {
-                self.birth
-                    .limits
-                    .retire(work.pid, &p.signals.presence.visibility());
-                p.signals.io_directory.retire(&p.signals.io);
-                self.tasks.retire(work.pid, &work.task);
+                p.signals.io.inbox.clear();
             }
-        }
-        self.tasks.restore(work.pid, work.pid, &custody);
-        if let Some(done) = &mut work.done {
-            self.reports
-                .record(|r| r.workers.merge(core::mem::take(&mut done.stats)));
-        }
-        Ok(None)
+            if let Some(status) = completed {
+                self.exit_groups.retire(p.signals.io.lifecycle());
+                let reaped = p
+                    .family
+                    .registry()
+                    .is_some_and(|registry| registry.complete(&p.family, status));
+                if let Some(leader) = &leader {
+                    let leader = &mut *leader.write();
+                    leader.state = State::Zombie(status);
+                    leader.auto_reap = reaped;
+                } else {
+                    p.state = State::Zombie(status);
+                    p.auto_reap = reaped;
+                }
+                if p.tgid == 1 {
+                    // PID 1 group completion ends this session, just as the
+                    // outside-epoch driver does. No owner retirement RPC is needed.
+                    epoch.complete();
+                }
+            }
+            if work.pid != 1 && !work.retain_final_registers {
+                if work.pid == p.tgid {
+                    self.tasks
+                        .retire_on_wait(work.pid, &work.task, p, &self.birth.limits);
+                } else {
+                    self.birth
+                        .limits
+                        .retire(work.pid, &p.signals.presence.visibility());
+                    p.signals.io_directory.retire(&p.signals.io);
+                    self.tasks.retire(work.pid, &work.task);
+                }
+            }
+            self.tasks.restore(work.pid, work.pid, &custody);
+            if let Some(done) = &mut work.done {
+                self.reports
+                    .record(|r| r.workers.merge(core::mem::take(&mut done.stats)));
+            }
+            Ok(None)
+        })
     }
     pub(super) fn finish_retirements(&self, epoch: &Epoch<C>) -> Result<(), RuntimeError> {
         // Final drain runs only on the embedding after all execution slots

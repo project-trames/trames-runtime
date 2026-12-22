@@ -197,7 +197,7 @@ impl DirectSyscalls {
         self.park(Parked {
             number: message.number,
             args: message.args,
-            message: Some(message),
+            operand: Some(super::Operand::Message(message)),
             signal,
             _subscriptions: subscriptions,
             target: target.clone(),
@@ -205,9 +205,6 @@ impl DirectSyscalls {
             binder: None,
             aio: None,
             deadline,
-            flock: None,
-            record: None,
-            retained_byte: None,
             retained_socket: None,
             native_tcp: None,
             resource_deadline: None,

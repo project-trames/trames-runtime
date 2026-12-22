@@ -28,6 +28,12 @@ def verify(data, *, amd64=None):
     # gigabytes of empty tables for this small workload.
     if tables > 2 * (mapped // 513) + 128 // 2 + 2:
         raise ValueError(('excessive page-table growth', row.groups()))
+    stack = re.search(rb'^TASK_STACK bytes=(\d+) written=(\d+) released=(\d+)$', header, re.M)
+    if not stack:
+        raise ValueError('missing task stack diagnostics')
+    capacity, written, released = map(int, stack.groups())
+    if not 0 < written < capacity or released < 2:
+        raise ValueError(('task stack coverage', stack.groups()))
     if amd64 is not None:
         hits, aliases = re.findall(rb'^TLB .* hits=(\d+) .* aliases=(\d+) ', header, re.M)[0]
         if not int(hits) or bool(int(aliases)) != amd64:

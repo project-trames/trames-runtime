@@ -67,12 +67,17 @@ impl Creation {
     }
     #[cfg(any(target_os = "none", test))]
     fn finish(&mut self) -> Result<FileData> {
-        let Self::Issued(source, request) = self else {
+        let Self::Issued(_, request) = self else {
             unreachable!()
         };
         request.wait_ready()?;
+        // The device reply is single-consumer, including an error. A real
+        // wait above retains its original request until it can be collected.
+        let Self::Issued(source, request) = core::mem::take(self) else {
+            unreachable!()
+        };
         request.reply()?;
-        let data = source.clone().unpublished();
+        let data = source.unpublished();
         let FileData::Plain(file) = &data else {
             unreachable!()
         };

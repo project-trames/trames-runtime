@@ -2601,7 +2601,7 @@ mod tests {
                     timers: None,
 
                     restore_on_return: Default::default(),
-                    io_signals: Default::default(),
+                    io_signals: p.signals.io.clone(),
                     io_routes: Default::default(),
                     io_wake: None,
                     seccomp: p.seccomp.clone(),
@@ -2740,7 +2740,7 @@ mod tests {
                 timers: None,
 
                 restore_on_return: Default::default(),
-                io_signals: Default::default(),
+                io_signals: p.signals.io.clone(),
                 io_routes: Default::default(),
                 io_wake: None,
                 seccomp: p.seccomp.clone(),

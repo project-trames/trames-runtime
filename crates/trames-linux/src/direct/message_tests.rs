@@ -63,7 +63,7 @@ fn blocking_receive_rearms_the_original_queue_after_namespace_change_and_id_coll
         !pending.signal.ready(),
         "MSG_COPY changes no data or capacity"
     );
-    let retained = pending.message.clone().unwrap();
+    let retained = pending.retained_message().cloned().unwrap();
     drop(pending);
     let next = DirectSyscalls::default().with_resources(next);
     assert_eq!(

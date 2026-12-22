@@ -23,7 +23,10 @@ fn snapshot(direct: trames_linux::DirectSyscalls) -> crate::worker_syscalls::Sna
         timers: None,
 
         restore_on_return: Default::default(),
-        io_signals: Default::default(),
+        io_signals: trames_kernel::signal::Signals::default()
+            .prepare_task()
+            .unwrap()
+            .io,
         io_routes: Default::default(),
         io_wake: None,
         futex: Default::default(),

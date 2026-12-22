@@ -62,7 +62,9 @@ fn source_handler_translates_retained_sender_after_its_task_is_gone() {
     init.activate_child_pid(100).unwrap();
     let mut sender = init.clone();
     sender.activate_child_pid(200).unwrap();
-    let signals = trames_kernel::signal::Signals::default();
+    let signals = trames_kernel::signal::Signals::default()
+        .prepare_task()
+        .unwrap();
     signals.bind_policy(init.pid_namespace());
     signals
         .io
@@ -279,7 +281,10 @@ fn syscall_snapshot() -> crate::worker_syscalls::Snapshot {
         timers: None,
 
         restore_on_return: Default::default(),
-        io_signals: Default::default(),
+        io_signals: trames_kernel::signal::Signals::default()
+            .prepare_task()
+            .unwrap()
+            .io,
         io_routes: Default::default(),
         io_wake: None,
         futex: Default::default(),
@@ -364,7 +369,9 @@ fn child_waits_and_signal_restarts_share_one_slot_without_owner_requests() {
             }
         }
         memory.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
-        let signals = trames_kernel::signal::Signals::default();
+        let signals = trames_kernel::signal::Signals::default()
+            .prepare_task()
+            .unwrap();
         signals.actions.set(
             10,
             trames_kernel::signal::Action {
@@ -549,7 +556,9 @@ fn source_thread_exit_releases_resources_and_notifies_children_without_stopping_
             let epoch = crate::run_queue::Epoch::with_events(control.clone(), send, true);
             let mut caller = work(30, &[0xd2800ba8, 0xd4000001], 23, control.clone());
             let mut snapshot = syscall_snapshot();
-            let signals = trames_kernel::signal::Signals::default();
+            let signals = trames_kernel::signal::Signals::default()
+                .prepare_task()
+                .unwrap();
             let mut credentials = trames_vfs::Credentials::default();
             credentials.caps.effective &= !(1 << trames_vfs::capabilities::KILL);
             signals.io.credentials().publish(&credentials);
@@ -761,8 +770,8 @@ fn cgroup_freeze_thaw_and_completed_events_use_existing_executor_slots() {
             .open_at(-100, b"/sys/fs/cgroup/x/cgroup.events", 0, 0)
             .unwrap();
         let directory = IoDirectory::default();
-        let parent = Signals::default();
-        let child = Signals::default();
+        let parent = Signals::default().prepare_task().unwrap();
+        let child = Signals::default().prepare_task().unwrap();
         for (task, pid) in [(&parent, 1), (&child, 2)] {
             task.bind_policy(&Default::default());
             task.begin_io();
@@ -888,16 +897,22 @@ fn thread_group_stop_wait_continue_runs_on_one_slot_without_owner_requests() {
         let parent = Signals {
             io_directory: directory.clone(),
             ..Default::default()
-        };
+        }
+        .prepare_task()
+        .unwrap();
         let child = Signals {
             io_directory: directory.clone(),
             ..Default::default()
-        };
+        }
+        .prepare_task()
+        .unwrap();
         let sibling = Signals {
             actions: child.actions.shared(),
             io_directory: directory.clone(),
             ..Default::default()
-        };
+        }
+        .prepare_task()
+        .unwrap();
         sibling.io.share_process(&child.io);
         for (task, pid, tgid) in [
             (&parent, SHELL_PID, SHELL_PID),
@@ -1049,14 +1064,18 @@ fn guest_signal_send_wakes_all_signal_wait_apis_on_the_only_worker_slot() {
             mask: 1 << 9,
             io_directory: directory.clone(),
             ..Default::default()
-        };
+        }
+        .prepare_task()
+        .unwrap();
         receiver.actions.set_handler(10, 0x1200);
         receiver.begin_io();
         receiver.bind_policy(&Default::default());
         let sender = trames_kernel::signal::Signals {
             io_directory: directory.clone(),
             ..Default::default()
-        };
+        }
+        .prepare_task()
+        .unwrap();
         sender.bind_policy(&Default::default());
         directory.publish_task(&receiver.io, 1, 1, 1);
         directory.publish_task(&sender.io, 2, 2, 1);
@@ -2221,7 +2240,9 @@ fn uncontended_sched_yield_keeps_one_assignment_per_execution_slot() {
             );
             caller.cpu.set_x(19, 256);
             let mut snapshot = syscall_snapshot();
-            let signals = trames_kernel::signal::Signals::default();
+            let signals = trames_kernel::signal::Signals::default()
+                .prepare_task()
+                .unwrap();
             signals.io.scheduling.set_affinity(1 << slot);
             let mut credentials = trames_vfs::Credentials::default();
             credentials.caps.effective &= !(1 << trames_vfs::capabilities::KILL);
@@ -4249,7 +4270,9 @@ fn unshare_worker_distinguishes_sighand_subsets_and_pid_for_children() {
     let mut caller = work(21, &[0xd4000001], 0, Arc::new(Control::new(1000)));
     let mut vfs = trames_vfs::Vfs::default();
     let mut snapshot = syscall_snapshot();
-    let signals = trames_kernel::signal::Signals::default();
+    let signals = trames_kernel::signal::Signals::default()
+        .prepare_task()
+        .unwrap();
     signals.bind_policy(vfs.pid_namespace());
     snapshot.io_signals = signals.io.clone();
     let directory = snapshot.io_routes.directory.clone();
