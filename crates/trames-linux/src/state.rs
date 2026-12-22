@@ -237,25 +237,14 @@ impl Linux {
         memory: &mut impl CpuMemory,
         a: [u64; 6],
     ) -> Result<trames_vfs::RecordLockRequest> {
-        crate::record_locks::prepare(&self.vfs.record_file(a[0] as u32)?, a[1], a[2], memory)
+        if !matches!(a[1], 7 | 38) {
+            return Err(Errno(22));
+        }
+        crate::record_locks::Call::new(self.vfs.record_file(a[0] as u32)?)
+            .synchronous(a[1], a[2], memory)?
+            .ok_or(Errno(22))
     }
 
-    pub fn record_lock_holder(&self, memory: &Memory, a: [u64; 6]) -> Result<Option<u32>> {
-        Self::check(memory, a[2], 32, Access::Read)?;
-        let mut bytes = [0; 32];
-        memory.read(a[2], &mut bytes).map_err(|_| Errno(14))?;
-        let requested = self.vfs.normalize_lock(
-            a[0] as u32,
-            u16::from_le_bytes(bytes[..2].try_into().expect("lock type")),
-            u16::from_le_bytes(bytes[2..4].try_into().expect("lock whence")),
-            i64::from_le_bytes(bytes[8..16].try_into().expect("lock start")),
-            i64::from_le_bytes(bytes[16..24].try_into().expect("lock length")),
-        )?;
-        Ok(self
-            .vfs
-            .record_lock_conflict(a[0] as u32, requested)?
-            .and_then(|lock| u32::try_from(lock.owner).ok()))
-    }
     pub fn check(
         memory: &impl CpuMemory,
         address: u64,
@@ -2253,8 +2242,13 @@ impl Linux {
                 if let Some(value) = crate::fcntl::short(&self.vfs.descriptor_factory(),a) {
                     return value;
                 }
-                if matches!(a[1],5..=7|36..=38) {
-                    return crate::record_locks::control(&self.vfs.record_file(a[0] as u32)?,a[1],a[2],memory);
+                if matches!(a[1], 5..=7 | 36..=38) {
+                    return crate::record_locks::control(
+                        self.vfs.record_file(a[0] as u32)?,
+                        a[1],
+                        a[2],
+                        memory,
+                    );
                 }
                 let flags = self.vfs.flags(a[0] as u32)?;
                 if flags & trames_vfs::O_PATH != 0 && !matches!(a[1], 0..=3 | 1030) {

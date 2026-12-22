@@ -188,6 +188,7 @@ pub(super) struct Input {
     pub(super) bytes: Bytes,
 }
 pub(super) enum Accepted {
+    Record(Box<crate::record_locks::Call>),
     MmControl(Box<super::mm_control::Control>),
     File(Input),
     Path(PathInput),
@@ -226,6 +227,7 @@ impl Accepted {
             | Self::AioSetup(_)
             | Self::Uts(_)
             | Self::TimerFd(_)
+            | Self::Record(_)
             | Self::MmControl(_)
             | Self::Ioctl(_) => None,
         }

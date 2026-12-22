@@ -24,7 +24,7 @@ pub trait UserMemory {
 /// For short structures of at most 255 bytes. Use the same address and
 /// owned buffer on retry. The cursor resets after a successful transfer.
 #[derive(Default)]
-pub(crate) struct Cursor(u8);
+pub struct Cursor(u8);
 impl Cursor {
     fn transfer<F>(
         &mut self,
@@ -134,6 +134,26 @@ mod memory {
     use super::*;
     use trames_memory::{CpuMemory, MemoryError, PageFault};
     pub(crate) struct View<'a, M>(pub(crate) &'a mut M);
+    impl Cursor {
+        /// Keep the same user address and owned record across a page wait.
+        pub fn copy_from(
+            &mut self,
+            memory: &mut impl CpuMemory,
+            address: u64,
+            record: &mut [u8],
+        ) -> Result<(), Failure<PageFault>> {
+            self.load(&mut View(memory), address, record)
+        }
+        /// Resume the original result, including a prefix already copied out.
+        pub fn copy_to(
+            &mut self,
+            memory: &mut impl CpuMemory,
+            address: u64,
+            record: &[u8],
+        ) -> Result<(), Failure<PageFault>> {
+            self.store(&mut View(memory), address, record)
+        }
+    }
     fn access(error: MemoryError) -> Failure<PageFault> {
         match error {
             MemoryError::Pending(fault) => Failure::Page(fault),

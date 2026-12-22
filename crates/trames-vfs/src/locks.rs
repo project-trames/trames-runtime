@@ -200,11 +200,6 @@ impl RecordLockRequest {
         self.records
             .set_bound(self.requested, &self.binding, &self.file)
     }
-    pub fn holder(&self) -> Option<u32> {
-        self.records
-            .conflict(self.requested)
-            .and_then(|r| u32::try_from(r.owner).ok())
-    }
     pub fn wait(self) -> Result<RecordWait> {
         let edge = Arc::new(Wait::new(self.records, self.requested));
         if edge.posix() {
@@ -246,10 +241,6 @@ impl RecordWait {
         );
         edge.resource.complete(result)
     }
-    pub fn holder(&self) -> Option<u32> {
-        let edge = &self.0.edge;
-        edge.resource.0.inspect(|ranges| edge.holder(ranges))
-    }
     pub fn subscribe(&self, signal: &Arc<IoSignal>) -> IoSubscription {
         self.0
             .edge
@@ -282,17 +273,7 @@ impl RecordFile {
                 .expect("original lock registry"),
         )
     }
-    pub fn normalize(
-        &self,
-        kind: u16,
-        whence: u16,
-        start: i64,
-        length: i64,
-        ofd: bool,
-    ) -> Result<RecordLock> {
-        if kind > 2 {
-            return Err(Errno(22));
-        }
+    pub fn normalize(&self, kind: u16, whence: u16, start: i64, length: i64) -> Result<RecordLock> {
         let open = &self.file.open;
         if open.flags.get() & O_PATH != 0 {
             return Err(Errno(9));
@@ -308,10 +289,10 @@ impl RecordFile {
                 }),
             _ => return Err(Errno(22)),
         };
-        let mut requested = normalize(kind, start, length, base, self.context.owner)?;
-        if ofd {
-            requested.owner = open.ofd_record_owner(&self.records()?);
-        }
+        normalize(kind, start, length, base, self.context.owner)
+    }
+    pub fn ofd(&self, mut requested: RecordLock) -> Result<RecordLock> {
+        requested.owner = self.file.open.ofd_record_owner(&self.records()?);
         Ok(requested)
     }
     pub fn conflict(&self, requested: RecordLock) -> Result<Option<RecordLock>> {
@@ -364,8 +345,8 @@ impl Vfs {
         start: i64,
         length: i64,
     ) -> Result<RecordLock> {
-        self.record_file(fd)?
-            .normalize(kind, whence, start, length, true)
+        let file = self.record_file(fd)?;
+        file.ofd(file.normalize(kind, whence, start, length)?)
     }
     pub fn retain_record_lock(&self, fd: u32, requested: RecordLock) -> Result<RecordLockRequest> {
         self.record_file(fd)?.request(requested)
@@ -450,11 +431,6 @@ impl Vfs {
             registry: Some(self.record_locks.clone()),
         }
     }
-    pub(super) fn inode_record_locks(&self, node: &Node) -> Arc<Records> {
-        node.record_locks
-            .get_or_publish(|| self.record_locks.create())
-            .clone()
-    }
     pub fn set_lock_owner(&mut self, owner: u32) {
         self.lock_owner = owner;
     }
@@ -485,11 +461,7 @@ impl Vfs {
         start: i64,
         length: i64,
     ) -> Result<RecordLock> {
-        if kind > 2 {
-            return Err(Errno(22));
-        }
-        self.record_file(fd)?
-            .normalize(kind, whence, start, length, false)
+        self.record_file(fd)?.normalize(kind, whence, start, length)
     }
     pub fn record_lock_conflict(
         &self,
@@ -792,35 +764,31 @@ mod tests {
         child.set_lock_owner(2);
         let mut epoch = FileEpoch::default();
         let files = epoch.capture(&parent, true);
-        let file = files.get(fd).unwrap();
-        let request = file.normalize_lock(1, 0, 4, 8, 1).unwrap().unwrap();
+        let file = parent
+            .record_lock_context(1)
+            .file(fd, files.get(fd).unwrap().shared_file().unwrap())
+            .unwrap();
+        let request = file.normalize(1, 0, 4, 8).unwrap();
         let other = RecordLock {
             owner: 2,
             ..request
         };
-        let context = parent.record_lock_context(1);
-        std::thread::scope(|scope| {
-            scope
-                .spawn(|| file.record_lock_set_at(&context, fd, request))
-                .join()
-                .unwrap()
-        })
-        .unwrap();
+        std::thread::scope(|scope| scope.spawn(|| file.set(request)).join().unwrap()).unwrap();
         assert_eq!(
             child.record_lock_conflict(fd, other).unwrap(),
             Some(request)
         );
         // Closing an inherited FD in another process cannot release parent's lock.
         child.close(alias).unwrap();
-        assert_eq!(file.record_lock_conflict(other), Some(request));
+        assert_eq!(file.conflict(other).unwrap(), Some(request));
         // Any alias in this process releases locks, even though fd/OFD/cap survive.
         parent.close(alias).unwrap();
-        assert_eq!(file.record_lock_conflict(other), None);
+        assert_eq!(file.conflict(other).unwrap(), None);
         child.record_lock_set(fd, other).unwrap();
         parent.release_process_locks();
-        assert_eq!(file.record_lock_conflict(request), Some(other));
+        assert_eq!(file.conflict(request).unwrap(), Some(other));
         child.release_process_locks();
-        assert_eq!(file.record_lock_conflict(request), None);
+        assert_eq!(file.conflict(request).unwrap(), None);
         epoch.finish();
     }
     #[test]

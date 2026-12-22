@@ -54,9 +54,6 @@ impl RecordLock {
         base: u64,
         owner: u32,
     ) -> Result<Self, Error> {
-        if kind > UNLOCK {
-            return Err(Error::Invalid);
-        }
         // Check the origin before applying a backwards length. A negative
         // length cannot rescue an unrepresentable SEEK_CUR or SEEK_END.
         let origin = base as i128 + start as i128;
@@ -77,6 +74,9 @@ impl RecordLock {
         }
         if high > limit {
             return Err(Error::Overflow);
+        }
+        if kind > UNLOCK {
+            return Err(Error::Invalid);
         }
         Ok(Self {
             kind,

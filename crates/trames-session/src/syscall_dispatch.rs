@@ -524,7 +524,7 @@ fn execute_user<C: Cpu>(
                         23 | 24 | 32 | 57 | 101 | 115 | 436
                     )
                     || crate::profile::number(cpu) == 25
-                        && matches!(crate::profile::argument(cpu, 1), 0 | 7 | 38 | 1030))
+                        && matches!(crate::profile::argument(cpu, 1), 0 | 5..=7 | 36..=38 | 1030))
         }) {
             let began = snapshot.profile.then(Instant::now);
             let number = crate::profile::number(cpu);

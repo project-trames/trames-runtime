@@ -1550,7 +1550,7 @@ impl DirectSyscalls {
         if number == 32 {
             return self.resources.is_some() || self.files.get(args[0] as u32).is_some();
         }
-        if number == 25 && matches!(args[1], 7 | 38) {
+        if number == 25 && matches!(args[1], 5..=7 | 36..=38) {
             return self
                 .lock_context
                 .as_ref()
@@ -2213,7 +2213,7 @@ impl DirectSyscalls {
             };
             return Some(self.start_flock(request, args, memory, pid, target));
         }
-        if number == 25 && matches!(args[1], 7 | 38) {
+        if number == 25 && matches!(args[1], 5..=7 | 36..=38) {
             return self.start_record_lock(args, memory, pid, target);
         }
         if number == 427 {

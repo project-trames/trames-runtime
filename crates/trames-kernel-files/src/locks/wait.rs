@@ -65,14 +65,6 @@ impl<R> Wait<R> {
         };
         self.outcome.store(outcome, Relaxed);
     }
-    pub fn holder(&self, ranges: &Ranges) -> Option<u32> {
-        if !self.pending() {
-            return None;
-        }
-        ranges
-            .conflict(self.request)
-            .and_then(|l| u32::try_from(l.owner).ok())
-    }
     /// Recheck under the inode lock. An old snapshot may outlive a grant
     /// and the subsequent release or reassignment of that same byte range.
     pub fn holders(&self, ranges: &Ranges, out: &mut Vec<u32>) {

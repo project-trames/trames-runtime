@@ -1368,6 +1368,9 @@ impl DirectSyscalls {
                 super::file_input::Accepted::Uts(call) => {
                     return call.resume(self, memory, signal.pid, target);
                 }
+                super::file_input::Accepted::Record(call) => {
+                    return self.resume_record_lock(*call, args, memory, signal.pid, target);
+                }
                 super::file_input::Accepted::TimerFd(call) => {
                     return call.resume(self, memory, signal.pid, target);
                 }

@@ -8,7 +8,6 @@ use file_data::{FilePosition, PlainFile};
 pub struct DirectFile {
     data: Arc<PlainFile>,
     position: Arc<FilePosition>,
-    locks: Arc<locks::Records>,
     prepared: PreparedFile,
     file: Option<SharedFd>,
     unlimited: bool,
@@ -53,7 +52,6 @@ struct FileAuthority {
     original: alloc::sync::Weak<SharedOpenDescription>,
     data: alloc::sync::Weak<PlainFile>,
     position: alloc::sync::Weak<FilePosition>,
-    locks: alloc::sync::Weak<locks::Records>,
     origin: OfdIdentity,
     flock: alloc::sync::Weak<flock::Owner>,
     device: u64,
@@ -79,7 +77,6 @@ impl PreparedFile {
         Some(DirectFile {
             data: self.0.data.upgrade()?,
             position: self.0.position.upgrade()?,
-            locks: self.0.locks.upgrade()?,
             prepared: self.clone(),
             file: Some(file),
             unlimited: self.0.unlimited,
@@ -365,7 +362,6 @@ impl FileEpoch {
                 original: Arc::downgrade(&o.shared),
                 data: Arc::downgrade(&data),
                 position: Arc::downgrade(&o.file_position),
-                locks: Arc::downgrade(&vfs.inode_record_locks(&n)),
                 origin: OfdIdentity::new(&o.shared),
                 flock,
                 device,
@@ -415,63 +411,6 @@ impl DirectFile {
         )
     }
 
-    pub fn allows_record_locks(&self) -> bool {
-        self.prepared.0.flags & O_PATH == 0
-    }
-    pub fn normalize_lock(
-        &self,
-        kind: u16,
-        whence: u16,
-        start: i64,
-        length: i64,
-        owner: u32,
-    ) -> Option<Result<RecordLock>> {
-        if kind > 2 {
-            return Some(Err(Errno(22)));
-        }
-        let base = match whence {
-            0 => 0,
-            // Same committed original offset as the solo fcntl ABI. A lock
-            // observation neither owns nor waits for another byte operation.
-            1 => self.position.snapshot(),
-            2 => self.data.len(),
-            _ => return Some(Err(Errno(22))),
-        };
-        Some(locks::normalize(kind, start, length, base, owner))
-    }
-    pub fn normalize_ofd_lock(
-        &self,
-        kind: u16,
-        whence: u16,
-        start: i64,
-        length: i64,
-    ) -> Option<Result<RecordLock>> {
-        let file = self.file.as_ref()?;
-        let mut requested = match self.normalize_lock(kind, whence, start, length, 0)? {
-            Ok(r) => r,
-            Err(e) => return Some(Err(e)),
-        };
-        requested.owner = file.open.ofd_record_owner(&self.locks);
-        Some(Ok(requested))
-    }
-    pub fn record_lock_conflict(&self, requested: RecordLock) -> Option<RecordLock> {
-        self.locks.conflict(requested)
-    }
-    pub fn record_lock_set_at(
-        &self,
-        context: &RecordLockContext,
-        fd: u32,
-        requested: RecordLock,
-    ) -> Result<()> {
-        if !requested.permitted(self.prepared.0.flags) {
-            return Err(Errno(9));
-        }
-        self.locks.set_bound(
-            requested,
-            &context.binding(fd),
-            self.file.as_ref().ok_or(Errno(9))?,
-        )
-    }
     fn notify_io(&self, mask: u32) {
         if let Some(file) = &self.file {
             if let Some(lease) = &file.open.notification {

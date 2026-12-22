@@ -1,25 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Linux LP64 struct flock. Keep the caller's padding and untouched
 //! fields on GETLK. Only the caller knows the visible PID namespace.
-use super::{Error, RecordLock, OFD_LOCK_OWNER, UNLOCK};
+use super::{RecordLock, OFD_LOCK_OWNER, UNLOCK};
 
 pub struct Input {
     pub kind: u16,
     pub whence: u16,
     pub start: i64,
     pub length: i64,
+    pub pid: i32,
 }
 
-pub fn decode(bytes: &[u8; 32], ofd: bool) -> Result<Input, Error> {
-    if ofd && bytes[24..28] != [0; 4] {
-        return Err(Error::Invalid);
-    }
-    Ok(Input {
+// Decode only. Linux validates the OFD pid after the range and file mode.
+pub fn decode(bytes: &[u8; 32]) -> Input {
+    Input {
         kind: u16::from_le_bytes(bytes[..2].try_into().unwrap()),
         whence: u16::from_le_bytes(bytes[2..4].try_into().unwrap()),
         start: i64::from_le_bytes(bytes[8..16].try_into().unwrap()),
         length: i64::from_le_bytes(bytes[16..24].try_into().unwrap()),
-    })
+        pid: i32::from_le_bytes(bytes[24..28].try_into().unwrap()),
+    }
 }
 
 pub fn report(
@@ -51,12 +51,13 @@ pub fn report(
 #[test]
 fn query_fields_and_padding() {
     let mut bytes = [0xab; 32];
-    assert!(matches!(decode(&bytes, true), Err(Error::Invalid)));
+    assert_eq!(decode(&bytes).pid, i32::from_le_bytes([0xab; 4]));
     report(&mut bytes, None, |_| unreachable!());
     assert_eq!(&bytes[2..], &[0xab; 30]);
     let mut lock = RecordLock::normalize(1, 7, -5, 0, 9).unwrap();
     report(&mut bytes, Some(lock), |id| id + 2);
-    let view = decode(&bytes, false).unwrap();
+    let view = decode(&bytes);
+    assert_eq!(view.pid, 11);
     assert_eq!(
         (view.kind, view.whence, view.start, view.length),
         (1, 0, 2, 5)
