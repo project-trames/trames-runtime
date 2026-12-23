@@ -1,5 +1,7 @@
 # 通用内核全阶段进度
 
+[R4 抢占与检查点归因](common-kernel-ipi-competitor-20261224.md) · 热 HTTP 中，向量 65 退出后 96.1% 派发原竞争者。复用 PNG 连接使热 HTTP 检查点从 2,693 次降到 2 次，单列测试负载差异。未变更产品。
+
 **[R4 调度与控制锁](common-kernel-ipi-scheduling-20261224.md) · 107 复用本地恢复和 Guest 自适应休眠。WHPX 热 HTTP 队列锁 IPI 减少 84.3%，总 IPI 减少 37.4%。正式镜像热 HTTP 305 → 278.5 ms，首轮 527 → 537.5 ms。样本有限，保留 R7 门槛。** · [上批 R2cb 与 R2cc](common-kernel-r2cc-20261223.md)
 
 每次交接先重读[完整计划](../roadmap/common-kernel-native-execution-20261220.md)，按[阶段复审](../roadmap/common-kernel-native-execution-20261220.md#阶段复审)逐行核对。此表只保留当前结论和证据入口。历史记录由 Git 及各批报告保留。
@@ -14,7 +16,7 @@
 | R1 · 4–5 | 原任务持有一份内核栈和等待 | [R2bh](common-kernel-r2bh-20261222.md)将运行、检查点、暂停与退出接到同一线程。解释器会话按用例核对 691 通过、7 忽略 | 区分仍需对外可见的等待条件与只在原线程恢复时消费的数据 |
 | R2 · 6–8 | 真实 PTE 和原 mm 统一持有映射依赖 | [常驻与撤销](common-kernel-mm-lifetime-20261221.md)，[文件页与写入权分离](common-kernel-r2bh-20261222.md#文件页写入与封印)。硬件旧入口零项。[共享内存](common-kernel-r2bq-20261223.md)四轮写入峰值由 615.4 降到 [150.3 MiB](common-kernel-r2br-20261223.md) | [R2bx](common-kernel-r2by-20261223.md)减少每个共享页的外层对象。[R2bz](common-kernel-r2ca-20261223.md)按需预热已授予的物理块。[R2cb](common-kernel-r2cc-20261223.md)共享文件偏移绕过磁盘页对象。仍需核对逐页分配与释放、跨核撤销、设备重置和极端内存压力 |
 | R3 · 9–10 | 当前 Guest 原子操作接入真实叶表项 | 保留 COW、用户缺页与远端访问。三端回放用户访问、传输 49 点、并发改权及记录锁 | 双 ABI 全量差分仍归 R7 |
-| R4 · 11–13 | 每 CPU 选取、定向唤醒及原栈恢复 | [R2bg](common-kernel-r2bg-20261222.md)移交跨核迁移与检查点。[R2bh](common-kernel-r2bh-20261222.md)将页等待订阅和同步操作数留在可迁移的任务栈上 | [R2bl](common-kernel-r2bl-20261223.md)覆盖全局队列，[R2br](common-kernel-r2br-20261223.md)补齐休眠桶和就绪队列。[R2by](common-kernel-r2by-20261223.md)补入睡窗口和同核投递。[R2ca](common-kernel-r2ca-20261223.md)按桶发布超时并复用原队列接手任务。[R2cc](common-kernel-r2cc-20261223.md)复用已覆盖的睡眠期限并在返回时推进协议。[107](common-kernel-ipi-scheduling-20261224.md)减少短锁等待引发的硬件休眠，仍需核对竞争者抢占、持锁核被宿主抢占及长尾 |
+| R4 · 11–13 | 每 CPU 选取、定向唤醒及原栈恢复 | [R2bg](common-kernel-r2bg-20261222.md)移交跨核迁移与检查点。[R2bh](common-kernel-r2bh-20261222.md)将页等待订阅和同步操作数留在可迁移的任务栈上 | [R2bl](common-kernel-r2bl-20261223.md)覆盖全局队列，[R2br](common-kernel-r2br-20261223.md)补齐休眠桶和就绪队列。[R2by](common-kernel-r2by-20261223.md)补入睡窗口和同核投递。[R2ca](common-kernel-r2ca-20261223.md)按桶发布超时并复用原队列接手任务。[R2cc](common-kernel-r2cc-20261223.md)复用已覆盖的睡眠期限并在返回时推进协议。[107](common-kernel-ipi-scheduling-20261224.md)减少短锁等待引发的硬件休眠，[检查点与抢占](common-kernel-ipi-competitor-20261224.md)定位到 amd64 文件状态转换和短时间内的跨核交接。后续核对公平性、持锁核被宿主抢占及长尾 |
 | R5 · 14–15 | 原线程陷入和返回，执行槽保留引擎和硬件现场 | 双 ISA 入口使用当前任务栈，保留 ABI 要求的 FP、SIMD、TLS 和异步观察点。独立验证跨执行槽转移和信号现场 | 核对持续嵌套、栈驻留压力及完整产品运行 |
 | R6 · 16–17 | 原文件资源、设备按来源完成 | 设备队列已接管数据写回和主要元数据提交。移除临时 VFS、显示排空自旋和无关网卡唤醒。HVF 终端、网络、临时磁盘及 64 客户端同步通过 | 保留[混合设备基线](common-kernel-mixed-devices-20261218.md)及[R2az 反例](common-kernel-r2az-20261222.md)，仍需真实设备和桌面验收 |
 | R7 · 18–20 | 未放行 | [内存与进程调用族](common-kernel-mm-lifetime-20261221.md#15-r2aw-交付验证)在 HVF 复测 693 项，683 通过、10 跳过，沿用 67 项通过。修复 exec 导入后追加冷启 900 次无 EFAULT。R2az 文件锁 131 项通过，R2ba 文件传输 80 项通过、2 项原生分支跳过 | 仍缺原生与新旧 Hosted、Guest 同机对照、双 ABI 全量差分和五端产品演练 |
