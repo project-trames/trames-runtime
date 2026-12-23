@@ -309,7 +309,7 @@ impl TaskMemory {
 
 impl CpuMemory for TaskMemory {
     fn guest_va_limit(&self) -> u64 {
-        self.va_limit
+        self.root.va_limit
     }
     fn userfaults_active(&self) -> bool {
         self.mm().userfaults_active()
@@ -561,8 +561,8 @@ impl CpuMemory for TaskMemory {
     }
     fn instruction_identity(&self) -> (u64, u64, u64) {
         (
-            self.image.0,
-            self.image.1,
+            self.root.image.0,
+            self.root.image.1,
             self.mm().ic_epoch.load(Ordering::Acquire),
         )
     }
@@ -580,7 +580,7 @@ impl CpuMemory for TaskMemory {
             ),
             PhysicalSource::Immutable(f) => (Arc::as_ptr(&f.origin) as u64, f.code_revision),
         };
-        Ok((self.image.0, id, rev.wrapping_add(epoch)))
+        Ok((self.root.image.0, id, rev.wrapping_add(epoch)))
     }
     fn cpu_read_chunk<T>(
         &self,

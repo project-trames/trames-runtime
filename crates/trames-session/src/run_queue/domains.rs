@@ -24,6 +24,9 @@ pub(crate) struct Domain<M> {
     // Admission and pause must be one decision when idle CPUs wake without
     // holding the control lock. It does not count sleeping tasks.
     admissions: AtomicUsize,
+    // Published under the queue lock. A sleeper reaches its own domain
+    // directly without looking up a task body or searching for a peer.
+    access: Slot<Option<trames_memory::PublishedAccess>>,
     memory_pause: AtomicBool,
     host_pause: Arc<AtomicBool>,
     // The directory changes only when a CPU first executes this mm. Control
@@ -452,6 +455,7 @@ impl<C: Cpu> Domains<C> {
                 domain: Arc::new(Domain {
                     id,
                     admissions: AtomicUsize::new(0),
+                    access: Slot::default(),
                     memory_pause: AtomicBool::new(false),
                     host_pause: self.host_pause.clone(),
                     interrupts: Catalog::default(),
@@ -475,6 +479,11 @@ impl<C: Cpu> Domains<C> {
                 quiescent: None,
             }
         });
+        if !C::Access::SOFTWARE && !entry.domain.paused() {
+            if let Some(view) = job.work.memory.as_deref() {
+                entry.domain.access.replace(view.publish_access());
+            }
+        }
         entry.members += 1;
         assert!(self.tasks.insert(job.work.pid, id).is_none());
         job.domain = Some(entry.domain.clone());
@@ -672,6 +681,28 @@ impl<C: Cpu> Domains<C> {
             entry.withdrawn.push(access);
         }
         false
+    }
+
+    /// Called under the same queue lock that closes and reopens the mm.
+    /// A successful upgrade is equivalent to cloning a live sibling's
+    /// access, with this task's own RLIMIT_STACK. It needs no publication.
+    pub(super) fn rejoin(&self, job: &mut Job<C>) -> bool {
+        if C::Access::SOFTWARE || !self.source_lifecycle {
+            return false;
+        }
+        let domain = job.domain.as_ref().expect("registered dormant mm");
+        if domain.interrupted() {
+            return false;
+        }
+        let Some(mut access) = domain.access.with(|slot| C::Access::rejoin(slot.as_ref()?)) else {
+            return false;
+        };
+        if let Some(limits) = job.work.syscalls.as_ref().and_then(|s| s.limits.as_ref()) {
+            access.bind_stack_limits(limits.limits.stack_policy());
+        }
+        C::bind_access(&mut access);
+        job.work.memory = Some(Box::new(access));
+        true
     }
 
     /// A wake may win while the source already owns this mm. Its task
@@ -1024,6 +1055,15 @@ impl<C: Cpu> Domains<C> {
         let mut ready = Vec::new();
         for id in ids {
             let entry = self.entries.get_mut(&id).unwrap();
+            if !C::Access::SOFTWARE {
+                // Only publish after the entire checkpoint succeeded. Old
+                // references must not be reused by a subsequent generation.
+                let access = entry
+                    .jobs
+                    .iter()
+                    .find_map(|j| j.work.memory.as_deref()?.publish_access());
+                entry.domain.access.replace(access);
+            }
             entry.domain.reopen();
             entry.domain.memory_pause.store(false, Ordering::Relaxed);
             entry.requested = None;
@@ -1085,6 +1125,7 @@ mod tests {
             id,
             membarrier_registered: None,
             admissions: AtomicUsize::new(0),
+            access: Slot::default(),
             memory_pause: AtomicBool::new(false),
             host_pause: Arc::default(),
             interrupts: Catalog::default(),
@@ -1356,6 +1397,7 @@ mod tests {
             membarrier_registered: None,
             id: 1,
             admissions: AtomicUsize::new(0),
+            access: Slot::default(),
             memory_pause: AtomicBool::new(false),
             host_pause: Arc::default(),
             interrupts: Catalog::default(),

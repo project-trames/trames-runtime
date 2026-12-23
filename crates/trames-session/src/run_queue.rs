@@ -1525,11 +1525,10 @@ impl<C: Cpu> Epoch<C> {
         #[cfg(all(test, trames_interpreter_conformance))]
         self.changed.notify_all();
     }
-    fn ready(&self, q: &mut Queues<C>, job: Box<Job<C>>, exits: &mut ExitRequests) {
-        if job.work.memory.is_none() {
-            // A dormant original actor has no byte View until an actual event
-            // makes it runnable. Existing workers prepare only this mm under
-            // its original custody; unrelated executing domains keep their Views.
+    fn ready(&self, q: &mut Queues<C>, mut job: Box<Job<C>>, exits: &mut ExitRequests) {
+        if job.work.memory.is_none() && !q.domains.rejoin(&mut job) {
+            // No live published access, or a structural owner has closed
+            // admission. Let that owner reconcile writes before dispatch.
             q.idle.invalidate();
             q.domains.admit_woken(job, exits);
             self.capture_paused(q);

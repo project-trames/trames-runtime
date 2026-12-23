@@ -61,6 +61,9 @@ impl Limits {
             }
         }
     }
+    pub fn stack_policy(&self) -> Arc<trames_memory::regions::MemoryPolicy> {
+        self.vm.stack_policy()
+    }
     pub fn stack_limit(&self) -> u64 {
         self.vm.stack()
     }

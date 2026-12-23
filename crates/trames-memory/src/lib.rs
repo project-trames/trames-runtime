@@ -101,7 +101,7 @@ pub use parallel::page::MutablePage as SharedPage;
 #[cfg(any(feature = "software-execution", test))]
 pub use parallel::InterpreterRead;
 pub use parallel::Metrics as MemoryStats;
-pub use task::{AccessContext, TaskAccess, TaskMemory};
+pub use task::{AccessContext, PublishedAccess, TaskAccess, TaskMemory};
 mod pinned;
 pub use pinned::{PinnedBuffer, ReadBuffer};
 // CPU-visible file aliases are a host device import capability.

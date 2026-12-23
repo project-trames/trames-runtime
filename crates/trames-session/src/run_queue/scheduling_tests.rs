@@ -1593,3 +1593,78 @@ fn mm_scope_keeps_timed_waits_indexed_and_reclaims_a_concurrent_wake_once() {
         dispatch_exits(exits);
     }
 }
+
+#[test]
+fn dormant_wake_joins_only_the_current_open_hardware_group() {
+    let e = epoch::<false>(1);
+    let mut m = memory();
+    let mut exits = ExitRequests::default();
+    let mut q = e.queues.lock();
+    q.domains.source_lifecycle = true;
+    let mut owner = job(1, &e, &mut m);
+    q.domains.register(&mut owner, &mut exits);
+    let domain = owner.domain.as_ref().unwrap().clone();
+    let mut waiting = job(2, &e, &mut m);
+    drop(waiting.work.memory.take());
+    q.domains.register_waiting(&mut waiting, domain.id);
+
+    // A registered reference lends nothing while the mm is closed, even
+    // before the owner has handed back the last active access.
+    q.domains.pause_access(domain.id, &mut exits, true);
+    assert!(!q.domains.rejoin(&mut waiting));
+    q.domains.hold(owner);
+    e.capture_paused(&mut q);
+    let mut cp = q
+        .domains
+        .take(!cfg!(trames_interpreter_conformance))
+        .unwrap();
+    drop(cp.jobs[0].work.memory.take());
+    assert!(m.tasks_idle());
+    m.publish_joined().unwrap();
+    cp.jobs[0].work.memory = Some(Box::new(m.task_memory().unwrap()));
+    let (active, _) = q.domains.restore(cp, true, &mut exits);
+    assert_eq!(active.len(), 1);
+    assert!(!domain.paused());
+    e.ready(&mut q, waiting, &mut exits);
+    assert!(!domain.paused());
+    assert_eq!(e.runnable.len(), 1);
+    assert!(q
+        .domains
+        .take(!cfg!(trames_interpreter_conformance))
+        .is_none());
+    drop(active);
+    assert!(!m.tasks_idle());
+    e.inspect_ready(&q, |j| {
+        assert_eq!(j.work.pid, 2);
+        assert!(j.work.memory.is_some());
+    });
+    drop(q);
+    dispatch_exits(exits);
+    drop(e);
+    assert!(m.tasks_idle());
+}
+
+#[test]
+fn last_hardware_user_gone_requires_join_before_a_dormant_wake() {
+    let e = epoch::<false>(1);
+    let mut m = memory();
+    let mut exits = ExitRequests::default();
+    let mut q = e.queues.lock();
+    q.domains.source_lifecycle = true;
+    let mut waiting = job(1, &e, &mut m);
+    q.domains.register(&mut waiting, &mut exits);
+    let domain = waiting.domain.as_ref().unwrap().clone();
+    drop(waiting.work.memory.take());
+    assert!(m.tasks_idle());
+    e.ready(&mut q, waiting, &mut exits);
+    assert!(domain.paused());
+    assert_eq!(e.runnable.len(), 0);
+    let cp = q
+        .domains
+        .take(!cfg!(trames_interpreter_conformance))
+        .unwrap();
+    assert_eq!(cp.jobs.len(), 1);
+    assert!(cp.jobs[0].work.memory.is_none());
+    drop(q);
+    dispatch_exits(exits);
+}

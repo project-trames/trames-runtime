@@ -51,6 +51,14 @@ pub trait TaskAccess: NativeMemory + Clone + Send + 'static {
     /// The executor already completed initialize_mm() under joined custody.
     fn attach_prepared(memory: &mut Memory, context: &mut Self::Context) -> Option<Self>;
     fn retained(memory: &Memory) -> Option<Self>;
+    /// Only hardware tasks share a published execution root. A software
+    /// translation must still pass through normal group admission.
+    fn publish_access(&self) -> Option<PublishedAccess> {
+        None
+    }
+    fn rejoin(_access: &PublishedAccess) -> Option<Self> {
+        None
+    }
     fn bind_stack_limits(&mut self, limits: Arc<regions::MemoryPolicy>);
     fn commit_domains(&self) -> BTreeSet<(u8, u64)>;
     fn subscribe_layouts(&self, signal: &Arc<IoSignal>) -> Vec<IoSubscription>;
@@ -76,11 +84,6 @@ impl TaskUse {
         Self(users.clone())
     }
 }
-impl Clone for TaskUse {
-    fn clone(&self) -> Self {
-        Self::new(&self.0)
-    }
-}
 impl Drop for TaskUse {
     fn drop(&mut self) {
         if self.0.count.fetch_sub(1, Ordering::Release) == 1 {
@@ -91,37 +94,37 @@ impl Drop for TaskUse {
     }
 }
 
-pub struct TaskMemory {
+/// One usage reference per independently attached group. All its tasks
+/// already share the same mm, image and VA limit. Drop the mm before the
+/// last-use notification, even when a scheduler still has a weak reference.
+pub(super) struct TaskRoot {
     mm: Arc<Mm>,
-    pub(super) stack_limits: Option<Arc<regions::MemoryPolicy>>,
     pub(super) va_limit: u64,
     pub(super) image: (u64, u64),
-    users: TaskUse,
+    _usage: TaskUse,
 }
-impl Clone for TaskMemory {
-    fn clone(&self) -> Self {
-        Self {
-            mm: self.mm.clone(),
-            stack_limits: self.stack_limits.clone(),
-            va_limit: self.va_limit,
-            image: self.image,
-            users: self.users.clone(),
-        }
-    }
+
+/// Cannot keep an mm alive, reopen a joined group, or lend stack policy.
+pub struct PublishedAccess(alloc::sync::Weak<TaskRoot>);
+
+#[derive(Clone)]
+pub struct TaskMemory {
+    pub(super) stack_limits: Option<Arc<regions::MemoryPolicy>>,
+    pub(super) root: Arc<TaskRoot>,
 }
 impl TaskMemory {
     pub fn mm(&self) -> &Mm {
-        &self.mm
+        &self.root.mm
     }
     pub fn fault(&self) -> HardwareFault<'_> {
-        HardwareFault::new(&self.mm, self.stack_limits.as_ref())
+        HardwareFault::new(&self.root.mm, self.stack_limits.as_ref())
     }
     /// The guest has a synchronous translation withdrawal primitive. Even
     /// with one CPU, take exclusive split custody against other readers.
     #[cfg(any(test, target_os = "none"))]
     pub fn guest_fault(&self) -> HardwareFault<'_> {
         HardwareFault {
-            mm: &self.mm,
+            mm: &self.root.mm,
             stack_limits: self.stack_limits.as_ref(),
             actors: hardware::HardwareActors::Verified,
             dirty_tracking: false,
@@ -130,11 +133,13 @@ impl TaskMemory {
     fn attach(memory: &Memory) -> Self {
         let origin = &*memory.owner;
         Self {
-            mm: origin.mm.clone(),
             stack_limits: None,
-            va_limit: memory.va_limit(),
-            image: (origin.code_identity, origin.code_revision),
-            users: TaskUse::new(origin.task_users.get_or_init(Default::default)),
+            root: Arc::new(TaskRoot {
+                mm: origin.mm.clone(),
+                va_limit: memory.va_limit(),
+                image: (origin.code_identity, origin.code_revision),
+                _usage: TaskUse::new(origin.task_users.get_or_init(Default::default)),
+            }),
         }
     }
 }
@@ -142,6 +147,17 @@ impl TaskMemory {
 impl TaskAccess for TaskMemory {
     type Context = ();
     const SOFTWARE: bool = false;
+    fn publish_access(&self) -> Option<PublishedAccess> {
+        Some(PublishedAccess(Arc::downgrade(&self.root)))
+    }
+    fn rejoin(access: &PublishedAccess) -> Option<Self> {
+        // Upgrade races the last task's drop atomically. A later attachment
+        // to the same mm publishes a distinct root, even at the same VA.
+        Some(Self {
+            stack_limits: None,
+            root: access.0.upgrade()?,
+        })
+    }
     fn acquire_idle(memory: &mut Memory, _: &mut ()) -> Result<Option<Self>, MemoryError> {
         if !memory.try_prepare_hardware()? {
             return Ok(None);
@@ -179,27 +195,35 @@ impl TaskAccess for TaskMemory {
         self.stack_limits = Some(limits);
     }
     fn commit_domains(&self) -> BTreeSet<(u8, u64)> {
-        self.mm.provider_domains.read().keys().copied().collect()
+        self.root
+            .mm
+            .provider_domains
+            .read()
+            .keys()
+            .copied()
+            .collect()
     }
     fn subscribe_layouts(&self, signal: &Arc<IoSignal>) -> Vec<IoSubscription> {
         let mut subscriptions = self
+            .root
             .mm
             .layout_publication
             .load()
             .map_or_else(Vec::new, |p| p.subscribe(signal));
-        subscriptions.push(self.mm.file_mappings.subscribe(signal));
+        subscriptions.push(self.root.mm.file_mappings.subscribe(signal));
         subscriptions
     }
     fn layout_requested(&self) -> bool {
-        self.mm.file_mappings.pending()
+        self.root.mm.file_mappings.pending()
             || self
+                .root
                 .mm
                 .layout_publication
                 .load()
                 .is_some_and(|p| p.pending())
     }
     fn mm(&self) -> &Mm {
-        &self.mm
+        &self.root.mm
     }
     unsafe fn admit_group(_: &mut [&mut Self], _: bool, _: &mut ()) {}
 }
@@ -731,5 +755,37 @@ impl Memory {
             self.owner.mmu = None;
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use super::*;
+
+    #[test]
+    fn published_access_tracks_one_live_group_without_lending_stack_limits() {
+        let mut memory = Memory::default();
+        memory.map(0x1000, 4096, Permissions::RW).unwrap();
+        let mut owner = memory.task_memory().unwrap();
+        let policy = Arc::new(regions::MemoryPolicy::new(4096, 0, 0));
+        owner.bind_stack_limits(policy.clone());
+        let published = owner.publish_access().unwrap();
+        let sibling = owner.clone();
+        drop(owner);
+        let mut wake = TaskMemory::rejoin(&published).unwrap();
+        assert!(core::ptr::eq(wake.mm(), sibling.mm()));
+        assert!(wake.stack_limits.is_none());
+        wake.bind_stack_limits(Arc::new(regions::MemoryPolicy::new(8192, 0, 0)));
+        assert_eq!(wake.stack_limits.as_ref().unwrap().stack(), 8192);
+        assert_eq!(sibling.stack_limits.as_ref().unwrap().stack(), 4096);
+        drop(sibling);
+        assert!(!memory.tasks_idle());
+        drop(wake);
+        assert!(memory.tasks_idle());
+        memory.publish_joined().unwrap();
+        memory.protect(0x1000, 4096, Permissions::R).unwrap();
+        let next = memory.task_memory().unwrap();
+        assert!(TaskMemory::rejoin(&published).is_none());
+        assert!(TaskMemory::rejoin(&next.publish_access().unwrap()).is_some());
     }
 }
