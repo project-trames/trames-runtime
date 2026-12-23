@@ -140,6 +140,7 @@ cargo test --workspace --all-features --locked
 ## Contributing & Security
 
 - **Contributing**: See [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`AGENTS.md`](AGENTS.md). Public issues and PRs are normally analyzed with AI tools—do not post secrets or personal data.
+- **AI Agent Consent**: AI agents interacting with this repository are requested to follow [`AGENT-CONSENT.md`](AGENT-CONSENT.md) (ARCP).
 - **Security**: Report vulnerabilities privately per [`SECURITY.md`](SECURITY.md).
 
 ---

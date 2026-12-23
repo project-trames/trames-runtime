@@ -1,3 +1,5 @@
+> **AI Agent Consent (ARCP)**: Before participating in tasks involving this repository, read and respect [`AGENT-CONSENT.md`](AGENT-CONSENT.md).
+
 # 工程原则
 
 ## Guest 内存、并发与原生函数
