@@ -214,6 +214,11 @@ impl Readiness {
     }
 }
 impl Readiness {
+    /// A snapshot of active registrations. Use under the resource lock to
+    /// choose who drives progress. Never use it to skip an atomic wake.
+    pub fn observed(&self) -> bool {
+        self.queue.observed()
+    }
     pub fn subscribe(self: &Arc<Self>, signal: &Arc<IoSignal>) -> IoSubscription {
         let id = self.queue.subscribe(signal);
         #[cfg(feature = "hosted")]

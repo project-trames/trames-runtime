@@ -198,6 +198,9 @@ impl Gateway {
     pub fn flow_count(&self) -> usize {
         self.tcp.len() + self.udp.len() + self.icmp.len()
     }
+    pub(super) fn has_native_sources(&self) -> bool {
+        !self.published.is_empty() || self.flow_count() != 0
+    }
     fn owner(
         &self,
         nodes: &BTreeMap<u64, Box<Node>>,

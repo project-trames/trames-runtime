@@ -102,11 +102,7 @@ impl RetainedFd {
                 .is_some_and(|s| matches!(s.kind, 2 | 3))
     }
     pub fn readiness(&self, events: u16) -> (u16, [u64; 2]) {
-        let open = self.0.open.borrow();
-        (
-            Vfs::poll_open(&open, events, 0, None),
-            Vfs::poll_epoch(&open),
-        )
+        Vfs::poll_state_open(&self.0.open.borrow(), events, 0, None)
     }
     pub fn socket(&self) -> Option<Arc<NetSocket>> {
         self.0.open.borrow().socket.clone()

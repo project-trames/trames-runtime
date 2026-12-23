@@ -1339,12 +1339,10 @@ impl DirectFd {
         match &self.resource {
             ByteResource::Console(console) => console.io.poll(console.stream, events),
             ByteResource::TcpPoll(tcp) => tcp.poll(events).unwrap_or((32, [0; 2])),
-            ByteResource::SocketPoll(socket) => socket.upgrade().map_or((32, [0; 2]), |s| {
-                (
-                    s.poll(events).unwrap_or(32),
-                    s.poll_epoch().unwrap_or([0; 2]),
-                )
-            }),
+            ByteResource::SocketPoll(socket) => socket
+                .upgrade()
+                .and_then(|s| s.poll_state(events).ok())
+                .unwrap_or((32, [0; 2])),
             ByteResource::MessageQueue(q) => q.poll(events),
             ByteResource::Fuse(file) => file.poll(events),
             ByteResource::Tun(file) => file.poll(events),

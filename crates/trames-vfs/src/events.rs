@@ -355,9 +355,6 @@ impl Vfs {
             special(kind, events).map(|r| r.map(|r| (r, [0; 2])))
         })
     }
-    pub(super) fn poll_epoch(o: &OpenDescription) -> [u64; 2] {
-        Self::poll_epoch_with(o, None)
-    }
     fn peek_poll_open(
         o: &OpenDescription,
         events: u16,
@@ -371,13 +368,22 @@ impl Vfs {
             return event.peek(events);
         }
         o.proc_watch().map_or_else(
-            || {
-                (
-                    Self::poll_open(o, events, pending, reader),
-                    Self::poll_epoch_with(o, reader),
-                )
-            },
+            || Self::poll_state_open(o, events, pending, reader),
             |watch| watch.peek(events),
+        )
+    }
+    pub(super) fn poll_state_open(
+        o: &OpenDescription,
+        events: u16,
+        pending: u64,
+        reader: Option<&Arc<dyn SignalReader>>,
+    ) -> (u16, [u64; 2]) {
+        if let Some(socket) = &o.socket {
+            return socket.poll_state(events).unwrap_or((8, [0; 2]));
+        }
+        (
+            Self::poll_open(o, events, pending, reader),
+            Self::poll_epoch_with(o, reader),
         )
     }
     fn poll_epoch_with(o: &OpenDescription, reader: Option<&Arc<dyn SignalReader>>) -> [u64; 2] {

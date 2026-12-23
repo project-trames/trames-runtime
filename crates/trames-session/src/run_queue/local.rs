@@ -41,6 +41,15 @@ impl<C: Cpu> Drop for Lane<C> {
 }
 
 impl<C: Cpu> Job<C> {
+    // The lane is locked. An unchanged mm keeps its existing admission.
+    // Otherwise acquire the new mm before withdrawing the selected job.
+    // A pause either wins that CAS or captures the lane after publication.
+    fn admit_after(&self, previous: &Arc<Domain<C::Access>>) -> bool {
+        self.work.memory.is_some()
+            && self.domain.as_ref().is_some_and(|next| {
+                !next.interrupted() && (Arc::ptr_eq(previous, next) || next.admit_local())
+            })
+    }
     pub(super) fn owns_signal(&self, signal: &Arc<trames_shared::IoSignal>) -> bool {
         self.work.pid == signal.pid
             && self
@@ -436,8 +445,7 @@ impl<C: Cpu> Epoch<C> {
         true
     }
     /// A running task whose CPU is no longer eligible hands its original
-    /// record to the new lane. Keep the mm admission only when a local peer
-    /// in that mm immediately takes over the source CPU.
+    /// record to the new lane. The source CPU may select a different mm.
     fn migrate_running(&self, slot: usize, mut job: Box<Job<C>>) -> Result<Link<C>, Box<Job<C>>> {
         let mut source = self.lanes[slot].lock();
         let selected = source.select(slot);
@@ -454,12 +462,7 @@ impl<C: Cpu> Epoch<C> {
         let wake = self.wake_lane(to, &mut destination);
         let next = selected
             .filter(|&index| {
-                let next = source.jobs().nth(index).unwrap();
-                next.domain
-                    .as_ref()
-                    .is_some_and(|other| Arc::ptr_eq(&domain, other))
-                    && !domain.interrupted()
-                    && self.local_service_clear()
+                self.local_service_clear() && source.jobs().nth(index).unwrap().admit_after(&domain)
             })
             .map(|index| {
                 let len = source.len;
@@ -468,8 +471,13 @@ impl<C: Cpu> Epoch<C> {
                 source.account(&next);
                 next
             });
-        if next.is_none() {
+        if next
+            .as_ref()
+            .is_none_or(|job| !Arc::ptr_eq(&domain, job.domain.as_ref().unwrap()))
+        {
             domain.release_cpu();
+        }
+        if next.is_none() {
             self.running_slots.remove(slot, Ordering::AcqRel);
         }
         drop(destination);
@@ -553,10 +561,9 @@ impl<C: Cpu> Epoch<C> {
     }
 
     /// An early event belongs to the current owner. A real wait may also
-    /// hand the admission directly to an eligible sibling in the same mm.
-    /// The owner changes only after the original wait is visible. Transfer
-    /// to a different mm, actual idling, indexed service and stops coordinate
-    /// separately. No CPU waits for a callback while holding either lock.
+    /// hand this CPU directly to the next eligible task on its lane.
+    /// The owner changes only after the original wait is visible. Idling,
+    /// indexed service and stops coordinate separately.
     pub(super) fn rotate(
         &self,
         slot: usize,
@@ -623,12 +630,7 @@ impl<C: Cpu> Epoch<C> {
             return Err(current);
         };
         let next = lane.jobs().nth(index).unwrap();
-        if next
-            .domain
-            .as_ref()
-            .is_none_or(|other| !Arc::ptr_eq(domain, other))
-            || domain.interrupted()
-        {
+        if domain.interrupted() {
             return Err(current);
         }
         if let Some(signal) = current
@@ -639,10 +641,12 @@ impl<C: Cpu> Epoch<C> {
         {
             signal.begin_rotation(slot);
         }
-        if !current.affinity().contains(slot) {
+        if !current.affinity().contains(slot) || !next.admit_after(domain) {
             current.publish_cpu(None);
             return Err(current);
         }
+        let entering = next.domain.as_ref().unwrap();
+        let leaving = (!Arc::ptr_eq(domain, entering)).then(|| domain.clone());
 
         // From this point a new selection must take the bucket. An earlier
         // winner keeps its decision word and is consumed below.
@@ -665,11 +669,21 @@ impl<C: Cpu> Epoch<C> {
             next
         } else {
             current.publish_cpu(None);
-            bucket.as_mut().unwrap().insert_directed(pid, current)?;
+            if let Err(job) = bucket.as_mut().unwrap().insert_directed(pid, current) {
+                // A newly indexed wait belongs to the coordinated selector.
+                // The original owner still holds its CPU and its charge.
+                if leaving.is_some() {
+                    entering.release_cpu();
+                }
+                return Err(job);
+            }
             let next = lane.remove(index);
             self.runnable.change(slot, before, lane.len);
             next
         };
+        if let Some(previous) = leaving {
+            previous.release_cpu();
+        }
         lane.account(&next);
         drop(lane);
         drop(bucket);

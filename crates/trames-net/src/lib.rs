@@ -979,6 +979,18 @@ impl Socket {
             SocketBackend::Virtual(s) => Some(s.poll_epoch()),
         }
     }
+    /// Capture the readiness mask and both edge counters in the same
+    /// transport turn. A native descriptor may have no software counters.
+    pub fn poll_state(&self, events: u16) -> Result<(u16, [u64; 2])> {
+        let _operation = self.operation.observe();
+        match &self.backend {
+            SocketBackend::Virtual(s) => s.poll_state(events),
+            SocketBackend::Hybrid(s) => s.poll_state(events),
+            SocketBackend::Native(s) => Ok((s.poll(events)?, s.poll_epoch().unwrap_or_default())),
+            SocketBackend::Packet(s) => Ok((s.poll(events)?, s.poll_epoch())),
+            SocketBackend::Netlink(s) => Ok((s.poll(events)?, s.poll_epoch())),
+        }
+    }
     /// Timer of the original packet stack without duplicating native FDs.
     pub fn wait_delay(&self) -> Option<Duration> {
         let _operation = self.operation.observe();

@@ -1,10 +1,10 @@
 # 通用内核全阶段进度
 
-**R2br · [共享物理页、空闲归还与调度重入](common-kernel-r2br-20261223.md)** · [R2bq 共享映射登记、撤销与 Firefox 请求时间](common-kernel-r2bq-20261223.md) · [R2bp 物理页复用、共享别名与按节点推进连接](common-kernel-r2bp-20261223.md) · [R2bo 首次缺页与分配削减](common-kernel-r2bo-20261223.md) · [R2bn 首次触页、共享别名与清单压缩](common-kernel-r2bn-20261223.md) · [R2bm Firefox 连续加载与退出归因](common-kernel-r2bm-20261223.md) · [R2bl 调度队列回调与 Firefox 三组实测](common-kernel-r2bl-20261223.md) · [R2bk TCP 建连等待与唤醒](common-kernel-r2bk-20261223.md) · [R2bj 控制等待、异步退出与设备撤销](common-kernel-r2bj-20261223.md) · [R2bi 任务栈驻留、等待与硬件现场](common-kernel-r2bi-20261223.md) · [R2bh 任务内核栈与文件写回寿命](common-kernel-r2bh-20261222.md) · R2bg · [任务迁移、设备事务与内存归还](common-kernel-r2bg-20261222.md) · [R2bf 未绑定唤醒与退出交接](common-kernel-r2bf-20261222.md) · [R2be futex 竞争、取消与退出](common-kernel-r2be-20261222.md) · [R2bd 任务等待与设备完成](common-kernel-r2bd-20261222.md) · [R2bc 旧板删除与执行通知](common-kernel-r2bc-20261222.md) · [R2bb 任务执行切换与删除清单](common-kernel-r2bb-20261222.md) · [R2ba 文件传输](common-kernel-r2ba-20261222.md) · [R2az 的记录锁和 Firefox 退出](common-kernel-r2az-20261222.md) · [R2ay 的交接和设备计时](common-kernel-r2ay-20261222.md) · [R2ax 的在途授权与设备回包](common-kernel-mm-lifetime-20261221.md#18-r2ax-在途授权与设备回包) · [R2av](common-kernel-native-mm-cut-20261221.md) · [R2aw 的验证矩阵](common-kernel-mm-lifetime-20261221.md#15-r2aw-交付验证) · [交接数据与缺口](common-kernel-mm-lifetime-20261221.md#16-交接成本删项与剩余风险) · [切换计划](../roadmap/common-kernel-mm-lifetime-20261221.md)。
+**R2bs · [协议推进与本地换入](common-kernel-r2bs-20261223.md)** · [R2br 共享物理页与调度重入](common-kernel-r2br-20261223.md) · [R2bq 共享映射登记、撤销与 Firefox 请求时间](common-kernel-r2bq-20261223.md) · [R2bp 物理页复用、共享别名与按节点推进连接](common-kernel-r2bp-20261223.md) · [R2bo 首次缺页与分配削减](common-kernel-r2bo-20261223.md) · [R2bn 首次触页、共享别名与清单压缩](common-kernel-r2bn-20261223.md) · [R2bm Firefox 连续加载与退出归因](common-kernel-r2bm-20261223.md) · [R2bl 调度队列回调与 Firefox 三组实测](common-kernel-r2bl-20261223.md) · [R2bk TCP 建连等待与唤醒](common-kernel-r2bk-20261223.md) · [R2bj 控制等待、异步退出与设备撤销](common-kernel-r2bj-20261223.md) · [R2bi 任务栈驻留、等待与硬件现场](common-kernel-r2bi-20261223.md) · [R2bh 任务内核栈与文件写回寿命](common-kernel-r2bh-20261222.md) · R2bg · [任务迁移、设备事务与内存归还](common-kernel-r2bg-20261222.md) · [R2bf 未绑定唤醒与退出交接](common-kernel-r2bf-20261222.md) · [R2be futex 竞争、取消与退出](common-kernel-r2be-20261222.md) · [R2bd 任务等待与设备完成](common-kernel-r2bd-20261222.md) · [R2bc 旧板删除与执行通知](common-kernel-r2bc-20261222.md) · [R2bb 任务执行切换与删除清单](common-kernel-r2bb-20261222.md) · [R2ba 文件传输](common-kernel-r2ba-20261222.md) · [R2az 的记录锁和 Firefox 退出](common-kernel-r2az-20261222.md) · [R2ay 的交接和设备计时](common-kernel-r2ay-20261222.md) · [R2ax 的在途授权与设备回包](common-kernel-mm-lifetime-20261221.md#18-r2ax-在途授权与设备回包) · [R2av](common-kernel-native-mm-cut-20261221.md) · [R2aw 的验证矩阵](common-kernel-mm-lifetime-20261221.md#15-r2aw-交付验证) · [交接数据与缺口](common-kernel-mm-lifetime-20261221.md#16-交接成本删项与剩余风险) · [切换计划](../roadmap/common-kernel-mm-lifetime-20261221.md)。
 
 每次交接先重读[完整计划](../roadmap/common-kernel-native-execution-20261220.md)，按[阶段复审](../roadmap/common-kernel-native-execution-20261220.md#阶段复审)逐行核对。此表只保留当前结论和证据入口。历史记录由 Git 及各批报告保留。
 
-**R2br · 73 直接使用驻留物理页，修复休眠桶同步重入。热态纯下载有回退，待处理。** [执行计划](../roadmap/common-kernel-task-execution-20261222.md#栈现场与后端边界)规定栈的分配、调度与回收。调度器仍保留每执行槽的栈。默认部署为 Hosted，R7 未放行。
+**R2bs · 82 允许本地换入其他地址空间，TCP 握手交给原协议执行器。连接传输提速，Firefox 仍有长尾。** [执行计划](../roadmap/common-kernel-task-execution-20261222.md#栈现场与后端边界)规定栈的分配、调度与回收。调度器仍保留每执行槽的栈。默认部署为 Hosted，R7 未放行。
 
 ## 阶段状态
 
@@ -21,7 +21,7 @@
 
 ## 最近一次全计划复审
 
-2026-12-23，[R2br](common-kernel-r2br-20261223.md)。R0 双架构镜像通过。R1 任务栈、R3 访问和 R5 寄存器不变。R2 共享内存直接引用原分配，R4 消除同一 vCPU 在设备回调中重入休眠队列的路径。R6 缩容、重新授权、扩容、磁盘重开、Wayland 共享页通过。R7 仍未放行。四次诊断及六次正式 Firefox 运行正常退出。73 热 URL 584 ms、纯下载 511 ms、解码 269 ms，Linux VM 为 86.5、56.5、33 ms。下一项从查询单个 socket 触发整节点协议推进和调度通知的链路着手，必须复查纯下载回退。
+2026-12-23，[R2bs](common-kernel-r2bs-20261223.md)。R0 双架构镜像、Apple 单测与 Linux Hosted 检查通过。R1 任务栈、R3 用户访问、R5 寄存器和部署边界不变。R4 允许同一执行槽直接换入其他地址空间并撤回失败交接。R6 去掉 socket 纯观察触发的协议推进，连接分发恢复通过。R2 诊断发现文件页持有成本和回收时的二级缺页。R7 仍需消除浏览器慢轮、同后端 Hosted 对照、双 ABI 完整差分和在线帧验收。
 
 2026-12-23，[R2bq](common-kernel-r2bq-20261223.md)从 `e807edfd` 继续 R2 的登记与撤销。R0 双架构发布构建通过，R1、R3、R4、R5、R6 沿用原任务、用户访问、调度、现场和设备边界。共享映射在原 mm 和原文件页上完成登记与通知，硬件旧入口审计为零。HVF 336 项状态不变。R7 仍缺全量、Hosted 和真实桌面验收。Firefox 热轮 578 ms，Linux VM 86.5 ms。下轮用 Blob 与合并发送区分内核执行、排队和别名分配成本，另查旧版导航后失去响应与撤销关闭尾延迟。
 

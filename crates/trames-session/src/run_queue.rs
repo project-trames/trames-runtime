@@ -1443,9 +1443,13 @@ impl<C: Cpu> Epoch<C> {
             || !q.exits.is_empty()
             || self.checkpoint_ready()
             || self.lifecycle.get().is_some_and(|l| q.service(l).is_some());
-        let external = q.events.external() || self.protocols.external();
+        // An armed producer keeps the session alive. Only a host event hub
+        // needs an executor to poll it. Guest delivery already publishes
+        // actual work through wake_io, io_pending and protocol deadlines.
+        let poll_external =
+            cfg!(not(target_os = "none")) && (q.events.external() || self.protocols.external());
         self.maintenance
-            .store(maintenance || external, Ordering::Relaxed);
+            .store(maintenance || poll_external, Ordering::Relaxed);
         let sleeping = self.sleeping_slots.synchronize();
         let capacity = trames_kernel::wake::Capacity {
             active: self.active_slots(),
@@ -1471,7 +1475,7 @@ impl<C: Cpu> Epoch<C> {
                 maintenance_due: maintenance || due,
                 earlier_sleep,
                 earlier_event,
-                external,
+                external: poll_external,
                 idle_probe,
             }
         });

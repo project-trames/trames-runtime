@@ -76,7 +76,7 @@ struct InjectedPacket {
 struct Inner {
     drivers: Vec<Weak<trames_shared::Readiness>>,
     driver_dirty: bool,
-    driver_maintenance: bool,
+    armed_until: Option<Instant>,
     close_batch_until: Option<Instant>,
     notifications: Vec<Arc<trames_shared::Readiness>>,
     injected: VecDeque<InjectedPacket>,
@@ -342,8 +342,6 @@ struct State {
     defer_accept_secs: u32,
     user_timeout_ms: u32,
     window_clamp: u32,
-    linger_enabled: bool,
-    linger_seconds: u32,
     linger_closing: bool,
     receive_inq: bool,
     receive_low_water: i32,
@@ -396,6 +394,9 @@ pub(super) struct SocketMeta {
     // under its actual fabric. A registry observer can outlive Socket and
     // retains the gate, never a second socket or a close callback.
     state: FabricMember<Inner, State>,
+    // SO_LINGER is one socket option. A final close with no wait needs
+    // neither the transport state nor a separate pass through the fabric.
+    linger_policy: Cell<[u32; 2]>,
     mark: Cell<u32>,
     uid: Cell<u32>,
     route_device: Cell<u32>,
@@ -725,7 +726,7 @@ impl Fabric {
         let inner = Inner {
             drivers: Vec::new(),
             driver_dirty: false,
-            driver_maintenance: false,
+            armed_until: None,
             close_batch_until: None,
             notifications: Vec::new(),
             injected: VecDeque::new(),
@@ -791,14 +792,14 @@ impl Fabric {
             }
         }
         let mut inner = self.0.borrow_on(signal)?;
-        inner.driver_maintenance = true;
         #[cfg(not(target_os = "none"))]
         if let Some(wire) = &inner.external {
             wire.waiter().drain();
         }
-        inner.tick();
-        let deadline =
-            Self::protocol_delay(&mut inner).and_then(|delay| Instant::now().checked_add(delay));
+        inner.pump();
+        let deadline = inner.deadline();
+        inner.driver_dirty = false;
+        inner.armed_until = deadline;
         Ok(ProtocolSnapshot {
             deadline,
             dns: inner.gateway.dns_wait(),
@@ -811,19 +812,25 @@ impl Fabric {
         if !inner.ethernet.is_empty()
             || !inner.injected.is_empty()
             || inner.external.as_ref().is_some_and(|e| e.has_pending())
-            || inner.nodes.values().any(|n| n.dirty)
+            || inner
+                .nodes
+                .values()
+                .any(|n| n.dirty || (!n.port.rx.is_empty() && !n.packet_endpoint()))
         {
             return Some(Duration::ZERO);
         }
-        let mut next = {
-            let Inner { nodes, gateway, .. } = &mut *inner;
-            nodes
-                .values_mut()
-                .chain(core::iter::once(&mut gateway.node))
-                .filter_map(|n| n.iface.poll_delay(now, &n.sockets))
-                .map(|d| Duration::from_millis(d.total_millis()))
-                .min()
-        };
+        // A polled node already computed the next transport deadline. Only
+        // the gateway is serviced directly, outside the node poll loop.
+        let gateway = &mut inner.gateway.node;
+        let mut next = inner
+            .nodes
+            .values()
+            .filter_map(|n| n.next_poll)
+            .chain(gateway.iface.poll_at(now, &gateway.sockets))
+            .min()
+            .map(
+                |at| Duration::from_millis((at.total_millis() - now.total_millis()).max(0) as u64),
+            );
         if let Some(deadline) = inner
             .nodes
             .values()
@@ -1099,25 +1106,20 @@ fn private_ip(a: IpAddr) -> bool {
 }
 impl crate::shared_state::AfterUnlock for Inner {
     fn take_callbacks(&mut self) -> Vec<Box<dyn FnOnce() + Send>> {
-        let mut callbacks = core::mem::take(&mut self.gateway.dns_kicks);
-        let dirty = core::mem::take(&mut self.driver_dirty);
-        let maintenance = core::mem::take(&mut self.driver_maintenance);
-        if !dirty || maintenance {
-            return callbacks;
-        }
-        self.drivers.retain(|d| d.strong_count() != 0);
-        let changed: Vec<_> = self.drivers.iter().filter_map(Weak::upgrade).collect();
-        if changed.is_empty() {
-            return callbacks;
-        }
-        callbacks.push(Box::new(move || {
-            for changed in changed {
-                changed.notify_atomic();
-            }
-        }));
-        callbacks
+        core::mem::take(&mut self.gateway.dns_kicks)
     }
     fn take_notifications(&mut self) -> Vec<Arc<trames_shared::Readiness>> {
+        // Like socket interests, protocol registration precedes the first
+        // check under this same fabric lock. Deliver both after releasing it.
+        if core::mem::take(&mut self.driver_dirty) {
+            self.drivers.retain(|driver| {
+                let Some(source) = driver.upgrade() else {
+                    return false;
+                };
+                self.notifications.push(source);
+                true
+            });
+        }
         core::mem::take(&mut self.notifications)
     }
 }
@@ -1151,9 +1153,53 @@ impl Inner {
             + self.gateway.node.sockets.iter().count()
             + self.gateway.pending_handles()
     }
+    fn deadline(&mut self) -> Option<Instant> {
+        let now = Instant::now();
+        Fabric::protocol_delay(self).and_then(|delay| now.checked_add(delay))
+    }
+    fn observe(&mut self) {
+        self.observe_unless(|_| false);
+    }
+    // ProtocolEntry registers before its first check and unregisters on
+    // cancellation. Retaining an old wake signal cannot keep a driver alive.
+    fn driven(&self) -> bool {
+        self.drivers
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|d| d.observed())
+    }
+    fn observe_unless(&mut self, buffered: impl FnOnce(&Self) -> bool) {
+        if !self.driven() && !buffered(self) {
+            self.tick();
+        }
+    }
+    fn dynamic_sources(&self) -> bool {
+        self.gateway.has_native_sources()
+            || self.gateway.dns_active()
+            || self
+                .external
+                .as_ref()
+                .is_some_and(|link| !matches!(link.waiter(), LinkWait::Local(_)))
+    }
     fn tick(&mut self) {
+        let changing = self.dynamic_sources();
+        self.pump();
+        // Data edges go to the socket wait queues directly. A stable local
+        // uplink needs another executor turn only for work that cannot wait
+        // for the already armed timer. A shorter old timer is still safe.
+        if self.driver_dirty
+            || changing
+            || self.dynamic_sources()
+            || self.drivers.len() != 1
+            || !self.driven()
+        {
+            self.driver_dirty = true;
+        } else if let Some(next) = self.deadline() {
+            self.driver_dirty = self.armed_until.is_none_or(|at| next < at);
+        }
+    }
+    fn pump(&mut self) {
         let dns_waiting = self.gateway.dns_active();
-        self.driver_dirty = true;
         let time = Instant::now();
         self.ethernet_timers(time);
         self.pump_ethernet();
@@ -2155,8 +2201,6 @@ impl Network {
                 defer_accept_secs: 0,
                 user_timeout_ms: 0,
                 window_clamp: 0,
-                linger_enabled: false,
-                linger_seconds: 0,
                 linger_closing: false,
                 receive_inq: false,
                 receive_low_water: 1,
@@ -2210,6 +2254,7 @@ impl Network {
                 kind,
                 protocol,
                 state: self.0.fabric.0.member(state),
+                linger_policy: Cell::default(),
                 mark: Cell::new(0),
                 uid: Cell::new(0),
                 route_device: Cell::new(0),
@@ -2260,8 +2305,8 @@ impl Drop for Socket {
                 n.growing_listeners
                     .retain(|weak| weak.as_ptr() != Arc::as_ptr(&self.meta));
             }
-            let abort = state.connection == Connection::Listening
-                || (state.linger_enabled && state.linger_seconds == 0);
+            let abort =
+                state.connection == Connection::Listening || self.linger_policy.get() == [1, 0];
             let fin_wait_seconds = state.fin_wait_seconds;
             let reuse_addr = state.reuse;
             let device = state.device;
@@ -2296,6 +2341,13 @@ impl Drop for Socket {
                 } else {
                     n.sockets.remove(h);
                 }
+            }
+            // An abort queued output before detaching the handle. Route it
+            // just like send(), while we still own the transport. A sleeping
+            // peer need not poll or reacquire the fabric to deliver its reset.
+            drop(state);
+            if !n.port.tx.is_empty() {
+                i.tick();
             }
         }
         if pending_fin && i.close_batch_until.is_none() {
@@ -3135,6 +3187,33 @@ mod shared_lifetime_tests {
     }
 
     #[test]
+    fn aborting_the_last_owner_wakes_a_peer_without_a_readiness_probe() {
+        let (owner, peer) = tcp_io_waiter();
+        let fabric = Fabric::new().unwrap();
+        let net = crate::Network::virtual_network(&fabric, 2, NetworkMode::Full).unwrap();
+        let listener = net.socket(2, 1, 0).unwrap();
+        let addr = "127.0.0.1:34034".parse().unwrap();
+        listener.bind(addr).unwrap();
+        listener.listen(1).unwrap();
+        let client = net.socket(2, 1, 0).unwrap();
+        assert_eq!(client.connect(addr), Err(NetError(115)));
+        let (server, _) = listener.accept().unwrap();
+        client.send(b"unread", 0, None).unwrap();
+        let mut driver = trames_shared::ProtocolEntry::new(net.protocol(), Arc::downgrade(&owner));
+        let advance = |driver: &mut trames_shared::ProtocolEntry| {
+            driver
+                .progress(&|| panic!("unexpected native input"))
+                .unwrap();
+        };
+        advance(&mut driver);
+        let _wait = client.subscribe_io_ready(&peer, true).unwrap();
+        assert!(!driver.signal().ready());
+        drop(server);
+        assert!(peer.ready());
+        assert_eq!(client.recv(1, 0).err(), Some(NetError(104)));
+    }
+
+    #[test]
     fn observed_tcp_reader_wakes_for_data_and_peer_shutdown() {
         let (_target, signal) = tcp_io_waiter();
         let fabric = Fabric::new().unwrap();
@@ -3575,6 +3654,77 @@ mod shared_lifetime_tests {
 #[cfg(test)]
 mod work_tests {
     use super::*;
+    #[test]
+    fn polling_and_datagram_delivery_do_not_schedule_protocol_turns() {
+        use trames_shared::{IoSignal, IoWake, ProtocolEntry};
+        struct Target;
+        impl IoWake for Target {
+            fn wake_io(&self, _: &Arc<IoSignal>) {}
+        }
+        let target: Arc<dyn IoWake> = Arc::new(Target);
+        let fabric = Fabric::new().unwrap();
+        let net = crate::Network::virtual_network(&fabric, 2, NetworkMode::Full).unwrap();
+        let tx = net.socket(2, 2, 0).unwrap();
+        let rx = net.socket(2, 2, 0).unwrap();
+        let addr = "127.0.0.1:34804".parse().unwrap();
+        rx.bind(addr).unwrap();
+        tx.bind("127.0.0.1:34805".parse().unwrap()).unwrap();
+        let mut driver = ProtocolEntry::new(net.protocol(), Arc::downgrade(&target));
+        let progress = |driver: &mut ProtocolEntry| {
+            driver
+                .progress(&|| panic!("loopback needs no external descriptor"))
+                .unwrap();
+        };
+        progress(&mut driver);
+        let polls = || fabric.0.borrow().nodes.values().next().unwrap().polls;
+        let start = polls();
+        let signal = IoSignal::new(1, Arc::downgrade(&target));
+        let _wait = rx.subscribe_io_ready(&signal, true).unwrap();
+        for _ in 0..32 {
+            assert_eq!(rx.poll(1), Ok(0));
+            assert_eq!(rx.poll_state(1).unwrap().0, 0);
+            assert_eq!(rx.recv(1, 0).err(), Some(NetError(11)));
+        }
+        assert_eq!(polls(), start);
+        assert!(!driver.signal().ready());
+        tx.send(b"x", 0, Some(addr)).unwrap();
+        assert!(signal.ready());
+        let delivered = polls();
+        assert!(delivered > start);
+        assert_eq!(rx.poll_state(1).unwrap().0, 1);
+        assert_eq!(rx.recv(1, 0).unwrap().data, b"x");
+        assert_eq!(polls(), delivered);
+        assert!(!driver.signal().ready(), "already delivered to the reader");
+
+        // A lost SYN creates a real retransmission timer on the same node.
+        let client = net.socket(2, 1, 0).unwrap();
+        fabric.set_link_faults(1, 0);
+        let before = polls();
+        assert_eq!(client.connect(addr), Err(NetError(115)));
+        assert_eq!(polls(), before, "open submitted without a nested handshake");
+        assert!(driver.signal().ready());
+        progress(&mut driver);
+        assert!(driver.deadline().is_some());
+        let attempts = polls();
+        assert_eq!(client.connect_complete(), Ok(false));
+        assert_eq!(client.poll_state(4).unwrap().0, 0);
+        assert_eq!(polls(), attempts);
+        assert!(!driver.signal().ready());
+        let old_signal = driver.signal().clone();
+        drop(driver);
+        // A standalone user has no executor. It must still process pending I/O.
+        fabric
+            .0
+            .borrow_mut()
+            .nodes
+            .values_mut()
+            .next()
+            .unwrap()
+            .dirty = true;
+        rx.poll(1).unwrap();
+        assert!(polls() > attempts);
+        assert!(!old_signal.ready());
+    }
     #[test]
     fn empty_reads_and_buffered_udp_do_not_poll_unrelated_protocol_resources() {
         let fabric = Fabric::new().unwrap();

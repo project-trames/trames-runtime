@@ -414,9 +414,12 @@ impl<R: Registry> Queue<R> {
         signals.retain(|s| !Arc::ptr_eq(s, excluded));
         notify(&signals);
     }
+    pub(crate) fn observed(&self) -> bool {
+        self.armed.load(Ordering::Relaxed) != 0
+    }
     pub fn notify_locked(&self) {
         // Pipe retries and mutations already synchronize through the pipe lock.
-        if self.armed.load(Ordering::Relaxed) != 0 {
+        if self.observed() {
             self.notify();
         }
     }

@@ -182,7 +182,9 @@ impl Socket {
         self.network.0.fabric.clone()
     }
     pub fn poll_epoch(&self) -> [u64; 2] {
-        let i = self.network.0.fabric.0.borrow();
+        self.epoch(&self.network.0.fabric.0.borrow())
+    }
+    fn epoch(&self, i: &Inner) -> [u64; 2] {
         i.nodes.get(&self.network.0.key).map_or([0; 2], |n| {
             let rx = n
                 .links
@@ -829,9 +831,9 @@ impl Socket {
         if self.kind != 1 {
             return Err(NetError(95));
         }
-        self.fabric().advance(Some(self.network.0.key));
         let reservation = self.network.reserve()?;
         let mut i = self.network.0.fabric.0.borrow_mut();
+        i.observe();
         let n = i.nodes.get_mut(&self.network.0.key).ok_or(NetError(100))?;
         let mut state = self.state.borrow_mut();
         if state.connection != Connection::Listening {
@@ -903,8 +905,6 @@ impl Socket {
             defer_accept_secs: state.defer_accept_secs,
             user_timeout_ms: state.user_timeout_ms,
             window_clamp: state.window_clamp,
-            linger_enabled: state.linger_enabled,
-            linger_seconds: state.linger_seconds,
             linger_closing: false,
             receive_inq: state.receive_inq,
             receive_low_water: state.receive_low_water,
@@ -939,6 +939,7 @@ impl Socket {
         drop(state);
         drop(i);
         let socket = self.network.wrap(self.family, 1, 6, accepted, reservation);
+        socket.linger_policy.set(self.linger_policy.get());
         socket.uid.set(self.uid.get());
         socket.mark.set(self.mark.get());
         socket.route_device.set(self.route_device.get());
@@ -1054,9 +1055,6 @@ impl Socket {
         let binding = bound
             .is_none()
             .then(|| self.network.0.fabric.0.transaction());
-        if binding.is_some() {
-            self.fabric().advance(Some(self.network.0.key));
-        }
         let mut bound = self.state.borrow().bound.unwrap_or_else(|| self.wildcard());
         if bound.ip().is_unspecified() {
             bound.set_ip(if let Some(view) = self.network.0.routing.get() {
@@ -1080,6 +1078,9 @@ impl Socket {
             return Err(NetError(99));
         }
         let mut i = self.network.0.fabric.0.borrow_mut();
+        if binding.is_some() {
+            i.observe();
+        }
         let now = i.now();
         let n = i.nodes.get_mut(&self.network.0.key).ok_or(NetError(100))?;
         // Recheck after entering the fabric transaction if another opener
@@ -1118,14 +1119,17 @@ impl Socket {
         state.connect_result_pending = true;
         state.connection = Connection::Connecting;
         n.opening.push(Arc::downgrade(&self.meta));
+        n.dirty = true;
         drop(state);
-        drop(i);
-        drop(binding);
-        self.fabric().advance(Some(self.network.0.key));
+        // Submit the active open once. With a protocol executor, leave the
+        // handshake to its normal input turn, after releasing the caller's
+        // descriptor and transport. Standalone fabrics drive their own I/O.
+        i.driver_dirty = true;
+        i.observe();
         Err(NetError(115))
     }
     pub fn connect_complete(&self) -> Result<bool> {
-        self.fabric().advance(Some(self.network.0.key));
+        self.network.0.fabric.0.borrow_mut().observe();
         match self.state.borrow().connection {
             Connection::Connecting => Ok(false),
             Connection::Connected => Ok(true),
@@ -1433,7 +1437,7 @@ impl Socket {
         }
         // Connected TCP always uses its established peer, including sendto().
         let mut i = self.network.0.fabric.0.borrow_mut();
-        let can_enqueue = {
+        i.observe_unless(|i| {
             let state = self.state.borrow();
             state.connection == Connection::Connected
                 && i.nodes.get(&self.network.0.key).is_some_and(|n| {
@@ -1442,10 +1446,7 @@ impl Socket {
                         .first()
                         .is_some_and(|h| n.sockets.get::<tcp::Socket>(*h).can_send())
                 })
-        };
-        if !can_enqueue {
-            i.tick();
-        }
+        });
         self.before_io()?;
         let state = self.state.borrow();
         if state.write_closed || matches!(state.connection, Connection::Failed(_)) {
@@ -1470,12 +1471,12 @@ impl Socket {
         if flags & MSG_OOB != 0 && count != 0 {
             s.mark_last_sent_urgent();
         }
-        n.dirty |= count != 0;
-        drop(state);
-        i.tick();
         if count == 0 {
             return Err(NetError(11));
         }
+        n.dirty = true;
+        drop(state);
+        i.tick();
         Ok(count)
     }
     pub fn recv(&self, count: usize, flags: u32) -> Result<Received> {
@@ -1488,7 +1489,7 @@ impl Socket {
             if flags & !(crate::MSG_ERRQUEUE | MSG_DONTWAIT | MSG_TRUNC | MSG_PEEK) != 0 {
                 return Err(NetError(95));
             }
-            self.fabric().advance(Some(self.network.0.key));
+            self.network.0.fabric.0.borrow_mut().observe();
             let mut result = self
                 .state
                 .borrow()
@@ -1508,7 +1509,7 @@ impl Socket {
             return Err(NetError(90));
         }
         if !matches!(self.kind, 1 | 2) {
-            self.fabric().advance(Some(self.network.0.key));
+            self.network.0.fabric.0.borrow_mut().observe();
         }
         if self.kind == 3 {
             return self.recv_icmp(count, flags);
@@ -1519,7 +1520,7 @@ impl Socket {
         let mut i = self.network.0.fabric.0.borrow_mut();
         // Buffered data belongs to this socket. Do not advance unrelated
         // protocol resources just to dequeue it; progress only on exhaustion.
-        let buffered = {
+        i.observe_unless(|i| {
             let state = self.state.borrow();
             i.nodes.get(&self.network.0.key).is_some_and(|n| {
                 if self.kind == 1 {
@@ -1535,10 +1536,7 @@ impl Socket {
                         .any(|h| n.sockets.get::<udp::Socket>(*h).can_recv())
                 }
             })
-        };
-        if !buffered {
-            i.tick();
-        }
+        });
         let mut state = self.state.borrow_mut();
         if let Some(errors) = &state.udp_errors {
             errors.check_pending()?;
@@ -1551,16 +1549,15 @@ impl Socket {
                 // An established stream delivers buffered bytes before its
                 // pending reset. SO_ERROR and writes can still consume it.
                 let drain_first = error == 104
-                    && (buffered
-                        || state
-                            .handles
-                            .first()
-                            .and_then(|h| {
-                                i.nodes
-                                    .get(&self.network.0.key)
-                                    .map(|n| n.sockets.get::<tcp::Socket>(*h).can_recv())
-                            })
-                            .unwrap_or(false));
+                    && state
+                        .handles
+                        .first()
+                        .and_then(|h| {
+                            i.nodes
+                                .get(&self.network.0.key)
+                                .map(|n| n.sockets.get::<tcp::Socket>(*h).can_recv())
+                        })
+                        .unwrap_or(false);
                 if !drain_first && count != 0 {
                     state.error = None;
                     return Err(NetError(error));
@@ -1846,8 +1843,15 @@ impl Socket {
         }
     }
     pub fn poll(&self, events: u16) -> Result<u16> {
-        self.fabric().advance(Some(self.network.0.key));
+        self.poll_state(events).map(|p| p.0)
+    }
+    pub(crate) fn poll_state(&self, events: u16) -> Result<(u16, [u64; 2])> {
         let mut i = self.network.0.fabric.0.borrow_mut();
+        i.observe();
+        let ready = self.readiness(&mut i, events)?;
+        Ok((ready, self.epoch(&i)))
+    }
+    fn readiness(&self, i: &mut Inner, events: u16) -> Result<u16> {
         let state = self.state.borrow();
         if self.kind == 1 && state.connection == Connection::Idle {
             return Ok(16 | (events & (4 | 0x100)));
@@ -2269,7 +2273,8 @@ impl Socket {
             (1, 20 | 21) => return Err(NetError(95)),
             _ => return Err(NetError(92)),
         }
-        if self.kind == 1 {
+        let transport_changed = self.kind == 1 && !state.handles.is_empty();
+        if transport_changed {
             let flush = ((level, name) == (6, 1) && state.nodelay && state.cork).then(|| i.now());
             let n = i.nodes.get_mut(&self.network.0.key).ok_or(NetError(100))?;
             n.dirty = true;
@@ -2338,7 +2343,7 @@ impl Socket {
             }
         }
         drop(state);
-        i.driver_dirty = true;
+        i.driver_dirty |= transport_changed;
         Ok(())
     }
     pub fn next_datagram_len(&self, peer: Option<SocketAddr>) -> Result<Option<usize>> {
@@ -2346,7 +2351,7 @@ impl Socket {
             return Err(NetError(25));
         }
         let mut fabric = self.network.0.fabric.0.borrow_mut();
-        fabric.tick();
+        fabric.observe();
         let node = fabric.nodes.get(&self.network.0.key).ok_or(NetError(100))?;
         let peer = peer.map(|p| endpoint(SocketAddr::new(p.ip().to_canonical(), p.port())));
         Ok(self
@@ -2358,7 +2363,7 @@ impl Socket {
     }
     pub fn at_mark(&self) -> Result<bool> {
         let mut fabric = self.network.0.fabric.0.borrow_mut();
-        fabric.tick();
+        fabric.observe();
         let state = self.state.borrow();
         let node = fabric.nodes.get(&self.network.0.key).ok_or(NetError(100))?;
         Ok(state
@@ -2368,7 +2373,7 @@ impl Socket {
     }
     pub fn tcp_readable_bytes(&self) -> Result<usize> {
         let mut fabric = self.network.0.fabric.0.borrow_mut();
-        fabric.tick();
+        fabric.observe();
         let state = self.state.borrow();
         if state.connection == Connection::Listening {
             return Err(NetError(22));
@@ -2435,7 +2440,7 @@ impl Socket {
         }
         if (level, name) == (1, 4) {
             let mut i = self.network.0.fabric.0.borrow_mut();
-            i.tick();
+            i.observe();
             let mut state = self.state.borrow_mut();
             if let Some(errors) = &state.udp_errors {
                 return Ok(errors.take_pending() as i32);
@@ -2626,20 +2631,17 @@ impl Socket {
     // Called only after close has removed the last file description and socket
     // lease. The caller can park while the original transport drains its FIN.
     pub(crate) fn start_linger(&self) -> Option<Duration> {
-        let state = self.state.borrow_mut();
-        if self.kind != 1
-            || !state.linger_enabled
-            || state.linger_seconds == 0
-            || state.connection != Connection::Connected
-        {
+        let [enabled, seconds] = self.linger_policy.get();
+        if self.kind != 1 || enabled == 0 || seconds == 0 {
             return None;
         }
-        let duration = Duration::from_secs(state.linger_seconds.into());
-        let handle = state.handles[0];
-        drop(state);
         let mut fabric = self.network.0.fabric.0.borrow_mut();
+        let mut state = self.state.borrow_mut();
+        if state.connection != Connection::Connected {
+            return None;
+        }
         let node = fabric.nodes.get_mut(&self.network.0.key)?;
-        let tcp = node.sockets.get_mut::<tcp::Socket>(handle);
+        let tcp = node.sockets.get_mut::<tcp::Socket>(state.handles[0]);
         if tcp.recv_queue() != 0 {
             return None;
         }
@@ -2650,13 +2652,15 @@ impl Socket {
         ) {
             return None;
         }
-        self.state.borrow_mut().linger_closing = true;
+        state.linger_closing = true;
+        drop(state);
         node.dirty = true;
-        Some(duration)
+        fabric.tick();
+        Some(Duration::from_secs(seconds.into()))
     }
     pub(crate) fn linger_done(&self) -> bool {
         let mut fabric = self.network.0.fabric.0.borrow_mut();
-        fabric.tick();
+        fabric.observe();
         let state = self.state.borrow();
         let Some(node) = fabric.nodes.get(&self.network.0.key) else {
             return true;
@@ -2738,10 +2742,10 @@ impl Socket {
         Ok(name)
     }
     pub fn linger(&self) -> Result<[u8; 8]> {
-        let state = self.state.borrow();
+        let [enabled, seconds] = self.linger_policy.get();
         let mut value = [0; 8];
-        value[..4].copy_from_slice(&i32::from(state.linger_enabled).to_le_bytes());
-        value[4..].copy_from_slice(&state.linger_seconds.to_le_bytes());
+        value[..4].copy_from_slice(&enabled.to_le_bytes());
+        value[4..].copy_from_slice(&seconds.to_le_bytes());
         Ok(value)
     }
     pub fn icmp6_filter(&self) -> Result<[u8; 32]> {
@@ -2843,11 +2847,8 @@ impl Socket {
         }
         if (level, name) == (1, 13) {
             let linger = crate::parse_linger(value)?;
-            let mut state = self.state.borrow_mut();
-            state.linger_enabled = linger.is_some();
-            if let Some(duration) = linger {
-                state.linger_seconds = duration.as_secs() as u32;
-            }
+            self.linger_policy
+                .update(|[_, seconds]| linger.map_or([0, seconds], |d| [1, d.as_secs() as u32]));
             return Ok(());
         }
         if (level, name) == (58, 1) && self.protocol == 58 && self.kind == 4 {

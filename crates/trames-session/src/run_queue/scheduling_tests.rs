@@ -506,11 +506,20 @@ fn rotate_one_mm_preserves_original_jobs_and_running_custody() {
 
 #[test]
 fn affinity_moves_the_running_owner_and_preserves_only_a_real_sibling_admission() {
-    for sibling in [false, true] {
+    for (sibling, same_mm) in [(false, false), (true, true), (true, false)] {
         let e = epoch::<false>(3);
         let mut m = memory();
+        let mut other = memory();
         for pid in 1..=if sibling { 3 } else { 2 } {
-            let mut task = job(pid, &e, &mut m);
+            let mut task = job(
+                pid,
+                &e,
+                if pid == 3 && !same_mm {
+                    &mut other
+                } else {
+                    &mut m
+                },
+            );
             task.affinity = (if pid == 2 { 2 } else { 1 }).into();
             e.add(task);
         }
@@ -557,7 +566,7 @@ fn affinity_moves_the_running_owner_and_preserves_only_a_real_sibling_admission(
             .unwrap()
             .expect("migration required the control owner");
         assert_eq!(c.as_ref().map(|job| job.work.pid), sibling.then_some(3));
-        assert_eq!(domain.running(), 1 + usize::from(sibling));
+        assert_eq!(domain.running(), 1 + usize::from(same_mm));
         assert_eq!(e.running(), if sibling { 3 } else { 2 });
         assert_eq!(e.runnable.occupied(), 2);
         let a = e
@@ -572,7 +581,11 @@ fn affinity_moves_the_running_owner_and_preserves_only_a_real_sibling_admission(
         assert_eq!(a.stats.worker, 1);
         assert_eq!(a.stats.yields, 1);
         if let Some(c) = c {
+            let selected = c.domain.as_ref().unwrap().clone();
+            assert_eq!(Arc::ptr_eq(&selected, &domain), same_mm);
+            assert_eq!(selected.running(), 1 + usize::from(same_mm));
             e.park(c, None);
+            assert_eq!(selected.running(), usize::from(same_mm));
         }
         e.park(a, None);
         e.cancel();
@@ -666,26 +679,73 @@ fn highest_cpu_can_steal_eligible_work_without_displacing_a_pinned_job() {
 }
 
 #[test]
-fn changing_mm_or_stopping_cannot_inherit_the_local_running_charge() {
+fn local_rotation_leaves_a_paused_destination_queued() {
     let e = epoch::<true>(1);
-    let mut m = memory();
-    let mut other = memory();
-    e.add(job(1, &e, &mut m));
-    e.add(job(2, &e, &mut other));
-    let current = e.take_with_engine(0, &mut ()).unwrap();
-    let current = e
-        .rotate(
+    e.add(job(1, &e, &mut memory()));
+    e.add(job(2, &e, &mut memory()));
+    let rotate = |task| {
+        e.rotate(
             0,
-            current,
+            task,
             Return::Yield,
             &mut None,
             &mut ExitRequests::default(),
         )
+    };
+    let first = e.take_with_engine(0, &mut ()).unwrap();
+    let destination = first.domain.clone().unwrap();
+    let second = rotate(first).ok().unwrap();
+    let running = second.domain.clone().unwrap();
+    let mut exits = ExitRequests::default();
+    e.queues
+        .lock()
+        .domains
+        .pause([destination.id].into(), &mut exits);
+    dispatch_exits(exits);
+    let second = rotate(second)
         .err()
-        .expect("different mm");
-    e.park(current, None);
-    assert_eq!(e.runnable.len(), 2);
+        .expect("a paused mm cannot take the slot");
+    assert_eq!(second.work.pid, 2);
+    assert_eq!((destination.running(), running.running()), (0, 1));
+    assert_eq!(e.runnable.len(), 1);
+    e.park(second, None);
     e.cancel();
+    assert_eq!((destination.running(), running.running()), (0, 0));
+}
+
+#[test]
+fn local_mm_change_transfers_one_charge_and_rolls_back_indexed_waits() {
+    let e = epoch::<true>(1);
+    e.add(job(1, &e, &mut memory()));
+    e.add(job(2, &e, &mut memory()));
+    let rotate = |task, action| e.rotate(0, task, action, &mut None, &mut ExitRequests::default());
+    let first = e.take_with_engine(0, &mut ()).unwrap();
+    let old = first.domain.clone().unwrap();
+    let mut second = rotate(first, Return::Yield).ok().expect("next mm");
+    let new = second.domain.clone().unwrap();
+    assert_eq!(second.work.pid, 2);
+    assert_eq!((old.running(), new.running()), (0, 1));
+
+    second.waiting = Some(WaitState::Sleep {
+        deadline: Instant::now() + Duration::from_secs(10),
+        remaining: 0,
+    });
+    let mut second = rotate(second, Return::Wait).err().expect("indexed timer");
+    assert_eq!((old.running(), new.running()), (0, 1));
+    assert_eq!(e.runnable.len(), 1);
+    second.waiting = Some(WaitState::OwnerEvent);
+    let first = rotate(second, Return::Wait).ok().expect("unindexed wait");
+    assert_eq!(first.work.pid, 1);
+    assert_eq!((old.running(), new.running()), (1, 0));
+    assert_eq!(e.running(), 1);
+    assert!(e.runnable.is_empty());
+    e.park(first, None);
+    e.cancel();
+    assert_eq!((old.running(), new.running()), (0, 0));
+    let mut retired = Vec::new();
+    e.drain_into(|done| retired.push(done.pid));
+    retired.sort_unstable();
+    assert_eq!(retired, [1, 2]);
 }
 
 #[test]
