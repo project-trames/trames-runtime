@@ -518,6 +518,46 @@ fn launch_never_releases_boot_tables_or_overlaps_metadata() {
 }
 
 #[test]
+fn frame_refill_remote_free_and_drain_leave_payload_untouched() {
+    let grant = Grant::new(2 << 20);
+    let heap = Arena::new();
+    attach(&heap, &grant);
+    let page = Layout::from_size_align(PAGE, PAGE).unwrap();
+    let mut local = CpuCache::new();
+    let mut remote = CpuCache::new();
+    let mut frames = Vec::new();
+    for tag in 0..(FRAME_CAP + FRAME_BATCH + 1) {
+        let p = heap.alloc_cached(page, &mut local, 0);
+        assert!(!p.is_null());
+        // The grant is filled with 0xa5. Even speculative refills must not
+        // have materialized a free list in frames we never handed out.
+        unsafe {
+            assert_eq!(
+                p.cast::<usize>().read(),
+                usize::from_ne_bytes([0xa5; size_of::<usize>()])
+            );
+            p.cast::<usize>().write(tag);
+        }
+        frames.push(p);
+    }
+    for &p in &frames {
+        heap.dealloc_cached(p, page, &mut remote);
+    }
+    assert_eq!(
+        heap.alloc_cached(page, &mut remote, 1),
+        *frames.last().unwrap()
+    );
+    heap.dealloc_cached(*frames.last().unwrap(), page, &mut remote);
+    heap.drain_cache(&mut remote);
+    heap.drain_cache(&mut local);
+    empty(&heap);
+    // The underlying Grant is still live, with no concurrent users.
+    for (tag, p) in frames.into_iter().enumerate() {
+        assert_eq!(unsafe { p.cast::<usize>().read() }, tag);
+    }
+}
+
+#[test]
 fn cpu_cache_slab_page_drain_and_oom_reclaim() {
     let grant = Grant::new(256 << 10);
     let heap = Arena::new();

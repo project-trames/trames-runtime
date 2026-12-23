@@ -17,7 +17,11 @@ enum Storage {
 pub(super) struct Region {
     identity: u64,
     pages: Vec<Arc<SharedPage>>,
-    owners: Vec<Arc<trames_memory::MappedResidents>>,
+    owners: Owners,
+}
+enum Owners {
+    File(Vec<Arc<mapped::FilePage>>),
+    Local(Vec<trames_memory::MappedResidents>),
 }
 struct Page {
     region: Arc<Region>,
@@ -45,10 +49,7 @@ impl Uring {
             Arc::new(Region {
                 identity: trames_memory::new_backing_identity(),
                 pages: self.pages[range.clone()].to_vec(),
-                owners: self.file_pages[range]
-                    .iter()
-                    .map(|page| page.owners.clone())
-                    .collect(),
+                owners: Owners::File(self.file_pages[range].to_vec()),
             })
         });
         Ok(Arc::new(Page {
@@ -71,7 +72,7 @@ impl Uring {
         let region = Region {
             identity: trames_memory::new_backing_identity(),
             pages: (0..n).map(|_| Arc::new(SharedPage::zero())).collect(),
-            owners: (0..n).map(|_| Default::default()).collect(),
+            owners: Owners::Local((0..n).map(|_| Default::default()).collect()),
         };
         Ok(DescriptorRing(Storage::Mapped {
             region: Arc::new(region),
@@ -159,7 +160,10 @@ impl PageBacking for Page {
         })
     }
     fn mapped_residents(&self) -> Option<&trames_memory::MappedResidents> {
-        self.region.owners.get(self.index).map(Arc::as_ref)
+        match &self.region.owners {
+            Owners::File(pages) => pages.get(self.index).map(|p| &p.owners),
+            Owners::Local(owners) => owners.get(self.index),
+        }
     }
     fn after_discard(&self) -> Option<Arc<dyn PageBacking>> {
         (self.index != usize::MAX).then(|| {

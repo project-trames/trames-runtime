@@ -85,32 +85,51 @@ pub(super) struct Contents {
     pub bytes: Arc<SharedPage>,
     pub valid: usize,
 }
+// The original cache page is the unit of retention. A mapping keeps that
+// page alive, including both its physical account and its dirty bit.
+#[derive(Default)]
+pub(super) struct PageState {
+    pub owners: MappedResidents,
+    pub dirty: AtomicBool,
+}
+impl PageState {
+    pub fn new(kind: CgroupMemoryKind) -> Self {
+        Self {
+            owners: MappedResidents::with_kind(kind),
+            dirty: AtomicBool::new(false),
+        }
+    }
+}
 pub(super) struct Page {
-    pub owners: Arc<MappedResidents>,
-    pub dirty: Arc<AtomicBool>,
+    state: PageState,
     contents: Slot<Option<Contents>>,
     #[cfg(any(target_os = "none", test))]
     reading: Slot<Option<Arc<crate::disk_provider::device::Submission>>>,
     fill: Exclusive,
 }
+impl core::ops::Deref for Page {
+    type Target = PageState;
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
 impl Page {
     fn recycled(mut page: Arc<Self>) -> Option<Arc<Self>> {
-        let state = Arc::get_mut(&mut page)?;
-        if !Arc::get_mut(&mut state.owners)?.reset_cache() {
+        let original = Arc::get_mut(&mut page)?;
+        if !original.state.owners.reset_cache() {
             return None;
         }
         // These bytes retire, rather than become a new allocation's identity.
         // A weak byte observer must see them die even when metadata is reused.
         #[cfg(any(target_os = "none", test))]
-        drop(state.reading.replace(None));
-        drop(state.contents.replace(None));
-        state.dirty.store(false, Relaxed);
+        drop(original.reading.replace(None));
+        drop(original.contents.replace(None));
+        original.dirty.store(false, Relaxed);
         Some(page)
     }
     pub fn new(kind: CgroupMemoryKind) -> Arc<Self> {
         Arc::new(Self {
-            owners: Arc::new(MappedResidents::with_kind(kind)),
-            dirty: Arc::default(),
+            state: PageState::new(kind),
             contents: Slot::default(),
             #[cfg(any(target_os = "none", test))]
             reading: Slot::default(),
@@ -208,9 +227,6 @@ impl Page {
         self.dirty.store(false, Relaxed);
         drop(retired);
     }
-    pub fn retained(&self) -> bool {
-        Arc::strong_count(&self.owners) != 1
-    }
 }
 // Persistent directory snapshots can still name an evicted entry. Serialize
 // handing out its page with detaching the last cache-owned reference. An old
@@ -221,9 +237,6 @@ impl Entry {
         self.0.load()
     }
     fn detachable(page: &Page, clean_only: bool) -> bool {
-        if page.retained() {
-            return false;
-        }
         #[cfg(any(target_os = "none", test))]
         if clean_only
             && page
@@ -253,8 +266,7 @@ impl Entry {
         // A truncate and subsequent refill can keep the entry while
         // transferring ownership of its new physical page to another group.
         self.detach_if(|page| {
-            !page.retained()
-                && !page.dirty.load(Relaxed)
+            !page.dirty.load(Relaxed)
                 && page.contents.with(|current| {
                     current.as_ref().is_some_and(|data| {
                         physical.as_ptr() == Arc::as_ptr(&data.bytes)
@@ -287,14 +299,14 @@ impl Cache {
     pub fn discard_mapped(
         &self,
         offset: u64,
-        owners: &Arc<MappedResidents>,
+        owners: &MappedResidents,
         bytes: &Arc<SharedPage>,
         publish_owner: impl FnOnce(),
     ) -> bool {
         let Some(page) = self.lookup(offset) else {
             return false;
         };
-        if !Arc::ptr_eq(&page.owners, owners) || page.dirty.load(Relaxed) {
+        if !core::ptr::eq(&page.owners, owners) || page.dirty.load(Relaxed) {
             return false;
         }
         let Some(_fill) = page.fill.try_enter() else {
@@ -543,8 +555,7 @@ impl CgroupReclaim for Cache {
             let candidate = self.pages.inspect(|pages| {
                 pages.range(start..).find_map(|(&base, entry)| {
                     let page = entry.pin()?;
-                    if Arc::strong_count(&page) != 2 || page.retained() || page.dirty.load(Relaxed)
-                    {
+                    if Arc::strong_count(&page) != 2 || page.dirty.load(Relaxed) {
                         return None;
                     }
                     let physical = page.contents.with(|data| {
@@ -687,7 +698,7 @@ mod tests {
         let original = Arc::as_ptr(&first);
         let retired = cache.pages.inspect(|pages| pages.get(&0).unwrap().clone());
         assert!(retired.detach(true).is_none());
-        let owner = first.owners.clone();
+        let owner = first.clone();
         drop(first);
         assert!(retired.detach(true).is_none());
         drop(owner);
@@ -935,7 +946,7 @@ mod tests {
         let (_, _scope) = enter(&group);
         let cache = Arc::new(Cache::default());
         let mut pins: Vec<_> = (0..MAPPED)
-            .map(|i| Some(cache.page(i as u64 * PAGE_SIZE).owners.clone()))
+            .map(|i| Some(cache.page(i as u64 * PAGE_SIZE)))
             .collect();
         assert_eq!(cache.pages.inspect(|pages| pages.len()), MAPPED);
         assert!(cache.miss_probes.load(Relaxed) <= MAPPED * MISS_SCAN);
@@ -976,7 +987,7 @@ mod tests {
     fn miss_cursor_wraps_and_eventually_recycles_unpinned_metadata() {
         let cache = Cache::default();
         let pins: Vec<_> = (0..MAX_PAGES)
-            .map(|i| cache.page(i as u64 * PAGE_SIZE).owners.clone())
+            .map(|i| cache.page(i as u64 * PAGE_SIZE))
             .collect();
         let last = !(PAGE_SIZE - 1);
         drop(cache.page(last));

@@ -10,6 +10,7 @@
 .set gdtr, gdt + 72
 .set idtr, gdtr + 10
 .set idle_irq, 224
+.set idle_sp, 232
 .section .text.boot,"ax"
 .global _start
 _start:
@@ -45,6 +46,11 @@ high:
     imul rcx, rdi, bank_size
     add rbx, rcx
     mov [rbx], rdi
+    // Reserve the upper portion of page 0 of this permanently mapped CPU bank
+    // ([rbx + 240 .. rbx + 4096)) as the CPL0 HLT interrupt stack so local IRQ
+    // frame pushes never fault on an on-demand task stack page boundary.
+    lea rax, [rbx + 4096]
+    mov [rbx + idle_sp], rax
     lea rax, [rbx + 12288]
     mov [rbx + tss + 36], rax
     lea rax, [rbx + bank_size]
@@ -180,6 +186,21 @@ syscall_entry:
     jmp save_user
 vector255:
     iretq
+// Wait for local interrupts on the permanently mapped per-CPU idle stack so
+// hardware interrupt frame delivery never faults on an on-demand task stack
+// page boundary. Preserves SysV callee-saved registers; idle64/65/66 and
+// vector255 touch no GPRs so RCX safely retains the caller's RSP.
+.global idle_wait
+idle_wait:
+    mov rcx, rsp
+    mov rsp, gs:[idle_sp]
+    mov dword ptr gs:[idle_irq], 0
+    sti
+    hlt
+    cli
+    mov rsp, rcx
+    mov eax, dword ptr gs:[idle_irq]
+    ret
 idle66:
     or dword ptr gs:[idle_irq], 4
     iretq

@@ -1489,9 +1489,36 @@ unsafe impl crate::HardwareStorage for RangePage {
 
 #[derive(Clone)]
 pub(super) struct Retirement {
+    file: bool,
     pub start: u64,
     pub end: u64,
     pub store: Arc<Store>,
+}
+
+impl Retirement {
+    // Once the edited root has been published, the last reference to an
+    // entire file store is the retirement itself. Clearing that list drops
+    // the original index in one pass. An alias, a split VMA or an old root
+    // retains its own strong reference and still needs range detachment.
+    pub(super) fn needs_detach(&self) -> bool {
+        !self.file || Arc::strong_count(&self.store) != 1
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Detached {
+    pages: Vec<(u64, Arc<Resident>)>,
+    extents: Vec<NativeRange>,
+}
+impl Detached {
+    pub(super) fn release(mut self) {
+        // Keep native reclamation contiguous across stripes. No gate is
+        // required for the sort or for provider/allocator callbacks.
+        self.pages.sort_unstable_by_key(|(base, _)| *base);
+        for (_, page) in self.pages {
+            drop(page);
+        }
+    }
 }
 
 // Only coordinator page numbers and slab indices use this discriminator.
@@ -2167,59 +2194,63 @@ impl Anonymous {
         Ok(pages)
     }
     pub fn prune(&self, changes: &[Retirement]) {
+        self.detach(changes.iter()).release();
+    }
+
+    // Only detach original index entries with the mapping writer held.
+    // The retiring CPU can release the objects after opening fault admission.
+    pub(super) fn detach<'a>(&self, changes: impl Iterator<Item = &'a Retirement>) -> Detached {
+        let mut removed = Detached::default();
         let mut sampled_account = None;
         for change in changes {
             #[cfg(test)]
             note_prune_scope();
-            let mut released = Vec::new();
             let first = change.start & !(HARDWARE_MAPPING_CHUNK_SIZE - 1);
+            let retained = |r: &Range| Arc::ptr_eq(&r.template.store, &change.store);
+            let partial = self
+                .overlapping(change.start, change.end)
+                .any(|(_, r)| retained(r));
             for shard in change.store.shards.populated() {
-                let snapshot = shard.inspect(Clone::clone);
-                let retired: Vec<_> = snapshot
-                    .pages
-                    .range(change.start..change.end)
-                    .filter_map(|(&base, page)| {
-                        #[cfg(test)]
-                        note_prune_visit();
-                        (!self
-                            .containing(base)
-                            .is_some_and(|(_, r)| Arc::ptr_eq(&r.template.store, &change.store)))
-                        .then_some((base, page.clone()))
-                    })
-                    .collect();
-                let ranges: Vec<_> = snapshot
-                    .ranges
-                    .range(first..change.end)
-                    .filter_map(|(&base, r)| {
-                        (!self
-                            .overlapping(base, base + r.len as u64)
-                            .any(|(_, range)| Arc::ptr_eq(&range.template.store, &change.store)))
-                        .then_some((base, r.charge.clone()))
-                    })
-                    .collect();
-                drop(snapshot);
-                if retired.is_empty() && ranges.is_empty() {
+                if !shard.inspect(|s| {
+                    s.pages.range(change.start..change.end).next().is_some()
+                        || s.ranges.range(first..change.end).next().is_some()
+                }) {
                     continue;
                 }
+                // Select and unlink in the same version. A racing publication
+                // replays this edit, without releasing anything from its winner.
                 let (pages, extents) = shard.edit(|s| {
                     let mut pages = Vec::new();
                     let mut extents = Vec::new();
-                    for (base, page) in &retired {
-                        if s.pages.get(base).is_some_and(|p| Arc::ptr_eq(p, page)) {
-                            pages.push((*base, s.pages.remove(base).unwrap()));
-                        }
+                    let keys: Vec<_> = s
+                        .pages
+                        .range(change.start..change.end)
+                        .filter_map(|(&base, _)| {
+                            #[cfg(test)]
+                            note_prune_visit();
+                            (!partial || !self.containing(base).is_some_and(|(_, r)| retained(r)))
+                                .then_some(base)
+                        })
+                        .collect();
+                    for base in keys {
+                        pages.push((base, s.pages.remove(&base).unwrap()));
                     }
-                    for (base, charge) in &ranges {
-                        if s.ranges
-                            .get(base)
-                            .is_some_and(|r| Arc::ptr_eq(&r.charge, charge))
-                        {
-                            extents.push(s.ranges.remove(base).unwrap());
-                        }
+                    let ranges: Vec<_> = s
+                        .ranges
+                        .range(first..change.end)
+                        .filter_map(|(&base, r)| {
+                            (!self
+                                .overlapping(base, base + r.len as u64)
+                                .any(|(_, range)| retained(range)))
+                            .then_some(base)
+                        })
+                        .collect();
+                    for base in ranges {
+                        extents.push(s.ranges.remove(&base).unwrap());
                     }
                     (pages, extents)
                 });
-                released.extend(pages);
+                removed.pages.extend(pages);
                 let account = &change.store.account;
                 for extent in &extents {
                     if account.note_native_retire(extent.len)
@@ -2229,14 +2260,10 @@ impl Anonymous {
                         sampled_account = Some(Arc::as_ptr(account));
                     }
                 }
-            }
-            // Keep native reclamation contiguous across the 64 cache shards.
-            // Destruction may invoke a host allocator; hold no shard lock.
-            released.sort_unstable_by_key(|(base, _)| *base);
-            for (_, page) in released {
-                drop(page);
+                removed.extents.extend(extents);
             }
         }
+        removed
     }
     /// Prepare a private, relocated index before removing either VMA. Move
     /// ownership of the same byte and charge objects. A CPU completing an
@@ -2519,6 +2546,7 @@ impl Memory {
                 }
             }
             original.anonymous_retired.push(Retirement {
+                file: r.template.page.backing.is_some(),
                 start: a,
                 end: b,
                 store: r.template.store.clone(),
@@ -2978,6 +3006,7 @@ mod tests {
                 .edit(|s| s.pages.insert(base, resident.clone()));
         }
         Anonymous::default().prune(&[Retirement {
+            file: false,
             store,
             start: PAGE_SIZE,
             end: 257 * PAGE_SIZE,

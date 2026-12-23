@@ -277,6 +277,14 @@ fn migrate_kernel_stack(cpu: usize) {
         assert_eq!(value, CPUS * 2);
         owner.retire();
         assert!(scatter::backing(STACK.load(Relaxed)).is_none());
+        #[cfg(target_arch = "x86_64")]
+        {
+            let bytes = trames_shared::kernel_stack::RESERVE;
+            let base = scatter::trames_kernel_stack_allocate(bytes);
+            assert_ne!(base, 0);
+            crate::time::probe_idle_stack_boundary(base, bytes, |va| scatter::backing(va).is_some());
+            scatter::trames_kernel_stack_release(base, bytes);
+        }
         let [mapped, unmapped, _] = mapping_stats();
         assert_eq!(mapped, unmapped);
     }

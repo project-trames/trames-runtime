@@ -18,6 +18,8 @@ const MSR_IA32_TSC_DEADLINE: u32 = 0x6e0;
 const MSR_X2APIC_ID: u32 = 0x802;
 const MSR_X2APIC_EOI: u32 = 0x80b;
 const MSR_X2APIC_SVR: u32 = 0x80f;
+#[cfg(session_scatter_probe)]
+const MSR_X2APIC_ISR2: u32 = 0x812;
 const MSR_X2APIC_ICR: u32 = 0x830;
 const MSR_X2APIC_LVT_TIMER: u32 = 0x832;
 const MSR_X2APIC_INIT_COUNT: u32 = 0x838;
@@ -246,6 +248,10 @@ pub fn handle_user_timer() -> bool {
     true
 }
 
+unsafe extern "C" {
+    fn idle_wait() -> u32;
+}
+
 pub fn sleep(at: u64) {
     let cpu = session::trames_guest_cpu();
     if at == 0 {
@@ -263,23 +269,15 @@ pub fn sleep(at: u64) {
     loop {
         #[cfg(session_exit_probe)]
         let start = counter();
-        // Clear the per-CPU idle-vector bitmask in the GS bank (offset 224),
-        // wait with interrupts enabled, then collect which vector(s) woke us
-        // without trapping to read xAPIC ISR (0x120).
-        let fired: u32;
+        // Clear the per-CPU idle-vector bitmask in the GS bank (offset 224)
+        // and execute STI; HLT; CLI on the permanently mapped per-CPU idle
+        // stack so interrupt frame pushes never fault on an on-demand task
+        // stack page boundary. Collect which vector(s) woke us without
+        // trapping to read xAPIC ISR (0x120).
         // SAFETY: STI's interrupt shadow covers HLT. Vectors 64/65/66 set bits
-        // 0/1/2 in gs:[224] and return via IRETQ to CLI when CPL0 was interrupted.
-        unsafe {
-            asm!(
-                "mov dword ptr gs:[224], 0",
-                "sti",
-                "hlt",
-                "cli",
-                "mov {fired:e}, dword ptr gs:[224]",
-                fired = out(reg) fired,
-                options(nostack),
-            )
-        }
+        // 0/1/2 in gs:[224] on the permanent per-CPU idle stack and return via
+        // IRETQ to CLI, after which idle_wait restores the caller's task stack.
+        let fired = unsafe { idle_wait() };
         #[cfg(session_exit_probe)]
         super::session::exit_idle_ticks(counter().saturating_sub(start));
         for _ in 0..fired.count_ones() {
@@ -322,4 +320,54 @@ pub fn sleep(at: u64) {
         return;
     }
     crate::arch::kernel_map::resume(previous);
+}
+
+#[cfg(session_scatter_probe)]
+pub(crate) fn probe_idle_stack_boundary(base: usize, bytes: usize, resident: impl Fn(usize) -> bool) {
+    let cpu = session::trames_guest_cpu();
+    let isr = || {
+        if USE_X2APIC.load(Relaxed) {
+            rdmsr(MSR_X2APIC_ISR2) as u32
+        } else {
+            // SAFETY: supervisor-only uncached local APIC ISR register for vectors 64..95.
+            unsafe { ((APIC + 0x120) as *const u32).read_volatile() }
+        }
+    };
+    let top_page = base + bytes - 4096;
+    assert!(resident(top_page));
+    assert!(!resident(top_page - 4096));
+    // Test 48 bytes (fits 40B frame), 32 bytes (crosses page boundary, matching
+    // the WHPX watchdog capture), and 8 bytes (exact CALL return slot above an
+    // unmapped page) repeatedly to verify APIC ISR never wedges.
+    for offset in [48usize, 32, 8, 32] {
+        let stack = top_page + offset;
+        assert_eq!(isr(), 0);
+        interrupt(cpu);
+        let fired: u32;
+        // SAFETY: `stack` lies inside the resident top page of our private test
+        // task stack with >= 8 bytes available for `call idle_wait`. `idle_wait`
+        // switches to the permanently mapped per-CPU idle stack before STI/HLT,
+        // so the unmapped lower page is never touched and `r12` is callee-saved.
+        unsafe {
+            asm!(
+                "mov r12, rsp",
+                "mov rsp, {top}",
+                "call {idle_wait}",
+                "mov rsp, r12",
+                top = in(reg) stack,
+                idle_wait = sym idle_wait,
+                out("eax") fired,
+                out("r12") _,
+                clobber_abi("C"),
+            );
+        }
+        assert_eq!(fired, 2, "missed vector 65 at page offset {offset}");
+        assert_eq!(isr(), 2, "unexpected APIC ISR at page offset {offset}");
+        acknowledge();
+        assert_eq!(isr(), 0, "APIC ISR remained set after EOI at offset {offset}");
+        assert!(
+            !resident(top_page - 4096),
+            "idle_wait faulted in unmapped task stack page at offset {offset}"
+        );
+    }
 }

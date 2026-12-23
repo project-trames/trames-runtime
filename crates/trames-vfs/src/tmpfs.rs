@@ -86,9 +86,8 @@ impl SparseFile {
             for (_, page) in self.bytes.range(limit..) {
                 page.invalidate();
             }
-            self.bytes.retain(|&index, page| {
-                index < limit || page.retained() || Arc::strong_count(page) != 1
-            });
+            self.bytes
+                .retain(|&index, page| index < limit || Arc::strong_count(page) != 1);
             for (&base, extent) in self.resident.range(..limit) {
                 extent.truncate(limit.saturating_sub(base) as usize);
             }

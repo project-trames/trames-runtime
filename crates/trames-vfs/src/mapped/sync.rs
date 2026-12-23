@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Accepted writeback keeps each page and backend phase across suspension.
 use super::*;
+use core::sync::atomic::AtomicBool;
 #[cfg(test)]
 use std::sync::Mutex;
 use trames_memory::{CgroupMemoryContext, PageWait, SyncResource};
@@ -80,7 +81,7 @@ impl Page {
                 return Ok(());
             }
             let dirty = self.page.dirty.swap(false, Ordering::Relaxed);
-            let skip = !dirty || self.page.deferred() || self.page.bytes.load().is_shared();
+            let skip = !dirty || self.page.resident().is_none_or(|p| p.is_shared());
             if skip {
                 drop(_admission);
                 self.complete();
@@ -642,8 +643,8 @@ mod tests {
         // A controlled backend supplies deterministic suspension after real
         // writes. The pages exercise the ordinary copied-page writeback path.
         let pages = [
-            FilePage::new(PageStorage::heap(Box::new([1; PAGE_SIZE as usize]))).unwrap(),
-            FilePage::new(PageStorage::heap(Box::new([2; PAGE_SIZE as usize]))).unwrap(),
+            FilePage::new(PageStorage::heap(Box::new([1; PAGE_SIZE as usize]))),
+            FilePage::new(PageStorage::heap(Box::new([2; PAGE_SIZE as usize]))),
         ];
         for (index, page) in pages.iter().enumerate() {
             page.dirty.store(true, Ordering::Relaxed);
@@ -684,11 +685,11 @@ mod tests {
             // These stores happened after the first page and the second-page
             // prefix were written. Only the unfinished suffix belongs to the
             // resumed wave; newly dirty data remains for the next one.
-            pages[0].bytes.load().copy_write(0, &[3]);
+            pages[0].resident().unwrap().copy_write(0, &[3]);
             pages[0].dirty.store(true, Ordering::Relaxed);
             pages[1]
-                .bytes
-                .load()
+                .resident()
+                .unwrap()
                 .copy_write(2, &vec![4; PAGE_SIZE as usize - 2]);
             pages[1].dirty.store(true, Ordering::Relaxed);
             account.wait.finish();
@@ -864,7 +865,7 @@ mod tests {
         assert_eq!(work.run(), Err(Errno(11)));
         assert!(scope.finish().is_some());
         let completed = first_account.commits.lock().unwrap().len();
-        pages[0].bytes.load().copy_write(0, &[7]);
+        pages[0].resident().unwrap().copy_write(0, &[7]);
         pages[0].dirty.store(true, Ordering::Relaxed);
         second_account.wait.finish();
         let scope = resource_io::Scope::enter();
@@ -892,7 +893,7 @@ mod tests {
             assert!(!work.interruptible_wait());
             assert_eq!(file.len(), PAGE_SIZE as usize * 2);
             assert_eq!(original.open.file_position.snapshot(), 5);
-            pages[0].bytes.load().copy_write(0, &[7]);
+            pages[0].resident().unwrap().copy_write(0, &[7]);
             pages[0].dirty.store(true, Ordering::Relaxed);
             v.close(fd).unwrap();
             assert_eq!(v.eventfd(11, 0).unwrap(), fd);
@@ -913,7 +914,7 @@ mod tests {
                 "a newer surviving prefix stays dirty"
             );
             let mut prefix = [0];
-            pages[0].bytes.load().copy_read(0, &mut prefix);
+            pages[0].resident().unwrap().copy_read(0, &mut prefix);
             assert_eq!(prefix, [7]);
             assert_eq!(
                 account

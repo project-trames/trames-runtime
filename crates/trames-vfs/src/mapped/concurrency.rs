@@ -5,6 +5,38 @@ use std::sync::{mpsc, Barrier};
 use trames_memory::{Memory, Permissions};
 
 #[test]
+fn shared_descriptions_keep_one_account_and_refault_after_truncate() {
+    let file = trames_shared::SharedFile::anonymous().unwrap();
+    shared_account::install(&file, false).unwrap();
+    file.set_len(PAGE_SIZE as usize).unwrap();
+    file.write_at(0, &[71]).unwrap();
+    let a = MappedData::new(FileData::Shared(file.clone()), true);
+    let b = MappedData::new(FileData::Shared(file.clone()), true);
+    let first = a.page(0).unwrap();
+    let second = b.page(0).unwrap();
+    assert!(!Arc::ptr_eq(&first, &second));
+    assert!(core::ptr::eq(&first.owners, &second.owners));
+    let old = first.load_page().unwrap();
+    assert!(Arc::ptr_eq(&old, &second.load_page().unwrap()));
+    first.dirty.store(true, Ordering::Relaxed);
+    assert!(second.dirty.load(Ordering::Relaxed));
+    file.set_len(0).unwrap();
+    assert!(first.deferred() && second.deferred());
+    assert!(!second.dirty.load(Ordering::Relaxed));
+    assert!(matches!(first.load_page(), Err(MemoryError::Bus(0))));
+    file.set_len(PAGE_SIZE as usize).unwrap();
+    let current = second.load_page().unwrap();
+    assert!(Arc::ptr_eq(&current, &first.load_page().unwrap()));
+    let mut value = [1];
+    current.copy_read(0, &mut value);
+    assert_eq!(value, [0]);
+    drop((old, first, a));
+    file.write_at(0, &[9]).unwrap();
+    second.load_page().unwrap().copy_read(0, &mut value);
+    assert_eq!(value, [9]);
+}
+
+#[test]
 fn first_fault_revalidates_after_a_write_or_replacement_even_on_error() {
     for replace in [false, true] {
         let data = MappedData::new(FileData::memory(vec![1; PAGE_SIZE as usize]), true);
@@ -17,7 +49,7 @@ fn first_fault_revalidates_after_a_write_or_replacement_even_on_error() {
                 let result = page.fetch(source);
                 if attempts == 1 {
                     if replace {
-                        page.replace(PageStorage::zero());
+                        page.replace(Some(PageStorage::zero()));
                         return Err(MemoryError::Bus(0));
                     }
                     data.write_at(0, &[77]).unwrap();

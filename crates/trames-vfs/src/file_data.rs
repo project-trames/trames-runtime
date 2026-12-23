@@ -460,7 +460,7 @@ impl PlainFile {
     pub(super) fn discard_mapped_cache(
         &self,
         offset: u64,
-        owners: &Arc<trames_memory::MappedResidents>,
+        owners: &trames_memory::MappedResidents,
         bytes: &Arc<trames_memory::SharedPage>,
         publish_owner: impl FnOnce(),
     ) -> bool {

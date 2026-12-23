@@ -4,10 +4,9 @@
 use crate::operation::Exclusive;
 use crate::Result;
 use alloc::sync::Arc;
-use core::{sync::atomic::AtomicBool, sync::atomic::AtomicU64, sync::atomic::Ordering::Relaxed};
+use core::{sync::atomic::AtomicU64, sync::atomic::Ordering::Relaxed};
 use trames_memory::{
-    CgroupMemoryContext, CgroupMemoryKind, CgroupPageCharge, CgroupReservation, MappedResidents,
-    PAGE_SIZE,
+    CgroupMemoryContext, CgroupMemoryKind, CgroupPageCharge, CgroupReservation, PAGE_SIZE,
 };
 use trames_shared::io;
 use trames_shared::prelude::*;
@@ -27,18 +26,22 @@ impl trames_shared::SharedFileContext for Context {
 }
 
 pub(super) struct Page {
-    pub owners: Arc<MappedResidents>,
-    pub dirty: Arc<AtomicBool>,
+    state: crate::file_cache::PageState,
     pub generation: AtomicU64,
     fill: Exclusive,
     bytes: Slot<(u64, alloc::sync::Weak<trames_memory::SharedPage>)>,
     observers: WeakSet<crate::mapped::MappingState>,
 }
+impl core::ops::Deref for Page {
+    type Target = crate::file_cache::PageState;
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
 impl Default for Page {
     fn default() -> Self {
         Self {
-            owners: Arc::new(MappedResidents::with_kind(CgroupMemoryKind::Shmem)),
-            dirty: Arc::default(),
+            state: crate::file_cache::PageState::new(CgroupMemoryKind::Shmem),
             generation: AtomicU64::new(0),
             fill: Exclusive::default(),
             bytes: Slot::default(),
@@ -354,7 +357,7 @@ impl SharedFileAccounting for Account {
                 cell.owners.invalidate_cache();
                 cell.dirty.store(false, Relaxed);
                 cell.generation.fetch_add(1, Relaxed);
-                if Arc::strong_count(cell) == 1 && Arc::strong_count(&cell.owners) == 1 {
+                if Arc::strong_count(cell) == 1 {
                     remove.push(index);
                 }
                 changed.push((index, cell.clone()));

@@ -86,23 +86,16 @@ impl CgroupReclaim for Provider {
 }
 impl FilePage {
     fn reconstructible(&self) -> bool {
-        matches!(self.shared_reload.as_deref(), Some(PageStorage::Deferred { source, .. })
-            if source.private_disk())
-            && self.bytes.with(|storage| {
-                self.current(storage)
-                    && matches!(&**storage, PageStorage::Published { shared: false, .. })
-            })
+        matches!(&self.source,Source::Plain{file,..} if file.private_disk())
+            && self
+                .bytes
+                .with(|bytes| matches!(bytes, Some(PageStorage::Cached(_))))
     }
     pub(super) fn discard_clean(&self, group: &MemoryCgroup) {
         if self.dirty.load(Ordering::Relaxed) || !self.owners.charged_within(group) {
             return;
         }
-        let Some(PageStorage::Deferred {
-            source,
-            offset,
-            state,
-        }) = self.shared_reload.as_deref()
-        else {
+        let Source::Plain { file, .. } = &self.source else {
             return;
         };
         let Some(_permit) = self.load_admission.try_enter() else {
@@ -114,37 +107,34 @@ impl FilePage {
         // The layout writer excludes mutations. Detach only an unpinned
         // publication. A late fault observes deferred storage and waits on
         // the fill permit until cache retirement (or rollback) completes.
-        let deferred = self.shared_reload.as_ref().unwrap().clone();
-        let original = self.bytes.with(|storage| {
-            if self.dirty.load(Ordering::Relaxed)
-                || !matches!(&**storage, PageStorage::Published { shared: false, .. })
-                || Arc::get_mut(storage).is_none()
-            {
+        let original = self.bytes.with(|slot| {
+            let PageStorage::Cached(pin) = slot.as_mut()? else {
+                return None;
+            };
+            if self.dirty.load(Ordering::Relaxed) || Arc::get_mut(pin).is_none() {
                 return None;
             }
-            Some(core::mem::replace(storage, deferred.clone()))
+            let generation = self.source_generation.load(Ordering::Relaxed);
+            Some((slot.take().unwrap(), generation))
         });
-        let Some(original) = original else {
+        let Some((original, generation)) = original else {
             return;
         };
-        let PageStorage::Published { bytes, .. } = &*original else {
-            unreachable!()
-        };
-        if !source.discard_mapped_cache(*offset, &self.owners, bytes, || {
+        if !file.discard_mapped_cache(self.offset, &self.owners, &original, || {
             drop(self.reclaimed_owner.replace(Arc::downgrade(&owner)));
         }) {
-            let mut retired = original;
-            self.bytes.with(|current| {
-                if Arc::ptr_eq(current, &deferred) {
-                    core::mem::swap(current, &mut retired);
+            let mut retired = Some(original);
+            self.bytes.with(|slot| {
+                if slot.is_none() && generation == self.source_generation.load(Ordering::Relaxed) {
+                    core::mem::swap(slot, &mut retired);
                 }
             });
             return;
         }
         self.source_generation.fetch_add(1, Ordering::Relaxed);
         drop(_permit);
-        if let Some(state) = state.upgrade() {
-            state.replaced(*offset..offset.saturating_add(PAGE_SIZE));
+        if let Some(state) = self.state.upgrade() {
+            state.replaced(self.offset..self.offset.saturating_add(PAGE_SIZE));
         }
     }
 }

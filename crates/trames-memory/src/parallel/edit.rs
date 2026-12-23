@@ -341,8 +341,12 @@ impl Memory {
         }
         // Canonical residents may now leave the source index. Old software
         // Frames and hardware PTE owners still pin their physical allocations.
-        self.owner.anonymous.prune(&self.owner.anonymous_retired);
-        self.owner.anonymous_retired.clear();
+        let detached = self.owner.anonymous.detach(
+            self.owner
+                .anonymous_retired
+                .iter()
+                .filter(|r| r.needs_detach()),
+        );
         self.owner.edits.sparse = false;
         self.owner.edits.ranges.clear();
         #[cfg(any(feature = "software-execution", test))]
@@ -353,6 +357,8 @@ impl Memory {
             }
         }
         drop(writer);
+        detached.release();
+        self.owner.anonymous_retired.clear();
         // Never wait with the writer held: an interrupted peer can be in its
         // original page-fault path and must acquire the read side to finish.
         let result = withdrawal.and_then(|change| {

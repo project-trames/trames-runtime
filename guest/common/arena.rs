@@ -88,8 +88,8 @@ const SLABS: [Block; BUCKETS] = {
     table
 };
 const CLASSES: usize = SLABS[0].class + 1;
-const PAGE_CLASS: usize = CLASSES;
-const CACHE_BINS: usize = CLASSES + 1;
+const FRAME_BATCH: usize = 16;
+const FRAME_CAP: usize = FRAME_BATCH * 4;
 const ACCOUNT_BATCH: isize = 64 * 1024;
 const WORD: usize = u64::BITS as usize;
 const COUNT: u16 = (PAGE / MIN * 2 - 1) as u16;
@@ -136,53 +136,49 @@ impl Bin {
 }
 
 #[inline]
-const fn bin_cap(bytes: usize) -> u16 {
-    if bytes >= PAGE {
-        64
-    } else {
-        let n = 16384 / bytes;
-        if n < 8 {
-            8
-        } else if n > 64 {
-            64
-        } else {
-            n as u16
-        }
-    }
+fn bin_cap(bytes: usize) -> u16 {
+    (16384 / bytes).clamp(8, 64) as u16
 }
 
-#[inline]
-const fn bin_refill(block: Block) -> usize {
-    if block.bytes >= PAGE {
-        16
-    } else {
-        let half = (bin_cap(block.bytes) / 2) as usize;
-        if half > block.capacity {
-            block.capacity
-        } else if half == 0 {
-            1
-        } else {
-            half
-        }
+// A frame can be cold or have no host backing. Linking it through its
+// payload faults it in just to free it. Keep only the addresses here,
+// including on refill. The pool bitmap owns every cached frame until drain.
+struct Frames {
+    slots: [usize; FRAME_CAP],
+    count: usize,
+    group_hint: usize,
+}
+impl Frames {
+    fn push(&mut self, addr: usize) {
+        self.slots[self.count] = addr;
+        self.count += 1;
+    }
+    fn pop(&mut self) -> Option<usize> {
+        self.count = self.count.checked_sub(1)?;
+        Some(self.slots[self.count])
     }
 }
 
 #[repr(align(128))]
 struct CpuCache {
-    bins: [Bin; CACHE_BINS],
+    bins: [Bin; CLASSES],
     requests: u64,
     releases: u64,
     used_delta: isize,
-    page_group_hint: usize,
+    frames: Frames,
 }
 impl CpuCache {
     const fn new() -> Self {
         Self {
-            bins: [Bin::EMPTY; CACHE_BINS],
+            bins: [Bin::EMPTY; CLASSES],
             requests: 0,
             releases: 0,
             used_delta: 0,
-            page_group_hint: usize::MAX,
+            frames: Frames {
+                slots: [0; FRAME_CAP],
+                count: 0,
+                group_hint: usize::MAX,
+            },
         }
     }
 }
@@ -646,17 +642,11 @@ impl Pool {
         self.refresh(page, block);
         Some(self.base + page * PAGE)
     }
-    fn single_batch(
-        &self,
-        want: usize,
-        cpu_hint: usize,
-        group_hint: &mut usize,
-        out: &mut Bin,
-    ) -> Option<usize> {
+    fn single_batch(&self, want: usize, cpu_hint: usize, out: &mut Frames) -> Option<usize> {
         let cursor = &self.high;
         let groups = self.pages.div_ceil(WORD);
-        let mut group = if *group_hint < groups {
-            *group_hint
+        let mut group = if out.group_hint < groups {
+            out.group_hint
         } else {
             let base = cursor.load(Relaxed);
             if groups > 1 && cpu_hint != 0 {
@@ -682,7 +672,7 @@ impl Pool {
                 }
                 match word.compare_exchange_weak(live, live | pick, Acquire, Relaxed) {
                     Ok(_) => {
-                        *group_hint = if live | pick == valid {
+                        out.group_hint = if live | pick == valid {
                             group.checked_sub(1).unwrap_or(groups - 1)
                         } else {
                             group
@@ -700,8 +690,7 @@ impl Pool {
                             if first == 0 {
                                 first = addr;
                             } else {
-                                // SAFETY: newly claimed exclusive page, PAGE-aligned.
-                                unsafe { out.push(addr as *mut u8) };
+                                out.push(addr);
                             }
                         }
                         return Some(first);
@@ -1127,52 +1116,46 @@ impl Arena {
             self.adjust(delta);
         }
     }
+    fn drain_frames(&self, frames: &mut Frames, n: usize) {
+        let mut cur_pool: Option<&Pool> = None;
+        let mut cur_group = 0usize;
+        let mut bits = 0u64;
+        let mut cnt = 0usize;
+        for &addr in &frames.slots[frames.count - n..frames.count] {
+            let pool = self.find(addr);
+            let page = (addr - pool.base) / PAGE;
+            let group = page / WORD;
+            // Frame allocation descends. Revisit the highest returned
+            // group on this CPU before continuing into cold RAM. This
+            // is a search hint only: the pool bitmap still arbitrates
+            // cross-CPU reuse and excludes loans returned to the host.
+            if frames.group_hint == usize::MAX || group > frames.group_hint {
+                frames.group_hint = group;
+            }
+            let bit = 1u64 << (page % WORD);
+            if cur_pool.is_some_and(|p| core::ptr::eq(p, pool)) && cur_group == group {
+                bits |= bit;
+                cnt += 1;
+            } else {
+                if let Some(p) = cur_pool {
+                    p.release_group_mask(cur_group, bits, cnt);
+                }
+                cur_pool = Some(pool);
+                cur_group = group;
+                bits = bit;
+                cnt = 1;
+            }
+        }
+        if let Some(p) = cur_pool {
+            p.release_group_mask(cur_group, bits, cnt);
+        }
+        frames.count -= n;
+    }
     fn drain_bin(&self, cache: &mut CpuCache, class: usize, limit: u16) {
         let bin = &mut cache.bins[class];
         let mut popped = 0u16;
-        if class == PAGE_CLASS {
-            let mut cur_pool: Option<*const Pool> = None;
-            let mut cur_group = 0usize;
-            let mut bits = 0u64;
-            let mut cnt = 0usize;
-            while popped < limit {
-                let Some(ptr) = (unsafe { bin.pop() }) else {
-                    break;
-                };
-                popped += 1;
-                let addr = ptr as usize;
-                let pool = self.find(addr);
-                let page = (addr - pool.base) / PAGE;
-                let group = page / WORD;
-                // Frame allocation descends. Revisit the highest returned
-                // group on this CPU before continuing into cold RAM. This
-                // is a search hint only: the pool bitmap still arbitrates
-                // cross-CPU reuse and excludes loans returned to the host.
-                if cache.page_group_hint == usize::MAX || group > cache.page_group_hint {
-                    cache.page_group_hint = group;
-                }
-                let bit = 1u64 << (page % WORD);
-                if cur_pool == Some(pool as *const Pool) && cur_group == group {
-                    bits |= bit;
-                    cnt += 1;
-                } else {
-                    if let Some(p) = cur_pool {
-                        // SAFETY: pool pointers live for the arena's lifetime.
-                        unsafe { &*p }.release_group_mask(cur_group, bits, cnt);
-                    }
-                    cur_pool = Some(pool as *const Pool);
-                    cur_group = group;
-                    bits = bit;
-                    cnt = 1;
-                }
-            }
-            if let Some(p) = cur_pool {
-                unsafe { &*p }.release_group_mask(cur_group, bits, cnt);
-            }
-            return;
-        }
         let block = CLASS_BLOCKS[class];
-        let mut cur_pool: Option<*const Pool> = None;
+        let mut cur_pool: Option<&Pool> = None;
         let mut cur_page = 0usize;
         let mut masks = [0u64; PAGE / MIN / WORD];
         let mut cnt = 0u16;
@@ -1185,14 +1168,14 @@ impl Arena {
             let pool = self.find(addr);
             let page = (addr - pool.base) / PAGE;
             let slot = addr % PAGE / block.bytes;
-            if cur_pool == Some(pool as *const Pool) && cur_page == page {
+            if cur_pool.is_some_and(|p| core::ptr::eq(p, pool)) && cur_page == page {
                 masks[slot / WORD] |= 1u64 << (slot % WORD);
                 cnt += 1;
             } else {
                 if let Some(p) = cur_pool {
-                    unsafe { &*p }.free_slab_mask(cur_page, block, &masks, cnt);
+                    p.free_slab_mask(cur_page, block, &masks, cnt);
                 }
-                cur_pool = Some(pool as *const Pool);
+                cur_pool = Some(pool);
                 cur_page = page;
                 masks = [0; PAGE / MIN / WORD];
                 masks[slot / WORD] = 1u64 << (slot % WORD);
@@ -1200,11 +1183,13 @@ impl Arena {
             }
         }
         if let Some(p) = cur_pool {
-            unsafe { &*p }.free_slab_mask(cur_page, block, &masks, cnt);
+            p.free_slab_mask(cur_page, block, &masks, cnt);
         }
     }
     fn drain_cache(&self, cache: &mut CpuCache) {
-        for class in 0..CACHE_BINS {
+        let n = cache.frames.count;
+        self.drain_frames(&mut cache.frames, n);
+        for class in 0..CLASSES {
             let n = cache.bins[class].count;
             if n != 0 {
                 self.drain_bin(cache, class, n);
@@ -1220,7 +1205,7 @@ impl Arena {
             if let Some(ptr) = unsafe { bin.pop() } {
                 Some(ptr as usize)
             } else {
-                let want = bin_refill(block);
+                let want = block.capacity.min(usize::from(bin_cap(bytes)) / 2);
                 let found = self
                     .pools()
                     .find_map(|pool| pool.slab_batch(block, want, cpu_hint, bin));
@@ -1234,25 +1219,19 @@ impl Arena {
                 }
             }
         } else if bytes == PAGE && layout.align() <= PAGE {
-            let bin = &mut cache.bins[PAGE_CLASS];
-            if let Some(ptr) = unsafe { bin.pop() } {
-                Some(ptr as usize)
-            } else {
-                let want = bin_refill(block);
-                let hint = &mut cache.page_group_hint;
-                let found = self
-                    .pools()
-                    .find_map(|pool| pool.single_batch(want, cpu_hint, hint, bin));
-                if found.is_some() {
-                    found
-                } else {
+            cache
+                .frames
+                .pop()
+                .or_else(|| {
+                    self.pools().find_map(|pool| {
+                        pool.single_batch(FRAME_BATCH, cpu_hint, &mut cache.frames)
+                    })
+                })
+                .or_else(|| {
                     self.drain_cache(cache);
-                    let bin = &mut cache.bins[PAGE_CLASS];
-                    let hint = &mut cache.page_group_hint;
                     self.pools()
-                        .find_map(|pool| pool.single_batch(1, cpu_hint, hint, bin))
-                }
-            }
+                        .find_map(|pool| pool.single_batch(1, cpu_hint, &mut cache.frames))
+                })
         } else {
             let found = self.pools().find_map(|pool| {
                 pool.run(bytes / PAGE, layout.align())
@@ -1293,12 +1272,15 @@ impl Arena {
         if cache.used_delta <= -ACCOUNT_BATCH {
             self.flush_accounting(cache);
         }
-        if bytes < PAGE || (bytes == PAGE && layout.align() <= PAGE) {
-            let class = if bytes == PAGE {
-                PAGE_CLASS
-            } else {
-                block.class
-            };
+        if bytes == PAGE && layout.align() <= PAGE {
+            if cache.frames.count == FRAME_CAP {
+                self.drain_frames(&mut cache.frames, FRAME_CAP / 2);
+            }
+            cache.frames.push(ptr as usize);
+            return;
+        }
+        if bytes < PAGE {
+            let class = block.class;
             let cap = bin_cap(bytes);
             if cache.bins[class].count >= cap {
                 self.drain_bin(cache, class, cap / 2);
