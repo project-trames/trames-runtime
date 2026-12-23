@@ -2885,6 +2885,11 @@ impl<C: Cpu> Epoch<C> {
                 *candidate = Some(ticket);
             }
         }
+        // Publish the handoff before clearing the coalesced task wake. A
+        // control notification in the gap could otherwise find no sleeper,
+        // leave the wake fired after STOP was cancelled, and swallow the
+        // following TERM. Local parking holds the bucket across both steps.
+        let _entering = (action != Return::Yield).then(|| self.sleepers.begin_park(pid));
         job.rearm_signals();
         self.returned_slot(job.stats.worker);
         if let Some(view) = q.domains.returned(pid) {
@@ -2898,7 +2903,6 @@ impl<C: Cpu> Epoch<C> {
             }
             return q;
         }
-        let _entering = (action != Return::Yield).then(|| self.sleepers.begin_park(pid));
         if job.resolve_return(
             action,
             exits,
