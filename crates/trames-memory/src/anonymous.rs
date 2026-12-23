@@ -940,7 +940,16 @@ impl Store {
                 owner: Owner::Described(page.clone()).into(),
                 charge: page.charge.clone(),
             })?;
-            let won = self.shard(base).edit(|s| {
+            let shard = self.shard(base);
+            #[cfg(target_os = "none")]
+            if before.is_none()
+                && shard
+                    .try_edit_unique(|s| s.pages.insert_spare(base, || candidate.clone()))
+                    .is_some()
+            {
+                return Ok((candidate, page));
+            }
+            let won = shard.edit(|s| {
                 let same = match (s.pages.get(&base), &before) {
                     (Some(current), Some(prior)) => Arc::ptr_eq(current, prior),
                     (None, None) => true,
@@ -1007,17 +1016,34 @@ impl Store {
                     })
                     .clone(),
             };
+            let current = |s: &Shard| {
+                !self.native
+                    || match (s.covering(base), &range) {
+                        (None, None) => true,
+                        (Some((a, r)), Some((b, old))) => {
+                            a == *b && Arc::ptr_eq(&r.charge, &old.charge)
+                        }
+                        _ => false,
+                    }
+            };
+            #[cfg(target_os = "none")]
+            if shard
+                .try_edit_unique(|s| {
+                    if !current(s) {
+                        return None;
+                    }
+                    s.pages.insert_spare(base, || prepared.clone())
+                })
+                .is_some()
+            {
+                return prepared;
+            }
             if let Some(winner) = shard.edit(|s| {
                 if let Some(page) = s.pages.get(&base) {
                     return Some(page.clone());
                 }
-                if self.native {
-                    match (s.covering(base), &range) {
-                        (None, None) => {}
-                        (Some((a, r)), Some((b, old)))
-                            if a == *b && Arc::ptr_eq(&r.charge, &old.charge) => {}
-                        _ => return None,
-                    }
+                if !current(s) {
+                    return None;
                 }
                 s.pages.insert(base, prepared.clone());
                 Some(prepared.clone())

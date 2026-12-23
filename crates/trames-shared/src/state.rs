@@ -5,9 +5,98 @@
 //! a provider, wait for a byte guard or allocate under this lock.
 #[cfg(not(feature = "hosted"))]
 use crate::{queue::Gate, Lock};
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 #[cfg(feature = "hosted")]
 use parking_lot::Mutex as Gate;
+
+/// Weak registrations in a page or provider. A single owner lives inline.
+/// Readers pin one immutable list. Promotion and pruning allocate and retire
+/// outside the object gate, including the final weak reference to a dead page.
+pub struct WeakSet<T: ?Sized>(Slot<Targets<T>>);
+enum Targets<T: ?Sized> {
+    Inline(Option<Weak<T>>),
+    Several(Arc<[Weak<T>]>),
+}
+impl<T: ?Sized> Default for WeakSet<T> {
+    fn default() -> Self {
+        Self(Slot::new(Targets::Inline(None)))
+    }
+}
+impl<T: ?Sized> Targets<T> {
+    fn entries(&self) -> &[Weak<T>] {
+        match self {
+            Self::Inline(one) => one.as_slice(),
+            Self::Several(many) => many,
+        }
+    }
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Inline(None), Self::Inline(None)) => true,
+            (Self::Inline(Some(a)), Self::Inline(Some(b))) => a.ptr_eq(b),
+            (Self::Several(a), Self::Several(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+impl<T: ?Sized> WeakSet<T> {
+    fn snapshot(&self) -> Targets<T> {
+        self.0.with(|current| match current {
+            Targets::Inline(one) => Targets::Inline(one.clone()),
+            Targets::Several(many) => Targets::Several(many.clone()),
+        })
+    }
+    pub fn with_snapshot<R>(&self, read: impl FnOnce(&[Weak<T>]) -> R) -> R {
+        read(self.snapshot().entries())
+    }
+    pub fn inspect<R>(&self, read: impl Fn(&[Weak<T>]) -> R) -> R {
+        loop {
+            let old = self.snapshot();
+            let result = read(old.entries());
+            if self.0.with(|current| current.same(&old)) {
+                return result;
+            }
+        }
+    }
+    pub fn insert(&self, target: &Arc<T>) {
+        self.update(target, true);
+    }
+    pub fn remove(&self, target: &Arc<T>) {
+        self.update(target, false);
+    }
+    fn update(&self, target: &Arc<T>, insert: bool) {
+        let key = Arc::as_ptr(target);
+        loop {
+            let old = self.snapshot();
+            let matches = |w: &Weak<T>| core::ptr::addr_eq(w.as_ptr(), key);
+            if old.entries().iter().any(matches) == insert {
+                return;
+            }
+            let mut live = old
+                .entries()
+                .iter()
+                .filter(|w| !matches(w) && w.strong_count() != 0)
+                .cloned()
+                .chain(insert.then(|| Arc::downgrade(target)));
+            let mut next = match (live.next(), live.next()) {
+                (a, None) => Targets::Inline(a),
+                (Some(a), Some(b)) => Targets::Several(match live.next() {
+                    None => Arc::new([a, b]),
+                    Some(c) => [a, b, c].into_iter().chain(live).collect(),
+                }),
+                _ => unreachable!(),
+            };
+            if self.0.with(|current| {
+                if !current.same(&old) {
+                    return false;
+                }
+                core::mem::swap(current, &mut next);
+                true
+            }) {
+                return;
+            }
+        }
+    }
+}
 
 /// An object-local callback or owner. Upgrade only pins the target. Never
 /// call it or release the displaced weak allocation under the resident gate.
@@ -236,6 +325,14 @@ impl<T: Default> Default for SingleWriter<T> {
     }
 }
 impl<T> SingleWriter<T> {
+    /// Short, nonblocking edit only. No allocation, reclamation or external
+    /// callbacks under the gate. A pinned reader or pending publisher forces
+    /// the normal out-of-gate copy path. Return None only without mutation.
+    #[cfg(not(feature = "hosted"))]
+    pub fn try_edit_unique<R>(&self, apply: impl FnOnce(&mut T) -> Option<R>) -> Option<R> {
+        self.0.with(|slot| apply(alloc::sync::Arc::get_mut(slot)?))
+    }
+
     pub fn new(value: T) -> Self {
         #[cfg(feature = "hosted")]
         {
@@ -326,6 +423,15 @@ pub struct Catalog<T>(
 );
 
 impl<T> Catalog<T> {
+    /// Short, nonblocking edit only. No allocation, reclamation or external
+    /// callbacks under the gate. A pinned reader or pending publisher forces
+    /// the normal out-of-gate copy path. Return None only without mutation.
+    #[cfg(not(feature = "hosted"))]
+    pub fn try_edit_unique<R>(&self, apply: impl FnOnce(&mut T) -> Option<R>) -> Option<R> {
+        self.0
+            .with(|slot| apply(alloc::sync::Arc::get_mut(slot.as_mut()?)?))
+    }
+
     pub fn new(value: T) -> Self {
         #[cfg(feature = "hosted")]
         {
@@ -497,6 +603,72 @@ mod tests {
     use super::*;
     use crate::intervals::Regions;
     use alloc::sync::Arc;
+    #[test]
+    fn weak_members_promote_prune_and_demote_without_invalidating_readers() {
+        let set = WeakSet::default();
+        let first = Arc::new(1);
+        let other = Arc::new(2);
+        let last = Arc::new(3);
+        set.insert(&first);
+        set.insert(&first);
+        assert!(matches!(set.snapshot(), Targets::Inline(Some(_))));
+        set.insert(&other);
+        set.with_snapshot(|members| {
+            set.insert(&last);
+            assert_eq!(set.inspect(|m| m.len()), 3);
+            drop(other);
+            set.remove(&first);
+            assert_eq!(members.len(), 2);
+            assert!(members[1].upgrade().is_none());
+            assert!(matches!(set.snapshot(), Targets::Inline(Some(_))));
+        });
+        assert_eq!(Arc::weak_count(&first), 0);
+        set.remove(&last);
+        assert_eq!(Arc::weak_count(&last), 0);
+        assert!(matches!(set.snapshot(), Targets::Inline(None)));
+    }
+    #[test]
+    fn concurrent_weak_registration_keeps_each_live_identity_once() {
+        let set = WeakSet::default();
+        let owners = core::array::from_fn::<_, 8, _>(Arc::new);
+        std::thread::scope(|scope| {
+            for owner in &owners {
+                let set = &set;
+                scope.spawn(move || {
+                    for _ in 0..100 {
+                        set.insert(owner);
+                        set.remove(owner);
+                    }
+                    set.insert(owner);
+                });
+            }
+        });
+        set.inspect(|entries| {
+            assert_eq!(entries.len(), owners.len());
+            for owner in &owners {
+                assert_eq!(Arc::weak_count(owner), 1);
+            }
+        });
+    }
+    #[cfg(not(feature = "hosted"))]
+    #[test]
+    fn pinned_page_directories_force_private_publication() {
+        let pages = SingleWriter::new(1);
+        let old = pages.read();
+        assert!(pages.try_edit_unique::<()>(|_| panic!()).is_none());
+        pages.edit(|current| *current = 2);
+        assert_eq!(*old, 1);
+        assert_eq!(pages.try_edit_unique(|n| Some(*n)), Some(2));
+
+        let catalog = Catalog::new(3);
+        catalog.with_snapshot(|old| {
+            assert!(catalog.try_edit_unique::<()>(|_| panic!()).is_none());
+            catalog.edit(|current| *current = 4);
+            assert_eq!(*old, 3);
+        });
+        assert_eq!(catalog.try_edit_unique(|n| Some(*n)), Some(4));
+    }
+
     #[test]
     fn opportunistic_transfer_never_waits_or_duplicates_an_owner() {
         let slot = Slot::new(Some(17));

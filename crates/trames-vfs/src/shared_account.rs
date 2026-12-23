@@ -13,7 +13,7 @@ use trames_shared::io;
 use trames_shared::prelude::*;
 use trames_shared::{
     collections::CatalogMap,
-    state::{Catalog, SingleWriter, Slot},
+    state::{SingleWriter, Slot, WeakSet},
 };
 use trames_shared::{SharedFile, SharedFileAccess, SharedFileAccounting, SharedFileCharge};
 struct Context(CgroupMemoryContext);
@@ -29,32 +29,26 @@ impl trames_shared::SharedFileContext for Context {
 pub(super) struct Page {
     pub owners: Arc<MappedResidents>,
     pub dirty: Arc<AtomicBool>,
-    pub generation: Arc<AtomicU64>,
+    pub generation: AtomicU64,
     fill: Exclusive,
     bytes: Slot<(u64, alloc::sync::Weak<trames_memory::SharedPage>)>,
-    observers: Catalog<Vec<alloc::sync::Weak<crate::mapped::MappingState>>>,
+    observers: WeakSet<crate::mapped::MappingState>,
 }
 impl Default for Page {
     fn default() -> Self {
         Self {
             owners: Arc::new(MappedResidents::with_kind(CgroupMemoryKind::Shmem)),
             dirty: Arc::default(),
-            generation: Arc::default(),
+            generation: AtomicU64::new(0),
             fill: Exclusive::default(),
             bytes: Slot::default(),
-            observers: Catalog::default(),
+            observers: WeakSet::default(),
         }
     }
 }
 impl Page {
     pub fn observe(&self, state: &Arc<crate::mapped::MappingState>) {
-        let state = Arc::downgrade(state);
-        self.observers.edit(|observers| {
-            observers.retain(|observer| observer.strong_count() != 0);
-            if !observers.iter().any(|observer| observer.ptr_eq(&state)) {
-                observers.push(state.clone());
-            }
-        });
+        self.observers.insert(state);
     }
     // Cells are indexed in the original SharedFile, including for FDs
     // imported by another inode. Coalesce the actual changed pages of
@@ -137,7 +131,7 @@ pub(super) struct Account {
 }
 struct Loan {
     inner: Arc<Inner>,
-    inserted: Vec<(u64, Arc<Extent>)>,
+    inserted: Vec<(u64, Allocation)>,
     pins: Vec<(u64, CgroupPageCharge)>,
     offset: usize,
     length: usize,
@@ -166,6 +160,15 @@ impl Account {
             }
         }
         drop(state);
+        #[cfg(target_os = "none")]
+        if self
+            .inner
+            .state
+            .try_edit_unique(|state| state.pages.insert_spare(index, || cell.clone()))
+            .is_some()
+        {
+            return cell;
+        }
         self.inner.state.edit(|state| {
             state.pages.insert(index, cell.clone());
         });
@@ -178,6 +181,24 @@ impl Account {
             .allocated
             .last_key_value()
             .is_some_and(|(_, allocation)| allocation.end > length.div_ceil(PAGE_SIZE))
+    }
+    fn publish(&self, inserted: &[(u64, Allocation)]) {
+        #[cfg(target_os = "none")]
+        if let [(base, allocation)] = inserted {
+            if self
+                .inner
+                .state
+                .try_edit_unique(|state| state.allocated.insert_spare(*base, || allocation.clone()))
+                .is_some()
+            {
+                return;
+            }
+        }
+        self.inner.state.edit(|state| {
+            for (base, allocation) in inserted {
+                state.allocated.insert(*base, allocation.clone());
+            }
+        });
     }
     fn prepare(&self, offset: usize, length: usize, access: SharedFileAccess) -> io::Result<Loan> {
         let end = offset
@@ -201,7 +222,7 @@ impl Account {
             gaps.push(cursor..last);
         }
         drop(state);
-        let mut proposed = Vec::with_capacity(gaps.len());
+        let mut inserted = Vec::with_capacity(gaps.len());
         for gap in gaps {
             let allocation =
                 CgroupReservation::new((gap.end - gap.start) as usize, CgroupMemoryKind::Shmem)
@@ -214,22 +235,18 @@ impl Account {
                         }
                         _ => io::Error::from(io::ErrorKind::OutOfMemory),
                     })?;
-            proposed.push((gap, Arc::new(Extent { allocation })));
+            inserted.push((
+                gap.start,
+                Allocation {
+                    end: gap.end,
+                    resource: Arc::new(Extent { allocation }),
+                },
+            ));
         }
-        let mut inserted = Vec::with_capacity(proposed.len());
-        if !proposed.is_empty() {
-            self.inner.state.edit(|state| {
-                for (gap, resource) in proposed {
-                    state.allocated.insert(
-                        gap.start,
-                        Allocation {
-                            end: gap.end,
-                            resource: resource.clone(),
-                        },
-                    );
-                    inserted.push((gap.start, resource));
-                }
-            });
+        // The rollback journal is also the staged batch. Publish multiple
+        // gaps together, after all reservations have succeeded.
+        if !inserted.is_empty() {
+            self.publish(&inserted);
         }
         let state = self.inner.state.read();
         let mut pins = Vec::new();
@@ -410,7 +427,8 @@ impl Loan {
         }
         let mut changed = Vec::new();
         self.inner.state.edit(|state| {
-            for (base, resource) in &self.inserted {
+            for (base, staged) in &self.inserted {
+                let resource = &staged.resource;
                 if let Some(allocation) = state
                     .allocated
                     .get(base)

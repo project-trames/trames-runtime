@@ -137,6 +137,13 @@ impl Physical {
             return Ok(page);
         }
         let candidate = self.allocate()?;
+        if self
+            .pages
+            .try_edit_unique(|pages| pages.insert_spare(index, || candidate.clone()))
+            .is_some()
+        {
+            return Ok(candidate);
+        }
         Ok(self.pages.edit(|pages| {
             if let Some(page) = pages.get(&index) {
                 return page.clone();

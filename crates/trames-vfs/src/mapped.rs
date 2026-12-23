@@ -34,8 +34,7 @@ pub(super) struct FilePage {
     version: AtomicU64,
     source_generation: AtomicU64,
     invalidation_generation: AtomicU64,
-    shared_reload: Option<PageStorage>,
-    external_generation: Option<Arc<AtomicU64>>,
+    shared_reload: Option<Arc<PageStorage>>,
     loaded_generation: AtomicU64,
 }
 #[derive(Clone)]
@@ -135,23 +134,21 @@ impl FilePage {
         if let PageStorage::Published { bytes, .. } = &bytes {
             owners.bind_cache(bytes);
         }
-        let (shared_reload, external_generation) = match &bytes {
-            PageStorage::DeferredShared { cell, state, .. } => {
-                if let Some(state) = state.upgrade() {
-                    cell.observe(&state);
-                }
-                (Some(bytes.clone()), Some(cell.generation.clone()))
+        let bytes = Arc::new(bytes);
+        let loaded_generation = if let PageStorage::DeferredShared { cell, state, .. } = &*bytes {
+            if let Some(state) = state.upgrade() {
+                cell.observe(&state);
             }
-            PageStorage::Deferred { .. } => (Some(bytes.clone()), None),
-            _ => (None, None),
+            cell.generation.load(Ordering::Relaxed)
+        } else {
+            0
         };
-        let loaded_generation = external_generation
-            .as_ref()
-            .map_or(0, |generation| generation.load(Ordering::Relaxed));
+        let shared_reload =
+            (!matches!(&*bytes, PageStorage::Published { .. })).then(|| bytes.clone());
         Ok(Arc::new(Self {
             owners,
             identity: trames_memory::new_backing_identity(),
-            bytes: Slot::new(Arc::new(bytes)),
+            bytes: Slot::new(bytes),
             load_admission: Default::default(),
             flush_admission: Default::default(),
             writeback: Slot::default(),
@@ -162,7 +159,6 @@ impl FilePage {
             source_generation: AtomicU64::new(0),
             invalidation_generation: AtomicU64::new(0),
             shared_reload,
-            external_generation,
             loaded_generation: AtomicU64::new(loaded_generation),
         }))
     }
@@ -190,9 +186,14 @@ impl FilePage {
             _ => None,
         })
     }
+    fn external_generation(&self) -> Option<&AtomicU64> {
+        match self.shared_reload.as_deref() {
+            Some(PageStorage::DeferredShared { cell, .. }) => Some(&cell.generation),
+            _ => None,
+        }
+    }
     fn external_version(&self) -> u64 {
-        self.external_generation
-            .as_ref()
+        self.external_generation()
             .map_or(0, |generation| generation.load(Ordering::Relaxed))
     }
     #[cfg(test)]
@@ -236,7 +237,7 @@ impl FilePage {
                 )
             });
             let source = if generation != loaded {
-                self.shared_reload.as_ref().unwrap_or(&original)
+                self.shared_reload.as_deref().unwrap_or(&original)
             } else {
                 &*original
             };
@@ -368,7 +369,7 @@ impl trames_memory::PageSource for FilePage {
     fn requires_io(&self) -> bool {
         let bytes = self.bytes.load();
         let source = if self.external_version() != self.loaded_generation.load(Ordering::Relaxed) {
-            self.shared_reload.as_ref().unwrap_or(&bytes)
+            self.shared_reload.as_deref().unwrap_or(&bytes)
         } else {
             &*bytes
         };
@@ -1456,7 +1457,8 @@ impl PageBacking for FileMapping {
         })
     }
     fn parallel_metadata_domain(&self) -> Option<(u64, u64)> {
-        if self.state.stable && (!self.page.deferred() || self.page.external_generation.is_some()) {
+        if self.state.stable && (!self.page.deferred() || self.page.external_generation().is_some())
+        {
             // Resident data already shares its canonical physical bytes. Only
             // EOF/source/layout changes require another mapping preparation.
             // A distinct identity keeps executable aliases on byte versions.
@@ -1472,7 +1474,8 @@ impl PageBacking for FileMapping {
         }
     }
     fn parallel_metadata_changes_since(&self, generation: u64) -> Option<Vec<Range<u64>>> {
-        if self.state.stable && (!self.page.deferred() || self.page.external_generation.is_some()) {
+        if self.state.stable && (!self.page.deferred() || self.page.external_generation().is_some())
+        {
             None // rare EOF/layout changes revisit every alias, including COW
         } else {
             self.parallel_changes_since(generation)

@@ -1,10 +1,10 @@
 # 通用内核全阶段进度
 
-**R2bn · [首次触页、共享别名与清单压缩](common-kernel-r2bn-20261223.md)** · [R2bm Firefox 连续加载与退出归因](common-kernel-r2bm-20261223.md) · [R2bl 调度队列回调与 Firefox 三组实测](common-kernel-r2bl-20261223.md) · [R2bk TCP 建连等待与唤醒](common-kernel-r2bk-20261223.md) · [R2bj 控制等待、异步退出与设备撤销](common-kernel-r2bj-20261223.md) · [R2bi 任务栈驻留、等待与硬件现场](common-kernel-r2bi-20261223.md) · [R2bh 任务内核栈与文件写回寿命](common-kernel-r2bh-20261222.md) · R2bg · [任务迁移、设备事务与内存归还](common-kernel-r2bg-20261222.md) · [R2bf 未绑定唤醒与退出交接](common-kernel-r2bf-20261222.md) · [R2be futex 竞争、取消与退出](common-kernel-r2be-20261222.md) · [R2bd 任务等待与设备完成](common-kernel-r2bd-20261222.md) · [R2bc 旧板删除与执行通知](common-kernel-r2bc-20261222.md) · [R2bb 任务执行切换与删除清单](common-kernel-r2bb-20261222.md) · [R2ba 文件传输](common-kernel-r2ba-20261222.md) · [R2az 的记录锁和 Firefox 退出](common-kernel-r2az-20261222.md) · [R2ay 的交接和设备计时](common-kernel-r2ay-20261222.md) · [R2ax 的在途授权与设备回包](common-kernel-mm-lifetime-20261221.md#18-r2ax-在途授权与设备回包) · [R2av](common-kernel-native-mm-cut-20261221.md) · [R2aw 的验证矩阵](common-kernel-mm-lifetime-20261221.md#15-r2aw-交付验证) · [交接数据与缺口](common-kernel-mm-lifetime-20261221.md#16-交接成本删项与剩余风险) · [切换计划](../roadmap/common-kernel-mm-lifetime-20261221.md)。
+**R2bo · [首次缺页与分配削减](common-kernel-r2bo-20261223.md)** · [R2bn 首次触页、共享别名与清单压缩](common-kernel-r2bn-20261223.md) · [R2bm Firefox 连续加载与退出归因](common-kernel-r2bm-20261223.md) · [R2bl 调度队列回调与 Firefox 三组实测](common-kernel-r2bl-20261223.md) · [R2bk TCP 建连等待与唤醒](common-kernel-r2bk-20261223.md) · [R2bj 控制等待、异步退出与设备撤销](common-kernel-r2bj-20261223.md) · [R2bi 任务栈驻留、等待与硬件现场](common-kernel-r2bi-20261223.md) · [R2bh 任务内核栈与文件写回寿命](common-kernel-r2bh-20261222.md) · R2bg · [任务迁移、设备事务与内存归还](common-kernel-r2bg-20261222.md) · [R2bf 未绑定唤醒与退出交接](common-kernel-r2bf-20261222.md) · [R2be futex 竞争、取消与退出](common-kernel-r2be-20261222.md) · [R2bd 任务等待与设备完成](common-kernel-r2bd-20261222.md) · [R2bc 旧板删除与执行通知](common-kernel-r2bc-20261222.md) · [R2bb 任务执行切换与删除清单](common-kernel-r2bb-20261222.md) · [R2ba 文件传输](common-kernel-r2ba-20261222.md) · [R2az 的记录锁和 Firefox 退出](common-kernel-r2az-20261222.md) · [R2ay 的交接和设备计时](common-kernel-r2ay-20261222.md) · [R2ax 的在途授权与设备回包](common-kernel-mm-lifetime-20261221.md#18-r2ax-在途授权与设备回包) · [R2av](common-kernel-native-mm-cut-20261221.md) · [R2aw 的验证矩阵](common-kernel-mm-lifetime-20261221.md#15-r2aw-交付验证) · [交接数据与缺口](common-kernel-mm-lifetime-20261221.md#16-交接成本删项与剩余风险) · [切换计划](../roadmap/common-kernel-mm-lifetime-20261221.md)。
 
 每次交接先重读[完整计划](../roadmap/common-kernel-native-execution-20261220.md)，按[阶段复审](../roadmap/common-kernel-native-execution-20261220.md#阶段复审)逐行核对。此表只保留当前结论和证据入口。历史记录由 Git 及各批报告保留。
 
-**R2bn · 保持候选 61 内核，分离首次写入、重复访问和共享别名。** [执行计划](../roadmap/common-kernel-task-execution-20261222.md#栈现场与后端边界)规定栈的分配、调度与回收。调度器仍保留每执行槽的栈。默认部署为 Hosted，R7 未放行。
+**R2bo · 候选 63 减少首次缺页的目录复制、弱引用登记和整页重复初始化。** [执行计划](../roadmap/common-kernel-task-execution-20261222.md#栈现场与后端边界)规定栈的分配、调度与回收。调度器仍保留每执行槽的栈。默认部署为 Hosted，R7 未放行。
 
 ## 阶段状态
 
@@ -12,7 +12,7 @@
 |---|---|---|---|
 | R0 · 1–3 | 已验收基本运行 | [改前版本](#版本和复现)与[正式镜像结果](common-kernel-r0-mounts-20261220.md)。双架构 no_std、Hosted 检查、HVF/KVM/WHPX 重启通过 | 后续按受影响路径回放。Windows 整包重建、完整版本矩阵归 R7 |
 | R1 · 4–5 | 原任务持有一份内核栈和等待 | [R2bh](common-kernel-r2bh-20261222.md)将运行、检查点、暂停与退出接到同一线程。解释器会话按用例核对 691 通过、7 忽略 | 区分仍需对外可见的等待条件与只在原线程恢复时消费的数据 |
-| R2 · 6–8 | 真实 PTE 和原 mm 统一持有映射依赖 | [常驻与撤销](common-kernel-mm-lifetime-20261221.md)，[文件页与写入权分离](common-kernel-r2bh-20261222.md#文件页写入与封印)。硬件旧入口零项 | 扩展真实设备撤销、重置和极端内存压力 |
+| R2 · 6–8 | 真实 PTE 和原 mm 统一持有映射依赖 | [常驻与撤销](common-kernel-mm-lifetime-20261221.md)，[文件页与写入权分离](common-kernel-r2bh-20261222.md#文件页写入与封印)。硬件旧入口零项。[首次缺页](common-kernel-r2bo-20261223.md)的独占目录复用原空间 | 核对首次写入、复用和清零成本，扩展真实设备撤销、重置和极端内存压力 |
 | R3 · 9–10 | 当前 Guest 原子操作接入真实叶表项 | 保留 COW、用户缺页与远端访问。三端回放用户访问、传输 49 点、并发改权及记录锁 | 双 ABI 全量差分仍归 R7 |
 | R4 · 11–13 | 每 CPU 选取、定向唤醒及原栈恢复 | [R2bg](common-kernel-r2bg-20261222.md)移交跨核迁移与检查点。[R2bh](common-kernel-r2bh-20261222.md)将页等待订阅和同步操作数留在可迁移的任务栈上 | [R2bl](common-kernel-r2bl-20261223.md)消除同槽持队列锁时同步重入 wake_io 的路径。仍需审查其他控制等待和跨核尾延迟 |
 | R5 · 14–15 | 原线程陷入和返回，执行槽保留引擎和硬件现场 | 双 ISA 入口使用当前任务栈，保留 ABI 要求的 FP、SIMD、TLS 和异步观察点。独立验证跨执行槽转移和信号现场 | 核对持续嵌套、栈驻留压力及完整产品运行 |
@@ -20,6 +20,8 @@
 | R7 · 18–20 | 未放行 | [内存与进程调用族](common-kernel-mm-lifetime-20261221.md#15-r2aw-交付验证)在 HVF 复测 693 项，683 通过、10 跳过，沿用 67 项通过。修复 exec 导入后追加冷启 900 次无 EFAULT。R2az 文件锁 131 项通过，R2ba 文件传输 80 项通过、2 项原生分支跳过 | 仍缺原生与新旧 Hosted、Guest 同机对照、双 ABI 全量差分和五端产品演练 |
 
 ## 最近一次全计划复审
+
+2026-12-23，[R2bo](common-kernel-r2bo-20261223.md)针对 R2 的首次缺页和共享别名，复查 R0–R7。原页目录、共享文件与计费对象仍是唯一来源，保留共享子树时走原发布路径。撤回实测更慢的分配器地址数组。R0 双架构产物通过，R1、R3、R4、R5、R6 的任务、访问、调度、寄存器和设备边界不变。R7 四核 HVF 相关 336 项无原通过项退化。Guest 热轮 PNG 的 URL 总耗时基本持平，不能放行性能。下一步分离物理页首次写和清零成本，追踪第二映射的净分配，保留检查点重试与会话偶发无响应两个独立问题。
 
 2026-12-23，[R2bn](common-kernel-r2bn-20261223.md)未改产品代码。R0、R1、R5 沿用原启动、任务栈与寄存器路径。R2/R3 的首要问题是首次触页及共享别名的管理成本。100 MiB memfd 逐页首次写入在 Linux 虚拟机约 28 ms，Hosted 约 1.8 s，Guest 约 1 s，同址复写都约 1 ms。单独的 VFS 实验证实 R6 日志压缩在每次等待后重复构造同一清单。R4 仍需核对启动等待及滚动期间的高频通知。R7 未放行。
 

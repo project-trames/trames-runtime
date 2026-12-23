@@ -1315,17 +1315,20 @@ impl Page {
         Ok(Arc::new(Imported(mapping, pa)))
     }
     pub(super) fn export(data: Option<&[u8]>) -> Result<Arc<dyn HardwareStorage>, MemoryError> {
-        let page = Self::new()?;
-        if let Some(bytes) = data {
-            if bytes.len() != 4096 {
-                return Err(MemoryError::InvalidRange);
-            }
-            // SAFETY: the allocation is fresh and unpublished.
-            unsafe {
-                page.pointer()
-                    .copy_from_nonoverlapping(bytes.as_ptr(), 4096)
-            }
+        let Some(bytes) = data else {
+            return Ok(Arc::new(Self::new()?));
+        };
+        if bytes.len() != PAGE.size() {
+            return Err(MemoryError::InvalidRange);
         }
+        // SAFETY: the live source cannot alias a fresh allocation. Initialize
+        // the entire page before publishing it. No partial copy or zero tail.
+        let page = unsafe {
+            let ptr = NonNull::new(alloc::alloc::alloc(PAGE)).ok_or(MemoryError::Limit)?;
+            ptr.as_ptr()
+                .copy_from_nonoverlapping(bytes.as_ptr(), PAGE.size());
+            Self(ptr)
+        };
         Ok(Arc::new(page))
     }
 }

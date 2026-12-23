@@ -3,14 +3,14 @@
 use super::*;
 use alloc::sync::Weak;
 use trames_memory::{CgroupReclaim, CgroupWriteback, MemoryCgroup, PageWait, SyncExecutor};
-use trames_shared::state::Catalog;
+use trames_shared::state::WeakSet;
 
 pub(super) struct Provider {
     node: Weak<Inode>,
     data: Arc<FileData>,
     state: Arc<MappingState>,
     pages: Arc<MetadataCell<BTreeMap<u64, Weak<FilePage>>>>,
-    originals: Catalog<Vec<Weak<dyn Send + Sync>>>,
+    originals: WeakSet<dyn Send + Sync>,
     executor: Slot<Option<Weak<dyn SyncExecutor>>>,
     writeback: CgroupWriteback,
 }
@@ -27,15 +27,7 @@ impl Provider {
         })
     }
     pub(super) fn observe(&self, open: Arc<dyn Send + Sync>) {
-        self.originals.edit(|originals| {
-            originals.retain(|open| open.strong_count() != 0);
-            if !originals
-                .iter()
-                .any(|old| core::ptr::addr_eq(old.as_ptr(), Arc::as_ptr(&open)))
-            {
-                originals.push(Arc::downgrade(&open));
-            }
-        });
+        self.originals.insert(&open);
         if let Some(executor) = crate::file_actor::sync_executor() {
             drop(self.executor.replace(Some(Arc::downgrade(&executor))));
         }
@@ -94,7 +86,7 @@ impl CgroupReclaim for Provider {
 }
 impl FilePage {
     fn reconstructible(&self) -> bool {
-        matches!(&self.shared_reload, Some(PageStorage::Deferred { source, .. })
+        matches!(self.shared_reload.as_deref(), Some(PageStorage::Deferred { source, .. })
             if source.private_disk())
             && self.bytes.with(|storage| {
                 self.current(storage)
@@ -109,7 +101,7 @@ impl FilePage {
             source,
             offset,
             state,
-        }) = &self.shared_reload
+        }) = self.shared_reload.as_deref()
         else {
             return;
         };
@@ -122,7 +114,7 @@ impl FilePage {
         // The layout writer excludes mutations. Detach only an unpinned
         // publication. A late fault observes deferred storage and waits on
         // the fill permit until cache retirement (or rollback) completes.
-        let deferred = Arc::new(self.shared_reload.as_ref().unwrap().clone());
+        let deferred = self.shared_reload.as_ref().unwrap().clone();
         let original = self.bytes.with(|storage| {
             if self.dirty.load(Ordering::Relaxed)
                 || !matches!(&**storage, PageStorage::Published { shared: false, .. })

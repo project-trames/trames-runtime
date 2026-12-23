@@ -913,7 +913,7 @@ struct CacheOwner {
 pub(super) struct SharedCharge {
     owner: Cell<CacheOwner>,
     kind: CgroupMemoryKind,
-    resources: Catalog<Vec<Weak<dyn CgroupReclaim>>>,
+    resources: trames_shared::state::WeakSet<dyn CgroupReclaim>,
 }
 impl Default for SharedCharge {
     fn default() -> Self {
@@ -1061,13 +1061,7 @@ impl SharedCharge {
         drop(self.owner.edit(core::mem::take));
     }
     pub(super) fn register_reclaimer(&self, resource: &Arc<dyn CgroupReclaim>) {
-        let weak = Arc::downgrade(resource);
-        self.resources.edit(|resources| {
-            resources.retain(|old| old.strong_count() != 0);
-            if !resources.iter().any(|old| old.ptr_eq(&weak)) {
-                resources.push(weak.clone());
-            }
-        });
+        self.resources.insert(resource);
         // Publish each side before sampling the other. Whichever arrives
         // last connects them, with no callback in either metadata gate.
         if let Some(physical) = self.existing() {

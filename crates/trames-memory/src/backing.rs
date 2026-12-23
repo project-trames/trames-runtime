@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Page-sized virtual backing objects, with no host pointers exposed to guests.
 use super::*;
-use trames_shared::state::{Catalog, Slot};
+use trames_shared::state::{Slot, WeakSet};
 static BACKING_REVISION: AtomicU64 = AtomicU64::new(0);
 static PRIVATE_INVALIDATION_REVISION: AtomicU64 = AtomicU64::new(0);
 static EXTERNAL_REVISION: AtomicU64 = AtomicU64::new(0);
@@ -542,14 +542,7 @@ impl dyn PageBacking {
 /// A physical backing page may appear in several guest page tables. Execution
 /// pins and file-cache references do not constitute additional mappings.
 #[derive(Default)]
-pub struct MappedResidents(Catalog<Members>, Arc<crate::cgroup_memory::SharedCharge>);
-#[derive(Clone, Default)]
-enum Members {
-    #[default]
-    Empty,
-    One(alloc::sync::Weak<Charge>),
-    Several(Vec<alloc::sync::Weak<Charge>>),
-}
+pub struct MappedResidents(WeakSet<Charge>, Arc<crate::cgroup_memory::SharedCharge>);
 impl MappedResidents {
     pub fn with_kind(kind: crate::CgroupMemoryKind) -> Self {
         Self(
@@ -570,7 +563,7 @@ impl MappedResidents {
         let Some(charge) = Arc::get_mut(&mut self.1) else {
             return false;
         };
-        self.0 = Catalog::default();
+        self.0 = WeakSet::default();
         charge.reset();
         true
     }
@@ -605,13 +598,11 @@ impl MappedResidents {
         self.invalidate_members(true);
     }
     fn invalidate_members(&self, evicted: bool) {
-        let members: Vec<_> = self.0.inspect(|members| match members {
-            Members::Empty => Vec::new(),
-            Members::One(member) => member.upgrade().into_iter().collect(),
-            Members::Several(members) => members
+        let members: Vec<_> = self.0.inspect(|members| {
+            members
                 .iter()
                 .filter_map(alloc::sync::Weak::upgrade)
-                .collect(),
+                .collect()
         });
         for member in members {
             member.invalidate_cache(&self.1, evicted);
@@ -640,40 +631,17 @@ impl MappedResidents {
     }
     fn attach(&self, charge: &Arc<Charge>, private: bool, base: u64) {
         charge.attach_cache(self.1.clone(), private, base);
-        self.0.edit(|owners| {
-            let next = Arc::downgrade(charge);
-            match owners {
-                Members::Empty => *owners = Members::One(next),
-                // Permission changes, relocation and later promotion reuse
-                // the existing mapping ticket, not an extra resident alias.
-                Members::One(first) if first.ptr_eq(&next) => {}
-                Members::One(first) if first.strong_count() == 0 => *first = next,
-                Members::One(first) => *owners = Members::Several(vec![first.clone(), next]),
-                Members::Several(items) => {
-                    items.retain(|w| w.strong_count() != 0 && !w.ptr_eq(&next));
-                    items.push(next);
-                }
-            }
-        });
+        self.0.insert(charge);
     }
     fn detach(&self, charge: &Arc<Charge>) {
-        self.0.edit(|owners| match owners {
-            Members::One(w) if w.as_ptr() == Arc::as_ptr(charge) => *owners = Members::Empty,
-            Members::Several(items) => {
-                items.retain(|w| w.as_ptr() != Arc::as_ptr(charge) && w.strong_count() != 0);
-                if items.len() <= 1 {
-                    *owners = items.pop().map_or(Members::Empty, Members::One);
-                }
-            }
-            _ => {}
-        });
+        self.0.remove(charge);
     }
     pub(super) fn resident_count(&self) -> usize {
-        let resident = |w: &alloc::sync::Weak<Charge>| w.upgrade().is_some_and(|c| c.resident());
-        self.0.inspect(|members| match members {
-            Members::Empty => 0,
-            Members::One(w) => usize::from(resident(w)),
-            Members::Several(items) => items.iter().filter(|w| resident(w)).count(),
+        self.0.inspect(|members| {
+            members
+                .iter()
+                .filter(|w| w.upgrade().is_some_and(|c| c.resident()))
+                .count()
         })
     }
 }

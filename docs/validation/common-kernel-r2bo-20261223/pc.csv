@@ -1,0 +1,9 @@
+sample,stage,kernel,arena,memset,memcpy
+g618,anon-first,282,226,14,1
+g618,memfd-first,559,337,12,7
+g618,alias-first,128,40,0,3
+g623,anon-first,267,3,192,2
+g623,memfd-first,466,18,195,18
+g623,alias-first,125,7,2,21
+g617,blob_decode,923,446,17,12
+g626,blob_decode,832,24,196,37

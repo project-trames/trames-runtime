@@ -99,6 +99,24 @@ fn redistribute<T>(left: &mut Vec<T>, right: &mut Vec<T>) {
     }
 }
 impl<K: Copy + Ord, V: Clone> Node<K, V> {
+    fn insert_spare(&mut self, key: K, value: impl FnOnce() -> V) -> Option<()> {
+        match self {
+            Self::Leaf(items) => {
+                if items.len() == MAX || items.len() == items.capacity() {
+                    return None;
+                }
+                let at = items.binary_search_by_key(&key, |p| p.0).err()?;
+                items.insert(at, (key, value()));
+            }
+            Self::Branch(children) => {
+                let i = Self::child(children, key);
+                let child = Arc::get_mut(&mut children[i].1)?;
+                child.insert_spare(key, value)?;
+                children[i].0 = child.first();
+            }
+        }
+        Some(())
+    }
     fn insert(&mut self, key: K, value: V) -> (Option<V>, Option<Self>) {
         let sibling = match self {
             Self::Leaf(items) => {
@@ -161,6 +179,13 @@ impl<K: Copy + Ord, V: Clone> Node<K, V> {
     }
 }
 impl<K: Copy + Ord, V: Clone> Ordered<K, V> {
+    /// Insert only into existing, exclusively owned capacity. No path copy,
+    /// split, allocation or retirement. Build the value only on success.
+    pub fn insert_spare(&mut self, key: K, value: impl FnOnce() -> V) -> Option<()> {
+        Arc::get_mut(self.root.as_mut()?)?.insert_spare(key, value)?;
+        self.len += 1;
+        Some(())
+    }
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
         let Some(root) = &mut self.root else {
             self.root = Some(Arc::new(Node::Leaf(vec![(key, value)])));
@@ -433,6 +458,27 @@ mod tests {
                 height.unwrap() + 1
             }
         }
+    }
+    #[test]
+    fn spare_capacity_never_edits_a_shared_path_or_replaces_an_entry() {
+        let mut map = Index::<u64>::default();
+        assert_eq!(map.insert_spare(1, || panic!()), None);
+        for key in 1..=MAX as u64 {
+            map.insert(key, key);
+        }
+        assert_eq!(map.insert_spare(0, || panic!()), None);
+        map.insert(33, 33);
+        let old = map.clone();
+        assert_eq!(map.insert_spare(0, || panic!()), None);
+        map.insert(34, 34); // Only the first child remains shared.
+        assert_eq!(map.insert_spare(0, || panic!()), None);
+        assert_eq!(old.first_key_value(), Some((&1, &1)));
+        drop(old);
+        assert_eq!(map.insert_spare(0, || 7), Some(()));
+        assert_eq!(map.insert_spare(0, || panic!()), None);
+        assert_eq!(map.len(), 35);
+        assert_eq!(map.first_key_value(), Some((&0, &7)));
+        validate(map.root.as_deref().unwrap(), true);
     }
     #[test]
     fn ascending_edits_bound_each_nodes_allocation_even_with_retained_roots() {
