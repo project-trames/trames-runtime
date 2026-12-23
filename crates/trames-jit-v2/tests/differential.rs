@@ -1765,3 +1765,44 @@ fn consecutive_stack_pairs_and_loaded_base_aliases_preserve_full_state() {
         compare_with_data(&[0xa9400400, 0xf9400002, 0xd4000001], &state, 100, true);
     }
 }
+
+#[test]
+fn switching_address_spaces_rechecks_both_pages_of_the_same_entry() {
+    // Keep the old compiler's cross-page regression as a behavioral test.
+    // Both address spaces use the same PC, but only one is modified.
+    fn program(add: u32) -> Memory {
+        let mut m = Memory::default();
+        m.map(0x1000, 2 * PAGE_SIZE, Permissions::RW).unwrap();
+        m.write_array(0x1ffc, 0x91000400u32.to_le_bytes()).unwrap();
+        m.write_array(0x2000, add.to_le_bytes()).unwrap();
+        m.write_array(0x2004, 0xd4000001u32.to_le_bytes()).unwrap();
+        m.protect(0x1000, 2 * PAGE_SIZE, Permissions::RX).unwrap();
+        m
+    }
+    let mut a = program(0x91000800);
+    let mut b = program(0x91001000);
+    let mut engine = Engine::default();
+    engine.set_statistics(true);
+    let mut run = |memory: &mut Memory, expected| {
+        let mut cpu = Cpu::new(0x1ffc, 0x2ff0);
+        assert!(matches!(
+            cpu.run_cooperative(&mut engine, memory, 100),
+            SliceOutcome::Syscall { .. }
+        ));
+        assert_eq!(cpu.x(0), expected);
+    };
+    run(&mut a, 3);
+    run(&mut b, 5);
+    run(&mut a, 3);
+    for (pc, expected) in [(0x2000, 9), (0x1ffc, 16)] {
+        let page = pc & !(PAGE_SIZE - 1);
+        a.protect(page, PAGE_SIZE, Permissions::RW).unwrap();
+        a.write_array(pc, 0x91002000u32.to_le_bytes()).unwrap();
+        a.protect(page, PAGE_SIZE, Permissions::RX).unwrap();
+        run(&mut b, 5);
+        run(&mut a, expected);
+    }
+    if NATIVE_COMPILED {
+        assert!(engine.stats.native_entries > 0);
+    }
+}
