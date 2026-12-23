@@ -449,6 +449,32 @@ class Measurements(unittest.TestCase):
             with self.assertRaises(ValueError):
                 read_samples(path, lambda pc: 'fn', 2)
 
+    def test_batch_profile_uses_phase_relative_times_and_rejects_partial_work(self):
+        from session_scroll_profile import report
+        rows = [(i, 0, 'K', 'work', 'ff00', 0) for i in range(100, 150)]
+        page = dict(valid=True, hidden=False, origin=100, images_per_s={})
+        for i, name in enumerate(('direct', 'fetch_batch', 'blob_decode')):
+            page[name] = dict(start=10*i, completed=[[111-n, 1+n//14] for n in range(112)])
+        result = report(page, rows, 1, services=[(1180000, 1210000, 0, 0xfa, 2, 1)])
+        self.assertEqual(result['direct']['counts'], {'K': 8})
+        self.assertEqual(result['fetch_batch']['services']['union_ticks'], 0)
+        self.assertEqual(result['blob_decode']['services']['union_ticks'], 10000)
+        self.assertEqual(result['blob_decode']['first_ms'], 1)
+        self.assertEqual(result['blob_decode']['remaining_ms'], 7)
+        replay = dict(page)
+        for name in ('direct', 'fetch_batch', 'blob_decode'):
+            replay[name] = dict(page[name], start=page[name]['start'] + 30)
+        page['replays'] = [replay]
+        more = rows + [(i, 0, 'U', '', '0', 0) for i in range(150, 160)]
+        self.assertEqual(report(page, more, 1)['replay1_blob_decode']['counts'], {'U': 8})
+        replay['direct']['start'] = 27
+        with self.assertRaises(ValueError):
+            report(page, more, 1)
+        del page['replays']
+        page['blob_decode']['completed'].pop()
+        with self.assertRaises(ValueError):
+            report(page, rows, 1)
+
     def test_sample_clock_and_symbol_boundaries(self):
         result = dict(burst=dict(host_clock_us=[[20000, 10, 20020], [1, 10, 40000]],
                                 start=2, finish=8, requests=[['1.png', 5]]))

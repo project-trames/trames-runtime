@@ -101,7 +101,8 @@ def frame_timeline(events, origin, results, window_id, phases, pauses, image_wai
             if not submitted <= ready <= published <= picked <= queued:
                 raise ValueError("scene timestamps out of order")
             scenes.append((submitted, ready, published, picked, queued, ack, scene["gpu_submission"]))
-        rows.append((queued, apply, ack, delivered, timing["software"], event["window"]))
+        rows.append((queued, apply, ack, delivered, timing["software"],
+                     submitted if scene else None, event["window"]))
     if len({row[-1] for row in rows}) != 1:
         raise ValueError("expected a single active presenter window, specify --window")
 
@@ -150,6 +151,21 @@ def frame_timeline(events, origin, results, window_id, phases, pauses, image_wai
             result["presentation"].update(
                 ack_interval_p95_ns=gaps[math.ceil(.95 * len(gaps)) - 1],
                 ack_gaps_over_500ms=sum(g > 500_000_000 for g in gaps))
+        if len(rows) == len(scenes):
+            # Only complete inter-ack gaps. Clip the next acknowledged scene
+            # at the previous ack. Another submitted scene can overlap either
+            # boundary, so also report time outside *all* observed scenes.
+            ordered = sorted(active, key=lambda r: r[2])
+            spans = [(r[5], r[2]) for r in rows]
+            stalls = []
+            for previous, current in zip(ordered, ordered[1:]):
+                left, right = previous[2], current[2]
+                if right - left < 100_000_000:
+                    continue
+                stalls.append(dict(gap_ns=[left, right],
+                                   before_next_submit_ns=max(0, current[5] - left),
+                                   outside_scenes_ns=right - left - covered(spans, left, right)))
+            result["presentation"]["ack_gaps_at_least_100ms"] = stalls
         for i, label in enumerate(("queue_to_apply", "apply_to_ack", "ack_to_delivery")):
             times = sorted(r[i + 1] - r[i] for r in active)
             result["presentation"][label + "_p95_ns"] = times[math.ceil(.95 * len(times)) - 1]

@@ -126,7 +126,7 @@ def summarize(rows, cpus):
 
 
 def report(data, samples, cpus, pre_ms=0, services=None):
-    if not data['valid'] or data['hidden'] or len(data['passes']) != 2:
+    if not data['valid'] or data['hidden']:
         raise ValueError('incomplete or hidden workload')
     origin = data['origin']
     phases = {}
@@ -150,6 +150,29 @@ def report(data, samples, cpus, pre_ms=0, services=None):
         phases[key] = result
     if pre_ms:
         window('pre_origin', -pre_ms, 0)
+    if 'images_per_s' in data:
+        # Each phase is a separate replay. All completion stamps are relative
+        # to its own start. The first wave can dominate a local HTTP batch.
+        last = 0
+        for index, batch in enumerate([data, *data.get('replays', [])]):
+            if not batch['valid'] or batch['hidden'] or batch['origin'] != origin:
+                raise ValueError('invalid replay or different time origin')
+            for key in ('direct', 'fetch_batch', 'blob_decode'):
+                phase = batch[key]
+                start = phase['start']
+                done = phase['completed']
+                times = [t for _, t in done]
+                if (start < last or sorted(i for i, _ in done) != list(range(112))
+                        or times != sorted(times) or times[0] < 0 or not times[-1] > 0):
+                    raise ValueError(f'incomplete or unordered PNG batch {key}')
+                last = start + times[-1]
+                key = f'replay{index}_{key}' if index else key
+                window(key, start, last)
+                phases[key]['first_ms'] = times[0]
+                phases[key]['remaining_ms'] = times[-1] - times[0]
+        return phases
+    if len(data.get('passes', [])) != 2:
+        raise ValueError('expected a two-pass page or PNG batch')
     if data.get('decoded'):
         window('first_decode', 0, min(t for _, t in data['decoded']))
     window('before_scroll', 0, data['passes'][0]['start'])

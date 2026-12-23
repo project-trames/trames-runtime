@@ -6,6 +6,7 @@ Pass --wheel for an isolated WebDriver wheel action test without OS input.
 Pass --reverse to return from the bottom instead of jumping to the top.
 Pass --bilibili to measure the public homepage in a fresh Firefox profile.
 Pass --batch to load the fixed PNG set without scrolling or frame pacing.
+Pass --repeat-batch to repeat it twice with fresh URLs in the same session.
 Pass --observe-exit to retain a failed report and observe a late shutdown.
 Pass --viewport WIDTH HEIGHT DPR to match a reference run before navigation.
 The live run records counts and timings, never card titles or resource URLs.
@@ -183,8 +184,8 @@ async function decode(url) {
   await img.decode();
   if (img.naturalWidth !== 640 || img.naturalHeight !== 360) throw Error("PNG geometry");
 }
-async function run() {
-  const urls = Array.from({length:112}, (_, i) => "/" + i + ".png");
+async function batch(round) {
+  const urls = Array.from({length:112}, (_, i) => "/" + i + ".png" + (round ? "?"+round : ""));
   // First a fresh end-to-end batch. Then time fetching and decoding separately
   // on the same bytes. Blob URLs are unique and created outside the timer.
   const direct = await phase(urls, decode);
@@ -197,11 +198,22 @@ async function run() {
   const local = blobs.map(blob => URL.createObjectURL(blob));
   try {
     const blob_decode = await phase(local, decode);
-    document.body.dataset.result = JSON.stringify({origin:performance.timeOrigin, viewport,
-      hidden, direct, fetch_batch, blob_decode, sizes:blobs.map(blob => blob.size)});
+    return {origin:performance.timeOrigin, viewport, hidden, direct, fetch_batch,
+            blob_decode, sizes:blobs.map(blob => blob.size)};
   } finally {
     local.forEach(url => URL.revokeObjectURL(url));
   }
+}
+async function run() {
+  const first = await batch(0);
+  if (location.hash === "#repeat") {
+    first.replays = [];
+    for (const [round, delay] of [[1, 10000], [2, 2000]]) {
+      await new Promise(resolve => setTimeout(resolve, delay));
+      first.replays.push(await batch(round));
+    }
+  }
+  document.body.dataset.result = JSON.stringify(first);
 }
 run().catch(e=>document.body.dataset.result=JSON.stringify({error:String(e)}));
 </script>"""
@@ -287,7 +299,8 @@ def match_viewport(client, width, height, scale):
 
 
 def measure(directory, helpers, wheel=False, reverse=False, bilibili=False, batch=False,
-            observe_exit=False, viewport=None):
+            observe_exit=False, viewport=None, repeat_batch=False):
+    batch = batch or repeat_batch
     if sum((wheel, reverse, bilibili, batch)) > 1:
         raise ValueError("choose one of --wheel, --reverse, --bilibili and --batch")
     files = {} if wheel or bilibili else {f"/{i}.png": image(i) for i in range(112)}
@@ -298,10 +311,11 @@ def measure(directory, helpers, wheel=False, reverse=False, bilibili=False, batc
             pass
 
         def do_GET(self):
-            if self.path not in files:
+            path = self.path.partition("?")[0] if repeat_batch else self.path
+            if path not in files:
                 self.send_error(404)
                 return
-            body = files[self.path]
+            body = files[path]
             self.send_response(200)
             self.send_header("Content-Type", "text/html" if self.path == "/" else "image/png")
             self.send_header("Content-Length", str(len(body)))
@@ -355,7 +369,8 @@ def measure(directory, helpers, wheel=False, reverse=False, bilibili=False, batc
                     match_viewport(client, *viewport)
                     mark("viewport_ready")
                 url = "https://www.bilibili.com/" if bilibili else f"http://127.0.0.1:{server.server_port}/"
-                client.command("WebDriver:Navigate", {"url": url + ("#reverse" if reverse else "")})
+                fragment = "#reverse" if reverse else "#repeat" if repeat_batch else ""
+                client.command("WebDriver:Navigate", {"url": url + fragment})
                 mark("navigated")
                 def js(script):
                     data = client.command("WebDriver:ExecuteScript", {
@@ -405,8 +420,16 @@ def measure(directory, helpers, wheel=False, reverse=False, bilibili=False, batc
             if viewport and result["viewport"][:3] != list(viewport):
                 raise RuntimeError(f"viewport changed after navigation: {result['viewport']}")
             if batch:
-                result["images_per_s"] = batch_rates(result, [len(files[f"/{i}.png"]) for i in range(112)])
-                result["valid"] = not result["hidden"] and result["viewport"][-1] == "visible"
+                sizes = [len(files[f"/{i}.png"]) for i in range(112)]
+                replays = result.get("replays", [])
+                if len(replays) != (2 if repeat_batch else 0):
+                    raise ValueError("unexpected PNG replay count")
+                for item in [result, *replays]:
+                    item["images_per_s"] = batch_rates(item, sizes)
+                    item["valid"] = (not item["hidden"] and item["viewport"][-1] == "visible"
+                                     and item["viewport"] == result["viewport"]
+                                     and item["origin"] == result["origin"])
+                result["valid"] &= all(item["valid"] for item in replays)
                 return result
             if wheel:
                 result["actions_us"] = actions
@@ -432,7 +455,7 @@ def measure(directory, helpers, wheel=False, reverse=False, bilibili=False, batc
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
-    for option in ("wheel", "batch", "observe-exit", "reverse", "bilibili"):
+    for option in ("wheel", "batch", "repeat-batch", "observe-exit", "reverse", "bilibili"):
         parser.add_argument("--" + option, action="store_true")
     parser.add_argument("--viewport", nargs=3, metavar=("WIDTH", "HEIGHT", "DPR"))
     args = parser.parse_args()

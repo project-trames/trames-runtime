@@ -183,6 +183,7 @@ class ScrollTest(unittest.TestCase):
         self.assertEqual(result["page_origin_unix_ns"], 10_000_000_000)
         first = result["passes"][0]
         self.assertEqual(first["presentation"]["acks"], 3)
+        self.assertNotIn("ack_gaps_at_least_100ms", first["presentation"])
         self.assertNotIn("calls", first)
         self.assertNotIn("pause_union_ns", first)
         self.assertNotIn("outside_both_ns", first["presentation"]["gaps_over_500ms"][0])
@@ -190,6 +191,23 @@ class ScrollTest(unittest.TestCase):
             summarize(self.report, None, None, events[:-1])
         with self.assertRaises(ValueError):
             summarize(self.report, [], None, events)
+
+    def test_inter_ack_gap_accounts_for_overlapping_later_scene(self):
+        events = self.timed_frames()
+        for i, (event, submitted) in enumerate(zip(
+                events, (11_100_000, 11_101_000, 13_400_000, 13_000_000))):
+            event.update(revision=i, picked_us=event["queued_us"], scene=dict(
+                revision=i, submitted_us=submitted, ready_us=submitted,
+                published_us=submitted, gpu_submission=True))
+        def stalls():
+            first = summarize(self.report, None, None, events)["passes"][0]
+            return first["presentation"]["ack_gaps_at_least_100ms"]
+        self.assertEqual(stalls(), [dict(gap_ns=[1_152_000_000, 3_450_000_000],
+                                        before_next_submit_ns=2_248_000_000,
+                                        outside_scenes_ns=1_848_000_000)])
+        events[2]["scene"]["submitted_us"] = 11_000_000
+        self.assertEqual(stalls()[0]["before_next_submit_ns"], 0)
+        self.assertEqual(stalls()[0]["outside_scenes_ns"], 0)
 
     def test_clipped_concurrent_pauses_and_frame_intervals(self):
         events = self.timed_frames()
