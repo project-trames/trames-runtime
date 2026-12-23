@@ -407,7 +407,11 @@ impl User {
         }
         // End the guarded kernel scope before user entry. The ISA loop
         // receives only the mm and this task's fault policy.
-        let result = self.enter(&view.guest_fault(), engine, control);
+        let result = self.enter(
+            &view.guest_fault().with_dirty_tracking(arch::HARDWARE_DIRTY),
+            engine,
+            control,
+        );
         session::leave_exec_state();
         #[cfg(session_register_probe)]
         if matches!(

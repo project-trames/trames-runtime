@@ -120,7 +120,8 @@ static int ram_append(unsigned char *base, size_t at, size_t length) {
         if (VirtualAlloc(base + at, length, MEM_COMMIT, PAGE_READWRITE)) {
             success = SUCCEEDED(WHvMapGpaRange((WHV_PARTITION_HANDLE)ram_vm, base + at,
                 gpa, length, WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite | WHvMapGpaRangeFlagExecute));
-            if (!success) VirtualFree(base + at, length, MEM_DECOMMIT);
+            if (success) prepare_grant((WHV_PARTITION_HANDLE)ram_vm, at, at, at + length);
+            else VirtualFree(base + at, length, MEM_DECOMMIT);
         }
 #elif defined(__APPLE__)
         success = hv_vm_map(base + at, gpa, length,

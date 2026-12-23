@@ -560,7 +560,7 @@ impl Socket {
         Ok(())
     }
     fn bind_locked(&self, a: SocketAddr, explicit: bool) -> Result<()> {
-        self.fabric().tick();
+        self.fabric().advance(Some(self.network.0.key));
         if self.family == 10 && a.is_ipv4() {
             return Err(NetError(22));
         }
@@ -829,7 +829,7 @@ impl Socket {
         if self.kind != 1 {
             return Err(NetError(95));
         }
-        self.fabric().tick();
+        self.fabric().advance(Some(self.network.0.key));
         let reservation = self.network.reserve()?;
         let mut i = self.network.0.fabric.0.borrow_mut();
         let n = i.nodes.get_mut(&self.network.0.key).ok_or(NetError(100))?;
@@ -1055,7 +1055,7 @@ impl Socket {
             .is_none()
             .then(|| self.network.0.fabric.0.transaction());
         if binding.is_some() {
-            self.fabric().tick();
+            self.fabric().advance(Some(self.network.0.key));
         }
         let mut bound = self.state.borrow().bound.unwrap_or_else(|| self.wildcard());
         if bound.ip().is_unspecified() {
@@ -1104,6 +1104,7 @@ impl Socket {
                 return Err(NetError(99));
             }
         }
+        n.opening.try_reserve(1).map_err(|_| NetError(12))?;
         let mut s = state.new_tcp_socket(bound.ip(), self.mark.get());
         s.connect(n.iface.context(), endpoint(a), endpoint(bound))
             .map_err(|_| NetError(22))?;
@@ -1116,16 +1117,15 @@ impl Socket {
         state.peer = Some(a);
         state.connect_result_pending = true;
         state.connection = Connection::Connecting;
-        self.connecting
-            .store(true, core::sync::atomic::Ordering::Relaxed);
+        n.opening.push(Arc::downgrade(&self.meta));
         drop(state);
         drop(i);
         drop(binding);
-        self.fabric().tick();
+        self.fabric().advance(Some(self.network.0.key));
         Err(NetError(115))
     }
     pub fn connect_complete(&self) -> Result<bool> {
-        self.fabric().tick();
+        self.fabric().advance(Some(self.network.0.key));
         match self.state.borrow().connection {
             Connection::Connecting => Ok(false),
             Connection::Connected => Ok(true),
@@ -1195,8 +1195,7 @@ impl Socket {
                         n.sockets.remove(handle);
                     }
                     if state.connection == Connection::Connecting {
-                        self.connecting
-                            .store(false, core::sync::atomic::Ordering::Relaxed);
+                        n.opening.retain(|w| w.as_ptr() != Arc::as_ptr(&self.meta));
                         state.fail_connect(104, &mut n.tcp_binds);
                     } else {
                         state.connection = Connection::Idle;
@@ -1244,7 +1243,7 @@ impl Socket {
         }
         drop(state);
         drop(i);
-        self.fabric().tick();
+        self.fabric().advance(Some(self.network.0.key));
         if connected {
             Ok(())
         } else {
@@ -1299,7 +1298,7 @@ impl Socket {
             return Err(NetError(90));
         }
         if !matches!(self.kind, 1 | 2) {
-            self.fabric().tick();
+            self.fabric().advance(Some(self.network.0.key));
         }
         if self.kind == 3 {
             return self.send_icmp(bytes, destination);
@@ -1489,7 +1488,7 @@ impl Socket {
             if flags & !(crate::MSG_ERRQUEUE | MSG_DONTWAIT | MSG_TRUNC | MSG_PEEK) != 0 {
                 return Err(NetError(95));
             }
-            self.fabric().tick();
+            self.fabric().advance(Some(self.network.0.key));
             let mut result = self
                 .state
                 .borrow()
@@ -1509,7 +1508,7 @@ impl Socket {
             return Err(NetError(90));
         }
         if !matches!(self.kind, 1 | 2) {
-            self.fabric().tick();
+            self.fabric().advance(Some(self.network.0.key));
         }
         if self.kind == 3 {
             return self.recv_icmp(count, flags);
@@ -1847,7 +1846,7 @@ impl Socket {
         }
     }
     pub fn poll(&self, events: u16) -> Result<u16> {
-        self.fabric().tick();
+        self.fabric().advance(Some(self.network.0.key));
         let mut i = self.network.0.fabric.0.borrow_mut();
         let state = self.state.borrow();
         if self.kind == 1 && state.connection == Connection::Idle {
@@ -3041,7 +3040,7 @@ impl Socket {
         }
         drop(fabric);
         drop(state);
-        self.fabric().tick();
+        self.fabric().advance(Some(self.network.0.key));
         if let Some(errno) = self.state.borrow_mut().error.take() {
             Err(NetError(errno))
         } else {
@@ -3227,7 +3226,7 @@ impl Socket {
         }
         drop(i);
         drop(state);
-        self.fabric().tick();
+        self.fabric().advance(Some(self.network.0.key));
         if let Some(errno) = self.state.borrow_mut().error.take() {
             Err(NetError(errno))
         } else {

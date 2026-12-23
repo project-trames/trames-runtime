@@ -7,6 +7,7 @@ Pass --reverse to return from the bottom instead of jumping to the top.
 Pass --bilibili to measure the public homepage in a fresh Firefox profile.
 Pass --batch to load the fixed PNG set without scrolling or frame pacing.
 Pass --repeat-batch to repeat it twice with fresh URLs in the same session.
+Pass --request-sweep to follow the repeated PNG batches with constant-byte HTTP requests.
 Pass --observe-exit to retain a failed report and observe a late shutdown.
 Pass --viewport WIDTH HEIGHT DPR to match a reference run before navigation.
 The live run records counts and timings, never card titles or resource URLs.
@@ -206,11 +207,34 @@ async function batch(round) {
 }
 async function run() {
   const first = await batch(0);
-  if (location.hash === "#repeat") {
+  if (location.hash === "#repeat" || location.hash === "#sweep") {
     first.replays = [];
     for (const [round, delay] of [[1, 10000], [2, 2000]]) {
       await new Promise(resolve => setTimeout(resolve, delay));
       first.replays.push(await batch(round));
+    }
+  }
+  if (location.hash === "#sweep") {
+    // Same compressed bytes, no image decoding. Record actual connection
+    // counts at the server rather than inferring reuse from HTTP version.
+    first.fan = [];
+    const total = first.sizes.reduce((a, b) => a + b, 0);
+    for (const kind of ["close", "keep"]) {
+      for (const n of [1, 7, 28, 112, 112, 28, 7, 1]) {
+        await new Promise(resolve => setTimeout(resolve, 300));
+        const seq = first.fan.length;
+        const start = performance.now();
+        const pieces = await Promise.all(Array.from({length:n}, async (_, i) => {
+          const r = await fetch("/fan/" + n + "/" + i + "?" + kind + "-" + seq,
+                                {cache:"no-store"});
+          if (!r.ok) throw Error("request sweep failed");
+          return await r.blob();
+        }));
+        const dt = performance.now() - start;
+        const bytes = pieces.reduce((a, b) => a + b.size, 0);
+        if (bytes !== total) throw Error("wrong response length");
+        first.fan.push({kind, n, dt, bytes});
+      }
     }
   }
   document.body.dataset.result = JSON.stringify(first);
@@ -299,12 +323,21 @@ def match_viewport(client, width, height, scale):
 
 
 def measure(directory, helpers, wheel=False, reverse=False, bilibili=False, batch=False,
-            observe_exit=False, viewport=None, repeat_batch=False):
+            observe_exit=False, viewport=None, repeat_batch=False, request_sweep=False):
+    repeat_batch = repeat_batch or request_sweep
     batch = batch or repeat_batch
     if sum((wheel, reverse, bilibili, batch)) > 1:
         raise ValueError("choose one of --wheel, --reverse, --bilibili and --batch")
     files = {} if wheel or bilibili else {f"/{i}.png": image(i) for i in range(112)}
     files["/"] = PNG_BATCH if batch else WHEEL_PAGE if wheel else PAGE
+
+    connections = []
+    if request_sweep:
+        stream = b"".join(files[f"/{i}.png"] for i in range(112))
+        for n in (1, 7, 28, 112):
+            for i in range(n):
+                start = len(stream) * i // n
+                files[f"/fan/{n}/{i}"] = stream[start:len(stream) * (i + 1) // n]
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -315,6 +348,16 @@ def measure(directory, helpers, wheel=False, reverse=False, bilibili=False, batc
             if path not in files:
                 self.send_error(404)
                 return
+            if request_sweep and path.startswith("/fan/"):
+                kind, _, seq = self.path.partition("?")[2].partition("-")
+                if kind not in ("close", "keep") or not seq.isdecimal():
+                    self.send_error(400)
+                    return
+                self.close_connection = kind == "close"
+                if kind == "keep":
+                    self.protocol_version = "HTTP/1.1"
+                connections.append((int(seq), not hasattr(self, "started_sweep")))
+                self.started_sweep = True
             body = files[path]
             self.send_response(200)
             self.send_header("Content-Type", "text/html" if self.path == "/" else "image/png")
@@ -370,6 +413,8 @@ def measure(directory, helpers, wheel=False, reverse=False, bilibili=False, batc
                     mark("viewport_ready")
                 url = "https://www.bilibili.com/" if bilibili else f"http://127.0.0.1:{server.server_port}/"
                 fragment = "#reverse" if reverse else "#repeat" if repeat_batch else ""
+                if request_sweep:
+                    fragment = "#sweep"
                 client.command("WebDriver:Navigate", {"url": url + fragment})
                 mark("navigated")
                 def js(script):
@@ -420,6 +465,16 @@ def measure(directory, helpers, wheel=False, reverse=False, bilibili=False, batc
             if viewport and result["viewport"][:3] != list(viewport):
                 raise RuntimeError(f"viewport changed after navigation: {result['viewport']}")
             if batch:
+                if request_sweep:
+                    expected = [(kind, n) for kind in ("close", "keep")
+                                for n in (1, 7, 28, 112, 112, 28, 7, 1)]
+                    if [(e["kind"], e["n"]) for e in result["fan"]] != expected:
+                        raise ValueError("incomplete HTTP request sweep")
+                    for i, entry in enumerate(result["fan"]):
+                        requests = [first for seq, first in connections if seq == i]
+                        if len(requests) != entry["n"] or entry["bytes"] != len(stream):
+                            raise ValueError("incorrect HTTP request count or size")
+                        entry["new_connections"] = sum(requests)
                 sizes = [len(files[f"/{i}.png"]) for i in range(112)]
                 replays = result.get("replays", [])
                 if len(replays) != (2 if repeat_batch else 0):
@@ -455,7 +510,7 @@ def measure(directory, helpers, wheel=False, reverse=False, bilibili=False, batc
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
-    for option in ("wheel", "batch", "repeat-batch", "observe-exit", "reverse", "bilibili"):
+    for option in ("wheel", "batch", "repeat-batch", "request-sweep", "observe-exit", "reverse", "bilibili"):
         parser.add_argument("--" + option, action="store_true")
     parser.add_argument("--viewport", nargs=3, metavar=("WIDTH", "HEIGHT", "DPR"))
     args = parser.parse_args()

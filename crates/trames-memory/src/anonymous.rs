@@ -545,6 +545,54 @@ impl Physical {
         })
     }
 
+    // Only a backend that harvests dirty leaves can avoid a future
+    // write trap. Failure to reserve the writer must never fail a read.
+    pub(super) fn track_read(&mut self, mm: &Mm) {
+        let PhysicalOwner::Mapped(page, policy @ FileAccess::Denied, writer) = &mut self.owner
+        else {
+            return;
+        };
+        let Some(backing) = &page.backing else { return };
+        if !self.permissions.write
+            || self.permissions.execute
+            || !backing.shared
+            || !backing.object.shared_dirty_tracking()
+            || backing.object.write_fault(self.base).is_some()
+            || self.bytes.observed_code()
+            || self.bytes.has_external_revision()
+            || mm.userfault_range(self.base, self.base + PAGE_SIZE)
+        {
+            return;
+        }
+        if let Ok(Some(link)) = backing.writer(mm, &self.bytes, true) {
+            *writer = Some(link);
+            *policy = FileAccess::Shared;
+        }
+    }
+
+    // A neighboring VMA alias may be cold even when the inode is hot.
+    // Never call next_page/load here. Take the same layout lease as the
+    // demand path before using the provider or registering a new charge.
+    pub(super) fn file_neighbor(mm: &Mm, base: u64, range: &Range) -> Option<Self> {
+        let template = &range.template;
+        let backing = template.page.backing.as_ref()?;
+        let offset = backing.file_offset(base)?;
+        let alias = backing.object.resident_alias(offset)?;
+        let layout = backing.object.layout()?;
+        let (_, events) = backing.object.mapping_events()?;
+        mm.file_mappings
+            .admit(mm, &layout, events, base, Some(offset), false)
+            .ok()?;
+        let (_, page) = template
+            .store
+            .file_owner_with(base, &template.page, Some(alias))
+            .ok()?;
+        let provider = &page.backing.as_ref()?.object;
+        provider.check(base).ok()?;
+        let bytes = provider.shared_page()?;
+        Self::file_page(mm, base, range, page, bytes, Some(Access::Read)).ok()
+    }
+
     pub(super) fn file_resident(mm: &Mm, base: u64, range: &Range) -> Option<Self> {
         let resident = range.template.store.lookup(base)?;
         let page = resident.descriptor()?;
@@ -912,6 +960,14 @@ impl Store {
         base: u64,
         template: &Page,
     ) -> Result<(Arc<Resident>, Arc<Page>), MemoryError> {
+        self.file_owner_with(base, template, None)
+    }
+    fn file_owner_with(
+        &self,
+        base: u64,
+        template: &Page,
+        alias: Option<Arc<dyn PageBacking>>,
+    ) -> Result<(Arc<Resident>, Arc<Page>), MemoryError> {
         loop {
             let before = self.lookup(base);
             let old = before.as_ref().and_then(|r| r.descriptor());
@@ -927,7 +983,12 @@ impl Store {
                 actor.admit_provider()?;
             }
             let mut page = template.clone();
-            page.backing.as_mut().unwrap().try_resolve(base)?;
+            let backing = page.backing.as_mut().unwrap();
+            if let Some(alias) = &alias {
+                backing.bind_resident(base, alias.clone());
+            } else {
+                backing.try_resolve(base)?;
+            }
             page.charge = if let Some(old) = old.as_ref().filter(|p| p.mapping == template.mapping)
             {
                 old.access_charge().into_owned()

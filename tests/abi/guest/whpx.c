@@ -15,27 +15,6 @@
 } } while (0)
 
 #include "extent.h"
-#include "session.h"
-#ifdef SESSION_STREAM
-#include "session_stream.h"
-#endif
-#ifdef SESSION_SAMPLE
-#include "session_sample.h"
-#endif
-
-struct processor {
-    WHV_PARTITION_HANDLE vm;
-    UINT32 index;
-    WHV_RUN_VP_EXIT_CONTEXT stop;
-    HRESULT hr;
-    unsigned entries;
-    int pause;
-    struct provider *provider;
-#ifdef SESSION_SAMPLE
-    struct sample_buffer samples;
-#endif
-};
-
 typedef HRESULT (WINAPI *whv_advise_gpa_range_fn)(
     WHV_PARTITION_HANDLE, const WHV_MEMORY_RANGE_ENTRY *, UINT32,
     WHV_ADVISE_GPA_RANGE_CODE, const VOID *, UINT32);
@@ -54,6 +33,59 @@ static void prefault_whpx_range(WHV_PARTITION_HANDLE vm, UINT64 gpa, UINT64 len)
     pop.AccessType = WHvMemoryAccessWrite;
     (void)advise(vm, &range, 1, WHvAdviseGpaRangeCodePopulate, &pop, sizeof(pop));
 }
+
+// Offsets in a grant are dense. Never issue advice into the device hole.
+static void prepare_interval(WHV_PARTITION_HANDLE vm, UINT64 start, UINT64 end);
+static void prepare_grant(WHV_PARTITION_HANDLE vm, UINT64 start, UINT64 loaded, UINT64 end);
+
+#include "session.h"
+#ifdef SESSION_STREAM
+#include "session_stream.h"
+#endif
+#ifdef SESSION_SAMPLE
+#include "session_sample.h"
+#endif
+
+static void prepare_interval(WHV_PARTITION_HANDLE vm, UINT64 start, UINT64 end) {
+    if (start < LOW_RAM && start < end) {
+        UINT64 stop = end < LOW_RAM ? end : LOW_RAM;
+        prefault_whpx_range(vm, start, stop - start);
+        start = stop;
+    }
+    if (start < end) prefault_whpx_range(vm, HIGH_IPA + (start - LOW_RAM), end - start);
+}
+
+// The arena grows slabs and large objects from the low end, frames from
+// the high end. Prepare both fronts once per physical donation. Never
+// populate the untouched middle just because address space is reserved.
+// Advice is optional and does not change the grant or zeroing contract.
+static void prepare_grant(WHV_PARTITION_HANDLE vm, UINT64 start, UINT64 loaded, UINT64 end) {
+    MEMORYSTATUSEX stats = {0};
+    stats.dwLength = sizeof stats;
+    UINT64 budget = 0;
+    if (GlobalMemoryStatusEx(&stats)) {
+        budget = stats.ullAvailPhys / 16;
+        if (budget > (end - loaded) / 3) budget = (end - loaded) / 3;
+    }
+    const UINT64 block = 2ULL << 20;
+    UINT64 low = (budget / 3) & ~(block - 1);
+    UINT64 high = (budget - low) & ~(block - 1);
+    prepare_interval(vm, start, loaded + low);
+    prepare_interval(vm, end - high, end);
+}
+
+struct processor {
+    WHV_PARTITION_HANDLE vm;
+    UINT32 index;
+    WHV_RUN_VP_EXIT_CONTEXT stop;
+    HRESULT hr;
+    unsigned entries;
+    int pause;
+    struct provider *provider;
+#ifdef SESSION_SAMPLE
+    struct sample_buffer samples;
+#endif
+};
 
 static int create_cpu(WHV_PARTITION_HANDLE vm, UINT32 index, int avx) {
     CHECK(WHvCreateVirtualProcessor(vm, index, 0));
@@ -349,9 +381,7 @@ int main(int argc, char **argv) {
     if (session) {
         UINT64 loaded = ((const uint64_t *)((const unsigned char *)ram + 0x100000))[5];
         if (loaded > size) loaded = size;
-        UINT64 low_end = loaded < initial ? loaded : initial;
-        if (low_end) prefault_whpx_range(vm, 0, low_end);
-        if (loaded > initial) prefault_whpx_range(vm, HIGH_IPA, loaded - initial);
+        prepare_grant(vm, 0, loaded, size);
     }
     struct processor *cpus = calloc(count, sizeof *cpus);
     HANDLE *peers = calloc(count, sizeof *peers);

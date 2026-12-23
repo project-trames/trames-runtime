@@ -27,6 +27,7 @@ pub struct HardwareFault<'a> {
     pub(super) mm: &'a Mm,
     pub(super) stack_limits: Option<&'a Arc<regions::MemoryPolicy>>,
     pub(super) actors: HardwareActors,
+    pub(super) dirty_tracking: bool,
 }
 impl<'a> HardwareFault<'a> {
     /// An unverified actor can fault normally but cannot claim sole custody.
@@ -35,7 +36,13 @@ impl<'a> HardwareFault<'a> {
             mm,
             stack_limits,
             actors: HardwareActors::Unverified,
+            dirty_tracking: false,
         }
+    }
+    /// The installing backend harvests dirty bits before removing PTEs.
+    pub fn with_dirty_tracking(mut self, enabled: bool) -> Self {
+        self.dirty_tracking = enabled;
+        self
     }
     pub fn mm(&self) -> &'a Mm {
         self.mm
@@ -405,10 +412,21 @@ impl crate::anonymous::Physical {
         owner: Arc<dyn HardwareStorage>,
         access: Access,
     ) -> Result<HardwareAdmission, MemoryError> {
-        let writable = self.writable() && (access == Access::Write || self.provider().is_none());
+        // Only the direct, dirty-tracked path may grant shared writes
+        // on read. An exact observer racing registration keeps its trap.
+        let tracked_read = access == Access::Read && self.direct_write().is_some();
+        let writable = self.writable()
+            && (access == Access::Write || self.provider().is_none() || tracked_read);
         let info = self.describe(writable);
         let write = if writable {
             let token = self.token(mm)?;
+            if tracked_read && !token.tracks_dirty() {
+                return Ok(HardwareAdmission {
+                    owner,
+                    info: self.describe(false),
+                    write: None,
+                });
+            }
             // A sparse versioned file lease has no slot to arm. Only a
             // successful installation can issue stores. The backend retains
             // its grant until dirty harvest or live withdrawal. An untracked
@@ -596,7 +614,7 @@ impl RootRead<'_> {
     ) -> Result<HardwareAdmission, MemoryError> {
         use crate::anonymous::PhysicalSource;
         Memory::end(address, 1)?;
-        let page = match self.reached(task, address, access)? {
+        let mut page = match self.reached(task, address, access)? {
             PhysicalSource::Ready(page) => page,
             PhysicalSource::Immutable(frozen) if access == Access::Write => {
                 frozen.private(self.mm(), address, |bytes| {
@@ -614,6 +632,9 @@ impl RootRead<'_> {
                 frozen.resident(winner)
             }
         };
+        if task.dirty_tracking && access == Access::Read {
+            page.track_read(self.mm());
+        }
         // SAFETY: this read and the caller cover both the actual fault
         // and installation; no borrowed page escapes into a wait.
         unsafe {
@@ -1140,6 +1161,75 @@ impl Memory {
 }
 
 impl RootRead<'_> {
+    /// Resolve the prefix following a demand fault. Shared mappings can
+    /// reuse pages resident through another alias, with independent RSS
+    /// and revocation. A miss or pressure ends speculation, never the fault.
+    ///
+    /// # Safety
+    /// Keep this reader and the same dirty-bit contract through installation.
+    pub unsafe fn resolve_neighbors(
+        &self,
+        task: &HardwareFault<'_>,
+        fault: u64,
+        access: Access,
+        output: &mut [Option<(u64, HardwareAdmission)>],
+    ) -> usize {
+        let base = fault & !(PAGE_SIZE - 1);
+        let Some(start) = base.checked_add(PAGE_SIZE) else {
+            return 0;
+        };
+        let Some(index) = self.mm().mappings.load() else {
+            return 0;
+        };
+        if let Some(range) = index
+            .lookup(base)
+            .filter(|r| r.template.page.backing.is_some())
+        {
+            let page = &range.template.page;
+            if !index.hardware
+                || !core::ptr::eq(task.mm, self.mm())
+                || !page.permissions.read
+                || page.permissions.execute
+                || !page.backing.as_ref().is_some_and(|b| b.shared)
+                || index.pages.contains_key(&base)
+            {
+                return 0;
+            }
+            let mut count = 0;
+            for out in output {
+                let next = start + count as u64 * PAGE_SIZE;
+                if next >= range.end
+                    || index.pages.contains_key(&next)
+                    || self.mm().userfault_range(next, next + PAGE_SIZE)
+                {
+                    break;
+                }
+                let Some(mut source) =
+                    crate::anonymous::Physical::file_neighbor(self.mm(), next, &range)
+                else {
+                    break;
+                };
+                let Some(storage) = source.bytes.existing_live_hardware() else {
+                    break;
+                };
+                if source.charge().ensure().is_err() {
+                    break;
+                }
+                if task.dirty_tracking {
+                    source.track_read(self.mm());
+                }
+                let Ok(grant) = source.admit(self.mm(), storage, Access::Read) else {
+                    break;
+                };
+                *out = Some((next, grant));
+                count += 1;
+            }
+            return count;
+        }
+        // SAFETY: same reader, storage pins and installation interval.
+        unsafe { self.resolve_resident_prefix(start, access, output) }
+    }
+
     /// Pin the already exported prefix of a hardware fault-around window.
     /// One original mapping loan excludes edits for this entire walk.
     /// Each anonymous run ends at its VMA boundary or an explicit slot.

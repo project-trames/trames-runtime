@@ -192,6 +192,10 @@ struct Node {
     filter_rx: Port,
     gateway_rx: Port,
     registry: Vec<Weak<SocketMeta>>,
+    // The fabric owns transitions into and out of Connecting. Idle sockets
+    // and accepted streams never participate in handshake completion.
+    opening: Vec<Weak<SocketMeta>>,
+    raw: Vec<Weak<SocketMeta>>,
     icmp_identifiers: BTreeMap<u16, Vec<Weak<SocketMeta>>>,
     detached: Vec<DetachedTcp>,
     links: [LinkStats; 2],
@@ -395,7 +399,6 @@ pub(super) struct SocketMeta {
     mark: Cell<u32>,
     uid: Cell<u32>,
     route_device: Cell<u32>,
-    connecting: core::sync::atomic::AtomicBool,
 }
 impl SocketMeta {
     fn raw_transport(&self) -> bool {
@@ -703,6 +706,8 @@ fn make_node(id: u8, now: smoltcp::time::Instant) -> Result<Box<Node>> {
         filter_rx: Port::default(),
         gateway_rx: Port::default(),
         registry: Vec::new(),
+        opening: Vec::new(),
+        raw: Vec::new(),
         icmp_identifiers: BTreeMap::new(),
         detached: Vec::new(),
         links: [LinkStats::default(); 2],
@@ -1042,6 +1047,9 @@ impl Fabric {
         Ok(stack)
     }
     pub(super) fn tick(&self) {
+        self.advance(None);
+    }
+    fn advance(&self, changed: Option<u64>) {
         let mut inner = self.0.borrow_mut();
         #[cfg(not(target_os = "none"))]
         if let Some(wire) = &inner.external {
@@ -1050,8 +1058,14 @@ impl Fabric {
         // Control operations mutate socket sets/topology through this entry.
         // Data operations mark only their original node; never poll all nodes
         // just because another application tried to read an empty queue.
-        for n in inner.nodes.values_mut() {
-            n.dirty = true;
+        if let Some(key) = changed {
+            if let Some(n) = inner.nodes.get_mut(&key) {
+                n.dirty = true;
+            }
+        } else {
+            for n in inner.nodes.values_mut() {
+                n.dirty = true;
+            }
         }
         inner.tick();
     }
@@ -1152,7 +1166,6 @@ impl Inner {
             if node.configure_dynamic().is_err() {
                 node.dirty = true;
             }
-            node.registry.retain(|s| s.strong_count() != 0);
         }
         self.gateway.sample_native();
         self.receive_external();
@@ -1592,49 +1605,43 @@ impl Inner {
             }
         }
         for node in self.nodes.values_mut() {
-            for weak in &node.registry {
-                if let Some(socket) = weak.upgrade() {
-                    if !socket
-                        .connecting
-                        .load(core::sync::atomic::Ordering::Relaxed)
-                    {
-                        continue;
-                    }
-                    let mut state = socket.state.borrow_mut();
-                    if state.connection == Connection::Connecting {
-                        if let Some(&h) = state.handles.first() {
-                            match node.sockets.get::<tcp::Socket>(h).state() {
-                                tcp::State::Established | tcp::State::CloseWait => {
-                                    state.connection = Connection::Connected
-                                }
-                                tcp::State::Closed => {
-                                    let e = state
-                                        .error
-                                        .or_else(|| {
-                                            node.sockets
-                                                .get_mut::<tcp::Socket>(h)
-                                                .take_failure()
-                                                .map(tcp_errno)
-                                        })
-                                        .unwrap_or(110);
-                                    state.fail_connect(e, &mut node.tcp_binds);
-                                    state.handles.clear();
-                                    node.sockets.remove(h);
-                                }
-                                _ => {}
+            node.opening.retain(|weak| {
+                let Some(socket) = weak.upgrade() else {
+                    return false;
+                };
+                let mut state = socket.state.borrow_mut();
+                if state.connection == Connection::Connecting {
+                    if let Some(&h) = state.handles.first() {
+                        match node.sockets.get::<tcp::Socket>(h).state() {
+                            tcp::State::Established | tcp::State::CloseWait => {
+                                state.connection = Connection::Connected
                             }
-                        }
-                    }
-                    if state.connection != Connection::Connecting {
-                        socket
-                            .connecting
-                            .store(false, core::sync::atomic::Ordering::Relaxed);
-                        if let Some(source) = state.open_ready.take() {
-                            self.notifications.push(source);
+                            tcp::State::Closed => {
+                                let e = state
+                                    .error
+                                    .or_else(|| {
+                                        node.sockets
+                                            .get_mut::<tcp::Socket>(h)
+                                            .take_failure()
+                                            .map(tcp_errno)
+                                    })
+                                    .unwrap_or(110);
+                                state.fail_connect(e, &mut node.tcp_binds);
+                                state.handles.clear();
+                                node.sockets.remove(h);
+                            }
+                            _ => {}
                         }
                     }
                 }
-            }
+                if state.connection != Connection::Connecting {
+                    if let Some(source) = state.open_ready.take() {
+                        self.notifications.push(source);
+                    }
+                    return false;
+                }
+                true
+            });
         }
         if dns_waiting != self.gateway.dns_active() {
             self.revision.set(self.revision.get().wrapping_add(1));
@@ -1655,7 +1662,7 @@ impl Node {
             s.kind == 4 && s.protocol == protocol && (s.family == 2) == dest.is_ipv4()
         };
         if !self
-            .registry
+            .raw
             .iter()
             .filter_map(Weak::upgrade)
             .any(|s| matches(&s))
@@ -1680,7 +1687,7 @@ impl Node {
         drop(graph);
         let mut delivered = false;
         for socket in self
-            .registry
+            .raw
             .iter()
             .filter_map(Weak::upgrade)
             .filter(|s| matches(s))
@@ -2206,12 +2213,14 @@ impl Network {
                 mark: Cell::new(0),
                 uid: Cell::new(0),
                 route_device: Cell::new(0),
-                connecting: core::sync::atomic::AtomicBool::new(false),
             }),
             _reservation: reservation,
         });
         if let Some(n) = self.0.fabric.0.borrow_mut().nodes.get_mut(&self.0.key) {
             n.registry.push(Arc::downgrade(&s.meta));
+            if kind == 4 {
+                n.raw.push(Arc::downgrade(&s.meta));
+            }
         }
         s
     }
@@ -2224,6 +2233,15 @@ impl Drop for Socket {
         if let Some(n) = i.nodes.get_mut(&self.network.0.key) {
             n.dirty = true;
             let mut state = self.state.borrow_mut();
+            // Unlink at final close, even if an observer still owns metadata.
+            let other = |weak: &Weak<SocketMeta>| weak.as_ptr() != Arc::as_ptr(&self.meta);
+            n.registry.retain(other);
+            if self.kind == 4 {
+                n.raw.retain(other);
+            }
+            if state.connection == Connection::Connecting {
+                n.opening.retain(other);
+            }
             state.release_tcp_bind(&mut n.tcp_binds);
             if self.kind == 3 {
                 if let Some(bound) = state.bound {
@@ -3012,6 +3030,34 @@ mod shared_lifetime_tests {
     }
 
     #[test]
+    fn pending_open_is_removed_on_close_without_polling_idle_nodes() {
+        let fabric = Fabric::new().unwrap();
+        let net = fabric.environment(2, NetworkMode::Full).unwrap();
+        let other = fabric.environment(3, NetworkMode::Full).unwrap();
+        let idle = || fabric.0.borrow().nodes[&other.0.key].polls;
+        let counts = || {
+            let f = fabric.0.borrow();
+            let node = &f.nodes[&net.0.key];
+            (node.registry.len(), node.opening.len(), node.raw.len())
+        };
+        fabric.set_link_faults(1, 0);
+        fabric.tick();
+        let client = net.socket(2, 1, 0).unwrap();
+        let observer = client.meta.clone();
+        let start = idle();
+        assert_eq!(
+            client.connect("127.0.0.1:34038".parse().unwrap()),
+            Err(NetError(115))
+        );
+        assert_eq!(counts(), (1, 1, 0));
+        assert_eq!(idle(), start);
+        drop(client);
+        assert_eq!(counts(), (0, 0, 0));
+        drop(observer);
+        fabric.tick();
+        assert_eq!(counts(), (0, 0, 0));
+    }
+    #[test]
     fn active_open_notifies_on_establishment_refusal_and_shutdown() {
         let fabric = Fabric::new().unwrap();
         let net = fabric.environment(2, NetworkMode::Full).unwrap();
@@ -3029,6 +3075,7 @@ mod shared_lifetime_tests {
             fabric.set_link_faults(1, 0);
             assert_eq!(client.connect(peer), Err(NetError(115)));
             assert_eq!(client.connect_complete(), Ok(false));
+            assert_eq!(fabric.0.borrow().nodes[&net.0.key].opening.len(), 1);
             let (_target, signal) = tcp_io_waiter();
             let _subscription = client.subscribe_tcp_ready(&signal).unwrap();
             assert!(!signal.ready());
@@ -3041,6 +3088,7 @@ mod shared_lifetime_tests {
                 fabric.tick();
             }
             assert!(signal.ready());
+            assert!(fabric.0.borrow().nodes[&net.0.key].opening.is_empty());
             assert_eq!(client.resume_connect(), result);
             assert!(client.state.borrow().open_ready.is_none());
         }

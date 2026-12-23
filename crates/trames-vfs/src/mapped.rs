@@ -25,6 +25,9 @@ pub(super) struct FilePage {
     // A pin keeps the selected version alive through byte access. Only
     // first faults and pressure reclaim compete for load_admission.
     bytes: Slot<Arc<PageStorage>>,
+    // Shared offsets have one publication target across VMAs. A weak link
+    // keeps the inode cache evictable and never retains an open description.
+    publication: trames_shared::state::WeakTarget<CachedPage>,
     load_admission: Exclusive,
     flush_admission: Exclusive,
     writeback: Slot<alloc::sync::Weak<sync::Ticket>>,
@@ -149,6 +152,7 @@ impl FilePage {
             owners,
             identity: trames_memory::new_backing_identity(),
             bytes: Slot::new(bytes),
+            publication: Default::default(),
             load_admission: Default::default(),
             flush_admission: Default::default(),
             writeback: Slot::default(),
@@ -1247,6 +1251,35 @@ impl trames_memory::FilePublication for CachedPage {
     }
 }
 impl CachedPage {
+    fn pin(node: NodeRef, page: Arc<FilePage>, state: Arc<MappingState>, offset: u64) -> Arc<Self> {
+        // Regular files retain per-mapping final writeback. A shared
+        // allocation is the file itself and needs no copy on alias close.
+        let shared = matches!(
+            page.shared_reload.as_deref(),
+            Some(PageStorage::DeferredShared { .. })
+        );
+        if let Some(existing) = page.publication.upgrade() {
+            return existing;
+        }
+        // Allocate and release competing candidates outside the short gate.
+        let candidate = Arc::new(Self {
+            node,
+            page,
+            state,
+            offset,
+        });
+        if shared {
+            let owner = &candidate.page.publication;
+            while !owner.bind_if_expired(&candidate) {
+                if let Some(existing) = owner.upgrade() {
+                    return existing;
+                }
+                // The last mapping closed between bind and upgrade.
+            }
+        }
+        candidate
+    }
+
     fn with_bytes<T>(
         &self,
         f: impl FnOnce(&PageStorage) -> T,
@@ -1350,12 +1383,7 @@ impl FileMapping {
         Ok(Arc::new(Self {
             open,
             mount,
-            cached: Arc::new(CachedPage {
-                node,
-                page,
-                state,
-                offset,
-            }),
+            cached: CachedPage::pin(node, page, state, offset),
             writable,
             writer,
             executable,
@@ -1630,6 +1658,37 @@ impl PageBacking for FileMapping {
     fn linear_mapping(&self) -> bool {
         true
     }
+    fn shared_dirty_tracking(&self) -> bool {
+        self.writable && self.state.stable && self.page.resident().is_some_and(|s| s.is_shared())
+    }
+    fn resident_alias(&self, offset: u64) -> Option<Arc<dyn PageBacking>> {
+        if !self.state.stable || offset >= self.state.len() {
+            return None;
+        }
+        let page = {
+            let node = self.node.borrow();
+            let Content::File(FileData::Mapped(data)) = &node.content else {
+                return None;
+            };
+            if !Arc::ptr_eq(&data.state, &self.state) {
+                return None;
+            }
+            let pages = data.pages.borrow();
+            pages.get(&offset)?.upgrade()?
+        };
+        let cached = page.publication.upgrade()?;
+        if !page.resident()?.is_shared() {
+            return None;
+        }
+        Some(Arc::new(Self {
+            cached,
+            open: self.open.clone(),
+            mount: self.mount.clone(),
+            writable: self.writable,
+            writer: self.writer.clone(),
+            executable: self.executable,
+        }))
+    }
     fn next_page(&self, pages: u64) -> core::result::Result<Arc<dyn PageBacking>, MemoryError> {
         let offset = self
             .offset
@@ -1656,6 +1715,11 @@ impl PageBacking for FileMapping {
 }
 impl Drop for CachedPage {
     fn drop(&mut self) {
+        // A racing first alias retained the publication target. The
+        // losing candidate has no final writeback or removal to perform.
+        if self.page.publication.upgrade().is_some() {
+            return;
+        }
         // Closing the descriptor/unlinking the path never invalidates this inode.
         if let Content::File(FileData::Mapped(data)) = &self.node.borrow().content {
             let _ = data.flush(self.offset, &self.page);
@@ -3257,6 +3321,40 @@ mod tests {
         m.unmap(0x1000, PAGE_SIZE * 2).unwrap();
         m.unmap(0x4000, PAGE_SIZE).unwrap();
         assert_eq!(v.allocated_bytes(), 0);
+    }
+    #[test]
+    fn memfd_aliases_share_resident_contents_without_materializing_holes() {
+        let mut v = Vfs::default();
+        let fd = v.memfd_create(b"resident-alias", 2).unwrap();
+        v.truncate_fd(fd, 3 * PAGE_SIZE).unwrap();
+        let file = v.mapping_file(fd).unwrap();
+        let mm = Memory::unprojected(1 << 26);
+        let source = file
+            .source_for_memory(0, 3 * PAGE_SIZE, true, true, &mm)
+            .unwrap();
+        let middle = source.next_page(1).unwrap();
+        assert!(source.resident_alias(PAGE_SIZE).is_none());
+        middle.write(0, b"abc").unwrap();
+        let version = middle.version();
+        let alias = source.resident_alias(PAGE_SIZE).expect("hot offset");
+        assert!(alias.shared_dirty_tracking());
+        assert!(Arc::ptr_eq(
+            &middle.shared_page().unwrap(),
+            &alias.shared_page().unwrap()
+        ));
+        assert!(middle
+            .file_publication()
+            .unwrap()
+            .ptr_eq(&alias.file_publication().unwrap()));
+        assert_eq!(version, alias.version());
+        assert!(source.resident_alias(PAGE_SIZE * 2).is_none());
+        let mut bytes = [0; 3];
+        drop(middle);
+        alias.read(0, &mut bytes).unwrap();
+        assert_eq!(bytes, *b"abc");
+        v.truncate_fd(fd, PAGE_SIZE).unwrap();
+        assert!(source.resident_alias(PAGE_SIZE).is_none());
+        assert_eq!(alias.check(0x3000), Err(MemoryError::Bus(0x3000)));
     }
     #[test]
     fn read_only_shared_mapping_cannot_gain_write_access() {

@@ -512,6 +512,16 @@ pub trait PageBacking: Send + Sync {
     fn linear_mapping(&self) -> bool {
         false
     }
+    /// Return an existing, resident file offset with this mapping's rights.
+    /// No allocation of file contents, provider I/O, or first-write action.
+    fn resident_alias(&self, _offset: u64) -> Option<Arc<dyn PageBacking>> {
+        None
+    }
+    /// A shared read may install a writable leaf if hardware reports dirty
+    /// stores. Providers requiring a write fault must keep the default.
+    fn shared_dirty_tracking(&self) -> bool {
+        false
+    }
     fn next_page(&self, pages: u64) -> Result<Arc<dyn PageBacking>, MemoryError>;
 }
 impl dyn PageBacking {
@@ -872,6 +882,11 @@ impl Backed {
             b.try_resolve(start)?;
         }
         Ok(Self::provider(b.object, b.shared, new + (b.base - old)))
+    }
+    pub(super) fn bind_resident(&mut self, base: u64, object: Arc<dyn PageBacking>) {
+        self.object = object;
+        self.template = false;
+        self.base = base;
     }
     pub(super) fn try_resolve(&mut self, base: u64) -> Result<(), MemoryError> {
         if self.template {

@@ -124,6 +124,7 @@ impl TaskMemory {
             mm: &self.mm,
             stack_limits: self.stack_limits.as_ref(),
             actors: hardware::HardwareActors::Verified,
+            dirty_tracking: false,
         }
     }
     fn attach(memory: &Memory) -> Self {

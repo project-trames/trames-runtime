@@ -144,12 +144,17 @@ impl Space {
         let next = base.saturating_add(4096);
         // A protection fault on a present COW leaf changes just that PTE.
         // Adjacent pages had their fault-around opportunity on first touch.
-        let extra_count = if replaced || next >= leaf_end {
+        // A backend without hardware dirty bits traps the first store
+        // for publication. Read-only neighbors cannot amortize that trap.
+        let publication_fault = access == Access::Write
+            && !arch::HARDWARE_DIRTY
+            && grant.write.as_ref().is_some_and(|w| w.needs_publication());
+        let extra_count = if replaced || publication_fault || next >= leaf_end {
             0
         } else {
             let count = FAULT_AROUND.min(((leaf_end - next) / 4096) as usize);
             // SAFETY: this same mapping reader covers leaf publication.
-            unsafe { root.resolve_resident_prefix(next, prefault_access, &mut extras[..count]) }
+            unsafe { root.resolve_neighbors(task, base, prefault_access, &mut extras[..count]) }
         };
         let mut prepared;
         let mut slot = self.tables.write_or_wait().map_err(busy(va))?;

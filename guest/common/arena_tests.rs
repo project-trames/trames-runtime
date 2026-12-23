@@ -1171,3 +1171,35 @@ fn new_grant_funds_its_own_lookup_after_all_earlier_pages_are_taken() {
     }
     empty(&arena);
 }
+
+#[test]
+fn page_batches_reuse_the_released_working_set_in_both_free_orders() {
+    let heap = Arena::new();
+    let grant = Grant::new(8 << 20);
+    attach(&heap, &grant);
+    let layout = Layout::from_size_align(PAGE, PAGE).unwrap();
+    let mut cache = CpuCache::new();
+    let mut original = Vec::new();
+    for round in 0..3 {
+        let mut pages = Vec::new();
+        for _ in 0..(4 * WORD) {
+            let ptr = heap.alloc_cached(layout, &mut cache, 0);
+            assert!(!ptr.is_null());
+            pages.push(ptr);
+        }
+        pages.sort_unstable();
+        if round == 0 {
+            original = pages.clone()
+        } else {
+            assert_eq!(pages, original);
+        }
+        if round == 1 {
+            pages.reverse();
+        }
+        for ptr in pages {
+            heap.dealloc_cached(ptr, layout, &mut cache);
+        }
+        heap.drain_cache(&mut cache);
+        empty(&heap);
+    }
+}

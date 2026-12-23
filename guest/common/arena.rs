@@ -887,6 +887,12 @@ impl Pool {
             unsafe { (*self.slots.add(page))[0].store(0, Relaxed) };
         }
         self.release(page, 1);
+        // Slabs grow up. A fully released slab is a warm candidate
+        // before the allocator crosses into untouched physical memory.
+        let group = page / WORD;
+        if group < self.low.load(Relaxed) {
+            self.low.fetch_min(group, Relaxed);
+        }
     }
 
     fn free_slab_mask(
@@ -1121,7 +1127,8 @@ impl Arena {
             self.adjust(delta);
         }
     }
-    fn drain_bin(&self, bin: &mut Bin, class: usize, limit: u16) {
+    fn drain_bin(&self, cache: &mut CpuCache, class: usize, limit: u16) {
+        let bin = &mut cache.bins[class];
         let mut popped = 0u16;
         if class == PAGE_CLASS {
             let mut cur_pool: Option<*const Pool> = None;
@@ -1137,6 +1144,13 @@ impl Arena {
                 let pool = self.find(addr);
                 let page = (addr - pool.base) / PAGE;
                 let group = page / WORD;
+                // Frame allocation descends. Revisit the highest returned
+                // group on this CPU before continuing into cold RAM. This
+                // is a search hint only: the pool bitmap still arbitrates
+                // cross-CPU reuse and excludes loans returned to the host.
+                if cache.page_group_hint == usize::MAX || group > cache.page_group_hint {
+                    cache.page_group_hint = group;
+                }
                 let bit = 1u64 << (page % WORD);
                 if cur_pool == Some(pool as *const Pool) && cur_group == group {
                     bits |= bit;
@@ -1193,7 +1207,7 @@ impl Arena {
         for class in 0..CACHE_BINS {
             let n = cache.bins[class].count;
             if n != 0 {
-                self.drain_bin(&mut cache.bins[class], class, n);
+                self.drain_bin(cache, class, n);
             }
         }
         self.flush_accounting(cache);
@@ -1279,22 +1293,17 @@ impl Arena {
         if cache.used_delta <= -ACCOUNT_BATCH {
             self.flush_accounting(cache);
         }
-        if bytes < PAGE {
-            let bin = &mut cache.bins[block.class];
+        if bytes < PAGE || (bytes == PAGE && layout.align() <= PAGE) {
+            let class = if bytes == PAGE {
+                PAGE_CLASS
+            } else {
+                block.class
+            };
             let cap = bin_cap(bytes);
-            if bin.count >= cap {
-                self.drain_bin(bin, block.class, cap / 2);
+            if cache.bins[class].count >= cap {
+                self.drain_bin(cache, class, cap / 2);
             }
-            unsafe { bin.push(ptr) };
-            return;
-        }
-        if bytes == PAGE && layout.align() <= PAGE {
-            let bin = &mut cache.bins[PAGE_CLASS];
-            let cap = bin_cap(PAGE);
-            if bin.count >= cap {
-                self.drain_bin(bin, PAGE_CLASS, cap / 2);
-            }
-            unsafe { bin.push(ptr) };
+            unsafe { cache.bins[class].push(ptr) };
             return;
         }
         #[cfg(not(test))]
