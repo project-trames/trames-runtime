@@ -10,14 +10,14 @@ pub(crate) struct Replay {
 }
 struct Write {
     address: u64,
-    bytes: Vec<u8>,
+    bytes: smallvec::SmallVec<[u8; 8]>,
     copied: usize,
 }
 impl Replay {
     pub(crate) fn capture(&mut self, address: u64, bytes: &[u8]) {
         self.writes.push(Write {
             address,
-            bytes: bytes.to_vec(),
+            bytes: smallvec::SmallVec::from_slice(bytes),
             copied: 0,
         });
     }
@@ -90,11 +90,7 @@ impl<M: CpuMemory> CpuMemory for Writer<'_, M> {
     }
     fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), MemoryError> {
         if self.index == self.replay.writes.len() {
-            self.replay.writes.push(Write {
-                address,
-                bytes: bytes.to_vec(),
-                copied: 0,
-            });
+            self.replay.capture(address, bytes);
         }
         if let Err(error) = copy(self.memory, &mut self.replay.writes[self.index]) {
             if let MemoryError::Pending(fault) = &error {

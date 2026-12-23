@@ -96,7 +96,7 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3, full=Fal
             if name in ('trames_kernel', 'trames_execution', 'trames_kernel_files', 'trames_shared', 'trames_memory', 'trames_elf', 'trames_net', 'trames_linux', 'trames_vfs', 'smoltcp',
                     'trames_graphics', 'trames_audio', 'trames_video', 'trames_native', 'trames_accel', 'trames_vulkan', 'trames_engine', 'trames_session', 'trames_host'):
                 args.extend(['--extern', f'{name}={path}'])
-    expected = {'hashbrown', 'trames_kernel', 'trames_execution', 'trames_kernel_files', 'trames_kernel_net', 'trames_memory', 'trames_shared'}
+    expected = {'hashbrown', 'smallvec', 'trames_kernel', 'trames_execution', 'trames_kernel_files', 'trames_kernel_net', 'trames_memory', 'trames_shared'}
     if full:
         expected.update(('trames_elf', 'trames_net', 'smoltcp', 'bitflags', 'byteorder',
                          'cfg_if', 'heapless', 'hash32', 'stable_deref_trait', 'managed',

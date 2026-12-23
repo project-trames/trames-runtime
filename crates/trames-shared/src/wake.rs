@@ -5,7 +5,6 @@ use alloc::{
     boxed::Box,
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Weak},
-    vec::Vec,
 };
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -268,6 +267,9 @@ pub(crate) fn notify(signals: &[Arc<IoSignal>]) -> BTreeSet<u64> {
     selected
 }
 
+// Most providers have a single waiter. Complete the snapshot before the
+// first callback, including when a wake cancels a later registration.
+pub type Signals = smallvec::SmallVec<[Arc<IoSignal>; 8]>;
 pub type Listeners = BTreeMap<u64, Weak<IoSignal>>;
 
 /// Listener storage only. Queue owns the register/retry handshake and
@@ -276,7 +278,7 @@ pub trait Registry {
     type Key;
     fn insert(&self, signal: &Arc<IoSignal>, publish: impl FnOnce()) -> Self::Key;
     fn remove(&self, key: &Self::Key, disarm: impl FnOnce());
-    fn snapshot(&self) -> Vec<Arc<IoSignal>>;
+    fn snapshot(&self) -> Signals;
     #[cfg(test)]
     fn is_empty(&self) -> bool;
 }
@@ -311,7 +313,7 @@ impl<L: Lock<Listeners>> Registry for Map<L> {
         drop(listeners);
         drop(retired);
     }
-    fn snapshot(&self) -> Vec<Arc<IoSignal>> {
+    fn snapshot(&self) -> Signals {
         self.listeners
             .guard()
             .values()
@@ -441,6 +443,26 @@ mod tests {
         fn wake_io(&self, _: &Arc<IoSignal>) {
             self.0.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    #[test]
+    fn snapshots_stay_inline_then_spill_without_losing_waiters() {
+        let queue = WakeQueue::<RefCell<Listeners>>::default();
+        let task = Arc::new(Task::default());
+        let target: Arc<dyn IoWake> = task.clone();
+        let signals =
+            core::array::from_fn::<_, 9, _>(|i| IoSignal::new(i as u32, Arc::downgrade(&target)));
+        let keys = signals.each_ref().map(|signal| queue.subscribe(signal));
+        assert!(queue.listeners.snapshot().spilled());
+        queue.notify_locked();
+        assert_eq!(task.0.load(Ordering::Relaxed), 9);
+        queue.unsubscribe(keys[2]);
+        assert!(!queue.listeners.snapshot().spilled());
+        for s in &signals {
+            s.reset();
+        }
+        queue.notify_locked();
+        assert_eq!(task.0.load(Ordering::Relaxed), 17);
     }
 
     #[test]

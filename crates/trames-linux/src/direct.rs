@@ -2249,6 +2249,11 @@ impl DirectSyscalls {
             return None;
         }
         if crate::event_wait(number) {
+            if number == 73 && args[3] == 0 && args[1] as u32 <= crate::poll::SHORT_FDS as u32 {
+                if let Some(result) = self.short_poll(args, saved_deadline, memory, pid, target) {
+                    return Some(result);
+                }
+            }
             if memory.async_faults_possible() || WaitInput::masked(number, args) {
                 return Some(
                     Box::new(WaitInput::new(number, args, saved_deadline))

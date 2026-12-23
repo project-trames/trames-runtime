@@ -297,3 +297,44 @@ fn select_keeps_the_original_fdtable_extent_while_a_later_input_set_faults() {
         "fdtable growth cannot import or overwrite a set tail outside the original extent"
     );
 }
+
+#[test]
+fn short_poll_uses_original_rows_and_has_no_descriptor_cutoff() {
+    let mut v = trames_vfs::Vfs::default();
+    let fd = v.eventfd(1, 0).unwrap();
+    let source = DirectSyscalls::new(v.direct_descriptors());
+    let target = target();
+    let mut memory = Memory::default();
+    memory.map(0x10000, PAGE_SIZE, Permissions::RW).unwrap();
+    for n in [1, 8, 16, 17] {
+        for i in 0..n {
+            let descriptor = match i {
+                0 => u32::MAX,
+                1 => 0x7fff_ffff,
+                _ => fd,
+            };
+            memory
+                .write_array(
+                    0x10000 + i * 8,
+                    (u64::from(descriptor) | 1u64 << 32 | 0xffffu64 << 48).to_le_bytes(),
+                )
+                .unwrap();
+        }
+        let args = [0x10000, n, 0x10600, 0, 0, 0];
+        let result = source
+            .start(73, args, &mut memory, 1, &Arc::downgrade(&target), None)
+            .unwrap();
+        assert!(matches!(result,IoAttempt::Complete(Ok(k)) if k==n-1));
+        for i in 0..n {
+            let expected: u16 = match i {
+                0 => 0,
+                1 => 32,
+                _ => 1,
+            };
+            assert_eq!(
+                memory.read_array::<2>(0x10006 + i * 8).unwrap(),
+                expected.to_le_bytes()
+            );
+        }
+    }
+}

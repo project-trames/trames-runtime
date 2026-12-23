@@ -157,7 +157,7 @@ impl HostEvents {
                 }
             }
         }
-        let signals: Vec<_> = {
+        let signals: crate::wake::Signals = {
             let mut r = self.registrations.lock().unwrap();
             ids.iter()
                 .filter_map(|id| {

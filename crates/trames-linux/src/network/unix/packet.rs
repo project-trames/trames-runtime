@@ -80,7 +80,7 @@ impl<R: Clone + Default> PreparedPacket<R> {
             if sending {
                 bytes = vectors.read(memory)?;
             }
-            (vectors.parts, vectors.size)
+            (vectors.parts.into_vec(), vectors.size)
         } else if number == 65 {
             Linux::readv_parts(memory, a)?
         } else if number == 66 {

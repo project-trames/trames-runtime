@@ -223,3 +223,118 @@ impl WaitInput {
         }
     }
 }
+
+impl DirectSyscalls {
+    // Keep the common, ready case entirely on this turn. Large or split
+    // inputs use the fragment importer, which preserves the copied prefix.
+    #[inline(never)]
+    pub(super) fn short_poll(
+        &self,
+        args: [u64; 6],
+        saved: Option<Instant>,
+        memory: &mut impl CpuMemory,
+        pid: u32,
+        target: &Weak<dyn IoWake>,
+    ) -> Option<IoAttempt> {
+        use crate::poll::{ShortPoll, SHORT_FDS};
+        use trames_memory::{MemoryError, PAGE_SIZE};
+        let count = args[1] as u32;
+        let len = count as usize * 8;
+        let timeout = RetainedWait::remaining(73, args);
+        let split = |p: u64, n: usize| {
+            (p % PAGE_SIZE) + n as u64 > PAGE_SIZE || p.checked_add(n as u64).is_none()
+        };
+        if split(args[0], len) || (timeout != 0 && split(timeout, 16)) {
+            return None;
+        }
+        let bound;
+        let fds = if self.descriptors.shared_files().is_none() {
+            bound = self
+                .descriptors
+                .with_files(self.membership.as_ref()?.clone());
+            &bound
+        } else {
+            &self.descriptors
+        };
+        if count > fds.descriptor_limit() {
+            return None;
+        }
+        let mut raw = [0; SHORT_FDS * 8];
+        // A pending timespec read has accepted no fragment. Use the ordinary
+        // importer to subscribe, including its original timeout error order.
+        let (deadline, write) =
+            match RetainedWait::timeout(memory, 73, args, saved, self.monotonic()) {
+                Ok(value) => value,
+                Err(Errno(14)) if memory.async_faults_possible() => return None,
+                Err(error) => return Some(self.complete(73, args, Err(error))),
+            };
+        if len != 0 {
+            match memory.read(args[0], &mut raw[..len]) {
+                Ok(()) => {}
+                Err(MemoryError::Pending(fault)) => {
+                    let mut input = WaitInput::new(73, args, saved);
+                    input.parameters.deadline = Some((deadline, write));
+                    input.count = Some(count);
+                    return Some(self.park_input(
+                        file_input::Accepted::WaitInput(Box::new(input)),
+                        fault,
+                        73,
+                        args,
+                        pid,
+                        target,
+                    ));
+                }
+                Err(_) => {
+                    if !write {
+                        return Some(self.complete(73, args, Err(Errno(14))));
+                    }
+                    let wait = RetainedWait::final_error(
+                        73,
+                        args,
+                        (deadline, None, timeout, write),
+                        self.monotonic().clone(),
+                        Errno(14),
+                    );
+                    return Some(self.start_event_wait(wait, memory, pid, target));
+                }
+            }
+        }
+        let rows = ShortPoll::capture(fds, args[0], &raw[..len]);
+        let retain = |rows: ShortPoll| {
+            RetainedWait::captured_poll(fds, args, (deadline, None, timeout, write), rows.retain())
+        };
+        let mut results = [0; SHORT_FDS];
+        let Some(ready) = rows.scan(&mut results) else {
+            return Some(self.start_event_wait(retain(rows), memory, pid, target));
+        };
+        if ready == 0 && !deadline.is_some_and(|d| self.monotonic().now() >= d) {
+            let pending = self.event_pending(Arc::new(retain(rows)), pid, target);
+            return Some(self.try_armed(pending, memory));
+        }
+        let mut result = Ok(ready);
+        let results = &results[..count as usize];
+        for (i, bits) in results.iter().enumerate() {
+            let dest = args[0] + 8 * i as u64 + 6;
+            match memory.write(dest, &bits.to_le_bytes()) {
+                Ok(()) => {}
+                Err(MemoryError::Pending(fault)) => {
+                    let wait = Arc::new(retain(rows));
+                    wait.defer_poll_output(ready, dest, &results[i..]);
+                    return Some(self.park_event_page(wait, fault, pid, target));
+                }
+                Err(_) => {
+                    result = Err(Errno(14));
+                    break;
+                }
+            }
+        }
+        if write {
+            let wait = retain(rows);
+            result = wait.finish(memory, result);
+            if let Some(fault) = wait.take_fault() {
+                return Some(self.park_event_page(Arc::new(wait), fault, pid, target));
+            }
+        }
+        Some(self.complete(73, args, result))
+    }
+}

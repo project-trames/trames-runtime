@@ -780,43 +780,41 @@ impl DirectFd {
         }
     }
     pub fn subscribe(&self, signal: &Arc<crate::IoSignal>) -> Vec<crate::IoSubscription> {
+        let mut subscriptions = Vec::new();
+        self.subscribe_into(signal, &mut subscriptions);
+        subscriptions
+    }
+    /// All leaves of one poll or epoll wait share the same owned list.
+    pub fn subscribe_into(&self, signal: &Arc<IoSignal>, subscriptions: &mut Vec<IoSubscription>) {
         match &self.resource {
             ByteResource::Console(console) => {
-                let subscriptions = console.io.subscribe(signal);
+                subscriptions.extend(console.io.subscribe(signal));
                 #[cfg(not(target_os = "none"))]
-                let subscriptions = {
-                    let mut subscriptions = subscriptions;
-                    subscriptions.extend(
-                        console
-                            .io
-                            .native_wait_fds(console.stream)
-                            .into_iter()
-                            .map(|fd| {
-                                IoSubscription::native_direction(
-                                    Ok(fd),
-                                    console.stream != ConsoleStream::Input,
-                                    signal,
-                                )
-                            }),
-                    );
-                    subscriptions
-                };
-                subscriptions
+                subscriptions.extend(console.io.native_wait_fds(console.stream).into_iter().map(
+                    |fd| {
+                        IoSubscription::native_direction(
+                            Ok(fd),
+                            console.stream != ConsoleStream::Input,
+                            signal,
+                        )
+                    },
+                ));
             }
             ByteResource::SocketPoll(socket) => {
                 let Some(socket) = socket.upgrade() else {
-                    return Vec::new();
+                    return;
                 };
                 if let Some(subscription) = socket.subscribe(signal) {
-                    return vec![subscription];
+                    subscriptions.push(subscription);
+                    return;
                 }
                 // The ordinary connected TCP path above keeps its stable
                 // native observer. Unconnected/UDP/packet-stack sockets use
                 // their original live native set and existing fabric timer.
-                let mut subscriptions = vec![socket.subscribe_changes(signal)];
+                subscriptions.push(socket.subscribe_changes(signal));
                 subscriptions.extend(socket.subscribe_io_ready(signal, true));
                 #[cfg(not(target_os = "none"))]
-                match socket.subscribe_sources(signal, &mut subscriptions) {
+                match socket.subscribe_sources(signal, subscriptions) {
                     Ok((fds, _)) => subscriptions.extend(
                         fds.into_iter()
                             .map(|fd| IoSubscription::native(Ok(fd.into()), signal)),
@@ -824,91 +822,84 @@ impl DirectFd {
                     Err(error) => subscriptions.push(IoSubscription::native(Err(error), signal)),
                 }
                 #[cfg(target_os = "none")]
-                socket.subscribe_sources(signal, &mut subscriptions);
-                subscriptions
+                socket.subscribe_sources(signal, subscriptions);
             }
-            ByteResource::TcpPoll(tcp) => tcp.subscribe(signal).into_iter().collect(),
-            ByteResource::Fuse(file) => vec![file.subscribe(signal)],
-            ByteResource::Tun(file) => file.subscribe(signal).into_iter().collect(),
-            ByteResource::ProcWatch(watch) => vec![watch.subscribe(signal)],
-            ByteResource::MessageQueue(q) => vec![q.subscribe(signal)],
-            ByteResource::Pressure(file) => vec![file.subscribe(signal)],
-            ByteResource::Cgroup(file, _) => vec![file.subscribe(signal)],
+            ByteResource::TcpPoll(tcp) => subscriptions.extend(tcp.subscribe(signal)),
+            ByteResource::Fuse(file) => subscriptions.push(file.subscribe(signal)),
+            ByteResource::Tun(file) => subscriptions.extend(file.subscribe(signal)),
+            ByteResource::ProcWatch(watch) => subscriptions.push(watch.subscribe(signal)),
+            ByteResource::MessageQueue(q) => subscriptions.push(q.subscribe(signal)),
+            ByteResource::Pressure(file) => subscriptions.push(file.subscribe(signal)),
+            ByteResource::Cgroup(file, _) => subscriptions.push(file.subscribe(signal)),
             ByteResource::Bpf
             | ByteResource::Regular
             | ByteResource::SimpleDevice(_)
-            | ByteResource::Device(_) => Vec::new(),
-            ByteResource::UnixControl(local) => local
-                .upgrade()
-                .map(|local| local.subscribe(signal))
-                .into_iter()
-                .collect(),
-            ByteResource::Kmsg(log) => vec![log.subscribe(signal)],
-            ByteResource::Bridge(bridge) => bridge
-                .upgrade()
-                .map(|b| b.subscribe(signal))
-                .into_iter()
-                .collect(),
-            ByteResource::PollOnly(poll) => vec![poll.subscribe(signal)],
-            ByteResource::Perf(event) => vec![event.subscribe(signal)],
-            ByteResource::Userfault(file) => vec![file.subscribe(signal)],
-            ByteResource::Event(counter) => vec![counter.readiness.subscribe(signal)],
-            ByteResource::Timer(timer) => timer.subscribe(signal),
+            | ByteResource::Device(_) => (),
+            ByteResource::UnixControl(local) => {
+                subscriptions.extend(local.upgrade().map(|local| local.subscribe(signal)))
+            }
+            ByteResource::Kmsg(log) => subscriptions.push(log.subscribe(signal)),
+            ByteResource::Bridge(bridge) => {
+                subscriptions.extend(bridge.upgrade().map(|b| b.subscribe(signal)))
+            }
+            ByteResource::PollOnly(poll) => subscriptions.push(poll.subscribe(signal)),
+            ByteResource::Perf(event) => subscriptions.push(event.subscribe(signal)),
+            ByteResource::Userfault(file) => subscriptions.push(file.subscribe(signal)),
+            ByteResource::Event(counter) => subscriptions.push(counter.readiness.subscribe(signal)),
+            ByteResource::Timer(timer) => subscriptions.extend(timer.subscribe(signal)),
             ByteResource::Signal(mask, reader) => {
-                let mut subs = reader.subscribe(signal);
-                subs.push(mask.changed.subscribe(signal));
-                subs
+                subscriptions.extend(reader.subscribe(signal));
+                subscriptions.push(mask.changed.subscribe(signal));
             }
-            ByteResource::Inotify(queue) => vec![queue.queue.subscribe(signal)],
-            ByteResource::Pipe { data, .. } => vec![data.readiness.subscribe(signal)],
+            ByteResource::Inotify(queue) => subscriptions.push(queue.queue.subscribe(signal)),
+            ByteResource::Pipe { data, .. } => subscriptions.push(data.readiness.subscribe(signal)),
             ByteResource::Unix { data, .. } | ByteResource::UnixDatagram(data) => {
-                vec![data.readiness.subscribe(signal)]
+                subscriptions.push(data.readiness.subscribe(signal))
             }
-            ByteResource::Pty { data, .. } => vec![data.subscribe(signal)],
+            ByteResource::Pty { data, .. } => subscriptions.push(data.subscribe(signal)),
             ByteResource::Epoll(epoll) => {
                 let Some(_traversal) = epoll::Traversal::enter(&epoll.live) else {
-                    return Vec::new();
+                    return;
                 };
-                let mut subscriptions = vec![epoll.live.changed.subscribe(signal)];
-                subscriptions.extend(
-                    epoll
-                        .snapshot()
-                        .iter()
-                        .filter(|(_, state, _)| state.state.get().armed)
-                        .flat_map(|(key, state, target)| {
-                            let Some(fd) = target.resolve_with(epoll.signal_reader.as_ref()) else {
-                                return Vec::new();
-                            };
-                            if state.state.get().events & epoll::EXCLUSIVE == 0 {
-                                return fd.subscribe(signal);
-                            }
-                            let target = target.clone();
-                            let reader = epoll.signal_reader.clone();
-                            let baseline = trames_shared::state::Slot::new(
-                                fd.peek_poll(state.state.get().events as u16),
-                            );
-                            let state = Arc::downgrade(state);
-                            let exclusive = IoSignal::exclusive(signal, key.1, move || {
-                                let (Some(state), Some(fd)) =
-                                    (state.upgrade(), target.resolve_with(reader.as_ref()))
-                                else {
-                                    return false;
-                                };
-                                let state = state.state.get();
-                                let (ready, epoch) = fd.peek_poll(state.events as u16);
-                                let previous = baseline.replace((ready, epoch));
-                                let changed =
-                                    poll_mask::new_edges(ready, previous.0, epoch, previous.1) != 0
-                                        || ready & (8 | 16) != 0;
-                                state.armed && ready != 0 && changed && state.ready(ready, epoch)
-                            });
-                            fd.subscribe(&exclusive)
-                                .into_iter()
-                                .map(|s| s.retain_signal(exclusive.clone()))
-                                .collect()
-                        }),
-                );
-                subscriptions
+                subscriptions.push(epoll.live.changed.subscribe(signal));
+                for (key, state, target) in epoll
+                    .snapshot()
+                    .iter()
+                    .filter(|(_, state, _)| state.state.get().armed)
+                {
+                    let Some(fd) = target.resolve_with(epoll.signal_reader.as_ref()) else {
+                        continue;
+                    };
+                    if state.state.get().events & epoll::EXCLUSIVE == 0 {
+                        fd.subscribe_into(signal, subscriptions);
+                        continue;
+                    }
+                    let target = target.clone();
+                    let reader = epoll.signal_reader.clone();
+                    let baseline = trames_shared::state::Slot::new(
+                        fd.peek_poll(state.state.get().events as u16),
+                    );
+                    let state = Arc::downgrade(state);
+                    let exclusive = IoSignal::exclusive(signal, key.1, move || {
+                        let (Some(state), Some(fd)) =
+                            (state.upgrade(), target.resolve_with(reader.as_ref()))
+                        else {
+                            return false;
+                        };
+                        let state = state.state.get();
+                        let (ready, epoch) = fd.peek_poll(state.events as u16);
+                        let previous = baseline.replace((ready, epoch));
+                        let changed = poll_mask::new_edges(ready, previous.0, epoch, previous.1)
+                            != 0
+                            || ready & (8 | 16) != 0;
+                        state.armed && ready != 0 && changed && state.ready(ready, epoch)
+                    });
+                    subscriptions.extend(
+                        fd.subscribe(&exclusive)
+                            .into_iter()
+                            .map(|s| s.retain_signal(exclusive.clone())),
+                    );
+                }
             }
         }
     }
@@ -1020,6 +1011,14 @@ impl DirectFd {
                 | ByteResource::Bpf
                 | ByteResource::Regular
                 | ByteResource::ProcWatch(_)
+        )
+    }
+    /// Nested epoll needs graph admission and a poll provider may need to
+    /// advance its original ring. Neither is a stand-alone observation.
+    pub fn simple_poll(&self) -> bool {
+        !matches!(
+            self.resource,
+            ByteResource::PollOnly(_) | ByteResource::Epoll(_)
         )
     }
     pub fn poll_resources(&self) -> Vec<Arc<dyn DirectPoll>> {

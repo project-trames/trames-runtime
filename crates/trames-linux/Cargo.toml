@@ -9,6 +9,7 @@ license.workspace = true
 guest-amd64 = ["trames-vfs/guest-amd64", "trames-kernel/guest-amd64"]
 
 [dependencies]
+smallvec = { version = "1.16.3", default-features = false }
 trames-kernel = { path = "../trames-kernel", default-features = false, features = ["tasks"] }
 trames-shared = { path = "../trames-shared", default-features = false }
 trames-execution = { path = "../trames-execution" }

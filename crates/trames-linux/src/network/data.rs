@@ -25,7 +25,7 @@ impl Buffer {
                     .write(*pointer + offset as u64, bytes)
                     .map_err(|_| Errno(14))
             }
-            Self::Vectored(vectors) => &vectors.parts,
+            Self::Vectored(vectors) => vectors.parts.as_slice(),
             Self::RawVectors(parts, _) => parts,
         };
         let mut skip = offset;

@@ -441,7 +441,7 @@ pub(crate) struct PreparedMessage<R> {
     frame: Message,
     args: [u64; 6],
     receive: bool,
-    send: Option<(Vec<u8>, R, [u32; 3], bool)>,
+    send: Option<(smallvec::SmallVec<[u8; 256]>, R, [u32; 3], bool)>,
     pending: Option<alloc::sync::Arc<trames_shared::sync::Mutex<replay::Receive<R>>>>,
 }
 fn resolve_credentials(
@@ -521,7 +521,22 @@ pub(crate) fn prepare_message<I: MessageIo>(
             Err(Errno(11))
         })?;
 
-        let bytes = vectors.read(memory)?;
+        // The accepted record owns the bytes through a partial send or a
+        // resource wait. Read short messages straight into that record.
+        let bytes = if let [(pointer, len)] = vectors.parts.as_slice() {
+            if *len <= 256 {
+                let mut bytes = smallvec::SmallVec::<[u8; 256]>::new();
+                bytes.resize(*len, 0);
+                if *len != 0 {
+                    memory.read(*pointer, &mut bytes).map_err(|_| Errno(14))?;
+                }
+                bytes
+            } else {
+                smallvec::SmallVec::from_vec(vectors.read(memory)?)
+            }
+        } else {
+            smallvec::SmallVec::from_vec(vectors.read(memory)?)
+        };
         Ok(PreparedMessage {
             frame,
             args: a,

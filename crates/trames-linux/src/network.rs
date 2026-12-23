@@ -500,7 +500,7 @@ pub(crate) fn direct_control(
 }
 #[derive(Clone)]
 struct Vectors {
-    parts: Vec<(u64, usize)>,
+    parts: smallvec::SmallVec<[(u64, usize); 1]>,
     size: usize,
 }
 impl Vectors {
@@ -547,7 +547,10 @@ impl Vectors {
             return Err(Errno(90));
         }
         Linux::check(memory, pointer, count as usize * 16, Access::Read)?;
-        let mut parts = Linux::io_parts(count as usize)?;
+        let mut parts = smallvec::SmallVec::new();
+        parts
+            .try_reserve_exact(count as usize)
+            .map_err(|_| Errno(12))?;
         let mut size = 0usize;
         let mut requested = 0u64;
         for i in 0..count {
