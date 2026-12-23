@@ -1195,8 +1195,15 @@ impl RootRead<'_> {
             {
                 return 0;
             }
+            // Stay in the same aligned 64 KiB file window. A cold shmem
+            // descriptor can be attached to its prepaid physical frame here.
+            // Do not turn a UFFD demand into a speculative registration.
+            if self.mm().userfault_range(base, start) {
+                return 0;
+            }
+            let remaining = 15 - ((base / PAGE_SIZE) as usize & 15);
             let mut count = 0;
-            for out in output {
+            for out in output.iter_mut().take(remaining) {
                 let next = start + count as u64 * PAGE_SIZE;
                 if next >= range.end
                     || index.pages.contains_key(&next)

@@ -524,6 +524,11 @@ pub trait PageBacking: Send + Sync {
     fn resident_alias(&self, _offset: u64) -> Option<Arc<dyn PageBacking>> {
         None
     }
+    /// Prepaid shmem can supply a frame without file IO or charging a hole.
+    /// Called under the same layout admission as the original hardware fault.
+    fn prepaid_shmem(&self, _offset: u64) -> bool {
+        false
+    }
     /// A shared read may install a writable leaf if hardware reports dirty
     /// stores. Providers requiring a write fault must keep the default.
     /// With file_publication(), this also promises canonical resident bytes

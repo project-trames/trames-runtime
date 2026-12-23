@@ -2,7 +2,7 @@
 //! Sparse resident storage. The memory provider supplies the original CPU
 //! byte domain for each physical page. No second cache of file contents.
 use super::*;
-use crate::{collections::CatalogMap, state::Catalog, sync};
+use crate::{collections::PageSlots, state::Catalog, sync};
 use alloc::alloc::{alloc_zeroed, dealloc, Layout};
 use core::{any::Any, ptr::NonNull};
 
@@ -96,7 +96,7 @@ struct Page {
     bytes: Arc<dyn ResidentPage>,
 }
 pub(super) struct Physical {
-    pages: Catalog<CatalogMap<usize, Page>>,
+    pages: Catalog<PageSlots<Page>>,
     create: Factory,
     pub(super) allocation: Arc<Allocation>,
 }
@@ -122,7 +122,7 @@ impl Physical {
             .map_err(|_| io::ErrorKind::OutOfMemory)?;
         self.pages.with_snapshot(|pages| -> io::Result<()> {
             for index in first..last {
-                staged.push(match pages.get(&index) {
+                staged.push(match pages.get(index as u64) {
                     Some(page) => page.clone(),
                     None => self.allocate()?,
                 });
@@ -135,10 +135,10 @@ impl Physical {
                 .enumerate()
                 .map(|(i, page)| {
                     let index = first + i;
-                    if let Some(winner) = pages.get(&index) {
+                    if let Some(winner) = pages.get(index as u64) {
                         return winner.clone();
                     }
-                    pages.insert(index, page.clone());
+                    pages.insert(index as u64, page.clone());
                     page.clone()
                 })
                 .collect()
@@ -146,22 +146,22 @@ impl Physical {
         Ok(Pages::Many(pages))
     }
     fn get(&self, index: usize) -> io::Result<Page> {
-        if let Some(page) = self.pages.inspect(|pages| pages.get(&index).cloned()) {
+        if let Some(page) = self.pages.inspect(|pages| pages.get(index as u64).cloned()) {
             return Ok(page);
         }
         let candidate = self.allocate()?;
         if self
             .pages
-            .try_edit_unique(|pages| pages.insert_spare(index, || candidate.clone()))
+            .try_edit_unique(|pages| pages.insert_spare(index as u64, || candidate.clone()))
             .is_some()
         {
             return Ok(candidate);
         }
         Ok(self.pages.edit(|pages| {
-            if let Some(page) = pages.get(&index) {
+            if let Some(page) = pages.get(index as u64) {
                 return page.clone();
             }
-            pages.insert(index, candidate.clone());
+            pages.insert(index as u64, candidate.clone());
             candidate.clone()
         }))
     }
@@ -179,7 +179,8 @@ impl Physical {
             // whole page can be retired without reading or zeroing it.
             // Never call a byte provider inside a replayable catalog edit.
             let mut loans = Vec::new();
-            for (&i, page) in snapshot.range(index..) {
+            for (i, page) in snapshot.range(index as u64..u64::MAX) {
+                let i = i as usize;
                 let at = if i == index { length % WINDOW } else { 0 };
                 if at != 0 || Arc::strong_count(&page.bytes) > 1 {
                     loans
@@ -188,14 +189,7 @@ impl Physical {
                     loans.push(page.bytes.prepare_clear(at)?);
                 }
             }
-            self.pages.edit(|pages| {
-                while let Some((&i, _)) = pages.last_key_value() {
-                    if i < first {
-                        break;
-                    }
-                    pages.remove(&i);
-                }
-            });
+            self.pages.edit(|pages| pages.truncate(first as u64));
             for clear in loans {
                 clear();
             }
@@ -219,8 +213,9 @@ impl SharedFile {
         // read_buffer has already zeroed the holes. Pin a single persistent
         // root and never replay a byte callback under metadata contention.
         self.0.physical.pages.with_snapshot(|pages| {
-            for (&index, page) in pages.range(offset / WINDOW..end.div_ceil(WINDOW)) {
-                let base = index * WINDOW;
+            for (index, page) in pages.range((offset / WINDOW) as u64..end.div_ceil(WINDOW) as u64)
+            {
+                let base = index as usize * WINDOW;
                 let start = base.max(offset);
                 let limit = end.min(base + WINDOW);
                 page.bytes

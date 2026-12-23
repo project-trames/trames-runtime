@@ -233,7 +233,7 @@ impl SharedFile {
                     .0
                     .accounting
                     .get()
-                    .map(|accounting| accounting.reserve(offset, length, access))
+                    .map(|accounting| accounting.admit(offset, length, access))
                     .transpose()?;
                 Ok((charges, accounting))
             },

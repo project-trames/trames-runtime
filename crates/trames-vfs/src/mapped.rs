@@ -1624,6 +1624,13 @@ impl PageBacking for FileMapping {
     fn shared_dirty_tracking(&self) -> bool {
         self.writable && self.state.stable && self.page.resident().is_some_and(|s| s.is_shared())
     }
+    fn prepaid_shmem(&self, offset: u64) -> bool {
+        self.state.stable
+            && offset
+                .checked_add(PAGE_SIZE)
+                .is_some_and(|end| end <= self.state.len())
+            && matches!(&self.page.source, Source::Shared {file, ..} if shared_account::prepaid(file, offset))
+    }
     fn resident_alias(&self, offset: u64) -> Option<Arc<dyn PageBacking>> {
         if !self.state.stable || offset >= self.state.len() {
             return None;

@@ -571,18 +571,28 @@ impl Physical {
     }
 
     // A neighboring VMA alias may be cold even when the inode is hot.
-    // Never call next_page/load here. Take the same layout lease as the
-    // demand path before using the provider or registering a new charge.
+    // Reuse a published alias or fault already reserved shmem under the
+    // original layout lease. Never speculate into a file IO or a sparse hole.
     pub(super) fn file_neighbor(mm: &Mm, base: u64, range: &Range) -> Option<Self> {
         let template = &range.template;
         let backing = template.page.backing.as_ref()?;
         let offset = backing.file_offset(base)?;
-        let alias = backing.object.resident_alias(offset)?;
+        let alias = backing.object.resident_alias(offset);
+        if alias.is_none() && !backing.object.prepaid_shmem(offset) {
+            return None;
+        }
         let layout = backing.object.layout()?;
         let (_, events) = backing.object.mapping_events()?;
         mm.file_mappings
             .admit(mm, &layout, events, base, Some(offset), false)
             .ok()?;
+        let Some(alias) = alias else {
+            // Recheck after admission. The preflight above did not pin EOF.
+            if !backing.object.prepaid_shmem(offset) {
+                return None;
+            }
+            return Self::file_fault(mm, base, range, Access::Read).ok();
+        };
         let (_, page) = template
             .store
             .file_owner_with(base, &template.page, Some(alias))

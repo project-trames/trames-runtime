@@ -8,10 +8,13 @@ use core::{sync::atomic::AtomicU64, sync::atomic::Ordering::Relaxed};
 use trames_memory::{
     CgroupMemoryContext, CgroupMemoryKind, CgroupPageCharge, CgroupReservation, PAGE_SIZE,
 };
-use trames_shared::io;
 use trames_shared::prelude::*;
 use trames_shared::{
-    collections::CatalogMap,
+    allocation::{FileCharge, RangeCommit},
+    io,
+};
+use trames_shared::{
+    collections::{CatalogMap, PageSlots},
     state::{SingleWriter, Slot, WeakSet},
 };
 use trames_shared::{SharedFile, SharedFileAccess, SharedFileAccounting, SharedFileCharge};
@@ -141,7 +144,7 @@ impl Allocation {
 #[derive(Clone, Default)]
 struct State {
     allocated: CatalogMap<u64, Allocation>,
-    pages: CatalogMap<u64, Arc<Page>>,
+    pages: PageSlots<Arc<Page>>,
 }
 impl State {
     // Insert one uncovered interval in offset order. Only root allocations
@@ -167,10 +170,14 @@ impl State {
 
     #[cfg(target_os = "none")]
     fn append(&mut self, base: u64, allocation: &Allocation) -> Option<()> {
-        if let Some((&left, prev)) = self.allocated.last_key_value() {
-            if prev.end > base {
-                return None;
-            }
+        if self
+            .allocated
+            .get(&allocation.end)
+            .is_some_and(|next| next.resource.is_none())
+        {
+            return None;
+        }
+        if let Some((&left, prev)) = self.allocated.range(..base).next_back() {
             if prev.end == base && prev.resource.is_none() && allocation.resource.is_none() {
                 self.allocated.get_unique_mut(&left)?.end = allocation.end;
                 return Some(());
@@ -200,7 +207,7 @@ impl Account {
         let state = self.state.read();
         // A metadata lookup does not admit memory. Actual SharedFile map/write
         // transactions install the slice before bytes can be published.
-        if let Some(cell) = state.pages.get(&index) {
+        if let Some(cell) = state.pages.get(index) {
             return cell.clone();
         }
         let cell = Arc::new(Page::default());
@@ -348,12 +355,34 @@ impl SharedFileAccounting for Account {
         self.prepare(offset, length, access)
             .map(|loan| Box::new(loan) as Box<dyn SharedFileCharge>)
     }
+    fn admit(
+        &self,
+        offset: usize,
+        length: usize,
+        access: SharedFileAccess,
+    ) -> io::Result<FileCharge<'_>> {
+        let loan = self.prepare(offset, length, access)?;
+        if loan.pins.is_empty() && loan.more.is_empty() {
+            match &loan.first {
+                None => return Ok(FileCharge::Existing),
+                Some((base, gap))
+                    if gap.resource.is_none()
+                        && *base == offset as u64 / PAGE_SIZE
+                        && gap.end == ((offset + length) as u64).div_ceil(PAGE_SIZE) =>
+                {
+                    return Ok(FileCharge::Uncharged(self))
+                }
+                _ => {}
+            }
+        }
+        Ok(FileCharge::Reserved(Box::new(loan)))
+    }
     fn truncate(&self, length: usize) {
         let limit = (length as u64).div_ceil(PAGE_SIZE);
         let mut changed = Vec::new();
         self.state.edit(|state| {
             let mut remove = Vec::new();
-            for (&index, cell) in state.pages.range(limit..) {
+            for (index, cell) in state.pages.range(limit..u64::MAX) {
                 cell.owners.invalidate_cache();
                 cell.dirty.store(false, Relaxed);
                 cell.generation.fetch_add(1, Relaxed);
@@ -363,7 +392,7 @@ impl SharedFileAccounting for Account {
                 changed.push((index, cell.clone()));
             }
             for index in remove {
-                state.pages.remove(&index);
+                state.pages.remove(index);
             }
             // Only the suffix and at most one intersecting extent change.
             while let Some((&base, allocation)) = state.allocated.last_key_value() {
@@ -386,6 +415,33 @@ impl SharedFileAccounting for Account {
         }
         Page::publish_replacements(changed);
     }
+}
+impl RangeCommit for Account {
+    fn publish(&self, offset: usize, used: usize) {
+        let first = offset as u64 / PAGE_SIZE;
+        let end = ((offset + used) as u64).div_ceil(PAGE_SIZE);
+        let allocation = Allocation {
+            end,
+            resource: None,
+        };
+        {
+            let state = self.state.read();
+            for (_, cell) in state.pages.range(first..end) {
+                cell.owners.adopt_cache(&CgroupPageCharge::root_owned());
+            }
+        }
+        publish_one(&self.state, first, &allocation);
+    }
+}
+fn publish_one(state: &SingleWriter<State>, base: u64, allocation: &Allocation) {
+    #[cfg(target_os = "none")]
+    if state
+        .try_edit_unique(|state| state.append(base, allocation))
+        .is_some()
+    {
+        return;
+    }
+    state.edit(|state| state.insert(base, allocation.clone()));
 }
 impl Loan {
     fn gap(&mut self, base: u64, end: u64) {
@@ -421,21 +477,15 @@ impl Loan {
                     resource.truncate((last - *base) as usize);
                 }
             }
-            for (&index, cell) in state.pages.range(*base..allocation.end) {
+            for (index, cell) in state.pages.range(*base..allocation.end) {
                 cell.owners.adopt_cache(&allocation.slice(index - *base));
             }
         }
         drop(state);
-        #[cfg(target_os = "none")]
         if self.more.is_empty() {
             let (base, allocation) = self.first.as_ref().unwrap();
-            if self
-                .state
-                .try_edit_unique(|state| state.append(*base, allocation))
-                .is_some()
-            {
-                return;
-            }
+            publish_one(&self.state, *base, allocation);
+            return;
         }
         self.state.edit(|state| {
             for (base, allocation) in self.first.iter().chain(&self.more) {
@@ -495,6 +545,20 @@ pub(super) fn cell(file: &SharedFile, offset: u64) -> Result<Arc<Page>> {
         .map_err(crate::resource_io::host_errno)?
         .ok_or(crate::Errno(5))
 }
+/// Truncate and first-touch use the same allocation owner. Only precharged
+/// whole pages are eligible. A sparse memfd hole must stay a hole.
+pub(super) fn prepaid(file: &SharedFile, offset: u64) -> bool {
+    let index = offset / PAGE_SIZE;
+    file.accounting::<Account>().is_some_and(|owner| {
+        owner
+            .state
+            .read()
+            .allocated
+            .range(..=index)
+            .next_back()
+            .is_some_and(|(_, range)| index < range.end)
+    })
+}
 pub(super) fn has_allocated_after(file: &SharedFile, length: u64) -> bool {
     file.accounting::<Account>()
         .is_some_and(|account| account.has_allocated_after(length))
@@ -505,6 +569,35 @@ mod tests {
     use super::*;
     use crate::Vfs;
     use trames_memory::{CgroupMemoryTarget, Memory, MemoryCgroup, MemoryError, Permissions};
+
+    #[test]
+    fn inline_admission_preserves_partial_writes_and_bound_groups() {
+        let file =
+            SharedFile::anonymous_in(trames_shared::SharedBudget::new(4 * PAGE_SIZE as usize))
+                .unwrap();
+        install(&file, false).unwrap();
+        let owner = file.accounting::<Account>().unwrap();
+        let size = PAGE_SIZE as usize;
+        let admit = || owner.admit(0, 2 * size, SharedFileAccess::Write).unwrap();
+        assert!(matches!(admit(), FileCharge::Uncharged(_)));
+        assert!(!prepaid(&file, 0));
+        file.reserve_range(0, size).unwrap();
+        assert!(prepaid(&file, 0));
+        assert!(!prepaid(&file, PAGE_SIZE));
+        assert!(matches!(
+            owner.admit(0, size, SharedFileAccess::Map).unwrap(),
+            FileCharge::Existing
+        ));
+        let target = Arc::new(CgroupMemoryTarget::default());
+        let group = MemoryCgroup::new(None);
+        target.set(Some(group.clone()));
+        let _scope = target.scope();
+        let loan = admit();
+        assert!(matches!(loan, FileCharge::Reserved(_)));
+        assert_eq!(group.current(), size);
+        drop(loan);
+        assert_eq!(group.current(), 0);
+    }
 
     #[test]
     fn root_ranges_merge_across_holes_but_never_absorb_a_charged_page() {
