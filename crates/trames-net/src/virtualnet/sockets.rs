@@ -38,16 +38,17 @@ impl Socket {
         let mut state = self.state.borrow_mut();
         let source = match state.connection {
             Connection::Listening => {
-                if state.listener_ready.is_none() {
+                if state.open_ready.is_none() {
                     let source = Arc::<trames_shared::Readiness>::default();
                     for &h in &state.handles {
                         node.sockets.get_mut::<tcp::Socket>(h).observe_io(Some(h));
                         node.tcp_waiters.insert(h, source.clone());
                     }
-                    state.listener_ready = Some(source);
+                    state.open_ready = Some(source);
                 }
-                state.listener_ready.as_ref().unwrap()
+                state.open_ready.as_ref().unwrap()
             }
+            Connection::Connecting => state.open_ready.get_or_insert_with(Default::default),
             Connection::Connected => {
                 let h = *state.handles.first()?;
                 node.tcp_waiters.entry(h).or_insert_with(|| {
@@ -849,7 +850,7 @@ impl Socket {
         let listen_address = s.listen_endpoint().addr.expect("per-address listener");
         let receive_filter = s.receive_filter();
         s.leave_accept_queue();
-        if state.listener_ready.is_some() {
+        if state.open_ready.is_some() {
             s.observe_io(None);
             n.tcp_waiters.remove(&handle);
         }
@@ -888,7 +889,7 @@ impl Socket {
             requested_bind: None,
             udp_shared: false,
             udp_readable: None,
-            listener_ready: None,
+            open_ready: None,
             receive_filter,
             udp_errors: None,
             udp_group: None,
@@ -1201,7 +1202,7 @@ impl Socket {
                         state.connection = Connection::Idle;
                     }
                     n.dirty = true;
-                    if let Some(source) = state.listener_ready.take() {
+                    if let Some(source) = state.open_ready.take() {
                         i.notifications.push(source);
                     }
                     drop(state);

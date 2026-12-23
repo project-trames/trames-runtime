@@ -840,17 +840,9 @@ impl DirectSyscalls {
         IoAttempt::Complete(result)
     }
     fn socket_wait(&self, call: RetainedSocket, pid: u32, target: &Weak<dyn IoWake>) -> Parked {
-        self.socket_pending(call, IoSignal::new(pid, target.clone()))
-    }
-    fn socket_pending(&self, call: RetainedSocket, signal: Arc<IoSignal>) -> Parked {
         Parked::new(
-            IoCall::new(
-                call.number,
-                call.args,
-                call.deadline,
-                IoRequest::Socket(call),
-            ),
-            signal,
+            IoCall::from_socket(call),
+            IoSignal::new(pid, target.clone()),
             Vec::new(),
         )
     }
@@ -867,10 +859,9 @@ impl DirectSyscalls {
             match turn.enter(&signal, || call.attempt(memory, self.paths.as_ref())) {
                 Ok(result) => result,
                 Err(binding) => {
-                    let pending = self.socket_pending(call, signal);
-                    return core::ops::ControlFlow::Break(admission::blocked(
-                        self, pending, binding,
-                    ));
+                    return core::ops::ControlFlow::Break(
+                        turn.unstarted(self, call, signal, binding),
+                    );
                 }
             }
         } else {
@@ -1315,6 +1306,53 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+    #[test]
+    fn contended_first_connect_rechecks_the_new_transport_before_sleeping() {
+        packet_stack(|| {
+            let fabric = trames_net::Fabric::new().unwrap();
+            let mut v = Vfs::default();
+            v.configure_virtual_network(&fabric, 2, trames_net::NetworkMode::Outbound)
+                .unwrap();
+            let listener = v.socket(2, 1, 0).unwrap();
+            let server = v.socket_fd(listener).unwrap();
+            server.bind("127.0.0.1:34567".parse().unwrap()).unwrap();
+            server.listen(4).unwrap();
+            let mut m = memory();
+            m.write(
+                0x1000,
+                &trames_net::encode_address(server.local_addr().unwrap()),
+            )
+            .unwrap();
+            let (task, _) = target();
+            let wake = Arc::downgrade(&task);
+            for flags in [0, O_NONBLOCK] {
+                let fd = v.socket(2, 1 | flags, 0).unwrap();
+                let client = v.socket_fd(fd).unwrap();
+                let direct = DirectSyscalls::default().with_resources(v.descriptor_factory());
+                let call = direct
+                    .prepare_socket_call(203, [fd as u64, 0x1000, 16, 0, 0, 0], &m)
+                    .unwrap()
+                    .unwrap();
+                let turn = call.turn().unwrap();
+                let owner = IoSignal::new(1, wake.clone());
+                let signal = IoSignal::new(2, wake.clone());
+                let pending = client
+                    .with_control(&owner, |_| {
+                        let binding = turn.enter(&signal, || ()).unwrap_err();
+                        blocked(turn.unstarted(&direct, call, signal.clone(), binding))
+                    })
+                    .ok()
+                    .unwrap();
+                assert!(pending.signal.ready());
+                let expected = if flags == 0 { Ok(0) } else { Err(Errno(115)) };
+                assert!(
+                    matches!(direct.resume(pending, &mut m), IoAttempt::Complete(r) if r == expected)
+                );
+                assert!(server.accept().is_ok());
+                v.close(fd).unwrap();
+            }
+        });
     }
     #[test]
     fn virtual_connect_timeout_survives_handoff_without_rereading_peer_or_fd() {

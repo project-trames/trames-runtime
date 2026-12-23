@@ -324,7 +324,9 @@ struct State {
     requested_bind: Option<SocketAddr>,
     udp_shared: bool,
     udp_readable: Option<Arc<trames_shared::Readiness>>,
-    listener_ready: Option<Arc<trames_shared::Readiness>>,
+    // A passive open shares readiness across its listener slots. An active
+    // open waits on the socket itself until the handshake succeeds or fails.
+    open_ready: Option<Arc<trames_shared::Readiness>>,
     udp_group: Option<u64>,
     nodelay: bool,
     cork: bool,
@@ -539,7 +541,7 @@ impl State {
         waiters: &mut BTreeMap<SocketHandle, Arc<trames_shared::Readiness>>,
     ) {
         let handle = sockets.add(socket);
-        if let Some(source) = &self.listener_ready {
+        if let Some(source) = &self.open_ready {
             sockets
                 .get_mut::<tcp::Socket>(handle)
                 .observe_io(Some(handle));
@@ -1623,10 +1625,14 @@ impl Inner {
                             }
                         }
                     }
-                    socket.connecting.store(
-                        state.connection == Connection::Connecting,
-                        core::sync::atomic::Ordering::Relaxed,
-                    );
+                    if state.connection != Connection::Connecting {
+                        socket
+                            .connecting
+                            .store(false, core::sync::atomic::Ordering::Relaxed);
+                        if let Some(source) = state.open_ready.take() {
+                            self.notifications.push(source);
+                        }
+                    }
                 }
             }
         }
@@ -2128,7 +2134,7 @@ impl Network {
                 requested_bind: None,
                 udp_shared: false,
                 udp_readable: None,
-                listener_ready: None,
+                open_ready: None,
                 receive_filter: None,
                 udp_errors: matches!(kind, 2..=4).then(|| Arc::new(udp_errors::Errors::default())),
                 udp_group: None,
@@ -3005,6 +3011,40 @@ mod shared_lifetime_tests {
         (target, signal)
     }
 
+    #[test]
+    fn active_open_notifies_on_establishment_refusal_and_shutdown() {
+        let fabric = Fabric::new().unwrap();
+        let net = fabric.environment(2, NetworkMode::Full).unwrap();
+        let listener = net.socket(2, 1, 0).unwrap();
+        let address = "127.0.0.1:34038".parse().unwrap();
+        listener.bind(address).unwrap();
+        listener.listen(2).unwrap();
+        let closed = "127.0.0.1:34039".parse().unwrap();
+        for (peer, result) in [
+            (address, Ok(true)),
+            (closed, Err(NetError(111))),
+            (address, Err(NetError(104))),
+        ] {
+            let client = net.socket(2, 1, 0).unwrap();
+            fabric.set_link_faults(1, 0);
+            assert_eq!(client.connect(peer), Err(NetError(115)));
+            assert_eq!(client.connect_complete(), Ok(false));
+            let (_target, signal) = tcp_io_waiter();
+            let _subscription = client.subscribe_tcp_ready(&signal).unwrap();
+            assert!(!signal.ready());
+            fabric.set_link_faults(0, 0);
+            if result == Err(NetError(104)) {
+                client.shutdown(2).unwrap();
+            } else {
+                // Let the transport retransmit the lost SYN without polling the caller.
+                fabric.0.borrow_mut().started -= Duration::from_secs(2);
+                fabric.tick();
+            }
+            assert!(signal.ready());
+            assert_eq!(client.resume_connect(), result);
+            assert!(client.state.borrow().open_ready.is_none());
+        }
+    }
     #[test]
     fn growing_listener_retains_reset_child_until_accepted() {
         let fabric = Fabric::new().unwrap();
