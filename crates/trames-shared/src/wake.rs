@@ -225,6 +225,12 @@ impl IoSignal {
     pub(crate) fn exclusive_key(&self) -> Option<u64> {
         self.exclusive.as_ref().map(|w| w.key)
     }
+    /// A failed admission has not registered the file interest yet. Its
+    /// unlock must retry registration, even if the file is not ready. Running
+    /// the exclusive predicate here could reacquire and release the same lock.
+    pub(crate) fn retry_parent(&self) -> Option<Arc<Self>> {
+        self.exclusive.as_ref()?.parent.upgrade()
+    }
     pub fn ready(&self) -> bool {
         self.fired.load(Ordering::Relaxed)
     }
@@ -240,7 +246,10 @@ impl IoSignal {
     }
     pub(crate) fn fire(self: &Arc<Self>) -> bool {
         if let Some(wake) = &self.exclusive {
-            return (wake.ready)() && wake.parent.upgrade().is_some_and(|p| p.fire());
+            return wake
+                .parent
+                .upgrade()
+                .is_some_and(|p| (wake.ready)() && p.fire());
         }
         if !self.fired.swap(true, Ordering::Release) {
             if let Some(target) = self.target.upgrade() {

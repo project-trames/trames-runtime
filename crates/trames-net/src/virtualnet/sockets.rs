@@ -1843,15 +1843,17 @@ impl Socket {
         }
     }
     pub fn poll(&self, events: u16) -> Result<u16> {
-        self.poll_state(events).map(|p| p.0)
+        self.sample_poll(events, true).map(|p| p.0)
     }
-    pub(crate) fn poll_state(&self, events: u16) -> Result<(u16, [u64; 2])> {
+    pub(crate) fn sample_poll(&self, events: u16, drive: bool) -> Result<(u16, [u64; 2])> {
         let mut i = self.network.0.fabric.0.borrow_mut();
-        i.observe();
-        let ready = self.readiness(&mut i, events)?;
+        if drive {
+            i.observe();
+        }
+        let ready = self.readiness(&mut i, events, drive)?;
         Ok((ready, self.epoch(&i)))
     }
-    fn readiness(&self, i: &mut Inner, events: u16) -> Result<u16> {
+    fn readiness(&self, i: &mut Inner, events: u16, arm: bool) -> Result<u16> {
         let state = self.state.borrow();
         if self.kind == 1 && state.connection == Connection::Idle {
             return Ok(16 | (events & (4 | 0x100)));
@@ -1891,7 +1893,7 @@ impl Socket {
                         || state.read_closed
                     {
                         ready |= 1 | 0x40;
-                    } else if threshold > 1 && events & (1 | 0x40) != 0 {
+                    } else if arm && threshold > 1 && events & (1 | 0x40) != 0 {
                         s.wait_for_readable_bytes(threshold);
                     }
                     if matches!(

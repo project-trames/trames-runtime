@@ -982,10 +982,20 @@ impl Socket {
     /// Capture the readiness mask and both edge counters in the same
     /// transport turn. A native descriptor may have no software counters.
     pub fn poll_state(&self, events: u16) -> Result<(u16, [u64; 2])> {
+        self.sample_poll(events, true)
+    }
+
+    /// A notification predicate must only sample transport readiness. Driving
+    /// the fabric here would publish fresh notifications to this same waiter.
+    pub fn peek_poll(&self, events: u16) -> Result<(u16, [u64; 2])> {
+        self.sample_poll(events, false)
+    }
+
+    fn sample_poll(&self, events: u16, drive: bool) -> Result<(u16, [u64; 2])> {
         let _operation = self.operation.observe();
         match &self.backend {
-            SocketBackend::Virtual(s) => s.poll_state(events),
-            SocketBackend::Hybrid(s) => s.poll_state(events),
+            SocketBackend::Virtual(s) => s.sample_poll(events, drive),
+            SocketBackend::Hybrid(s) => s.sample_poll(events, drive),
             SocketBackend::Native(s) => Ok((s.poll(events)?, s.poll_epoch().unwrap_or_default())),
             SocketBackend::Packet(s) => Ok((s.poll(events)?, s.poll_epoch())),
             SocketBackend::Netlink(s) => Ok((s.poll(events)?, s.poll_epoch())),

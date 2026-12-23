@@ -3706,6 +3706,17 @@ mod work_tests {
         let addr = "127.0.0.1:34804".parse().unwrap();
         rx.bind(addr).unwrap();
         tx.bind("127.0.0.1:34805".parse().unwrap()).unwrap();
+        let polls = || fabric.0.borrow().nodes.values().next().unwrap().polls;
+        // With no driver a real poll must advance the protocol, but a
+        // notification sampling the same socket cannot start another turn.
+        for node in fabric.0.borrow_mut().nodes.values_mut() {
+            node.dirty = true;
+        }
+        let before = polls();
+        assert_eq!(rx.peek_poll(1).unwrap().0, 0);
+        assert_eq!(polls(), before);
+        assert_eq!(rx.poll_state(1).unwrap().0, 0);
+        assert!(polls() > before);
         let mut driver = ProtocolEntry::new(net.protocol(), Arc::downgrade(&target));
         let progress = |driver: &mut ProtocolEntry| {
             driver
@@ -3713,7 +3724,6 @@ mod work_tests {
                 .unwrap();
         };
         progress(&mut driver);
-        let polls = || fabric.0.borrow().nodes.values().next().unwrap().polls;
         let start = polls();
         let signal = IoSignal::new(1, Arc::downgrade(&target));
         let _wait = rx.subscribe_io_ready(&signal, true).unwrap();

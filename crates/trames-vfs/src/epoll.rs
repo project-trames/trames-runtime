@@ -403,6 +403,34 @@ mod tests {
         assert_eq!(waits[1..3].iter().filter(|w| w.0.ready()).count(), 1);
     }
     #[test]
+    fn exclusive_virtual_socket_wakes_on_each_fresh_datagram() {
+        let mut v = Vfs::default();
+        let fabric = trames_net::Fabric::new().unwrap();
+        v.configure_virtual_network(&fabric, 2, NetworkMode::Full)
+            .unwrap();
+        let rx = v.socket(2, 2, 0).unwrap();
+        let tx = v.socket(2, 2, 0).unwrap();
+        let addr = "127.0.0.1:34814".parse().unwrap();
+        let receiver = v.socket_fd(rx).unwrap();
+        receiver
+            .bind_bytes(&trames_net::encode_address(addr))
+            .unwrap();
+        let sender = v.socket_fd(tx).unwrap();
+        let ep = v.epoll_create(0).unwrap();
+        v.epoll_ctl(ep, 1, rx, EXCLUSIVE | 1, 23).unwrap();
+        let fd = v.direct_descriptors().get(ep).unwrap();
+        let wake: Arc<dyn IoWake> = Arc::new(Wake);
+        for byte in [42, 43] {
+            let signal = IoSignal::new(1, Arc::downgrade(&wake));
+            let _subscriptions = fd.subscribe(&signal);
+            assert!(!signal.ready());
+            sender.send(&[byte], 0, Some(addr)).unwrap();
+            assert!(signal.ready());
+            assert_eq!(fd.epoll_wait(1).unwrap(), vec![(1, 23)]);
+            assert_eq!(receiver.recv(1, 0).unwrap().data, [byte]);
+        }
+    }
+    #[test]
     fn exclusive_registration_is_add_only_and_cannot_target_another_epoll() {
         let mut v = Vfs::default();
         let event = v.eventfd(0, 0).unwrap();

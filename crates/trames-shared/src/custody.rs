@@ -36,6 +36,10 @@ struct State<T> {
     ready: Arc<Readiness>,
 }
 impl<T> State<T> {
+    fn subscribe_retry(&self, signal: &Arc<IoSignal>) -> IoSubscription {
+        let parent = signal.retry_parent();
+        self.ready.subscribe(parent.as_ref().unwrap_or(signal))
+    }
     // Synchronous control paths such as final endpoint retirement cannot
     // return a continuation. Wait only for another executor, never for a
     // conflicting RefCell borrow held on this same stack.
@@ -48,7 +52,7 @@ impl<T> State<T> {
         {
             self.value.try_lock().unwrap_or_else(|| {
                 crate::sync::wait_control(|signal| {
-                    try_or_wait(|| self.value.try_lock(), || self.ready.subscribe(signal))
+                    try_or_wait(|| self.value.try_lock(), || self.subscribe_retry(signal))
                 })
             })
         }
@@ -62,7 +66,7 @@ impl<T: Send> crate::ResourceWait for State<T> {
         true
     }
     fn subscribe(&self, signal: &Arc<IoSignal>) -> alloc::vec::Vec<IoSubscription> {
-        alloc::vec![self.ready.subscribe(signal)]
+        alloc::vec![self.subscribe_retry(signal)]
     }
 }
 pub struct Custody<T>(Arc<State<T>>);
@@ -105,7 +109,7 @@ impl<T> Custody<T> {
         !self.0.value.is_locked()
     }
     pub fn subscribe(&self, signal: &Arc<IoSignal>) -> IoSubscription {
-        self.0.ready.subscribe(signal)
+        self.0.subscribe_retry(signal)
     }
     pub fn borrow(&self) -> CustodyRead<'_, T> {
         let guard = self.0.value.lock();
@@ -399,6 +403,23 @@ mod tests {
         let wake: Arc<dyn IoWake> = Arc::new(Wake(tx));
         let signal = IoSignal::new(1, Arc::downgrade(&wake));
         (wake, signal, rx)
+    }
+    #[test]
+    fn contended_exclusive_registration_retries_without_polling_the_locked_source() {
+        let state = Custody::new(());
+        let (_wake, parent, events) = signal();
+        let exclusive = IoSignal::exclusive(&parent, 17, || {
+            panic!("unlock must not run the file readiness callback")
+        });
+        let held = state.borrow_mut();
+        let retry = state.borrow_mut_on(&exclusive).err().unwrap();
+        drop(held);
+        assert!(parent.ready());
+        events.try_recv().unwrap();
+        drop(retry);
+        parent.reset();
+        drop(state.borrow_mut());
+        assert!(!parent.ready());
     }
     #[test]
     fn original_owned_guards_and_permits_keep_allocation_and_refcell_exclusion() {

@@ -1332,6 +1332,12 @@ impl DirectFd {
         if let ByteResource::ProcWatch(watch) = &self.resource {
             return watch.poll(events);
         }
+        if let ByteResource::SocketPoll(socket) = &self.resource {
+            return socket
+                .upgrade()
+                .and_then(|s| s.poll_state(events).ok())
+                .unwrap_or((32, [0; 2]));
+        }
         self.peek_poll(events)
     }
     pub(super) fn peek_poll(&self, events: u16) -> (u16, [u64; 2]) {
@@ -1340,7 +1346,7 @@ impl DirectFd {
             ByteResource::TcpPoll(tcp) => tcp.poll(events).unwrap_or((32, [0; 2])),
             ByteResource::SocketPoll(socket) => socket
                 .upgrade()
-                .and_then(|s| s.poll_state(events).ok())
+                .and_then(|s| s.peek_poll(events).ok())
                 .unwrap_or((32, [0; 2])),
             ByteResource::MessageQueue(q) => q.poll(events),
             ByteResource::Fuse(file) => file.poll(events),

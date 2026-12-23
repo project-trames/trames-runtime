@@ -564,15 +564,15 @@ impl Socket {
         }
         Ok(out)
     }
-    pub fn poll_state(&self, events: u16) -> Result<(u16, [u64; 2])> {
+    pub(crate) fn sample_poll(&self, events: u16, drive: bool) -> Result<(u16, [u64; 2])> {
         let path = self.path.get();
         if path == Path::Guest {
-            return self.guest()?.poll_state(events);
+            return self.guest()?.sample_poll(events, drive);
         }
         let native = self.native()?;
         let ready = native.poll(events)?;
         let (other, guest) = if path == Path::Both {
-            self.guest()?.poll_state(events)?
+            self.guest()?.sample_poll(events, drive)?
         } else {
             (
                 0,
