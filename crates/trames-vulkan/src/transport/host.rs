@@ -176,61 +176,94 @@ impl Lane {
 
 // The driver can notify during subscribe or the deciding poll. Publish
 // exactly once, and only if that poll actually left a job pending.
-struct InlineJob {
+struct JobRoute {
     binding: Weak<Binding>,
     job: u64,
-    require_clean: bool,
+    op: u64,
 }
 struct JobWake {
     events: Arc<dyn trames_wayland::device::Events>,
     token: u64,
     state: AtomicU8,
-    inline: Option<InlineJob>,
+    route: Option<JobRoute>,
 }
 impl JobWake {
     const FIRED: u8 = 1;
     const ARMED: u8 = 2;
     fn arrive(&self, bit: u8) {
         let previous = self.state.fetch_or(bit, Ordering::AcqRel);
-        if matches!(
+        if !matches!(
             (previous, bit),
             (Self::FIRED, Self::ARMED) | (Self::ARMED, Self::FIRED)
         ) {
-            if let Some(inline) = &self.inline {
-                if self.events.supports_completion() {
-                    if let Some(binding) = inline.binding.upgrade() {
-                        let call = binding.context.prepare_job(inline.job);
-                        if let Some(mut lease) = call.try_lock() {
-                            if !inline.require_clean || lease.clean_device() != u64::MAX {
-                                if !binding.jobs.lock().unwrap().contains_key(&inline.job) {
-                                    return;
-                                }
-                                let mut empty = Image {
-                                    input: &[],
-                                    output: Vec::new(),
-                                    capacity: 0,
-                                };
-                                if let Ok(Some(value)) = lease.poll(&mut empty, inline.job) {
-                                    if empty.output.is_empty() {
-                                        let clean = lease.clean_device();
-                                        let removed =
-                                            binding.jobs.lock().unwrap().remove(&inline.job);
-                                        let won = removed.is_some();
-                                        drop(lease);
-                                        drop(removed);
-                                        if won {
-                                            self.events.post_done(self.token, value, clean);
-                                        }
-                                        return;
-                                    }
-                                }
-                            }
-                        };
-                    }
-                }
-            }
-            self.events.post(self.token);
+            return;
         }
+        if let Some(route) = &self.route {
+            let Some(binding) = route.binding.upgrade() else {
+                return;
+            };
+            if matches!(route.op, 2 | 9 | 201 | 202)
+                && self.events.supports_completion()
+                && self.complete_inline(&binding, route)
+            {
+                return;
+            }
+            if !self.current(&binding, route.job) {
+                return;
+            }
+        }
+        self.events.post(self.token);
+    }
+    // A re-poll can arm a different subscription to the very same job.
+    // Only the callback installed by that poll may consume its reply.
+    fn current(&self, binding: &Binding, job: u64) -> bool {
+        binding
+            .jobs
+            .lock()
+            .unwrap()
+            .get(&job)
+            .is_some_and(|pending| pending.belongs_to(self))
+    }
+    fn complete_inline(&self, binding: &Binding, route: &JobRoute) -> bool {
+        let call = binding.context.prepare_job(route.job);
+        let Some(mut lease) = call.try_lock() else {
+            return false;
+        };
+        if matches!(route.op, 201 | 202) && lease.clean_device() == u64::MAX {
+            return false;
+        }
+        if !self.current(binding, route.job) {
+            return true;
+        }
+        let mut empty = Image {
+            input: &[],
+            output: Vec::new(),
+            capacity: 0,
+        };
+        let Ok(Some(value)) = lease.poll(&mut empty, route.job) else {
+            return false;
+        };
+        if !empty.output.is_empty() {
+            return false;
+        }
+        let clean = lease.clean_device();
+        let removed = {
+            let mut jobs = binding.jobs.lock().unwrap();
+            if jobs
+                .get(&route.job)
+                .is_some_and(|pending| pending.belongs_to(self))
+            {
+                jobs.remove(&route.job)
+            } else {
+                None
+            }
+        };
+        drop(lease);
+        if let Some(job) = removed {
+            drop(job);
+            self.events.post_done(self.token, value, clean);
+        }
+        true
     }
 }
 impl IoWake for JobWake {
@@ -246,6 +279,13 @@ struct PendingJob {
     _subscription: JobSubscription,
 }
 
+impl PendingJob {
+    fn belongs_to(&self, wake: &JobWake) -> bool {
+        self.wake
+            .as_deref()
+            .is_some_and(|active| core::ptr::eq(active, wake))
+    }
+}
 struct Binding {
     context: Context,
     // A subscription owns its signal through completion. Only table edits
@@ -928,14 +968,14 @@ impl Service {
         &self,
         context: u64,
         token: u64,
-        inline: Option<InlineJob>,
+        route: Option<JobRoute>,
     ) -> (Arc<IoSignal>, Option<Arc<JobWake>>) {
         if let Some(events) = self.events.as_ref().filter(|_| token != 0) {
             let wake = Arc::new(JobWake {
                 events: events.clone(),
                 token,
                 state: AtomicU8::new(0),
-                inline,
+                route,
             });
             let target: Arc<dyn IoWake> = wake.clone();
             return (IoSignal::new(0, Arc::downgrade(&target)), Some(wake));
@@ -966,12 +1006,12 @@ impl Service {
         image: &mut Image<'_>,
         token: u64,
     ) {
-        let inline = matches!(op, 2 | 9 | 201 | 202).then(|| InlineJob {
+        let route = JobRoute {
             binding: Arc::downgrade(binding),
             job: p.job,
-            require_clean: matches!(op, 201 | 202),
-        });
-        let (signal, wake) = self.subscribe_job(p.context, token, inline);
+            op,
+        };
+        let (signal, wake) = self.subscribe_job(p.context, token, Some(route));
         let subscription = lease.subscribe_compile(p.job, &signal);
         match lease.poll(image, p.job) {
             Ok(Some(value)) => {
@@ -991,7 +1031,7 @@ impl Service {
                         .min(u128::from(u64::MAX - 1)) as u64;
                 }
                 let is_compile = u64::from(lease.is_compile(p.job));
-                binding.jobs.lock().unwrap().insert(
+                let displaced = binding.jobs.lock().unwrap().insert(
                     p.job,
                     PendingJob {
                         op,
@@ -1003,6 +1043,7 @@ impl Service {
                 // Release the graph lease before arming JobWake so an immediate
                 // inline completion never contends with or deadlocks this thread.
                 drop(lease);
+                drop(displaced);
                 if let Some(wake) = wake {
                     wake.arrive(JobWake::ARMED);
                 }
@@ -1132,6 +1173,50 @@ mod tests {
         second.arrive(JobWake::FIRED);
         assert_eq!(*queue.0.lock().unwrap(), [11, 12]);
         assert!(service.subscribe(1, 0).1.is_none());
+    }
+
+    #[test]
+    fn old_callback_cannot_consume_or_wake_a_rearmed_job() {
+        let queue = Arc::new(Queue::default());
+        let mut service = device();
+        service.events = Some(queue.clone());
+        let id = open(&service);
+        let binding = service.bindings.lock().unwrap()[&id].clone();
+        let install = |token| {
+            let (signal, wake) = service.subscribe_job(
+                id,
+                token,
+                Some(JobRoute {
+                    binding: Arc::downgrade(&binding),
+                    job: 7,
+                    op: 9,
+                }),
+            );
+            let wake = wake.unwrap();
+            let source = Arc::new(trames_shared::Readiness::default());
+            let old = binding.jobs.lock().unwrap().insert(
+                7,
+                PendingJob {
+                    op: 9,
+                    wake: Some(wake.clone()),
+                    _subscription: (source.subscribe(&signal), None),
+                    _signal: signal,
+                },
+            );
+            drop(old);
+            wake.arrive(JobWake::ARMED);
+            wake
+        };
+        let old = install(10);
+        let fresh = install(11);
+        old.arrive(JobWake::FIRED);
+        assert!(queue.0.lock().unwrap().is_empty());
+        fresh.arrive(JobWake::FIRED);
+        assert_eq!(*queue.0.lock().unwrap(), [11]);
+        let late = install(12);
+        drop(binding.jobs.lock().unwrap().remove(&7));
+        late.arrive(JobWake::FIRED);
+        assert_eq!(*queue.0.lock().unwrap(), [11]);
     }
 
     #[test]

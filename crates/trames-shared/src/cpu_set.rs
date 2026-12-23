@@ -315,6 +315,7 @@ impl Affinity {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
     use core::sync::atomic::Ordering::{AcqRel, Acquire};
     #[test]

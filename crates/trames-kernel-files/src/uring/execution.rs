@@ -106,7 +106,7 @@ impl<R: Operation, F, D> Execution<'_, R, F, D> {
                 self.retry(pass, r);
                 continue;
             }
-            return Step::Posted(self.finish(pass, (layout, memory), clock, r, result, 0));
+            return Step::Posted(self.finish(pass, (layout, memory), clock, r, result, (0, false)));
         }
         Step::Idle
     }
@@ -128,13 +128,26 @@ impl<R: Operation, F, D> Execution<'_, R, F, D> {
         result: Option<Outcome>,
         flags: u32,
     ) -> (bool, Option<R>) {
-        self.running.remove(&r.sequence);
-        match result {
-            None => self.retry(pass, r),
-            Some(Err(Errno(11))) if r.error.is_none() && !r.nowait() => self.retry(pass, r),
-            Some(outcome) => return (true, self.finish(pass, ring, clock, r, outcome, flags)),
-        }
-        (false, None)
+        let issued = self
+            .running
+            .remove(&r.sequence)
+            .expect("issued ring request");
+        let terminal = match result {
+            Some(Err(Errno(11))) if r.error.is_none() && !r.nowait() => None,
+            other => other,
+        };
+        let outcome = match terminal {
+            Some(actual) => actual,
+            None if issued.exiting => Err(Errno(125)),
+            None => {
+                self.retry(pass, r);
+                return (false, None);
+            }
+        };
+        (
+            true,
+            self.finish(pass, ring, clock, r, outcome, (flags, issued.exiting)),
+        )
     }
 
     fn finish(
@@ -144,12 +157,14 @@ impl<R: Operation, F, D> Execution<'_, R, F, D> {
         clock: &impl Clock<Instant = R::Instant>,
         mut r: R,
         result: Outcome,
-        flags: u32,
+        (flags, exiting): (u32, bool),
     ) -> Option<R> {
         let (value, success) = result.unwrap_or_else(|e| (-(e.0 as i32), false));
         r.shots = r.shots.saturating_add(1);
-        let more =
-            r.error.is_none() && r.sqe.more(value, r.shots) && self.queue.shot_fits(layout, memory);
+        let more = !exiting
+            && r.error.is_none()
+            && r.sqe.more(value, r.shots)
+            && self.queue.shot_fits(layout, memory);
         if r.error.is_none() {
             if let Some(event) = self.eventfd {
                 event.issued(self.queue, &r.sqe);
@@ -190,10 +205,15 @@ impl<R: Operation, F, D> Execution<'_, R, F, D> {
         retired.len() - start
     }
     pub fn cancel_task(&mut self, owner: u64, task: u32, retired: &mut Vec<R>) -> usize {
+        for issue in self.running.values_mut() {
+            if issue.owner == owner && issue.task == task {
+                issue.exiting = true;
+            }
+        }
         self.remove(retired, |r| r.owner == owner && r.task == task)
     }
     fn cancel(&mut self, r: &R, retired: &mut Vec<R>) -> Outcome {
-        let cancel = Cancel::decode(&r.sqe, r.owner, r.key())?;
+        let cancel = Cancel::decode(&r.sqe, r.key())?;
         if cancel.all() {
             let count = self.remove(retired, |p| {
                 p.sequence < r.sequence && cancel.matches(&p.running())

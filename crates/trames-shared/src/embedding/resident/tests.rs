@@ -157,6 +157,7 @@ fn shutdown_cancels_outside_the_gate_and_rejects_reentry() {
         fn drop(&mut self) {
             assert!(!crate::spin::current().disabled());
             assert!(self.0.submit(Box::new(|| panic!())).is_err());
+            assert!(self.0.dispatch(72, Box::new(|| panic!())).is_err());
             self.1.fetch_add(1, Relaxed);
         }
     }
@@ -586,4 +587,24 @@ fn task_mutex_returns_the_lane_before_unlock_and_resumes_after_release() {
             })
             .unwrap();
     });
+}
+
+#[test]
+fn shutdown_consumed_by_nested_control_wait_cannot_park_the_outer_executor() {
+    // Events::sleep rejects any attempt to sleep on CPU 0.
+    let board = board(Arc::default());
+    board
+        .enter(|driver| {
+            let owner = board.clone();
+            driver
+                .submit(Box::new(move || {
+                    let wait = EmbeddingWait::new().unwrap();
+                    owner.shutdown();
+                    executors().unwrap().wait_control(wait.signal());
+                    assert!(!owner.lanes[0].idle.has_pending());
+                }))
+                .unwrap();
+            driver.serve().unwrap();
+        })
+        .unwrap();
 }

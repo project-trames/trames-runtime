@@ -45,6 +45,8 @@ pub trait Operation: DerefMut<Target = Request<Self::Instant>> {
     fn has_selection(&self) -> bool;
     fn running(&self) -> UringRunning {
         UringRunning {
+            task: self.task,
+            exiting: false,
             owner: self.owner,
             key: self.key(),
             data: self.sqe.user_data(),

@@ -153,6 +153,10 @@ impl UringSqe {
 }
 
 pub struct UringRunning {
+    // The issuer owns the request outside the ring gate. Task exit revokes
+    // permission to requeue it, but cannot discard an actual I/O result.
+    pub(super) task: u32,
+    pub(super) exiting: bool,
     pub owner: u64,
     pub key: Option<usize>,
     pub data: u64,
@@ -163,7 +167,9 @@ pub struct UringRunning {
 /// file now occupying a reused descriptor. Match executing requests with
 /// the same predicate as pending requests to distinguish EALREADY/ENOENT.
 pub struct Cancel {
-    source: UringRunning,
+    key: Option<usize>,
+    data: u64,
+    operation: u8,
     flags: u32,
     opcode: u8,
 }
@@ -181,16 +187,13 @@ impl Cancel {
             _ => Err(Errno(22)),
         }
     }
-    pub fn decode(s: &UringSqe, owner: u64, key: Option<usize>) -> Result<Self> {
+    pub fn decode(s: &UringSqe, key: Option<usize>) -> Result<Self> {
         Self::validate(s)?;
         let flags = s.op_flags();
         Ok(Self {
-            source: UringRunning {
-                owner,
-                key,
-                data: s.address(),
-                opcode: s.opcode(),
-            },
+            key,
+            data: s.address(),
+            operation: s.opcode(),
             flags,
             opcode: s.length() as u8,
         })
@@ -199,13 +202,13 @@ impl Cancel {
         self.flags & 5 != 0
     }
     pub fn matches(&self, target: &UringRunning) -> bool {
-        let s = &self.source;
         // The ring is the cancellation domain. A shared ring may be
         // controlled from a peer mm without touching that mm's user bytes.
         (self.flags & 4 != 0
-            || ((self.flags & 2 == 0 || target.key.is_some() && target.key == s.key)
+            || ((self.flags & 2 == 0 || target.key.is_some() && target.key == self.key)
                 && (self.flags & 32 == 0 || target.opcode == self.opcode)
-                && (self.flags & (2 | 32) != 0 && self.flags & 16 == 0 || target.data == s.data)))
-            && matches!((s.opcode, target.opcode), (14, _) | (7, 6) | (12, 11))
+                && (self.flags & (2 | 32) != 0 && self.flags & 16 == 0
+                    || target.data == self.data)))
+            && matches!((self.operation, target.opcode), (14, _) | (7, 6) | (12, 11))
     }
 }

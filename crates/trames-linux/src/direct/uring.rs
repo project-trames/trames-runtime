@@ -417,7 +417,7 @@ impl RingOps for Ring {
                 } else {
                     None
                 };
-            deferred |= result.is_none();
+            let checkpoint = result.is_none();
             let (posted, retired) = state.execution().resume(
                 &mut pass,
                 (self.layout, self),
@@ -426,6 +426,7 @@ impl RingOps for Ring {
                 result,
                 flags,
             );
+            deferred |= checkpoint && !posted;
             notify |= posted;
             drop(state);
             drop(completed_selection);

@@ -420,25 +420,17 @@ impl Linux {
         changed
     }
     pub fn cancel_uring(&mut self, memory: &mut Memory, task: u32) {
+        // The in-progress enter may hold the final reference after close.
+        let rings = self.uring_rings();
         if let Some(call) = self.uring_enters.remove(&task) {
             call.cancel();
         }
-        let owner = memory.instruction_identity().0;
-        let scope = self
-            .uring_actor
-            .get()
-            .and_then(|actor| actor.scope(owner, task))
-            .map(|scope| {
-                let revision = scope.revision();
-                (scope, revision)
-            });
-        crate::UringActor::cancel_task_rings(self.uring_rings(), owner, task);
-        if let Some(actor) = self.uring_actor.get() {
-            actor.forget_rings(task);
-        }
-        if let (Some(actor), Some((scope, revision))) = (self.uring_actor.get(), scope) {
-            actor.finish_scope(&scope, revision);
-        }
+        crate::UringActor::cancel_task_rings(
+            self.uring_actor.get().map(Arc::as_ref),
+            rings,
+            memory.instruction_identity().0,
+            task,
+        );
     }
     pub fn uring_deadline(&self) -> Option<Instant> {
         self.uring_rings()

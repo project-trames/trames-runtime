@@ -148,13 +148,17 @@ impl Resident {
     /// Close each producer queue before cancelling its unclaimed device jobs.
     /// Never run destructors or interrupt another CPU under the link gate.
     pub fn shutdown(&self) {
-        for (cpu, lane) in self.lanes.iter().enumerate() {
-            let cancelled = lane.queue.with(|q| {
+        // A cancellation can dispatch to a different CPU. Close all lanes
+        // before releasing the first captured job. No two gates nest.
+        for lane in &self.lanes {
+            lane.queue.with(|q| {
                 q.closed = true;
                 lane.pending.store(false, Relaxed);
-                core::mem::take(&mut q.devices)
             });
+        }
+        for (cpu, lane) in self.lanes.iter().enumerate() {
             self.notify(cpu);
+            let cancelled = lane.queue.with(|q| core::mem::take(&mut q.devices));
             drop(cancelled);
         }
     }
@@ -190,6 +194,9 @@ impl Driver {
         let lane = self.lane();
         let next = lane.queue.with(|q| {
             if device {
+                if q.closed {
+                    return None;
+                }
                 let next = q.devices.pop();
                 lane.pending.store(!q.devices.is_empty(), Relaxed);
                 next
@@ -227,7 +234,9 @@ impl Driver {
             // An outer CPU can outlive the turn that registered a protocol.
             // Recheck after callbacks (including first subscription) and
             // arm the next transport deadline even without a waiting task.
-            if self.run(false) || self.io_pending() {
+            // A device callback can consume the shutdown edge in a nested
+            // control wait. Recheck the actual gate before sleeping.
+            if self.run(false) || self.io_pending() || self.lane().queue.with(|q| q.closed) {
                 continue;
             }
             self.idle(self.protocols.deadline(), IdleReason::Executor);

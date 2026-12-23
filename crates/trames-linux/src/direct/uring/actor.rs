@@ -446,17 +446,20 @@ impl UringActor {
     /// Accepted native jobs retain their own staging; CQ and endpoint callbacks
     /// run only after the original ring lock has been released.
     pub fn cancel_task(&self, owner: u64, task: u32) {
-        let scope = self.scope(owner, task).map(|scope| {
-            let revision = scope.revision();
-            (scope, revision)
-        });
-        Self::cancel_task_rings(self.rings(), owner, task);
-        self.forget_rings(task);
-        if let Some((scope, revision)) = scope {
-            self.finish_scope(&scope, revision);
-        }
+        Self::cancel_task_rings(Some(self), self.rings(), owner, task);
     }
-    pub(crate) fn cancel_task_rings(rings: Vec<Arc<Uring>>, owner: u64, task: u32) {
+    pub(crate) fn cancel_task_rings(
+        actor: Option<&Self>,
+        rings: Vec<Arc<Uring>>,
+        owner: u64,
+        task: u32,
+    ) {
+        let scope = actor
+            .and_then(|actor| actor.scope(owner, task))
+            .map(|scope| {
+                let revision = scope.revision();
+                (scope, revision)
+            });
         for ring in rings {
             let mut retired = Vec::new();
             let mut state = ring.state.lock().unwrap();
@@ -467,6 +470,12 @@ impl UringActor {
             drop(state);
             drop(retired);
             ring.notify_completion(event);
+        }
+        if let Some(actor) = actor {
+            actor.forget_rings(task);
+            if let Some((scope, revision)) = scope {
+                actor.finish_scope(&scope, revision);
+            }
         }
     }
     pub(crate) fn take_file_size_signal(&self) -> bool {
