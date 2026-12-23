@@ -665,10 +665,15 @@ impl<C: Cpu> Epoch<C> {
         if !self.runnable.local(slot) && !self.fill_local(slot) {
             // No execution right changes hands. A simultaneous enqueue is
             // observed by the ordinary preemption check on this same CPU.
-            if action == Return::Yield || domain.interrupted() {
+            if domain.interrupted() {
                 return Err(current);
             }
             let complete = match action {
+                // A preemption request may outlive its competitor. Keep the
+                // current admission, but still return through the worker for
+                // a fresh execution token and quantum. A failed steal alone
+                // does not prove there is no runnable work.
+                Return::Yield => self.runnable.is_empty() && !current.guest_waiting(),
                 Return::Wait => current.waiting.as_ref().is_some_and(WaitState::woken),
                 Return::Io => current.io.waiting().unwrap().signal.ready(),
                 Return::Hardware => current.hardware_wait.as_ref().unwrap().ready(),
@@ -680,6 +685,9 @@ impl<C: Cpu> Epoch<C> {
             }
             if let Some(ticket) = claim.take() {
                 assert!(ticket.end_return());
+            }
+            if action == Return::Yield {
+                current.rearm_signals();
             }
             if !current.resolve_return(
                 action,
@@ -926,17 +934,17 @@ impl<C: Cpu> Epoch<C> {
         }
         Some(lane)
     }
-    pub(super) fn control_idle<'a>(
-        &'a self,
-        q: QueueGuard<'a, C>,
+    pub(super) fn control_idle(
+        &self,
+        q: QueueGuard<'_, C>,
         slot: usize,
         deadline: Option<Instant>,
         sleep: &mut CpuIdle,
-    ) -> QueueGuard<'a, C> {
+    ) -> Link<C> {
         if let Err(error) = sleep.prepare(deadline) {
             drop(q);
             self.fail_host_io(error);
-            return self.queues.lock();
+            return None;
         }
         let mut lane = self.lanes[slot].lock();
         self.arm(slot, &mut lane, sleep);
@@ -956,8 +964,16 @@ impl<C: Cpu> Epoch<C> {
         }
         #[cfg(all(test, trames_interpreter_conformance))]
         self.changed.notify_all();
-        drop(self.sleep_lane(slot, lane, sleep, Some(q)));
-        self.queues.lock()
+        let lane = self.sleep_lane(slot, lane, sleep, Some(q))?;
+        // Preserve dispatch_selected's relay for other runnable tasks and
+        // for a timer that may need another sleeping executor.
+        if self.runnable.len() != 1
+            || (!self.sleeping_slots.is_empty(Ordering::Acquire)
+                && self.preemption_hint().is_some())
+        {
+            return None;
+        }
+        self.resume_local(slot, lane)
     }
 }
 
@@ -1094,37 +1110,40 @@ impl<C: Cpu> Epoch<C> {
 
         // We no longer own a job. A wake for service, shutdown, an indexed
         // event or initial placement continues at the coordinated selector.
-        let Some(mut lane) = self.sleep_lane(slot, lane, sleep, None) else {
-            return Ok(None);
-        };
+        Ok(self
+            .sleep_lane(slot, lane, sleep, None)
+            .and_then(|lane| self.resume_local(slot, lane)))
+    }
+
+    // Both idle paths return with the lane locked and the sleeper disarmed.
+    // Failed admission leaves the original job in place for the controller.
+    pub(super) fn resume_local(&self, slot: usize, mut lane: LaneGuard<'_, C>) -> Link<C> {
         if self.running_slots.is_empty(Ordering::Acquire)
             || lane.len != 1
             || !self.local_service_clear()
         {
-            return Ok(None);
+            return None;
         }
-        let Some(index) = lane.select(slot) else {
-            return Ok(None);
-        };
+        let index = lane.select(slot)?;
         let next = lane.jobs().nth(index).unwrap();
         if next.work.memory.is_none() {
-            return Ok(None);
+            return None;
         }
         let domain = next.domain.as_ref().expect("registered job");
         if !domain.admit_local() {
-            return Ok(None);
+            return None;
         }
         // The first running CPU must invalidate the controller's idle
         // observation. Do not withdraw the job until both claims succeed.
         if !self.running_slots.try_local_change(slot, true) {
             domain.release_cpu();
-            return Ok(None);
+            return None;
         }
         let mut next = lane.remove(index);
         self.runnable.change(slot, 1, 0);
         lane.account(&next);
         drop(lane);
         Self::bind_cpu(&mut next, slot);
-        Ok(Some(next))
+        Some(next)
     }
 }

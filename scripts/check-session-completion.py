@@ -84,9 +84,13 @@ def task_contract(dispatch, workers, cold, queue, local, direct, futex, files):
     assert 'self.lanes[' in rotate and 'self.queues.lock()' not in rotate
     assert '.insert_directed(pid, current)' in rotate
     assert 'self.park_local(slot, job, action,' in queue
-    park = local.split('fn park_local(', 1)[1]
-    assert 'self.sleepers.for_pid(pid)' in park and 'self.sleep_lane(' in park
-    assert 'self.queues.lock()' not in park and 'self.wake_lane(' in deliver
+    idle, park = re.sub(r'\s+', '', local.split('fn control_idle(', 1)[1]).split('fnpark_local(', 1)
+    assert 'self.sleepers.for_pid(pid)' in park and 'self.wake_lane(' in deliver
+    for path in (idle, park):
+        assert 'self.sleep_lane(' in path and 'self.resume_local(' in path
+        assert 'self.queues.lock()' not in path
+    resume = park.split('fnresume_local(', 1)[1]
+    assert 'domain.admit_local()' in resume and 'self.running_slots.try_local_change(slot,true)' in resume
     assert 'q.sleeping_slots' not in queue and 'fn selected_return(' not in queue
     attempt = direct.split('enum IoAttempt {', 1)[1].split('}', 1)[0]
     assert 'Blocked(PendingIo)' in attempt
@@ -163,6 +167,10 @@ for field, damaged in (
     ('local', local.replace('fn rotate(', 'fn rotate( self.queues.lock() ')),
     ('local', local.replace('fn deliver(', 'fn deliver( self.queues.lock() ')),
     ('local', local.replace('fn park_local(', 'fn park_local( self.queues.lock() ')),
+    ('local', local.replace('fn control_idle(', 'fn control_idle( self.queues.lock() ')),
+    ('local', local.replace('self.resume_local(', 'self.pick(', 1)),
+    ('local', local.replace('domain.admit_local()', 'true')),
+    ('local', local.replace('self.running_slots.try_local_change(slot, true)', 'true')),
     ('local', local.replace('self.wake_lane(', 'self.notify_slot(')),
     ('queue', queue + '\nq.sleeping_slots |= 1;'),
     ('queue', queue + '\nq.parked.insert(pid, job);'),
@@ -176,7 +184,7 @@ for field, damaged in (
     except AssertionError:
         continue
     raise AssertionError('old task execution route passed: ' + field)
-print('Task execution verified: common reply, original waits, CPU queues and 19 negative controls')
+print('Task execution verified: common reply, original waits, CPU queues and 23 negative controls')
 # An unbound wake or a retirement is owned by its original registration.
 # A cold executor may claim ready work and its own memory domains only.
 def completion_routes(inbox, adapter, groups, exits, queue):

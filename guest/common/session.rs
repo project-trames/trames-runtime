@@ -124,7 +124,8 @@ pub(super) struct Local {
     pub(super) translations: TranslationProbe,
     pin: Preemption,
     pub(super) timer: core::sync::atomic::AtomicU64,
-    pub(super) poll_ticks: core::sync::atomic::AtomicU64,
+    poll_ticks: core::sync::atomic::AtomicU64,
+    control_ticks: core::sync::atomic::AtomicU64,
     polling: core::sync::atomic::AtomicBool,
     poll_wake: core::sync::atomic::AtomicBool,
     pub(super) exec_state: core::sync::atomic::AtomicU8,
@@ -187,6 +188,7 @@ static LOCAL: [Local; CPUS] = [const {
         pin: Preemption::new(),
         timer: core::sync::atomic::AtomicU64::new(0),
         poll_ticks: core::sync::atomic::AtomicU64::new(0),
+        control_ticks: core::sync::atomic::AtomicU64::new(0),
         polling: core::sync::atomic::AtomicBool::new(false),
         poll_wake: core::sync::atomic::AtomicBool::new(false),
         exec_state: core::sync::atomic::AtomicU8::new(EXEC_KERNEL),
@@ -628,8 +630,17 @@ const IDLE_POLL_MAX_NS: u64 = 40_000;
 fn ns_to_ticks(ns: u64) -> u64 {
     ((u128::from(time::frequency()) * u128::from(ns)) / 1_000_000_000).max(1) as u64
 }
-fn poll_eligible(reason: IdleReason) -> bool {
-    CPUS > 1 && matches!(reason, IdleReason::Executor | IdleReason::Queue { .. })
+// Keep short lock handoffs independent from idle task queues. Neither
+// should train the other to delay sleeping after a long wait.
+fn idle_budget(reason: IdleReason) -> Option<&'static core::sync::atomic::AtomicU64> {
+    if CPUS == 1 {
+        return None;
+    }
+    match reason {
+        IdleReason::Control => Some(&local().control_ticks),
+        IdleReason::Executor | IdleReason::Queue { .. } => Some(&local().poll_ticks),
+        IdleReason::Resource => None,
+    }
 }
 
 struct Events;
@@ -665,10 +676,10 @@ impl CpuEvents for Events {
         reason: IdleReason,
         ready: &dyn Fn() -> bool,
     ) -> bool {
-        if !poll_eligible(reason) {
+        let Some(history) = idle_budget(reason) else {
             return false;
-        }
-        let budget = local().poll_ticks.load(Relaxed);
+        };
+        let budget = history.load(Relaxed);
         if budget == 0 {
             return false;
         }
@@ -696,7 +707,7 @@ impl CpuEvents for Events {
                     me.polling.store(false, Relaxed);
                     me.poll_wake.store(false, Relaxed);
                     let next = budget.saturating_mul(2).clamp(min_ticks, max_ticks);
-                    me.poll_ticks.store(next, Relaxed);
+                    history.store(next, Relaxed);
                     return true;
                 }
                 core::hint::spin_loop();
@@ -710,11 +721,11 @@ impl CpuEvents for Events {
                         .swap(false, core::sync::atomic::Ordering::SeqCst)
                 {
                     let next = budget.saturating_mul(2).clamp(min_ticks, max_ticks);
-                    me.poll_ticks.store(next, Relaxed);
+                    history.store(next, Relaxed);
                     return true;
                 }
                 let shrunk = if budget <= min_ticks { 0 } else { budget / 2 };
-                me.poll_ticks.store(shrunk, Relaxed);
+                history.store(shrunk, Relaxed);
                 return false;
             }
         }
@@ -732,11 +743,7 @@ impl CpuEvents for Events {
         #[cfg(session_write_probe)]
         let before = time::counter();
         let until = deadline.map_or(0, deadline_ticks);
-        let sleep_start = if poll_eligible(reason) {
-            time::counter()
-        } else {
-            0
-        };
+        let learning = idle_budget(reason).map(|history| (history, time::counter()));
         if let Some(r) = idle_report(trames_guest_cpu()) {
             let (kind, queue) = match reason {
                 IdleReason::Executor => (1, [0; 5]),
@@ -773,7 +780,7 @@ impl CpuEvents for Events {
         } else {
             time::sleep(until);
         }
-        if poll_eligible(reason) {
+        if let Some((history, sleep_start)) = learning {
             let slept = time::counter().saturating_sub(sleep_start);
             let min_ticks = ns_to_ticks(IDLE_POLL_MIN_NS);
             let max_ticks = ns_to_ticks(IDLE_POLL_MAX_NS);
@@ -782,7 +789,7 @@ impl CpuEvents for Events {
             } else {
                 0
             };
-            local().poll_ticks.store(next, Relaxed);
+            history.store(next, Relaxed);
         }
         #[cfg(session_write_probe)]
         local().idle.slept(reason, before);

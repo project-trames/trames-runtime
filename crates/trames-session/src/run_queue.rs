@@ -2774,7 +2774,10 @@ impl<C: Cpu> Epoch<C> {
                     return None;
                 }
             }
-            q = self.control_idle(q, slot, deadline, idle);
+            if let Some(next) = self.control_idle(q, slot, deadline, idle) {
+                return Some(next);
+            }
+            q = self.queues.lock();
         }
     }
     #[cfg(test)]

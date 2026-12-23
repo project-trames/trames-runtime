@@ -267,3 +267,34 @@ fn queued_waiters_cannot_be_overtaken_and_try_does_not_leave_a_hole() {
     assert!(!cpu.disabled());
     assert_eq!(*gate.try_lock(&cpu, 0).unwrap(), 4);
 }
+
+#[cfg(test)]
+#[test]
+fn idle_handoff_needs_an_interrupt_only_after_arming() {
+    let idle = Idle::new();
+    let no_sleep = || panic!("a pending wake must prevent sleep");
+    assert!(!idle.notify());
+    assert!(idle.wait_with_poll(|_| panic!("already pending"), no_sleep));
+
+    // Both observing the wake inside the poll and racing its last check
+    // must consume the published event without an architectural sleep.
+    for observed in [true, false] {
+        assert!(idle.wait_with_poll(
+            |word| {
+                assert!(!word.notify());
+                observed
+            },
+            no_sleep,
+        ));
+        assert!(!idle.has_pending());
+    }
+    assert!(idle.wait_with_poll(
+        |_| false,
+        || {
+            assert!(idle.notify());
+            assert!(!idle.notify());
+        },
+    ));
+    assert!(!idle.has_pending());
+    assert!(!idle.wait_with_poll(|_| false, || {}));
+}

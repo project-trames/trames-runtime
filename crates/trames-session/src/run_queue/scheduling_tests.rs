@@ -512,6 +512,77 @@ fn simultaneous_idle_returns_keep_one_service_owner() {
 }
 
 #[test]
+fn uncontested_yield_keeps_its_admission_but_cannot_skip_service_or_pause() {
+    let e = epoch::<false>(1);
+    e.add(job(1, &e, &mut memory()));
+    let current = e.take_with_engine(0, &mut ()).unwrap();
+    let domain = current.domain.clone().unwrap();
+    let identity = core::ptr::from_ref(current.as_ref());
+    let rotate = |task| {
+        e.rotate(
+            0,
+            task,
+            Return::Yield,
+            &mut None,
+            &mut ExitRequests::default(),
+        )
+    };
+    let current = rotate(current).ok().expect("retain the sole runnable job");
+    assert_eq!(identity, core::ptr::from_ref(current.as_ref()));
+    assert_eq!(current.stats.yields, 1);
+    assert_eq!(domain.running(), 1);
+    assert_eq!(e.running(), 1);
+    assert!(e.runnable.is_empty());
+
+    e.next_deadline.store(0, Ordering::Relaxed);
+    let current = rotate(current).err().expect("timer needs service");
+    e.next_deadline.store(u64::MAX, Ordering::Relaxed);
+    e.maintenance.store(true, Ordering::Relaxed);
+    let current = rotate(current).err().expect("pending checkpoint");
+    e.maintenance.store(false, Ordering::Relaxed);
+    let mut exits = ExitRequests::default();
+    e.queues
+        .lock()
+        .domains
+        .pause([domain.id].into(), &mut exits);
+    dispatch_exits(exits);
+    let current = rotate(current).err().expect("paused mm");
+    assert_eq!(current.stats.yields, 1);
+    e.park(current, None);
+    assert_eq!(domain.running(), 0);
+    e.cancel();
+}
+
+#[test]
+fn idle_lane_resumes_only_with_a_live_peer_and_no_pending_service() {
+    let e = epoch::<false>(3);
+    let mut m = memory();
+    for pid in 1..=2 {
+        let mut task = job(pid, &e, &mut m);
+        task.affinity = (1 << (pid - 1)).into();
+        e.add(task);
+    }
+    let resume = || e.resume_local(0, e.lanes[0].lock());
+    assert!(resume().is_none(), "first CPU must coordinate idle exit");
+    assert_eq!(e.runnable.len(), 2);
+    let peer = e.take_with_engine(1, &mut ()).unwrap();
+    e.maintenance.store(true, Ordering::Relaxed);
+    assert!(resume().is_none());
+    assert_eq!(e.runnable.len(), 1);
+    e.maintenance.store(false, Ordering::Relaxed);
+    let next = resume().expect("only local task");
+    assert_eq!((next.work.pid, next.stats.worker), (1, 0));
+    assert_eq!(e.running(), 3);
+    assert!(e.runnable.is_empty());
+    let domain = next.domain.clone().unwrap();
+    assert_eq!(domain.running(), 2);
+    e.park(next, None);
+    e.park(peer, None);
+    assert_eq!(domain.running(), 0);
+    e.cancel();
+}
+
+#[test]
 fn rotate_one_mm_preserves_original_jobs_and_running_custody() {
     let e = epoch::<false>(1);
     let mut m = memory();
