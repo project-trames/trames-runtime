@@ -1076,6 +1076,9 @@ impl Fabric {
         }
         inner.tick();
     }
+    pub(super) fn driven(&self) -> bool {
+        self.0.borrow().driven()
+    }
     pub(super) fn next_wait(&self) -> Duration {
         let mut i = self.0.borrow_mut();
         let now = i.now();
@@ -3654,6 +3657,40 @@ mod shared_lifetime_tests {
 #[cfg(test)]
 mod work_tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn socket_wait_leaves_wire_readiness_to_the_live_driver() {
+        use trames_shared::{IoSignal, IoWake, ProtocolEntry};
+        struct Target;
+        impl IoWake for Target {
+            fn wake_io(&self, _: &Arc<IoSignal>) {}
+        }
+        let dir = std::env::temp_dir().join(format!("tn-owner-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        {
+            let target: Arc<dyn IoWake> = Arc::new(Target);
+            let fabric = Fabric::new().unwrap();
+            fabric.attach(&dir, 2, false).unwrap();
+            let net = crate::Network::virtual_network(&fabric, 2, NetworkMode::Full).unwrap();
+            let rx = net.socket(2, 2, 0).unwrap();
+            rx.bind("10.0.0.2:34567".parse().unwrap()).unwrap();
+            let standalone = || {
+                let (sources, delay) = rx.wait_interests();
+                assert!(sources
+                    .iter()
+                    .any(|s| matches!(s, crate::WaitSource::Wire(_))));
+                assert!(delay.is_some());
+            };
+            standalone();
+            let driver = ProtocolEntry::new(net.protocol(), Arc::downgrade(&target));
+            let (sources, delay) = rx.wait_interests();
+            assert!(sources.is_empty() && delay.is_none());
+            drop(driver);
+            standalone();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn polling_and_datagram_delivery_do_not_schedule_protocol_turns() {
         use trames_shared::{IoSignal, IoWake, ProtocolEntry};

@@ -43,6 +43,10 @@ impl Socket {
             SocketBackend::Virtual(s) => (Vec::new(), Some(s.fabric())),
             SocketBackend::Packet(_) | SocketBackend::Netlink(_) => (Vec::new(), None),
         };
+        // With a protocol driver, the deciding socket retry only examines
+        // socket queues. Draining the shared wire here would consume its
+        // one-shot notification without pumping or rearming the link.
+        let fabric = fabric.filter(|f| !f.driven());
         let delay = fabric.as_ref().map(|f| f.next_wait());
         let external = fabric.as_ref().and_then(|f| f.external_waiter());
         let dns = fabric.as_ref().and_then(Fabric::dns_wait);
