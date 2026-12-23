@@ -1530,10 +1530,8 @@ impl<C: Cpu> Epoch<C> {
             // A dormant original actor has no byte View until an actual event
             // makes it runnable. Existing workers prepare only this mm under
             // its original custody; unrelated executing domains keep their Views.
-            let id = job.domain.as_ref().expect("registered dormant mm").id;
             q.idle.invalidate();
-            q.domains.pause_bytes(id, exits);
-            q.domains.hold(job);
+            q.domains.admit_woken(job, exits);
             self.capture_paused(q);
             // An idle executor is notified by the caller. With every slot busy,
             // reuse the existing bounded-slice hint for one maintenance turn.
@@ -1994,8 +1992,8 @@ impl<C: Cpu> Epoch<C> {
             && q.domains.pause_mappings(id, &mut exits)
         {
             // Concurrent mapping callers join this same owned-mm batch.
-        } else if job.structural_call().is_some_and(|call| call.task()) {
-            q.domains.pause_bytes(id, &mut exits);
+        } else if let Some(call) = job.structural_call().filter(|call| call.task()) {
+            q.domains.pause_access(id, &mut exits, !call.exec());
         } else {
             q.domains.pause(BTreeSet::from([id]), &mut exits);
         }
@@ -3052,7 +3050,7 @@ impl<C: Cpu> Epoch<C> {
     pub fn source_lifecycle(&self) -> bool {
         self.lifecycle.get().is_some()
     }
-    #[cfg(all(test, trames_interpreter_conformance))]
+    #[cfg(test)]
     pub fn drain(&self) -> Vec<Done<C>> {
         let mut results = Vec::new();
         self.drain_into(|done| results.push(done));
@@ -3081,9 +3079,13 @@ impl<C: Cpu> Epoch<C> {
             peers.extend(q.domains.restore(checkpoint, false, &mut exits).1);
             subscriptions.push(registration);
         }
-        let checkpointed = q.domains.drain();
+        // Stop can race a published but not yet claimed scope. Retire
+        // its dormant accesses before publishing any task completion.
+        let mut withdrawn = Vec::new();
+        let checkpointed = q.domains.drain(&mut withdrawn);
         let retired = core::mem::take(&mut q.retired);
         drop(q);
+        drop(withdrawn);
         dispatch_exits(exits);
         drop(subscriptions);
         for peer in peers {

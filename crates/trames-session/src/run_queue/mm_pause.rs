@@ -101,6 +101,7 @@ pub(crate) struct Slice<'a, C: Cpu, F> {
     pub domain: Option<&'a Arc<Domain<C::Access>>>,
     pub slot: usize,
     pub continuation: F,
+    pub handoff: Option<Instant>,
 }
 impl<C: Cpu, F: Fn() -> bool> trames_engine::SliceControl for Slice<'_, C, F> {
     fn can_extend_slice(&self) -> bool {
@@ -111,6 +112,9 @@ impl<C: Cpu, F: Fn() -> bool> trames_engine::SliceControl for Slice<'_, C, F> {
             && !epoch.has_ready_for(self.slot)
             && !domain.interrupted()
             && (self.continuation)()
+    }
+    fn wake_covered(&self, due: Instant) -> bool {
+        self.handoff.is_some_and(|until| due <= until)
     }
     fn maintenance_deadline(&self) -> Option<Instant> {
         let epoch = self.epoch?;

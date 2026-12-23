@@ -194,7 +194,7 @@ impl Futexes {
     ) -> Result<Arc<Wait>, E> {
         self.wait_target(key, pid, bits, None, compare)
     }
-    #[cfg(all(test, trames_interpreter_conformance))]
+    #[cfg(test)]
     pub fn wait_target<E>(
         &self,
         key: Key,

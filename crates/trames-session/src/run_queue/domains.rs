@@ -279,6 +279,9 @@ struct Entry<C: Cpu> {
     members: usize,
     publication: Publication,
     repeat_bytes: bool,
+    // A mapping/clone scope needs the mm back, not the wait registrations.
+    keep_waits: bool,
+    withdrawn: Vec<Box<C::Access>>,
     mm_only: bool,
     proc_reads: bool,
     layouts: bool,
@@ -346,6 +349,7 @@ pub(crate) struct Checkpoint<C: Cpu> {
     pub source_retry: bool,
     pub jobs: Vec<Box<Job<C>>>,
     pub peers: Vec<Arc<Paused<C::Access>>>,
+    pub withdrawn: Vec<Box<C::Access>>,
     pub requested: Instant,
     pub quiescent: Instant,
     pub taken: Instant,
@@ -462,6 +466,8 @@ impl<C: Cpu> Domains<C> {
                 members: 0,
                 publication: Publication::default(),
                 repeat_bytes: false,
+                keep_waits: false,
+                withdrawn: Vec::new(),
                 mm_only: false,
                 proc_reads: false,
                 layouts: false,
@@ -525,7 +531,11 @@ impl<C: Cpu> Domains<C> {
             .is_none_or(|entry| entry.publication.owned() && !entry.publication.owned_by_source())
     }
     pub fn pause_bytes(&mut self, id: u64, exits: &mut ExitRequests) {
+        self.pause_access(id, exits, false);
+    }
+    pub(super) fn pause_access(&mut self, id: u64, exits: &mut ExitRequests, keep_waits: bool) {
         let entry = self.entries.get_mut(&id).unwrap();
+        entry.keep_waits = keep_waits && (!entry.domain.paused() || entry.keep_waits);
         if entry.domain.memory_pause_requested() {
             entry.abort_memory(&mut self.ready_checkpoints);
         }
@@ -605,6 +615,7 @@ impl<C: Cpu> Domains<C> {
             entry.mm_only = true;
             entry.requested = Some(Instant::now());
             entry.quiescent = None;
+            entry.keep_waits = true;
             entry.domain.pause_mappings::<C>(exits);
         }
         true
@@ -638,6 +649,50 @@ impl<C: Cpu> Domains<C> {
         Some(paused)
     }
 
+    /// Called under the wait bucket after closing admission. Hardware
+    /// tasks have no private translations to commit. Leave their waits
+    /// indexed, and drop access outside both locks on the lifecycle worker.
+    pub(super) fn capture_wait(&mut self, job: &mut Job<C>) -> bool {
+        let domain = job.domain.as_ref().expect("registered parked job");
+        if !domain.paused() {
+            return false;
+        }
+        if C::Access::SOFTWARE || !self.source_lifecycle {
+            return true;
+        }
+        let entry = self.entries.get_mut(&domain.id).unwrap();
+        if entry.publication.owned() {
+            return false;
+        }
+        if !entry.keep_waits {
+            return true;
+        }
+        if let Some(access) = job.work.memory.take() {
+            job.work.cpu.clear_exclusive();
+            entry.withdrawn.push(access);
+        }
+        false
+    }
+
+    /// A wake may win while the source already owns this mm. Its task
+    /// needs a fresh access before dispatch, never an old mapping or a
+    /// second copy of the original wait.
+    pub(super) fn admit_woken(&mut self, job: Box<Job<C>>, exits: &mut ExitRequests) {
+        let id = job.domain.as_ref().expect("registered dormant mm").id;
+        if C::Access::SOFTWARE || !self.source_lifecycle {
+            self.pause_bytes(id, exits);
+            self.hold(job);
+            return;
+        }
+        let entry = self.entries.get_mut(&id).unwrap();
+        if entry.publication.owned() {
+            entry.repeat_bytes = true;
+        } else if !entry.domain.paused() {
+            self.pause_access(id, exits, true);
+        }
+        self.entries.get_mut(&id).unwrap().jobs.push(job);
+    }
+
     pub fn hold(&mut self, job: Box<Job<C>>) {
         let entry = self.entry(job.work.pid);
         assert!(
@@ -650,6 +705,7 @@ impl<C: Cpu> Domains<C> {
         for id in self.dependencies.closure(ids) {
             let entry = self.entries.get_mut(&id).unwrap();
             entry.mm_only = false;
+            entry.keep_waits = false;
             entry.abort_memory(&mut self.ready_checkpoints);
             if !entry.domain.paused() {
                 entry.requested = Some(Instant::now());
@@ -748,6 +804,7 @@ impl<C: Cpu> Domains<C> {
             proc_reads: false,
             layouts: true,
             layout_only: true,
+            withdrawn: core::mem::take(&mut entry.withdrawn),
             source_retry: true,
             requesters: jobs
                 .iter()
@@ -801,10 +858,16 @@ impl<C: Cpu> Domains<C> {
                 .unwrap_or(taken);
             let mut jobs = Vec::new();
             let mut peers = Vec::new();
+            let mut withdrawn = Vec::new();
             for id in &ids {
                 let entry = self.entries.get_mut(id).unwrap();
                 entry.publication.claim(&mut self.ready_checkpoints, source);
                 jobs.append(&mut entry.jobs);
+                if withdrawn.is_empty() {
+                    core::mem::swap(&mut withdrawn, &mut entry.withdrawn);
+                } else {
+                    withdrawn.append(&mut entry.withdrawn);
+                }
                 peers.extend(entry.parked.values().cloned());
             }
             let requesters = jobs
@@ -817,6 +880,7 @@ impl<C: Cpu> Domains<C> {
                 proc_reads: ids.iter().any(|id| self.entries[id].proc_reads),
                 layouts: ids.iter().any(|id| self.entries[id].layouts),
                 layout_only: false,
+                withdrawn,
                 source_retry: false,
                 ids,
                 jobs,
@@ -974,7 +1038,7 @@ impl<C: Cpu> Domains<C> {
         ready.sort_by_key(|job| requesters.contains(&job.work.pid));
         (ready, peers)
     }
-    pub fn drain(&mut self) -> Vec<Box<Job<C>>> {
+    pub fn drain(&mut self, withdrawn: &mut Vec<Box<C::Access>>) -> Vec<Box<Job<C>>> {
         let mut jobs = Vec::new();
         for entry in self.entries.values_mut() {
             assert_eq!(entry.domain.running(), 0);
@@ -984,6 +1048,7 @@ impl<C: Cpu> Domains<C> {
                 "coordinator still owns a VM checkpoint"
             );
             jobs.append(&mut entry.jobs);
+            withdrawn.append(&mut entry.withdrawn);
         }
         jobs
     }
@@ -1709,6 +1774,7 @@ mod tests {
             epoch: Some(&epoch),
             domain: Some(&original),
             slot: 0,
+            handoff: None,
             continuation: &allowed,
         };
         assert!(slice.can_extend_slice());
@@ -1729,10 +1795,18 @@ mod tests {
             epoch: Some(&epoch),
             domain: Some(&original),
             slot: 0,
+            handoff: None,
             continuation: &denied
         }
         .can_extend_slice());
         let now = Instant::now();
+        assert!(!slice.wake_covered(now));
+        let guarded = super::super::mm_pause::Slice {
+            handoff: Some(now),
+            ..slice
+        };
+        assert!(guarded.wake_covered(now));
+        assert!(!guarded.wake_covered(now + core::time::Duration::from_nanos(1)));
         epoch.publish_deadline(Some(now));
         assert_eq!(slice.maintenance_deadline(), Some(now));
         seed_slots(&epoch.active_slots, 3, Ordering::Release);

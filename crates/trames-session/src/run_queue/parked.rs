@@ -208,14 +208,21 @@ impl<C: Cpu> Buckets<C> {
         }
     }
     pub(super) fn capture(&self, events: &mut Events, domains: &mut super::domains::Domains<C>) {
-        let all = domains.all_paused();
         for i in 0..self.slots.len() {
-            self.edit(events, i, |jobs| {
-                jobs.transfer_if(
-                    |job| all || job.domain.as_ref().expect("registered parked job").paused(),
-                    |job| domains.hold(job),
-                )
+            // Use the detached jobs' existing links. Preserve queue order
+            // and release the bucket before growing the domain collection.
+            let mut detached = self.edit(events, i, |jobs| {
+                let mut head = None;
+                let mut tail = &mut head;
+                for job in jobs.extract_if(|job| domains.capture_wait(job)) {
+                    tail = &mut tail.insert(job).next;
+                }
+                head
             });
+            while let Some(mut job) = detached {
+                detached = job.next.take();
+                domains.hold(job);
+            }
         }
     }
     pub(super) fn drain(&self, events: &mut Events, detached: &mut super::local::Lane<C>) {

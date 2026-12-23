@@ -374,6 +374,17 @@ pub(crate) fn kick_user(cpu: usize, mapping: bool) {
         }
     }
 }
+/// A maintenance timer now guarantees a scheduling check. Never overwrite
+/// an in-flight kick. Control and mapping interrupts still target ARMED.
+#[inline]
+pub(crate) fn cover_tickless_wake() {
+    let _ = local().exec_state.compare_exchange(
+        EXEC_USER_TICKLESS,
+        EXEC_USER_ARMED,
+        core::sync::atomic::Ordering::SeqCst,
+        core::sync::atomic::Ordering::Relaxed,
+    );
+}
 /// Send at most one coalesced IPI to a remote CPU currently in tickless-alone mode.
 pub(crate) fn kick_tickless(cpu: usize) {
     if CPUS == 1 || cpu == trames_guest_cpu() || cpu >= CPUS {

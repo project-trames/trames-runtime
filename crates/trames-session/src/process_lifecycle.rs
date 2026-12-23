@@ -408,6 +408,9 @@ impl<C: Cpu> Lifecycle<C> {
         slot: usize,
         engine: &mut C::Engine,
     ) {
+        // The last accessor can notify a writer. Neither the control
+        // queue nor a waiter bucket is locked here.
+        checkpoint.withdrawn.clear();
         let route = epoch.checkpoint_route(&checkpoint);
         let mut custody = match tasks::admit(&checkpoint.jobs, &route) {
             Ok(custody) => custody,
@@ -565,7 +568,14 @@ impl<C: Cpu> Lifecycle<C> {
             || checkpoint.layouts
             || !checkpoint.mm_only
             || checkpoint.jobs.iter().any(|job| job.checkpoint().is_some());
-        for job in checkpoint.jobs.iter().filter(|_| metadata) {
+        // A dormant hardware waiter can become the sole fresh entrant
+        // after the last active writer returned. Publish that generation
+        // even when no structural syscall accompanies the wake.
+        for job in checkpoint
+            .jobs
+            .iter()
+            .filter(|_| metadata || !C::Access::SOFTWARE)
+        {
             let task = job.work.task.as_ref().expect("original lifecycle task");
             let p = &mut *task.write();
             if committed.insert(p.memory.coordinator_ownership().0) {

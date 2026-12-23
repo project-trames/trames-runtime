@@ -38,6 +38,11 @@ impl Preemption {
 /// Read-only scheduler policy at a timer or user-entry boundary. It never
 /// transfers memory ownership. Check again after publishing a tickless run.
 pub trait SliceControl {
+    /// Can an already armed local maintenance interrupt cover an
+    /// ordinary wake? Never request an extra timer for this purpose.
+    fn wake_covered(&self, _due: trames_shared::time::Instant) -> bool {
+        false
+    }
     fn can_extend_slice(&self) -> bool;
     /// Earliest timer/protocol deadline when no idle slot can service it.
     fn maintenance_deadline(&self) -> Option<trames_shared::time::Instant>;

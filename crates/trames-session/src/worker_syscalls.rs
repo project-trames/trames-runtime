@@ -1044,7 +1044,32 @@ impl Snapshot {
             cpu.syscall_arguments(),
         )
     }
+    fn fd_status(&self, args: [u64; 6]) -> Option<Result<u64, trames_vfs::Errno>> {
+        let fd = args[0] as u32;
+        let result = if args[1] == 4 {
+            if let Some(value) = self.direct.invoke_fcntl(args) {
+                return Some(value);
+            }
+            // Flag-only embeddings lack inode authority for O_NOATIME.
+            if args[2] as u32 & trames_vfs::O_NOATIME != 0 {
+                return None;
+            }
+            self.fd_flags
+                .set_status(&self.direct.descriptors(), fd, args[2] as u32)
+        } else {
+            self.fd_flags.fcntl(fd, args[1], args[2])
+        };
+        self.direct.record_fd_control();
+        Some(result)
+    }
     pub fn invoke<C: Cpu>(&self, cpu: &C, memory: &mut impl CpuMemory, slot: usize) -> Option<u64> {
+        if crate::profile::native_wire(crate::profile::number(cpu)) {
+            use trames_linux::SessionSyscallAbi;
+            return crate::profile::GuestAbi::wire_status(cpu.captured_syscall(0), |args| {
+                self.fd_status(args)
+            })
+            .map(|r| r.unwrap_or_else(|e| 0u64.wrapping_sub(e.0 as u64)));
+        }
         if let Some(result) = self.direct.invoke_system(
             crate::profile::number(cpu),
             core::array::from_fn(|i| crate::profile::argument(cpu, i)),
@@ -1274,32 +1299,7 @@ impl Snapshot {
                 })
             }
             25 if matches!(crate::profile::argument(cpu, 1), 1..=4) => {
-                let result = if crate::profile::argument(cpu, 1) == 4 {
-                    if let Some(value) = self
-                        .direct
-                        .invoke_fcntl(core::array::from_fn(|i| crate::profile::argument(cpu, i)))
-                    {
-                        return Some(value.unwrap_or_else(|e| 0u64.wrapping_sub(e.0 as u64)));
-                    }
-                    // Existing flag-only embeddings need no inode authority
-                    // when the requested status does not add NOATIME.
-                    if crate::profile::argument(cpu, 2) as u32 & trames_vfs::O_NOATIME != 0 {
-                        return None;
-                    }
-                    self.fd_flags.set_status(
-                        &self.direct.descriptors(),
-                        crate::profile::argument(cpu, 0) as u32,
-                        crate::profile::argument(cpu, 2) as u32,
-                    )
-                } else {
-                    self.fd_flags.fcntl(
-                        crate::profile::argument(cpu, 0) as u32,
-                        crate::profile::argument(cpu, 1),
-                        crate::profile::argument(cpu, 2),
-                    )
-                };
-                self.direct.record_fd_control();
-                result
+                self.fd_status(crate::profile::arguments(cpu))?
             }
             25 => {
                 return self

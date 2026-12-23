@@ -154,6 +154,20 @@ impl Expansion {
 /// not a host real-time deadline; the syscall and executor share its value.
 pub const FAIR_QUANTUM_NS: u64 = 250_000;
 
+/// Protect only a new owner after a contested handoff. Never extend a
+/// continuous run on kernel reentry or defer an earlier execution deadline.
+#[inline]
+pub fn handoff_deadline(
+    yielded: Option<u32>,
+    next: u32,
+    began: trames_shared::time::Instant,
+) -> Option<trames_shared::time::Instant> {
+    if yielded? == next {
+        return None;
+    }
+    Some(began + core::time::Duration::from_micros(25))
+}
+
 /// Assign in queue order, preferring the lowest free eligible slot.
 /// Displacement state is indexed by CPU number, independently of task IDs.
 pub fn assign_cpus<M: Into<CpuSet>>(
@@ -319,6 +333,22 @@ pub fn select<T: Copy>(
 mod tests {
     use super::*;
     use alloc::vec;
+
+    #[test]
+    fn only_a_different_owner_after_yield_gets_a_bounded_window() {
+        use trames_shared::time::Instant;
+        let start = Instant::now();
+        assert_eq!(handoff_deadline(None, 2, start), None);
+        assert_eq!(handoff_deadline(Some(2), 2, start), None);
+        let until = handoff_deadline(Some(1), 2, start).unwrap();
+        assert_eq!(
+            until.duration_since(start),
+            core::time::Duration::from_micros(25)
+        );
+        assert!(until.duration_since(start).as_nanos() < FAIR_QUANTUM_NS.into());
+        assert_eq!(handoff_deadline(Some(2), 2, until), None);
+    }
+
     fn additional(
         active: u64,
         cpus: usize,

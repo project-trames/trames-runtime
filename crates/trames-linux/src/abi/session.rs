@@ -18,6 +18,15 @@ impl SessionCall {
 }
 pub trait SessionSyscallAbi: LinuxSyscallAbi {
     fn session_call(entry: SyscallEntry<Self>) -> SessionCall;
+
+    /// Wire-only status commands may use the retained descriptor after entry
+    /// policy. Keep the raw register bank for tracing and any cold fallback.
+    fn wire_status(
+        _entry: SyscallEntry<Self>,
+        _invoke: impl FnOnce([u64; 6]) -> Option<Result<u64, Errno>>,
+    ) -> Option<Result<u64, Errno>> {
+        None
+    }
     fn dispatch_session(
         linux: &mut Linux,
         task: u32,
@@ -46,6 +55,18 @@ impl SessionSyscallAbi for Aarch64Abi {
     }
 }
 impl SessionSyscallAbi for X86_64Abi {
+    #[inline]
+    fn wire_status(
+        entry: SyscallEntry<Self>,
+        invoke: impl FnOnce([u64; 6]) -> Option<Result<u64, Errno>>,
+    ) -> Option<Result<u64, Errno>> {
+        if entry.dispatch_number() != 72 || !matches!(entry.args[1] as u32, 3 | 4) {
+            return None;
+        }
+        let args = fcntl_args(entry.args);
+        Some(invoke(args)?.map(|value| fcntl_result(args[1], value)))
+    }
+
     #[inline(always)]
     fn session_call(entry: SyscallEntry<Self>) -> SessionCall {
         let mut args = entry.args;

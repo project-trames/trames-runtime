@@ -243,23 +243,23 @@ impl<J: Wait> Parked<J> {
         if self.is_empty() {
             return;
         }
-        for job in self.extract_if(selected) {
+        for job in self.extract_if(|job| selected(job)) {
             receive(job);
         }
     }
-    // Real pauses may move only part of a domain. Do not re-query
-    // untouched providers, including timers whose expiry was already issued.
-    fn extract_if<'a>(
+    /// Retained waiters can release execution resources in place. Their
+    /// registered deadlines and interests must remain unchanged.
+    pub fn extract_if<'a>(
         &'a mut self,
-        mut take: impl FnMut(&J) -> bool + 'a,
+        mut take: impl FnMut(&mut J) -> bool + 'a,
     ) -> impl Iterator<Item = J> + 'a {
         use core::ops::Bound::{Excluded, Unbounded};
         let mut start = Unbounded;
         core::iter::from_fn(move || {
             let id = self
                 .slots
-                .range((start, Unbounded))
-                .find_map(|(&id, slot)| take(slot.job.as_ref()?).then_some(id))?;
+                .range_mut((start, Unbounded))
+                .find_map(|(&id, slot)| take(slot.job.as_mut()?).then_some(id))?;
             start = Excluded(id);
             self.remove(&id)
         })

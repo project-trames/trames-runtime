@@ -1500,3 +1500,96 @@ fn page_reporting_the_query_time_can_resume_without_an_external_wake() {
         assert!(matches!(&task.waiting, Some(WaitState::Page(w, _)) if Arc::ptr_eq(w, &wait)));
     });
 }
+
+#[test]
+fn mm_scope_keeps_timed_waits_indexed_and_reclaims_a_concurrent_wake_once() {
+    for (mapping, stop, upgrade) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (false, false, true),
+    ] {
+        let e = epoch::<false>(1);
+        let mut m = memory();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut exits = ExitRequests::default();
+        let mut q = e.queues.lock();
+        q.domains.source_lifecycle = true;
+        let mut owner = job(1, &e, &mut m);
+        q.domains.register(&mut owner, &mut exits);
+        let id = owner.domain.as_ref().unwrap().id;
+        for pid in 2..=4 {
+            let mut waiter = job(pid, &e, &mut m);
+            q.domains.register(&mut waiter, &mut exits);
+            e.sleepers.for_pid(pid).lock().register(pid);
+            waiter.waiting = Some(WaitState::Sleep {
+                deadline,
+                remaining: 0,
+            });
+            e.sleepers.insert(&mut q.events, waiter);
+        }
+        if mapping {
+            assert!(q.domains.pause_mappings(id, &mut exits));
+        } else {
+            q.domains.pause_access(id, &mut exits, true);
+        }
+        q.domains.hold(owner);
+        e.capture_paused(&mut q);
+        if stop {
+            drop(q);
+            dispatch_exits(exits);
+            e.cancel();
+            let results = e.drain();
+            assert_eq!(results.len(), 4);
+            drop(results);
+            assert!(m.tasks_idle());
+            continue;
+        }
+        if upgrade {
+            // An exec or metadata request requires complete sibling custody.
+            q.domains.pause_bytes(id, &mut exits);
+            e.capture_paused(&mut q);
+            let cp = q
+                .domains
+                .take(!cfg!(trames_interpreter_conformance))
+                .unwrap();
+            assert_eq!(cp.jobs.len(), 4);
+            assert_eq!(cp.withdrawn.len(), 3);
+            assert_eq!(e.sleepers.next_deadline(), None);
+            drop(q);
+            drop(cp);
+            dispatch_exits(exits);
+            assert!(m.tasks_idle());
+            continue;
+        }
+        let mut cp = q
+            .domains
+            .take(!cfg!(trames_interpreter_conformance))
+            .unwrap();
+        assert_eq!(cp.jobs.len(), 1);
+        assert_eq!(cp.withdrawn.len(), 3);
+        assert_eq!(e.sleepers.next_deadline(), Some(deadline));
+        drop(q);
+        cp.withdrawn.clear();
+        drop(cp.jobs[0].work.memory.take());
+        assert!(m.tasks_idle());
+        let mut q = e.queues.lock();
+        let mut woke = e.sleepers.take(&mut q.events, 3, |_| true).unwrap();
+        assert!(woke.work.memory.is_none());
+        woke.waiting = None;
+        e.ready(&mut q, woke, &mut exits);
+        assert!(q.domains.restore(cp, true, &mut exits).0.is_empty());
+        e.capture_paused(&mut q);
+        let retry = q
+            .domains
+            .take(!cfg!(trames_interpreter_conformance))
+            .unwrap();
+        assert_eq!(retry.jobs.len(), 2);
+        assert_eq!(retry.jobs.iter().filter(|j| j.work.pid == 3).count(), 1);
+        assert!(retry.withdrawn.is_empty());
+        assert_eq!(e.sleepers.next_deadline(), Some(deadline));
+        assert!(e.sleepers.take(&mut q.events, 3, |_| true).is_none());
+        drop(q);
+        dispatch_exits(exits);
+    }
+}

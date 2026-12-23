@@ -97,7 +97,13 @@ impl Timer {
             if !trames_shared::io_pending() && control.can_extend_slice() {
                 self.tickless = true;
                 match control.maintenance_deadline() {
-                    Some(at) => time::arm(deadline_ticks(at)),
+                    Some(at) => {
+                        let ticks = deadline_ticks(at);
+                        time::arm(ticks);
+                        if ticks != 0 && control.wake_covered(at) {
+                            session::cover_tickless_wake();
+                        }
+                    }
                     None => time::arm(0),
                 }
                 return true;

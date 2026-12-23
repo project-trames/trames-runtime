@@ -634,12 +634,14 @@ impl<C: Cpu> Starter<C> {
                         }
                     };
                 let mut returned = None;
+                let mut yielded = None;
                 loop {
                     let Some(mut job) = (if let Some(epoch) = &epoch {
                         epoch.take_turn(index, &mut engine, &mut idle, returned.take())
                     } else {
                         single.take()
                     }) else { break };
+                    let previous = yielded.take();
                     // The CPU stack owns the scheduler and the engine. User entry, faults,
                     // syscall handling and register spill all use the original task stack.
                     let owner = job.work.syscalls.as_ref().map(|s| s.io_signals.clone());
@@ -693,6 +695,13 @@ impl<C: Cpu> Starter<C> {
                         let _file_actor = work.syscalls.as_ref().map(|snapshot| trames_vfs::FileActorScope::enter_with_sync(
                             snapshot.io_signals.credentials().clone(), snapshot.io_signals.tid(), snapshot.direct.sync_executor()));
                         let began = Instant::now();
+                        // One absolute deadline for the whole assignment. Only
+                        // local timers guarantee a recheck without a remote kick.
+                        let handoff = match C::PREEMPTION {
+                            trames_engine::Preemption::LocalTimer { kick: Some(_) } =>
+                                trames_kernel::placement::handoff_deadline(previous, work.pid, began),
+                            _ => None,
+                        };
                         if let Some(snapshot)=&work.syscalls {snapshot.io_signals.proc_view.begin_accounting(began,index);}
                         let mut perf_execution=work.syscalls.as_ref().and_then(|snapshot|snapshot.perf_execution(index,work.cpu.program_counter()));
                         let mut instructions = 0;
@@ -1251,7 +1260,7 @@ impl<C: Cpu> Starter<C> {
                                     };
                                     let slice = || crate::run_queue::mm_pause::Slice {
                                         epoch: epoch.as_deref(), domain: domain.as_ref(), slot: index,
-                                        continuation,
+                                        continuation, handoff,
                                     };
                                     #[cfg(target_os="none")]
                                     let result = work.cpu.run_resident(&mut engine,
@@ -1657,6 +1666,9 @@ impl<C: Cpu> Starter<C> {
                             continue;
                         }
                         if let Some(action) = action {
+                            if action == Return::Yield {
+                                yielded = Some(job.work.pid);
+                            }
                             returned = Some((job, action));
                             continue;
                         }
