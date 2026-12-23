@@ -258,3 +258,72 @@ mod tests {
         assert!(!grants.extend(end, end, None, |_| panic!(), |_, _| panic!()));
     }
 }
+
+// Only the original donor sees the two untouched edges of a new grant.
+// Store both in one CAS so concurrent low/high allocations cannot prepare
+// the same final block. This is a hint, never a readiness or ownership bit.
+pub(super) struct Advice(AtomicU64);
+impl Advice {
+    #[cfg(all(not(test), target_arch = "x86_64"))]
+    const PREPARE: u64 = 0x5452414d52414d34;
+
+    pub(super) fn grant(_start: usize, _end: usize) -> Self {
+        #[cfg(all(not(test), target_arch = "x86_64"))]
+        if word(55) == Self::PREPARE {
+            let low = (word(56) as usize).max(_start - crate::DIRECT as usize);
+            let high = (word(57) as usize).min(_end - crate::DIRECT as usize);
+            return Self::new(low.div_ceil(BLOCK), high / BLOCK);
+        }
+        Self(AtomicU64::new(0))
+    }
+
+    #[cfg(any(test, target_arch = "x86_64"))]
+    pub(super) fn new(low: usize, high: usize) -> Self {
+        Self(AtomicU64::new(if low < high && high <= u32::MAX as usize {
+            (high as u64) << 32 | low as u64
+        } else {
+            0
+        }))
+    }
+    pub(super) fn stop(&self) {
+        self.0.store(0, Relaxed);
+    }
+
+    // The common path is one relaxed load per frame refill, fresh slab
+    // or extent, never per ordinary allocation. A losing CPU continues
+    // immediately using the original second-stage fault path.
+    #[cfg(any(test, target_arch = "x86_64"))]
+    pub(super) fn claim(&self, start: usize, bytes: usize) -> Option<Range<usize>> {
+        let observed = self.0.load(Relaxed);
+        let lo = observed as u32 as usize;
+        let hi = (observed >> 32) as usize;
+        let first = (start / BLOCK).max(lo);
+        let end = (start + bytes).div_ceil(BLOCK).min(hi);
+        if first >= end {
+            return None;
+        }
+        // At most 16 MiB. A distant aligned request skips the gap rather
+        // than populating all untouched RAM on the way to the request.
+        let (range, next) = if first - lo <= hi - end {
+            let right = (first + 8).min(hi);
+            (first..right, (hi as u64) << 32 | right as u64)
+        } else {
+            let left = end.saturating_sub(8).max(lo);
+            (left..end, (left as u64) << 32 | lo as u64)
+        };
+        self.0
+            .compare_exchange(observed, next, Relaxed, Relaxed)
+            .ok()?;
+        Some(range.start * BLOCK..range.end * BLOCK)
+    }
+
+    #[inline]
+    pub(super) fn touch(&self, _addr: usize, _bytes: usize) {
+        #[cfg(all(not(test), target_arch = "x86_64"))]
+        if let Some(range) = self.claim(_addr - crate::DIRECT as usize, _bytes) {
+            if !super::super::transfer_ram(range.start as u64, range.len(), Self::PREPARE) {
+                self.stop();
+            }
+        }
+    }
+}

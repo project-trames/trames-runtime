@@ -1343,3 +1343,41 @@ fn another_cpu_can_refill_from_drained_frames() {
     }
     empty(&heap);
 }
+
+#[test]
+fn advice_stops_at_grant_edges_and_skips_cold_alignment_gaps() {
+    let b = elastic::BLOCK;
+    let advice = growth::Advice::new(5, 113);
+    assert_eq!(advice.claim(4 * b, b), None);
+    assert_eq!(advice.claim(113 * b, PAGE), None);
+    assert_eq!(advice.claim(5 * b - PAGE, 2 * PAGE), Some(5 * b..13 * b));
+    assert_eq!(advice.claim(113 * b - PAGE, PAGE), Some(105 * b..113 * b));
+    assert_eq!(advice.claim(32 * b, PAGE), Some(32 * b..40 * b));
+    advice.stop();
+    assert_eq!(advice.claim(40 * b, PAGE), None);
+}
+
+#[test]
+fn advice_concurrent_fronts_never_claim_the_same_block() {
+    let b = elastic::BLOCK;
+    let advice = growth::Advice::new(4, 17);
+    let seen = AtomicU64::new(0);
+    std::thread::scope(|scope| {
+        for i in 0..16 {
+            let advice = &advice;
+            let seen = &seen;
+            scope.spawn(move || {
+                for p in 0..13 {
+                    if let Some(r) = advice.claim((4 + (p + i) % 13) * b, PAGE) {
+                        assert!(r.len() <= 8 * b);
+                        for n in r.start / b..r.end / b {
+                            let bit = 1 << n;
+                            assert_eq!(seen.fetch_or(bit, Relaxed) & bit, 0);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    assert!(seen.load(Relaxed) > 0);
+}

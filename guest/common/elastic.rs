@@ -126,6 +126,9 @@ impl Pool {
                 }
                 // Claim only one block across an external call. Other CPUs
                 // can reuse every other free block even if this CPU stalls.
+                // Never speculate through a pressure loan. Readmission
+                // keeps demand paging until a new physical donation.
+                self.advice.stop();
                 self.tag_return(first, MIN_PAGES, WITHHELD);
                 let accepted = offer(self.base + first * PAGE, BLOCK);
                 if accepted && !discard {

@@ -48,13 +48,20 @@ pub(super) fn update<C: Cpu>(queue: &mut Parked<C>, pid: u32, operation: impl Fn
 // The original wait, including a timed one, lives in exactly one bucket.
 // PID selects a lock, never an identity. Every asynchronous removal still
 // validates its generation under that lock.
-use super::{ControlLock, Instant};
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use super::{ControlLock, Duration, Instant};
+use core::sync::atomic::{
+    AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 
-pub(super) struct Buckets<C: Cpu>(Box<[Bucket<C>]>);
+pub(super) struct Buckets<C: Cpu> {
+    slots: Box<[Bucket<C>]>,
+    pub(super) origin: Instant,
+}
 struct Bucket<C: Cpu> {
     jobs: ControlLock<Parked<C>>,
     entering: AtomicU64,
+    deadline: AtomicU64,
 }
 
 pub(super) struct Entering<'a>(&'a AtomicU64);
@@ -65,39 +72,57 @@ impl Drop for Entering<'_> {
 }
 impl<C: Cpu> Buckets<C> {
     pub(super) fn new(count: usize) -> Self {
-        Self(
-            (0..count)
+        Self {
+            slots: (0..count)
                 .map(|_| Bucket {
                     jobs: ControlLock::new(Parked::default()),
                     entering: AtomicU64::new(0),
+                    deadline: AtomicU64::new(u64::MAX),
                 })
                 .collect(),
-        )
+            origin: Instant::now(),
+        }
+    }
+
+    pub(super) fn ticks(&self, deadline: Instant) -> u64 {
+        deadline
+            .saturating_duration_since(self.origin)
+            .as_nanos()
+            .min((u64::MAX - 1) as u128) as u64
+    }
+    // The original heap and registration stay in the PID bucket. Only the
+    // earliest instant is read across buckets. Writers hold the bucket lock.
+    fn publish(&self, index: usize, at: Option<Instant>) {
+        let slot = &self.slots[index].deadline;
+        let next = at.map_or(u64::MAX, |time| self.ticks(time));
+        if slot.load(Relaxed) != next {
+            slot.store(next, Release);
+        }
+    }
+    pub(super) fn publish_local(&self, pid: u32, jobs: &Parked<C>) {
+        self.publish(pid as usize % self.slots.len(), jobs.next_deadline());
+    }
+    fn earliest(&self) -> Option<(u64, usize)> {
+        self.slots
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.deadline.load(Acquire), i))
+            .min()
+            .filter(|&(at, _)| at != u64::MAX)
+    }
+    pub(super) fn next_deadline(&self) -> Option<Instant> {
+        self.origin
+            .checked_add(Duration::from_nanos(self.earliest()?.0))
     }
 }
 
 #[derive(Default)]
 pub(super) struct Events {
-    timed: Vec<(Instant, usize)>,
     external: usize,
     device: usize,
     compiling: usize,
 }
 impl Events {
-    pub(super) fn new(count: usize) -> Self {
-        // At most one timer frontier per bucket, regardless of task count.
-        Self {
-            timed: Vec::with_capacity(count),
-            external: 0,
-            device: 0,
-            compiling: 0,
-        }
-    }
-}
-impl Events {
-    pub(super) fn next_deadline(&self) -> Option<Instant> {
-        self.timed.first().map(|(d, _)| *d)
-    }
     pub(super) fn device_pending(&self) -> bool {
         self.device != 0
     }
@@ -110,21 +135,24 @@ impl Events {
 }
 impl<C: Cpu> Buckets<C> {
     pub(super) fn for_pid(&self, pid: u32) -> &ControlLock<Parked<C>> {
-        &self.0[pid as usize % self.0.len()].jobs
+        &self.slots[pid as usize % self.slots.len()].jobs
     }
     // Only the epoch owner can publish an indexed wait. Order its final
     // readiness check against a missing-job lookup using the same bucket
     // as local parking. No bucket is held across callbacks. An earlier
     // notify is visible to the check, a later one sees the marker or job.
     pub(super) fn begin_park(&self, pid: u32) -> Entering<'_> {
-        let bucket = &self.0[pid as usize % self.0.len()];
+        let bucket = &self.slots[pid as usize % self.slots.len()];
         let _jobs = bucket.jobs.lock();
         bucket.entering.store(u64::from(pid) + 1, Relaxed);
         Entering(&bucket.entering)
     }
     // Called under for_pid(pid). A stale positive only takes the slow path.
     pub(super) fn entering(&self, pid: u32) -> bool {
-        self.0[pid as usize % self.0.len()].entering.load(Relaxed) == u64::from(pid) + 1
+        self.slots[pid as usize % self.slots.len()]
+            .entering
+            .load(Relaxed)
+            == u64::from(pid) + 1
     }
     fn edit<R>(
         &self,
@@ -132,8 +160,7 @@ impl<C: Cpu> Buckets<C> {
         bucket: usize,
         change: impl FnOnce(&mut Parked<C>) -> R,
     ) -> R {
-        let mut jobs = self.0[bucket].jobs.lock();
-        let before = jobs.next_deadline();
+        let mut jobs = self.slots[bucket].jobs.lock();
         let compiling = jobs.compile_count();
         let external = usize::from(jobs.external());
         let device = usize::from(jobs.device_pending());
@@ -142,25 +169,12 @@ impl<C: Cpu> Buckets<C> {
         events.external = events.external - external + usize::from(jobs.external());
         events.device = events.device - device + usize::from(jobs.device_pending());
         events.compiling = events.compiling - compiling + jobs.compile_count();
-        drop(jobs);
-        if before != after {
-            if let Some(old) = before {
-                let i = events
-                    .timed
-                    .binary_search(&(old, bucket))
-                    .expect("active timer");
-                events.timed.remove(i);
-            }
-            if let Some(next) = after {
-                let i = events.timed.binary_search(&(next, bucket)).unwrap_err();
-                events.timed.insert(i, (next, bucket));
-            }
-        }
+        self.publish(bucket, after);
         result
     }
     pub(super) fn insert(&self, events: &mut Events, job: Box<Job<C>>) {
         let id = job.work.pid;
-        self.edit(events, id as usize % self.0.len(), |jobs| {
+        self.edit(events, id as usize % self.slots.len(), |jobs| {
             assert!(jobs.insert(id, job).is_none());
         })
     }
@@ -170,7 +184,7 @@ impl<C: Cpu> Buckets<C> {
         pid: u32,
         matches: impl FnOnce(&Job<C>) -> bool,
     ) -> Option<Box<Job<C>>> {
-        self.edit(events, pid as usize % self.0.len(), |jobs| {
+        self.edit(events, pid as usize % self.slots.len(), |jobs| {
             if !matches(jobs.get(&pid)?) {
                 return None;
             }
@@ -178,8 +192,8 @@ impl<C: Cpu> Buckets<C> {
         })
     }
     pub(super) fn pop_expired(&self, events: &mut Events, now: Instant) -> Option<Box<Job<C>>> {
-        while let Some(&(at, i)) = events.timed.first() {
-            if at > now {
+        while let Some((at, i)) = self.earliest() {
+            if at > self.ticks(now) {
                 break;
             }
             if let Some(job) = self.edit(events, i, |jobs| jobs.pop_expired(now, Instant::now)) {
@@ -189,13 +203,13 @@ impl<C: Cpu> Buckets<C> {
         None
     }
     pub(super) fn reindex(&self, events: &mut Events) {
-        for i in 0..self.0.len() {
+        for i in 0..self.slots.len() {
             self.edit(events, i, |jobs| jobs.reindex_deadlines());
         }
     }
     pub(super) fn capture(&self, events: &mut Events, domains: &mut super::domains::Domains<C>) {
         let all = domains.all_paused();
-        for i in 0..self.0.len() {
+        for i in 0..self.slots.len() {
             self.edit(events, i, |jobs| {
                 jobs.transfer_if(
                     |job| all || job.domain.as_ref().expect("registered parked job").paused(),
@@ -205,7 +219,7 @@ impl<C: Cpu> Buckets<C> {
         }
     }
     pub(super) fn drain(&self, events: &mut Events, detached: &mut super::local::Lane<C>) {
-        for i in 0..self.0.len() {
+        for i in 0..self.slots.len() {
             for job in self.edit(events, i, core::mem::take).into_values() {
                 detached.detach_owner(job);
             }
@@ -218,14 +232,14 @@ impl<C: Cpu> Buckets<C> {
         pid: u32,
         operation: impl FnOnce(&mut Job<C>),
     ) {
-        self.edit(events, pid as usize % self.0.len(), |jobs| {
+        self.edit(events, pid as usize % self.slots.len(), |jobs| {
             update(jobs, pid, operation)
         });
     }
     #[cfg(test)]
     pub(super) fn ids(&self) -> Vec<u32> {
         let mut ids = Vec::new();
-        for bucket in &self.0 {
+        for bucket in &self.slots {
             ids.extend(bucket.jobs.lock().keys().copied());
         }
         ids.sort_unstable();

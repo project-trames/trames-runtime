@@ -1821,7 +1821,10 @@ mod tests {
         });
         assert_eq!(remaining, [1, 3, 4]);
         assert_eq!(epoch.sleepers.ids(), [6, 7]);
-        assert_eq!(q.events.next_deadline(), Some(now + Duration::from_secs(6)));
+        assert_eq!(
+            epoch.sleepers.next_deadline(),
+            Some(now + Duration::from_secs(6))
+        );
         let checkpoint = q.domains.take(false).unwrap();
         assert_eq!(
             checkpoint

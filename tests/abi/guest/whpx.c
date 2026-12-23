@@ -19,24 +19,24 @@ typedef HRESULT (WINAPI *whv_advise_gpa_range_fn)(
     WHV_PARTITION_HANDLE, const WHV_MEMORY_RANGE_ENTRY *, UINT32,
     WHV_ADVISE_GPA_RANGE_CODE, const VOID *, UINT32);
 
-static void prefault_whpx_range(WHV_PARTITION_HANDLE vm, UINT64 gpa, UINT64 len) {
+static int prefault_whpx_range(WHV_PARTITION_HANDLE vm, UINT64 gpa, UINT64 len) {
     HMODULE mod = GetModuleHandleA("WinHvPlatform.dll");
-    if (!mod) return;
+    if (!mod) return 0;
     whv_advise_gpa_range_fn advise =
         (whv_advise_gpa_range_fn)GetProcAddress(mod, "WHvAdviseGpaRange");
-    if (!advise) return;
+    if (!advise) return 0;
     WHV_MEMORY_RANGE_ENTRY range = {0};
     range.GuestAddress = gpa;
     range.SizeInBytes = len;
     WHV_ADVISE_GPA_RANGE_POPULATE pop = {0};
     pop.Flags.Prefetch = 1;
     pop.AccessType = WHvMemoryAccessWrite;
-    (void)advise(vm, &range, 1, WHvAdviseGpaRangeCodePopulate, &pop, sizeof(pop));
+    return SUCCEEDED(advise(vm, &range, 1, WHvAdviseGpaRangeCodePopulate, &pop, sizeof(pop)));
 }
 
 // Offsets in a grant are dense. Never issue advice into the device hole.
-static void prepare_interval(WHV_PARTITION_HANDLE vm, UINT64 start, UINT64 end);
-static void prepare_grant(WHV_PARTITION_HANDLE vm, UINT64 start, UINT64 loaded, UINT64 end);
+static int prepare_interval(WHV_PARTITION_HANDLE vm, UINT64 start, UINT64 end);
+static void prepare_grant(WHV_PARTITION_HANDLE vm, uint64_t *h, UINT64 start, UINT64 loaded, UINT64 end);
 
 #include "session.h"
 #ifdef SESSION_STREAM
@@ -46,20 +46,20 @@ static void prepare_grant(WHV_PARTITION_HANDLE vm, UINT64 start, UINT64 loaded, 
 #include "session_sample.h"
 #endif
 
-static void prepare_interval(WHV_PARTITION_HANDLE vm, UINT64 start, UINT64 end) {
+static int prepare_interval(WHV_PARTITION_HANDLE vm, UINT64 start, UINT64 end) {
     if (start < LOW_RAM && start < end) {
         UINT64 stop = end < LOW_RAM ? end : LOW_RAM;
-        prefault_whpx_range(vm, start, stop - start);
+        if (!prefault_whpx_range(vm, start, stop - start)) return 0;
         start = stop;
     }
-    if (start < end) prefault_whpx_range(vm, HIGH_IPA + (start - LOW_RAM), end - start);
+    return start >= end || prefault_whpx_range(vm, HIGH_IPA + (start - LOW_RAM), end - start);
 }
 
 // The arena grows slabs and large objects from the low end, frames from
 // the high end. Prepare both fronts once per physical donation. Never
 // populate the untouched middle just because address space is reserved.
 // Advice is optional and does not change the grant or zeroing contract.
-static void prepare_grant(WHV_PARTITION_HANDLE vm, UINT64 start, UINT64 loaded, UINT64 end) {
+static void prepare_grant(WHV_PARTITION_HANDLE vm, uint64_t *h, UINT64 start, UINT64 loaded, UINT64 end) {
     MEMORYSTATUSEX stats = {0};
     stats.dwLength = sizeof stats;
     UINT64 budget = 0;
@@ -70,8 +70,14 @@ static void prepare_grant(WHV_PARTITION_HANDLE vm, UINT64 start, UINT64 loaded, 
     const UINT64 block = 2ULL << 20;
     UINT64 low = (budget / 3) & ~(block - 1);
     UINT64 high = (budget - low) & ~(block - 1);
-    prepare_interval(vm, start, loaded + low);
-    prepare_interval(vm, end - high, end);
+    // Publish the remaining whole blocks to the single donor before
+    // returning from RAM_GROW. Unavailable advice leaves no capability.
+    h[55] = 0;
+    if (!prepare_interval(vm, start, loaded + low) ||
+        !prepare_interval(vm, end - high, end)) return;
+    h[56] = (loaded + low + block - 1) & ~(block - 1);
+    h[57] = (end - high) & ~(block - 1);
+    if (h[56] < h[57]) h[55] = RAM_PREPARE;
 }
 
 struct processor {
@@ -381,7 +387,7 @@ int main(int argc, char **argv) {
     if (session) {
         UINT64 loaded = ((const uint64_t *)((const unsigned char *)ram + 0x100000))[5];
         if (loaded > size) loaded = size;
-        prepare_grant(vm, 0, loaded, size);
+        prepare_grant(vm, (uint64_t *)((unsigned char *)ram + 0x100000), 0, loaded, size);
     }
     struct processor *cpus = calloc(count, sizeof *cpus);
     HANDLE *peers = calloc(count, sizeof *peers);

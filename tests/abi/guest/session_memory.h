@@ -73,6 +73,7 @@ static size_t entropy_page(unsigned cpu) { return session_cpus == 1 ? 0x101000 :
 // Cache bounds after the last device reservation, before starting any CPU.
 // A release transfers only dead payload bytes. Future references fault backing
 // in normally under the same second-stage grant, with no userspace remap.
+#define RAM_PREPARE UINT64_C(0x5452414d52414d34)
 #define RAM_GROW UINT64_C(0x5452414d52414d33)
 static size_t ram_floor;
 static uintptr_t ram_vm;
@@ -120,7 +121,8 @@ static int ram_append(unsigned char *base, size_t at, size_t length) {
         if (VirtualAlloc(base + at, length, MEM_COMMIT, PAGE_READWRITE)) {
             success = SUCCEEDED(WHvMapGpaRange((WHV_PARTITION_HANDLE)ram_vm, base + at,
                 gpa, length, WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite | WHvMapGpaRangeFlagExecute));
-            if (success) prepare_grant((WHV_PARTITION_HANDLE)ram_vm, at, at, at + length);
+            if (success) prepare_grant((WHV_PARTITION_HANDLE)ram_vm,
+                                       (uint64_t *)(base + 0x100000), at, at, at + length);
             else VirtualFree(base + at, length, MEM_DECOMMIT);
         }
 #elif defined(__APPLE__)
@@ -165,8 +167,20 @@ static int ram_transfer(void *memory, unsigned cpu) {
         memcpy(base + entropy_page(cpu) + 80, &mapped, sizeof mapped);
         return 1;
     }
-    if (range[2] || at < ram_floor || at >= ram_ceiling || !length ||
+    if (at < ram_floor || at >= ram_ceiling || !length ||
         length > ram_ceiling - at || ((at | length) & 0x1fffff)) return 0;
+    if (range[2] == RAM_PREPARE) {
+        // Advice only. Neither grant size nor the contents of any page
+        // change. A failed hint must never fall through to discard.
+        if (length > (16ULL << 20)) return 0;
+        uint64_t prepared = 1;
+#ifdef _WIN32
+        prepared = prepare_interval((WHV_PARTITION_HANDLE)ram_vm, at, at + length);
+#endif
+        memcpy(base + entropy_page(cpu) + 80, &prepared, sizeof prepared);
+        return 1;
+    }
+    if (range[2]) return 0;
     // Acknowledgement means the backend accepted this advice. In
     // particular MEM_RESET / MADV_FREE do not promise immediate eviction.
     uint64_t accepted;

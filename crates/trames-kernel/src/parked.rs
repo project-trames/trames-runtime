@@ -161,26 +161,22 @@ impl<J: Wait> Parked<J> {
     pub fn keys(&self) -> impl Iterator<Item = &u32> {
         self.iter().map(|(id, _)| id)
     }
-    pub fn directed(&self, id: u32, interest: Interest) -> bool {
-        !interest.external
-            && !interest.device
-            && !interest.compiling
-            && self.slots[&id].deadline.is_none()
+    pub fn directed(interest: Interest) -> bool {
+        !interest.external && !interest.device && !interest.compiling
     }
-    pub fn insert_directed(&mut self, id: u32, mut job: J) -> Result<(), J> {
+    pub fn insert_directed(&mut self, id: u32, job: J) -> Result<(), J> {
         let interest = job.interest();
-        if interest.external || interest.device || interest.compiling || job.deadline().is_some() {
+        if !Self::directed(interest) {
             return Err(job);
         }
-        *job.registration() = interest;
-        let slot = self.slots.get_mut(&id).expect("registered task");
-        assert!(slot.job.is_none() && slot.deadline.is_none());
-        slot.job = Some(job);
-        self.index.count += 1;
+        assert!(self.insert_with(id, job, interest).is_none());
         Ok(())
     }
-    pub fn insert(&mut self, id: u32, mut job: J) -> Option<J> {
+    pub fn insert(&mut self, id: u32, job: J) -> Option<J> {
         let interest = job.interest();
+        self.insert_with(id, job, interest)
+    }
+    fn insert_with(&mut self, id: u32, mut job: J, interest: Interest) -> Option<J> {
         *job.registration() = interest;
         let deadline = job.deadline();
         let old = self.remove(&id);

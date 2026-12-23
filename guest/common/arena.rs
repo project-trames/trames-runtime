@@ -228,6 +228,7 @@ struct Pool {
     chunk_summary: *mut Available,
     slots: *mut Slots,
     returns: elastic::Returns,
+    advice: growth::Advice,
     reserved: AtomicUsize,
     low: AtomicUsize,
     high: AtomicUsize,
@@ -368,6 +369,7 @@ impl Pool {
                 chunk_summary,
                 slots,
                 returns: elastic::Returns::new(base, prefix, pages, hints),
+                advice: growth::Advice::grant(range.start, range.end),
                 reserved: AtomicUsize::new(0),
                 low: AtomicUsize::new(prefix / WORD),
                 high: AtomicUsize::new(n - 1),
@@ -507,6 +509,7 @@ impl Pool {
         let start = self
             .search(hint, last + 1, n, align)
             .or_else(|| self.search(0, hint, n, align))?;
+        self.advice.touch(self.base + start * PAGE, n * PAGE);
         self.extent.store(start + n, Relaxed);
         Some(start)
     }
@@ -544,7 +547,11 @@ impl Pool {
             return false;
         }
         if next > end {
-            self.claim(end, next).is_ok()
+            if self.claim(end, next).is_err() {
+                return false;
+            }
+            self.advice.touch(addr + old, new - old);
+            true
         } else {
             self.release(next, end - next);
             true
@@ -636,6 +643,7 @@ impl Pool {
             }
         }
         let page = self.single(false)?;
+        self.advice.touch(self.base + page * PAGE, PAGE);
         // SAFETY: exclusive page, before publication. Slot zero belongs
         // to this allocation. No previous pin survives page release.
         unsafe {
@@ -679,6 +687,10 @@ impl Pool {
                         if group != origin {
                             let _ = cursor.compare_exchange(origin, group, Relaxed, Relaxed);
                         }
+                        self.advice.touch(
+                            self.base + (group * WORD + pick.trailing_zeros() as usize) * PAGE,
+                            PAGE,
+                        );
                         account(&self.reserved, got * PAGE);
                         let mut first = 0usize;
                         let mut bits = pick;
@@ -835,6 +847,7 @@ impl Pool {
             }
         }
         let page = self.single(false)?;
+        self.advice.touch(self.base + page * PAGE, PAGE);
         let take = want.min(block.capacity).max(1);
         // SAFETY: exclusive page before publication. Slots 0..take belong to this batch.
         unsafe {

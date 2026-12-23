@@ -1133,7 +1133,6 @@ pub(super) struct Epoch<C: Cpu> {
     lifecycle: Published<crate::process::lifecycle::Lifecycle<C>>,
     active_slots: CpuMap,
     activation_failed: core::sync::atomic::AtomicBool,
-    deadline_origin: Instant,
     next_deadline: AtomicU64,
     runnable: Runnable,
     sleepers: parked::Buckets<C>,
@@ -1187,7 +1186,6 @@ impl<C: Cpu> Epoch<C> {
             observed: checkpoints::Checkpoints::new(me, false),
             queues: QueueLock::new(Queues::<C> {
                 sleep_deadlines: vec![None; capacity].into_boxed_slice(),
-                events: parked::Events::new(capacity),
                 domains,
                 ..Default::default()
             }),
@@ -1214,7 +1212,6 @@ impl<C: Cpu> Epoch<C> {
             lifecycle: Published::new(),
             active_slots: CpuMap::new(capacity),
             activation_failed: core::sync::atomic::AtomicBool::new(false),
-            deadline_origin: Instant::now(),
             next_deadline: AtomicU64::new(u64::MAX),
             runnable: Runnable::new(capacity),
             sleepers: parked::Buckets::new(capacity),
@@ -1430,12 +1427,6 @@ impl<C: Cpu> Epoch<C> {
         timers.bind(Arc::downgrade(&target));
         timers.monotonic().observe(self.clone());
     }
-    fn deadline_ticks(&self, deadline: Instant) -> u64 {
-        deadline
-            .saturating_duration_since(self.deadline_origin)
-            .as_nanos()
-            .min((u64::MAX - 1) as u128) as u64
-    }
     // Control publishes deadlines and service hints before sampling the same
     // sleep word registered by a local CPU. If the registration comes later,
     // its final recheck sees these changes. A selected lane withdraws only
@@ -1504,14 +1495,14 @@ impl<C: Cpu> Epoch<C> {
     fn publish_deadline(&self, deadline: Option<Instant>) {
         if let Some(deadline) = deadline {
             self.next_deadline
-                .fetch_min(self.deadline_ticks(deadline), Ordering::Relaxed);
+                .fetch_min(self.sleepers.ticks(deadline), Ordering::Relaxed);
         }
     }
     /// Scheduling hint only; the queue lock owns and publishes actual jobs.
     /// With no deadline, CPU/native execution does not query the host clock.
     pub fn deadline_due(&self) -> bool {
         let next = self.next_deadline.load(Ordering::Relaxed);
-        (next != u64::MAX && self.deadline_ticks(Instant::now()) >= next)
+        (next != u64::MAX && self.sleepers.ticks(Instant::now()) >= next)
             || self.timers.get().is_some_and(|t| t.due())
             || self.protocols.due()
     }
@@ -1585,7 +1576,8 @@ impl<C: Cpu> Epoch<C> {
         let ticks = self.next_deadline.load(Ordering::Relaxed);
         (ticks != u64::MAX)
             .then(|| {
-                self.deadline_origin
+                self.sleepers
+                    .origin
                     .checked_add(Duration::from_nanos(ticks))
             })
             .flatten()
@@ -2125,7 +2117,7 @@ impl<C: Cpu> Epoch<C> {
             && !q.domains.any_paused()
             && !q.events.device_pending()
             && !q.events.external()
-            && q.events.next_deadline().is_none()
+            && self.sleepers.next_deadline().is_none()
             && self.lifecycle.get().is_none_or(|lifecycle| {
                 !lifecycle.retirements_pending()
                     && !lifecycle.layouts_pending()
@@ -2156,7 +2148,7 @@ impl<C: Cpu> Epoch<C> {
             && q.exits.is_empty()
             && !q.domains.has_retired()
             && !self.protocols.pending()
-            && q.events.next_deadline().is_none()
+            && self.sleepers.next_deadline().is_none()
             && self
                 .timers
                 .get()
@@ -2335,8 +2327,12 @@ impl<C: Cpu> Epoch<C> {
     }
 
     fn refresh_deadline(&self, q: &Queues<C>) -> Option<Instant> {
-        let deadline = q
-            .events
+        // Consume the old hint before scanning the buckets. A local
+        // publisher either precedes this acquire or lowers the hint after
+        // the swap. Never overwrite a concurrent earlier publication.
+        self.next_deadline.swap(u64::MAX, Ordering::Acquire);
+        let deadline = self
+            .sleepers
             .next_deadline()
             .into_iter()
             .chain(self.timers.get().and_then(|t| t.next_deadline()))
@@ -2359,12 +2355,23 @@ impl<C: Cpu> Epoch<C> {
                     .and_then(|lifecycle| lifecycle.layouts_deadline()),
             )
             .min();
-        self.next_deadline.store(
-            deadline.map_or(u64::MAX, |d| self.deadline_ticks(d)),
+        let previous = self.next_deadline.fetch_min(
+            deadline.map_or(u64::MAX, |d| self.sleepers.ticks(d)),
             Ordering::Relaxed,
         );
         self.maintenance_slot.clear();
-        deadline
+        if previous == u64::MAX {
+            deadline
+        } else {
+            deadline
+                .into_iter()
+                .chain(
+                    self.sleepers
+                        .origin
+                        .checked_add(Duration::from_nanos(previous)),
+                )
+                .min()
+        }
     }
 
     pub fn wake(&self, ticket: &Arc<Ticket>) -> bool {

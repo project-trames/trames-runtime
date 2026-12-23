@@ -300,9 +300,57 @@ fn directed_wait_selection_and_late_delivery_do_not_acquire_control() {
 /// opposite ordering: shutdown after the lane has released its admission.
 #[cfg(trames_interpreter_conformance)]
 #[test]
+fn timed_directed_delivery_and_expiry_have_one_owner() {
+    use std::sync::mpsc::sync_channel;
+    let e = epoch::<false>(1);
+    let mut m = memory();
+    e.add(job(1, &e, &mut m));
+    let mut task = e.take_with_engine(0, &mut ()).unwrap();
+    let task = std::thread::scope(|scope| {
+        let (go, start) = sync_channel(0);
+        let (send, done) = sync_channel(0);
+        let epoch = &e;
+        scope.spawn(move || {
+            while start.recv().is_ok() {
+                let mut jobs = epoch.sleepers.for_pid(1).lock();
+                let delivered = jobs.remove(&1);
+                epoch.sleepers.publish_local(1, &jobs);
+                drop(jobs);
+                send.send(delivered).unwrap();
+            }
+        });
+        for _ in 0..2048 {
+            let deadline = Instant::now();
+            task.waiting = Some(WaitState::Sleep {
+                deadline,
+                remaining: 0,
+            });
+            {
+                let mut jobs = e.sleepers.for_pid(1).lock();
+                assert!(jobs.insert_directed(1, task).is_ok());
+                e.sleepers.publish_local(1, &jobs);
+            }
+            assert_eq!(e.sleepers.next_deadline(), Some(deadline));
+            go.send(()).unwrap();
+            let expired = e
+                .sleepers
+                .pop_expired(&mut e.queues.lock().events, Instant::now());
+            let delivered = done.recv().unwrap();
+            assert_ne!(expired.is_some(), delivered.is_some());
+            task = expired.or(delivered).unwrap();
+            task.waiting = None;
+            assert_eq!(e.sleepers.next_deadline(), None);
+        }
+        task
+    });
+    e.park(task, None);
+    e.cancel();
+}
+
+#[test]
 fn directed_idle_and_remote_resume_need_no_control_owner() {
     use std::sync::mpsc::channel;
-    for cancel in [false, true] {
+    for (cancel, timed) in [(false, false), (true, false), (false, true), (true, true)] {
         let e = epoch::<false>(3);
         let mut m = memory();
         for pid in 1..=2 {
@@ -321,7 +369,7 @@ fn directed_idle_and_remote_resume_need_no_control_owner() {
             .unwrap();
         a.waiting = Some(WaitState::Futex {
             wait,
-            deadline: None,
+            deadline: timed.then(|| (Instant::now() + Duration::from_secs(10)).into()),
         });
         assert_eq!(e.running(), 3);
         let next = std::thread::scope(|scope| {
@@ -348,6 +396,7 @@ fn directed_idle_and_remote_resume_need_no_control_owner() {
                 std::thread::yield_now();
             }
             assert!(e.sleepers.for_pid(1).lock().contains_key(&1));
+            assert_eq!(e.sleepers.next_deadline().is_some(), timed);
             assert_eq!(domain.running(), 1);
             if cancel {
                 done.send(()).unwrap();
@@ -679,6 +728,48 @@ fn highest_cpu_can_steal_eligible_work_without_displacing_a_pinned_job() {
 }
 
 #[test]
+fn local_rotation_pulls_a_queued_sibling_without_control() {
+    let mut m = memory();
+    let e = epoch::<false>(3);
+    for pid in 1..=2 {
+        let mut task = job(pid, &e, &mut m);
+        task.affinity = (1 << (pid - 1)).into();
+        e.add(task);
+    }
+    let left = e.take_with_engine(0, &mut ()).unwrap();
+    let right = e.take_with_engine(1, &mut ()).unwrap();
+    e.add(job(3, &e, &mut m));
+    let (slot, mut current, other) = if e.runnable.local(0) {
+        (1, right, left)
+    } else {
+        (0, left, right)
+    };
+    assert!(!e.runnable.local(slot));
+    current.waiting = Some(WaitState::Sleep {
+        deadline: Instant::now() + Duration::from_secs(10),
+        remaining: 0,
+    });
+    let guard = e.queues.lock();
+    let next = e
+        .rotate(
+            slot,
+            current,
+            Return::Wait,
+            &mut None,
+            &mut ExitRequests::default(),
+        )
+        .ok()
+        .expect("eligible donor");
+    drop(guard);
+    assert_eq!((next.work.pid, next.stats.worker), (3, slot));
+    assert_eq!(e.running(), 3);
+    assert!(e.runnable.is_empty());
+    e.park(next, None);
+    e.park(other, None);
+    e.cancel();
+}
+
+#[test]
 fn local_rotation_leaves_a_paused_destination_queued() {
     let e = epoch::<true>(1);
     e.add(job(1, &e, &mut memory()));
@@ -714,7 +805,7 @@ fn local_rotation_leaves_a_paused_destination_queued() {
 }
 
 #[test]
-fn local_mm_change_transfers_one_charge_and_rolls_back_indexed_waits() {
+fn local_mm_change_transfers_one_charge_and_indexes_timed_waits() {
     let e = epoch::<true>(1);
     e.add(job(1, &e, &mut memory()));
     e.add(job(2, &e, &mut memory()));
@@ -726,15 +817,13 @@ fn local_mm_change_transfers_one_charge_and_rolls_back_indexed_waits() {
     assert_eq!(second.work.pid, 2);
     assert_eq!((old.running(), new.running()), (0, 1));
 
+    let at = Instant::now() + Duration::from_secs(10);
     second.waiting = Some(WaitState::Sleep {
-        deadline: Instant::now() + Duration::from_secs(10),
+        deadline: at,
         remaining: 0,
     });
-    let mut second = rotate(second, Return::Wait).err().expect("indexed timer");
-    assert_eq!((old.running(), new.running()), (0, 1));
-    assert_eq!(e.runnable.len(), 1);
-    second.waiting = Some(WaitState::OwnerEvent);
-    let first = rotate(second, Return::Wait).ok().expect("unindexed wait");
+    let first = rotate(second, Return::Wait).ok().expect("local timer");
+    assert_eq!(e.sleepers.next_deadline(), Some(at));
     assert_eq!(first.work.pid, 1);
     assert_eq!((old.running(), new.running()), (1, 0));
     assert_eq!(e.running(), 1);

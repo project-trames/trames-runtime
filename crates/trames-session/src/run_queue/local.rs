@@ -59,6 +59,15 @@ impl<C: Cpu> Job<C> {
                 .and_then(|s| s.io_wake.as_ref())
                 .is_some_and(|s| Arc::ptr_eq(s, signal))
     }
+    // Both lanes are locked. A later affinity publisher must see the
+    // new lane. If it chose the old one, acquire its release and recheck
+    // before unlink. The caller restores the source on failure.
+    fn claim_lane(&self, to: usize) -> bool {
+        if let Some(signal) = self.work.syscalls.as_ref().and_then(|s| s.io_wake.as_ref()) {
+            signal.begin_rotation(to);
+        }
+        self.affinity().contains(to)
+    }
     fn publish_cpu(&self, slot: Option<usize>) {
         if let Some(signal) = self.work.syscalls.as_ref().and_then(|s| s.io_wake.as_ref()) {
             signal.publish_queue(slot);
@@ -394,12 +403,7 @@ impl<C: Cpu> Epoch<C> {
         {
             return None;
         }
-        // A later affinity publisher must see the new lane. If it already
-        // chose the old one, acquire its release and recheck before unlink.
-        if let Some(signal) = job.work.syscalls.as_ref().and_then(|s| s.io_wake.as_ref()) {
-            signal.begin_rotation(to);
-        }
-        if !job.affinity().contains(to) {
+        if !job.claim_lane(to) {
             return None;
         }
         Some((to, lane))
@@ -512,7 +516,7 @@ impl<C: Cpu> Epoch<C> {
             };
         };
         if !source.matches(job)
-            || !jobs.directed(pid, job.parked_interest)
+            || !parked::Parked::<C>::directed(job.parked_interest)
             || job.work.memory.is_none()
         {
             return WakeResult::Coordinated;
@@ -561,6 +565,7 @@ impl<C: Cpu> Epoch<C> {
             return WakeResult::Coordinated;
         }
         let mut job = jobs.remove(&pid).unwrap();
+        self.sleepers.publish_local(pid, &jobs);
         let completed = source.resume(&mut job, exits);
         if let Some(snapshot) = &job.work.syscalls {
             snapshot.io_signals.proc_view.waiting(false);
@@ -580,6 +585,47 @@ impl<C: Cpu> Epoch<C> {
             self.wake_preemption();
         }
         WakeResult::Local
+    }
+
+    // Pull work before giving up the CPU. Use the same donor, first-claim,
+    // affinity and fair-service rules as pick(). Never wait for a second
+    // lane or leave the job unowned while a pause scans runnable queues.
+    fn fill_local(&self, slot: usize) -> bool {
+        if self.runnable.is_empty() {
+            return false;
+        }
+        let mut local = self.lanes[slot].lock();
+        if local.len != 0 {
+            return true;
+        }
+        let running = self.running();
+        let mut donors = self.runnable.donors(&self.active_slots(), &running);
+        donors.remove(slot);
+        for from in donors {
+            let Some(mut source) = self.lanes[from].try_lock() else {
+                continue;
+            };
+            let before = source.len;
+            if before == 1 && self.sleeping_slots.contains(from, Ordering::Acquire) {
+                continue;
+            }
+            let Some(index) = source.select(slot) else {
+                continue;
+            };
+            let job = source.jobs().nth(index).unwrap();
+            if job.work.memory.is_none() || job.domain.as_ref().is_none_or(|d| d.interrupted()) {
+                continue;
+            }
+            if !job.claim_lane(slot) {
+                job.publish_cpu(Some(from));
+                continue;
+            }
+            local.push(source.unlink(index), slot);
+            self.runnable.change(slot, 0, local.len);
+            self.runnable.change(from, before, source.len);
+            return true;
+        }
+        false
     }
 
     /// An early event belongs to the current owner. A real wait may also
@@ -616,7 +662,7 @@ impl<C: Cpu> Epoch<C> {
         let pid = current.work.pid;
         #[cfg(all(target_os = "none", feature = "handoff-probe"))]
         let claimed = claim.is_some();
-        if !self.runnable.local(slot) {
+        if !self.runnable.local(slot) && !self.fill_local(slot) {
             // No execution right changes hands. A simultaneous enqueue is
             // observed by the ordinary preemption check on this same CPU.
             if action == Return::Yield || domain.interrupted() {
@@ -677,6 +723,7 @@ impl<C: Cpu> Epoch<C> {
         }
         current.rearm_signals();
         let before = lane.len;
+        let mut earlier = false;
         let mut next = if current.resolve_return(
             action,
             exits,
@@ -699,6 +746,7 @@ impl<C: Cpu> Epoch<C> {
                 }
                 return Err(job);
             }
+            earlier = self.publish_park(pid, bucket.as_ref().unwrap());
             let next = lane.remove(index);
             self.runnable.change(slot, before, lane.len);
             next
@@ -709,6 +757,22 @@ impl<C: Cpu> Epoch<C> {
         lane.account(&next);
         drop(lane);
         drop(bucket);
+        // A rotation gives this CPU to a new task. If an idle executor
+        // already owns the timer, have it rearm for the earlier deadline.
+        if earlier {
+            if let Some(cpu) = self.sleeping_slots.synchronize().first() {
+                let wake = self.wake_lane(cpu, &mut self.lanes[cpu].lock());
+                if let Some(wake) = wake {
+                    wake.notify();
+                }
+            } else {
+                self.wake_preemption();
+                #[cfg(not(target_os = "none"))]
+                if let Some(Ok(events)) = self.host_events.get() {
+                    events.wake();
+                }
+            }
+        }
         Self::bind_cpu(&mut next, slot);
         Ok(next)
     }
@@ -764,6 +828,15 @@ pub(crate) struct CpuIdle {
     deadline: Option<Instant>,
 }
 impl CpuIdle {
+    fn limit(&mut self, at: Instant) {
+        #[cfg(target_os = "none")]
+        self.wait.as_mut().unwrap().until(at);
+        #[cfg(not(target_os = "none"))]
+        {
+            self.deadline = Some(self.deadline.map_or(at, |old| old.min(at)));
+        }
+    }
+
     fn prepare(&mut self, deadline: Option<Instant>) -> trames_shared::io::Result<()> {
         #[cfg(target_os = "none")]
         return trames_shared::EmbeddingWait::arm_idle(&mut self.wait, deadline);
@@ -876,8 +949,14 @@ impl<C: Cpu> Epoch<C> {
             return self.queues.lock();
         }
         let mut lane = self.lanes[slot].lock();
-        q.sleep_deadlines[slot] = deadline;
         self.arm(slot, &mut lane, sleep);
+        // A local rotation can publish without the control lock between
+        // the control scan and registration of this sleeper.
+        let earlier = self.sleepers.next_deadline();
+        if let Some(at) = earlier {
+            sleep.limit(at);
+        }
+        q.sleep_deadlines[slot] = deadline.into_iter().chain(earlier).min();
         #[cfg(all(test, trames_interpreter_conformance))]
         self.changed.notify_all();
         drop(self.sleep_lane(slot, lane, sleep, Some(q)));
@@ -888,6 +967,14 @@ impl<C: Cpu> Epoch<C> {
 }
 
 impl<C: Cpu> Epoch<C> {
+    fn publish_park(&self, pid: u32, jobs: &parked::Parked<C>) -> bool {
+        self.sleepers.publish_local(pid, jobs);
+        jobs.next_deadline().is_some_and(|deadline| {
+            let at = self.sleepers.ticks(deadline);
+            at < self.next_deadline.fetch_min(at, Ordering::Release)
+        })
+    }
+
     fn local_service_clear(&self) -> bool {
         #[cfg(target_os = "none")]
         if trames_shared::io_pending() {
@@ -897,7 +984,7 @@ impl<C: Cpu> Epoch<C> {
             && !self.control.stopped()
             && self.control.budget_ready()
             && !self.host_pause.load(Ordering::Relaxed)
-            && self.preemption_hint().is_none()
+            && !self.deadline_due()
     }
 
     /// Give up an otherwise empty CPU. Release the task and admission
@@ -922,7 +1009,6 @@ impl<C: Cpu> Epoch<C> {
             || !self.runnable.is_empty()
             || !exits.is_empty()
             || job.work.memory.is_none()
-            || job.wake_deadline().is_some()
             || !self.local_service_clear()
         {
             return Err(job);
@@ -969,6 +1055,18 @@ impl<C: Cpu> Epoch<C> {
             let job = bucket.remove(&pid).unwrap();
             self.disarm(slot, &mut lane);
             return Err(job);
+        }
+        self.publish_park(pid, &bucket);
+        // The lane is already armed. A concurrent publication either
+        // participates in this scan or sees our registered sleep word.
+        if let Some(at) = self
+            .sleepers
+            .next_deadline()
+            .into_iter()
+            .chain(self.preemption_hint())
+            .min()
+        {
+            sleep.limit(at);
         }
         bucket[&pid].domain.as_ref().unwrap().release_cpu();
         drop(bucket);
