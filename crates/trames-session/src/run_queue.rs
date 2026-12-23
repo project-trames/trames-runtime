@@ -43,6 +43,8 @@ pub(crate) use checkpoints::Route as CheckpointRoute;
 mod control;
 pub(super) use control::Io;
 pub(super) use trames_linux::IoCall;
+#[cfg(any(target_os = "none", test))]
+mod deferred;
 mod delivery;
 mod domains;
 mod local;
@@ -3097,6 +3099,10 @@ impl<C: Cpu> trames_vfs::IoWake for Epoch<C> {
         }
     }
     fn wake_io(&self, signal: &Arc<trames_vfs::IoSignal>) {
+        #[cfg(target_os = "none")]
+        if deferred::defer(&self.me, signal) {
+            return;
+        }
         let mut exits = ExitRequests::default();
         if self.protocols.wake(signal) {
             self.next_deadline.store(0, Ordering::Relaxed);

@@ -7,6 +7,7 @@ Pass --reverse to return from the bottom instead of jumping to the top.
 Pass --bilibili to measure the public homepage in a fresh Firefox profile.
 Pass --batch to load the fixed PNG set without scrolling or frame pacing.
 Pass --observe-exit to retain a failed report and observe a late shutdown.
+Pass --viewport WIDTH HEIGHT DPR to match a reference run before navigation.
 The live run records counts and timings, never card titles or resource URLs.
 """
 from contextlib import nullcontext
@@ -104,8 +105,12 @@ function snapshot() {
   const covers = cards.map(c => Array.from(c.querySelectorAll("img")).find(loaded)).filter(Boolean);
   const responses = performance.getEntriesByType("resource")
     .filter(e => e.initiatorType === "img" && e.responseEnd > 0);
+  const urls = new Set(covers.map(i => i.currentSrc || i.src));
+  const times = responses.filter(e => urls.has(e.name)).map(e => e.responseEnd).sort((a,b)=>a-b);
   return {at_ms:performance.now(), images:completed(), cards:cards.length,
           covers:covers.length, image_responses:responses.length,
+          first_cover_response_ms:times[0] ?? null, twelfth_cover_response_ms:times[11] ?? null,
+          fcp_ms:performance.getEntriesByName("first-contentful-paint")[0]?.startTime ?? null,
           first_response_ms:responses.length ? Math.min(...responses.map(e=>e.responseEnd)) : null};
 }
 """ + SCROLL + """
@@ -130,7 +135,8 @@ WHEEL_PAGE = b"""<!doctype html><meta charset="utf-8"><title>Trames wheel latenc
 let hidden = document.hidden;
 const wheels = [];
 function save() {
-  document.body.dataset.result = JSON.stringify({origin:performance.timeOrigin, hidden, wheels});
+  const viewport = [innerWidth, innerHeight, devicePixelRatio, document.visibilityState];
+  document.body.dataset.result = JSON.stringify({origin:performance.timeOrigin, hidden, wheels, viewport});
 }
 document.onvisibilitychange = () => { hidden ||= document.hidden; save(); };
 addEventListener("wheel", event => {
@@ -264,8 +270,24 @@ def wait_for_exit(process, observe_exit, report, marks):
         raise
 
 
+def match_viewport(client, width, height, scale):
+    # WebDriver sizes the outside of the window. Measure the actual decoration
+    # and toolbar area, which varies with the Wayland compositor and profile.
+    for attempt in range(4):
+        dims = client.command("WebDriver:ExecuteScript", {
+            "script": "return [outerWidth,outerHeight,innerWidth,innerHeight,devicePixelRatio]",
+            "args": [], "newSandbox": False, "sandbox": "default"})["value"]
+        if dims[2:] == [width, height, scale]:
+            return
+        if attempt == 3 or dims[4] != scale:
+            raise RuntimeError(f"requested viewport {(width, height, scale)}, got {dims[2:]}")
+        client.command("WebDriver:SetWindowRect", {"width": width + dims[0] - dims[2],
+                                                   "height": height + dims[1] - dims[3]})
+        time.sleep(.55)
+
+
 def measure(directory, helpers, wheel=False, reverse=False, bilibili=False, batch=False,
-            observe_exit=False):
+            observe_exit=False, viewport=None):
     if sum((wheel, reverse, bilibili, batch)) > 1:
         raise ValueError("choose one of --wheel, --reverse, --bilibili and --batch")
     files = {} if wheel or bilibili else {f"/{i}.png": image(i) for i in range(112)}
@@ -294,6 +316,8 @@ def measure(directory, helpers, wheel=False, reverse=False, bilibili=False, batc
     prefs = {"marionette.port": port, "browser.shell.checkDefaultBrowser": False,
              "browser.startup.homepage_override.mstone": "ignore",
              "network.captive-portal-service.enabled": False, "network.connectivity-service.enabled": False}
+    if viewport:
+        prefs["layout.css.devPixelsPerPx"] = str(float(viewport[2]))
     (directory / "user.js").write_text("".join(
         f"user_pref({json.dumps(k)}, {json.dumps(v)});\n" for k, v in prefs.items()))
     local = nullcontext() if bilibili else http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -327,6 +351,9 @@ def measure(directory, helpers, wheel=False, reverse=False, bilibili=False, batc
                 client.command("WebDriver:NewSession", capabilities if bilibili else {})
                 startup = time.monotonic() - start
                 mark("session_ready")
+                if viewport:
+                    match_viewport(client, *viewport)
+                    mark("viewport_ready")
                 url = "https://www.bilibili.com/" if bilibili else f"http://127.0.0.1:{server.server_port}/"
                 client.command("WebDriver:Navigate", {"url": url + ("#reverse" if reverse else "")})
                 mark("navigated")
@@ -375,6 +402,8 @@ def measure(directory, helpers, wheel=False, reverse=False, bilibili=False, batc
             mark("browser_exit")
             result["milestones_s"] = marks
             result["startup_s"] = startup
+            if viewport and result["viewport"][:3] != list(viewport):
+                raise RuntimeError(f"viewport changed after navigation: {result['viewport']}")
             if batch:
                 result["images_per_s"] = batch_rates(result, [len(files[f"/{i}.png"]) for i in range(112)])
                 result["valid"] = not result["hidden"] and result["viewport"][-1] == "visible"
@@ -401,8 +430,15 @@ def measure(directory, helpers, wheel=False, reverse=False, bilibili=False, batc
 
 
 if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    for option in ("wheel", "batch", "observe-exit", "reverse", "bilibili"):
+        parser.add_argument("--" + option, action="store_true")
+    parser.add_argument("--viewport", nargs=3, metavar=("WIDTH", "HEIGHT", "DPR"))
+    args = parser.parse_args()
+    if args.viewport:
+        w, h, scale = args.viewport
+        args.viewport = int(w), int(h), float(scale)
     qa = runpy.run_path(str(Path(__file__).resolve().parents[1] / "acceptance/release/guest.py"))
     with tempfile.TemporaryDirectory() as tmp:
-        print(json.dumps(measure(Path(tmp), qa, wheel="--wheel" in sys.argv, batch="--batch" in sys.argv,
-                                 observe_exit="--observe-exit" in sys.argv,
-                                 reverse="--reverse" in sys.argv, bilibili="--bilibili" in sys.argv)))
+        print(json.dumps(measure(Path(tmp), qa, **vars(args))))

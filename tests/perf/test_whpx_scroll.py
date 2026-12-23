@@ -15,6 +15,24 @@ summarize = tools["summarize"]
 probe = runpy.run_path(str(Path(__file__).with_name("firefox-scroll.py")))
 
 
+class ViewportTest(unittest.TestCase):
+    def test_match_inner_size_with_window_decorations(self):
+        client = Mock()
+        client.command.side_effect = [{"value": [1332, 1024, 1280, 839, 2]}, {},
+                                      {"value": [1332, 1073, 1280, 888, 2]}]
+        with patch("time.sleep"):
+            probe["match_viewport"](client, 1280, 888, 2)
+        self.assertEqual(client.command.call_args_list[1].args, (
+            "WebDriver:SetWindowRect", {"width": 1332, "height": 1073}))
+
+    def test_reject_wrong_density_or_ignored_resize(self):
+        for scale in (1, 2):
+            client = Mock()
+            client.command.return_value = {"value": [1332, 1024, 1280, 839, scale]}
+            with patch("time.sleep"), self.assertRaisesRegex(RuntimeError, "requested viewport"):
+                probe["match_viewport"](client, 1280, 888, 2)
+
+
 class ExitTest(unittest.TestCase):
     def test_only_browser_threads_with_complete_stat_are_sampled(self):
         with tempfile.TemporaryDirectory() as tmp:

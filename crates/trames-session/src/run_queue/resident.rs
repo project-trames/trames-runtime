@@ -32,11 +32,15 @@ impl<C: Cpu> QueueLock<C> {
         Self(ControlLock::new(queues))
     }
     pub(super) fn lock(&self) -> QueueGuard<'_, C> {
-        QueueGuard(Some(self.0.lock()))
+        QueueGuard(Some(self.0.lock()), super::deferred::Scope::enter())
     }
 }
 
-pub(super) struct QueueGuard<'a, C: Cpu>(Option<ControlGuard<'a, Queues<C>>>);
+// Fields drop after Drop::drop has released the queue and notified selected CPUs.
+pub(super) struct QueueGuard<'a, C: Cpu>(
+    Option<ControlGuard<'a, Queues<C>>>,
+    super::deferred::Scope,
+);
 
 impl<C: Cpu> Deref for QueueGuard<'_, C> {
     type Target = Queues<C>;
