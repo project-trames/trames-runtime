@@ -84,6 +84,29 @@ fn ordinary_read(c: &Arc<Connection>) -> Request {
     c.request(15, 10, Caller::default(), &body).unwrap()
 }
 #[test]
+fn polling_and_fatal_withdrawal_share_the_original_queue() {
+    let c = ready();
+    std::thread::scope(|scope| {
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let peer = barrier.clone();
+        let daemon = c.clone();
+        scope.spawn(move || {
+            peer.wait();
+            for _ in 0..4096 {
+                daemon.poll(poll_mask::READ_NORMAL);
+            }
+        });
+        barrier.wait();
+        for _ in 0..1024 {
+            let request = ordinary_read(&c);
+            request.interrupt_fatal();
+            assert_eq!(request.take(), Some(Err(Errno(4))));
+        }
+    });
+    assert_eq!(c.poll(poll_mask::READ_NORMAL).0, 0);
+    assert_eq!(c.read(8192), Err(Errno(11)));
+}
+#[test]
 fn fatal_interrupt_withdraws_unread_requests_but_waits_for_delivered_original_reply() {
     for delivered in [false, true] {
         let c = ready();

@@ -3,7 +3,7 @@
 //! Requests stay attached to their original connection across descriptor clones.
 use super::*;
 use alloc::collections::{BTreeMap, VecDeque};
-use trames_shared::sync::Mutex;
+use trames_shared::sync::ControlMutex;
 #[cfg(test)]
 #[path = "receiver_tests.rs"]
 mod receiver_tests;
@@ -95,7 +95,7 @@ struct Queue {
     requests: BTreeMap<u64, Entry>,
 }
 struct Completion {
-    result: Mutex<CompletionState>,
+    result: ControlMutex<CompletionState>,
     receiver: Option<alloc::sync::Weak<dyn ReplyReceiver>>,
     cleanup: Option<(alloc::sync::Weak<Connection>, Caller, ReplyResource)>,
     attributes: Option<AbandonedAttributes>,
@@ -247,7 +247,10 @@ impl Completion {
 
 pub struct Connection {
     pub(super) native: Published<Arc<dyn super::NativeFilesystem>>,
-    queue: Mutex<Queue>,
+    // A signal can cancel a request while another CPU polls or replies.
+    // Only the queue transition is synchronous. Daemon waits use Readiness,
+    // and callbacks, completion and wakeups run after releasing the guard.
+    queue: ControlMutex<Queue>,
     changed: Arc<Readiness>,
     max_write: core::sync::atomic::AtomicUsize,
     options: core::sync::atomic::AtomicU32,
@@ -416,7 +419,7 @@ impl Connection {
             output: ReplySize::AtMost(64),
         };
         Arc::new(Self {
-            queue: Mutex::new(Queue {
+            queue: ControlMutex::new(Queue {
                 phase: Phase::Init,
                 next: 4,
                 epoch: 1,
@@ -539,7 +542,7 @@ impl Connection {
         let id = q.next;
         q.next = id.checked_add(2).ok_or(Errno(75))?;
         let completion = Arc::new(Completion {
-            result: Mutex::default(),
+            result: ControlMutex::default(),
             receiver,
             attributes,
             attr_version,

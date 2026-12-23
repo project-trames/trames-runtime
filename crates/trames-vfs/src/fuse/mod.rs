@@ -11,7 +11,7 @@ pub(crate) use mount::Leaf;
 pub(super) use mount::ParentStep;
 pub(crate) use mount::PathRetry;
 pub(crate) use mount::{
-    AttributeChange, Directory, File, Metadata, Mounted, PathOperation, option_fd, prepare,
+    option_fd, prepare, AttributeChange, Directory, File, Metadata, Mounted, PathOperation,
 };
 pub(crate) use mount::{NamespaceAction, NamespaceTarget, PathPlan, PendingNamespace, XattrCall};
 mod control;

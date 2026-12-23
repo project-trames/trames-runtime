@@ -5,6 +5,8 @@ use core::time::Duration;
 #[derive(Clone, Copy)]
 pub struct Boottime {
     origin: Duration,
+    #[cfg(feature = "hosted")]
+    started: Instant,
 }
 impl Default for Boottime {
     fn default() -> Self {
@@ -21,11 +23,39 @@ impl Boottime {
         // interval up to that reading, even if the clocks use different epochs.
         #[cfg(feature = "hosted")]
         let origin = continuous().saturating_sub(started.elapsed());
-        Self { origin }
+        Self {
+            origin,
+            #[cfg(feature = "hosted")]
+            started,
+        }
     }
     pub fn elapsed(self) -> Duration {
-        continuous().saturating_sub(self.origin)
+        let elapsed = continuous().saturating_sub(self.origin);
+        // Independent host counters can drift after calibration (notably
+        // Windows interrupt time vs QPC). Suspend adds to elapsed time and
+        // can never make BOOTTIME shorter than the session's awake time.
+        #[cfg(feature = "hosted")]
+        let elapsed = elapsed.max(self.started.elapsed());
+        elapsed
     }
+}
+
+#[cfg(all(test, feature = "hosted"))]
+#[test]
+fn continuous_clock_preserves_session_floor_and_suspend_delta() {
+    let started = Instant::now();
+    let lagging = Boottime {
+        started,
+        origin: Duration::MAX,
+    };
+    let before = started.elapsed();
+    assert!(lagging.elapsed() >= before);
+    let ahead = Boottime {
+        started,
+        origin: Duration::ZERO,
+    };
+    let continuous_before = continuous();
+    assert!(ahead.elapsed() >= continuous_before);
 }
 /// The virtual counter runs independently of the session's MONOTONIC
 /// suspension adjustment. This is the raw elapsed epoch on both guest ISAs.

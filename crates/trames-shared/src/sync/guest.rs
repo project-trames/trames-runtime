@@ -355,6 +355,9 @@ impl<T> crate::Lock<T> for ControlMutex<T> {
     }
 }
 impl<T> ControlMutex<T> {
+    pub fn get_mut(&mut self) -> LockResult<&mut T> {
+        self.0.get_mut()
+    }
     pub fn new(value: T) -> Self {
         Self(Mutex::new(value))
     }

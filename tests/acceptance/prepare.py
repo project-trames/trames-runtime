@@ -11,6 +11,8 @@ import subprocess
 from common import digest, save, tree_digest
 
 TOOLS = '''sh bash env printf cat cmp diff mkdir rmdir rm cp mv ln stat find wc tr sort uniq grep sed awk cut tar gzip bzip2 xz sha256sum base64 python3 git git-upload-pack git-receive-pack curl ssh-keygen node gcc make as ld ip bridge ping mount umount sleep seq touch chmod head tail readlink'''.split()
+# App sessions start a shell on the PTY with setsid and disable echo with stty.
+TOOLS.extend(['setsid', 'stty'])
 
 
 def prepare(output):

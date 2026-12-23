@@ -102,7 +102,7 @@ mod tests {
     }
     #[test]
     fn proc_cache_pressure_retires_original_dead_pids_even_with_retained_inodes() {
-        struct Task(core::sync::atomic::AtomicBool);
+        struct Task(core::sync::atomic::AtomicBool, Arc<OomTask>);
         impl ProcTask for Task {
             fn identity(&self) -> u64 {
                 1
@@ -118,6 +118,7 @@ mod tests {
                     pid: 1,
                     tgid: 1,
                     identity: 1,
+                    oom: Arc::downgrade(&self.1),
                     ..Default::default()
                 })
             }
@@ -126,7 +127,10 @@ mod tests {
             }
         }
         let mut cache = PseudoFs::default();
-        let task = Arc::new(Task(core::sync::atomic::AtomicBool::new(true)));
+        let task = Arc::new(Task(
+            core::sync::atomic::AtomicBool::new(true),
+            Arc::default(),
+        ));
         struct Source(Arc<Task>);
         impl ProcSource for Source {
             fn task(&self, pid: u32) -> Option<Arc<dyn ProcTask>> {
@@ -143,8 +147,12 @@ mod tests {
                 }
             }
         }
-        let owner = Vfs::default();
+        let mut owner = Vfs::default();
         owner.set_proc_source(Arc::new(Source(task.clone())));
+        let fd = owner
+            .open_at(AT_FDCWD, b"/proc/1/oom_score_adj", 2, 0)
+            .unwrap();
+        assert_eq!(owner.read(fd, 1).unwrap(), b"0");
         let query = owner.path_queries();
         let binding = query
             .view
@@ -162,6 +170,9 @@ mod tests {
             })
             .unwrap_or_else(|_| panic!("fresh inode"));
         task.0.store(false, Ordering::Relaxed);
+        // The reaper still owns the score while the PID is already gone.
+        assert_eq!(owner.read(fd, 1), Err(Errno(3)));
+        assert_eq!(owner.write(fd, b"1"), Err(Errno(3)));
         for i in 0..4096 {
             cache
                 .cache(

@@ -38,6 +38,24 @@ impl OomTask {
     }
 }
 
+impl OpenDescription {
+    fn oom_target(&self, task: &alloc::sync::Weak<OomTask>) -> Result<Arc<OomTask>> {
+        // Retirement may still own the task after waitpid has reaped its
+        // PID. Consult the original proc binding, never a fresh numeric PID.
+        if let Some(binding) = self
+            .node
+            .as_ref()
+            .and_then(|node| node.proc_node.get())
+            .and_then(|node| node.binding.as_ref())
+        {
+            if !binding.target.present() {
+                return Err(Errno(3));
+            }
+        }
+        task.upgrade().ok_or(Errno(3))
+    }
+}
+
 impl Vfs {
     pub(super) fn oom_for_path(&self, at: &ResolvedPath) -> Option<alloc::sync::Weak<OomTask>> {
         if !self.uses_pseudo(at) || !self.pseudo.borrow().enabled {
@@ -70,15 +88,14 @@ impl Vfs {
     ) -> Result<Option<Vec<u8>>> {
         o.oom
             .as_ref()
-            .map(|task| Ok(task.upgrade().ok_or(Errno(3))?.read(offset, count)))
+            .map(|task| Ok(o.oom_target(task)?.read(offset, count)))
             .transpose()
     }
     pub(super) fn oom_write(&self, o: &OpenDescription, bytes: &[u8]) -> Result<Option<usize>> {
         o.oom
             .as_ref()
             .map(|task| {
-                task.upgrade()
-                    .ok_or(Errno(3))?
+                o.oom_target(task)?
                     .write(bytes, self.credentials.has_cap(capabilities::SYS_RESOURCE))
             })
             .transpose()
