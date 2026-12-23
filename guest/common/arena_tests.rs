@@ -1296,3 +1296,50 @@ fn page_batches_reuse_the_released_working_set_in_both_free_orders() {
         empty(&heap);
     }
 }
+
+#[test]
+fn both_cursors_reuse_released_pages_before_crossing_into_fresh_groups() {
+    let grant = Grant::new(4 << 20);
+    let heap = Arena::new();
+    attach(&heap, &grant);
+    let pool = heap.pools().next().unwrap();
+    for high in [true, false] {
+        let first = pool.single(high).unwrap();
+        let mut held = Vec::new();
+        loop {
+            let page = pool.single(high).unwrap();
+            held.push(page);
+            if page / WORD != first / WORD {
+                break;
+            }
+        }
+        pool.release(first, 1);
+        assert_eq!(pool.single(high), Some(first));
+        for page in held.into_iter().chain([first]) {
+            pool.release(page, 1);
+        }
+    }
+    empty(&heap);
+}
+
+#[test]
+fn another_cpu_can_refill_from_drained_frames() {
+    let grant = Grant::new(4 << 20);
+    let heap = Arena::new();
+    attach(&heap, &grant);
+    let pool = heap.pools().next().unwrap();
+    let mut held = Vec::new();
+    let mut owner = CpuCache::new();
+    for _ in 0..WORD * 2 {
+        held.push(pool.single_batch(1, &mut owner.frames).unwrap());
+    }
+    let first = held[0];
+    owner.frames.push(first);
+    heap.drain_frames(&mut owner.frames, 1);
+    let mut other = CpuCache::new();
+    assert_eq!(pool.single_batch(1, &mut other.frames), Some(first));
+    for addr in held {
+        pool.release((addr - pool.base) / PAGE, 1);
+    }
+    empty(&heap);
+}

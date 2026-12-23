@@ -134,6 +134,13 @@ pub(super) enum Return {
     Maintenance,
 }
 
+#[derive(PartialEq, Eq)]
+enum WakeResult {
+    Local,
+    Absent,
+    Coordinated,
+}
+
 /// Completion identities belong to the existing Linux objects. Neither
 /// queue placement nor a reused PID can turn a late edge into a new wake.
 #[derive(Clone, Copy)]
@@ -1794,6 +1801,8 @@ impl<C: Cpu> Epoch<C> {
             dispatch_exits(exits);
             return;
         }
+        let entering = (job.waiting.is_some() || job.io.waiting().is_some())
+            .then(|| self.sleepers.begin_park(pid));
         if let Some(waiting) = &job.waiting {
             waiting.bind(self);
             if waiting.woken() {
@@ -1801,6 +1810,7 @@ impl<C: Cpu> Epoch<C> {
             } else if job.uring.is_none() && !job.ring_ready() {
                 self.publish_deadline(waiting.deadline());
                 self.sleepers.insert(&mut q.events, job);
+                drop(entering);
                 // A new original waiter may introduce the first deadline or
                 // native producer while every existing executor is asleep.
                 self.notify(&mut q);
@@ -1818,11 +1828,13 @@ impl<C: Cpu> Epoch<C> {
             // Binding preceded publication. A racing notification either
             // set the ready bit above or will find this job under the lock.
             self.sleepers.insert(&mut q.events, job);
+            drop(entering);
             self.notify(&mut q);
             drop(q);
             dispatch_exits(exits);
             return;
         }
+        drop(entering);
         self.ready(&mut q, job, &mut exits);
         self.notify(&mut q);
         drop(q);
@@ -2205,6 +2217,7 @@ impl<C: Cpu> Epoch<C> {
                 memory.park_mappings();
             }
             // A page may have become ready while this scope was paused.
+            let _entering = self.sleepers.begin_park(job.work.pid);
             job.rearm_signals();
             if job.waiting.as_ref().is_some_and(|w| w.woken()) {
                 job.finish_wake(&mut exits);
@@ -2365,7 +2378,10 @@ impl<C: Cpu> Epoch<C> {
         let mut unbound = Vec::new();
         let mut changed = false;
         for ticket in tickets {
-            if held.is_none() && self.deliver(ticket.pid, WakeSource::Futex(ticket), &mut exits) {
+            if held.is_none()
+                && self.deliver(ticket.pid, WakeSource::Futex(ticket), &mut exits)
+                    == WakeResult::Local
+            {
                 #[cfg(all(target_os = "none", feature = "handoff-probe"))]
                 crate::handoff::Event::Published.record();
                 continue;
@@ -2766,7 +2782,7 @@ impl<C: Cpu> Epoch<C> {
             let Some(epoch) = weak.upgrade() else { return };
             let mut exits = ExitRequests::default();
             let event = WakeSource::Hardware(&source);
-            if epoch.deliver(pid, event, &mut exits) {
+            if epoch.deliver(pid, event, &mut exits) == WakeResult::Local {
                 dispatch_exits(exits);
                 return;
             }
@@ -2851,6 +2867,7 @@ impl<C: Cpu> Epoch<C> {
             }
             return q;
         }
+        let _entering = (action != Return::Yield).then(|| self.sleepers.begin_park(pid));
         if job.resolve_return(
             action,
             exits,
@@ -3115,19 +3132,23 @@ impl<C: Cpu> trames_vfs::IoWake for Epoch<C> {
             return;
         }
         let event = WakeSource::Signal(signal);
-        if self.deliver(signal.pid, event, &mut exits) || self.migrate_ready(signal) {
+        let delivery = self.deliver(signal.pid, event, &mut exits);
+        if delivery == WakeResult::Local || self.migrate_ready(signal) {
             dispatch_exits(exits);
+            return;
+        }
+        let memory = self
+            .lifecycle
+            .get()
+            .is_some_and(|lifecycle| lifecycle.memory_signal(signal));
+        if delivery == WakeResult::Absent && !memory && signal.ready_cpu().is_none() {
             return;
         }
         let mut q = self.queues.lock();
         if self.control.stopped() {
             return;
         }
-        if self
-            .lifecycle
-            .get()
-            .is_some_and(|lifecycle| lifecycle.memory_signal(signal))
-        {
+        if memory {
             // Reuse the existing scheduling hint when every slot is running.
             // One bounded CPU slice yields for resource maintenance; no new
             // instruction-path check, timer or polling task is introduced.
@@ -3153,8 +3174,6 @@ impl<C: Cpu> trames_vfs::IoWake for Epoch<C> {
                 self.notify(&mut q);
             }
         }
-        // If still running, park_io consumes the signal's fired bit under this
-        // same queue lock. Notifications never access a guest Memory or CPU.
         drop(q);
         dispatch_exits(exits);
     }
@@ -4469,6 +4488,55 @@ mod tests {
         assert!(epoch.take(0).is_none());
         assert_eq!(request.try_lock(), Ok(()));
         files.finish();
+    }
+
+    #[test]
+    fn notification_racing_indexed_park_cannot_strand_the_reader() {
+        let mut vfs = trames_vfs::Vfs::default();
+        let [read, _write] = vfs.pipe(0).unwrap();
+        let direct = trames_linux::DirectSyscalls::new(vfs.direct_descriptors());
+        let epoch = Epoch::new(Arc::new(Control::new(100_000)));
+        epoch.add(job(1, &epoch));
+        let mut running = epoch.take(0).unwrap();
+        let attempt = direct
+            .start(
+                63,
+                [read as u64, 0x1000, 1, 0, 0, 0],
+                running.work.memory.as_deref_mut().unwrap(),
+                1,
+                &epoch.io_target,
+                None,
+            )
+            .unwrap();
+        let trames_linux::IoAttempt::Blocked(pending) = attempt else {
+            panic!("expected wait");
+        };
+        let signal = pending.signal.clone();
+        running.io = Io::Armed(pending);
+        // Rearm the same empty pipe after each spurious notification.
+        // Synchronize only the start and end, never publication itself.
+        let (start, next) = std::sync::mpsc::sync_channel(0);
+        let (end, done) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let wake = signal.clone();
+            scope.spawn(move || {
+                while next.recv().is_ok() {
+                    wake.notify();
+                    end.send(()).unwrap();
+                }
+            });
+            for round in 1..=2048 {
+                signal.reset();
+                start.send(()).unwrap();
+                epoch.park_io(running);
+                done.recv().unwrap();
+                assert!(epoch.sleepers.ids().is_empty(), "lost wake at {round}");
+                running = epoch.take(0).unwrap();
+                assert_eq!(running.stats.resumes, round);
+            }
+            drop(start);
+            epoch.stop();
+        });
     }
 
     #[test]

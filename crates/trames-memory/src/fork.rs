@@ -278,7 +278,7 @@ impl Memory {
                 let resident = source.store.get(base);
                 let (bytes, pending) = resident.prepare_share()?;
                 let charge = inherit_charge(
-                    &resident.charge,
+                    resident.charge(),
                     &cloned.owner.mm.account,
                     true,
                     &mut cow_parents,

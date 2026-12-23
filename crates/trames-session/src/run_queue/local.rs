@@ -498,26 +498,46 @@ impl<C: Cpu> Epoch<C> {
         pid: u32,
         source: WakeSource<'_>,
         exits: &mut ExitRequests,
-    ) -> bool {
+    ) -> WakeResult {
+        #[cfg(target_os = "none")]
+        let here = trames_shared::current_slot();
+        #[cfg(not(target_os = "none"))]
+        let here: Option<usize> = None;
         let mut jobs = self.sleepers.for_pid(pid).lock();
         let Some(job) = jobs.get(&pid) else {
-            return false;
+            return if self.sleepers.entering(pid) {
+                WakeResult::Coordinated
+            } else {
+                WakeResult::Absent
+            };
         };
         if !source.matches(job)
             || !jobs.directed(pid, job.parked_interest)
             || job.work.memory.is_none()
         {
-            return false;
+            return WakeResult::Coordinated;
         }
         let previous = job.stats.worker;
         let affinity = job.affinity();
         let active = self.active_slots().union(&self.running());
         if !affinity.intersects(&active) {
-            return false;
+            return WakeResult::Coordinated;
         }
-        let slot = self
+        let running = self.running();
+        let target = self
             .runnable
-            .destination(&affinity, previous, &active, &self.running());
+            .destination(&affinity, previous, &active, &running);
+        // Hand an I/O consumer to the active producer's empty lane when
+        // the alternative would be waking a halted CPU. Preserve parallel
+        // dispatch for a backlog and leave futex/hardware policy alone.
+        let local = here.filter(|&cpu| {
+            matches!(source, WakeSource::Signal(_))
+                && running.contains(cpu)
+                && affinity.contains(cpu)
+                && self.sleeping_slots.contains(target, Ordering::Relaxed)
+                && !self.runnable.occupied().contains(cpu)
+        });
+        let slot = local.unwrap_or(target);
         let mut lane = self.lanes[slot].lock();
         let running = self.running();
         let affinity = job.affinity();
@@ -529,6 +549,8 @@ impl<C: Cpu> Epoch<C> {
         if !affinity.contains(slot)
             || if sleeping {
                 running == 0 || lane.len != 0
+            } else if local.is_some() {
+                !running.contains(slot) || lane.len != 0
             } else {
                 !running.contains(slot) || affinity.intersects(&available.without(&running))
             }
@@ -536,7 +558,7 @@ impl<C: Cpu> Epoch<C> {
             || self.host_pause.load(Ordering::Relaxed)
             || job.domain.as_ref().is_none_or(|d| d.interrupted())
         {
-            return false;
+            return WakeResult::Coordinated;
         }
         let mut job = jobs.remove(&pid).unwrap();
         let completed = source.resume(&mut job, exits);
@@ -557,7 +579,7 @@ impl<C: Cpu> Epoch<C> {
             self.competitor(slot);
             self.wake_preemption();
         }
-        true
+        WakeResult::Local
     }
 
     /// An early event belongs to the current owner. A real wait may also

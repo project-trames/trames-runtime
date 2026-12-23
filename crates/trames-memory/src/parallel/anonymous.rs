@@ -281,7 +281,7 @@ impl Snapshot {
     }
 }
 impl Anonymous {
-    fn resident(r: &Range, base: u64, interpreter: Option<&SoftwareFrames>) -> Arc<Resident> {
+    fn resident(r: &Range, base: u64, interpreter: Option<&SoftwareFrames>) -> Resident {
         r.template.store.get_with_slot(base, || {
             let software = interpreter?;
             let windows = crate::acceleration::fast_paths() || {
@@ -369,7 +369,7 @@ impl Anonymous {
             proc_anonymous: core::sync::atomic::AtomicBool::new(true),
             error: None,
             bytes,
-            charge: resident.charge.clone(),
+            charge: resident.charge().clone(),
             direct: true,
             backed: false,
             has_backing: false,

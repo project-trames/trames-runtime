@@ -112,9 +112,6 @@ impl FilePage {
         bytes: Option<PageStorage>,
     ) -> Arc<Self> {
         let loaded_generation = if let Source::Shared { cell, .. } = &source {
-            if let Some(state) = state.upgrade() {
-                cell.observe(&state);
-            }
             cell.generation.load(Ordering::Relaxed)
         } else {
             0
@@ -375,6 +372,7 @@ struct MappingHistory {
     code: Vec<alloc::sync::Weak<AtomicU64>>,
 }
 pub(super) struct MappingState {
+    observing_shared: core::sync::atomic::AtomicBool,
     identity: u64,
     generation: AtomicU64,
     metadata_identity: u64,
@@ -396,6 +394,7 @@ impl MappingState {
         let metadata_length = data.logical_size();
         metadata_length.on_change(trames_memory::backing_changed);
         Arc::new(Self {
+            observing_shared: core::sync::atomic::AtomicBool::new(false),
             identity: trames_memory::new_backing_identity(),
             generation: AtomicU64::new(0),
             metadata_identity: trames_memory::new_backing_identity(),
@@ -785,6 +784,15 @@ impl MappedData {
             )
         } else if let Some(file) = self.shared_file() {
             shared_account::install(&file, true)?;
+            // This inode's source is fixed for the lifetime of MappingState.
+            // Publish registration before admitting the first offset. Two
+            // racing first faults may insert the same weak identity.
+            if !self.state.observing_shared.load(Ordering::Acquire) {
+                file.accounting::<shared_account::Account>()
+                    .expect("shared accounting installed")
+                    .observe(&self.state);
+                self.state.observing_shared.store(true, Ordering::Release);
+            }
             let cell = shared_account::cell(&file, offset)?;
             FilePage::from_source(
                 Source::Shared { file, cell },

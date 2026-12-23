@@ -2391,7 +2391,7 @@ pub(crate) mod tests {
         }
         child.publish_joined().unwrap();
         if let Some(slot) = child_slot {
-            assert!(Arc::ptr_eq(&slot, &physical(&child).unwrap()));
+            assert!(slot.same(&physical(&child).unwrap()));
         }
         assert_eq!(child.read_array::<2>(base).unwrap(), [9, 4]);
         let next = child.task_memory().unwrap();

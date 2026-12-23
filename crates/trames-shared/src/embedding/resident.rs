@@ -276,6 +276,9 @@ impl IoWake for Driver {
     }
 }
 impl EmbeddingDriver for Driver {
+    fn current_slot(&self) -> Option<usize> {
+        Some(self.cpu)
+    }
     fn execution_slots(&self) -> NonZeroUsize {
         NonZeroUsize::new(self.resident.lanes.len()).unwrap()
     }

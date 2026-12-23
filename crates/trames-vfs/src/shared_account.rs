@@ -33,7 +33,6 @@ pub(super) struct Page {
     pub generation: AtomicU64,
     fill: Exclusive,
     bytes: Slot<(u64, alloc::sync::Weak<trames_memory::SharedPage>)>,
-    observers: WeakSet<crate::mapped::MappingState>,
 }
 impl core::ops::Deref for Page {
     type Target = crate::file_cache::PageState;
@@ -48,37 +47,10 @@ impl Default for Page {
             generation: AtomicU64::new(0),
             fill: Exclusive::default(),
             bytes: Slot::default(),
-            observers: WeakSet::default(),
         }
     }
 }
 impl Page {
-    pub fn observe(&self, state: &Arc<crate::mapped::MappingState>) {
-        self.observers.insert(state);
-    }
-    // Cells are indexed in the original SharedFile, including for FDs
-    // imported by another inode. Coalesce the actual changed pages of
-    // each observer without widening a discarded suffix to the whole mm.
-    fn publish_replacements(pages: Vec<(u64, Arc<Page>)>) {
-        use trames_shared::intervals::Ranges;
-        let mut affected = alloc::collections::BTreeMap::new();
-        for (index, cell) in pages {
-            let start = index * PAGE_SIZE;
-            cell.observers.with_snapshot(|watchers| {
-                for state in watchers.iter().filter_map(alloc::sync::Weak::upgrade) {
-                    let (_, bytes) = affected
-                        .entry(Arc::as_ptr(&state))
-                        .or_insert_with(|| (state, Ranges::default()));
-                    bytes.insert(start, start.saturating_add(PAGE_SIZE));
-                }
-            });
-        }
-        for (state, bytes) in affected.into_values() {
-            for (&lo, &hi) in bytes.spans() {
-                state.replaced(lo..hi);
-            }
-        }
-    }
     pub fn load(&self, file: &SharedFile, offset: u64) -> Result<Arc<trames_memory::SharedPage>> {
         let cached = || {
             self.bytes.with(|(version, bytes)| {
@@ -188,6 +160,9 @@ impl State {
 }
 #[derive(Default)]
 pub(super) struct Account {
+    // One file can be projected by several inodes. Keep weak invalidation
+    // targets here, independent of the number of offsets they have faulted.
+    observers: WeakSet<crate::mapped::MappingState>,
     // SharedFile serializes allocation changes, cell registration and
     // truncate. A loan with new extents holds this admission through commit.
     state: Arc<SingleWriter<State>>,
@@ -202,6 +177,9 @@ struct Loan {
     length: usize,
 }
 impl Account {
+    pub(super) fn observe(&self, state: &Arc<crate::mapped::MappingState>) {
+        self.observers.insert(state);
+    }
     fn cell(&self, offset: u64) -> Arc<Page> {
         let index = offset / PAGE_SIZE;
         let state = self.state.read();
@@ -379,7 +357,7 @@ impl SharedFileAccounting for Account {
     }
     fn truncate(&self, length: usize) {
         let limit = (length as u64).div_ceil(PAGE_SIZE);
-        let mut changed = Vec::new();
+        let mut changed = trames_shared::intervals::Ranges::default();
         self.state.edit(|state| {
             let mut remove = Vec::new();
             for (index, cell) in state.pages.range(limit..u64::MAX) {
@@ -389,7 +367,8 @@ impl SharedFileAccounting for Account {
                 if Arc::strong_count(cell) == 1 {
                     remove.push(index);
                 }
-                changed.push((index, cell.clone()));
+                let start = index * PAGE_SIZE;
+                changed.insert(start, start.saturating_add(PAGE_SIZE));
             }
             for index in remove {
                 state.pages.remove(index);
@@ -412,8 +391,14 @@ impl SharedFileAccounting for Account {
         });
         if !changed.is_empty() {
             trames_memory::backing_invalidated();
+            self.observers.with_snapshot(|watchers| {
+                for state in watchers.iter().filter_map(alloc::sync::Weak::upgrade) {
+                    for (&lo, &hi) in changed.spans() {
+                        state.replaced(lo..hi);
+                    }
+                }
+            });
         }
-        Page::publish_replacements(changed);
     }
 }
 impl RangeCommit for Account {

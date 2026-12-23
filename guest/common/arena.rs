@@ -146,7 +146,6 @@ fn bin_cap(bytes: usize) -> u16 {
 struct Frames {
     slots: [usize; FRAME_CAP],
     count: usize,
-    group_hint: usize,
 }
 impl Frames {
     fn push(&mut self, addr: usize) {
@@ -177,7 +176,6 @@ impl CpuCache {
             frames: Frames {
                 slots: [0; FRAME_CAP],
                 count: 0,
-                group_hint: usize::MAX,
             },
         }
     }
@@ -434,9 +432,22 @@ impl Pool {
             at = stop;
         }
     }
+    // Search positions, never ownership. Every CPU refills from this pool,
+    // including when another CPU drained the frames. Only a successful bit
+    // claim can take a page (elastic loans keep their bits set).
+    #[inline]
+    fn revisit(&self, lo: usize, hi: usize) {
+        if hi > self.high.load(Relaxed) {
+            self.high.fetch_max(hi, Relaxed);
+        }
+        if lo < self.low.load(Relaxed) {
+            self.low.fetch_min(lo, Relaxed);
+        }
+    }
     fn release(&self, start: usize, n: usize) {
         account(&self.reserved, (n * PAGE).wrapping_neg());
         self.clear(start, start + n);
+        self.revisit(start / WORD, (start + n - 1) / WORD);
         self.returns.note(start, start + n);
         // Reuse released multi-page buffers before extending the working set.
         if n > 1 && start < self.extent.load(Relaxed) {
@@ -450,7 +461,8 @@ impl Pool {
     fn single(&self, frame: bool) -> Option<usize> {
         // Take hardware frames from the opposite edge to growing objects.
         let cursor = if frame { &self.high } else { &self.low };
-        let mut group = cursor.load(Relaxed);
+        let origin = cursor.load(Relaxed);
+        let mut group = origin;
         let groups = self.pages.div_ceil(WORD);
         for _ in 0..groups {
             let word = &self.group(group).pages;
@@ -465,8 +477,8 @@ impl Pool {
                 };
                 match word.compare_exchange_weak(live, live | (1 << slot), Acquire, Relaxed) {
                     Ok(_) => {
-                        if cursor.load(Relaxed) != group {
-                            cursor.store(group, Relaxed);
+                        if origin != group {
+                            let _ = cursor.compare_exchange(origin, group, Relaxed, Relaxed);
                         }
                         account(&self.reserved, PAGE);
                         return Some(group * WORD + slot as usize);
@@ -642,19 +654,11 @@ impl Pool {
         self.refresh(page, block);
         Some(self.base + page * PAGE)
     }
-    fn single_batch(&self, want: usize, cpu_hint: usize, out: &mut Frames) -> Option<usize> {
+    fn single_batch(&self, want: usize, out: &mut Frames) -> Option<usize> {
         let cursor = &self.high;
         let groups = self.pages.div_ceil(WORD);
-        let mut group = if out.group_hint < groups {
-            out.group_hint
-        } else {
-            let base = cursor.load(Relaxed);
-            if groups > 1 && cpu_hint != 0 {
-                (base + groups - ((cpu_hint * 17) % groups)) % groups
-            } else {
-                base
-            }
-        };
+        let origin = cursor.load(Relaxed);
+        let mut group = origin;
         for _ in 0..groups {
             let word = &self.group(group).pages;
             let valid = mask(0, (self.pages - group * WORD).min(WORD));
@@ -672,13 +676,8 @@ impl Pool {
                 }
                 match word.compare_exchange_weak(live, live | pick, Acquire, Relaxed) {
                     Ok(_) => {
-                        out.group_hint = if live | pick == valid {
-                            group.checked_sub(1).unwrap_or(groups - 1)
-                        } else {
-                            group
-                        };
-                        if cpu_hint == 0 && cursor.load(Relaxed) != group {
-                            cursor.store(group, Relaxed);
+                        if group != origin {
+                            let _ = cursor.compare_exchange(origin, group, Relaxed, Relaxed);
                         }
                         account(&self.reserved, got * PAGE);
                         let mut first = 0usize;
@@ -876,12 +875,6 @@ impl Pool {
             unsafe { (*self.slots.add(page))[0].store(0, Relaxed) };
         }
         self.release(page, 1);
-        // Slabs grow up. A fully released slab is a warm candidate
-        // before the allocator crosses into untouched physical memory.
-        let group = page / WORD;
-        if group < self.low.load(Relaxed) {
-            self.low.fetch_min(group, Relaxed);
-        }
     }
 
     fn free_slab_mask(
@@ -926,6 +919,7 @@ impl Pool {
         account(&self.reserved, (n * PAGE).wrapping_neg());
         let old = self.group(group).pages.fetch_and(!bits, Release);
         debug_assert_eq!(old & bits, bits);
+        self.revisit(group, group);
         self.returns.note(
             group * WORD + bits.trailing_zeros() as usize,
             (group + 1) * WORD - bits.leading_zeros() as usize,
@@ -1125,13 +1119,6 @@ impl Arena {
             let pool = self.find(addr);
             let page = (addr - pool.base) / PAGE;
             let group = page / WORD;
-            // Frame allocation descends. Revisit the highest returned
-            // group on this CPU before continuing into cold RAM. This
-            // is a search hint only: the pool bitmap still arbitrates
-            // cross-CPU reuse and excludes loans returned to the host.
-            if frames.group_hint == usize::MAX || group > frames.group_hint {
-                frames.group_hint = group;
-            }
             let bit = 1u64 << (page % WORD);
             if cur_pool.is_some_and(|p| core::ptr::eq(p, pool)) && cur_group == group {
                 bits |= bit;
@@ -1223,14 +1210,13 @@ impl Arena {
                 .frames
                 .pop()
                 .or_else(|| {
-                    self.pools().find_map(|pool| {
-                        pool.single_batch(FRAME_BATCH, cpu_hint, &mut cache.frames)
-                    })
+                    self.pools()
+                        .find_map(|pool| pool.single_batch(FRAME_BATCH, &mut cache.frames))
                 })
                 .or_else(|| {
                     self.drain_cache(cache);
                     self.pools()
-                        .find_map(|pool| pool.single_batch(1, cpu_hint, &mut cache.frames))
+                        .find_map(|pool| pool.single_batch(1, &mut cache.frames))
                 })
         } else {
             let found = self.pools().find_map(|pool| {

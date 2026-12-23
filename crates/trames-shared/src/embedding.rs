@@ -87,6 +87,10 @@ pub trait EmbeddingDriver: IoWake {
     fn executors(&self) -> Option<Arc<dyn Executors>> {
         None
     }
+    /// Synchronous hint under the binding borrow, like io_pending.
+    fn current_slot(&self) -> Option<usize> {
+        None
+    }
     /// The bootstrap CPU is the only known slot until the platform
     /// advertises the rest of its online set.
     fn execution_slots(&self) -> core::num::NonZeroUsize {
@@ -105,6 +109,10 @@ pub trait EmbeddingDriver: IoWake {
 
 crate::thread_local! {
     static CURRENT: RefCell<Option<Arc<dyn EmbeddingDriver>>> = const { RefCell::new(None) };
+}
+
+pub fn current_slot() -> Option<usize> {
+    CURRENT.with(|state| state.borrow().as_ref()?.current_slot())
 }
 
 pub fn execution_slots() -> usize {

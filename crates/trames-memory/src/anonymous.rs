@@ -129,7 +129,7 @@ pub(super) struct Physical {
     pub can_split: bool,
 }
 enum PhysicalOwner {
-    Range(Arc<Resident>),
+    Range(Resident),
     Slot(usize, Arc<Charge>),
     File(usize, Arc<Charge>, Arc<dyn PageBacking>, FileAccess),
     Mapped(
@@ -335,7 +335,7 @@ impl FileSlot {
 impl Physical {
     pub(super) fn charge(&self) -> &Arc<Charge> {
         match &self.owner {
-            PhysicalOwner::Range(page) => &page.charge,
+            PhysicalOwner::Range(page) => page.charge(),
             PhysicalOwner::Mapped(page, ..) => &page.charge,
             PhysicalOwner::Slot(_, charge) | PhysicalOwner::File(_, charge, ..) => charge,
         }
@@ -471,7 +471,7 @@ impl Physical {
     pub(super) fn new(
         base: u64,
         range: &Range,
-        resident: Arc<Resident>,
+        resident: Resident,
         access: Option<Access>,
     ) -> Self {
         let page = &range.template.page;
@@ -668,13 +668,21 @@ impl Physical {
         }
         let resident = range.template.store.lookup(base)?;
         resident
-            .charge
+            .charge()
             .resident()
             .then(|| Self::new(base, range, resident, None))
     }
 }
 
-pub(super) struct Resident {
+// Shared mappings never detach the file bytes for COW. The file descriptor
+// itself owns the per-address residency ticket. Only a mutable owner needs
+// an additional slot (private COW, anonymous memory or a schema change).
+#[derive(Clone)]
+pub(super) enum Resident {
+    Shared(Arc<Page>),
+    Mutable(Arc<Mutable>),
+}
+pub(super) struct Mutable {
     pub charge: Arc<Charge>,
     owner: trames_shared::state::Slot<Owner>,
 }
@@ -690,8 +698,49 @@ enum Owner {
 }
 
 impl Resident {
+    fn new(inner: Mutable) -> Self {
+        Self::Mutable(Arc::new(inner))
+    }
+    fn try_new(inner: Mutable) -> Result<Self, MemoryError> {
+        crate::fork::try_arc(inner).map(Self::Mutable)
+    }
+    fn file(page: Arc<Page>) -> Result<Self, MemoryError> {
+        if page.backing.as_ref().is_some_and(|b| b.shared) {
+            return Ok(Self::Shared(page));
+        }
+        Self::try_new(Mutable {
+            charge: page.charge.clone(),
+            owner: Owner::Described(page).into(),
+        })
+    }
+    pub(super) fn charge(&self) -> &Arc<Charge> {
+        match self {
+            Self::Shared(page) => &page.charge,
+            Self::Mutable(inner) => &inner.charge,
+        }
+    }
+    pub(super) fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Shared(a), Self::Shared(b)) => Arc::ptr_eq(a, b),
+            (Self::Mutable(a), Self::Mutable(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+    fn with_owner<R>(&self, f: impl FnOnce(&Owner) -> R) -> R {
+        match self {
+            Self::Shared(page) => f(&Owner::Described(page.clone())),
+            Self::Mutable(inner) => inner.owner.with(|owner| f(owner)),
+        }
+    }
+    fn replace(&self, owner: Owner) -> Owner {
+        let Self::Mutable(inner) = self else {
+            unreachable!("shared file cannot split")
+        };
+        inner.owner.replace(owner)
+    }
+
     pub(super) fn owner_count(&self) -> usize {
-        self.owner.with(|owner| match owner {
+        self.with_owner(|owner| match owner {
             Owner::Private(_) => 1,
             Owner::Forked(bytes) => Arc::strong_count(bytes),
             Owner::Described(page) => Arc::strong_count(&page.bytes),
@@ -705,7 +754,7 @@ impl Resident {
         &self,
         pin: impl FnOnce(&Arc<SharedPage>, Option<&Arc<PageBytes>>) -> T,
     ) -> T {
-        self.owner.with(|owner| {
+        self.with_owner(|owner| {
             let bytes = match owner {
                 Owner::Private(bytes) => return pin(bytes, None),
                 Owner::Forked(bytes) => bytes,
@@ -715,10 +764,8 @@ impl Resident {
         })
     }
 
-    pub(super) fn prepare_share(
-        self: &Arc<Self>,
-    ) -> Result<(Arc<PageBytes>, Option<Pending>), MemoryError> {
-        match self.owner.with(|owner| owner.clone()) {
+    pub(super) fn prepare_share(&self) -> Result<(Arc<PageBytes>, Option<Pending>), MemoryError> {
+        match self.with_owner(|owner| owner.clone()) {
             Owner::Private(bytes) => {
                 let shared = crate::fork::try_arc(PageBytes::Concurrent(bytes))?;
                 let parent = Pending {
@@ -747,7 +794,7 @@ impl Resident {
         } else {
             Owner::Private(bytes)
         };
-        let old = self.owner.replace(next);
+        let old = self.replace(next);
         withdraw();
         drop(old);
         Ok(())
@@ -774,7 +821,7 @@ impl Resident {
                 .cloned()
                 .ok_or(MemoryError::InvalidRange);
         }
-        let mut replacement = self.charge.prepare_fork_storage(|| {
+        let mut replacement = self.charge().prepare_fork_storage(|| {
             let mut copy = (**page).clone();
             let storage = crate::fork::try_arc(SharedPage::new(bytes.snapshot()))?;
             copy.bytes = crate::fork::try_arc(PageBytes::Concurrent(storage))?;
@@ -784,37 +831,37 @@ impl Resident {
         copy.backing
             .as_mut()
             .expect("private file")
-            .detached_copy(&self.charge);
+            .detached_copy(self.charge());
         let storage = copy.bytes.shared().unwrap().clone();
-        drop(self.owner.replace(Owner::Described(replacement)));
+        drop(self.replace(Owner::Described(replacement)));
         Ok(storage)
     }
 
     pub(super) fn descriptor(&self) -> Option<Arc<Page>> {
-        self.owner.with(|owner| match owner {
+        self.with_owner(|owner| match owner {
             Owner::Described(page) => Some(page.clone()),
             _ => None,
         })
     }
     #[cfg(test)]
     pub(super) fn private(&self) -> bool {
-        self.owner.with(|owner| matches!(owner, Owner::Private(_)))
+        self.with_owner(|owner| matches!(owner, Owner::Private(_)))
     }
 }
 
 // Publish the parent's ownership only after every child admission succeeds.
 pub(super) struct Pending {
-    resident: Arc<Resident>,
+    resident: Resident,
     owner: Owner,
 }
 impl Pending {
     pub(super) fn publish(self) {
-        drop(self.resident.owner.replace(self.owner));
+        drop(self.resident.replace(self.owner));
     }
 }
 
 pub(super) struct Descriptor {
-    resident: Arc<Resident>,
+    resident: Resident,
     pub(super) page: Arc<Page>,
     pending: bool,
 }
@@ -836,7 +883,7 @@ impl Descriptor {
 // residency probes or provider callbacks run outside that domain.
 #[derive(Clone, Default)]
 struct Shard {
-    pages: Index<Arc<Resident>>,
+    pages: Index<Resident>,
     ranges: Index<NativeRange>,
     // Each bit names a power-of-two length refused at this exact base.
     refused: Index<u64>,
@@ -969,7 +1016,7 @@ impl Store {
         &self,
         base: u64,
         template: &Page,
-    ) -> Result<(Arc<Resident>, Arc<Page>), MemoryError> {
+    ) -> Result<(Resident, Arc<Page>), MemoryError> {
         self.file_owner_with(base, template, None)
     }
     fn file_owner_with(
@@ -977,7 +1024,7 @@ impl Store {
         base: u64,
         template: &Page,
         alias: Option<Arc<dyn PageBacking>>,
-    ) -> Result<(Arc<Resident>, Arc<Page>), MemoryError> {
+    ) -> Result<(Resident, Arc<Page>), MemoryError> {
         loop {
             let before = self.lookup(base);
             let old = before.as_ref().and_then(|r| r.descriptor());
@@ -1007,10 +1054,7 @@ impl Store {
             };
             page.register_backing();
             let page = crate::fork::try_arc(page)?;
-            let candidate = crate::fork::try_arc(Resident {
-                owner: Owner::Described(page.clone()).into(),
-                charge: page.charge.clone(),
-            })?;
+            let candidate = Resident::file(page.clone())?;
             let shard = self.shard(base);
             #[cfg(target_os = "none")]
             if before.is_none()
@@ -1022,7 +1066,7 @@ impl Store {
             }
             let won = shard.edit(|s| {
                 let same = match (s.pages.get(&base), &before) {
-                    (Some(current), Some(prior)) => Arc::ptr_eq(current, prior),
+                    (Some(current), Some(prior)) => current.same(prior),
                     (None, None) => true,
                     _ => false,
                 };
@@ -1036,17 +1080,17 @@ impl Store {
             }
         }
     }
-    pub fn get(&self, base: u64) -> Arc<Resident> {
+    pub fn get(&self, base: u64) -> Resident {
         self.get_or_create(base, || Arc::new(SharedPage::zero()))
     }
-    fn subpage(&self, r: &NativeRange, offset: usize) -> Arc<Resident> {
+    fn subpage(&self, r: &NativeRange, offset: usize) -> Resident {
         debug_assert!(offset + PAGE_SIZE as usize <= r.len);
         let offset = r.offset + offset;
         let storage = Arc::new(RangePage {
             range: r.storage.clone(),
             offset,
         });
-        Arc::new(Resident {
+        Resident::new(Mutable {
             owner: Owner::Private(Arc::new(SharedPage::from_hardware(storage))).into(),
             charge: Charge::native(&self.account, &r.charge, offset),
         })
@@ -1056,10 +1100,10 @@ impl Store {
         &self,
         base: u64,
         slot: impl FnOnce() -> Option<Arc<crate::mmu::Slot>>,
-    ) -> Arc<Resident> {
+    ) -> Resident {
         self.get_or_create(base, || Arc::new(SharedPage::new_zero(slot())))
     }
-    fn get_or_create(&self, base: u64, create: impl FnOnce() -> Arc<SharedPage>) -> Arc<Resident> {
+    fn get_or_create(&self, base: u64, create: impl FnOnce() -> Arc<SharedPage>) -> Resident {
         let shard = self.shard(base);
         let mut create = Some(create);
         let mut zero = None;
@@ -1080,7 +1124,7 @@ impl Store {
                 Some((start, r)) => self.subpage(r, (base - *start) as usize),
                 None => zero
                     .get_or_insert_with(|| {
-                        Arc::new(Resident {
+                        Resident::new(Mutable {
                             owner: Owner::Private(create.take().unwrap()()).into(),
                             charge: Charge::new(&self.account),
                         })
@@ -1131,7 +1175,7 @@ impl Store {
         bytes: Arc<PageBytes>,
         charge: Arc<Charge>,
     ) -> Result<(), MemoryError> {
-        let resident = crate::fork::try_arc(Resident {
+        let resident = Resident::try_new(Mutable {
             charge,
             owner: Owner::Forked(bytes).into(),
         })?;
@@ -1139,14 +1183,11 @@ impl Store {
         Ok(())
     }
     pub(super) fn inherit_file(&self, base: u64, page: Page) -> Result<(), MemoryError> {
-        let resident = crate::fork::try_arc(Resident {
-            charge: page.charge.clone(),
-            owner: Owner::Described(crate::fork::try_arc(page)?).into(),
-        })?;
+        let resident = Resident::file(crate::fork::try_arc(page)?)?;
         self.install(base, resident);
         Ok(())
     }
-    fn install(&self, base: u64, resident: Arc<Resident>) {
+    fn install(&self, base: u64, resident: Resident) {
         let previous = self
             .shard(base)
             .edit(|s| s.pages.insert(base, resident.clone()));
@@ -1159,13 +1200,13 @@ impl Store {
         &self,
         base: u64,
         change: &mut residency::Rebind<'_>,
-    ) -> Result<Arc<Resident>, MemoryError> {
+    ) -> Result<Resident, MemoryError> {
         if let Some(old) = self.lookup(base) {
-            let charge = change.charge(&old.charge)?;
-            if Arc::ptr_eq(&charge, &old.charge) {
+            let charge = change.charge(old.charge())?;
+            if Arc::ptr_eq(&charge, old.charge()) {
                 return Ok(old);
             }
-            let mut owner = old.owner.with(|owner| owner.clone());
+            let mut owner = old.with_owner(|owner| owner.clone());
             if let Owner::Described(before) = owner {
                 let mut page = (*before).clone();
                 page.charge = charge.clone();
@@ -1175,7 +1216,7 @@ impl Store {
                 }
                 owner = Owner::Described(after);
             }
-            return crate::fork::try_arc(Resident {
+            return Resident::try_new(Mutable {
                 charge,
                 owner: owner.into(),
             });
@@ -1191,13 +1232,13 @@ impl Store {
             offset,
         })?;
         let bytes = crate::fork::try_arc(SharedPage::from_hardware(storage))?;
-        crate::fork::try_arc(Resident {
+        Resident::try_new(Mutable {
             charge,
             owner: Owner::Private(bytes).into(),
         })
     }
 
-    pub fn lookup(&self, base: u64) -> Option<Arc<Resident>> {
+    pub fn lookup(&self, base: u64) -> Option<Resident> {
         self.shards
             .get(self.stripe(base))?
             .inspect(|s| s.pages.get(&base).cloned())
@@ -1229,7 +1270,7 @@ impl Store {
         let first = out.len();
         for shard in self.snapshots(0, ADDRESS_LIMIT) {
             for (&base, page) in shard.pages.range(0..ADDRESS_LIMIT) {
-                if page.charge.inherited() {
+                if page.charge().inherited() {
                     out.try_reserve(1).map_err(|_| MemoryError::Limit)?;
                     out.push(base);
                 }
@@ -1262,7 +1303,7 @@ impl Store {
         pages.fill(0);
         for shard in self.snapshots(start, end) {
             for (&at, p) in shard.pages.range(start..end) {
-                pages[((at - start) / PAGE_SIZE) as usize] = u8::from(p.charge.present());
+                pages[((at - start) / PAGE_SIZE) as usize] = u8::from(p.charge().present());
             }
             let first = shard.covering(start).map_or(start, |(at, _)| at);
             for (&at, r) in shard.ranges.range(first..end) {
@@ -1284,7 +1325,7 @@ impl Store {
     ) -> Result<(), MemoryError> {
         for shard in self.snapshots(start, end) {
             for (&base, page) in shard.pages.range(start..end) {
-                if page.charge.resident() && shard.covering(base).is_none() {
+                if page.charge().resident() && shard.covering(base).is_none() {
                     visit(base, Some(page));
                 }
             }
@@ -1302,7 +1343,7 @@ impl Store {
                     for (i, &bit) in flags[..count].iter().enumerate() {
                         if bit & 1 != 0 {
                             let base = lo + i as u64 * PAGE_SIZE;
-                            visit(base, shard.pages.get(&base).map(Arc::as_ref));
+                            visit(base, shard.pages.get(&base));
                         }
                     }
                     lo += count as u64 * PAGE_SIZE;
@@ -1316,7 +1357,7 @@ impl Store {
     pub(super) fn relocate_cache_links(&self) {
         for shard in self.snapshots(0, ADDRESS_LIMIT) {
             for (&base, resident) in shard.pages.iter() {
-                resident.charge.relocate_cache(base);
+                resident.charge().relocate_cache(base);
             }
         }
     }
@@ -1517,7 +1558,7 @@ impl Retirement {
 
 #[derive(Default)]
 pub(super) struct Detached {
-    pages: Vec<(u64, Arc<Resident>)>,
+    pages: Vec<(u64, Resident)>,
     extents: Vec<NativeRange>,
 }
 impl Detached {
@@ -2145,7 +2186,7 @@ impl Anonymous {
                         if b.private_current() {
                             keep.push((base, b.file_offset(base)));
                         } else {
-                            resident.charge.retire_mapping();
+                            resident.charge().retire_mapping();
                             template.store.remove(base);
                         }
                     }
@@ -2170,7 +2211,7 @@ impl Anonymous {
                     count += shard.inspect(|s| {
                         s.pages
                             .range(start..range.end)
-                            .filter(|(_, p)| p.charge.resident())
+                            .filter(|(_, p)| p.charge().resident())
                             .count()
                     });
                 }
@@ -2291,7 +2332,7 @@ impl Anonymous {
                 .overlapping(old, end)
                 .any(|(_, r)| r.template.store.native);
         let target = Store::try_store(account.clone(), native)?;
-        let insert = |address: u64, owner: &Arc<Resident>| {
+        let insert = |address: u64, owner: &Resident| {
             let moved = new + (address - old);
             let prior = target
                 .shard(moved)
@@ -2644,7 +2685,7 @@ impl Memory {
             let Some(resident) = template
                 .store
                 .lookup(base)
-                .filter(|r| template.page.permissions.write && matches(&r.charge))
+                .filter(|r| template.page.permissions.write && matches(r.charge()))
             else {
                 return;
             };
@@ -2671,7 +2712,7 @@ impl Memory {
                     return;
                 };
                 resident
-                    .charge
+                    .charge()
                     .prepare_fork_storage(|| {
                         crate::fork::try_arc(SharedPage::new(bytes.snapshot()))
                     })
@@ -2688,7 +2729,7 @@ impl Memory {
                 backing.copy_failed(error);
                 return;
             }
-            resident.charge.finish_joined_fork();
+            resident.charge().finish_joined_fork();
             self.note_anonymous_change(base, base + PAGE_SIZE);
             self.invalidate_translations();
             self.owner.revision = self.owner.revision.wrapping_add(1);
@@ -2882,7 +2923,7 @@ impl Memory {
             .1;
         let resident = range.template.store.get(base);
         let template = &range.template.page;
-        let previous = resident.owner.with(|owner| owner.clone());
+        let previous = resident.with_owner(|owner| owner.clone());
         if let Owner::Described(p) = &previous {
             if p.instruction_revision == template.instruction_revision
                 && p.permissions == template.permissions
@@ -2895,8 +2936,25 @@ impl Memory {
                 });
             }
         }
+        // A rights change or move needs a replaceable descriptor. Promote
+        // only that slot, retaining the original page through publication.
+        let resident = if let Resident::Shared(old) = &resident {
+            let promoted = Resident::try_new(Mutable {
+                charge: old.charge.clone(),
+                owner: Owner::Described(old.clone()).into(),
+            })?;
+            range.template.store.shard(base).edit(|s| {
+                let current = s.pages.get_mut(&base).expect("live file page");
+                if current.same(&resident) {
+                    *current = promoted.clone();
+                }
+                current.clone()
+            })
+        } else {
+            resident
+        };
         let mut page = template.clone();
-        page.charge = resident.charge.clone();
+        page.charge = resident.charge().clone();
         if let Some(backing) = &mut page.backing {
             if let Owner::Described(old) = &previous {
                 if old.mapping == template.mapping {
@@ -3007,7 +3065,7 @@ mod tests {
                 store: Arc::downgrade(&store),
                 retired: retired.clone(),
             }));
-            let resident = Arc::new(Resident {
+            let resident = Resident::new(Mutable {
                 owner: Owner::Private(Arc::new(bytes)).into(),
                 charge: Charge::new(&memory.owner.mm.account),
             });
@@ -3209,7 +3267,7 @@ mod tests {
                     .template
                     .store
             ));
-            assert!(Arc::ptr_eq(&original, &owner.lookup(base).unwrap()));
+            assert!(original.same(&owner.lookup(base).unwrap()));
             assert_eq!(mm.resident_bytes(), 64 * page);
             assert_eq!(mm.owner.fork_epoch.get(), epoch);
             assert_eq!(original.owner_count(), 2);
@@ -3357,8 +3415,7 @@ mod tests {
             mm.set_native_control(Some(cgroup), Some(userfault))
                 .unwrap();
             assert!(mm.owner.frames.is_empty() && mm.owner.pages.is_empty());
-            assert!(Arc::ptr_eq(
-                &slot,
+            assert!(slot.same(
                 &mm.owner
                     .anonymous
                     .containing(base)
@@ -3465,18 +3522,20 @@ mod tests {
         }
         drop(view);
         parent.publish_joined().unwrap();
-        let original = Arc::downgrade(
-            &parent
-                .owner
-                .anonymous
-                .containing(base)
-                .unwrap()
-                .1
-                .template
-                .store
-                .lookup(base)
-                .unwrap(),
-        );
+        let original = match parent
+            .owner
+            .anonymous
+            .containing(base)
+            .unwrap()
+            .1
+            .template
+            .store
+            .lookup(base)
+            .unwrap()
+        {
+            Resident::Mutable(slot) => Arc::downgrade(&slot),
+            Resident::Shared(_) => panic!("anonymous slot expected"),
+        };
         let mut first = parent.try_fork().unwrap();
         parent.remap(base, size, moved, size, false).unwrap();
         assert!(parent.owner.pages.is_empty());
@@ -3883,7 +3942,7 @@ mod native_tests {
             let page = store.get(inner);
             resume.wait();
             assert!(exporting.join().unwrap().unwrap().is_none());
-            assert!(Arc::ptr_eq(&page, &store.get(inner)));
+            assert!(page.same(&store.get(inner)));
             assert!(!store.native_contains(inner));
         });
         assert!(store
@@ -3911,7 +3970,7 @@ mod native_tests {
                 .is_some());
             None
         });
-        assert!(Arc::ptr_eq(&page, &store.lookup(address).unwrap()));
+        assert!(page.same(&store.lookup(address).unwrap()));
         assert!(store.native_contains(address));
         native.resident.store(PAGE_SIZE as usize, Ordering::Relaxed);
         let mut flags = [0u8; 1];

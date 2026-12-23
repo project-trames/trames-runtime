@@ -233,8 +233,8 @@ impl Memory {
                             .map_err(|e| e.at_access(base))?;
                     } else {
                         let resident = template.store.get(base);
-                        resident.charge.ensure()?;
-                        resident.charge.read_anonymous()?;
+                        resident.charge().ensure()?;
+                        resident.charge().read_anonymous()?;
                     }
                     continue;
                 }
