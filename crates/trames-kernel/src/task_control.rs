@@ -462,13 +462,18 @@ impl Group {
             (value, tasks, notice)
         };
         commit(&value);
+        let resumed = notice.is_some();
         if let Some(notice) = notice {
             notice.publish();
         }
         if signal == 18 {
+            // LISTEN observes CONT even without a completed group stop.
+            // A cancelled pending STOP alone does not release a sleeper.
             for task in tasks {
                 task.trace_job_event(true);
-                task.wake_control();
+                if resumed || task.trace_control_pending() {
+                    task.wake_control();
+                }
             }
         }
         if matches!(signal, 9 | 18) {

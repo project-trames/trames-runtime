@@ -160,7 +160,17 @@ fn execute_user<C: Cpu>(
         }
         if let Some(wait) = restart_wait {
             // A real Linux restart entry passed the same seccomp dispatcher.
-            // Resume the accepted absolute deadline; never repeat guest import.
+            // Settle an expired deadline here. Re-parking it gives another
+            // STOP/CONT generation a chance to restart the same finished sleep
+            // indefinitely before the timer queue can consume it.
+            if match &wait {
+                WaitState::Sleep { deadline, .. } => *deadline <= Instant::now(),
+                WaitState::ClockSleep(clock) => clock.ready(),
+                _ => false,
+            } {
+                work.trace.finish(cpu, 0);
+                break 'entry None;
+            }
             job.waiting = Some(wait);
             break 'entry Some(SliceOutcome::Yield { instructions: 0 });
         }

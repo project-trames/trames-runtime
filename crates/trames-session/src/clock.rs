@@ -78,10 +78,11 @@ pub(super) fn initialize<C: Cpu>(
     let boot = linux.boot_clock();
     let mono = linux.vfs.monotonic.clone();
     let origin = mono.epoch(origin);
-    linux.vdso_clock = trames_linux::vdso::bind(
+    linux.vdso_clock = trames_linux::vdso::bind_with_counter(
         memory,
         base,
         alloc::sync::Arc::new(move || sample::<C>(origin, boot, &mono)),
+        || C::clock_sample().map(|s| (s.ticks, s.frequency)),
     )?;
     if let Some(clock) = &linux.vdso_clock {
         linux.vfs.monotonic.observe(clock.clone());

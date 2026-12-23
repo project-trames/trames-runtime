@@ -12,6 +12,7 @@ pub struct Clock {
     mapping: trames_shared::Mapping,
     page: Arc<SharedPage>,
     sample: Arc<dyn Fn() -> TimeBase + Send + Sync>,
+    counter: fn() -> Option<(u64, u64)>,
     next_refresh: Mutex<Option<Instant>>,
     identity: u64,
 }
@@ -23,8 +24,7 @@ impl Clock {
         unsafe { &*self.mapping.pointer().cast::<AtomicU64>().add(10) }
             .fetch_add(1, Ordering::Relaxed);
     }
-    /// Explicit time syscalls return fresh host values independently of the
-    /// guest calibration. Only refresh an aging page. clock.c rejects samples
+    /// Only refresh an aging page. clock.c rejects samples
     /// older than 250 ms even if the host has slept or its clock has drifted.
     pub(crate) fn refresh_if_due(&self) {
         let Ok(mut next) = self.next_refresh.try_lock() else {
@@ -40,6 +40,40 @@ impl Clock {
             return;
         };
         *next = Some(self.publish(true, Instant::now()));
+    }
+    /// A host Instant can slew relative to the raw counter. Switching between
+    /// it and the vDSO would move time backwards even within one calibration.
+    /// Use the same sequence, range and integer conversion as clock.c.
+    pub(crate) fn elapsed(&self, id: u32) -> Option<Duration> {
+        let field = match id {
+            1 | 4 | 6 => 4,
+            7 => 8,
+            _ => return None,
+        };
+        // SAFETY: the retained, aligned page is written only by publish().
+        let cell = |i| unsafe { &*self.mapping.pointer().cast::<AtomicU64>().add(i) };
+        let seq = cell(0).load(Ordering::Acquire);
+        if seq & 1 != 0 || (field == 8 && cell(1).load(Ordering::Relaxed) == 0) {
+            return None;
+        }
+        let frequency = cell(2).load(Ordering::Relaxed);
+        if frequency == 0 {
+            return None;
+        }
+        let (now, hz) = (self.counter)()?;
+        let ticks = now.checked_sub(cell(3).load(Ordering::Relaxed))?;
+        if hz != frequency || ticks > frequency / 4 {
+            return None;
+        }
+        let sec = cell(field).load(Ordering::Relaxed);
+        let ns = cell(field + 1).load(Ordering::Relaxed);
+        core::sync::atomic::fence(Ordering::Acquire);
+        if seq != cell(0).load(Ordering::Relaxed) {
+            return None;
+        }
+        Duration::from_secs(sec).checked_add(Duration::from_nanos(
+            ns + ticks.checked_mul(1_000_000_000)? / frequency,
+        ))
     }
     fn publish(&self, preserve_monotonic: bool, start: Instant) -> Instant {
         let mut time = (self.sample)();
@@ -67,6 +101,10 @@ impl Clock {
                 time.seconds = (prior / 1_000_000_000) as u64;
                 time.nanos = (prior % 1_000_000_000) as u64;
             }
+        }
+        if (time.boot_seconds, time.boot_nanos) < (time.seconds, time.nanos) {
+            time.boot_seconds = time.seconds;
+            time.boot_nanos = time.nanos;
         }
         let sequence = cell(0).load(Ordering::Relaxed);
         cell(0).store(sequence.wrapping_add(1), Ordering::Relaxed);
@@ -186,6 +224,14 @@ pub fn bind(
     base: u64,
     sample: Arc<dyn Fn() -> TimeBase + Send + Sync>,
 ) -> Result<Option<Arc<Clock>>, MemoryError> {
+    bind_with_counter(memory, base, sample, || None)
+}
+pub fn bind_with_counter(
+    memory: &mut Memory,
+    base: u64,
+    sample: Arc<dyn Fn() -> TimeBase + Send + Sync>,
+    counter: fn() -> Option<(u64, u64)>,
+) -> Result<Option<Arc<Clock>>, MemoryError> {
     let address = base.checked_add(DATA).ok_or(MemoryError::InvalidRange)?;
     if memory.read_array::<8>(address + 96).ok() != Some(MAGIC) {
         return Ok(None);
@@ -207,6 +253,7 @@ pub fn bind(
         mapping,
         page,
         sample,
+        counter,
         next_refresh: Mutex::new(None),
         identity: trames_memory::new_backing_identity(),
     });
@@ -226,6 +273,42 @@ pub fn bind(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn syscall_uses_the_published_counter_and_rejects_stale_samples() {
+        let mut memory = Memory::default();
+        let base = install(&mut memory).unwrap();
+        let source = Arc::new(Mutex::new(TimeBase {
+            counter_includes_suspend: true,
+            frequency: 100,
+            counter: 100,
+            seconds: 3,
+            nanos: 900_000_000,
+            ..Default::default()
+        }));
+        let sample = source.clone();
+        let clock = bind_with_counter(
+            &mut memory,
+            base,
+            Arc::new(move || *sample.lock().unwrap()),
+            || Some((125, 100)),
+        )
+        .unwrap()
+        .unwrap();
+        for id in [1, 4, 6, 7] {
+            assert_eq!(clock.elapsed(id), Some(Duration::from_millis(4150)));
+        }
+        assert_eq!(clock.elapsed(0), None);
+        source.lock().unwrap().counter = 99;
+        clock.refresh();
+        assert_eq!(clock.elapsed(1), None);
+        source.lock().unwrap().counter = 126;
+        clock.refresh();
+        assert_eq!(clock.elapsed(1), None);
+        source.lock().unwrap().frequency = 0;
+        clock.refresh();
+        assert_eq!(clock.elapsed(1), None);
+    }
+
     #[test]
     fn time_syscalls_reuse_calibration_but_resume_and_expiry_resample() {
         let mut memory = Memory::default();

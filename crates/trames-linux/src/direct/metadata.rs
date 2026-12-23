@@ -149,7 +149,14 @@ impl DirectSyscalls {
             return self.finish_file_copyout(number, args, copy, memory);
         }
         let bytes = if let Some(cpu) = cpu {
-            cpu.map(|elapsed| crate::time_read::cpu_clock_snapshot(number, elapsed))
+            cpu.map(|elapsed| crate::time_read::duration_snapshot(number, elapsed))
+        } else if let Some(elapsed) = self
+            .vdso_clock
+            .as_ref()
+            .filter(|_| number == 113)
+            .and_then(|clock| clock.elapsed(args[0] as u32))
+        {
+            Ok(crate::time_read::duration_snapshot(number, elapsed))
         } else {
             crate::time_read::clock_snapshot(
                 number,

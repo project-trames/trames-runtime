@@ -406,7 +406,11 @@ impl IoTask {
                     let init =
                         policy.namespace.is_nested() && policy.namespace.local(self.tgid()) == 1;
                     let protected = init && !(matches!(sig, 9 | 19) && forced);
-                    if !action.admits(masked, traced, protected) {
+                    // Group continuation and cancellation of opposing signals
+                    // already ran, even when no userspace delivery is needed.
+                    if !action.admits(masked, traced, protected)
+                        || (sig == 18 && action.handler == 0 && !masked && !traced)
+                    {
                         ignored()
                     } else {
                         enqueue()
@@ -1338,6 +1342,33 @@ mod tests {
         assert_eq!(select(), Some((10, false)));
         task.inbox.enqueue(9, Info::default()).unwrap();
         assert_eq!(select(), Some((9, false)));
+    }
+    #[test]
+    fn default_continue_cancels_pending_stop_without_leaving_a_signal() {
+        let signals = Signals::default();
+        signals.publish_policy(&Default::default(), false);
+        signals
+            .io_directory
+            .publish(&signals.io, 42, 42, 42, 1000, 1000);
+        for shared in [true, false] {
+            signals
+                .io
+                .job_signal(19, shared, Info::default(), false)
+                .unwrap();
+            assert_ne!(signals.io.pending_bits(), 0);
+            signals
+                .io
+                .job_signal(18, shared, Info::default(), false)
+                .unwrap();
+            assert_eq!(signals.io.pending_bits(), 0);
+            assert!(!signals.io.lifecycle().stopped());
+        }
+        signals.actions.set_handler(18, 0x1000);
+        signals
+            .io
+            .job_signal(18, true, Info::default(), false)
+            .unwrap();
+        assert!(signals.io.take(18, true).is_some());
     }
     #[test]
     fn timer_job_control_clears_opposing_queues_and_resumes_ignored_or_masked_cont() {

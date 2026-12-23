@@ -98,10 +98,10 @@ pub fn cpu_clock_read(
     if number == 114 && address == 0 {
         return Ok(0);
     }
-    copy_timespec(memory, address, cpu_clock_snapshot(number, elapsed))?;
+    copy_timespec(memory, address, duration_snapshot(number, elapsed))?;
     Ok(0)
 }
-pub(crate) fn cpu_clock_snapshot(number: u32, elapsed: core::time::Duration) -> [u8; 16] {
+pub(crate) fn duration_snapshot(number: u32, elapsed: core::time::Duration) -> [u8; 16] {
     let elapsed = if number == 114 {
         core::time::Duration::from_nanos(1)
     } else {

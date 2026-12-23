@@ -10,7 +10,7 @@ mod code;
 mod live;
 #[path = "vdso/x86_64_code.rs"]
 mod x86_64_code;
-pub use live::{bind, Clock};
+pub use live::{bind, bind_with_counter, Clock};
 pub const AUXV: u64 = 33; // AT_SYSINFO_EHDR
 pub const DATA: u64 = PAGE_SIZE;
 const MAGIC: [u8; 8] = *b"TRMCLK01";

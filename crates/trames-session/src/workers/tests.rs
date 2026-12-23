@@ -2002,6 +2002,20 @@ fn restart_sleep_keeps_the_deadline_across_maintenance_and_close() {
         matches!(task.waiting, Some(WaitState::Sleep { deadline: d, remaining: 0x2140 }) if d == deadline)
     );
     assert!(task.entry.restart.is_none() && task.entry.decision.is_none());
+    // A second stop can overlap the restart itself. An elapsed sleep must
+    // retire on entry even if the stop generation has advanced again.
+    task.waiting = Some(WaitState::Sleep {
+        deadline: Instant::now(),
+        remaining: 0x2140,
+    });
+    task.sleep_stop_generation = task.sleep_stop_generation.wrapping_sub(1);
+    assert!(task.restart_sleep_after_stop());
+    task.sleep_stop_generation = task.sleep_stop_generation.wrapping_sub(1);
+    let outcome = task.entry.outcome.take().unwrap();
+    crate::syscall_dispatch::execute(&mut task, &mut Memory::default(), None, 0, outcome);
+    assert!(task.waiting.is_none() && task.entry.restart.is_none());
+    assert!(!task.restart_sleep_after_stop());
+    assert_eq!(task.work.cpu.x(0), 0);
 }
 
 #[test]
