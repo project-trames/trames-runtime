@@ -954,7 +954,13 @@ fn an_already_timely_sleeper_covers_a_later_deadline() {
     let mut q = e.queues.lock();
     let deadline = Instant::now() + Duration::from_secs(1);
     seed_slots(&e.sleeping_slots, 6, Ordering::Release);
-    q.sleep_deadlines[1] = Some(deadline);
+    let ticks = e.sleepers.ticks(deadline);
+    e.sleep_deadlines[1].store(ticks, Ordering::Release);
+    e.rearm_earlier(ticks);
+    e.rearm_earlier(ticks + 1);
+    assert_eq!(e.sleeping_slots.load(Ordering::Acquire), 6);
+    assert!(!e.timer_covered(&CpuSet::one(2), ticks));
+    assert!(!e.timer_covered(&CpuSet::one(1), ticks - 1));
     // Slot 2 has no timeout, but slot 1 already services this timer on time.
     e.publish_deadline(Some(deadline));
     e.notify(&mut q);

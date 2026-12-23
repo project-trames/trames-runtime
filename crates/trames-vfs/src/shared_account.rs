@@ -14,7 +14,7 @@ use trames_shared::{
     io,
 };
 use trames_shared::{
-    collections::{CatalogMap, PageSlots},
+    collections::CatalogMap,
     state::{SingleWriter, Slot, WeakSet},
 };
 use trames_shared::{SharedFile, SharedFileAccess, SharedFileAccounting, SharedFileCharge};
@@ -31,6 +31,8 @@ impl trames_shared::SharedFileContext for Context {
 pub(super) struct Page {
     state: crate::file_cache::PageState,
     pub generation: AtomicU64,
+    pub version: AtomicU64,
+    pub publication: trames_shared::state::WeakTarget<crate::mapped::Offset>,
     fill: Exclusive,
     bytes: Slot<(u64, alloc::sync::Weak<trames_memory::SharedPage>)>,
 }
@@ -45,6 +47,8 @@ impl Default for Page {
         Self {
             state: crate::file_cache::PageState::new(CgroupMemoryKind::Shmem),
             generation: AtomicU64::new(0),
+            version: AtomicU64::new(0),
+            publication: Default::default(),
             fill: Exclusive::default(),
             bytes: Slot::default(),
         }
@@ -113,12 +117,43 @@ impl Allocation {
     }
 }
 
+// A cell pins the original segment even across catalog replacement. Only
+// offsets actually requested by a mapping initialize owners or become visible
+// to accounting. A segment is metadata, never a residency indication.
+const WIDTH: u64 = 64;
+type Segment = Arc<[trames_shared::Published<Page>]>;
+#[derive(Clone)]
+pub(super) struct Cell {
+    segment: Segment,
+    slot: usize,
+}
+impl core::ops::Deref for Cell {
+    type Target = Page;
+    fn deref(&self) -> &Page {
+        self.segment[self.slot].get().expect("published shmem cell")
+    }
+}
+
 #[derive(Clone, Default)]
 struct State {
     allocated: CatalogMap<u64, Allocation>,
-    pages: PageSlots<Arc<Page>>,
+    pages: CatalogMap<u64, Segment>,
 }
 impl State {
+    fn cells(&self, range: core::ops::Range<u64>) -> impl Iterator<Item = (u64, &Page)> {
+        self.pages
+            .range(range.start / WIDTH..range.end.div_ceil(WIDTH))
+            .flat_map(move |(&key, slots)| {
+                let start = key * WIDTH;
+                let lo = range.start.saturating_sub(start) as usize;
+                let hi = (range.end - start).min(WIDTH) as usize;
+                slots[lo..hi]
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(i, p)| Some((start + (lo + i) as u64, p.get()?)))
+            })
+    }
+
     // Insert one uncovered interval in offset order. Only root allocations
     // can merge. Controlled extents keep their original slice numbering.
     fn insert(&mut self, base: u64, mut allocation: Allocation) {
@@ -180,33 +215,64 @@ impl Account {
     pub(super) fn observe(&self, state: &Arc<crate::mapped::MappingState>) {
         self.observers.insert(state);
     }
-    fn cell(&self, offset: u64) -> Arc<Page> {
+    // Called under SharedFile's allocation admission, including truncate.
+    fn cell(&self, offset: u64) -> Cell {
+        let index = offset / PAGE_SIZE;
+        let key = index / WIDTH;
+        let slot = (index % WIDTH) as usize;
+        let state = self.state.read();
+        let existing = state.pages.get(&key);
+        let segment = existing.cloned().unwrap_or_else(|| {
+            (0..WIDTH)
+                .map(|_| trames_shared::Published::new())
+                .collect()
+        });
+        segment[slot].get_or_publish(|| {
+            let cell = Page::default();
+            if let Some((&base, allocation)) = state.allocated.range(..=index).next_back() {
+                if index < allocation.end {
+                    cell.owners.adopt_cache(&allocation.slice(index - base));
+                }
+            }
+            cell
+        });
+        if existing.is_none() {
+            drop(state);
+            self.state.edit(|state| {
+                state.pages.insert(key, segment.clone());
+            });
+        }
+        Cell { segment, slot }
+    }
+
+    pub(super) fn offset(&self, offset: u64) -> Option<Arc<crate::mapped::Offset>> {
         let index = offset / PAGE_SIZE;
         let state = self.state.read();
-        // A metadata lookup does not admit memory. Actual SharedFile map/write
-        // transactions install the slice before bytes can be published.
-        if let Some(cell) = state.pages.get(index) {
-            return cell.clone();
-        }
-        let cell = Arc::new(Page::default());
-        if let Some((&base, allocation)) = state.allocated.range(..=index).next_back() {
-            if index < allocation.end {
-                cell.owners.adopt_cache(&allocation.slice(index - base));
-            }
-        }
-        drop(state);
-        #[cfg(target_os = "none")]
-        if self
+        state.pages.get(&(index / WIDTH))?[(index % WIDTH) as usize]
+            .get()?
+            .publication
+            .upgrade()
+    }
+
+    // Shmem stores already target the file. Sync ends the dirty interval
+    // only on registered offsets in the requested inclusive byte range.
+    pub(super) fn clean(&self, start: u64, end: u64) {
+        for (_, cell) in self
             .state
-            .try_edit_unique(|state| state.pages.insert_spare(index, || cell.clone()))
-            .is_some()
+            .read()
+            .cells(start / PAGE_SIZE..end / PAGE_SIZE + 1)
         {
-            return cell;
+            cell.dirty.store(false, Relaxed);
         }
-        self.state.edit(|state| {
-            state.pages.insert(index, cell.clone());
-        });
-        cell
+    }
+    pub(super) fn modified(&self, start: u64, end: u64) {
+        for (_, cell) in self
+            .state
+            .read()
+            .cells(start / PAGE_SIZE..end.div_ceil(PAGE_SIZE))
+        {
+            cell.version.fetch_add(1, Relaxed);
+        }
     }
     pub fn has_allocated_after(&self, length: u64) -> bool {
         self.state
@@ -359,19 +425,22 @@ impl SharedFileAccounting for Account {
         let limit = (length as u64).div_ceil(PAGE_SIZE);
         let mut changed = trames_shared::intervals::Ranges::default();
         self.state.edit(|state| {
-            let mut remove = Vec::new();
-            for (index, cell) in state.pages.range(limit..u64::MAX) {
+            for (index, cell) in state.cells(limit..u64::MAX) {
                 cell.owners.invalidate_cache();
                 cell.dirty.store(false, Relaxed);
                 cell.generation.fetch_add(1, Relaxed);
-                if Arc::strong_count(cell) == 1 {
-                    remove.push(index);
-                }
                 let start = index * PAGE_SIZE;
                 changed.insert(start, start.saturating_add(PAGE_SIZE));
             }
-            for index in remove {
-                state.pages.remove(index);
+            // Keep the identities of pinned segments for regrowth. The
+            // partial boundary segment also owns the unchanged prefix.
+            let remove: Vec<_> = state
+                .pages
+                .range(limit.div_ceil(WIDTH)..)
+                .filter_map(|(&key, segment)| (Arc::strong_count(segment) == 1).then_some(key))
+                .collect();
+            for key in remove {
+                state.pages.remove(&key);
             }
             // Only the suffix and at most one intersecting extent change.
             while let Some((&base, allocation)) = state.allocated.last_key_value() {
@@ -411,7 +480,7 @@ impl RangeCommit for Account {
         };
         {
             let state = self.state.read();
-            for (_, cell) in state.pages.range(first..end) {
+            for (_, cell) in state.cells(first..end) {
                 cell.owners.adopt_cache(&CgroupPageCharge::root_owned());
             }
         }
@@ -462,7 +531,7 @@ impl Loan {
                     resource.truncate((last - *base) as usize);
                 }
             }
-            for (index, cell) in state.pages.range(*base..allocation.end) {
+            for (index, cell) in state.cells(*base..allocation.end) {
                 cell.owners.adopt_cache(&allocation.slice(index - *base));
             }
         }
@@ -525,7 +594,7 @@ pub(super) fn install(file: &SharedFile, imported: bool) -> Result<()> {
     }
     Ok(())
 }
-pub(super) fn cell(file: &SharedFile, offset: u64) -> Result<Arc<Page>> {
+pub(super) fn cell(file: &SharedFile, offset: u64) -> Result<Cell> {
     file.with_accounting::<Account, _>(|account| account.cell(offset))
         .map_err(crate::resource_io::host_errno)?
         .ok_or(crate::Errno(5))
@@ -728,6 +797,36 @@ mod tests {
         assert_eq!(group.current(), 0);
     }
     #[test]
+    fn sparse_segments_keep_only_touched_cells_and_reuse_pinned_offsets() {
+        let file = SharedFile::anonymous().unwrap();
+        install(&file, false).unwrap();
+        let account = file.accounting::<Account>().unwrap();
+        let a = cell(&file, 0).unwrap();
+        let b = cell(&file, 63 * PAGE_SIZE).unwrap();
+        let c = cell(&file, 64 * PAGE_SIZE).unwrap();
+        assert!(Arc::ptr_eq(&a.segment, &b.segment));
+        assert!(!Arc::ptr_eq(&b.segment, &c.segment));
+        assert_eq!(
+            account
+                .state
+                .read()
+                .cells(0..u64::MAX)
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>(),
+            [0, 63, 64]
+        );
+        assert!(!prepaid(&file, 0));
+        drop(c);
+        account.truncate(PAGE_SIZE as usize);
+        assert_eq!(account.state.read().pages.len(), 1);
+        assert!(core::ptr::eq(&*cell(&file, 63 * PAGE_SIZE).unwrap(), &*b));
+        assert_eq!(
+            (a.generation.load(Relaxed), b.generation.load(Relaxed)),
+            (0, 1)
+        );
+    }
+
+    #[test]
     fn registration_racing_allocation_and_truncate_keeps_one_live_cell() {
         let file = SharedFile::anonymous().unwrap();
         install(&file, false).unwrap();
@@ -746,7 +845,7 @@ mod tests {
                 scope.spawn(|| {
                     start.wait();
                     for _ in 0..256 {
-                        assert!(Arc::ptr_eq(&cell(&file, 0).unwrap(), &first));
+                        assert!(core::ptr::eq(&*cell(&file, 0).unwrap(), &*first));
                     }
                 });
             }

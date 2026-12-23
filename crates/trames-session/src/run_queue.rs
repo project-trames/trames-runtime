@@ -1088,7 +1088,6 @@ struct Queues<C: Cpu> {
     domains: domains::Domains<C>,
     retired: Vec<(Box<Job<C>>, Option<SliceOutcome>)>,
     idle: Idle,
-    sleep_deadlines: Box<[Option<Instant>]>,
 }
 impl<C: Cpu> Queues<C> {
     fn service(&self, lifecycle: &crate::process::lifecycle::Lifecycle<C>) -> Option<Service> {
@@ -1133,6 +1132,9 @@ pub(super) struct Epoch<C: Cpu> {
     lifecycle: Published<crate::process::lifecycle::Lifecycle<C>>,
     active_slots: CpuMap,
     activation_failed: core::sync::atomic::AtomicBool,
+    sleep_deadlines: Box<[AtomicU64]>,
+    #[cfg(target_os = "none")]
+    protocol_slots: CpuMap,
     next_deadline: AtomicU64,
     runnable: Runnable,
     sleepers: parked::Buckets<C>,
@@ -1185,7 +1187,6 @@ impl<C: Cpu> Epoch<C> {
             #[cfg(all(test, trames_interpreter_conformance))]
             observed: checkpoints::Checkpoints::new(me, false),
             queues: QueueLock::new(Queues::<C> {
-                sleep_deadlines: vec![None; capacity].into_boxed_slice(),
                 domains,
                 ..Default::default()
             }),
@@ -1212,6 +1213,9 @@ impl<C: Cpu> Epoch<C> {
             lifecycle: Published::new(),
             active_slots: CpuMap::new(capacity),
             activation_failed: core::sync::atomic::AtomicBool::new(false),
+            sleep_deadlines: (0..capacity).map(|_| AtomicU64::new(u64::MAX)).collect(),
+            #[cfg(target_os = "none")]
+            protocol_slots: CpuMap::new(capacity),
             next_deadline: AtomicU64::new(u64::MAX),
             runnable: Runnable::new(capacity),
             sleepers: parked::Buckets::new(capacity),
@@ -1459,11 +1463,8 @@ impl<C: Cpu> Epoch<C> {
         let plan = capacity.plan(stopped, self.runnable.targets(), || {
             let deadline = self.preemption_hint();
             let due = self.deadline_due();
-            let earlier_sleep = deadline.is_some_and(|at| {
-                !q.sleep_deadlines.iter().enumerate().any(|(slot, old)| {
-                    capacity.sleeping.contains(slot) && old.is_some_and(|old| old <= at)
-                })
-            });
+            let earlier_sleep = deadline
+                .is_some_and(|at| !self.timer_covered(&capacity.sleeping, self.sleepers.ticks(at)));
             let idle_probe = self.running_slots.is_empty(Ordering::Acquire)
                 && q.completing == 0
                 && self.runnable.is_empty();
@@ -1649,6 +1650,10 @@ impl<C: Cpu> Epoch<C> {
             && !self.host_pause.load(Ordering::Relaxed)
     }
     fn maintenance_due(&self, slot: usize) -> bool {
+        #[cfg(target_os = "none")]
+        if self.protocol_slots.contains(slot, Ordering::Relaxed) {
+            return true;
+        }
         if self.idle_slots() != 0 || !self.deadline_due() {
             return false;
         }
@@ -2451,6 +2456,25 @@ impl<C: Cpu> Epoch<C> {
         let mut returning = None;
         let mut held = if let Some((mut job, action)) = returned {
             debug_assert_eq!(job.stats.worker, slot);
+            // Service a locally raised edge at the scheduler boundary. This
+            // CPU still owns its task, so it cannot be mistaken for an idle
+            // epoch while the registry transfers readiness to consumers.
+            #[cfg(target_os = "none")]
+            if self.protocol_slots.contains(slot, Ordering::Relaxed)
+                && self.protocol_slots.remove(slot, Ordering::Acquire)
+                && self.protocols.due()
+                && !self.control.stopped()
+            {
+                if let Err(error) = self.protocols.progress() {
+                    self.fail_host_io(error);
+                }
+                if let Some(at) = self.protocols.deadline() {
+                    let ticks = self.sleepers.ticks(at);
+                    if ticks < self.next_deadline.fetch_min(ticks, Ordering::Release) {
+                        self.rearm_earlier(ticks);
+                    }
+                }
+            }
             let mut claim = self.prepare_return(&mut job, action);
             let job = match self.rotate(slot, job, action, &mut claim, &mut exits) {
                 Ok(next) => {
@@ -3133,6 +3157,19 @@ impl<C: Cpu> trames_vfs::IoWake for Epoch<C> {
         }
         let mut exits = ExitRequests::default();
         if self.protocols.wake(signal) {
+            // Callbacks can run under a resource lock or recursively during
+            // progress. Only request a turn here. An assigned Guest CPU must
+            // check this slot before extending its user slice, even if a
+            // sibling is asleep. Unassigned producers retain normal wakeup.
+            #[cfg(target_os = "none")]
+            if let Some(slot) = trames_shared::current_slot().filter(|&cpu| {
+                cpu < self.lanes.len()
+                    && self.running_slots.contains(cpu, Ordering::Acquire)
+                    && !self.host_pause.load(Ordering::Relaxed)
+            }) {
+                self.protocol_slots.insert(slot, Ordering::Release);
+                return;
+            }
             self.next_deadline.store(0, Ordering::Relaxed);
             let mut q = self.queues.lock();
             self.notify(&mut q);

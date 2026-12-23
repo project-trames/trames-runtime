@@ -533,9 +533,9 @@ impl<C: Cpu> Epoch<C> {
             .destination(&affinity, previous, &active, &running);
         // Hand an I/O consumer to the active producer's empty lane when
         // the alternative would be waking a halted CPU. Preserve parallel
-        // dispatch for a backlog and leave futex/hardware policy alone.
+        // dispatch for a backlog and keep device completions on their target.
         let local = here.filter(|&cpu| {
-            matches!(source, WakeSource::Signal(_))
+            matches!(source, WakeSource::Signal(_) | WakeSource::Futex(_))
                 && running.contains(cpu)
                 && affinity.contains(cpu)
                 && self.sleeping_slots.contains(target, Ordering::Relaxed)
@@ -580,7 +580,7 @@ impl<C: Cpu> Epoch<C> {
             signal.notify();
         }
         drop(completed);
-        if !sleeping && before == 0 {
+        if !sleeping && before == 0 && here != Some(slot) {
             self.competitor(slot);
             self.wake_preemption();
         }
@@ -723,7 +723,7 @@ impl<C: Cpu> Epoch<C> {
         }
         current.rearm_signals();
         let before = lane.len;
-        let mut earlier = false;
+        let mut earlier = None;
         let mut next = if current.resolve_return(
             action,
             exits,
@@ -757,21 +757,8 @@ impl<C: Cpu> Epoch<C> {
         lane.account(&next);
         drop(lane);
         drop(bucket);
-        // A rotation gives this CPU to a new task. If an idle executor
-        // already owns the timer, have it rearm for the earlier deadline.
-        if earlier {
-            if let Some(cpu) = self.sleeping_slots.synchronize().first() {
-                let wake = self.wake_lane(cpu, &mut self.lanes[cpu].lock());
-                if let Some(wake) = wake {
-                    wake.notify();
-                }
-            } else {
-                self.wake_preemption();
-                #[cfg(not(target_os = "none"))]
-                if let Some(Ok(events)) = self.host_events.get() {
-                    events.wake();
-                }
-            }
+        if let Some(at) = earlier {
+            self.rearm_earlier(at);
         }
         Self::bind_cpu(&mut next, slot);
         Ok(next)
@@ -855,6 +842,9 @@ impl<C: Cpu> Epoch<C> {
             debug_assert!(_lane.armed.is_none());
             _lane.armed = Some(_sleep.wait.as_ref().unwrap().signal().clone());
         }
+        // Clear the previous sleep before publishing this registration.
+        // A concurrent observer can then only err toward an extra wake.
+        self.sleep_deadlines[slot].store(u64::MAX, Ordering::Relaxed);
         let inserted = self.sleeping_slots.insert(slot, Ordering::AcqRel);
         debug_assert!(inserted);
     }
@@ -938,7 +928,7 @@ impl<C: Cpu> Epoch<C> {
     }
     pub(super) fn control_idle<'a>(
         &'a self,
-        mut q: QueueGuard<'a, C>,
+        q: QueueGuard<'a, C>,
         slot: usize,
         deadline: Option<Instant>,
         sleep: &mut CpuIdle,
@@ -952,27 +942,55 @@ impl<C: Cpu> Epoch<C> {
         self.arm(slot, &mut lane, sleep);
         // A local rotation can publish without the control lock between
         // the control scan and registration of this sleeper.
-        let earlier = self.sleepers.next_deadline();
+        let earlier = self
+            .sleepers
+            .next_deadline()
+            .into_iter()
+            .chain(self.protocols.deadline())
+            .min();
         if let Some(at) = earlier {
             sleep.limit(at);
         }
-        q.sleep_deadlines[slot] = deadline.into_iter().chain(earlier).min();
+        if let Some(at) = deadline.into_iter().chain(earlier).min() {
+            self.sleep_deadlines[slot].store(self.sleepers.ticks(at), Ordering::Release);
+        }
         #[cfg(all(test, trames_interpreter_conformance))]
         self.changed.notify_all();
         drop(self.sleep_lane(slot, lane, sleep, Some(q)));
-        let mut q = self.queues.lock();
-        q.sleep_deadlines[slot] = None;
-        q
+        self.queues.lock()
     }
 }
 
 impl<C: Cpu> Epoch<C> {
-    fn publish_park(&self, pid: u32, jobs: &parked::Parked<C>) -> bool {
+    pub(super) fn timer_covered(&self, sleeping: &CpuSet, at: u64) -> bool {
+        sleeping
+            .into_iter()
+            .any(|slot| self.sleep_deadlines[slot].load(Ordering::Acquire) <= at)
+    }
+
+    pub(super) fn rearm_earlier(&self, at: u64) {
+        let sleeping = self.sleeping_slots.synchronize();
+        if self.timer_covered(&sleeping, at) {
+            return;
+        }
+        if let Some(cpu) = sleeping.first() {
+            let wake = self.wake_lane(cpu, &mut self.lanes[cpu].lock());
+            if let Some(wake) = wake {
+                wake.notify();
+            }
+        } else {
+            self.wake_preemption();
+            #[cfg(not(target_os = "none"))]
+            if let Some(Ok(events)) = self.host_events.get() {
+                events.wake();
+            }
+        }
+    }
+
+    fn publish_park(&self, pid: u32, jobs: &parked::Parked<C>) -> Option<u64> {
         self.sleepers.publish_local(pid, jobs);
-        jobs.next_deadline().is_some_and(|deadline| {
-            let at = self.sleepers.ticks(deadline);
-            at < self.next_deadline.fetch_min(at, Ordering::Release)
-        })
+        let at = self.sleepers.ticks(jobs.next_deadline()?);
+        (at < self.next_deadline.fetch_min(at, Ordering::Release)).then_some(at)
     }
 
     fn local_service_clear(&self) -> bool {
@@ -1067,6 +1085,7 @@ impl<C: Cpu> Epoch<C> {
             .min()
         {
             sleep.limit(at);
+            self.sleep_deadlines[slot].store(self.sleepers.ticks(at), Ordering::Release);
         }
         bucket[&pid].domain.as_ref().unwrap().release_cpu();
         drop(bucket);
